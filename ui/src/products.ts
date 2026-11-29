@@ -20,7 +20,12 @@ import {
   ReactiveFormsModule,
   Validators,
 } from '@angular/forms';
-import { LucidePackageSearch, LucidePlus, LucideSearch } from '@lucide/angular';
+import {
+  LucidePackageSearch,
+  LucidePlus,
+  LucideRefreshCw,
+  LucideSearch,
+} from '@lucide/angular';
 import {
   ArticleApi,
   type Article,
@@ -255,14 +260,16 @@ export const confirmLeave: CanDeactivateFn<ProductRegistration> = (page) =>
   !page.busy() && (!page.form.dirty || window.confirm(page.t()('discard')));
 
 @Component({
-  imports: [Feedback, PageHeading, Section, RouterLink],
+  imports: [Feedback, PageHeading, Section, RouterLink, LucideRefreshCw],
   template: `
     <erp-page-heading
       [title]="resultArticle()?.name ?? t()('details')"
       [description]="resultArticle()?.sku"
       [crumbs]="crumbs"
     />
-    <erp-feedback [tone]="tone()" [message]="t()(status())" />
+    <div #statusArea id="article-status" tabindex="-1">
+      <erp-feedback [tone]="tone()" [message]="t()(status())" />
+    </div>
     @if (resultArticle(); as record) {
       <erp-section [title]="t()('general')">
         <dl class="entity-details">
@@ -276,12 +283,24 @@ export const confirmLeave: CanDeactivateFn<ProductRegistration> = (page) =>
           <dd>{{ formatRevision(record.revision) }}</dd>
         </dl>
       </erp-section>
-    } @else if (
-      loopback && (status() === 'tokenMissing' || status() === 'denied')
-    ) {
-      <a class="button" routerLink="/local-access">{{ t()('access') }}</a>
     } @else if (tone() === 'error') {
-      <a class="button" routerLink="/products">{{ t()('backToProducts') }}</a>
+      <div class="actions">
+        @if (status() === 'unavailable') {
+          <button type="button" (click)="retry()">
+            <svg lucideRefreshCw aria-hidden="true"></svg
+            >{{ t()('retryArticle') }}
+          </button>
+        }
+        @if (
+          loopback && (status() === 'tokenMissing' || status() === 'denied')
+        ) {
+          <a class="button" routerLink="/local-access">{{ t()('access') }}</a>
+        } @else {
+          <a class="button" routerLink="/products">{{
+            t()('backToProducts')
+          }}</a>
+        }
+      </div>
     }
   `,
 })
@@ -293,6 +312,8 @@ export class ProductDetail {
   readonly status = signal<Message>('busy');
   readonly resultArticle = signal<Article | null>(null);
   readonly tone = signal<'neutral' | 'success' | 'error'>('neutral');
+  readonly statusArea =
+    viewChild.required<ElementRef<HTMLDivElement>>('statusArea');
   private readonly api = inject(ArticleApi);
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
@@ -316,6 +337,12 @@ export class ProductDetail {
 
   formatRevision(value: number) {
     return new Intl.NumberFormat(this.prefs.locale()).format(value);
+  }
+
+  retry() {
+    if (this.status() !== 'unavailable') return;
+    this.statusArea().nativeElement.focus();
+    void this.fetch(this.route.snapshot.paramMap.get('id') ?? '');
   }
 
   private async fetch(id: string) {
