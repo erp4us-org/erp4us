@@ -2,7 +2,7 @@
 # Exercise presentation with disposable credentials on loopback only.
 set -eu
 umask 077
-root=$(CDPATH= cd "$(dirname "$0")/../.." && pwd)
+root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)
 theme="$root/infrastructure/keycloak/themes/erp4us-v1"
 cmp "$theme/login/resources/img/erp4us-symbol.svg" "$root/ui/public/brand/symbol.svg"
 
@@ -31,7 +31,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' \
 
 export ERP4US_THEME_ORIGIN="$origin"
 export ERP4US_THEME_CALLBACK_PORT="$callback_port"
-export ERP4US_THEME_PASSWORD="Theme-$(openssl rand -hex 20)"
+ERP4US_THEME_PASSWORD="Theme-$(openssl rand -hex 20)"
+export ERP4US_THEME_PASSWORD
 python3 - "$fixture/theme-check-realm.json" <<'PY'
 import json
 import os
