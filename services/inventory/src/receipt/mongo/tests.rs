@@ -175,6 +175,127 @@ async fn seed_waiting_endplates(db: &Database, command: Command, component: &Doc
         .unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires INVENTORY_RECEIPT_TEST_MONGO_URI for a dedicated disposable replica set"]
+async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
+    let (_, db, drop_database) = receipt_fixture().await;
+    let store = Store::open(&db).await.unwrap();
+    let command = command(SCOPE, 11, "6");
+    let frame = Item {
+        sku: "NM-1100".into(),
+        revision: Some("A".into()),
+    };
+    let destination = stock(command, "NM-ENDPLATE");
+    let plate_key = stock_key(&destination);
+    seed_waiting_endplates(&db, command, &plate_key).await;
+    let plans = db.collection::<Document>("material_plans");
+    let filter = doc! {"_id": sales_key(command.sales)};
+    // Keep the frame branch of the frozen structure in this isolated fixture.
+    // The separate browser/contract fixtures cover the full NovaMotion BOM.
+    plans
+        .update_one(
+            filter.clone(),
+            doc! {"$set": {
+                "plan.created_at": "2026-11-28T08:00:00Z",
+                "plan.production": [
+                    {"sku": "NM-1000", "revision": "A", "requested": "10", "reserved": "0", "uncovered": "10"},
+                    {"sku": "NM-1100", "revision": "A", "requested": "10", "reserved": "0", "uncovered": "10"},
+                ],
+                "plan.materials": [
+                    {"sku": "NM-ENDPLATE", "revision": Bson::Null, "requested": "20", "reserved": "8", "uncovered": "12"},
+                ],
+                "structure": [{
+                    "item": {"sku": "NM-1100", "revision": "A"}, "per_parent": 1,
+                    "children": [{"item": {"sku": "NM-ENDPLATE", "revision": Bson::Null}, "per_parent": 2, "children": []}],
+                }],
+            }},
+        )
+        .await
+        .unwrap();
+    db.collection::<Document>("balances")
+        .update_one(doc! {"_id": &plate_key}, doc! {"$set": {"expected": 200}})
+        .await
+        .unwrap();
+    let original = plans.find_one(filter.clone()).await.unwrap().unwrap();
+    let plates = async || {
+        let observation = store
+            .observe_before_production(SCOPE, ORDER, LINE, &frame)
+            .await
+            .unwrap();
+        assert_eq!(observation.plan, PLAN);
+        assert_eq!(observation.output_pieces, 10);
+        let row = &observation.inputs[&destination.item];
+        assert_eq!(row.required, 20);
+        (row.held, row.missing)
+    };
+    assert_eq!(plates().await, (8, 12));
+    for denied in [
+        erp4us_identity::Scope {
+            organization: WAREHOUSE,
+            ..SCOPE
+        },
+        erp4us_identity::Scope {
+            tenant: WAREHOUSE,
+            ..SCOPE
+        },
+    ] {
+        assert_eq!(
+            store
+                .observe_before_production(denied, ORDER, LINE, &frame)
+                .await,
+            Err(Failure::Rejected(Reject::NotFound))
+        );
+    }
+    let issued = source(command, &destination.item);
+    let first = prepare_new(&store, command, None, &destination).await;
+    assert_eq!(plates().await, (8, 12)); // Preparation and expected stock do not count.
+    let Post::Created(first_result) = store
+        .post(first, &issued, &destination, ActorKind::User)
+        .await
+        .unwrap()
+    else {
+        panic!("the first distinct lot must post");
+    };
+    assert_eq!(plates().await, (14, 6));
+    assert_eq!(
+        store
+            .post(first, &issued, &destination, ActorKind::User)
+            .await,
+        Ok(Post::Replay(first_result))
+    );
+    assert_eq!(plates().await, (14, 6));
+    let second = prepare_new(&store, command, Some(first.receipt_id), &destination).await;
+    assert_ne!(first.receipt_id, second.receipt_id);
+    assert!(matches!(
+        store
+            .post(second, &issued, &destination, ActorKind::User)
+            .await
+            .unwrap(),
+        Post::Created(_)
+    ));
+    assert_eq!(plates().await, (20, 0));
+    assert_eq!(plans.find_one(filter).await.unwrap(), Some(original));
+
+    db.collection::<Document>(LINES)
+        .update_one(
+            doc! {"_id": records::row_key(&PlanRowKey {
+                sales: command.sales, plan: PLAN, stock: destination.clone(),
+            })},
+            doc! {"$set": {"stockKey.warehouseId": ORDER.to_string()}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .observe_before_production(SCOPE, ORDER, LINE, &frame)
+            .await,
+        Err(Failure::Rejected(Reject::InvalidState))
+    );
+    if drop_database {
+        db.drop().await.unwrap();
+    }
+}
+
 fn saved_fixture() -> Saved {
     let command = command(SCOPE, 11, "6");
     let stock = stock(command, "NM-ENDPLATE");

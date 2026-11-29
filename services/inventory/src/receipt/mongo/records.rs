@@ -268,23 +268,7 @@ pub(super) fn original(
             }
         }
     }
-    let source_stock = StockKey {
-        scope: sales.scope,
-        warehouse,
-        item: Item {
-            sku: field(plan.get_str("sku"))?.into(),
-            revision: Some(field(plan.get_str("product_revision"))?.into()),
-        },
-    };
-    let outstanding = pieces(plan, "pieces")?;
-    if !source_stock.item.valid() || outstanding == 0 {
-        return Err(Reject::InvalidState);
-    }
-    let guard = doc! {
-        "_id": sales_key(sales), "schemaVersion": SCHEMA, "materialPlanId": plan_id.to_string(),
-        "sourceEventId": id(plan, "source_event_id")?.to_string(), "stock": stock_key(&source_stock),
-        "outstanding": outstanding, "cancellation": {"$exists": false},
-    };
+    let guard = waiting_guard(plan, sales, plan_id, warehouse)?;
     Ok((
         PlanRow {
             key: PlanRowKey {
@@ -300,6 +284,31 @@ pub(super) fn original(
         },
         guard,
     ))
+}
+
+pub(super) fn waiting_guard(
+    plan: &Document,
+    sales: SalesLine,
+    plan_id: Uuid,
+    warehouse: Uuid,
+) -> Result<Document, Reject> {
+    let source_stock = StockKey {
+        scope: sales.scope,
+        warehouse,
+        item: Item {
+            sku: field(plan.get_str("sku"))?.into(),
+            revision: Some(field(plan.get_str("product_revision"))?.into()),
+        },
+    };
+    let outstanding = pieces(plan, "pieces")?;
+    if !source_stock.item.valid() || outstanding == 0 {
+        return Err(Reject::InvalidState);
+    }
+    Ok(doc! {
+        "_id": sales_key(sales), "schemaVersion": SCHEMA, "materialPlanId": plan_id.to_string(),
+        "sourceEventId": id(plan, "source_event_id")?.to_string(), "stock": stock_key(&source_stock),
+        "outstanding": outstanding, "cancellation": {"$exists": false},
+    })
 }
 
 pub(super) fn is_waiting(row: &Document, guard: &Document) -> bool {

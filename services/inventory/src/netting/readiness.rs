@@ -19,10 +19,10 @@ pub(crate) struct Requirements {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct InputEvidence {
-    required: i32,
-    held: i32,
-    missing: i32,
+pub(crate) struct InputEvidence {
+    pub(crate) required: i32,
+    pub(crate) held: i32,
+    pub(crate) missing: i32,
 }
 
 /// Read only the previously committed normalized tree. No current catalog,
@@ -152,7 +152,7 @@ pub(crate) fn select(
 }
 
 impl Requirements {
-    fn observe(
+    pub(crate) fn observe(
         &self,
         eligible_holds: &BTreeMap<Item, i32>,
     ) -> Result<BTreeMap<Item, InputEvidence>, Unavailable> {

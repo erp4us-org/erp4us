@@ -24,13 +24,21 @@ fn reconcile(row: &PlanRow) -> Result<(i32, i32, i32), Unavailable> {
     Ok((requested, reserved, uncovered))
 }
 
-fn decode(
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Basis {
+    pub(crate) plan: Uuid,
+    pub(crate) warehouse: Uuid,
+    pub(crate) requirements: Requirements,
+    pub(crate) original_holds: BTreeMap<Item, i32>,
+}
+
+pub(crate) fn decode(
     record: &Document,
     scope: Scope,
     order: Uuid,
     line: Uuid,
     output: &Item,
-) -> Result<(Uuid, Requirements), Unavailable> {
+) -> Result<Basis, Unavailable> {
     let invalid = Unavailable::InvalidEvidence;
     let expected = key(scope, order, line).map_err(|_| Unavailable::InvalidEvidence)?;
     if record.get_i32("schemaVersion") != Ok(1)
@@ -69,7 +77,9 @@ fn decode(
         for row in &rows {
             let (requested, reserved, uncovered) = reconcile(row)?;
             if is_assembly != row.item.revision.is_some()
-                || original_rows.insert(row.item.clone(), requested).is_some()
+                || original_rows
+                    .insert(row.item.clone(), (requested, reserved))
+                    .is_some()
                 || (row.item == root
                     && (Some(requested) != positive(&plan.pieces) || reserved != 0))
             {
@@ -81,14 +91,20 @@ fn decode(
         }
     }
     let requirements = select(&root, &tree, &original_make, output)?;
-    if requirements
+    let original_holds = requirements
         .inputs
         .iter()
-        .any(|(item, required)| original_rows.get(item) != Some(required))
-    {
-        return Err(Unavailable::InvalidEvidence);
-    }
-    Ok((plan.id, requirements))
+        .map(|(item, required)| match original_rows.get(item) {
+            Some((requested, reserved)) if requested == required => Ok((item.clone(), *reserved)),
+            _ => Err(Unavailable::InvalidEvidence),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Basis {
+        plan: plan.id,
+        warehouse: plan.warehouse_id,
+        requirements,
+        original_holds,
+    })
 }
 
 #[test]
@@ -123,14 +139,19 @@ fn binds_frozen_requirements_to_one_scoped_plan_and_refuses_inconsistent_rows() 
         "children": [{"item": {"sku": "NM-ENDPLATE", "revision": Bson::Null}, "per_parent": 2, "children": []}],
     };
     let record = doc! {"_id": key(scope, id, line).unwrap(), "schemaVersion": 1, "plan": plan, "structure": [structure]};
-    let (plan_id, proof) = decode(&record, scope, id, line, &frame).unwrap();
+    let proof = decode(&record, scope, id, line, &frame).unwrap();
     let plate = Item {
         sku: "NM-ENDPLATE".into(),
         revision: None,
     };
-    assert_eq!(plan_id, id);
-    assert_eq!(proof.output_pieces, 10);
-    assert_eq!(proof.inputs, BTreeMap::from([(plate, 20)]));
+    assert_eq!(proof.plan, id);
+    assert_eq!(proof.warehouse, id);
+    assert_eq!(proof.requirements.output_pieces, 10);
+    assert_eq!(
+        proof.requirements.inputs,
+        BTreeMap::from([(plate.clone(), 20)])
+    );
+    assert_eq!(proof.original_holds, BTreeMap::from([(plate, 8)]));
     assert_eq!(
         decode(
             &record,

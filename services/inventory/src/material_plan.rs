@@ -29,7 +29,7 @@ use uuid::Uuid;
 pub(super) mod handoff;
 
 #[cfg(test)]
-mod execution_basis;
+pub(crate) mod execution_basis;
 
 const CONFLICT: StatusCode = StatusCode::CONFLICT;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;

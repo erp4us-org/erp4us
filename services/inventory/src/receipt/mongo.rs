@@ -40,6 +40,8 @@ use uuid::Uuid;
 mod fact;
 #[cfg(test)]
 mod outbox;
+#[cfg(test)]
+mod readiness;
 mod records;
 #[cfg(test)]
 mod tests;
