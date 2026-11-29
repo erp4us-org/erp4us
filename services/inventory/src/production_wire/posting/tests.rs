@@ -10,7 +10,7 @@ fn item(sku: &str, revision: Option<&str>) -> Item {
     }
 }
 
-fn fixture() -> (Envelope<CompletionRecorded>, Document) {
+pub(super) fn fixture() -> (Envelope<CompletionRecorded>, Document) {
     let mut example: Value = serde_json::from_str(include_str!(
         "../../../../../contracts/examples/nats/manufacturing-production-run-completion-recorded-v1.json"
     )).unwrap();
@@ -59,7 +59,7 @@ fn fixture() -> (Envelope<CompletionRecorded>, Document) {
     (event, plan)
 }
 
-fn stock(on_hand: i32, available: i32, held: i32) -> Stock {
+pub(super) fn stock(on_hand: i32, available: i32, held: i32) -> Stock {
     Stock {
         on_hand,
         available,
@@ -84,22 +84,25 @@ fn binds_only_the_exact_plan_line_scope_and_measured_recipe() {
     );
     let expected_plan = event.payload.plan_id;
     event.payload.plan_id = Uuid::new_v4();
-    assert_eq!(bind(&event, &plan), Err(Reject::InvalidPlan));
+    assert_eq!(bind(&event, &plan).unwrap_err(), Reject::InvalidPlan);
     event.payload.plan_id = expected_plan;
     let scope = event.organization_id;
     event.organization_id = Some(Uuid::new_v4());
-    assert_eq!(bind(&event, &plan), Err(Reject::InvalidPlan));
+    assert_eq!(bind(&event, &plan).unwrap_err(), Reject::InvalidPlan);
     event.organization_id = scope;
+    event.source_service = "erp4us.inventory".into();
+    assert_eq!(bind(&event, &plan).unwrap_err(), Reject::InvalidPlan);
+    event.source_service = "erp4us.manufacturing".into();
     event.payload.inputs[0].pieces = "19".into();
-    assert_eq!(bind(&event, &plan), Err(Reject::DifferentActuals));
+    assert_eq!(bind(&event, &plan).unwrap_err(), Reject::DifferentActuals);
     event.payload.inputs[0].pieces = "20".into();
     event.payload.inputs[1].sku = event.payload.inputs[0].sku.clone();
-    assert_eq!(bind(&event, &plan), Err(Reject::DifferentActuals));
+    assert_eq!(bind(&event, &plan).unwrap_err(), Reject::DifferentActuals);
 }
 
 #[test]
 fn child_inputs_are_consumed_and_all_outputs_stay_held_until_final_allocation() {
-    let (mut event, plan) = fixture();
+    let (event, plan) = fixture();
     let frame = bind(&event, &plan).unwrap();
     let plate = item("NM-ENDPLATE", None);
     let mut before_frame = BTreeMap::from([
@@ -108,32 +111,41 @@ fn child_inputs_are_consumed_and_all_outputs_stay_held_until_final_allocation() 
         (item("NM-PROFILE", None), stock(20, 0, 20)),
         (item("NM-SCREW", None), stock(120, 0, 120)),
     ]);
-    assert_eq!(frame.effect(&before_frame), Err(Reject::MissingHold));
+    assert_eq!(
+        frame.effect(&before_frame).unwrap_err(),
+        Reject::MissingHold
+    );
     before_frame.insert(plate.clone(), stock(21, 2, 20));
-    assert_eq!(frame.effect(&before_frame), Err(Reject::InvalidStock));
+    assert_eq!(
+        frame.effect(&before_frame).unwrap_err(),
+        Reject::InvalidStock
+    );
     before_frame.insert(plate.clone(), stock(26, 2, 20));
-    let after_frame = frame.effect(&before_frame).unwrap();
+    let after_frame = frame.effect(&before_frame).unwrap().balances;
     assert_eq!(after_frame[&plate], stock(6, 2, 0)); // Preserves free 2 and the other holds of 4.
     assert_eq!(after_frame[&frame.output], stock(10, 0, 10));
-    assert_eq!(frame.effect(&after_frame), Err(Reject::MissingHold));
+    assert_eq!(frame.effect(&after_frame).unwrap_err(), Reject::MissingHold);
 
-    event.payload.sku = "NM-1200".into();
-    event.payload.inputs = vec![Input {
+    let (mut drive_event, _) = fixture();
+    drive_event.payload.sku = "NM-1200".into();
+    drive_event.payload.inputs = vec![Input {
         sku: "NM-MOTOR".into(),
         revision: None,
         pieces: "10".into(),
     }];
-    let drive = bind(&event, &plan).unwrap();
+    let drive = bind(&drive_event, &plan).unwrap();
     let after_drive = drive
         .effect(&BTreeMap::from([
             (drive.output.clone(), stock(0, 0, 0)),
             (item("NM-MOTOR", None), stock(10, 0, 10)),
         ]))
-        .unwrap();
+        .unwrap()
+        .balances;
     assert_eq!(after_drive[&drive.output], stock(10, 0, 10));
 
-    event.payload.sku = "NM-1000".into();
-    event.payload.inputs = [&frame, &drive]
+    let (mut root_event, _) = fixture();
+    root_event.payload.sku = "NM-1000".into();
+    root_event.payload.inputs = [&frame, &drive]
         .into_iter()
         .map(|child| Input {
             sku: child.output.sku.clone(),
@@ -141,19 +153,40 @@ fn child_inputs_are_consumed_and_all_outputs_stay_held_until_final_allocation() 
             pieces: "10".into(),
         })
         .collect();
-    let final_run = bind(&event, &plan).unwrap();
+    let final_run = bind(&root_event, &plan).unwrap();
     assert_eq!(final_run.destination, Destination::SalesLine);
     let mut before_final = BTreeMap::from([
         (final_run.output.clone(), stock(0, 0, 0)),
         (frame.output.clone(), after_frame[&frame.output]),
         (drive.output.clone(), stock(10, 0, 0)), // Not bound to this parent.
     ]);
-    assert_eq!(final_run.effect(&before_final), Err(Reject::MissingHold));
+    assert_eq!(
+        final_run.effect(&before_final).unwrap_err(),
+        Reject::MissingHold
+    );
     before_final.insert(drive.output.clone(), after_drive[&drive.output]);
-    let after_final = final_run.effect(&before_final).unwrap();
+    let posting = final_run.effect(&before_final).unwrap();
+    let body = fact::encode(
+        &posting,
+        fact::Stamp {
+            message: Uuid::new_v4(),
+            posting: Uuid::new_v4(),
+            at: mongodb::bson::DateTime::now(),
+        },
+    )
+    .unwrap();
+    let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        result["payload"]["allocation"],
+        serde_json::json!({"kind": "sales-line"})
+    );
+    let after_final = posting.balances;
     assert_eq!(after_final[&frame.output], stock(0, 0, 0));
     assert_eq!(after_final[&drive.output], stock(0, 0, 0));
     assert_eq!(after_final[&final_run.output], stock(10, 0, 10));
     before_final.remove(&final_run.output);
-    assert_eq!(final_run.effect(&before_final), Err(Reject::UnknownStock));
+    assert_eq!(
+        final_run.effect(&before_final).unwrap_err(),
+        Reject::UnknownStock
+    );
 }

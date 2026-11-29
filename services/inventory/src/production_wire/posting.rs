@@ -1,15 +1,16 @@
 //! Test-only posting decision. A future Inventory adapter must read all this
 //! evidence and apply the result inside one scoped owner transaction.
 
-use super::{CompletionRecorded, Envelope, parse_id};
+use super::{CompletionRecorded, Envelope, owner_context};
 use crate::{
     material_plan::execution_basis,
     netting::{Item, positive, readiness::Destination},
 };
-use erp4us_identity::Scope;
 use mongodb::bson::Document;
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+mod fact;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Reject {
@@ -20,8 +21,9 @@ enum Reject {
     InvalidStock,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct BoundRun {
+#[derive(Debug)]
+struct BoundRun<'a> {
+    completion: &'a Envelope<CompletionRecorded>,
     warehouse: Uuid,
     output: Item,
     output_pieces: i32,
@@ -30,17 +32,12 @@ struct BoundRun {
     inputs: BTreeMap<Item, i32>,
 }
 
-fn bind(event: &Envelope<CompletionRecorded>, stored_plan: &Document) -> Result<BoundRun, Reject> {
+fn bind<'a>(
+    event: &'a Envelope<CompletionRecorded>,
+    stored_plan: &Document,
+) -> Result<BoundRun<'a>, Reject> {
     event.validate().map_err(|_| Reject::DifferentActuals)?;
-    let scope = Scope {
-        tenant: event.tenant_id.ok_or(Reject::InvalidPlan)?,
-        organization: event.organization_id.ok_or(Reject::InvalidPlan)?,
-        actor: event
-            .actor
-            .as_ref()
-            .and_then(|actor| parse_id(&actor.id))
-            .ok_or(Reject::InvalidPlan)?,
-    };
+    let scope = owner_context(event).ok_or(Reject::InvalidPlan)?;
     let fact = &event.payload;
     let output = Item {
         sku: fact.sku.clone(),
@@ -69,6 +66,7 @@ fn bind(event: &Envelope<CompletionRecorded>, stored_plan: &Document) -> Result<
         Destination::ParentRun { required, .. } => required - requirements.output_pieces,
     };
     Ok(BoundRun {
+        completion: event,
         warehouse: basis.warehouse,
         output,
         output_pieces: requirements.output_pieces,
@@ -97,8 +95,14 @@ impl Stock {
     }
 }
 
-impl BoundRun {
-    fn effect(&self, current: &BTreeMap<Item, Stock>) -> Result<BTreeMap<Item, Stock>, Reject> {
+#[derive(Debug)]
+struct Posting<'a, 'event> {
+    run: &'a BoundRun<'event>,
+    balances: BTreeMap<Item, Stock>,
+}
+
+impl<'event> BoundRun<'event> {
+    fn effect(&self, current: &BTreeMap<Item, Stock>) -> Result<Posting<'_, 'event>, Reject> {
         if current.len() != self.inputs.len() + 1 {
             return Err(Reject::UnknownStock);
         }
@@ -143,7 +147,10 @@ impl BoundRun {
                 ..output
             },
         );
-        Ok(next)
+        Ok(Posting {
+            run: self,
+            balances: next,
+        })
     }
 }
 

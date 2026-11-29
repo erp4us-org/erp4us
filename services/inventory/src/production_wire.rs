@@ -13,6 +13,28 @@ mod posting;
 
 const MAX_BODY_BYTES: usize = 7 * 1024;
 
+/// Business attribution only. The consuming adapter must separately verify its
+/// publisher, exact subscription and authorized tenant/organization.
+fn owner_context(event: &Envelope<CompletionRecorded>) -> Option<erp4us_identity::Scope> {
+    let tenant = event.tenant_id.filter(|id| !id.is_nil())?;
+    let organization = event.organization_id.filter(|id| !id.is_nil())?;
+    let actor = parse_id(&event.actor.as_ref()?.id)?;
+    if event.source_service != "erp4us.manufacturing"
+        || event.message_id != event.correlation_id
+        || [event.payload.completion_id, event.payload.run_id].contains(&event.message_id)
+        || event.causation_id.is_some()
+        || !OffsetDateTime::parse(&event.timestamp, &Rfc3339)
+            .is_ok_and(|clock| clock.offset().is_utc())
+    {
+        return None;
+    }
+    Some(erp4us_identity::Scope {
+        tenant,
+        organization,
+        actor,
+    })
+}
+
 fn parse_id(value: &str) -> Option<Uuid> {
     Uuid::try_parse(value)
         .ok()
@@ -132,19 +154,8 @@ fn decode(
         return None;
     }
     let event = Envelope::<CompletionRecorded>::decode(subject, headers, body).ok()?;
-    if event.source_service != "erp4us.manufacturing"
-        || event.tenant_id != Some(tenant)
-        || event.organization_id != Some(organization)
-        || event.message_id != event.correlation_id
-        || [event.payload.completion_id, event.payload.run_id].contains(&event.message_id)
-        || event.causation_id.is_some()
-        || !event
-            .actor
-            .as_ref()
-            .is_some_and(|actor| parse_id(&actor.id).is_some())
-        || !OffsetDateTime::parse(&event.timestamp, &Rfc3339)
-            .is_ok_and(|clock| clock.offset().is_utc())
-    {
+    let scope = owner_context(&event)?;
+    if scope.tenant != tenant || scope.organization != organization {
         return None;
     }
     // Typed envelope optional fields normalize null and UUID spelling. Reject
