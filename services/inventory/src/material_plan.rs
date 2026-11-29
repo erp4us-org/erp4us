@@ -28,6 +28,9 @@ use uuid::Uuid;
 
 pub(super) mod handoff;
 
+#[cfg(test)]
+mod execution_basis;
+
 const CONFLICT: StatusCode = StatusCode::CONFLICT;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const READ: &str = "inventory.material-plan.read";

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
-mod readiness;
+pub(crate) mod readiness;
 
 pub(super) const MAX_PIECES: i32 = 1_000_000;
 const MAX_NODES: usize = 256;

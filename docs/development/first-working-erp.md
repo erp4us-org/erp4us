@@ -90,7 +90,11 @@ ERP4US_PROCUREMENT_BUDGET_POLICY_FILE=./contracts/examples/procurement/budget-po
 sh scripts/demo-start.sh
 ```
 
-This adds the separate `purchase-issuer` user. It will not replace an existing realm with different accounts. After both reviewers approve the exact order terms, sign in as `purchase-issuer`, reopen the Sales order and its reservation, and choose **Review purchase issuance** then **Issue local purchase orders**. With the five lines all using `SUP-VECTORDRIVE`, Procurement records one child order with five lines for **EUR 1,882.40**. Reopening the same plan as issuer or `production` shows the same order; the buyer can read but not issue it, and the recorded terms cannot be edited. A repeated original command returns the same IDs. An issued record does not contact a supplier, reserve a budget balance or change stock. Receiving and allocating goods are separate, not yet implemented steps.
+This adds the separate `purchase-issuer` user. It will not replace an existing realm with different accounts. After both reviewers approve the exact order terms, sign in as `purchase-issuer`, reopen the Sales order and its reservation, and choose **Review purchase issuance** then **Issue local purchase orders**. With the five lines all using `SUP-VECTORDRIVE`, Procurement records one child order with five lines for **EUR 1,882.40**. Reopening the same plan as issuer or `production` shows the same order; the buyer can read but not issue it, and the recorded terms cannot be edited. A repeated original command returns the same IDs. An issued record does not contact a supplier, reserve a budget balance or change stock.
+
+### Verified receiving in the isolated browser proof
+
+The [hosted walkthrough](https://github.com/erp4us-org/erp4us/actions/runs/46244886946/job/141289729124) uses a fresh warehouse, a real Keycloak login and a separate synthetic Inventory proof build. The `purchase-receiver` reopens the order and its reservation, selects **Find issued purchase lines**, selects the end-plate line, and uses **Prepare first lot** and **Confirm and post receipt** for six plates. After the confirmation reply is dropped, a fresh sign-in recovers the original lot by line. **Prepare a distinct next lot** acknowledges that original receipt and creates a new six-piece lot. The final result is 20 held, 0 open, without rewriting the historical plan. The walkthrough denies a thirteenth plate and receives the other four purchased lines through the same controls. Ordinary `demo-start.sh` does not enable the proof build or receiver account. The hosted check does not exercise a deployed Procurement receipt projection.
 
 ### Check application readiness
 
@@ -103,7 +107,7 @@ If the preview realm seed changes, use `sh scripts/demo-reset.sh --discard-previ
 ## Remaining acceptance gates
 
 - Permission-aware workflows across all contexts and editable tenant, organization, warehouse and role administration; extend isolation and user lifecycle coverage beyond the scoped planning view.
-- Post [partial receipts](../rfc/preview-purchase-issuance.md#inventory-owns-receipt-and-allocation-proposed) against issued purchase lines under distinct receiving authority, then allocate to the waiting plan and reconcile received/open quantities. The draft itself buys nothing.
+- Wire the [scoped runtime receipt projection](../rfc/preview-purchase-issuance.md#procurement-observes-committed-receipts) and reconcile received/open quantities. Receipt and recovery controls passed only in the isolated synthetic build, not the default preview.
 - Durable production orders/material consumption, deliveries and stored PDF, process timeline, and business recovery evidence.
 - A [reviewed runtime inventory and redacted log boundary](https://github.com/erp4us-org/erp4us/issues/122#issuecomment-7236971940). Do not grant runtime access to any UI, gateway or business container.
 - Generate the ten-unit quantitative evidence and full browser test on a clean launch before a final maintainer review or publishing any claims.
