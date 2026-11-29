@@ -11,66 +11,125 @@ const shortages = [
 ] as const;
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const panel = (page: Page) => page.getByRole('region', { name: 'Local purchase receiving', exact: true });
+const panel = (page: Page) =>
+  page.getByRole('region', { name: 'Local purchase receiving', exact: true });
 
 async function withReceiver<T>(
-  browser: Browser, login: Login, orderId: string, run: (page: Page) => Promise<T>,
+  browser: Browser,
+  login: Login,
+  orderId: string,
+  run: (page: Page) => Promise<T>,
 ): Promise<T> {
-  const context = await browser.newContext({ baseURL: 'http://127.0.0.1:4200', ignoreHTTPSErrors: true });
+  const context = await browser.newContext({
+    baseURL: 'http://127.0.0.1:4200',
+    ignoreHTTPSErrors: true,
+  });
   try {
     const page = await context.newPage();
     await login(page, 'purchase-receiver');
     await page.getByRole('link', { name: 'Sales orders' }).click();
-    await page.getByRole('row').filter({ hasText: orderId }).getByRole('link', { name: 'Check reservation' }).click();
-    await expect(page.getByRole('heading', { name: 'Issued purchase orders' })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Review purchase issuance' })).toHaveCount(0);
-    await panel(page).getByRole('button', { name: 'Find issued purchase lines' }).click();
+    await page
+      .getByRole('row')
+      .filter({ hasText: orderId })
+      .getByRole('link', { name: 'Check reservation' })
+      .click();
+    await expect(
+      page.getByRole('heading', { name: 'Issued purchase orders' }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole('button', { name: 'Review purchase issuance' }),
+    ).toHaveCount(0);
+    await panel(page)
+      .getByRole('button', { name: 'Find issued purchase lines' })
+      .click();
     return await run(page);
   } finally {
     await context.close();
   }
 }
 
-async function selectLine(page: Page, sku: typeof shortages[number]['sku'], expectedStatus: number) {
-  const choice = panel(page).getByLabel('Issued purchase line', { exact: true });
-  const option = choice.getByRole('option', { name: new RegExp(`\\b${sku}\\b`) });
+async function selectLine(
+  page: Page,
+  sku: (typeof shortages)[number]['sku'],
+  expectedStatus: number,
+) {
+  const choice = panel(page).getByLabel('Issued purchase line', {
+    exact: true,
+  });
+  const option = choice.getByRole('option', {
+    name: new RegExp(`\\b${sku}\\b`),
+  });
   await expect(option).toHaveCount(1);
   const value = await option.getAttribute('value');
-  if (!value) throw new Error('The receiving control did not offer the issued line');
-  const reopened = page.waitForResponse(response => response.request().method() === 'GET'
-    && response.url().endsWith('/receipts/intent'));
+  if (!value)
+    throw new Error('The receiving control did not offer the issued line');
+  const reopened = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'GET' &&
+      response.url().endsWith('/receipts/intent'),
+  );
   await choice.selectOption(value);
   const response = await reopened;
   expect(response.status()).toBe(expectedStatus);
   return response;
 }
 
-async function prepare(page: Page, pieces: number, acknowledged: string | null) {
+async function prepare(
+  page: Page,
+  pieces: number,
+  acknowledged: string | null,
+) {
   const region = panel(page);
   await region.getByLabel('Physical pieces received (EA)').fill(String(pieces));
-  const prepared = page.waitForResponse(response => response.request().method() === 'POST'
-    && response.url().endsWith('/receipts/intent'));
-  await region.getByRole('button', {
-    name: acknowledged ? 'Prepare a distinct next lot' : 'Prepare first lot',
-  }).click();
+  const prepared = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'POST' &&
+      response.url().endsWith('/receipts/intent'),
+  );
+  await region
+    .getByRole('button', {
+      name: acknowledged ? 'Prepare a distinct next lot' : 'Prepare first lot',
+    })
+    .click();
   const response = await prepared;
   expect(response.status()).toBe(201);
   expect(response.request().postDataJSON()).toEqual({
-    pieces: String(pieces), acknowledged_receipt_id: acknowledged,
+    pieces: String(pieces),
+    acknowledged_receipt_id: acknowledged,
   });
-  const intent: { state: string; receipt_id: string; pieces: string } = await response.json();
-  expect(intent).toEqual({ state: 'prepared', receipt_id: expect.stringMatching(uuid), pieces: String(pieces) });
+  const intent: { state: string; receipt_id: string; pieces: string } =
+    await response.json();
+  expect(intent).toEqual({
+    state: 'prepared',
+    receipt_id: expect.stringMatching(uuid),
+    pieces: String(pieces),
+  });
   const path = new URL(response.url()).pathname.replace(/\/intent$/, '');
   return { ...intent, path };
 }
 
-async function confirm(page: Page, intent: Awaited<ReturnType<typeof prepare>>, sequence: number, held: number, open: number, allocated: number) {
-  const posted = page.waitForResponse(response => response.request().method() === 'POST'
-    && response.url().endsWith(intent.path));
-  await panel(page).getByRole('button', { name: 'Confirm and post receipt' }).click();
+async function confirm(
+  page: Page,
+  intent: Awaited<ReturnType<typeof prepare>>,
+  sequence: number,
+  held: number,
+  open: number,
+  allocated: number,
+) {
+  const posted = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'POST' &&
+      response.url().endsWith(intent.path),
+  );
+  await panel(page)
+    .getByRole('button', { name: 'Confirm and post receipt' })
+    .click();
   const response = await posted;
   expect(response.status()).toBe(201);
-  expect(response.request().postDataJSON()).toEqual({ receipt_id: intent.receipt_id, pieces: intent.pieces });
+  expect(response.request().postDataJSON()).toEqual({
+    receipt_id: intent.receipt_id,
+    pieces: intent.pieces,
+  });
   expect(await response.json()).toMatchObject({
     receipt_id: intent.receipt_id,
     pieces: intent.pieces,
@@ -82,44 +141,66 @@ async function confirm(page: Page, intent: Awaited<ReturnType<typeof prepare>>, 
       plan_remaining_shortage_pieces: String(open),
     },
   });
-  await expect(panel(page).getByRole('region', { name: 'Original receipt snapshot' })).toContainText(intent.receipt_id);
+  await expect(
+    panel(page).getByRole('region', { name: 'Original receipt snapshot' }),
+  ).toContainText(intent.receipt_id);
 }
 
 /** All writes come from the receiving controls; the route only simulates losing a committed reply. */
-export async function verifyReceiptBrowser(browser: Browser, login: Login, orderId: string) {
-  const first = await withReceiver(browser, login, orderId, async page => {
+export async function verifyReceiptBrowser(
+  browser: Browser,
+  login: Login,
+  orderId: string,
+) {
+  const first = await withReceiver(browser, login, orderId, async (page) => {
     await selectLine(page, 'NM-ENDPLATE', 404);
     const intent = await prepare(page, 6, null);
     let ownerStatus: number | undefined;
-    await page.route(`**${intent.path}`, async route => {
+    await page.route(`**${intent.path}`, async (route) => {
       if (route.request().method() !== 'POST') return route.continue();
       try {
-        const delivered = await route.fetch({ maxRedirects: 0, timeout: 15000 });
+        const delivered = await route.fetch({
+          maxRedirects: 0,
+          timeout: 15000,
+        });
         ownerStatus = delivered.status();
       } finally {
         await route.abort('connectionreset');
       }
     });
     const failed = page.waitForEvent('requestfailed', {
-      predicate: request => request.method() === 'POST' && request.url().endsWith(intent.path),
+      predicate: (request) =>
+        request.method() === 'POST' && request.url().endsWith(intent.path),
     });
-    await panel(page).getByRole('button', { name: 'Confirm and post receipt' }).click();
+    await panel(page)
+      .getByRole('button', { name: 'Confirm and post receipt' })
+      .click();
     await failed;
     expect(ownerStatus).toBe(201);
-    await expect(panel(page).getByRole('region', { name: 'Original receipt snapshot' })).toHaveCount(0);
+    await expect(
+      panel(page).getByRole('region', { name: 'Original receipt snapshot' }),
+    ).toHaveCount(0);
     return intent;
   });
 
   // A new browser context must not need the old tab, local storage, or a receipt ID as input.
-  await withReceiver(browser, login, orderId, async page => {
+  await withReceiver(browser, login, orderId, async (page) => {
     const reopened = await selectLine(page, 'NM-ENDPLATE', 200);
     expect(await reopened.json()).toMatchObject({
       state: 'confirmed',
-      receipt: { receipt_id: first.receipt_id, pieces: '6', allocation_after: {
-        through_receipt_sequence: 1, plan_held_pieces: '14', line_open_pieces: '6',
-      }},
+      receipt: {
+        receipt_id: first.receipt_id,
+        pieces: '6',
+        allocation_after: {
+          through_receipt_sequence: 1,
+          plan_held_pieces: '14',
+          line_open_pieces: '6',
+        },
+      },
     });
-    const original = panel(page).getByRole('region', { name: 'Original receipt snapshot' });
+    const original = panel(page).getByRole('region', {
+      name: 'Original receipt snapshot',
+    });
     await expect(original).toContainText(first.receipt_id);
     await expect(original).toContainText('14 EA');
     await expect(original).toContainText('6 EA');
@@ -128,13 +209,22 @@ export async function verifyReceiptBrowser(browser: Browser, login: Login, order
     await confirm(page, second, 2, 20, 0, 12);
 
     await panel(page).getByLabel('Physical pieces received (EA)').fill('1');
-    const extra = page.waitForResponse(response => response.request().method() === 'POST'
-      && response.url().endsWith(`${second.path}/intent`));
-    await panel(page).getByRole('button', { name: 'Prepare a distinct next lot' }).click();
+    const extra = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'POST' &&
+        response.url().endsWith(`${second.path}/intent`),
+    );
+    await panel(page)
+      .getByRole('button', { name: 'Prepare a distinct next lot' })
+      .click();
     const denied = await extra;
     expect(denied.status()).toBe(409);
     expect(await denied.json()).toEqual({ code: 'over_receipt' });
-    await expect(panel(page).getByText('That quantity exceeds what is still open on the purchase line.')).toBeVisible();
+    await expect(
+      panel(page).getByText(
+        'That quantity exceeds what is still open on the purchase line.',
+      ),
+    ).toBeVisible();
     await expect(original).toContainText(second.receipt_id);
 
     for (const { sku, buy, needed } of shortages.slice(1)) {
@@ -143,7 +233,9 @@ export async function verifyReceiptBrowser(browser: Browser, login: Login, order
     }
     const plan = page.getByRole('table', { name: 'Material requirements' });
     for (const { sku, buy } of shortages) {
-      await expect(plan.getByRole('row').filter({ hasText: sku }).getByRole('cell').last()).toHaveText(`${buy} EA`);
+      await expect(
+        plan.getByRole('row').filter({ hasText: sku }).getByRole('cell').last(),
+      ).toHaveText(`${buy} EA`);
     }
   });
 }

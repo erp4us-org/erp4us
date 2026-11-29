@@ -9,7 +9,9 @@ import { Feedback, PageHeading } from './ui';
   template: `
     <erp-page-heading [title]="t()('signIn')" />
     <erp-feedback [message]="failed() ? t()('signInFailed') : t()('busy')" />
-    @if (failed()) { <a routerLink="/local-access">{{ t()('access') }}</a> }
+    @if (failed()) {
+      <a routerLink="/local-access">{{ t()('access') }}</a>
+    }
   `,
 })
 export class SignInCallback {
@@ -22,7 +24,7 @@ export class SignInCallback {
     const params = new URLSearchParams(location.search);
     // Remove the authorization code from the visible URL before networking.
     history.replaceState(history.state, '', '/auth/callback');
-    void this.identity.complete(params).then(ok => {
+    void this.identity.complete(params).then((ok) => {
       if (ok) void this.router.navigateByUrl('/', { replaceUrl: true });
       else this.failed.set(true);
     });

@@ -1,8 +1,12 @@
-export async function readBoundedJson(response: Response, limit: number): Promise<unknown> {
+export async function readBoundedJson(
+  response: Response,
+  limit: number,
+): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('Empty JSON response');
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  let size = 0, text = '';
+  let size = 0,
+    text = '';
   try {
     while (true) {
       const { done, value } = await reader.read();

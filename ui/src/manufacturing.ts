@@ -8,29 +8,77 @@ import type { Message } from './messages';
 import { Preferences } from './preferences';
 import { Feedback, PageHeading } from './ui';
 
-interface Product { sku: string; name: string; revision: string }
-interface Node { sku: string; name: string; pieces: string; revision: string | null; children: Node[] }
-interface Material { sku: string; name: string; pieces: string; unit: string }
-interface Plan { tree: Node[]; materials: Material[]; sku: string; revision: string; pieces: string }
+interface Product {
+  sku: string;
+  name: string;
+  revision: string;
+}
+interface Node {
+  sku: string;
+  name: string;
+  pieces: string;
+  revision: string | null;
+  children: Node[];
+}
+interface Material {
+  sku: string;
+  name: string;
+  pieces: string;
+  unit: string;
+}
+interface Plan {
+  tree: Node[];
+  materials: Material[];
+  sku: string;
+  revision: string;
+  pieces: string;
+}
 
 @Component({
-  imports: [FormsModule, NgTemplateOutlet, RouterLink, LucideCalculator, Feedback, PageHeading],
+  imports: [
+    FormsModule,
+    NgTemplateOutlet,
+    RouterLink,
+    LucideCalculator,
+    Feedback,
+    PageHeading,
+  ],
   template: `
-    <erp-page-heading [title]="t()('manufacturing')" [description]="t()('manufacturingIntro')" />
+    <erp-page-heading
+      [title]="t()('manufacturing')"
+      [description]="t()('manufacturingIntro')"
+    />
     @if (!api.canPlan()) {
-      <p>{{ t()('noPlanningGrant') }}</p><a routerLink="/local-access">{{ t()('access') }}</a>
+      <p>{{ t()('noPlanningGrant') }}</p>
+      <a routerLink="/local-access">{{ t()('access') }}</a>
     } @else {
       @if (products().length) {
         <form class="card form-width" (ngSubmit)="calculate()">
           <label for="planning-product">{{ t()('planningProduct') }}</label>
-          <select id="planning-product" name="product" [(ngModel)]="productIndex">
-            @for (item of products(); track $index) { <option [ngValue]="$index">{{ item.sku }} · {{ item.name }} ({{ item.revision }})</option> }
+          <select
+            id="planning-product"
+            name="product"
+            [(ngModel)]="productIndex"
+          >
+            @for (item of products(); track $index) {
+              <option [ngValue]="$index">
+                {{ item.sku }} · {{ item.name }} ({{ item.revision }})
+              </option>
+            }
           </select>
           <label for="planning-pieces">{{ t()('planningPieces') }}</label>
-          <input id="planning-pieces" name="pieces" inputmode="numeric" autocomplete="off" [(ngModel)]="pieces" required>
+          <input
+            id="planning-pieces"
+            name="pieces"
+            inputmode="numeric"
+            autocomplete="off"
+            [(ngModel)]="pieces"
+            required
+          />
           <div class="actions">
             <button type="submit" class="primary" [disabled]="pending()">
-              <svg lucideCalculator aria-hidden="true"></svg>{{ t()('calculatePlan') }}
+              <svg lucideCalculator aria-hidden="true"></svg
+              >{{ t()('calculatePlan') }}
             </button>
           </div>
         </form>
@@ -38,26 +86,51 @@ interface Plan { tree: Node[]; materials: Material[]; sku: string; revision: str
       <erp-feedback [message]="t()(message())" />
       @if (result(); as plan) {
         <section class="card">
-          <h2>{{ t()('structure') }}: {{ plan.sku }} · {{ plan.revision }} × {{ plan.pieces }}</h2>
+          <h2>
+            {{ t()('structure') }}: {{ plan.sku }} · {{ plan.revision }} ×
+            {{ plan.pieces }}
+          </h2>
           <ng-template #tree let-nodes>
             <ul>
               @for (node of nodes; track $index) {
-                <li>{{ node.pieces }} × {{ node.sku }} · {{ node.name }}
-                  @if (node.revision) { ({{ node.revision }}) }
-                  @if (node.children.length) { <ng-container *ngTemplateOutlet="tree; context: { $implicit: node.children }" /> }
+                <li>
+                  {{ node.pieces }} × {{ node.sku }} · {{ node.name }}
+                  @if (node.revision) {
+                    ({{ node.revision }})
+                  }
+                  @if (node.children.length) {
+                    <ng-container
+                      *ngTemplateOutlet="
+                        tree;
+                        context: { $implicit: node.children }
+                      "
+                    />
+                  }
                 </li>
               }
             </ul>
           </ng-template>
-          <ng-container *ngTemplateOutlet="tree; context: { $implicit: plan.tree }" />
+          <ng-container
+            *ngTemplateOutlet="tree; context: { $implicit: plan.tree }"
+          />
         </section>
         <section class="card planning-table">
           <h2>{{ t()('grossMaterials') }}</h2>
           <table>
-            <thead><tr><th scope="col">{{ t()('sku') }}</th><th scope="col">{{ t()('name') }}</th><th scope="col">{{ t()('planningPieces') }}</th></tr></thead>
+            <thead>
+              <tr>
+                <th scope="col">{{ t()('sku') }}</th>
+                <th scope="col">{{ t()('name') }}</th>
+                <th scope="col">{{ t()('planningPieces') }}</th>
+              </tr>
+            </thead>
             <tbody>
               @for (material of plan.materials; track material.sku) {
-                <tr><th scope="row">{{ material.sku }}</th><td>{{ material.name }}</td><td>{{ material.pieces }} {{ material.unit }}</td></tr>
+                <tr>
+                  <th scope="row">{{ material.sku }}</th>
+                  <td>{{ material.name }}</td>
+                  <td>{{ material.pieces }} {{ material.unit }}</td>
+                </tr>
               }
             </tbody>
           </table>
@@ -65,8 +138,22 @@ interface Plan { tree: Node[]; materials: Material[]; sku: string; revision: str
       }
     }
   `,
-  styles: [`.planning-table { overflow: auto; } table { width: 100%; border-collapse: collapse; }
-    th, td { padding: .35rem .6rem; text-align: left; }`],
+  styles: [
+    `
+      .planning-table {
+        overflow: auto;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      th,
+      td {
+        padding: 0.35rem 0.6rem;
+        text-align: left;
+      }
+    `,
+  ],
 })
 export class Manufacturing {
   readonly t = inject(Preferences).t;
@@ -80,7 +167,7 @@ export class Manufacturing {
   private calculation?: AbortController;
 
   constructor() {
-    effect(onCleanup => {
+    effect((onCleanup) => {
       const allowed = this.api.canPlan();
       const headers = this.api.requestHeaders();
       this.calculation?.abort();
@@ -89,7 +176,10 @@ export class Manufacturing {
       this.products.set([]);
       if (!allowed) return;
       const active = new AbortController();
-      onCleanup(() => { active.abort(); this.calculation?.abort(); });
+      onCleanup(() => {
+        active.abort();
+        this.calculation?.abort();
+      });
       this.message.set('busy');
       void this.load(headers, active.signal);
     });
@@ -98,14 +188,25 @@ export class Manufacturing {
   private async load(headers: Record<string, string>, signal: AbortSignal) {
     try {
       const response = await fetch('/v1/manufacturing/products', {
-        headers, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]), cache: 'no-store', redirect: 'error',
+        headers,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        cache: 'no-store',
+        redirect: 'error',
       });
       const products: Product[] = response.ok ? await response.json() : [];
       if (signal.aborted) return;
       this.productIndex = 0;
       this.products.set(products);
-      this.message.set(products.length ? 'planningReady' : response.status === 404 ? 'planningEmpty' : 'unavailable');
-    } catch { if (!signal.aborted) this.message.set('unavailable'); }
+      this.message.set(
+        products.length
+          ? 'planningReady'
+          : response.status === 404
+            ? 'planningEmpty'
+            : 'unavailable',
+      );
+    } catch {
+      if (!signal.aborted) this.message.set('unavailable');
+    }
   }
 
   async calculate() {
@@ -122,15 +223,28 @@ export class Manufacturing {
     this.message.set('busy');
     try {
       const response = await fetch('/v1/manufacturing/requirements:preview', {
-        method: 'POST', headers: { ...this.api.requestHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sku: product.sku, revision: product.revision, pieces: this.pieces }),
-        signal: AbortSignal.any([active.signal, AbortSignal.timeout(5000)]), cache: 'no-store', redirect: 'error',
+        method: 'POST',
+        headers: {
+          ...this.api.requestHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          sku: product.sku,
+          revision: product.revision,
+          pieces: this.pieces,
+        }),
+        signal: AbortSignal.any([active.signal, AbortSignal.timeout(5000)]),
+        cache: 'no-store',
+        redirect: 'error',
       });
       const plan: Plan | null = response.ok ? await response.json() : null;
       if (active.signal.aborted) return;
       this.result.set(plan);
       this.message.set(plan ? 'planCalculated' : 'unavailable');
-    } catch { if (!active.signal.aborted) this.message.set('unavailable'); }
-    finally { if (!active.signal.aborted) this.pending.set(false); }
+    } catch {
+      if (!active.signal.aborted) this.message.set('unavailable');
+    } finally {
+      if (!active.signal.aborted) this.pending.set(false);
+    }
   }
 }
