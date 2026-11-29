@@ -121,6 +121,78 @@ def check_production_release_api(manufacturing):
     assert not conflict.is_valid({"code": "inputs_blocked", "release": instructions})
 
 
+def check_production_completion_contracts(manufacturing):
+    path = ("/v1/manufacturing/orders/{order_id}/lines/{line_id}/production-runs"
+            "/{sku}/{revision}/completion")
+    resource = manufacturing["paths"][path]
+    assert set(resource) == {"parameters", "get", "post"}
+    assert resource["parameters"] == manufacturing["paths"][path.replace("/completion", "/release")]["parameters"]
+    for verb in ("get", "post"):
+        operation = resource[verb]
+        assert operation["x-contract-status"] == "proposed" and "security" not in operation
+        assert {"200", "400", "401", "403", "404", "503"} <= operation["responses"].keys()
+        assert operation["responses"]["200"]["$ref"] == "#/components/responses/RunCompletion"
+    assert "requestBody" not in resource["get"]
+    assert resource["post"]["responses"]["202"]["$ref"] == "#/components/responses/RunCompletion"
+    assert "413" in resource["post"]["responses"]
+    headers = manufacturing["components"]["responses"]["RunCompletion"]["headers"]
+    assert headers["Cache-Control"]["schema"]["const"] == "no-store"
+
+    release = load(ROOT / "examples/manufacturing/novamotion-frame-release-v1.json")["release"]
+    sample = load(ROOT / "examples/nats/manufacturing-production-run-completion-recorded-v1.json")
+    event, headers = sample["envelope"], sample["headers"]
+    payload = event["payload"]
+    wire = validator("nats-manufacturing-production-run-completion-recorded-v1.json")
+    wire.validate(event)
+    assert sample["subject"] == event["messageType"] == (
+        f"v1.business.{event['tenantId']}.manufacturing.event.production-run.completion-recorded.v1"
+    )
+    for field, header in (("protocolVersion", "Protocol-Version"), ("schemaVersion", "Schema-Version"),
+                          ("serviceVersion", "Service-Version"), ("messageId", "Message-Id"),
+                          ("correlationId", "Correlation-Id"), ("sourceService", "Source"),
+                          ("tenantId", "Tenant-Id"), ("organizationId", "Organization-Id")):
+        assert headers[f"Erp4us-{header}"] == event[field]
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Nats-Msg-Id"] == event["messageId"] == event["correlationId"]
+    assert len({event["messageId"], payload["completionId"], payload["runId"]}) == 3
+    assert "Erp4us-Causation-Id" not in headers
+    assert len(json.dumps(event).encode()) <= 7 * 1024
+    for wire_field, release_field in (("runId", "run_id"), ("orderId", "order_id"), ("lineId", "line_id"),
+                                      ("planId", "plan_id"), ("outputPieces", "output_pieces"),
+                                      *((key, key) for key in ("sku", "revision", "unit", "inputs"))):
+        assert payload[wire_field] == release[release_field]
+
+    request = api_validator(manufacturing, "RecordProductionRunCompletion")
+    reply = api_validator(manufacturing, "RecordedProductionRunCompletion")
+    command = {
+        "command_id": str(uuid4()),
+        **{key: release[key] for key in ("run_id", "unit", "output_pieces", "inputs")},
+    }
+    accepted = {**release, "state": "completion_recorded", "completion_id": payload["completionId"],
+                "recorded_at": event["timestamp"]}
+    del accepted["released_at"]
+    request.validate(command)
+    reply.validate(accepted)
+    request.validate({**command, "output_pieces": "0"})  # A measured variance, not malformed.
+    assert not reply.is_valid({**accepted, "output_pieces": "0"})
+    for change in ({"warehouse_id": release["plan_id"]}, {"stock_posted": True}, {"actor_id": str(uuid4())},
+                   {"unit": "KG"}, {"inputs": []}, {"output_pieces": "10.0"}, {"output_pieces": 10}):
+        assert not request.is_valid({**command, **change})
+        assert not reply.is_valid({**accepted, **change})
+    assert not reply.is_valid({**accepted, "state": "stock_posted"})
+    conflict = api_validator(manufacturing, "RunCompletionConflict")
+    conflict.validate({"code": "quantity_variance"})
+    assert not conflict.is_valid({"code": "quantity_variance", "result": accepted})
+    for change in ({"sourceService": "erp4us.inventory"}, {"schemaVersion": "1.1.0"},
+                   {"protocolVersion": "1.0.1"}, {"causationId": str(uuid4())}):
+        assert not wire.is_valid({**event, **change})
+    for key in ("tenantId", "organizationId", "actor"):
+        assert not wire.is_valid({field: value for field, value in event.items() if field != key})
+    for change in ({"outputPieces": "0"}, {"unit": "KG"}, {"inputs": []},
+                   {"warehouseId": str(uuid4())}, {"stockPosted": True}):
+        assert not wire.is_valid({**event, "payload": {**payload, **change}})
+
+
 def check_receipt_intent_api(inventory, first_posted, second_posted):
     # Check protocol shapes only; actor binding, duplicate header rejection, atomicity and
     # recovery across sign-in require runtime evidence before activation.
@@ -357,7 +429,9 @@ assert not budget_wire.is_valid({key: value for key, value in budget_policy.item
 procurement_api = yaml.safe_load((ROOT / "openapi/procurement-v1.yaml").read_text())
 inventory_api = yaml.safe_load((ROOT / "openapi/inventory-v1.yaml").read_text())
 check_execution_readiness_api(inventory_api)
-check_production_release_api(yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text()))
+manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
+check_production_release_api(manufacturing_api)
+check_production_completion_contracts(manufacturing_api)
 check_receipt_contracts(procurement_api, inventory_api)
 draft_terms = api_validator(procurement_api, "SavePurchaseTerms")
 terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
