@@ -38,6 +38,40 @@ def api_validator(api, schema):
     }, format_checker=FormatChecker())
 
 
+def check_execution_readiness_api(inventory):
+    # This validates the proposed contract, not any configured grant or route.
+    path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"
+            "/execution-readiness/{sku}/{revision}")
+    assert set(inventory["paths"][path]) == {"get"}
+    operation = inventory["paths"][path]["get"]
+    assert operation["x-contract-status"] == "proposed"
+    assert inventory["security"] == [{"AccessToken": []}]
+    assert not {"security", "requestBody"} & operation.keys()
+    assert set(operation["responses"]) == {"200", "400", "401", "403", "404", "409", "503"}
+    assert operation["responses"]["200"]["headers"]["Cache-Control"]["schema"]["const"] == "no-store"
+    assert {(p["in"], p["name"]) for p in operation["parameters"]} == {
+        ("header", "X-Erp4us-Tenant"), ("header", "X-Erp4us-Organization"),
+        ("path", "order_id"), ("path", "line_id"), ("path", "sku"), ("path", "revision"),
+    }
+
+    readiness = api_validator(inventory, "ExecutionReadiness")
+    blocked = load(ROOT / "examples/inventory/novamotion-frame-readiness-v1.json")
+    readiness.validate(blocked)
+    ready = {**blocked, "state": "ready", "inputs": [
+        {**row, "held_pieces": row["required_pieces"], "missing_pieces": "0"}
+        for row in blocked["inputs"]
+    ]}
+    readiness.validate(ready)
+    assert not readiness.is_valid({**blocked, "state": "ready"})
+    assert not readiness.is_valid({**ready, "state": "blocked"})
+    for change in ({"state": "unknown"}, {"inputs": []}, {"unit": "KG"},
+                   {"warehouse_id": blocked["plan_id"]}, {"release_granted": True}):
+        assert not readiness.is_valid({**blocked, **change})
+    for quantity in (14, "-1", "014", "14.0", "14\n", "1000001"):
+        invalid = {**blocked["inputs"][0], "held_pieces": quantity}
+        assert not readiness.is_valid({**blocked, "inputs": [invalid]})
+
+
 def check_receipt_intent_api(inventory, first_posted, second_posted):
     # Check protocol shapes only; actor binding, duplicate header rejection, atomicity and
     # recovery across sign-in require runtime evidence before activation.
@@ -273,6 +307,7 @@ assert not budget_wire.is_valid({key: value for key, value in budget_policy.item
                                  if key != "require_distinct_approvers"})
 procurement_api = yaml.safe_load((ROOT / "openapi/procurement-v1.yaml").read_text())
 inventory_api = yaml.safe_load((ROOT / "openapi/inventory-v1.yaml").read_text())
+check_execution_readiness_api(inventory_api)
 check_receipt_contracts(procurement_api, inventory_api)
 draft_terms = api_validator(procurement_api, "SavePurchaseTerms")
 terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [

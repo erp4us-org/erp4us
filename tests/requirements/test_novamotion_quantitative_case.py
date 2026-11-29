@@ -104,6 +104,19 @@ class NovaMotionQuantitativeCase(unittest.TestCase):
         self.assertEqual(case.held[PLATE], 8)
         case.receive("first-plate-lot", PLATE, 6)
         self.assertEqual((case.held[PLATE], case.open[PLATE]), (14, 6))
+        snapshot = fixture("contracts/examples/inventory/novamotion-frame-readiness-v1.json")
+        self.assertEqual(item(snapshot), FRAME)
+        self.assertEqual(snapshot["output_pieces"], str(ORDER_PIECES))
+        self.assertEqual(snapshot["state"], "blocked")
+        netted = fixture("contracts/examples/nats/inventory-material-plan-netted-v1.json")["payload"]
+        self.assertEqual((snapshot["plan_id"], snapshot["order_id"], snapshot["line_id"]),
+                         (netted["planId"], netted["orderId"], netted["lineId"]))
+        self.assertEqual({item(row): int(row["required_pieces"]) for row in snapshot["inputs"]},
+                         case.inputs(FRAME))
+        for row in snapshot["inputs"]:
+            held = case.held[item(row)]
+            self.assertEqual(row["held_pieces"], str(held))
+            self.assertEqual(row["missing_pieces"], str(case.inputs(FRAME)[item(row)] - held))
         case.receive("first-plate-lot", PLATE, 6)
         with self.assertRaisesRegex(ValueError, "changed receipt"):
             case.receive("first-plate-lot", PLATE, 5)

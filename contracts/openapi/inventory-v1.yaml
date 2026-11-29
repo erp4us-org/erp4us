@@ -84,6 +84,44 @@ paths:
         '409': { description: 'No demand remains to plan, the reservation changed, or the pinned structure is unavailable for planning' }
         '413': { description: No request body is accepted and its size exceeded the bounded request limit }
         '503': { description: 'Inventory or Manufacturing unavailable, or configured component stock could not be verified' }
+  /v1/inventory/reservations/{order_id}/{line_id}/material-plan/execution-readiness/{sku}/{revision}:
+    get:
+      operationId: getPreviewRunStockReadiness
+      x-contract-status: proposed
+      description: >
+        Read-only synthetic NovaMotion stock evidence; not a release decision, stock write or promise of availability.
+        Requires inventory.material-plan.read and the proposed inventory.production-readiness.read in the verified
+        tenant and organization before lookup. Resolve exactly one pending make row and its direct inputs from
+        the Inventory-owned frozen structure for the selected Sales line, never the current catalog. Scope and
+        warehouse are determined by the owner. Read all eligible holds from one consistent Inventory snapshot.
+        Count physical holds for this run only, including a subassembly only if held for this parent; do not count
+        free stock, a purchase order, an unconfirmed receipt, or a completed child without its allocation.
+        Return 503 rather than guessing zero where a required hold or structure cannot be verified.
+        Supports only the bounded preview with one run per pinned assembly and unambiguous input ownership.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: path, name: order_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: path, name: line_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ExecutionSku' } }
+        - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/ExecutionRevision' } }
+      responses:
+        '200':
+          description: >
+            One observed snapshot with one entry per direct input, sorted by SKU and revision. Its state is ready
+            iff every held quantity equals its requirement; otherwise at least one input is blocked. No quantities
+            from the historical material plan are rewritten. Consumers must not use the snapshot as a write precondition.
+          headers:
+            Cache-Control: { required: true, schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExecutionReadiness' }
+        '400': { description: Malformed scope or selector }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing required scope or operation grant }
+        '404': { description: No matching scoped material plan or pinned make row }
+        '409': { description: Run already posted or known plan shape is ineligible for the preview }
+        '503': { description: Inventory cannot verify a consistent frozen structure and current scoped holds }
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff:
     parameters:
       - in: header
@@ -372,6 +410,64 @@ components:
       format: uuid
       pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\s\S])'
       not: { const: '00000000-0000-0000-0000-000000000000' }
+    ExecutionSku: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+    ExecutionRevision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
+    ExecutionPieces: { type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
+    ExecutionBalance: { type: string, pattern: '^(?:0|[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
+    ExecutionInput:
+      type: object
+      additionalProperties: false
+      required: [sku, revision, required_pieces, held_pieces, missing_pieces]
+      properties:
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision:
+          description: Explicit null for a leaf material; a pinned revision for a subassembly.
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/ExecutionRevision' }
+        required_pieces: { $ref: '#/components/schemas/ExecutionPieces' }
+        held_pieces: { $ref: '#/components/schemas/ExecutionBalance' }
+        missing_pieces:
+          description: Exact required minus held quantity for the selected run, never negative.
+          $ref: '#/components/schemas/ExecutionBalance'
+    ExecutionReadiness:
+      type: object
+      additionalProperties: false
+      required: [order_id, line_id, plan_id, sku, revision, output_pieces, unit, observed_at, state, inputs]
+      properties:
+        order_id: { $ref: '#/components/schemas/CanonicalId' }
+        line_id: { $ref: '#/components/schemas/CanonicalId' }
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/ExecutionRevision' }
+        output_pieces: { $ref: '#/components/schemas/ExecutionPieces' }
+        unit: { const: EA }
+        observed_at: { type: string, format: date-time }
+        state: { enum: [ready, blocked] }
+        inputs:
+          type: array
+          minItems: 1
+          maxItems: 32
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/ExecutionInput' }
+      allOf:
+        - if:
+            properties:
+              state: { const: ready }
+          then:
+            properties:
+              inputs:
+                items:
+                  properties:
+                    missing_pieces: { const: '0' }
+          else:
+            properties:
+              inputs:
+                contains:
+                  type: object
+                  required: [missing_pieces]
+                  properties:
+                    missing_pieces: { $ref: '#/components/schemas/ExecutionPieces' }
     ReceiptPieces: { type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
     PreparePurchaseReceiptIntent:
       type: object
