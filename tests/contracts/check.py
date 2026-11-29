@@ -225,8 +225,11 @@ def check_material_allocation_proposal():
     validate_url(path.as_uri())
     proposal = yaml.safe_load(path.read_text())
     assert proposal["x-contract-status"] == "proposed"
-    route, = proposal["paths"].values()
-    assert set(route) == {"get"}
+    allocation_path = "/v1/inventory/reservations/{order_id}/{line_id}/material-allocation"
+    paths = proposal["paths"]
+    assert set(paths) == {allocation_path, f"{allocation_path}/materials/{{sku}}/paths"}
+    assert all(set(route) == {"get"} for route in paths.values())
+    route = paths[allocation_path]
     responses = route["get"]["responses"]
     media = responses["200"]["content"]["application/json"]
     success = Draft202012Validator(
@@ -256,6 +259,33 @@ def check_material_allocation_proposal():
     unavailable = Draft202012Validator(responses["409"]["content"]["application/json"]["schema"])
     unavailable.validate({"code": "material_allocation_not_established"})
     assert not unavailable.is_valid({"code": "material_allocation_not_established", "materials": []})
+
+    drilldown = paths[f"{allocation_path}/materials/{{sku}}/paths"]["get"]
+    revision, = [p for p in drilldown["parameters"] if p["in"] == "query"]
+    assert revision["required"] and revision["name"] == "allocation_revision"
+    responses = drilldown["responses"]
+    media = responses["200"]["content"]["application/json"]
+    attribution = Draft202012Validator(
+        {"$ref": media["schema"]["$ref"], "components": proposal["components"]},
+        format_checker=FormatChecker(),
+    )
+    single, shared = (media["examples"][key]["value"] for key in ("single", "shared"))
+    assert single["allocation_revision"] == after["allocation_revision"]
+    assert single["plan_id"] == after["plan_id"]
+    for example in (single, shared):
+        attribution.validate(example)
+        references = {path["reference"] for path in example["paths"]}
+        assert len(references) == len(example["paths"])
+        for path in example["paths"]:
+            *ancestors, leaf = path["segments"]
+            assert all(segment["revision"] is not None for segment in ancestors)
+            assert leaf == {"sku": example["sku"], "revision": None}
+    assert not attribution.is_valid({**single, "attribution": "contributing_paths"})
+    assert not attribution.is_valid({**shared, "attribution": "single_affected_path"})
+    assert not attribution.is_valid({**single, "paths": [{**single["paths"][0], "missing": "6"}]})
+    obsolete = Draft202012Validator(responses["409"]["content"]["application/json"]["schema"])
+    obsolete.validate({"code": "allocation_revision_changed"})
+    assert not obsolete.is_valid({"code": "allocation_revision_changed", "paths": single["paths"]})
 
 
 check_material_allocation_proposal()
