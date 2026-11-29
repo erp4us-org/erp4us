@@ -17,6 +17,8 @@ mod consumer;
 mod material_plan;
 mod netting;
 mod preview;
+#[cfg(test)]
+mod production_wire;
 mod query;
 #[cfg(any(test, feature = "preview-receiving-proof"))]
 mod receipt;
