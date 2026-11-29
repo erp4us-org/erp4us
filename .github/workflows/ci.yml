@@ -265,7 +265,7 @@ jobs:
           npm run test:e2e
       - name: Build the loopback identity image from pinned source
         run: docker compose -f compose.preview-identity.yaml build preview-identity
-      - name: Verify real preview login and the synthetic receipt owners
+      - name: Verify real preview login and receiving through the browser
         env:
           ERP4US_PORT: '8180'
           ERP4US_MANUFACTURING_PORT: '8190'
@@ -281,7 +281,7 @@ jobs:
           ERP4US_PREVIEW_PURCHASE_ISSUANCE: '1'
           ERP4US_PURCHASE_ISSUANCE_E2E: '1'
           ERP4US_PREVIEW_RECEIVING: '1'
-          ERP4US_RECEIVING_OWNER_E2E: '1'
+          ERP4US_RECEIVING_BROWSER_E2E: '1'
         run: |
           python3 scripts/preview-identity.py prepare
           jq -r 'to_entries[].value | "::add-mask::" + .' .erp4us-preview/credentials.json

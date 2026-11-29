@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { verifyReceiptBrowser } from './receipt-browser-walkthrough';
 import { verifyReceiptOwners } from './receipt-owner-probe';
 
 test.use({ ignoreHTTPSErrors: true }); // Only for the locally generated preview certificate.
@@ -74,8 +75,12 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
   test.skip(process.env.ERP4US_REAL_OIDC_E2E !== '1', 'Requires the dedicated Keycloak preview stack');
   const issuance = process.env.ERP4US_PURCHASE_ISSUANCE_E2E === '1';
   const receiptProbe = process.env.ERP4US_RECEIVING_OWNER_E2E === '1';
-  if (receiptProbe && !issuance) throw new Error('Receiving proof needs the issued NovaMotion order');
-  if (process.env.ERP4US_BUDGET_APPROVAL_E2E === '1') test.setTimeout(receiptProbe ? 150000 : issuance ? 100000 : 70000);
+  const receiptBrowser = process.env.ERP4US_RECEIVING_BROWSER_E2E === '1';
+  if ((receiptProbe || receiptBrowser) && !issuance) throw new Error('Receiving proof needs the issued NovaMotion order');
+  if (receiptProbe && receiptBrowser) throw new Error('The two receiving proofs require separate fresh warehouses');
+  if (process.env.ERP4US_BUDGET_APPROVAL_E2E === '1') {
+    test.setTimeout(receiptBrowser ? 210000 : receiptProbe ? 150000 : issuance ? 100000 : 70000);
+  }
   await login(page, 'production');
   await page.getByRole('link', { name: 'Sales orders' }).click();
   await expect(page.getByRole('option', { name: /CUS-ATLAS/ })).toHaveCount(1);
@@ -223,6 +228,10 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
     if (receiptProbe) {
       await test.step('Verify both receipt owners with real OIDC, a lost reply and a new session', () =>
         verifyReceiptOwners(browser, login, batch));
+    }
+    if (receiptBrowser) {
+      await test.step('Receive all issued material through the browser, including recovery after a lost reply', () =>
+        verifyReceiptBrowser(browser, login, id));
     }
   }
 });
