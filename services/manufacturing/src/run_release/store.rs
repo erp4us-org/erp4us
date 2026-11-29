@@ -1,0 +1,297 @@
+//! Test-only Manufacturing persistence proof. The application calls this only
+//! after verifying current Manufacturing grants and the explicit command.
+
+use super::{
+    Instruction, Intent, Item, MAX_INPUTS, MAX_PIECES, Observation, Reject, Release, RunKey,
+    instruct, recover,
+};
+use erp4us_identity::Scope;
+use mongodb::{
+    ClientSession, Collection, Database, IndexModel,
+    bson::{Bson, DateTime, Document, doc},
+    options::{Acknowledgment, CollectionOptions, IndexOptions, WriteConcern},
+};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const RELEASES: &str = "production_run_releases";
+const SCHEMA: i32 = 1;
+const READ_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    Rejected(Reject),
+    Unavailable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Saved {
+    release: Release,
+    released_at: DateTime,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Created(Saved),
+    Replay(Saved),
+}
+
+fn scope_key(run: &RunKey) -> Document {
+    doc! {"tenantId": run.tenant.to_string(), "organizationId": run.organization.to_string()}
+}
+
+fn run_key(run: &RunKey) -> Document {
+    let mut key = scope_key(run);
+    key.extend(doc! {
+        "orderId": run.order.to_string(), "lineId": run.line.to_string(),
+        "sku": &run.assembly.sku, "revision": &run.assembly.revision,
+    });
+    key
+}
+
+fn command_key(intent: &Intent) -> Document {
+    let mut key = scope_key(&intent.run);
+    key.insert("commandId", intent.command.to_string());
+    key
+}
+
+fn record(saved: &Saved) -> Document {
+    let release = &saved.release;
+    let intent = &release.intent;
+    let inputs: Vec<_> = release
+        .instruction
+        .inputs
+        .iter()
+        .map(|(item, pieces)| {
+            doc! {
+                "sku": &item.sku, "revision": &item.revision, "pieces": *pieces,
+            }
+        })
+        .collect();
+    doc! {
+        "_id": run_key(&intent.run), "schemaVersion": SCHEMA, "commandKey": command_key(intent),
+        "actorId": intent.actor.to_string(), "planId": intent.expected_plan.to_string(),
+        "runId": release.id.to_string(), "releasedAt": saved.released_at,
+        "outputPieces": release.instruction.output_pieces, "inputs": inputs,
+    }
+}
+
+fn read(row: &Document) -> Option<Saved> {
+    fn id(row: &Document, key: &str) -> Option<Uuid> {
+        let raw = row.get_str(key).ok()?;
+        Uuid::try_parse(raw)
+            .ok()
+            .filter(|id| !id.is_nil() && id.to_string() == raw)
+    }
+    fn item(row: &Document) -> Option<Item> {
+        let item = Item {
+            sku: row.get_str("sku").ok()?.into(),
+            revision: match row.get("revision")? {
+                Bson::Null => None,
+                Bson::String(revision) => Some(revision.clone()),
+                _ => return None,
+            },
+        };
+        item.valid().then_some(item)
+    }
+    fn pieces(row: &Document, key: &str) -> Option<i32> {
+        row.get_i32(key)
+            .ok()
+            .filter(|value| (1..=MAX_PIECES).contains(value))
+    }
+    if row.get_i32("schemaVersion") != Ok(SCHEMA) {
+        return None;
+    }
+    let run = row.get_document("_id").ok()?;
+    let command = row.get_document("commandKey").ok()?;
+    let intent = Intent::new(
+        Scope {
+            tenant: id(run, "tenantId")?,
+            organization: id(run, "organizationId")?,
+            actor: id(row, "actorId")?,
+        },
+        id(run, "orderId")?,
+        id(run, "lineId")?,
+        item(run)?,
+        id(command, "commandId")?,
+        id(row, "planId")?,
+    )
+    .ok()?;
+    if *run != run_key(&intent.run) || *command != command_key(&intent) {
+        return None;
+    }
+    let source = row.get_array("inputs").ok()?;
+    if !(1..=MAX_INPUTS).contains(&source.len()) {
+        return None;
+    }
+    let mut inputs = BTreeMap::new();
+    for entry in source {
+        let entry = entry.as_document()?;
+        let input = item(entry)?;
+        if input == intent.run.assembly || inputs.insert(input, pieces(entry, "pieces")?).is_some()
+        {
+            return None;
+        }
+    }
+    let saved = Saved {
+        release: Release {
+            id: id(row, "runId")?,
+            intent,
+            instruction: Instruction {
+                output_pieces: pieces(row, "outputPieces")?,
+                inputs,
+            },
+        },
+        released_at: *row.get_datetime("releasedAt").ok()?,
+    };
+    // Reject unversioned changes or noncanonical BSON instead of replaying
+    // corrupted instructions. The scoped keys remain private.
+    (record(&saved) == *row).then_some(saved)
+}
+
+struct Store {
+    db: Database,
+    releases: Collection<Document>,
+}
+
+impl Store {
+    async fn open(db: Database) -> Result<Self, Failure> {
+        let options = CollectionOptions::builder()
+            .write_concern(
+                WriteConcern::builder()
+                    .w(Acknowledgment::Majority)
+                    .w_timeout(READ_LIMIT)
+                    .build(),
+            )
+            .build();
+        let releases = db.collection_with_options(RELEASES, options);
+        // The deterministic _id is the run uniqueness guard. The second
+        // index claims the command in the same single-document insert.
+        releases
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {"commandKey.tenantId": 1, "commandKey.organizationId": 1, "commandKey.commandId": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .name("unique_scoped_release_command".to_owned())
+                            .unique(true)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        Ok(Self { db, releases })
+    }
+
+    async fn row(
+        &self,
+        session: &mut ClientSession,
+        selector: Document,
+    ) -> Result<Option<Saved>, Failure> {
+        match self
+            .releases
+            .find_one(selector)
+            .max_time(READ_LIMIT)
+            .session(session)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+        {
+            Some(record) => Ok(Some(read(&record).ok_or(Failure::Unavailable)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn instructions(&self, run: &RunKey) -> Result<Option<Saved>, Failure> {
+        timeout(READ_LIMIT, async {
+            let mut session = self
+                .db
+                .client()
+                .start_session()
+                .snapshot(true)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            let result = self.row(&mut session, doc! {"_id": run_key(run)}).await?;
+            if result
+                .as_ref()
+                .is_some_and(|saved| &saved.release.intent.run != run)
+            {
+                return Err(Failure::Unavailable);
+            }
+            Ok(result)
+        })
+        .await
+        .map_err(|_| Failure::Unavailable)?
+    }
+
+    // Both selectors see one committed version and cannot disagree due solely
+    // to an insert arriving between two ordinary, unrelated reads.
+    async fn lookup(&self, intent: &Intent) -> Result<Option<Saved>, Failure> {
+        timeout(READ_LIMIT, async {
+            let mut session = self
+                .db
+                .client()
+                .start_session()
+                .snapshot(true)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            let by_run = self
+                .row(&mut session, doc! {"_id": run_key(&intent.run)})
+                .await?;
+            let by_command = self
+                .row(
+                    &mut session,
+                    doc! {
+                        "commandKey.tenantId": intent.run.tenant.to_string(),
+                        "commandKey.organizationId": intent.run.organization.to_string(),
+                        "commandKey.commandId": intent.command.to_string(),
+                    },
+                )
+                .await?;
+            match recover(
+                intent,
+                by_run.as_ref().map(|row| &row.release),
+                by_command.as_ref().map(|row| &row.release),
+            ) {
+                Ok(Some(_)) if by_run == by_command => Ok(by_run),
+                Ok(None) => Ok(None),
+                Ok(Some(_)) | Err(Reject::InvalidEvidence) => Err(Failure::Unavailable),
+                Err(error) => Err(Failure::Rejected(error)),
+            }
+        })
+        .await
+        .map_err(|_| Failure::Unavailable)?
+    }
+
+    async fn establish(
+        &self,
+        intent: Intent,
+        observe: impl AsyncFnOnce() -> Result<Observation, Failure>,
+    ) -> Result<Outcome, Failure> {
+        if let Some(saved) = self.lookup(&intent).await? {
+            return Ok(Outcome::Replay(saved));
+        }
+        let instruction = instruct(&intent, &observe().await?).map_err(Failure::Rejected)?;
+        let candidate = Saved {
+            release: Release {
+                id: Uuid::new_v4(),
+                intent,
+                instruction,
+            },
+            released_at: DateTime::now(),
+        };
+        if self.releases.insert_one(record(&candidate)).await.is_ok() {
+            return Ok(Outcome::Created(candidate));
+        }
+        // A duplicate or an ambiguous acknowledgment is never permission to
+        // insert under a different command. Reconcile only committed keys.
+        self.lookup(&candidate.release.intent)
+            .await?
+            .map(Outcome::Replay)
+            .ok_or(Failure::Unavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests;

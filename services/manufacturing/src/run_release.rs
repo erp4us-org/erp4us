@@ -6,6 +6,8 @@ use erp4us_identity::Scope;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+mod store;
+
 const MAX_PIECES: i32 = 1_000_000;
 const MAX_INPUTS: usize = 32;
 
@@ -129,8 +131,8 @@ enum Reject {
     CommandConflict,
 }
 
-/// Return the original release before any owner lookup. Recheck both keys in
-/// the creating transaction; an absent result is not a lifetime write claim.
+/// Return the original release before any owner lookup. Enforce both keys in
+/// the atomic insert; an absent result is not a lifetime write claim.
 fn recover<'a>(
     intent: &Intent,
     by_run: Option<&'a Release>,
