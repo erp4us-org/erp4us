@@ -3,7 +3,7 @@
 use super::{
     Binding, Organization, PurchaseLine, Reject, SalesLine,
     application::{Failure, Line, Owner, Receiving},
-    mongo::{self, Allocation, Intent, Post, Prepare, Saved, Store},
+    mongo::{self, Allocation, Intent, MaterialAllocation, Post, Prepare, Saved, Store},
     source::verified_scope,
 };
 use axum::{
@@ -16,12 +16,16 @@ use axum::{
 };
 use erp4us_identity::Auth;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 const RECEIPTS: &str = "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts";
 const INTENT: &str = "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/intent";
+const MATERIAL_ALLOCATION: &str =
+    "/v1/inventory/reservations/{order_id}/{line_id}/material-allocation";
 const READ_PERMISSION: &str = "inventory.purchase-receipt.read";
+pub(super) const ALLOCATION_PERMISSION: &str = "inventory.material-allocation.read";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 #[derive(Clone)]
@@ -31,10 +35,22 @@ struct Api {
     peer: Owner,
 }
 
-pub(super) fn router(store: Store, auth: Auth, peer: Owner) -> Router {
-    Router::new()
+pub(super) fn router(
+    store: Store,
+    auth: Auth,
+    peer: Owner,
+    allocation_epoch: Option<Uuid>,
+) -> Router {
+    let mut router = Router::new()
         .route(RECEIPTS, get(allocation).post(confirm))
-        .route(INTENT, get(reopen).post(prepare))
+        .route(INTENT, get(reopen).post(prepare));
+    if let Some(epoch) = allocation_epoch {
+        router = router.route(
+            MATERIAL_ALLOCATION,
+            get(move |state, path, request| material_allocation(state, path, request, epoch)),
+        );
+    }
+    router
         .layer(DefaultBodyLimit::max(1024))
         .layer(middleware::from_fn(private_response))
         .with_state(Api { store, auth, peer })
@@ -195,6 +211,44 @@ async fn allocation(
         .await?
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(AllocationView::from_snapshot(&binding, allocation)))
+}
+
+async fn material_allocation(
+    State(state): State<Api>,
+    Path((order, line)): Path<(String, String)>,
+    request: Request,
+    epoch: Uuid,
+) -> Result<Json<MaterialAllocation>, Rejection> {
+    let scope = verified_scope(&state.auth, request.headers(), ALLOCATION_PERMISSION)?;
+    let sales = SalesLine {
+        scope: Organization {
+            tenant: scope.tenant,
+            organization: scope.organization,
+        },
+        order: id(&order)?,
+        line: id(&line)?,
+    };
+    if request.uri().query().is_some()
+        || !tokio::time::timeout(
+            Duration::from_secs(1),
+            axum::body::to_bytes(request.into_body(), 0),
+        )
+        .await
+        .is_ok_and(|body| body.is_ok())
+    {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    state
+        .store
+        .material_allocation(sales, epoch)
+        .await
+        .map(Json)
+        .map_err(|failure| match failure {
+            mongo::Failure::Rejected(Reject::PlanIneligible) => {
+                Rejection::Conflict("material_allocation_not_established")
+            }
+            other => other.into(),
+        })
 }
 
 #[derive(Serialize)]

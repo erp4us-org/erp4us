@@ -1,8 +1,18 @@
 use super::*;
 use crate::{netting::Item, preview::Warehouse};
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+};
 use erp4us_messaging::{Contract, Delivery, Envelope, stream};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::rt::TokioIo;
 use mongodb::{Client, bson, bson::Bson, options::DatabaseOptions};
 use serde_json::{Value, json};
+use std::net::SocketAddr;
+use tokio::{net::TcpListener, task::JoinSet};
+
+mod material_allocation;
 
 #[path = "../../../../../tests/integration/receipt_transport.rs"]
 mod transport;
@@ -21,6 +31,67 @@ const PURCHASE: PurchaseLine = PurchaseLine {
     order: Uuid::from_u128(9),
     line: Uuid::from_u128(10),
 };
+
+async fn call(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    headers: HeaderMap,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let response = call_raw(address, method, path, headers, body).await;
+    assert_eq!(response.1.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    response
+}
+
+async fn call_raw(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    headers: HeaderMap,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    timeout(Duration::from_secs(10), async {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Full::new(Bytes::from(body.map_or_else(Vec::new, |data| {
+                serde_json::to_vec(&data).unwrap()
+            }))))
+            .unwrap();
+        *request.headers_mut() = headers;
+        for (name, value) in [
+            (header::HOST, "inventory"),
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CONNECTION, "close"),
+        ] {
+            request
+                .headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+        }
+        let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+        ))
+        .await
+        .unwrap();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(driver);
+        let (parts, body) = sender.send_request(request).await.unwrap().into_parts();
+        let bytes = Limited::new(body, 16 * 1024)
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (parts.status, parts.headers, body)
+    })
+    .await
+    .unwrap()
+}
 
 fn command(scope: erp4us_identity::Scope, id: u128, pieces: &str) -> Command {
     Command::new(scope, ORDER, LINE, PURCHASE, Uuid::from_u128(id), pieces).unwrap()
@@ -1088,72 +1159,8 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         http,
         source::{fixture_auth, fixture_headers},
     };
-    use axum::{
-        Json, Router,
-        body::Bytes,
-        http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
-        routing::get,
-    };
-    use http_body_util::{BodyExt, Full, Limited};
-    use hyper_util::rt::TokioIo;
-    use std::{
-        net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-    use tokio::{net::TcpListener, task::JoinSet};
-
-    async fn call(
-        address: SocketAddr,
-        method: Method,
-        path: &str,
-        headers: HeaderMap,
-        body: Option<Value>,
-    ) -> (StatusCode, HeaderMap, Value) {
-        timeout(Duration::from_secs(10), async {
-            let mut request = Request::builder()
-                .method(method)
-                .uri(path)
-                .body(Full::new(Bytes::from(body.map_or_else(Vec::new, |data| {
-                    serde_json::to_vec(&data).unwrap()
-                }))))
-                .unwrap();
-            *request.headers_mut() = headers;
-            for (name, value) in [
-                (header::HOST, "inventory"),
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CONNECTION, "close"),
-            ] {
-                request
-                    .headers_mut()
-                    .insert(name, HeaderValue::from_static(value));
-            }
-            let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(
-                tokio::net::TcpStream::connect(address).await.unwrap(),
-            ))
-            .await
-            .unwrap();
-            let mut tasks = JoinSet::new();
-            tasks.spawn(driver);
-            let (parts, body) = sender.send_request(request).await.unwrap().into_parts();
-            let bytes = Limited::new(body, 16 * 1024)
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes).unwrap()
-            };
-            assert_eq!(
-                parts.headers.get(header::CACHE_CONTROL).unwrap(),
-                "no-store",
-            );
-            (parts.status, parts.headers, body)
-        })
-        .await
-        .unwrap()
-    }
+    use axum::{Json, Router, routing::get};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const POST: &str = "inventory.purchase-receipt.post";
     const SOURCE: &str = "procurement.purchase-order.receipt-source.read";
@@ -1284,6 +1291,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         recovered.clone(),
         fixture_auth(SCOPE, None, &[POST, "inventory.purchase-receipt.read"]),
         peer,
+        None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

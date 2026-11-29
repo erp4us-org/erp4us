@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub(super) struct Inventory {
     pub db: Database,
     pub auth: Auth,
+    pub allocation_epoch: Option<Uuid>,
 }
 
 pub(super) fn authorize(
@@ -108,8 +109,29 @@ fn proof_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
     }
 }
 
+fn allocation_epoch(
+    value: Result<&str, &env::VarError>,
+    receiving_proof: bool,
+) -> io::Result<Option<Uuid>> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Ok(value) if receiving_proof => Uuid::try_parse(value)
+            .ok()
+            .filter(|id| id.get_version_num() == 4 && id.to_string() == value)
+            .map(Some)
+            .ok_or_else(|| io::Error::other("Allocation proof requires a canonical v4 epoch")),
+        _ => Err(io::Error::other(
+            "Allocation proof requires an explicit receiving proof opt-in",
+        )),
+    }
+}
+
 pub(super) async fn serve() -> io::Result<()> {
     let receiving_proof = proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())?;
+    let allocation_epoch = allocation_epoch(
+        env::var("ERP4US_INVENTORY_ALLOCATION_PROOF_EPOCH").as_deref(),
+        receiving_proof,
+    )?;
     let auth = Auth::load(
         &preview::required("ERP4US_IDENTITY_POLICY")?,
         &preview::required("ERP4US_ISSUER_JWKS")?,
@@ -117,7 +139,7 @@ pub(super) async fn serve() -> io::Result<()> {
     let db = preview::open().await?;
     #[cfg(feature = "preview-receiving-proof")]
     let proof = if receiving_proof {
-        Some(crate::receipt::proof_router(&db, auth.clone()).await?)
+        Some(crate::receipt::proof_router(&db, auth.clone(), allocation_epoch).await?)
     } else {
         None
     };
@@ -165,7 +187,11 @@ pub(super) async fn serve() -> io::Result<()> {
                 response
             },
         ))
-        .with_state(Inventory { db, auth });
+        .with_state(Inventory {
+            db,
+            auth,
+            allocation_epoch,
+        });
     #[cfg(feature = "preview-receiving-proof")]
     let router = match proof {
         Some(proof) => router.merge(proof),
@@ -188,5 +214,19 @@ mod tests {
         } else {
             assert!(proof_setting(Ok("1")).is_err());
         }
+    }
+
+    #[test]
+    fn material_allocation_requires_a_separate_explicit_epoch() {
+        let id = Uuid::new_v4();
+        let text = id.to_string();
+        assert_eq!(
+            allocation_epoch(Err(&env::VarError::NotPresent), true).unwrap(),
+            None
+        );
+        assert!(allocation_epoch(Ok(&text), false).is_err());
+        assert!(allocation_epoch(Ok("1"), true).is_err());
+        assert!(allocation_epoch(Ok(&id.simple().to_string()), true).is_err());
+        assert_eq!(allocation_epoch(Ok(&text), true).unwrap(), Some(id));
     }
 }

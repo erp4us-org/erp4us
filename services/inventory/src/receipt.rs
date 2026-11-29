@@ -452,9 +452,15 @@ mod source;
 pub(super) async fn proof_router(
     db: &mongodb::Database,
     auth: erp4us_identity::Auth,
+    allocation_epoch: Option<Uuid>,
 ) -> std::io::Result<axum::Router> {
     let store = mongo::Store::open(db)
         .await
         .map_err(|_| std::io::Error::other("Unable to initialize the receiving proof store"))?;
-    Ok(http::router(store, auth, application::Owner::Preview))
+    Ok(http::router(
+        store,
+        auth,
+        application::Owner::Preview,
+        allocation_epoch,
+    ))
 }

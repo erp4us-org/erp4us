@@ -186,7 +186,7 @@ fn field<T>(value: Result<T, impl std::fmt::Debug>) -> Result<T, Reject> {
     value.map_err(|_| Reject::InvalidState)
 }
 
-fn id(record: &Document, name: &str) -> Result<Uuid, Reject> {
+pub(super) fn id(record: &Document, name: &str) -> Result<Uuid, Reject> {
     let text = field(record.get_str(name))?;
     Uuid::try_parse(text)
         .ok()
@@ -206,7 +206,7 @@ fn parse_item(record: &Document, sku_field: &str, revision_field: &str) -> Resul
     item.valid().then_some(item).ok_or(Reject::InvalidState)
 }
 
-fn item(record: &Document) -> Result<Item, Reject> {
+pub(super) fn item(record: &Document) -> Result<Item, Reject> {
     parse_item(record, "sku", "revision")
 }
 
@@ -258,16 +258,44 @@ pub(super) fn original(
     for row in field(plan.get_array("materials"))? {
         let row = row.as_document().ok_or(Reject::InvalidState)?;
         if item(row)? == *issued_item {
-            let quantities = OriginalBuyRow {
-                requested: pieces(row, "requested")?,
-                held: pieces(row, "reserved")?,
-                buy: pieces(row, "uncovered")?,
-            };
+            let quantities = material_quantities(row)?;
             if matched.replace(quantities).is_some() {
                 return Err(Reject::InvalidState);
             }
         }
     }
+    let (_, guard) = waiting_guard(plan, sales, plan_id, warehouse)?;
+    Ok((
+        PlanRow {
+            key: PlanRowKey {
+                sales,
+                plan: plan_id,
+                stock: StockKey {
+                    scope: sales.scope,
+                    warehouse,
+                    item: issued_item.clone(),
+                },
+            },
+            original: matched.ok_or(Reject::PlanIneligible)?,
+        },
+        guard,
+    ))
+}
+
+pub(super) fn material_quantities(row: &Document) -> Result<OriginalBuyRow, Reject> {
+    Ok(OriginalBuyRow {
+        requested: pieces(row, "requested")?,
+        held: pieces(row, "reserved")?,
+        buy: pieces(row, "uncovered")?,
+    })
+}
+
+pub(super) fn waiting_guard(
+    plan: &Document,
+    sales: SalesLine,
+    plan_id: Uuid,
+    warehouse: Uuid,
+) -> Result<(Item, Document), Reject> {
     let source_stock = StockKey {
         scope: sales.scope,
         warehouse,
@@ -285,21 +313,7 @@ pub(super) fn original(
         "sourceEventId": id(plan, "source_event_id")?.to_string(), "stock": stock_key(&source_stock),
         "outstanding": outstanding, "cancellation": {"$exists": false},
     };
-    Ok((
-        PlanRow {
-            key: PlanRowKey {
-                sales,
-                plan: plan_id,
-                stock: StockKey {
-                    scope: sales.scope,
-                    warehouse,
-                    item: issued_item.clone(),
-                },
-            },
-            original: matched.ok_or(Reject::PlanIneligible)?,
-        },
-        guard,
-    ))
+    Ok((source_stock.item, guard))
 }
 
 pub(super) fn is_waiting(row: &Document, guard: &Document) -> bool {

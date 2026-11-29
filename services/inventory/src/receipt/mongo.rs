@@ -38,6 +38,7 @@ use tokio::{
 use uuid::Uuid;
 
 mod fact;
+mod material_allocation;
 #[cfg(test)]
 mod outbox;
 mod records;
@@ -45,6 +46,8 @@ mod records;
 mod tests;
 
 pub(super) use fact::ActorKind;
+pub(super) use material_allocation::MaterialAllocation;
+use material_allocation::{RECEIPT_GUARD, ROW_TOKEN};
 use records::{
     SCHEMA, purchase_key, receipt_key, receipt_ref, row_key, sales_key, selection_key, stock_key,
 };
@@ -130,6 +133,7 @@ struct CheckedLot {
     waiting_filter: Document,
     stock_filter: Document,
     previous_sequence: Option<i32>,
+    track_allocation: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -643,12 +647,11 @@ impl Store {
         let row = row_key(&plan.key);
         let purchase = purchase_key(command.sales.scope, plan.key.plan, command.purchase);
         let lines = self.db.collection::<Document>(LINES);
-        let old = lines
+        let previous = lines
             .find_one(doc! {"_id": &row})
             .session(&mut *session)
-            .await?
-            .map(|document| records::read_line(&document))
-            .transpose()?;
+            .await?;
+        let old = previous.as_ref().map(records::read_line).transpose()?;
         if old
             .as_ref()
             .is_some_and(|(line, _)| line.binding.row != plan)
@@ -671,11 +674,16 @@ impl Store {
         }
 
         let reservations = self.db.collection::<Document>("reservations");
-        let waiting = reservations
+        let reservation = reservations
             .find_one(waiting_filter.clone())
             .session(&mut *session)
-            .await?
-            .is_some_and(|row| records::is_waiting(&row, &waiting_filter));
+            .await?;
+        let waiting = reservation
+            .as_ref()
+            .is_some_and(|row| records::is_waiting(row, &waiting_filter));
+        let track_allocation = reservation.as_ref().is_some_and(|reservation| {
+            material_allocation::can_advance(reservation, &plan.key, previous.as_ref())
+        });
         let current = CurrentRow {
             key: plan.key.clone(),
             eligibility: if waiting {
@@ -716,6 +724,7 @@ impl Store {
             waiting_filter,
             stock_filter,
             previous_sequence: old.map(|(_, allocation)| allocation.sequence),
+            track_allocation,
         })
     }
 
@@ -742,6 +751,7 @@ impl Store {
             waiting_filter,
             stock_filter,
             previous_sequence,
+            track_allocation,
         } = self
             .check_lot(session, command, issued, destination)
             .await?;
@@ -751,11 +761,26 @@ impl Store {
             posted_at: DateTime::now(),
             message_id,
         };
-        let next = records::line_record(&saved.effect)?;
+        let mut next = records::line_record(&saved.effect)?;
+        let row = &saved.effect.line.binding.row.key;
+        let stock_guard = doc! {RECEIPT_GUARD: message_id.to_string()};
+        let mut reservation_guard = stock_guard.clone();
+        let mut line_update =
+            doc! {"allocation": next.get_document("allocation").map_err(|_| Reject::InvalidState)?};
+        if track_allocation {
+            use crate::material_plan::ALLOCATION_PROOF_FIELD;
+            let token = message_id.to_string();
+            reservation_guard.insert(format!("{ALLOCATION_PROOF_FIELD}.lastReceipt"), &token);
+            reservation_guard.insert(
+                format!("{ALLOCATION_PROOF_FIELD}.rows.{}", row.stock.item.sku),
+                &token,
+            );
+            next.insert(ROW_TOKEN, &token);
+            line_update.insert(ROW_TOKEN, token);
+        }
         let mut receipt = records::receipt_record(&saved, &next, fact::encode(&saved, actor_kind)?);
         records::mark_confirmed(&intent, &mut receipt);
 
-        let row = &saved.effect.line.binding.row.key;
         let row_id = row_key(row);
         let purchase = purchase_key(command.sales.scope, row.plan, command.purchase);
         let reservations = self.db.collection::<Document>("reservations");
@@ -764,13 +789,13 @@ impl Store {
 
         // Real writes (not matched no-ops) guard against deletion/changes after
         // the snapshot. These tokens do not change demand or available stock.
-        guard(&reservations, waiting_filter, message_id, session).await?;
-        guard(&balances, stock_filter, message_id, session).await?;
+        guard(&reservations, waiting_filter, reservation_guard, session).await?;
+        guard(&balances, stock_filter, stock_guard, session).await?;
         if let Some(sequence) = previous_sequence {
             let changed = lines
                 .update_one(
                     doc! {"_id": row_id, "purchaseKey": purchase, "allocation.sequence": sequence},
-                    doc! {"$set": {"allocation": next.get_document("allocation").map_err(|_| Reject::InvalidState)?}},
+                    doc! {"$set": line_update},
                 )
                 .session(&mut *session)
                 .await?;
@@ -837,14 +862,11 @@ async fn bounded_post<T: Send + 'static>(
 async fn guard(
     collection: &Collection<Document>,
     filter: Document,
-    message_id: Uuid,
+    fields: Document,
     session: &mut ClientSession,
 ) -> Result<(), Step> {
     let result = collection
-        .update_one(
-            filter,
-            doc! {"$set": {"purchaseReceiptGuard": message_id.to_string()}},
-        )
+        .update_one(filter, doc! {"$set": fields})
         .session(session)
         .await?;
     if result.modified_count != 1 {

@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 pub(super) mod handoff;
 
+pub(super) const ALLOCATION_PROOF_FIELD: &str = "materialAllocationProof";
 const CONFLICT: StatusCode = StatusCode::CONFLICT;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const READ: &str = "inventory.material-plan.read";
@@ -186,7 +187,7 @@ pub(super) async fn create(
         return Err(CONFLICT);
     }
     let tree = fetch_pinned(&headers, scope, &demand).await?;
-    let (plan, created) = persist(&state.db, scope, id, &demand, &tree)
+    let (plan, created) = persist(&state, scope, id, &demand, &tree)
         .await
         .map_err(|error| match error.get_custom::<PlanningFailure>() {
             Some(
@@ -265,12 +266,13 @@ async fn fetch_pinned(
 }
 
 async fn persist(
-    db: &Database,
+    state: &Inventory,
     scope: Scope,
     id: Document,
     demand: &Demand,
     tree: &[Node],
 ) -> mongodb::error::Result<(Plan, bool)> {
+    let db = &state.db;
     let plan_id = Uuid::new_v4();
     let created_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -297,12 +299,34 @@ async fn persist(
         plan_id,
         created_at,
         actor: scope.actor,
+        allocation_epoch: state.allocation_epoch,
     };
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
         .and_run(ctx, |session, ctx| commit_plan(session, ctx).boxed())
         .await
+}
+
+#[cfg(test)]
+pub(super) async fn persist_test_plan(
+    state: &Inventory,
+    scope: Scope,
+    order: Uuid,
+    line: Uuid,
+    pinned: GrossPlan,
+) -> Uuid {
+    let id = key(scope, order, line).unwrap();
+    let reservation = preview::reservations(&state.db)
+        .find_one(doc! {"_id": &id})
+        .await
+        .unwrap()
+        .unwrap();
+    let demand = Demand::read(scope, order, line, &reservation).unwrap();
+    let tree = pinned.checked(&demand.root, demand.pieces).unwrap();
+    let (plan, created) = persist(state, scope, id, &demand, &tree).await.unwrap();
+    assert!(created);
+    plan.id
 }
 
 struct PlanTransaction<'a> {
@@ -317,6 +341,7 @@ struct PlanTransaction<'a> {
     plan_id: Uuid,
     created_at: String,
     actor: Uuid,
+    allocation_epoch: Option<Uuid>,
 }
 
 async fn commit_plan(
@@ -335,6 +360,7 @@ async fn commit_plan(
         plan_id,
         created_at,
         actor,
+        allocation_epoch,
     } = ctx;
     if let Some(existing) = plans
         .find_one(doc! {"_id": id})
@@ -345,6 +371,16 @@ async fn commit_plan(
     }
     // The input must still be the exact open reservation used to resolve
     // the pinned BOM. Writing the same row serializes competing commands.
+    let mut claim = doc! {"materialPlanId": plan_id.to_string()};
+    if let Some(epoch) = allocation_epoch {
+        claim.insert(
+            ALLOCATION_PROOF_FIELD,
+            doc! {
+                "schemaVersion": 1, "epoch": epoch.to_string(), "planId": plan_id.to_string(),
+                "lastReceipt": Bson::Null, "rows": {},
+            },
+        );
+    }
     let claimed = reservations
         .update_one(
             doc! {
@@ -352,7 +388,7 @@ async fn commit_plan(
                 "outstanding": demand.pieces, "materialPlanId": {"$exists": false},
                 "cancellation": {"$exists": false}
             },
-            doc! {"$set": {"materialPlanId": plan_id.to_string()}},
+            doc! {"$set": claim},
         )
         .session(&mut *session)
         .await?;
