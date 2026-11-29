@@ -2,7 +2,9 @@ import { test, expect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { demoToken, setDemoAccess } from './demo-access';
 
-test('real API: keyboard registration, duplicate recovery and retrieval after reload', async ({ page }) => {
+test('real API: keyboard registration, duplicate recovery and retrieval after reload', async ({
+  page,
+}) => {
   const token = demoToken();
   await page.goto('/');
   await setDemoAccess(page, token);
@@ -19,7 +21,9 @@ test('real API: keyboard registration, duplicate recovery and retrieval after re
   await nameInput.fill('Steel bracket');
   await save.press('Enter');
   await expect(page.getByRole('status')).toHaveText('Article registered.');
-  await expect(page.getByRole('definition').filter({ hasText: sku })).toBeVisible();
+  await expect(
+    page.getByRole('definition').filter({ hasText: sku }),
+  ).toBeVisible();
   const detailUrl = page.url();
   const id = new URL(detailUrl).pathname.split('/').at(-1)!;
 
@@ -35,28 +39,38 @@ test('real API: keyboard registration, duplicate recovery and retrieval after re
   await expect(nameInput).toHaveValue('Steel bracket');
 
   await page.goto(detailUrl);
-  await expect(page.getByRole('status')).toHaveText('Set a local demo credential first.');
+  await expect(page.getByRole('status')).toHaveText(
+    'Set a local demo credential first.',
+  );
   await setDemoAccess(page, token);
   await page.getByRole('link', { name: 'Open products' }).click();
   await page.getByLabel('Article ID').fill(id);
   await page.getByRole('button', { name: 'Retrieve article' }).press('Enter');
   await expect(page.getByRole('status')).toHaveText('Article retrieved.');
-  await expect(page.getByRole('definition').filter({ hasText: sku })).toBeVisible();
+  await expect(
+    page.getByRole('definition').filter({ hasText: sku }),
+  ).toBeVisible();
 });
 
-test('lookup displays pending and API error states without inventing a record', async ({ page }) => {
+test('lookup displays pending and API error states without inventing a record', async ({
+  page,
+}) => {
   await page.goto('/');
   await setDemoAccess(page, 'playwright-fixture-credential');
   let release!: () => void;
-  const response = new Promise<void>(resolve => { release = resolve; });
-  await page.route('**/v1/articles/*', async route => {
+  const response = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/v1/articles/*', async (route) => {
     await response;
     await route.fulfill({ status: 503 });
   });
   await page.getByRole('link', { name: 'Open products' }).click();
   await page.getByRole('button', { name: 'Retrieve article' }).click();
   await expect(page.getByLabel('Article ID')).toBeFocused();
-  await expect(page.locator('#lookup-feedback').getByRole('status')).toHaveText(/valid article ID/);
+  await expect(page.locator('#lookup-feedback').getByRole('status')).toHaveText(
+    /valid article ID/,
+  );
   await page.getByLabel('Article ID').fill(randomUUID());
   await page.getByRole('button', { name: 'Retrieve article' }).click();
   await expect(page.getByRole('status')).toHaveText('Request in progress …');

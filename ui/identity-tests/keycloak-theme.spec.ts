@@ -7,40 +7,71 @@ const origin = process.env.ERP4US_THEME_ORIGIN ?? '';
 const password = process.env.ERP4US_THEME_PASSWORD ?? '';
 const callbackPort = Number(process.env.ERP4US_THEME_CALLBACK_PORT);
 const callback = `http://127.0.0.1:${callbackPort}/return`;
-if (!/^https:\/\/127\.0\.0\.1:\d+$/.test(origin) || !/^Theme-[a-f0-9]{40}$/.test(password) ||
-  !Number.isInteger(callbackPort) || callbackPort < 1024 || callbackPort > 65535) {
-  throw new Error('Start the disposable loopback realm with tests/integration/keycloak-theme.sh.');
+if (
+  !/^https:\/\/127\.0\.0\.1:\d+$/.test(origin) ||
+  !/^Theme-[a-f0-9]{40}$/.test(password) ||
+  !Number.isInteger(callbackPort) ||
+  callbackPort < 1024 ||
+  callbackPort > 65535
+) {
+  throw new Error(
+    'Start the disposable loopback realm with tests/integration/keycloak-theme.sh.',
+  );
 }
 
 function authorize(locale: 'en' | 'de' = 'en') {
   const state = randomBytes(20).toString('hex');
-  const challenge = createHash('sha256').update(randomBytes(32).toString('base64url')).digest('base64url');
+  const challenge = createHash('sha256')
+    .update(randomBytes(32).toString('base64url'))
+    .digest('base64url');
   const parameters = new URLSearchParams({
-    client_id: 'theme-browser', response_type: 'code', redirect_uri: callback, scope: 'openid',
-    state, code_challenge: challenge, code_challenge_method: 'S256', ui_locales: locale,
+    client_id: 'theme-browser',
+    response_type: 'code',
+    redirect_uri: callback,
+    scope: 'openid',
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+    ui_locales: locale,
   });
-  return { url: `${origin}/realms/theme-check/protocol/openid-connect/auth?${parameters}`, state };
+  return {
+    url: `${origin}/realms/theme-check/protocol/openid-connect/auth?${parameters}`,
+    state,
+  };
 }
 
 async function hasTheme(page: Page) {
   await expect(page.locator('#kc-header-wrapper')).toHaveText('erp4us');
-  await expect(page.locator('body')).toHaveCSS('--erp-primary', await page.locator('body').evaluate(el =>
-    el.ownerDocument.documentElement.classList.contains('pf-v5-theme-dark') ? '#65b8c1' : '#216f76'));
+  await expect(page.locator('body')).toHaveCSS(
+    '--erp-primary',
+    await page
+      .locator('body')
+      .evaluate((el) =>
+        el.ownerDocument.documentElement.classList.contains('pf-v5-theme-dark')
+          ? '#65b8c1'
+          : '#216f76',
+      ),
+  );
 }
 
 async function scan(page: Page) {
-  const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']).analyze();
+  const results = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+    .analyze();
   expect(results.violations).toEqual([]);
 }
 
-test('real Keycloak desktop theme leaves rejected and successful OIDC flows intact', async ({ page }, testInfo) => {
+test('real Keycloak desktop theme leaves rejected and successful OIDC flows intact', async ({
+  page,
+}, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.emulateMedia({ colorScheme: 'light' });
   const { url, state } = authorize();
   const external = new Set<string>();
-  page.on('request', request => {
+  page.on('request', (request) => {
     const target = new URL(request.url());
-    if (target.origin !== origin && target.origin !== new URL(callback).origin) external.add(target.host);
+    if (target.origin !== origin && target.origin !== new URL(callback).origin)
+      external.add(target.host);
   });
   // Use a real, exact loopback destination; do not rely on intercepting a cross-origin redirect.
   const receiver = createServer((request, response) => {
@@ -48,9 +79,15 @@ test('real Keycloak desktop theme leaves rejected and successful OIDC flows inta
       response.writeHead(404).end();
       return;
     }
-    response.writeHead(200, {
-      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'
-    }).end('<!DOCTYPE html><html lang="en"><title>Theme check</title><h1>Synthetic return destination</h1></html>');
+    response
+      .writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+      })
+      .end(
+        '<!DOCTYPE html><html lang="en"><title>Theme check</title><h1>Synthetic return destination</h1></html>',
+      );
   });
   await new Promise<void>((resolve, reject) => {
     receiver.once('error', reject);
@@ -59,9 +96,12 @@ test('real Keycloak desktop theme leaves rejected and successful OIDC flows inta
   try {
     await page.goto(url);
     await hasTheme(page);
-    const hasDecor = await page.locator('.pf-v5-c-login').evaluate(el => {
+    const hasDecor = await page.locator('.pf-v5-c-login').evaluate((el) => {
       const style = getComputedStyle(el, '::after');
-      return style.backgroundImage.includes('business-network.svg') && Number.parseFloat(style.height) >= 400;
+      return (
+        style.backgroundImage.includes('business-network.svg') &&
+        Number.parseFloat(style.height) >= 400
+      );
     });
     expect(hasDecor).toBe(true);
     await scan(page);
@@ -70,12 +110,16 @@ test('real Keycloak desktop theme leaves rejected and successful OIDC flows inta
     await page.locator('#username').fill('theme-reader');
     await page.locator('#password').fill('invalid-test-password');
     await page.locator('#password').press('Enter');
-    await expect(page.getByText('Invalid username or password.', { exact: true })).toBeVisible();
+    await expect(
+      page.getByText('Invalid username or password.', { exact: true }),
+    ).toBeVisible();
     await hasTheme(page);
     await page.locator('#username').fill('theme-reader');
     await page.locator('#password').fill(password);
     await page.locator('#password').press('Enter');
-    await expect(page.getByRole('heading', { name: 'Synthetic return destination' })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Synthetic return destination' }),
+    ).toBeVisible();
     const result = new URL(page.url());
     expect(result.origin + result.pathname).toBe(callback);
     expect(result.searchParams.get('state')).toBe(state);
@@ -87,18 +131,23 @@ test('real Keycloak desktop theme leaves rejected and successful OIDC flows inta
   }
 });
 
-test('mobile German login uses the provider locale and recovery flow', async ({ page }, testInfo) => {
+test('mobile German login uses the provider locale and recovery flow', async ({
+  page,
+}, testInfo) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto(authorize().url);
   await hasTheme(page);
-  await page.locator('#login-select-toggle').selectOption({ label: 'German (Deutsch)' });
+  await page
+    .locator('#login-select-toggle')
+    .selectOption({ label: 'German (Deutsch)' });
   await expect(page.locator('html')).toHaveAttribute('lang', 'de');
   await hasTheme(page);
-  const decoration = await page.locator('.pf-v5-c-login').evaluate(el =>
-    getComputedStyle(el, '::after').content);
+  const decoration = await page
+    .locator('.pf-v5-c-login')
+    .evaluate((el) => getComputedStyle(el, '::after').content);
   expect(decoration).toBe('none');
-  expect(await page.locator('html').evaluate(el => el.scrollWidth)).toBe(320);
+  expect(await page.locator('html').evaluate((el) => el.scrollWidth)).toBe(320);
   await page.locator('#username').focus();
   await page.keyboard.press('Tab');
   await expect(page.locator('#password')).toBeFocused();
@@ -114,7 +163,9 @@ test('mobile German login uses the provider locale and recovery flow', async ({ 
   await expect(page.locator('#password')).toBeVisible();
 });
 
-test('Keycloak required password update still renders its native controls', async ({ page }) => {
+test('Keycloak required password update still renders its native controls', async ({
+  page,
+}) => {
   await page.goto(authorize().url);
   await page.locator('#username').fill('theme-update');
   await page.locator('#password').fill(password);

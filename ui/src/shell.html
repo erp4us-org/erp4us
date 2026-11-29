@@ -1,38 +1,80 @@
-<a class="skip" href="#content" (click)="skipToContent($event)">{{ t()('skip') }}</a>
+<a class="skip" href="#content" (click)="skipToContent($event)">{{
+  t()('skip')
+}}</a>
 <header class="topbar">
   <a class="brand" routerLink="/" aria-label="erp4us">
-    <img src="/brand/symbol.svg" alt="" width="34" height="34">
+    <img src="/brand/symbol.svg" alt="" width="34" height="34" />
     <span>erp<b>4</b>us</span>
   </a>
-  <span class="organization"><svg lucideBuilding2 aria-hidden="true"></svg>{{ t()('scope') }}</span>
+  <span class="organization"
+    ><svg lucideBuilding2 aria-hidden="true"></svg>{{ t()('scope') }}</span
+  >
   @if (showCommand) {
     <erp-command-bar />
   }
   <div class="top-actions">
     @if (contextPanel()) {
-      <button #panelButton type="button" aria-controls="context-panel" [attr.aria-expanded]="panelOpen()"
-        (click)="togglePanel()">
+      <button
+        #panelButton
+        type="button"
+        aria-controls="context-panel"
+        [attr.aria-expanded]="panelOpen()"
+        (click)="togglePanel()"
+      >
         <svg lucideCircleHelp aria-hidden="true"></svg>{{ t()('help') }}
       </button>
     }
-    <details #userPreferences class="user-preferences" (keydown.escape)="closePreferences($event)">
-      <summary class="button"><svg lucideSettings aria-hidden="true"></svg>{{ t()('preferences') }}</summary>
+    <details
+      #userPreferences
+      class="user-preferences"
+      (keydown.escape)="closePreferences($event)"
+    >
+      <summary class="button">
+        <svg lucideSettings aria-hidden="true"></svg>{{ t()('preferences') }}
+      </summary>
       <div class="preferences-panel">
         <label for="language">{{ t()('language') }}</label>
-        <select id="language" #language [value]="prefs.locale()"
-          (change)="prefs.locale.set(language.value === 'de' ? 'de' : 'en')">
-          <option value="en" lang="en">English</option><option value="de" lang="de">Deutsch</option>
+        <select
+          id="language"
+          #language
+          [value]="prefs.locale()"
+          (change)="prefs.locale.set(language.value === 'de' ? 'de' : 'en')"
+        >
+          <option value="en" lang="en">English</option>
+          <option value="de" lang="de">Deutsch</option>
         </select>
         <label for="theme">{{ t()('theme') }}</label>
-        <select id="theme" #theme [value]="prefs.theme()"
-          (change)="prefs.theme.set(theme.value === 'light' ? 'light' : theme.value === 'dark' ? 'dark' : 'system')">
-          <option value="system">{{ t()('systemTheme') }}</option><option value="light">{{ t()('lightTheme') }}</option>
+        <select
+          id="theme"
+          #theme
+          [value]="prefs.theme()"
+          (change)="
+            prefs.theme.set(
+              theme.value === 'light'
+                ? 'light'
+                : theme.value === 'dark'
+                  ? 'dark'
+                  : 'system'
+            )
+          "
+        >
+          <option value="system">{{ t()('systemTheme') }}</option>
+          <option value="light">{{ t()('lightTheme') }}</option>
           <option value="dark">{{ t()('darkTheme') }}</option>
         </select>
         <label for="density">{{ t()('density') }}</label>
-        <select id="density" #density [value]="prefs.density()"
-          (change)="prefs.density.set(density.value === 'compact' ? 'compact' : 'comfortable')">
-          <option value="comfortable">{{ t()('comfortable') }}</option><option value="compact">{{ t()('compact') }}</option>
+        <select
+          id="density"
+          #density
+          [value]="prefs.density()"
+          (change)="
+            prefs.density.set(
+              density.value === 'compact' ? 'compact' : 'comfortable'
+            )
+          "
+        >
+          <option value="comfortable">{{ t()('comfortable') }}</option>
+          <option value="compact">{{ t()('compact') }}</option>
         </select>
         @if (loopback) {
           <a class="button" routerLink="/local-access">
@@ -44,45 +86,88 @@
   </div>
 </header>
 
-<div class="shell-body" [class.rail-closed]="prefs.rail() === 'closed'"
-  [class.secondary-closed]="prefs.secondary() === 'closed'" [class.mobile-open]="mobileNav()">
+<div
+  class="shell-body"
+  [class.rail-closed]="prefs.rail() === 'closed'"
+  [class.secondary-closed]="prefs.secondary() === 'closed'"
+  [class.mobile-open]="mobileNav()"
+>
   <nav class="rail" [attr.aria-label]="t()('modules')">
     <div id="primary-modules" class="primary-modules">
-    @for (module of visible; track module.id) {
-      <a class="module-link" [routerLink]="module.route" [class.selected]="current()?.id === module.id"
-         [attr.aria-current]="current()?.id === module.id ? 'true' : null">
-        <span aria-hidden="true"><ng-container *ngComponentOutlet="module.icon" /></span>
-        <span class="module-label">{{ t()(module.label) }}</span>
-      </a>
-    }
+      @for (module of visible; track module.id) {
+        <a
+          class="module-link"
+          [routerLink]="module.route"
+          [class.selected]="current()?.id === module.id"
+          [attr.aria-current]="current()?.id === module.id ? 'true' : null"
+        >
+          <span aria-hidden="true"
+            ><ng-container *ngComponentOutlet="module.icon"
+          /></span>
+          <span class="module-label">{{ t()(module.label) }}</span>
+        </a>
+      }
     </div>
-    <button type="button" class="rail-toggle" [attr.aria-pressed]="prefs.rail() === 'closed'"
-      (click)="prefs.rail.update(value => value === 'open' ? 'closed' : 'open')">
+    <button
+      type="button"
+      class="rail-toggle"
+      [attr.aria-pressed]="prefs.rail() === 'closed'"
+      (click)="
+        prefs.rail.update((value) => (value === 'open' ? 'closed' : 'open'))
+      "
+    >
       <svg lucidePanelLeft aria-hidden="true"></svg>{{ t()('mainNavigation') }}
     </button>
   </nav>
   @if (current(); as module) {
     @if (module.groups.length) {
-      <nav #secondaryNav class="secondary" id="secondary" [attr.aria-label]="t()(module.label)" (keydown.escape)="closeMobileNavigation($event)">
+      <nav
+        #secondaryNav
+        class="secondary"
+        id="secondary"
+        [attr.aria-label]="t()(module.label)"
+        (keydown.escape)="closeMobileNavigation($event)"
+      >
         <p class="nav-title">{{ t()(module.label) }}</p>
         @for (group of module.groups; track group.id) {
-          <button type="button" class="group-button" [attr.aria-controls]="'group-' + group.id"
-            [attr.aria-expanded]="!groups().has(group.id)" (click)="toggleGroup(group.id)">
-            {{ t()(group.label) }} <span aria-hidden="true">{{ groups().has(group.id) ? '+' : '−' }}</span>
+          <button
+            type="button"
+            class="group-button"
+            [attr.aria-controls]="'group-' + group.id"
+            [attr.aria-expanded]="!groups().has(group.id)"
+            (click)="toggleGroup(group.id)"
+          >
+            {{ t()(group.label) }}
+            <span aria-hidden="true">{{
+              groups().has(group.id) ? '+' : '−'
+            }}</span>
           </button>
           <div [id]="'group-' + group.id" [hidden]="groups().has(group.id)">
             <ng-template #tree let-entries>
               <ul class="nav-tree">
                 @for (entry of entries; track entry.id) {
-                  <li><a [routerLink]="entry.route" routerLinkActive="selected" ariaCurrentWhenActive="page">{{ t()(entry.label) }}</a>
+                  <li>
+                    <a
+                      [routerLink]="entry.route"
+                      routerLinkActive="selected"
+                      ariaCurrentWhenActive="page"
+                      >{{ t()(entry.label) }}</a
+                    >
                     @if (entry.children?.length) {
-                      <ng-container *ngTemplateOutlet="tree; context: { $implicit: entry.children }" />
+                      <ng-container
+                        *ngTemplateOutlet="
+                          tree;
+                          context: { $implicit: entry.children }
+                        "
+                      />
                     }
                   </li>
                 }
               </ul>
             </ng-template>
-            <ng-container *ngTemplateOutlet="tree; context: { $implicit: group.entries }" />
+            <ng-container
+              *ngTemplateOutlet="tree; context: { $implicit: group.entries }"
+            />
           </div>
         }
       </nav>
@@ -93,13 +178,26 @@
       @if (current()?.groups?.length) {
         <div class="page-controls">
           @if (current()?.groups?.length) {
-            <button type="button" class="desktop-toggle" aria-controls="secondary"
-              [attr.aria-expanded]="prefs.secondary() === 'open'" (click)="toggleNavigation()">
-              <svg lucidePanelLeft aria-hidden="true"></svg>{{ t()('navigation') }}
+            <button
+              type="button"
+              class="desktop-toggle"
+              aria-controls="secondary"
+              [attr.aria-expanded]="prefs.secondary() === 'open'"
+              (click)="toggleNavigation()"
+            >
+              <svg lucidePanelLeft aria-hidden="true"></svg
+              >{{ t()('navigation') }}
             </button>
-            <button #mobileToggle type="button" class="mobile-toggle" aria-controls="secondary"
-              [attr.aria-expanded]="mobileNav()" (click)="toggleNavigation()">
-              <svg lucidePanelLeft aria-hidden="true"></svg>{{ t()('navigation') }}
+            <button
+              #mobileToggle
+              type="button"
+              class="mobile-toggle"
+              aria-controls="secondary"
+              [attr.aria-expanded]="mobileNav()"
+              (click)="toggleNavigation()"
+            >
+              <svg lucidePanelLeft aria-hidden="true"></svg
+              >{{ t()('navigation') }}
             </button>
           }
         </div>
@@ -107,10 +205,20 @@
       <router-outlet />
     </main>
     @if (contextPanel(); as panel) {
-      <aside class="context" id="context-panel" [hidden]="!panelOpen()" aria-labelledby="context-title" (keydown.escape)="closePanel()">
+      <aside
+        class="context"
+        id="context-panel"
+        [hidden]="!panelOpen()"
+        aria-labelledby="context-title"
+        (keydown.escape)="closePanel()"
+      >
         <div class="panel-heading">
-          <h2 #panelTitle id="context-title" tabindex="-1">{{ t()(panel.title) }}</h2>
-          <button type="button" (click)="closePanel()"><svg lucideX aria-hidden="true"></svg>{{ t()('close') }}</button>
+          <h2 #panelTitle id="context-title" tabindex="-1">
+            {{ t()(panel.title) }}
+          </h2>
+          <button type="button" (click)="closePanel()">
+            <svg lucideX aria-hidden="true"></svg>{{ t()('close') }}
+          </button>
         </div>
         <ng-container *ngComponentOutlet="panel.component" />
       </aside>
@@ -118,6 +226,8 @@
   </div>
 </div>
 <footer class="statusbar">
-  <span class="status-environment">{{ t()('local') }}</span><span>v{{ version }}</span><span>{{ t()('scope') }}</span>
+  <span class="status-environment">{{ t()('local') }}</span><span
+    >v{{ version }}</span
+  ><span>{{ t()('scope') }}</span>
   <span>{{ t()('notMonitored') }}</span>
 </footer>
