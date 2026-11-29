@@ -72,6 +72,55 @@ def check_execution_readiness_api(inventory):
         assert not readiness.is_valid({**blocked, "inputs": [invalid]})
 
 
+def check_production_release_api(manufacturing):
+    path = ("/v1/manufacturing/orders/{order_id}/lines/{line_id}/production-runs"
+            "/{sku}/{revision}/release")
+    resource = manufacturing["paths"][path]
+    assert set(resource) == {"parameters", "get", "post"}
+    assert manufacturing["security"] == [{"AccessToken": []}]
+    assert len(resource["parameters"]) == 6 and all(p["required"] for p in resource["parameters"])
+    for verb in ("get", "post"):
+        operation = resource[verb]
+        assert operation["x-contract-status"] == "proposed"
+        assert "security" not in operation
+        assert {"200", "400", "401", "403", "404", "503"} <= operation["responses"].keys()
+        assert operation["responses"]["200"]["$ref"] == "#/components/responses/RunRelease"
+    assert "requestBody" not in resource["get"]
+    assert resource["post"]["responses"]["201"]["$ref"] == "#/components/responses/RunRelease"
+    assert "413" in resource["post"]["responses"]
+    response = manufacturing["components"]["responses"]["RunRelease"]
+    assert response["headers"]["Cache-Control"]["schema"]["const"] == "no-store"
+
+    example = load(ROOT / "examples/manufacturing/novamotion-frame-release-v1.json")
+    blocked = load(ROOT / "examples/inventory/novamotion-frame-readiness-v1.json")
+    command = example["command"]
+    instructions = example["release"]
+    request_schema = api_validator(manufacturing, "ReleaseProductionRun")
+    response_schema = api_validator(manufacturing, "ReleasedProductionRun")
+    request_schema.validate(command)
+    response_schema.validate(instructions)
+    assert command["expected_plan_id"] == instructions["plan_id"]
+    assert all(instructions[key] == blocked[key] for key in (
+        "order_id", "line_id", "plan_id", "sku", "revision", "output_pieces", "unit",
+    ))
+    assert instructions["inputs"] == [
+        {"sku": row["sku"], "revision": row["revision"], "pieces": row["required_pieces"]}
+        for row in blocked["inputs"]
+    ]
+    for extra in ("actor_id", "tenant_id", "warehouse_id", "held_pieces", "output_pieces",
+                  "inputs", "run_id", "released_at", "operator_override"):
+        assert not request_schema.is_valid({**command, extra: instructions["run_id"]})
+    for invalid in ("", command["command_id"].upper(), command["command_id"] + "\n",
+                    "00000000-0000-0000-0000-000000000000"):
+        assert not request_schema.is_valid({**command, "command_id": invalid})
+    for change in ({"state": "completed"}, {"stock_posted": True}, {"actor_id": instructions["run_id"]},
+                   {"output_pieces": "0"}, {"inputs": []}):
+        assert not response_schema.is_valid({**instructions, **change})
+    conflict = api_validator(manufacturing, "ReleaseRunConflict")
+    conflict.validate({"code": "inputs_blocked"})
+    assert not conflict.is_valid({"code": "inputs_blocked", "release": instructions})
+
+
 def check_receipt_intent_api(inventory, first_posted, second_posted):
     # Check protocol shapes only; actor binding, duplicate header rejection, atomicity and
     # recovery across sign-in require runtime evidence before activation.
@@ -308,6 +357,7 @@ assert not budget_wire.is_valid({key: value for key, value in budget_policy.item
 procurement_api = yaml.safe_load((ROOT / "openapi/procurement-v1.yaml").read_text())
 inventory_api = yaml.safe_load((ROOT / "openapi/inventory-v1.yaml").read_text())
 check_execution_readiness_api(inventory_api)
+check_production_release_api(yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text()))
 check_receipt_contracts(procurement_api, inventory_api)
 draft_terms = api_validator(procurement_api, "SavePurchaseTerms")
 terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [

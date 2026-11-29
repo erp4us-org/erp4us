@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: erp4us Manufacturing planning
   version: 1.0.0
-  description: Read-only gross requirements against a stored, revisioned manufacturing structure. No stock or purchase changes.
+  description: Gross planning against a stored, revisioned manufacturing structure, plus a proposed synthetic run-release contract. No stock or purchase changes.
 security:
   - AccessToken: []
 paths:
@@ -71,13 +71,128 @@ paths:
         '409': { description: Inconsistent or cyclic bill of materials }
         '422': { description: Invalid request data or range }
         '503': { description: Catalog storage unavailable }
+  /v1/manufacturing/orders/{order_id}/lines/{line_id}/production-runs/{sku}/{revision}/release:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/RunId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/RunId' } }
+      - { in: path, name: order_id, required: true, schema: { $ref: '#/components/schemas/RunId' } }
+      - { in: path, name: line_id, required: true, schema: { $ref: '#/components/schemas/RunId' } }
+      - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/RunSku' } }
+      - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/RunRevision' } }
+    get:
+      operationId: getPreviewProductionRunRelease
+      x-contract-status: proposed
+      description: >
+        Recover the immutable released instructions by the exact Sales line and assembly pin, even across a new
+        sign-in. Requires manufacturing.production-run.read in the verified scope. This does not report current
+        stock, actuals, or whether the run was completed; it never releases or books a run.
+      responses:
+        '200': { $ref: '#/components/responses/RunRelease' }
+        '400': { description: Invalid scope or selector }
+        '401': { description: Missing or invalid credential }
+        '403': { description: Missing scoped run-read grant }
+        '404': { description: No such release visible in the authorized scope }
+        '503': { description: Release data cannot be verified }
+    post:
+      operationId: releasePreviewProductionRun
+      x-contract-status: proposed
+      description: >
+        Requires manufacturing.production-run.release and manufacturing.production-run.read. Before a new release,
+        verify the pending make row and its whole eligible holds from Inventory with the same authorized actor and
+        scope; its material-plan and production-readiness read grants are independently required. Only the exact
+        expected frozen plan and a freshly verified ready result can create instructions. Ignore client claims
+        about stock, scope or quantities. No stock effect, completion, backdating or supplier action is authorized.
+        Under an owner-side uniqueness guard, persist one release for the scoped Sales line and pinned assembly,
+        including the stable releasing actor and command. An identical replay by that same currently authorized
+        actor returns the original snapshot even when Inventory is unavailable. A second release command,
+        a reused command ID with changed selectors, or changed actor cannot replace or duplicate a release.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReleaseProductionRun' }
+      responses:
+        '201': { $ref: '#/components/responses/RunRelease' }
+        '200': { $ref: '#/components/responses/RunRelease' }
+        '400': { description: 'Invalid scope, selector or command' }
+        '401': { description: Missing or invalid credential }
+        '403': { description: Missing required scoped grant }
+        '404': { description: No such frozen plan or pending make row visible in the authorized scope }
+        '409':
+          description: Known input shortage, stale plan, ineligible run, or conflicting command; no new release
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReleaseRunConflict' }
+        '413': { description: Command exceeds the 1024 byte limit }
+        '503': { description: A safe decision or confirmed write outcome is unavailable; use scoped recovery or retry the identical command }
 components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
   parameters:
     Tenant: { name: X-Erp4us-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
     Organization: { name: X-Erp4us-Organization, in: header, required: true, schema: { type: string, format: uuid } }
+  responses:
+    RunRelease:
+      description: Immutable Manufacturing instructions; not evidence of posted stock or current readiness.
+      headers:
+        Cache-Control: { required: true, schema: { type: string, const: no-store } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ReleasedProductionRun' }
   schemas:
+    RunId:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\s\S])'
+      not: { const: '00000000-0000-0000-0000-000000000000' }
+    RunSku: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+    RunRevision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
+    RunPieces: { type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
+    ReleaseProductionRun:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_plan_id]
+      properties:
+        command_id: { $ref: '#/components/schemas/RunId' }
+        expected_plan_id: { $ref: '#/components/schemas/RunId' }
+    ReleaseRunConflict:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: { enum: [inputs_blocked, plan_changed, run_ineligible, already_released, command_conflict] }
+    ReleasedProductionRun:
+      type: object
+      additionalProperties: false
+      required: [state, run_id, order_id, line_id, plan_id, sku, revision, output_pieces, unit, inputs, released_at]
+      properties:
+        state: { const: released }
+        run_id: { $ref: '#/components/schemas/RunId' }
+        order_id: { $ref: '#/components/schemas/RunId' }
+        line_id: { $ref: '#/components/schemas/RunId' }
+        plan_id: { $ref: '#/components/schemas/RunId' }
+        sku: { $ref: '#/components/schemas/RunSku' }
+        revision: { $ref: '#/components/schemas/RunRevision' }
+        output_pieces: { $ref: '#/components/schemas/RunPieces' }
+        unit: { const: EA }
+        released_at: { type: string, format: date-time }
+        inputs:
+          type: array
+          description: Exact direct input requirements, unique and sorted by SKU and revision.
+          minItems: 1
+          maxItems: 32
+          uniqueItems: true
+          items:
+            type: object
+            additionalProperties: false
+            required: [sku, revision, pieces]
+            properties:
+              sku: { $ref: '#/components/schemas/RunSku' }
+              revision:
+                oneOf:
+                  - { type: 'null' }
+                  - { $ref: '#/components/schemas/RunRevision' }
+              pieces: { $ref: '#/components/schemas/RunPieces' }
     Product:
       type: object
       required: [sku, name, revision, price_eur]
