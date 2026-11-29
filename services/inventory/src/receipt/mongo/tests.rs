@@ -633,6 +633,30 @@ async fn mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales() 
     let store = Store::open(&db).await.unwrap();
     store.initialize_production_proof().await.unwrap();
     let (frame, mut plan) = fixture();
+    let scope = erp4us_identity::Scope {
+        tenant: frame.tenant_id.unwrap(),
+        organization: frame.organization_id.unwrap(),
+        actor: SCOPE.actor,
+    };
+    let (order, line) = (frame.payload.order_id, frame.payload.line_id);
+    let root_item = Item {
+        sku: "NM-1000".into(),
+        revision: Some("A".into()),
+    };
+    let readiness = async || {
+        store
+            .observe_before_production(scope, order, line, &root_item)
+            .await
+    };
+    let child_holds = async || {
+        readiness()
+            .await
+            .unwrap()
+            .inputs
+            .into_values()
+            .map(|input| input.held)
+            .collect::<Vec<_>>()
+    };
     let saved_line = plan.get_document("_id").unwrap().clone();
     let basis = plan.get_document_mut("plan").unwrap();
     let warehouse = Warehouse {
@@ -706,11 +730,13 @@ async fn mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales() 
     let frame = || serde_json::from_value(frame_body.clone()).unwrap();
     let drive_run = || serde_json::from_value(drive.clone()).unwrap();
     let final_run = || serde_json::from_value(root.clone()).unwrap();
+    assert_eq!(child_holds().await, [0, 0]);
     let ResultOfPosting::Created(frame_result) =
         store.post_production_proof(frame()).await.unwrap()
     else {
         panic!("first frame posting")
     };
+    assert_eq!(child_holds().await, [10, 0]);
     assert_eq!(
         store.post_production_proof(final_run()).await,
         Err(Failure::Rejected(Reject::PlanIneligible))
@@ -720,6 +746,7 @@ async fn mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales() 
     else {
         panic!("first drive posting")
     };
+    assert_eq!(child_holds().await, [10, 10]);
 
     let postings = store.majority_read(POSTINGS);
     let drive_id = drive_result.get_document("_id").unwrap();
@@ -732,6 +759,10 @@ async fn mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales() 
         .unwrap();
     assert_eq!(
         store.post_production_proof(final_run()).await,
+        Err(Failure::Rejected(Reject::InvalidState))
+    );
+    assert_eq!(
+        readiness().await,
         Err(Failure::Rejected(Reject::InvalidState))
     );
     postings
@@ -806,6 +837,10 @@ async fn mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales() 
         outcomes => panic!("one final posting and its replay: {outcomes:?}"),
     };
     assert_stock([10, 0, 0]).await;
+    assert_eq!(
+        readiness().await,
+        Err(Failure::Rejected(Reject::PlanIneligible))
+    );
     let fulfilled = reservation
         .find_one(doc! {"_id": &saved_line})
         .await

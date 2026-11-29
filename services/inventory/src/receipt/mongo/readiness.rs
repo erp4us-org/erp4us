@@ -1,9 +1,9 @@
-//! Read-only replica-set proof before production posting exists. This is not
-//! a routed API; once production posts, its dedicated hold records must also
-//! participate in the same scoped snapshot.
+//! Read-only production readiness proof; this is not a routed API.
 
 use super::{
-    Failure, LINES, Organization, PlanRowKey, Reject, SalesLine, StockKey, Store, records,
+    Failure, Organization, Reject, SalesLine, Store,
+    production::{Execution, POSTINGS, posting_key, read_stock},
+    records,
 };
 use crate::{
     material_plan::execution_basis,
@@ -59,78 +59,74 @@ impl Store {
             let basis =
                 execution_basis::decode(&saved, scope, order, line, output).map_err(reject)?;
             let (plan, id, warehouse) = records::plan_header(&saved, sales)?;
-            let guard = records::waiting_guard(plan, sales, id, warehouse)?;
+            let revision = output.revision.as_deref().ok_or(Reject::InvalidState)?;
+            let key = posting_key(sales, id, &output.sku, revision);
+            if let Some(posted) = self
+                .db
+                .collection::<Document>(POSTINGS)
+                .find_one(doc! {"_id": &key})
+                .session(&mut *session)
+                .await?
+            {
+                if posted.get_i32("schemaVersion") != Ok(records::SCHEMA)
+                    || posted.get_document("_id") != Ok(&key)
+                    || posted.get_document("reservationKey") != Ok(&records::sales_key(sales))
+                    || records::id(&posted, "warehouseId")? != warehouse
+                {
+                    return Err(Reject::InvalidState.into());
+                }
+                return Err(Reject::PlanIneligible.into());
+            }
+            let mut guard = records::waiting_guard(plan, sales, id, warehouse)?;
+            guard.insert("reserved", 0);
             if !self
                 .db
                 .collection::<Document>("reservations")
                 .find_one(guard.clone())
                 .session(&mut *session)
                 .await?
-                .is_some_and(|row| records::is_waiting(&row, &guard))
+                .is_some_and(|row| {
+                    records::is_waiting(&row, &guard) && row.get_i32("reserved") == Ok(0)
+                })
             {
                 return Err(Reject::InvalidState.into());
             }
 
             let balances = self.db.collection::<Document>("balances");
-            let lines = self.db.collection::<Document>(LINES);
-            let mut holds = basis.original_holds;
-            for (item, held) in &mut holds {
-                let row = PlanRowKey {
-                    sales,
-                    plan: basis.plan,
-                    stock: StockKey {
-                        scope: sales.scope,
-                        warehouse: basis.warehouse,
-                        item: item.clone(),
-                    },
-                };
-                let stock = records::stock_key(&row.stock);
-                let balance = balances
-                    .find_one(doc! {"_id": &stock})
-                    .session(&mut *session)
-                    .await?
-                    .filter(|balance| {
-                        balance.get_document("_id") == Ok(&stock)
-                            && balance.get_i32("schemaVersion") == Ok(records::SCHEMA)
-                    })
-                    .ok_or(Reject::InvalidState)?;
-                // Absence uses the explicit original hold before any posted
-                // receipt, not expected deliveries or the free-stock balance.
-                if let Some(current) = lines
-                    .find_one(doc! {"_id": records::row_key(&row)})
-                    .session(&mut *session)
-                    .await?
-                {
-                    let (binding, allocation) = records::read_line(&current)?;
-                    let original = binding.binding.row.original;
-                    let required = basis
-                        .requirements
-                        .inputs
-                        .get(item)
-                        .ok_or(Reject::InvalidState)?;
-                    if binding.binding.row.key != row
-                        || item.revision.is_some()
-                        || original.requested != *required
-                        || original.held != *held
-                    {
-                        return Err(Reject::InvalidState.into());
+            let execution = Execution {
+                sales,
+                plan: id,
+                warehouse,
+            };
+            let mut holds = BTreeMap::new();
+            for (item, &required) in &basis.requirements.inputs {
+                let held = match &item.revision {
+                    None => {
+                        self.leaf_hold(session, &saved, execution, item, required)
+                            .await?
                     }
-                    *held = allocation.held;
-                }
-                let free = balance
-                    .get_i32("available")
-                    .map_err(|_| Reject::InvalidState)?;
-                let on_hand = balance
-                    .get_i32("onHand")
-                    .map_err(|_| Reject::InvalidState)?;
-                if free < 0
-                    || *held < 0
-                    || free
-                        .checked_add(*held)
-                        .is_none_or(|accounted| accounted > on_hand)
+                    Some(_) => {
+                        if basis.original_holds.get(item) != Some(&0) {
+                            return Err(Reject::PlanIneligible.into());
+                        }
+                        if self
+                            .child_hold(session, execution, item, output, required)
+                            .await?
+                            .is_some()
+                        {
+                            required
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if !read_stock(&balances, session, &execution.stock(item), held)
+                    .await?
+                    .consistent()
                 {
                     return Err(Reject::InvalidState.into());
                 }
+                holds.insert(item.clone(), held);
             }
             Ok(Observation {
                 plan: basis.plan,

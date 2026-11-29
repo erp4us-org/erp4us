@@ -16,7 +16,7 @@ pub(super) const POSTINGS: &str = "production_stock_postings";
 pub(super) const CONSUMPTIONS: &str = "production_hold_consumptions";
 
 mod holds;
-use holds::{Execution, posting_key};
+pub(super) use holds::{Execution, posting_key};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum ResultOfPosting {
@@ -175,7 +175,8 @@ impl Store {
                     }
                     let claim = self
                         .child_hold(session, execution, item, &run.output, required)
-                        .await?;
+                        .await?
+                        .ok_or(Reject::PlanIneligible)?;
                     child_claims.push(claim);
                     required
                 }
@@ -265,7 +266,7 @@ impl Store {
     }
 }
 
-async fn read_stock(
+pub(super) async fn read_stock(
     balances: &Collection<Document>,
     session: &mut ClientSession,
     key: &Document,

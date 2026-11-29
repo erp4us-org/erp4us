@@ -87,7 +87,7 @@ pub(crate) struct Stock {
 }
 
 impl Stock {
-    fn consistent(self) -> bool {
+    pub(crate) fn consistent(self) -> bool {
         self.held >= 0
             && self.available >= 0
             && self

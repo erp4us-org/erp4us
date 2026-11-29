@@ -1,14 +1,14 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct Execution {
-    pub(super) sales: SalesLine,
-    pub(super) plan: Uuid,
-    pub(super) warehouse: Uuid,
+pub(in crate::receipt::mongo) struct Execution {
+    pub(in crate::receipt::mongo) sales: SalesLine,
+    pub(in crate::receipt::mongo) plan: Uuid,
+    pub(in crate::receipt::mongo) warehouse: Uuid,
 }
 
 impl Execution {
-    pub(super) fn stock(self, item: &Item) -> Document {
+    pub(in crate::receipt::mongo) fn stock(self, item: &Item) -> Document {
         stock_key(&StockKey {
             scope: self.sales.scope,
             warehouse: self.warehouse,
@@ -17,7 +17,12 @@ impl Execution {
     }
 }
 
-pub(super) fn posting_key(sales: SalesLine, plan: Uuid, sku: &str, revision: &str) -> Document {
+pub(in crate::receipt::mongo) fn posting_key(
+    sales: SalesLine,
+    plan: Uuid,
+    sku: &str,
+    revision: &str,
+) -> Document {
     doc! {
         "tenantId": sales.scope.tenant.to_string(), "organizationId": sales.scope.organization.to_string(),
         "planId": plan.to_string(), "sku": sku, "revision": revision,
@@ -25,7 +30,7 @@ pub(super) fn posting_key(sales: SalesLine, plan: Uuid, sku: &str, revision: &st
 }
 
 impl Store {
-    pub(super) async fn leaf_hold(
+    pub(in crate::receipt::mongo) async fn leaf_hold(
         &self,
         session: &mut ClientSession,
         record: &Document,
@@ -57,26 +62,28 @@ impl Store {
         }
     }
 
-    pub(super) async fn child_hold(
+    pub(in crate::receipt::mongo) async fn child_hold(
         &self,
         session: &mut ClientSession,
         scope: Execution,
         child: &Item,
         parent: &Item,
         required: i32,
-    ) -> Result<Document, Step> {
+    ) -> Result<Option<Document>, Step> {
         let (Some(child_revision), Some(parent_revision)) = (&child.revision, &parent.revision)
         else {
             return Err(Reject::InvalidState.into());
         };
         let key = posting_key(scope.sales, scope.plan, &child.sku, child_revision);
-        let posting = self
+        let Some(posting) = self
             .db
             .collection::<Document>(POSTINGS)
             .find_one(doc! {"_id": &key})
             .session(&mut *session)
             .await?
-            .ok_or(Reject::PlanIneligible)?;
+        else {
+            return Ok(None);
+        };
         let hold = doc! {"sku": &parent.sku, "revision": parent_revision, "pieces": required};
         if posting.get_i32("schemaVersion") != Ok(SCHEMA)
             || posting.get_document("_id") != Ok(&key)
@@ -98,7 +105,7 @@ impl Store {
         }
         // The separate unique child claim will commit with the parent. The
         // child posting/result stay immutable and replayable after consumption.
-        Ok(doc! {"_id": key, "schemaVersion": SCHEMA,
-        "childPostingId": records::id(&posting, "postingId")?.to_string(), "pieces": required})
+        Ok(Some(doc! {"_id": key, "schemaVersion": SCHEMA,
+        "childPostingId": records::id(&posting, "postingId")?.to_string(), "pieces": required}))
     }
 }
