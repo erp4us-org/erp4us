@@ -1,4 +1,6 @@
 mod domain;
+#[cfg(test)]
+mod run_release;
 
 use axum::{
     Json, Router,
