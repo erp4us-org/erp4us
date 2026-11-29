@@ -11,6 +11,7 @@ from uuid import uuid4
 
 
 PLANNER = "synthetic-allocation-planner"
+EXPLAINER = "synthetic-path-explainer"
 RECEIVER = "synthetic-allocation-receiver"
 READ_ALLOCATION = "inventory.material-allocation.read"
 READ_SOURCE = "procurement.purchase-order.receipt-source.read"
@@ -56,6 +57,10 @@ def fixture_identity():
         "actor_id": str(uuid4()),
         "grants": [grant(TENANT, ORGANIZATION, READ_SOURCE,
                          "inventory.purchase-receipt.read", "inventory.purchase-receipt.post")],
+    }
+    policy["principals"][EXPLAINER] = {
+        "actor_id": str(uuid4()),
+        "grants": [grant(TENANT, ORGANIZATION, READ_ALLOCATION, "manufacturing.plan.read")],
     }
     policy_path.write_text(json.dumps(policy) + "\n")
 
@@ -129,6 +134,25 @@ def exercise(compose):
         assert allocation(expected=404, scope=scope) is None
     print("Inventory verified 20 needed / 8 held / 12 missing through the live plan")
 
+    def paths(revision, *, sku="NM-ENDPLATE", **kwargs):
+        arguments = {"subject": EXPLAINER, **kwargs}
+        path = f"{allocation_path}/materials/{sku}/paths?allocation_revision={revision}"
+        return call(path, origin=INVENTORY, **arguments)
+
+    first_trace = paths(first["allocation_revision"])
+    assert first_trace == {
+        "plan_id": historical["id"], "sku": "NM-ENDPLATE",
+        "allocation_revision": first["allocation_revision"], "attribution": "single_affected_path",
+        "paths": [{"reference": first_trace["paths"][0]["reference"], "segments": [
+            {"sku": "NM-1000", "revision": "A"}, {"sku": "NM-1100", "revision": "A"},
+            {"sku": "NM-ENDPLATE", "revision": None},
+        ]}],
+    }
+    assert paths(first["allocation_revision"], subject=PLANNER, expected=403) is None
+    assert paths(first["allocation_revision"], sku="NM-SCREW", expected=409) == {
+        "code": "material_shortage_not_established"
+    }
+
     handoff_path = f"{plan_path}/procurement-handoff"
     assert request(handoff_path, b"", origin=INVENTORY)[0] == 201
     proposal_path = f"/v1/procurement/proposals/by-plan/{historical['id']}"
@@ -180,6 +204,10 @@ def exercise(compose):
                       for row in first["materials"]]
     assert after["materials"] == expected_after
     assert call(plan_path, origin=INVENTORY) == historical
+    assert paths(first["allocation_revision"], expected=409) == {"code": "allocation_revision_changed"}
+    assert paths(after["allocation_revision"]) == {
+        **first_trace, "allocation_revision": after["allocation_revision"]
+    }
 
     compose("stop", "procurement")
     compose("restart", "inventory")
@@ -189,6 +217,10 @@ def exercise(compose):
     assert reopened["allocation_revision"] == after["allocation_revision"]
     assert reopened["materials"] == expected_after
     print("Issued supply left holds unchanged; real receipt, allocation and recovered replay verified 20 / 14 / 6")
+    compose("stop", "manufacturing")
+    assert paths(reopened["allocation_revision"], expected=503) is None
+    assert allocation()["materials"] == expected_after
+    print("Pinned path reauthorized; stale revisions and unavailable Manufacturing disclose no paths")
 
 
 def main():
