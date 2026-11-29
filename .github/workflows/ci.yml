@@ -84,7 +84,7 @@ jobs:
         run: cargo build --locked -p inventory && python3 tests/integration/inventory.py
       - name: Exercise Inventory receipt atomicity and durable recovery on replica sets
         run: python3 tests/integration/inventory_receipt.py
-      - name: Exercise Manufacturing release uniqueness and recovery on a replica set
+      - name: Exercise Manufacturing release and completion recovery on replica sets
         run: python3 tests/integration/manufacturing_release.py
       - name: Check synthetic receipt identity isolation without starting a provider
         run: python3 tests/integration/preview_receiving_identity.py

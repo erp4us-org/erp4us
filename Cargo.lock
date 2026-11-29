@@ -1356,9 +1356,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "erp4us-identity",
+ "erp4us-messaging",
  "mongodb",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tracing",
  "tracing-subscriber",

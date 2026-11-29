@@ -16,23 +16,23 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 const RELEASES: &str = "production_run_releases";
+pub(super) const READ_LIMIT: Duration = Duration::from_secs(5);
 const SCHEMA: i32 = 1;
-const READ_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
-enum Failure {
+pub(super) enum Failure {
     Rejected(Reject),
     Unavailable,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Saved {
-    release: Release,
+pub(super) struct Saved {
+    pub(super) release: Release,
     released_at: DateTime,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome {
+pub(super) enum Outcome {
     Created(Saved),
     Replay(Saved),
 }
@@ -41,7 +41,7 @@ fn scope_key(run: &RunKey) -> Document {
     doc! {"tenantId": run.tenant.to_string(), "organizationId": run.organization.to_string()}
 }
 
-fn run_key(run: &RunKey) -> Document {
+pub(super) fn run_key(run: &RunKey) -> Document {
     let mut key = scope_key(run);
     key.extend(doc! {
         "orderId": run.order.to_string(), "lineId": run.line.to_string(),
@@ -50,56 +50,83 @@ fn run_key(run: &RunKey) -> Document {
     key
 }
 
-fn command_key(intent: &Intent) -> Document {
-    let mut key = scope_key(&intent.run);
-    key.insert("commandId", intent.command.to_string());
+pub(super) fn command_key(run: &RunKey, command: Uuid) -> Document {
+    let mut key = scope_key(run);
+    key.insert("commandId", command.to_string());
     key
 }
 
-fn record(saved: &Saved) -> Document {
-    let release = &saved.release;
-    let intent = &release.intent;
-    let inputs: Vec<_> = release
-        .instruction
-        .inputs
+pub(super) fn command_selector(run: &RunKey, command: Uuid) -> Document {
+    doc! {
+        "commandKey.tenantId": run.tenant.to_string(),
+        "commandKey.organizationId": run.organization.to_string(),
+        "commandKey.commandId": command.to_string(),
+    }
+}
+
+pub(super) fn input_documents(inputs: &BTreeMap<Item, i32>) -> Vec<Document> {
+    inputs
         .iter()
         .map(|(item, pieces)| {
             doc! {
                 "sku": &item.sku, "revision": &item.revision, "pieces": *pieces,
             }
         })
-        .collect();
+        .collect()
+}
+
+fn record(saved: &Saved) -> Document {
+    let release = &saved.release;
+    let intent = &release.intent;
     doc! {
-        "_id": run_key(&intent.run), "schemaVersion": SCHEMA, "commandKey": command_key(intent),
+        "_id": run_key(&intent.run), "schemaVersion": SCHEMA,
+        "commandKey": command_key(&intent.run, intent.command),
         "actorId": intent.actor.to_string(), "planId": intent.expected_plan.to_string(),
         "runId": release.id.to_string(), "releasedAt": saved.released_at,
-        "outputPieces": release.instruction.output_pieces, "inputs": inputs,
+        "outputPieces": release.instruction.output_pieces, "inputs": input_documents(&release.instruction.inputs),
     }
 }
 
+pub(super) fn id(row: &Document, key: &str) -> Option<Uuid> {
+    let raw = row.get_str(key).ok()?;
+    Uuid::try_parse(raw)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == raw)
+}
+
+pub(super) fn item(row: &Document) -> Option<Item> {
+    let item = Item {
+        sku: row.get_str("sku").ok()?.into(),
+        revision: match row.get("revision")? {
+            Bson::Null => None,
+            Bson::String(revision) => Some(revision.clone()),
+            _ => return None,
+        },
+    };
+    item.valid().then_some(item)
+}
+
+pub(super) fn pieces(row: &Document, key: &str) -> Option<i32> {
+    row.get_i32(key)
+        .ok()
+        .filter(|value| (1..=MAX_PIECES).contains(value))
+}
+
+pub(super) fn read_inputs(row: &Document) -> Option<Vec<(Item, i32)>> {
+    let source = row.get_array("inputs").ok()?;
+    if !(1..=MAX_INPUTS).contains(&source.len()) {
+        return None;
+    }
+    source
+        .iter()
+        .map(|entry| {
+            let entry = entry.as_document()?;
+            Some((item(entry)?, pieces(entry, "pieces")?))
+        })
+        .collect()
+}
+
 fn read(row: &Document) -> Option<Saved> {
-    fn id(row: &Document, key: &str) -> Option<Uuid> {
-        let raw = row.get_str(key).ok()?;
-        Uuid::try_parse(raw)
-            .ok()
-            .filter(|id| !id.is_nil() && id.to_string() == raw)
-    }
-    fn item(row: &Document) -> Option<Item> {
-        let item = Item {
-            sku: row.get_str("sku").ok()?.into(),
-            revision: match row.get("revision")? {
-                Bson::Null => None,
-                Bson::String(revision) => Some(revision.clone()),
-                _ => return None,
-            },
-        };
-        item.valid().then_some(item)
-    }
-    fn pieces(row: &Document, key: &str) -> Option<i32> {
-        row.get_i32(key)
-            .ok()
-            .filter(|value| (1..=MAX_PIECES).contains(value))
-    }
     if row.get_i32("schemaVersion") != Ok(SCHEMA) {
         return None;
     }
@@ -118,19 +145,12 @@ fn read(row: &Document) -> Option<Saved> {
         id(row, "planId")?,
     )
     .ok()?;
-    if *run != run_key(&intent.run) || *command != command_key(&intent) {
-        return None;
-    }
-    let source = row.get_array("inputs").ok()?;
-    if !(1..=MAX_INPUTS).contains(&source.len()) {
+    if *run != run_key(&intent.run) || *command != command_key(&intent.run, intent.command) {
         return None;
     }
     let mut inputs = BTreeMap::new();
-    for entry in source {
-        let entry = entry.as_document()?;
-        let input = item(entry)?;
-        if input == intent.run.assembly || inputs.insert(input, pieces(entry, "pieces")?).is_some()
-        {
+    for (input, pieces) in read_inputs(row)? {
+        if input == intent.run.assembly || inputs.insert(input, pieces).is_some() {
             return None;
         }
     }
@@ -150,36 +170,46 @@ fn read(row: &Document) -> Option<Saved> {
     (record(&saved) == *row).then_some(saved)
 }
 
-struct Store {
+pub(super) struct Store {
     db: Database,
     releases: Collection<Document>,
 }
 
-impl Store {
-    async fn open(db: Database) -> Result<Self, Failure> {
-        let options = CollectionOptions::builder()
-            .write_concern(
-                WriteConcern::builder()
-                    .w(Acknowledgment::Majority)
-                    .w_timeout(READ_LIMIT)
-                    .build(),
-            )
-            .build();
-        let releases = db.collection_with_options(RELEASES, options);
-        // The deterministic _id is the run uniqueness guard. The second
-        // index claims the command in the same single-document insert.
-        releases
+pub(super) async fn open_scoped_records(
+    db: &Database,
+    collection: &str,
+    index: &str,
+) -> mongodb::error::Result<Collection<Document>> {
+    let options = CollectionOptions::builder()
+        .write_concern(
+            WriteConcern::builder()
+                .w(Acknowledgment::Majority)
+                .w_timeout(READ_LIMIT)
+                .build(),
+        )
+        .build();
+    let records = db.collection_with_options(collection, options);
+    // The deterministic _id is the run uniqueness guard. The second
+    // index claims the command in the same single-document insert.
+    records
             .create_index(
                 IndexModel::builder()
                     .keys(doc! {"commandKey.tenantId": 1, "commandKey.organizationId": 1, "commandKey.commandId": 1})
                     .options(
                         IndexOptions::builder()
-                            .name("unique_scoped_release_command".to_owned())
+                            .name(index.to_owned())
                             .unique(true)
                             .build(),
                     )
                     .build(),
             )
+            .await?;
+    Ok(records)
+}
+
+impl Store {
+    pub(super) async fn open(db: Database) -> Result<Self, Failure> {
+        let releases = open_scoped_records(&db, RELEASES, "unique_scoped_release_command")
             .await
             .map_err(|_| Failure::Unavailable)?;
         Ok(Self { db, releases })
@@ -203,7 +233,7 @@ impl Store {
         }
     }
 
-    async fn instructions(&self, run: &RunKey) -> Result<Option<Saved>, Failure> {
+    pub(super) async fn instructions(&self, run: &RunKey) -> Result<Option<Saved>, Failure> {
         timeout(READ_LIMIT, async {
             let mut session = self
                 .db
@@ -240,14 +270,7 @@ impl Store {
                 .row(&mut session, doc! {"_id": run_key(&intent.run)})
                 .await?;
             let by_command = self
-                .row(
-                    &mut session,
-                    doc! {
-                        "commandKey.tenantId": intent.run.tenant.to_string(),
-                        "commandKey.organizationId": intent.run.organization.to_string(),
-                        "commandKey.commandId": intent.command.to_string(),
-                    },
-                )
+                .row(&mut session, command_selector(&intent.run, intent.command))
                 .await?;
             match recover(
                 intent,
@@ -264,7 +287,7 @@ impl Store {
         .map_err(|_| Failure::Unavailable)?
     }
 
-    async fn establish(
+    pub(super) async fn establish(
         &self,
         intent: Intent,
         observe: impl AsyncFnOnce() -> Result<Observation, Failure>,
@@ -294,4 +317,4 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -7,6 +7,9 @@ use erp4us_identity::Scope;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+mod fact;
+mod store;
+
 struct Measured {
     command: Uuid,
     released_run: Uuid,
@@ -83,7 +86,7 @@ impl Completion {
         })
     }
 
-    fn accept(self, release: &Release) -> Result<AcceptedActuals, Reject> {
+    fn validate_release(&self, release: &Release) -> Result<(), Reject> {
         if release.intent.run != self.run {
             return Err(Reject::HiddenRelease);
         }
@@ -93,6 +96,11 @@ impl Completion {
         if release.id != self.released_run {
             return Err(Reject::RunChanged);
         }
+        Ok(())
+    }
+
+    fn accept(self, release: &Release) -> Result<AcceptedActuals, Reject> {
+        self.validate_release(release)?;
         if self.actuals.output != release.instruction.output_pieces
             || self.actuals.inputs != release.instruction.inputs
         {
@@ -118,7 +126,7 @@ mod tests {
         }
     }
 
-    fn release() -> Release {
+    pub(super) fn release() -> Release {
         let (intent, _) = fixture();
         Release {
             id: Uuid::from_u128(8),
@@ -134,7 +142,7 @@ mod tests {
         }
     }
 
-    fn measured(release: &Release) -> Measured {
+    pub(super) fn measured(release: &Release) -> Measured {
         Measured {
             command: Uuid::from_u128(9),
             released_run: release.id,
@@ -147,7 +155,7 @@ mod tests {
         }
     }
 
-    fn command(release: &Release, measured: Measured) -> Result<Completion, Reject> {
+    pub(super) fn command(release: &Release, measured: Measured) -> Result<Completion, Reject> {
         let run = &release.intent.run;
         Completion::new(
             Scope {

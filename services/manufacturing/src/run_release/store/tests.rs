@@ -43,9 +43,7 @@ fn bson_is_scoped_versioned_and_fails_closed_on_corruption() {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires the dedicated loopback test replica set from tests/integration/manufacturing_release.py"]
-async fn mongo_serializes_release_and_recovers_the_original_instruction() {
+pub(in crate::run_release) async fn fixture_options() -> ClientOptions {
     let uri = std::env::var("MANUFACTURING_RELEASE_TEST_MONGO_URI").expect("isolated replica set");
     let options = ClientOptions::parse(uri).await.unwrap();
     assert!(matches!(options.hosts.as_slice(),
@@ -62,6 +60,17 @@ async fn mongo_serializes_release_and_recovers_the_original_instruction() {
     let marker = Uuid::try_parse(suffix).unwrap();
     assert_eq!(marker.get_version_num(), 4);
     assert_eq!(marker.simple().to_string(), suffix);
+    options
+}
+
+#[tokio::test]
+#[ignore = "requires the dedicated loopback test replica set from tests/integration/manufacturing_release.py"]
+async fn mongo_serializes_release_and_recovers_the_original_instruction() {
+    let options = fixture_options().await;
+    let db = Client::with_options(options.clone())
+        .unwrap()
+        .default_database()
+        .unwrap();
     let store = Store::open(db.clone()).await.unwrap();
     let (intent, blocked) = fixture();
     assert_eq!(store.instructions(&intent.run).await.unwrap(), None);
