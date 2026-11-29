@@ -1,0 +1,147 @@
+openapi: 3.1.0
+info:
+  title: Inventory material allocation by Sales line (proposal)
+  version: 1.0.0
+  description: >
+    Proposed for #126. Not implemented, registered, or enabled in the Manufacturing Preview.
+    Covers whole-EA leaf material holds for one supported pinned plan, not build readiness.
+x-contract-status: proposed
+security:
+  - AccessToken: []
+paths:
+  /v1/inventory/reservations/{order_id}/{line_id}/material-allocation:
+    get:
+      operationId: getMaterialAllocation
+      description: >
+        Read-only. Inventory verifies the bearer, selected tenant and organization, and the
+        proposed inventory.material-allocation.read grant before looking up the scoped line.
+        No purchase line, warehouse selection, or caller-supplied plan is needed. No request
+        body, filters, or pagination. Return all eligible leaf rows from one Inventory snapshot
+        or no quantities. Responses must not be cached.
+      parameters:
+        - in: header
+          name: X-Erp4us-Tenant
+          required: true
+          schema: { type: string, format: uuid }
+        - in: header
+          name: X-Erp4us-Organization
+          required: true
+          schema: { type: string, format: uuid }
+        - in: path
+          name: order_id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: path
+          name: line_id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Verified leaf material quantities for the authorized line at the stated snapshot.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MaterialAllocation' }
+              examples:
+                beforeReceipt:
+                  summary: Synthetic example with an open order; expected supply does not change holds.
+                  value:
+                    order_id: '29ca9dee-6aa0-4f8f-93f3-e75ccd7c873f'
+                    line_id: '29aa848b-5c60-4152-b8c2-92c4d1ea03b7'
+                    plan_id: '5de52425-2c80-4f9a-8ee8-c004b30b648c'
+                    warehouse_id: '3768cc3b-0b2d-4183-a44d-934ff794e0e8'
+                    product_sku: NM-1000
+                    product_revision: A
+                    allocation_revision: snapshot-a
+                    snapshot_at: '2026-01-12T10:00:00Z'
+                    unit: EA
+                    materials:
+                      - { sku: NM-ENDPLATE, required: '20', held: '8', missing: '12' }
+                afterAllocation:
+                  summary: Synthetic example after six pieces are physically posted and allocated.
+                  value:
+                    order_id: '29ca9dee-6aa0-4f8f-93f3-e75ccd7c873f'
+                    line_id: '29aa848b-5c60-4152-b8c2-92c4d1ea03b7'
+                    plan_id: '5de52425-2c80-4f9a-8ee8-c004b30b648c'
+                    warehouse_id: '3768cc3b-0b2d-4183-a44d-934ff794e0e8'
+                    product_sku: NM-1000
+                    product_revision: A
+                    allocation_revision: snapshot-b
+                    snapshot_at: '2026-01-12T10:10:00Z'
+                    unit: EA
+                    materials:
+                      - { sku: NM-ENDPLATE, required: '20', held: '14', missing: '6' }
+        '400': { description: Invalid scope or line identifiers. }
+        '401': { description: Missing or invalid bearer. }
+        '403': { description: Missing verified scope membership or the operation grant; no line lookup. }
+        '404': { description: No corresponding line visible in the authorized scope. }
+        '409':
+          description: Visible line, but no supported complete material allocation can be established.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/NoStore' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: { const: material_allocation_not_established }
+        '503': { description: Inventory cannot verify a current coherent snapshot; no cached fallback. }
+components:
+  securitySchemes:
+    AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
+  headers:
+    NoStore:
+      required: true
+      schema: { type: string, const: no-store }
+  schemas:
+    Sku: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+    PlanQuantity: { type: string, pattern: '^(?:0|[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
+    MaterialAllocation:
+      type: object
+      additionalProperties: false
+      required: [order_id, line_id, plan_id, warehouse_id, product_sku, product_revision,
+                 allocation_revision, snapshot_at, unit, materials]
+      properties:
+        order_id: { type: string, format: uuid }
+        line_id: { type: string, format: uuid }
+        plan_id: { type: string, format: uuid, description: Identity of the immutable plan. }
+        warehouse_id: { type: string, format: uuid, description: Warehouse pinned to the plan. }
+        product_sku: { $ref: '#/components/schemas/Sku' }
+        product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
+        allocation_revision:
+          description: Opaque Inventory revision of the complete material allocation, scoped to this line and plan.
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,64}(?![\s\S])'
+        snapshot_at:
+          description: Inventory's UTC as-of time for the verified snapshot, not the last receipt or display time.
+          type: string
+          format: date-time
+          pattern: 'Z(?![\s\S])'
+        unit: { const: EA }
+        materials:
+          description: >
+            Unique rows in ascending ASCII SKU order. One row per leaf SKU in this
+            plan and warehouse, regardless of its number of paths. Empty is valid only
+            for a supported plan whose verified eligible leaf set is empty.
+          type: array
+          maxItems: 256
+          items: { $ref: '#/components/schemas/MaterialRow' }
+    MaterialRow:
+      type: object
+      additionalProperties: false
+      required: [sku, required, held, missing]
+      properties:
+        sku: { $ref: '#/components/schemas/Sku' }
+        required:
+          type: string
+          pattern: '^(?:[1-9][0-9]{0,5}|1000000)(?![\s\S])'
+          description: Positive net leaf demand pinned by the plan, not gross BOM demand.
+        held:
+          $ref: '#/components/schemas/PlanQuantity'
+          description: Pieces currently held for this plan row, excluding free stock and expected receipts.
+        missing:
+          $ref: '#/components/schemas/PlanQuantity'
+          description: Exact difference required minus held; held must not exceed required.

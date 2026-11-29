@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -217,4 +218,45 @@ validator("unit-v1.json").validate({
     "id": str(uuid4()), "tenant_id": str(uuid4()), "organization_id": str(uuid4()),
     "created_by": str(uuid4()), "schema_version": 1, "revision": 1, "code": "EA",
 })
+
+
+def check_material_allocation_proposal():
+    path = ROOT / "proposals/inventory-material-allocation-v1.yaml"
+    validate_url(path.as_uri())
+    proposal = yaml.safe_load(path.read_text())
+    assert proposal["x-contract-status"] == "proposed"
+    route, = proposal["paths"].values()
+    assert set(route) == {"get"}
+    responses = route["get"]["responses"]
+    media = responses["200"]["content"]["application/json"]
+    success = Draft202012Validator(
+        {"$ref": media["schema"]["$ref"], "components": proposal["components"]},
+        format_checker=FormatChecker(),
+    )
+    before, after = (media["examples"][name]["value"] for name in ("beforeReceipt", "afterAllocation"))
+    for example, expected in ((before, ("20", "8", "12")), (after, ("20", "14", "6"))):
+        success.validate(example)
+        row, = example["materials"]
+        quantities = tuple(row[field] for field in ("required", "held", "missing"))
+        assert quantities == expected
+        required, held, missing = map(int, quantities)
+        assert required - held == missing
+    for field in ("order_id", "line_id", "plan_id", "warehouse_id", "product_sku", "product_revision"):
+        assert before[field] == after[field]
+    assert before["allocation_revision"] != after["allocation_revision"]
+    assert datetime.fromisoformat(before["snapshot_at"]) < datetime.fromisoformat(after["snapshot_at"])
+
+    for field in ("allocation_revision", "snapshot_at"):
+        assert not success.is_valid({key: value for key, value in before.items() if key != field})
+    assert not success.is_valid({**before, "snapshot_at": "2026-01-12T10:00:00"})
+    assert not success.is_valid({**before, "materials": before["materials"] * 257})
+    for changes in ({"held": 8}, {"missing": "012"}, {"expected": "6"}, {"required": "0"}):
+        assert not success.is_valid({**before, "materials": [{**before["materials"][0], **changes}]})
+    assert not success.is_valid({"code": "material_allocation_not_established"})
+    unavailable = Draft202012Validator(responses["409"]["content"]["application/json"]["schema"])
+    unavailable.validate({"code": "material_allocation_not_established"})
+    assert not unavailable.is_valid({"code": "material_allocation_not_established", "materials": []})
+
+
+check_material_allocation_proposal()
 print("OpenAPI, JSON Schemas and protocol examples validated")
