@@ -193,6 +193,54 @@ def check_production_completion_contracts(manufacturing):
         assert not wire.is_valid({**event, "payload": {**payload, **change}})
 
 
+def check_production_stock_posted():
+    parent = load(ROOT / "examples/nats/manufacturing-production-run-completion-recorded-v1.json")["envelope"]
+    sample = load(ROOT / "examples/nats/inventory-production-run-stock-posted-v1.json")
+    event, headers = sample["envelope"], sample["headers"]
+    payload = event["payload"]
+    wire = validator("nats-inventory-production-run-stock-posted-v1.json")
+    wire.validate(event)
+    assert sample["subject"] == event["messageType"] == (
+        f"v1.business.{event['tenantId']}.inventory.event.production-run.stock-posted.v1"
+    )
+    for field, header in (("protocolVersion", "Protocol-Version"), ("schemaVersion", "Schema-Version"),
+                          ("serviceVersion", "Service-Version"), ("messageId", "Message-Id"),
+                          ("correlationId", "Correlation-Id"), ("causationId", "Causation-Id"),
+                          ("sourceService", "Source"), ("tenantId", "Tenant-Id"),
+                          ("organizationId", "Organization-Id")):
+        assert headers[f"Erp4us-{header}"] == event[field]
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Nats-Msg-Id"] == event["messageId"]
+    assert event["causationId"] == parent["messageId"]
+    for name in ("correlationId", "tenantId", "organizationId", "actor"):
+        assert event[name] == parent[name]
+    assert len({event["messageId"], payload["postingId"], payload["runId"], payload["completionId"],
+                parent["messageId"]}) == 5
+    for name in ("runId", "completionId", "planId", "orderId", "lineId", "sku", "revision", "unit", "outputPieces"):
+        assert payload[name] == parent["payload"][name]
+    netted = load(ROOT / "examples/nats/inventory-material-plan-netted-v1.json")["payload"]
+    assert payload["allocation"] == {"kind": "parent-run", **netted["bom"]}
+    assert payload["allocation"]["sku"] != payload["sku"]
+    assert len(json.dumps(event).encode()) <= 7 * 1024
+
+    # The root has a different destination shape, never a free-stock branch.
+    wire.validate({**event, "payload": {
+        **payload, **netted["bom"], "allocation": {"kind": "sales-line"},
+    }})
+    for allocation in ({"kind": "free-stock"}, {"kind": "parent-run"},
+                       {"kind": "sales-line", "sku": payload["sku"]},
+                       {"kind": "parent-run", **netted["bom"], "warehouseId": str(uuid4())}):
+        assert not wire.is_valid({**event, "payload": {**payload, "allocation": allocation}})
+    for change in ({"outputPieces": "0"}, {"outputPieces": 10}, {"unit": "KG"},
+                   {"warehouseId": str(uuid4())}, {"freeStock": "10"}, {"shipped": True}):
+        assert not wire.is_valid({**event, "payload": {**payload, **change}})
+    for change in ({"sourceService": "erp4us.manufacturing"}, {"protocolVersion": "1.0.1"},
+                   {"schemaVersion": "1.1.0"}, {"causationId": None}):
+        assert not wire.is_valid({**event, **change})
+    for key in ("tenantId", "organizationId", "actor", "causationId"):
+        assert not wire.is_valid({name: value for name, value in event.items() if name != key})
+
+
 def check_receipt_intent_api(inventory, first_posted, second_posted):
     # Check protocol shapes only; actor binding, duplicate header rejection, atomicity and
     # recovery across sign-in require runtime evidence before activation.
@@ -432,6 +480,7 @@ check_execution_readiness_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)
+check_production_stock_posted()
 check_receipt_contracts(procurement_api, inventory_api)
 draft_terms = api_validator(procurement_api, "SavePurchaseTerms")
 terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
