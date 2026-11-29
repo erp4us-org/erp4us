@@ -4,7 +4,7 @@
 use super::{Plan, PlanRow, key};
 use crate::netting::{
     Item, positive,
-    readiness::{Requirements, Unavailable, decode_frozen, select},
+    readiness::{Destination, Requirements, Unavailable, decode_frozen, select},
 };
 use erp4us_identity::Scope;
 use mongodb::bson::{self, Document};
@@ -91,6 +91,16 @@ pub(crate) fn decode(
         }
     }
     let requirements = select(&root, &tree, &original_make, output)?;
+    if let Destination::ParentRun { required, .. } = &requirements.destination
+        && !original_rows
+            .get(output)
+            .is_some_and(|(requested, reserved)| {
+                requested == required
+                    && reserved.checked_add(requirements.output_pieces) == Some(*required)
+            })
+    {
+        return Err(invalid);
+    }
     let original_holds = requirements
         .inputs
         .iter()

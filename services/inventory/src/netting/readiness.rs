@@ -16,6 +16,13 @@ pub(crate) enum Unavailable {
 pub(crate) struct Requirements {
     pub(crate) output_pieces: i32,
     pub(crate) inputs: BTreeMap<Item, i32>,
+    pub(crate) destination: Destination,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Destination {
+    SalesLine,
+    ParentRun { item: Item, required: i32 },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -113,7 +120,6 @@ pub(crate) fn select(
     let mut recipes = BTreeMap::from([(root, frozen)]);
     index(frozen, &mut recipes)?;
     let mut assigned = BTreeMap::new();
-    let mut selected = BTreeMap::new();
     for (assembly, quantity) in original_make {
         let inputs = recipes.get(assembly).ok_or(Unavailable::InvalidEvidence)?;
         if !(1..=MAX_PIECES).contains(quantity) || inputs.is_empty() {
@@ -124,30 +130,44 @@ pub(crate) fn select(
         }
         for node in *inputs {
             // This slice does not split a shared plan hold between two runs.
-            if assigned
-                .insert(&node.item, assembly)
-                .is_some_and(|owner| owner != assembly)
-            {
+            let (owner, required) = assigned.entry(&node.item).or_insert((assembly, 0_i32));
+            if *owner != assembly {
                 return Err(Unavailable::Ineligible);
             }
-            if assembly == output {
-                let Some(need) = node.per_parent.checked_mul(*quantity) else {
-                    return Err(Unavailable::InvalidEvidence);
-                };
-                let total = selected.entry(node.item.clone()).or_insert(0_i32);
-                if need <= 0 {
-                    return Err(Unavailable::InvalidEvidence);
-                }
-                *total = total
-                    .checked_add(need)
-                    .filter(|value| *value <= MAX_PIECES)
-                    .ok_or(Unavailable::InvalidEvidence)?;
+            if &node.item == root || &node.item == assembly {
+                return Err(Unavailable::InvalidEvidence);
             }
+            let need = node
+                .per_parent
+                .checked_mul(*quantity)
+                .filter(|value| *value > 0)
+                .ok_or(Unavailable::InvalidEvidence)?;
+            *required = required
+                .checked_add(need)
+                .filter(|value| *value <= MAX_PIECES)
+                .ok_or(Unavailable::InvalidEvidence)?;
         }
     }
+    let destination = if output == root {
+        Destination::SalesLine
+    } else {
+        let (parent, required) = assigned.get(output).ok_or(Unavailable::InvalidEvidence)?;
+        if *required < pieces {
+            return Err(Unavailable::InvalidEvidence);
+        }
+        Destination::ParentRun {
+            item: (*parent).clone(),
+            required: *required,
+        }
+    };
     Ok(Requirements {
         output_pieces: pieces,
-        inputs: selected,
+        inputs: assigned
+            .into_iter()
+            .filter(|(_, (owner, _))| *owner == output)
+            .map(|(item, (_, required))| (item.clone(), required))
+            .collect(),
+        destination,
     })
 }
 
@@ -203,6 +223,13 @@ fn uses_each_pinned_run_direct_inputs_and_distinguishes_zero_from_unknown() {
     let pending = BTreeMap::from([(root.clone(), 10), (frame.clone(), 10)]);
     let frozen = vec![edge(frame.clone(), 1, vec![edge(plate.clone(), 2, vec![])])];
     let requirements = select(&root, &frozen, &pending, &frame).unwrap();
+    assert_eq!(
+        requirements.destination,
+        Destination::ParentRun {
+            item: root.clone(),
+            required: 10
+        }
+    );
     assert_eq!(requirements.output_pieces, 10);
     let evidence = requirements
         .observe(&BTreeMap::from([(plate.clone(), 14)]))
@@ -220,6 +247,7 @@ fn uses_each_pinned_run_direct_inputs_and_distinguishes_zero_from_unknown() {
         Err(Unavailable::InvalidEvidence)
     );
     let final_run = select(&root, &frozen, &pending, &root).unwrap();
+    assert_eq!(final_run.destination, Destination::SalesLine);
     assert_eq!(final_run.inputs, BTreeMap::from([(frame.clone(), 10)]));
     for (held, missing) in [(0, 10), (10, 0)] {
         assert_eq!(
@@ -258,6 +286,32 @@ fn refuses_unallocated_shared_demand_and_absent_or_inconsistent_make_rows() {
     let invalid = BTreeMap::from([(root.clone(), 10), (frame, 0)]);
     assert_eq!(
         select(&root, &tree, &invalid, &root),
+        Err(Unavailable::InvalidEvidence)
+    );
+}
+
+#[test]
+fn refuses_a_child_make_without_parent_demand_or_more_than_parent_needs() {
+    let root = item("NM-1000", Some("A"));
+    let frame = item("NM-1100", Some("A"));
+    let drive = item("NM-1200", Some("A"));
+    let tree = vec![edge(
+        frame.clone(),
+        1,
+        vec![edge(
+            drive.clone(),
+            1,
+            vec![edge(item("NM-MOTOR", None), 1, vec![])],
+        )],
+    )];
+    let parent_stocked = BTreeMap::from([(root.clone(), 10), (drive.clone(), 10)]);
+    assert_eq!(
+        select(&root, &tree, &parent_stocked, &drive),
+        Err(Unavailable::InvalidEvidence)
+    );
+    let too_many_frames = BTreeMap::from([(root.clone(), 10), (frame.clone(), 11)]);
+    assert_eq!(
+        select(&root, &tree, &too_many_frames, &frame),
         Err(Unavailable::InvalidEvidence)
     );
 }

@@ -9,6 +9,8 @@ use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+mod posting;
+
 const MAX_BODY_BYTES: usize = 7 * 1024;
 
 fn parse_id(value: &str) -> Option<Uuid> {
