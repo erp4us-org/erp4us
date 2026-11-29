@@ -22,3 +22,9 @@ Storybook can help validate interactive component variants independently once a 
 ## Visual tests
 
 Playwright compares Linux Chromium baselines for the light workspace and desktop/mobile Products pages and runs axe checks on the same screens. Run in the pinned Node version. Review intentional visual changes with `npx playwright test tests/shell.spec.ts --update-snapshots` on Linux. Automated rules do not certify WCAG conformance.
+
+## Build blocker (isolated proof)
+
+The direct order reservation route can show the first verified leaf material shortage before the historical material plan. This loopback panel is visible only with a verified scoped allocation grant; Inventory and Manufacturing still authorize their own reads. It shows the exact quantities and as-of time, and can explain the pinned path without assigning shared holds to one assembly. A stale allocation revision clears the old answer; a denied or unavailable path leaves the independently verified Inventory quantities visible. No empty or incomplete answer is a production-readiness decision.
+
+The [owner proof](../services/inventory/README.md#current-material-allocation-proof-not-enabled-in-the-preview) can add the live browser test with `ERP4US_ALLOCATION_BROWSER_E2E=1`. The focused [fixture tests](tests/build-blocker.spec.ts) exercise presentation and cancelled work separately. The global workspace input is not connected in this branch; its integration must reuse the same read and renderer for a verified selected order line, with no duplicate allocation logic or implicit action.

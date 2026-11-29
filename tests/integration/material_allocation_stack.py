@@ -23,11 +23,11 @@ FILES = ("compose.yaml", "compose.delivery.yaml", "compose.manufacturing.yaml",
 PROOF = "tests/integration/compose.material-allocation-proof.yaml"
 
 
-def fixture_ports():
+def fixture_ports(keys=PORTS):
     # Keep each selection bound until all five distinct loopback ports are chosen.
     with ExitStack() as held:
         ports = {}
-        for key in PORTS:
+        for key in keys:
             listener = held.enter_context(socket.socket())
             listener.bind(("127.0.0.1", 0))
             ports[key] = str(listener.getsockname()[1])
@@ -60,7 +60,8 @@ def fixture_identity():
     }
     policy["principals"][EXPLAINER] = {
         "actor_id": str(uuid4()),
-        "grants": [grant(TENANT, ORGANIZATION, READ_ALLOCATION, "manufacturing.plan.read")],
+        "grants": [grant(TENANT, ORGANIZATION, READ_ALLOCATION, "manufacturing.plan.read",
+                         "sales.order.read", "inventory.reservation.read")],
     }
     policy_path.write_text(json.dumps(policy) + "\n")
 
@@ -217,6 +218,17 @@ def exercise(compose):
     assert reopened["allocation_revision"] == after["allocation_revision"]
     assert reopened["materials"] == expected_after
     print("Issued supply left holds unchanged; real receipt, allocation and recovered replay verified 20 / 14 / 6")
+    if os.getenv("ERP4US_ALLOCATION_BROWSER_E2E") == "1":
+        browser_env = dict(
+            os.environ, **fixture_ports(("ERP4US_PLAYWRIGHT_FIXTURE_PORT",)),
+            ERP4US_REAL_OIDC_E2E="0", CI="1",
+            ERP4US_TEST_BUILD_ORDER=order["id"], ERP4US_TEST_BUILD_LINE=order["line"]["id"],
+        )
+        subprocess.run(
+            ["npm", "--prefix", "ui", "run", "test:e2e", "--", "tests/build-blocker.spec.ts",
+             "--grep", "live owner proof", "--workers=1"],
+            env=browser_env, check=True, timeout=150,
+        )
     compose("stop", "manufacturing")
     assert paths(reopened["allocation_revision"], expected=503) is None
     assert allocation()["materials"] == expected_after

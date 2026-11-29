@@ -103,6 +103,30 @@ const en = {
   reservationEvent: 'Source event ID',
   reservationMissing: 'No reservation has been recorded for this line yet.',
   reservationRefresh: 'Refresh reservation',
+  buildQuestion: 'What blocks this build?',
+  buildRefresh: 'Check current material shortage',
+  buildSource: 'Source: Inventory',
+  buildAsOf: 'Snapshot time',
+  buildMissing: 'missing',
+  buildOtherShortages: 'Other material shortages',
+  buildNoShortage:
+    'No leaf material shortage was recorded in this snapshot. This does not confirm that production can start.',
+  buildEvidenceUnknown:
+    'Current material allocation has not been established for this line.',
+  buildEvidenceDenied:
+    'You cannot read the current material allocation for this line.',
+  buildEvidenceUnavailable:
+    'Current material allocation could not be verified.',
+  buildEvidenceStale:
+    'Allocation changed during the check. Refresh to see the current shortage.',
+  buildPath: 'Affected assembly path',
+  buildPaths: 'Contributing assembly paths',
+  buildSharedPathNote:
+    'These paths share one material shortage. The missing pieces cannot be assigned to an individual path.',
+  buildPathDenied:
+    'The pinned Manufacturing path is not available under this account.',
+  buildPathUnavailable:
+    'The affected path could not be verified. The Inventory quantities above are separate evidence.',
   materialPlan: 'Material plan',
   materialPlanIntro:
     'Planning reserves available components for this line. The remaining quantities are recommendations, not purchase or production orders.',
@@ -467,6 +491,30 @@ const de: typeof en = {
   reservationMissing:
     'Für diese Position wurde noch keine Reservierung erfasst.',
   reservationRefresh: 'Reservierung aktualisieren',
+  buildQuestion: 'Warum kann ich dieses Produkt nicht bauen?',
+  buildRefresh: 'Aktuelle Materialfehlmenge prüfen',
+  buildSource: 'Quelle: Lagerverwaltung',
+  buildAsOf: 'Datenstand',
+  buildMissing: 'fehlen',
+  buildOtherShortages: 'Weitere Materialfehlmengen',
+  buildNoShortage:
+    'Für Einzelteile ist in diesem Datenstand keine Fehlmenge erfasst. Das bestätigt keine Produktionsfreigabe.',
+  buildEvidenceUnknown:
+    'Für diese Position ist keine aktuelle Materialzuteilung belegt.',
+  buildEvidenceDenied:
+    'Sie dürfen die aktuelle Materialzuteilung dieser Position nicht einsehen.',
+  buildEvidenceUnavailable:
+    'Die aktuelle Materialzuteilung konnte nicht geprüft werden.',
+  buildEvidenceStale:
+    'Die Zuteilung hat sich geändert. Prüfen Sie die aktuelle Fehlmenge erneut.',
+  buildPath: 'Betroffener Baugruppenpfad',
+  buildPaths: 'Beteiligte Baugruppenpfade',
+  buildSharedPathNote:
+    'Diese Pfade teilen sich eine Fehlmenge. Die fehlenden Stücke lassen sich keinem einzelnen Pfad zuordnen.',
+  buildPathDenied:
+    'Der festgelegte Fertigungspfad ist für dieses Konto nicht zugänglich.',
+  buildPathUnavailable:
+    'Der betroffene Pfad konnte nicht geprüft werden. Die Mengen oben stammen separat aus der Lagerverwaltung.',
   materialPlan: 'Materialplan',
   materialPlanIntro:
     'Die Planung reserviert verfügbare Komponenten für diese Position. Offene Mengen sind Vorschläge, keine Einkaufs- oder Fertigungsaufträge.',

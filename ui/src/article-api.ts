@@ -68,6 +68,15 @@ export class ArticleApi {
       this.grant()?.permissions.includes('inventory.material-plan.read') ??
       false,
   );
+  readonly canReadMaterialAllocation = computed(
+    () =>
+      isLoopback() &&
+      this.freshCredential() &&
+      (this.grant()?.permissions.includes(
+        'inventory.material-allocation.read',
+      ) ??
+        false),
+  );
   readonly canCreateMaterialPlan = computed(
     () =>
       this.canPlan() &&

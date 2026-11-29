@@ -3,6 +3,7 @@ import { toSignal } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { LucideListChecks, LucideRefreshCw } from '@lucide/angular';
 import { ArticleApi, isArticleId } from './article-api';
+import { BuildBlocker } from './build-blocker';
 import type { Message } from './messages';
 import { Preferences } from './preferences';
 import { ProcurementHandoffPanel } from './procurement-handoff';
@@ -53,6 +54,7 @@ interface Access {
     PageHeading,
     ProcurementHandoffPanel,
     PurchaseReceiptPanel,
+    BuildBlocker,
   ],
   template: `
     <erp-page-heading
@@ -63,6 +65,9 @@ interface Access {
     @if (!api.canReadReservation()) {
       <p>{{ t()('reservationDenied') }}</p>
     } @else {
+      @if (buildBlockerTarget(); as target) {
+        <erp-build-blocker [target]="target" />
+      }
       <section class="card">
         <erp-feedback [message]="message() ? t()(message()!) : ''" />
         @if (reservation(); as row) {
@@ -185,6 +190,13 @@ export class OrderReservation {
   readonly api = inject(ArticleApi);
   readonly t = inject(Preferences).t;
   private readonly params = toSignal(inject(ActivatedRoute).paramMap);
+  readonly buildBlockerTarget = computed(() => {
+    const order = this.params()?.get('orderId');
+    const line = this.params()?.get('lineId');
+    return this.api.canReadMaterialAllocation() && order && line
+      ? { order, line }
+      : null;
+  });
   readonly refresh = signal(0);
   readonly message = signal<Message | null>(null);
   readonly reservation = signal<Reservation | null>(null);
