@@ -9,13 +9,15 @@ use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-mod posting;
+pub(crate) mod posting;
 
-const MAX_BODY_BYTES: usize = 7 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 7 * 1024;
 
 /// Business attribution only. The consuming adapter must separately verify its
 /// publisher, exact subscription and authorized tenant/organization.
-fn owner_context(event: &Envelope<CompletionRecorded>) -> Option<erp4us_identity::Scope> {
+pub(crate) fn owner_context(
+    event: &Envelope<CompletionRecorded>,
+) -> Option<erp4us_identity::Scope> {
     let tenant = event.tenant_id.filter(|id| !id.is_nil())?;
     let organization = event.organization_id.filter(|id| !id.is_nil())?;
     let actor = parse_id(&event.actor.as_ref()?.id)?;
@@ -63,19 +65,19 @@ struct Input {
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CompletionRecorded {
+pub(crate) struct CompletionRecorded {
     #[serde(deserialize_with = "canonical_id")]
-    completion_id: Uuid,
+    pub(crate) completion_id: Uuid,
     #[serde(deserialize_with = "canonical_id")]
-    run_id: Uuid,
+    pub(crate) run_id: Uuid,
     #[serde(deserialize_with = "canonical_id")]
-    order_id: Uuid,
+    pub(crate) order_id: Uuid,
     #[serde(deserialize_with = "canonical_id")]
-    line_id: Uuid,
+    pub(crate) line_id: Uuid,
     #[serde(deserialize_with = "canonical_id")]
-    plan_id: Uuid,
-    sku: String,
-    revision: String,
+    pub(crate) plan_id: Uuid,
+    pub(crate) sku: String,
+    pub(crate) revision: String,
     unit: String,
     output_pieces: String,
     inputs: Vec<Input>,

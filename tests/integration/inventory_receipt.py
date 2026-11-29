@@ -15,6 +15,7 @@ def main():
         'mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_intent',
         'mongo_application_replays_before_contacting_the_owner',
         'mongo_observes_committed_held_inputs_for_the_frozen_run',
+        'mongo_posts_leaf_production_once_and_recovers_the_original_result',
     ))
     cargo = ['cargo', 'test', '--locked', '-p', 'inventory']
     # Check the exact names before starting Docker: libtest succeeds if zero match.

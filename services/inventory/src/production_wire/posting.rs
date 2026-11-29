@@ -10,10 +10,10 @@ use mongodb::bson::Document;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-mod fact;
+pub(crate) mod fact;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Reject {
+pub(crate) enum Reject {
     InvalidPlan,
     DifferentActuals,
     UnknownStock,
@@ -22,17 +22,17 @@ enum Reject {
 }
 
 #[derive(Debug)]
-struct BoundRun<'a> {
+pub(crate) struct BoundRun<'a> {
     completion: &'a Envelope<CompletionRecorded>,
-    warehouse: Uuid,
-    output: Item,
+    pub(crate) warehouse: Uuid,
+    pub(crate) output: Item,
     output_pieces: i32,
     original_output_hold: i32,
-    destination: Destination,
-    inputs: BTreeMap<Item, i32>,
+    pub(crate) destination: Destination,
+    pub(crate) inputs: BTreeMap<Item, i32>,
 }
 
-fn bind<'a>(
+pub(crate) fn bind<'a>(
     event: &'a Envelope<CompletionRecorded>,
     stored_plan: &Document,
 ) -> Result<BoundRun<'a>, Reject> {
@@ -77,11 +77,11 @@ fn bind<'a>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stock {
-    on_hand: i32,
-    available: i32,
+pub(crate) struct Stock {
+    pub(crate) on_hand: i32,
+    pub(crate) available: i32,
     /// Current hold for this input's run or this output's destination.
-    held: i32,
+    pub(crate) held: i32,
 }
 
 impl Stock {
@@ -96,13 +96,16 @@ impl Stock {
 }
 
 #[derive(Debug)]
-struct Posting<'a, 'event> {
+pub(crate) struct Posting<'a, 'event> {
     run: &'a BoundRun<'event>,
-    balances: BTreeMap<Item, Stock>,
+    pub(crate) balances: BTreeMap<Item, Stock>,
 }
 
 impl<'event> BoundRun<'event> {
-    fn effect(&self, current: &BTreeMap<Item, Stock>) -> Result<Posting<'_, 'event>, Reject> {
+    pub(crate) fn effect(
+        &self,
+        current: &BTreeMap<Item, Stock>,
+    ) -> Result<Posting<'_, 'event>, Reject> {
         if current.len() != self.inputs.len() + 1 {
             return Err(Reject::UnknownStock);
         }
@@ -155,4 +158,4 @@ impl<'event> BoundRun<'event> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

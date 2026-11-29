@@ -41,6 +41,8 @@ mod fact;
 #[cfg(test)]
 mod outbox;
 #[cfg(test)]
+mod production;
+#[cfg(test)]
 mod readiness;
 mod records;
 #[cfg(test)]

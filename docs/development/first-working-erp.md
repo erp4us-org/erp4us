@@ -108,7 +108,7 @@ If the preview realm seed changes, use `sh scripts/demo-reset.sh --discard-previ
 
 - Permission-aware workflows across all contexts and editable tenant, organization, warehouse and role administration; extend isolation and user lifecycle coverage beyond the scoped planning view.
 - Wire the [scoped runtime receipt projection](../rfc/preview-purchase-issuance.md#procurement-observes-committed-receipts) and reconcile received/open quantities. Receipt and recovery controls passed only in the isolated synthetic build, not the default preview.
-- [Production execution](../rfc/novamotion-execution-preview.md#inventory-posts-physically-and-records-the-allocation): separate physical on-hand from free stock in a fresh opt-in warehouse. The isolated proof covers the opening movement and two purchase receipts, not production consumption. Committed production movements, dispatch, PDF, process history and business recovery still need owner and browser evidence.
+- [Production execution](../rfc/novamotion-execution-preview.md#inventory-posts-physically-and-records-the-allocation): the isolated owner proof covers the opening movement, two purchase receipts and one frame posting with durable replay. Consumption of the child holds by final assembly, dispatch, PDF and process history still need owner evidence; no production action is enabled or proven in the browser.
 - A [reviewed runtime inventory and redacted log boundary](https://github.com/erp4us-org/erp4us/issues/122#issuecomment-7236971940). Do not grant runtime access to any UI, gateway or business container.
 - Generate the ten-unit quantitative evidence and full browser test on a clean launch before a final maintainer review or publishing any claims.
 

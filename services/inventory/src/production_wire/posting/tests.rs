@@ -10,7 +10,7 @@ fn item(sku: &str, revision: Option<&str>) -> Item {
     }
 }
 
-pub(super) fn fixture() -> (Envelope<CompletionRecorded>, Document) {
+pub(crate) fn fixture() -> (Envelope<CompletionRecorded>, Document) {
     let mut example: Value = serde_json::from_str(include_str!(
         "../../../../../contracts/examples/nats/manufacturing-production-run-completion-recorded-v1.json"
     )).unwrap();

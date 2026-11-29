@@ -17,10 +17,10 @@ use uuid::Uuid;
 const SOURCE: &str = "erp4us.inventory";
 
 #[derive(Clone, Copy)]
-pub(super) struct Stamp {
-    pub(super) message: Uuid,
-    pub(super) posting: Uuid,
-    pub(super) at: DateTime,
+pub(crate) struct Stamp {
+    pub(crate) message: Uuid,
+    pub(crate) posting: Uuid,
+    pub(crate) at: DateTime,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -165,7 +165,7 @@ fn envelope(posting: &Posting<'_, '_>, stamp: Stamp) -> Result<Envelope<StockPos
     Ok(event)
 }
 
-pub(super) fn encode(posting: &Posting<'_, '_>, stamp: Stamp) -> Result<String, Error> {
+pub(crate) fn encode(posting: &Posting<'_, '_>, stamp: Stamp) -> Result<String, Error> {
     serde_json::to_string(&envelope(posting, stamp)?)
         .ok()
         .filter(|body| body.len() <= MAX_BODY_BYTES)

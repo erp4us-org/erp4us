@@ -405,6 +405,223 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires INVENTORY_RECEIPT_TEST_MONGO_URI for a dedicated disposable replica set"]
+async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
+    use super::production::{POSTINGS, ResultOfPosting};
+    use crate::production_wire::posting::tests::fixture;
+
+    let (uri, db, drop_database) = receipt_fixture().await;
+    let store = Store::open(&db).await.unwrap();
+    store.initialize_production_proof().await.unwrap();
+
+    let command = command(SCOPE, 11, "6");
+    let plates = stock(command, "NM-ENDPLATE");
+    let plate_key = stock_key(&plates);
+    seed_tracked_endplates(&db, command, &plate_key).await;
+    let (mut event, mut plan) = fixture();
+    event.tenant_id = Some(SCOPE.tenant);
+    event.organization_id = Some(SCOPE.organization);
+    event.message_type = format!(
+        "v1.business.{}.manufacturing.event.production-run.completion-recorded.v1",
+        SCOPE.tenant
+    );
+    event.payload.plan_id = PLAN;
+    event.payload.order_id = ORDER;
+    event.payload.line_id = LINE;
+    let intent = serde_json::to_vec(&event).unwrap();
+    let delivery = || serde_json::from_slice(&intent).unwrap();
+    let sales = sales_key(command.sales);
+    plan.insert("_id", sales.clone());
+    plan.get_document_mut("plan").unwrap().extend(doc! {
+        "id": PLAN.to_string(), "order_id": ORDER.to_string(), "line_id": LINE.to_string(),
+        "warehouse_id": WAREHOUSE.to_string(), "source_event_id": SOURCE_EVENT.to_string(),
+    });
+    let plans = db.collection::<Document>("material_plans");
+    plans
+        .replace_one(doc! {"_id": &sales}, plan.clone())
+        .await
+        .unwrap();
+
+    let warehouse = Warehouse {
+        tenant: SCOPE.tenant,
+        organization: SCOPE.organization,
+        id: WAREHOUSE,
+    };
+    let frames = warehouse.stock_key("NM-1100", Some("A"));
+    let profiles = warehouse.stock_key("NM-PROFILE", None);
+    let screws = warehouse.stock_key("NM-SCREW", None);
+    let balances = store.majority_read("balances");
+    for (key, opening) in [(&frames, 0), (&profiles, 20), (&screws, 120)] {
+        crate::preview::seed_balance(&db, key.clone(), opening)
+            .await
+            .unwrap();
+        if opening > 0 {
+            assert_eq!(
+                balances
+                    .update_one(
+                        doc! {"_id": key, "available": opening},
+                        doc! {"$set": {"available": 0}}
+                    )
+                    .await
+                    .unwrap()
+                    .modified_count,
+                1
+            );
+        }
+    }
+    let on_hand = async |key: &Document| {
+        let row = balances.find_one(doc! {"_id": key}).await.unwrap().unwrap();
+        assert_eq!(row.get_i32("available"), Ok(0));
+        row.get_i32("onHand").unwrap()
+    };
+    let issued = source(command, &plates.item);
+    let first = prepare_new(&store, command, None, &plates).await;
+    assert!(matches!(
+        store.post(first, &issued, &plates, ActorKind::User).await,
+        Ok(Post::Created(_))
+    ));
+    assert_eq!(on_hand(&plate_key).await, 14);
+    assert_eq!(
+        store.post_leaf_production_proof(delivery()).await,
+        Err(Failure::Rejected(Reject::PlanIneligible)),
+    );
+    let second = prepare_new(&store, command, Some(first.receipt_id), &plates).await;
+    assert!(matches!(
+        store.post(second, &issued, &plates, ActorKind::User).await,
+        Ok(Post::Created(_))
+    ));
+    assert_eq!(on_hand(&plate_key).await, 20);
+
+    // Last ledger insert fails, after earlier physical changes have been staged.
+    let ledger = store.majority_read(LEDGER);
+    let conflict = doc! {"stock": &screws, "kind": "production-posting", "planId": PLAN.to_string(),
+    "sku": "NM-1100", "revision": "A"};
+    ledger
+        .insert_one(doc! {"_id": &conflict, "testConflict": true})
+        .await
+        .unwrap();
+    assert_eq!(
+        store.post_leaf_production_proof(delivery()).await,
+        Err(Failure::Unavailable)
+    );
+    assert_eq!(on_hand(&plate_key).await, 20);
+    assert_eq!(on_hand(&profiles).await, 20);
+    assert_eq!(on_hand(&screws).await, 120);
+    assert_eq!(on_hand(&frames).await, 0);
+    let postings = store.majority_read(POSTINGS);
+    assert_eq!(postings.count_documents(doc! {}).await.unwrap(), 0);
+    assert_eq!(
+        ledger
+            .count_documents(doc! {"_id.kind": "production-posting"})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ledger
+            .delete_one(doc! {"_id": &conflict, "testConflict": true})
+            .await
+            .unwrap()
+            .deleted_count,
+        1
+    );
+
+    let (a, b) = tokio::join!(
+        store.post_leaf_production_proof(delivery()),
+        store.post_leaf_production_proof(delivery())
+    );
+    let saved = match (a.unwrap(), b.unwrap()) {
+        (ResultOfPosting::Created(first), ResultOfPosting::Replay(second))
+        | (ResultOfPosting::Replay(second), ResultOfPosting::Created(first)) => {
+            assert_eq!(first, second);
+            first
+        }
+        other => panic!("expected one commit and exact replay: {other:?}"),
+    };
+    assert_eq!(on_hand(&plate_key).await, 0);
+    assert_eq!(on_hand(&profiles).await, 0);
+    assert_eq!(on_hand(&screws).await, 0);
+    assert_eq!(on_hand(&frames).await, 10);
+    assert_eq!(
+        saved.get_document("parentHold").unwrap(),
+        &doc! {"sku": "NM-1000", "revision": "A", "pieces": 10}
+    );
+    let result: serde_json::Value = serde_json::from_str(
+        saved
+            .get_document("outbox")
+            .unwrap()
+            .get_str("envelope")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["causationId"], event.message_id.to_string());
+    assert_eq!(result["payload"]["allocation"]["sku"], "NM-1000");
+    for (key, quantity) in [
+        (&frames, 10),
+        (&plate_key, -20),
+        (&profiles, -20),
+        (&screws, -120),
+    ] {
+        let movement = ledger
+            .find_one(doc! {"_id.stock": key, "_id.kind": "production-posting",
+            "postingId": saved.get_str("postingId").unwrap()})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(movement.get_i32("quantity"), Ok(quantity));
+    }
+
+    let replacement = Client::with_uri_str(uri).await.unwrap();
+    let recovered = Store::open(&test_database(&replacement, db.name()))
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.post_leaf_production_proof(delivery()).await,
+        Ok(ResultOfPosting::Replay(saved))
+    );
+    let mut changed = delivery();
+    changed.payload.run_id = Uuid::new_v4();
+    assert_eq!(
+        recovered.post_leaf_production_proof(changed).await,
+        Err(Failure::Rejected(Reject::IntentChanged))
+    );
+    let mut renamed = delivery();
+    renamed.message_id = Uuid::new_v4();
+    renamed.correlation_id = renamed.message_id;
+    assert_eq!(
+        recovered.post_leaf_production_proof(renamed).await,
+        Err(Failure::Rejected(Reject::IntentChanged))
+    );
+    let mut foreign = delivery();
+    foreign.organization_id = Some(Uuid::new_v4());
+    assert_eq!(
+        recovered.post_leaf_production_proof(foreign).await,
+        Err(Failure::Rejected(Reject::NotFound))
+    );
+    assert_eq!(
+        postings
+            .count_documents(doc! {"outbox.pending": true})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ledger
+            .count_documents(doc! {"_id.kind": "production-posting"})
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        plans.find_one(doc! {"_id": &sales}).await.unwrap(),
+        Some(plan)
+    );
+    if drop_database {
+        db.drop().await.unwrap();
+    }
+}
+
 fn saved_fixture() -> Saved {
     let command = command(SCOPE, 11, "6");
     let stock = stock(command, "NM-ENDPLATE");
