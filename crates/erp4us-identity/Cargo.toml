@@ -12,3 +12,6 @@ jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["aws
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true
