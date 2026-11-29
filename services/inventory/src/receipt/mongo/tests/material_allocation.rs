@@ -132,6 +132,10 @@ async fn current_allocation_reads_real_holds_and_fails_closed_on_gaps() {
     let plan_id = persist_test_plan(&state, SCOPE, ORDER, LINE, pinned).await;
     let plans = db.collection::<Document>("material_plans");
     let historical = plans.find_one(selector.clone()).await.unwrap().unwrap();
+    assert_eq!(
+        historical.get_document("leafShortagePathsV1"),
+        Ok(&doc! {"NM-ENDPLATE": [[1], [2, 1]], "NM-SCREW": [[4]]}),
+    );
     let (status, before) = get(address, &path, SCOPE).await;
     assert_eq!(status, StatusCode::OK, "{before}");
     let as_of = before["snapshot_at"].as_str().unwrap();

@@ -154,18 +154,32 @@ pub(super) fn items(tree: &[Node]) -> BTreeSet<Item> {
     result
 }
 
+type ShortagePaths = BTreeMap<String, Vec<Vec<u16>>>;
+
+pub(super) struct Allocation {
+    pub rows: BTreeMap<Item, NetRow>,
+    // A 1-based occurrence path in the exact pinned tree, not a quantity or a
+    // new allocation row. None means that tracing was not enabled.
+    pub leaf_shortage_paths: Option<ShortagePaths>,
+}
+
 pub(super) fn allocate(
     tree: &[Node],
     pieces: i32,
     mut available: BTreeMap<Item, i32>,
-) -> Result<BTreeMap<Item, NetRow>, NetError> {
+    trace_shortages: bool,
+) -> Result<Allocation, NetError> {
     fn walk(
         tree: &[Node],
         parent: i32,
         available: &mut BTreeMap<Item, i32>,
-        rows: &mut BTreeMap<Item, NetRow>,
+        allocation: &mut Allocation,
+        path: &mut Vec<u16>,
     ) -> Result<(), NetError> {
-        for node in tree {
+        for (index, node) in tree.iter().enumerate() {
+            if allocation.leaf_shortage_paths.is_some() {
+                path.push(u16::try_from(index + 1).map_err(|_| NetError::QuantityLimit)?);
+            }
             let need = parent
                 .checked_mul(node.per_parent)
                 .filter(|value| *value <= MAX_PIECES)
@@ -178,7 +192,7 @@ pub(super) fn allocate(
             }
             let held = need.min(*stock);
             *stock -= held;
-            let row = rows.entry(node.item.clone()).or_default();
+            let row = allocation.rows.entry(node.item.clone()).or_default();
             row.requested = row
                 .requested
                 .checked_add(need)
@@ -187,14 +201,33 @@ pub(super) fn allocate(
             row.reserved += held; // Bounded by aggregated requested.
             let unmet = need - held;
             if unmet > 0 {
-                walk(&node.children, unmet, available, rows)?;
+                if node.item.revision.is_some() {
+                    walk(&node.children, unmet, available, allocation, path)?;
+                } else if let Some(paths) = &mut allocation.leaf_shortage_paths {
+                    paths
+                        .entry(node.item.sku.clone())
+                        .or_default()
+                        .push(path.clone());
+                }
+            }
+            if allocation.leaf_shortage_paths.is_some() {
+                path.pop();
             }
         }
         Ok(())
     }
-    let mut rows = BTreeMap::new();
-    walk(tree, pieces, &mut available, &mut rows)?;
-    Ok(rows)
+    let mut allocation = Allocation {
+        rows: BTreeMap::new(),
+        leaf_shortage_paths: trace_shortages.then(BTreeMap::new),
+    };
+    walk(
+        tree,
+        pieces,
+        &mut available,
+        &mut allocation,
+        &mut Vec::new(),
+    )?;
+    Ok(allocation)
 }
 
 #[cfg(test)]
@@ -227,8 +260,10 @@ mod tests {
             &tree,
             10,
             BTreeMap::from([(assembly.clone(), 6), (screw.clone(), 12)]),
+            false,
         )
-        .unwrap();
+        .unwrap()
+        .rows;
         assert_eq!(
             rows[&assembly],
             NetRow {
@@ -244,6 +279,49 @@ mod tests {
             }
         );
         assert_eq!(rows[&screw].uncovered(), 6);
+    }
+
+    #[test]
+    fn traces_only_uncovered_leaf_occurrences_without_splitting_shared_demand() {
+        let plan: GrossPlan = from_value(json!({
+            "sku": "NM-1000", "revision": "A", "pieces": "10", "tree": [
+                {"sku": "SCREW", "revision": null, "pieces": "10", "children": []},
+                {"sku": "COVERED", "revision": "A", "pieces": "10", "children": [
+                    {"sku": "SCREW", "revision": null, "pieces": "10", "children": []}
+                ]},
+                {"sku": "LEFT", "revision": "B", "pieces": "10", "children": [
+                    {"sku": "SCREW", "revision": null, "pieces": "10", "children": []}
+                ]},
+                {"sku": "RIGHT", "revision": "C", "pieces": "10", "children": [
+                    {"sku": "SCREW", "revision": null, "pieces": "20", "children": []}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let tree = plan.checked(&item("NM-1000", Some("A")), 10).unwrap();
+        let screw = item("SCREW", None);
+        let available = BTreeMap::from([
+            (screw.clone(), 10),
+            (item("COVERED", Some("A")), 10),
+            (item("LEFT", Some("B")), 0),
+            (item("RIGHT", Some("C")), 0),
+        ]);
+        let traced = allocate(&tree, 10, available.clone(), true).unwrap();
+        let untraced = allocate(&tree, 10, available, false).unwrap();
+        assert_eq!(traced.rows, untraced.rows);
+        assert_eq!(untraced.leaf_shortage_paths, None);
+        assert_eq!(
+            traced.leaf_shortage_paths.unwrap(),
+            BTreeMap::from([("SCREW".into(), vec![vec![3, 1], vec![4, 1]])])
+        );
+        assert_eq!(
+            traced.rows[&screw],
+            NetRow {
+                requested: 40,
+                reserved: 10
+            }
+        );
+        assert_eq!(traced.rows[&screw].uncovered(), 30);
     }
 
     #[test]

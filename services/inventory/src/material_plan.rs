@@ -414,7 +414,10 @@ async fn commit_plan(
         };
         available.insert(item, row.get_i32("available").map_err(Error::custom)?);
     }
-    let rows = netting::allocate(tree, demand.pieces, available)
+    let netting::Allocation {
+        rows,
+        leaf_shortage_paths,
+    } = netting::allocate(tree, demand.pieces, available, allocation_epoch.is_some())
         .map_err(|error| Error::custom(PlanningFailure::Net(error)))?;
     let mut production = vec![PlanRow::new(
         demand.root.clone(),
@@ -466,13 +469,20 @@ async fn commit_plan(
         production,
         materials,
     };
+    let mut record = doc! {
+        "_id": id, "schemaVersion": 1, "createdBy": actor.to_string(),
+        "structure": bson::to_bson(tree).map_err(Error::custom)?,
+        "plan": bson::to_document(&plan).map_err(Error::custom)?,
+    };
+    if let Some(paths) = leaf_shortage_paths {
+        record.insert(
+            "leafShortagePathsV1",
+            bson::to_bson(&paths).map_err(Error::custom)?,
+        );
+    }
     plans
         .clone_with_type::<Document>()
-        .insert_one(doc! {
-            "_id": id, "schemaVersion": 1, "createdBy": actor.to_string(),
-            "structure": bson::to_bson(tree).map_err(Error::custom)?,
-            "plan": bson::to_document(&plan).map_err(Error::custom)?,
-        })
+        .insert_one(record)
         .session(session)
         .await?;
     Ok((plan, true))
