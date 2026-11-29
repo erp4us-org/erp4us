@@ -6,6 +6,7 @@ use erp4us_identity::Scope;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+mod completion;
 mod store;
 
 const MAX_PIECES: i32 = 1_000_000;
@@ -42,6 +43,26 @@ struct RunKey {
     assembly: Item,
 }
 
+impl RunKey {
+    fn verified(scope: Scope, order: Uuid, line: Uuid, assembly: Item) -> Result<Self, Reject> {
+        if [scope.tenant, scope.organization, scope.actor, order, line]
+            .iter()
+            .any(Uuid::is_nil)
+            || !assembly.valid()
+            || assembly.revision.is_none()
+        {
+            return Err(Reject::InvalidCommand);
+        }
+        Ok(Self {
+            tenant: scope.tenant,
+            organization: scope.organization,
+            order,
+            line,
+            assembly,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Intent {
     run: RunKey,
@@ -59,30 +80,11 @@ impl Intent {
         command: Uuid,
         expected_plan: Uuid,
     ) -> Result<Self, Reject> {
-        if [
-            scope.tenant,
-            scope.organization,
-            scope.actor,
-            order,
-            line,
-            command,
-            expected_plan,
-        ]
-        .iter()
-        .any(Uuid::is_nil)
-            || !assembly.valid()
-            || assembly.revision.is_none()
-        {
+        if command.is_nil() || expected_plan.is_nil() {
             return Err(Reject::InvalidCommand);
         }
         Ok(Self {
-            run: RunKey {
-                tenant: scope.tenant,
-                organization: scope.organization,
-                order,
-                line,
-                assembly,
-            },
+            run: RunKey::verified(scope, order, line, assembly)?,
             actor: scope.actor,
             command,
             expected_plan,
