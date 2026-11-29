@@ -96,7 +96,11 @@ pub(super) async fn seed() -> io::Result<()> {
     Ok(())
 }
 
-async fn seed_balance(db: &Database, key: Document, opening: i32) -> mongodb::error::Result<()> {
+pub(super) async fn seed_balance(
+    db: &Database,
+    key: Document,
+    opening: i32,
+) -> mongodb::error::Result<()> {
     let balances = db.collection::<Document>("balances");
     let ledger = db.collection::<Document>("stock_movements");
     let mut session = db.client().start_session().await?;
@@ -104,8 +108,13 @@ async fn seed_balance(db: &Database, key: Document, opening: i32) -> mongodb::er
         if balances.find_one(doc! {"_id": &key}).session(&mut *session).await?.is_some() {
             return Ok(());
         }
-        balances.insert_one(doc! {"_id": &key, "available": opening, "expected": 0, "schemaVersion": 1})
-            .session(&mut *session).await?;
+        let mut balance = doc! {"_id": &key, "available": opening, "expected": 0, "schemaVersion": 1};
+        // Initialize only alongside the opening movement, never on a re-seed
+        // of a legacy row. Default builds still create the existing shape.
+        if cfg!(any(test, feature = "preview-receiving-proof")) {
+            balance.insert("onHand", opening);
+        }
+        balances.insert_one(balance).session(&mut *session).await?;
         if opening > 0 {
             ledger.insert_one(doc! {
                 "_id": {"stock": &key, "kind": "preview-opening"},

@@ -131,6 +131,7 @@ struct CheckedLot {
     effect: ReceiptEffect,
     waiting_filter: Document,
     stock_filter: Document,
+    physical_on_hand: Option<i32>,
     previous_sequence: Option<i32>,
 }
 
@@ -692,31 +693,47 @@ impl Store {
         };
         let balances = self.db.collection::<Document>("balances");
         let stock = stock_key(&plan.key.stock);
-        let stock_filter = doc! {"_id": &stock, "schemaVersion": SCHEMA, "available": {"$gte": 0}};
-        let mapped = destination == &plan.key.stock
-            && balances
+        let mut stock_filter = doc! {"_id": &stock, "schemaVersion": SCHEMA};
+        let mapped = if destination == &plan.key.stock {
+            balances
                 .find_one(stock_filter.clone())
                 .session(&mut *session)
                 .await?
-                .is_some_and(|row| {
+                .filter(|row| {
                     row.get_document("_id") == Ok(&stock)
                         && row.get_i32("schemaVersion") == Ok(SCHEMA)
                         && row
                             .get_i32("available")
                             .is_ok_and(|available| available >= 0)
-                });
+                })
+        } else {
+            None
+        };
         let effect = post_new(
             command,
             &plan,
             &current,
             issued,
             exact,
-            mapped.then_some(destination),
+            mapped.as_ref().map(|_| destination),
+        )?;
+        let balance = mapped.ok_or(Reject::UnverifiedDestination)?;
+        let available = balance
+            .get_i32("available")
+            .map_err(|_| Reject::InvalidState)?;
+        stock_filter.insert("available", available);
+        let physical_on_hand = physical_after_receipt(
+            &balance,
+            available,
+            current.held,
+            effect.physical_increase(),
+            &mut stock_filter,
         )?;
         Ok(CheckedLot {
             effect,
             waiting_filter,
             stock_filter,
+            physical_on_hand,
             previous_sequence: old.map(|(_, allocation)| allocation.sequence),
         })
     }
@@ -743,6 +760,7 @@ impl Store {
             effect,
             waiting_filter,
             stock_filter,
+            physical_on_hand,
             previous_sequence,
         } = self
             .check_lot(session, command, issued, destination)
@@ -764,10 +782,15 @@ impl Store {
         let balances = self.db.collection::<Document>("balances");
         let lines = self.db.collection::<Document>(LINES);
 
-        // Real writes (not matched no-ops) guard against deletion/changes after
-        // the snapshot. These tokens do not change demand or available stock.
-        guard(&reservations, waiting_filter, message_id, session).await?;
-        guard(&balances, stock_filter, message_id, session).await?;
+        // Real writes guard against deletion/changes after the snapshot.
+        // A tracked lot increases on-hand in the same transaction as its
+        // ledger movement and allocation. Demand and free stock do not change.
+        let mut changes = doc! {"purchaseReceiptGuard": message_id.to_string()};
+        guard(&reservations, waiting_filter, changes.clone(), session).await?;
+        if let Some(pieces) = physical_on_hand {
+            changes.insert("onHand", pieces);
+        }
+        guard(&balances, stock_filter, changes, session).await?;
         if let Some(sequence) = previous_sequence {
             let changed = lines
                 .update_one(
@@ -839,20 +862,45 @@ async fn bounded_post<T: Send + 'static>(
 async fn guard(
     collection: &Collection<Document>,
     filter: Document,
-    message_id: Uuid,
+    changes: Document,
     session: &mut ClientSession,
 ) -> Result<(), Step> {
     let result = collection
-        .update_one(
-            filter,
-            doc! {"$set": {"purchaseReceiptGuard": message_id.to_string()}},
-        )
+        .update_one(filter, doc! {"$set": changes})
         .session(session)
         .await?;
     if result.modified_count != 1 {
         return Err(Reject::InvalidState.into());
     }
     Ok(())
+}
+
+fn physical_after_receipt(
+    balance: &Document,
+    available: i32,
+    held: i32,
+    received: i32,
+    filter: &mut Document,
+) -> Result<Option<i32>, Reject> {
+    if available < 0 || held < 0 || received <= 0 {
+        return Err(Reject::InvalidState);
+    }
+    if !balance.contains_key("onHand") {
+        // Preserve legacy receiving, but do not invent on-hand from free stock
+        // or the plan. Production cannot use a row without physical evidence.
+        filter.insert("onHand", doc! {"$exists": false});
+        return Ok(None);
+    }
+    let on_hand = balance
+        .get_i32("onHand")
+        .map_err(|_| Reject::InvalidState)?;
+    available
+        .checked_add(held)
+        .filter(|&pieces| pieces <= on_hand)
+        .ok_or(Reject::InvalidState)?;
+    let next = on_hand.checked_add(received).ok_or(Reject::InvalidState)?;
+    filter.insert("onHand", on_hand);
+    Ok(Some(next))
 }
 
 fn transient(error: &MongoError) -> bool {

@@ -144,7 +144,7 @@ fn accepts_only_generated_names_for_a_managed_receipt_database() {
     }
 }
 
-async fn seed_waiting_endplates(db: &Database, command: Command, component: &Document) {
+async fn seed_waiting_plan(db: &Database, command: Command) {
     db.collection::<Document>("material_plans")
         .insert_one(plan_record(command))
         .write_concern(majority_write())
@@ -160,6 +160,10 @@ async fn seed_waiting_endplates(db: &Database, command: Command, component: &Doc
         .write_concern(majority_write())
         .await
         .unwrap();
+}
+
+async fn seed_waiting_endplates(db: &Database, command: Command, component: &Document) {
+    seed_waiting_plan(db, command).await;
     db.collection::<Document>("balances")
         .insert_one(doc! {"_id": component, "schemaVersion": SCHEMA, "available": 0, "expected": 0})
         .write_concern(majority_write())
@@ -175,6 +179,49 @@ async fn seed_waiting_endplates(db: &Database, command: Command, component: &Doc
         .unwrap();
 }
 
+async fn seed_tracked_endplates(db: &Database, command: Command, component: &Document) {
+    crate::preview::seed_balance(db, component.clone(), 8)
+        .await
+        .unwrap();
+    // This test fixture supplies the plan/reservation that netting would pin.
+    // Its original eight pieces are held, not added to physical twice.
+    seed_waiting_plan(db, command).await;
+    let updated = db
+        .collection::<Document>("balances")
+        .update_one(
+            doc! {"_id": component, "available": 8, "onHand": 8},
+            doc! {"$set": {"available": 0}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.modified_count, 1);
+}
+
+#[test]
+fn physical_update_preserves_legacy_absence_and_rejects_bad_evidence() {
+    let mut filter = doc! {};
+    assert_eq!(
+        physical_after_receipt(&doc! {}, 0, 8, 6, &mut filter),
+        Ok(None)
+    );
+    assert_eq!(filter, doc! {"onHand": {"$exists": false}});
+    assert_eq!(
+        physical_after_receipt(&doc! {"onHand": 8}, 0, 8, 6, &mut filter),
+        Ok(Some(14))
+    );
+    assert_eq!(filter, doc! {"onHand": 8});
+    for balance in [
+        doc! {"onHand": 7},
+        doc! {"onHand": Bson::Null},
+        doc! {"onHand": i32::MAX},
+    ] {
+        assert_eq!(
+            physical_after_receipt(&balance, 0, 8, 6, &mut doc! {}),
+            Err(Reject::InvalidState)
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires INVENTORY_RECEIPT_TEST_MONGO_URI for a dedicated disposable replica set"]
 async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
@@ -187,7 +234,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
     };
     let destination = stock(command, "NM-ENDPLATE");
     let plate_key = stock_key(&destination);
-    seed_waiting_endplates(&db, command, &plate_key).await;
+    seed_tracked_endplates(&db, command, &plate_key).await;
     let plans = db.collection::<Document>("material_plans");
     let filter = doc! {"_id": sales_key(command.sales)};
     // Keep the frame branch of the frozen structure in this isolated fixture.
@@ -217,6 +264,17 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         .await
         .unwrap();
     let original = plans.find_one(filter.clone()).await.unwrap().unwrap();
+    let physical = async || {
+        let balance = store
+            .majority_read("balances")
+            .find_one(doc! {"_id": &plate_key})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(balance.get_i32("available"), Ok(0));
+        assert_eq!(balance.get_i32("expected"), Ok(200));
+        balance.get_i32("onHand").unwrap()
+    };
     let plates = async || {
         let observation = store
             .observe_before_production(SCOPE, ORDER, LINE, &frame)
@@ -229,6 +287,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         (row.held, row.missing)
     };
     assert_eq!(plates().await, (8, 12));
+    assert_eq!(physical().await, 8);
     for denied in [
         erp4us_identity::Scope {
             organization: WAREHOUSE,
@@ -249,6 +308,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
     let issued = source(command, &destination.item);
     let first = prepare_new(&store, command, None, &destination).await;
     assert_eq!(plates().await, (8, 12)); // Preparation and expected stock do not count.
+    assert_eq!(physical().await, 8);
     let Post::Created(first_result) = store
         .post(first, &issued, &destination, ActorKind::User)
         .await
@@ -257,6 +317,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         panic!("the first distinct lot must post");
     };
     assert_eq!(plates().await, (14, 6));
+    assert_eq!(physical().await, 14);
     assert_eq!(
         store
             .post(first, &issued, &destination, ActorKind::User)
@@ -264,6 +325,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         Ok(Post::Replay(first_result))
     );
     assert_eq!(plates().await, (14, 6));
+    assert_eq!(physical().await, 14);
     let second = prepare_new(&store, command, Some(first.receipt_id), &destination).await;
     assert_ne!(first.receipt_id, second.receipt_id);
     assert!(matches!(
@@ -274,7 +336,54 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         Post::Created(_)
     ));
     assert_eq!(plates().await, (20, 0));
+    assert_eq!(physical().await, 20);
     assert_eq!(plans.find_one(filter).await.unwrap(), Some(original));
+    let ledger = store.majority_read(LEDGER);
+    let mut opening = doc! {"stock": &plate_key, "kind": "preview-opening"};
+    let mut recorded = ledger
+        .find_one(doc! {"_id": &opening})
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i32("quantity")
+        .unwrap();
+    assert_eq!(recorded, 8);
+    opening.insert("kind", "purchase-receipt");
+    for lot in [first, second] {
+        opening.insert("receiptId", lot.receipt_id.to_string());
+        let pieces = ledger
+            .find_one(doc! {"_id": &opening})
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i32("quantity")
+            .unwrap();
+        assert_eq!(pieces, 6);
+        recorded += pieces;
+    }
+    assert_eq!(recorded, physical().await);
+
+    let balances = db.collection::<Document>("balances");
+    for change in [
+        doc! {"$unset": {"onHand": ""}},
+        doc! {"$set": {"onHand": 19}},
+    ] {
+        balances
+            .update_one(doc! {"_id": &plate_key}, change)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .observe_before_production(SCOPE, ORDER, LINE, &frame)
+                .await,
+            Err(Failure::Rejected(Reject::InvalidState))
+        );
+    }
+    balances
+        .update_one(doc! {"_id": &plate_key}, doc! {"$set": {"onHand": 20}})
+        .await
+        .unwrap();
+    assert_eq!(plates().await, (20, 0));
 
     db.collection::<Document>(LINES)
         .update_one(
@@ -686,7 +795,7 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
     let issued = source(first, &destination.item);
     let historical = plan_record(first);
     let sales = sales_key(first.sales);
-    seed_waiting_endplates(&db, first, &component).await;
+    seed_tracked_endplates(&db, first, &component).await;
     balances
         .insert_one(doc! {"_id": stock_key(&screws), "schemaVersion": SCHEMA, "available": 0, "expected": 0})
         .await
@@ -776,6 +885,7 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(before_balance.get_i32("onHand"), Ok(15));
     let before_reservation = reservations
         .find_one(doc! {"_id": &sales})
         .await
@@ -904,15 +1014,13 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
             .await,
         Err(Failure::Rejected(Reject::NotFound))
     );
-    assert_eq!(
-        balances
-            .find_one(doc! {"_id": &component})
-            .await
-            .unwrap()
-            .unwrap()
-            .get_i32("available"),
-        Ok(0)
-    );
+    let final_balance = balances
+        .find_one(doc! {"_id": &component})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_balance.get_i32("available"), Ok(0));
+    assert_eq!(final_balance.get_i32("onHand"), Ok(20));
     assert_eq!(
         plans.find_one(doc! {"_id": &sales}).await.unwrap(),
         Some(historical)
@@ -953,6 +1061,13 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
     let reservation_key = doc! {"_id": sales_key(sample.sales)};
     let balance_key = doc! {"_id": &component};
     let original_balance = balances.find_one(balance_key.clone()).await.unwrap();
+    crate::preview::seed_balance(&db, component.clone(), 8)
+        .await
+        .unwrap();
+    assert_eq!(
+        balances.find_one(balance_key.clone()).await.unwrap(),
+        original_balance
+    );
     let original_reservation = reservations
         .find_one(reservation_key.clone())
         .await
@@ -988,7 +1103,7 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
         0
     );
     assert_eq!(
-        balances.find_one(balance_key).await.unwrap(),
+        balances.find_one(balance_key.clone()).await.unwrap(),
         original_balance
     );
     assert_eq!(
@@ -1168,6 +1283,14 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
     assert_eq!(final_receipt.effect.line.sequence, 2);
     assert_eq!(final_receipt.effect.line_open, 0);
     assert_eq!(final_receipt.effect.plan_held, 20);
+    assert!(
+        !balances
+            .find_one(balance_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains_key("onHand")
+    );
     let historical = receipts
         .find_one(doc! {"_id": receipt_key(first)})
         .await

@@ -85,18 +85,15 @@ impl Store {
                     },
                 };
                 let stock = records::stock_key(&row.stock);
-                if !balances
+                let balance = balances
                     .find_one(doc! {"_id": &stock})
                     .session(&mut *session)
                     .await?
-                    .is_some_and(|balance| {
+                    .filter(|balance| {
                         balance.get_document("_id") == Ok(&stock)
                             && balance.get_i32("schemaVersion") == Ok(records::SCHEMA)
-                            && balance.get_i32("available").is_ok_and(|free| free >= 0)
                     })
-                {
-                    return Err(Reject::InvalidState.into());
-                }
+                    .ok_or(Reject::InvalidState)?;
                 // Absence uses the explicit original hold before any posted
                 // receipt, not expected deliveries or the free-stock balance.
                 if let Some(current) = lines
@@ -119,6 +116,20 @@ impl Store {
                         return Err(Reject::InvalidState.into());
                     }
                     *held = allocation.held;
+                }
+                let free = balance
+                    .get_i32("available")
+                    .map_err(|_| Reject::InvalidState)?;
+                let on_hand = balance
+                    .get_i32("onHand")
+                    .map_err(|_| Reject::InvalidState)?;
+                if free < 0
+                    || *held < 0
+                    || free
+                        .checked_add(*held)
+                        .is_none_or(|accounted| accounted > on_hand)
+                {
+                    return Err(Reject::InvalidState.into());
                 }
             }
             Ok(Observation {
