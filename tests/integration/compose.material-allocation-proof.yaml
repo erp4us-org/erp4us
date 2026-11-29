@@ -1,0 +1,10 @@
+# Dedicated disposable-stack proof. Keep this out of every Preview overlay.
+services:
+  inventory:
+    image: ${COMPOSE_PROJECT_NAME:?Name a disposable proof project}-inventory-allocation-proof
+    build:
+      args:
+        ERP4US_INVENTORY_RECEIVING_PROOF_BUILD: "1"
+    environment:
+      ERP4US_INVENTORY_RECEIVING_PROOF: "1"
+      ERP4US_INVENTORY_ALLOCATION_PROOF_EPOCH: ${ERP4US_INVENTORY_ALLOCATION_PROOF_EPOCH:?Set a fresh proof epoch}
