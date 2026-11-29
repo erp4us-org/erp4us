@@ -483,7 +483,7 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     ));
     assert_eq!(on_hand(&plate_key).await, 14);
     assert_eq!(
-        store.post_leaf_production_proof(delivery()).await,
+        store.post_production_proof(delivery()).await,
         Err(Failure::Rejected(Reject::PlanIneligible)),
     );
     let second = prepare_new(&store, command, Some(first.receipt_id), &plates).await;
@@ -502,7 +502,7 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
         .await
         .unwrap();
     assert_eq!(
-        store.post_leaf_production_proof(delivery()).await,
+        store.post_production_proof(delivery()).await,
         Err(Failure::Unavailable)
     );
     assert_eq!(on_hand(&plate_key).await, 20);
@@ -528,8 +528,8 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     );
 
     let (a, b) = tokio::join!(
-        store.post_leaf_production_proof(delivery()),
-        store.post_leaf_production_proof(delivery())
+        store.post_production_proof(delivery()),
+        store.post_production_proof(delivery())
     );
     let saved = match (a.unwrap(), b.unwrap()) {
         (ResultOfPosting::Created(first), ResultOfPosting::Replay(second))
@@ -577,26 +577,26 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
         .await
         .unwrap();
     assert_eq!(
-        recovered.post_leaf_production_proof(delivery()).await,
+        recovered.post_production_proof(delivery()).await,
         Ok(ResultOfPosting::Replay(saved))
     );
     let mut changed = delivery();
     changed.payload.run_id = Uuid::new_v4();
     assert_eq!(
-        recovered.post_leaf_production_proof(changed).await,
+        recovered.post_production_proof(changed).await,
         Err(Failure::Rejected(Reject::IntentChanged))
     );
     let mut renamed = delivery();
     renamed.message_id = Uuid::new_v4();
     renamed.correlation_id = renamed.message_id;
     assert_eq!(
-        recovered.post_leaf_production_proof(renamed).await,
+        recovered.post_production_proof(renamed).await,
         Err(Failure::Rejected(Reject::IntentChanged))
     );
     let mut foreign = delivery();
     foreign.organization_id = Some(Uuid::new_v4());
     assert_eq!(
-        recovered.post_leaf_production_proof(foreign).await,
+        recovered.post_production_proof(foreign).await,
         Err(Failure::Rejected(Reject::NotFound))
     );
     assert_eq!(
@@ -617,6 +617,245 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
         plans.find_one(doc! {"_id": &sales}).await.unwrap(),
         Some(plan)
     );
+    if drop_database {
+        db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires INVENTORY_RECEIPT_TEST_MONGO_URI for a dedicated disposable replica set"]
+async fn mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales() {
+    use super::production::{CONSUMPTIONS, POSTINGS, ResultOfPosting};
+    use crate::production_wire::posting::tests::fixture;
+    use serde_json::{Value, json};
+
+    let (uri, db, drop_database) = receipt_fixture().await;
+    let store = Store::open(&db).await.unwrap();
+    store.initialize_production_proof().await.unwrap();
+    let (frame, mut plan) = fixture();
+    let saved_line = plan.get_document("_id").unwrap().clone();
+    let basis = plan.get_document_mut("plan").unwrap();
+    let warehouse = Warehouse {
+        tenant: frame.tenant_id.unwrap(),
+        organization: frame.organization_id.unwrap(),
+        id: records::id(basis, "warehouse_id").unwrap(),
+    };
+    // Reduced nested fixture: keep the full frame recipe, a single drive
+    // input, and a two-child root. Earlier tests cover actual lot receipt.
+    // This test starts with the leaf inputs entirely reserved by netting.
+    for material in basis.get_array_mut("materials").unwrap() {
+        let row = material.as_document_mut().unwrap();
+        let requested = row.get_str("requested").unwrap().to_owned();
+        row.insert("reserved", requested);
+        row.insert("uncovered", "0");
+    }
+    let source = basis.get_str("source_event_id").unwrap().to_owned();
+    let plans = db.collection::<Document>("material_plans");
+    plans.insert_one(plan.clone()).await.unwrap();
+    let root_key = warehouse.stock_key("NM-1000", Some("A"));
+    let reservation = store.majority_read("reservations");
+    reservation.insert_one(doc! {
+        "_id": &saved_line, "schemaVersion": SCHEMA, "materialPlanId": frame.payload.plan_id.to_string(),
+        "sourceEventId": source, "reserved": 0, "outstanding": 10, "stock": &root_key,
+    }).await.unwrap();
+    let balance = store.majority_read("balances");
+    for (sku, revision, opening) in [
+        ("NM-1000", Some("A"), 0),
+        ("NM-1100", Some("A"), 0),
+        ("NM-1200", Some("A"), 0),
+        ("NM-ENDPLATE", None, 20),
+        ("NM-PROFILE", None, 20),
+        ("NM-SCREW", None, 120),
+        ("NM-MOTOR", None, 10),
+    ] {
+        let key = warehouse.stock_key(sku, revision);
+        crate::preview::seed_balance(&db, key.clone(), opening)
+            .await
+            .unwrap();
+        if opening > 0 {
+            balance
+                .update_one(doc! {"_id": key}, doc! {"$set": {"available": 0}})
+                .await
+                .unwrap();
+        }
+    }
+
+    let frame_body = serde_json::to_value(frame).unwrap();
+    let completion = |sku: &str, inputs: Value| {
+        let mut body = frame_body.clone();
+        let message = Uuid::new_v4();
+        body["messageId"] = json!(message);
+        body["correlationId"] = json!(message);
+        body["payload"]["completionId"] = json!(Uuid::new_v4());
+        body["payload"]["runId"] = json!(Uuid::new_v4());
+        body["payload"]["sku"] = json!(sku);
+        body["payload"]["inputs"] = inputs;
+        body
+    };
+    let drive = completion(
+        "NM-1200",
+        json!([{"sku": "NM-MOTOR", "revision": null, "pieces": "10"}]),
+    );
+    let root = completion(
+        "NM-1000",
+        json!([
+            {"sku": "NM-1100", "revision": "A", "pieces": "10"},
+            {"sku": "NM-1200", "revision": "A", "pieces": "10"}
+        ]),
+    );
+    let frame = || serde_json::from_value(frame_body.clone()).unwrap();
+    let drive_run = || serde_json::from_value(drive.clone()).unwrap();
+    let final_run = || serde_json::from_value(root.clone()).unwrap();
+    let ResultOfPosting::Created(frame_result) =
+        store.post_production_proof(frame()).await.unwrap()
+    else {
+        panic!("first frame posting")
+    };
+    assert_eq!(
+        store.post_production_proof(final_run()).await,
+        Err(Failure::Rejected(Reject::PlanIneligible))
+    );
+    let ResultOfPosting::Created(drive_result) =
+        store.post_production_proof(drive_run()).await.unwrap()
+    else {
+        panic!("first drive posting")
+    };
+
+    let postings = store.majority_read(POSTINGS);
+    let drive_id = drive_result.get_document("_id").unwrap();
+    postings
+        .update_one(
+            doc! {"_id": drive_id},
+            doc! {"$set": {"parentHold.sku": "NM-2000"}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.post_production_proof(final_run()).await,
+        Err(Failure::Rejected(Reject::InvalidState))
+    );
+    postings
+        .replace_one(doc! {"_id": drive_id}, drive_result)
+        .await
+        .unwrap();
+
+    let claims = store.majority_read(CONSUMPTIONS);
+    let ledger = store.majority_read(LEDGER);
+    let assert_stock = async |expected: [i32; 3]| {
+        for (sku, quantity) in ["NM-1000", "NM-1100", "NM-1200"].into_iter().zip(expected) {
+            let row = balance
+                .find_one(doc! {"_id": warehouse.stock_key(sku, Some("A"))})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (row.get_i32("onHand"), row.get_i32("available")),
+                (Ok(quantity), Ok(0))
+            );
+        }
+    };
+    let conflict = doc! {
+        "stock": warehouse.stock_key("NM-1200", Some("A")), "kind": "production-posting",
+        "planId": root["payload"]["planId"].as_str().unwrap(), "sku": "NM-1000", "revision": "A",
+    };
+    ledger
+        .insert_one(doc! {"_id": &conflict, "testConflict": true})
+        .await
+        .unwrap();
+    assert_eq!(
+        store.post_production_proof(final_run()).await,
+        Err(Failure::Unavailable)
+    );
+    assert_eq!(claims.count_documents(doc! {}).await.unwrap(), 0);
+    assert_stock([0, 10, 10]).await;
+    let waiting = reservation
+        .find_one(doc! {"_id": &saved_line})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (waiting.get_i32("reserved"), waiting.get_i32("outstanding")),
+        (Ok(0), Ok(10))
+    );
+    assert_eq!(
+        postings
+            .count_documents(doc! {"outbox.pending": true})
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        ledger
+            .delete_one(doc! {"_id": &conflict, "testConflict": true})
+            .await
+            .unwrap()
+            .deleted_count,
+        1
+    );
+
+    let (first, second) = tokio::join!(
+        store.post_production_proof(final_run()),
+        store.post_production_proof(final_run())
+    );
+    let root_result = match (first.unwrap(), second.unwrap()) {
+        (ResultOfPosting::Created(first), ResultOfPosting::Replay(second))
+        | (ResultOfPosting::Replay(second), ResultOfPosting::Created(first)) => {
+            assert_eq!(first, second);
+            first
+        }
+        outcomes => panic!("one final posting and its replay: {outcomes:?}"),
+    };
+    assert_stock([10, 0, 0]).await;
+    let fulfilled = reservation
+        .find_one(doc! {"_id": &saved_line})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            fulfilled.get_i32("reserved"),
+            fulfilled.get_i32("outstanding")
+        ),
+        (Ok(10), Ok(0))
+    );
+    assert_eq!(
+        claims
+            .count_documents(doc! {
+                "consumerKey": root_result.get_document("_id").unwrap(), "pieces": 10
+            })
+            .await
+            .unwrap(),
+        2
+    );
+    let outbox = root_result.get_document("outbox").unwrap();
+    let fact: Value = serde_json::from_str(outbox.get_str("envelope").unwrap()).unwrap();
+    assert_eq!(fact["payload"]["allocation"], json!({"kind": "sales-line"}));
+    assert_eq!(fact["payload"]["outputPieces"], "10");
+    assert_eq!(
+        plans.find_one(doc! {"_id": &saved_line}).await.unwrap(),
+        Some(plan)
+    );
+
+    let replacement = Client::with_uri_str(uri).await.unwrap();
+    let recovered = Store::open(&test_database(&replacement, db.name()))
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.post_production_proof(final_run()).await,
+        Ok(ResultOfPosting::Replay(root_result))
+    );
+    assert_eq!(
+        recovered.post_production_proof(frame()).await,
+        Ok(ResultOfPosting::Replay(frame_result))
+    );
+    assert_eq!(
+        postings
+            .count_documents(doc! {"outbox.pending": true})
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(claims.count_documents(doc! {}).await.unwrap(), 2);
     if drop_database {
         db.drop().await.unwrap();
     }

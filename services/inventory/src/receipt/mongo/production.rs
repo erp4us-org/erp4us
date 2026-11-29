@@ -1,9 +1,9 @@
-//! Isolated proof for a subassembly made entirely from leaf inputs. No
-//! consumer, route or grants are configured; consuming parent holds is separate.
+//! Isolated proof for scoped production against the exact frozen plan.
+//! No consumer, route or grants are configured.
 
 use super::*;
 use crate::{
-    netting::readiness::Destination,
+    netting::{Item, readiness::Destination},
     production_wire::{
         CompletionRecorded, owner_context,
         posting::{self, Stock, fact},
@@ -13,6 +13,10 @@ use erp4us_messaging::Envelope;
 use std::collections::BTreeMap;
 
 pub(super) const POSTINGS: &str = "production_stock_postings";
+pub(super) const CONSUMPTIONS: &str = "production_hold_consumptions";
+
+mod holds;
+use holds::{Execution, posting_key};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum ResultOfPosting {
@@ -40,7 +44,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) async fn post_leaf_production_proof(
+    pub(super) async fn post_production_proof(
         &self,
         completion: Envelope<CompletionRecorded>,
     ) -> Result<ResultOfPosting, Failure> {
@@ -55,7 +59,7 @@ impl Store {
                     break;
                 }
                 begin_snapshot(&mut session).await?;
-                match store.apply_leaf_production(&mut session, &completion).await {
+                match store.apply_production(&mut session, &completion).await {
                     Ok(result) => {
                         if confirm_commit(&mut session).await? {
                             return Ok(result);
@@ -80,7 +84,7 @@ impl Store {
         .await
     }
 
-    async fn apply_leaf_production(
+    async fn apply_production(
         &self,
         session: &mut ClientSession,
         event: &Envelope<CompletionRecorded>,
@@ -96,10 +100,7 @@ impl Store {
             order: fact.order_id,
             line: fact.line_id,
         };
-        let key = doc! {
-            "tenantId": scope.tenant.to_string(), "organizationId": scope.organization.to_string(),
-            "planId": fact.plan_id.to_string(), "sku": &fact.sku, "revision": &fact.revision,
-        };
+        let key = posting_key(sales, fact.plan_id, &fact.sku, &fact.revision);
         let original = serde_json::to_string(event).map_err(|_| Reject::InvalidSource)?;
         if original.len() > crate::production_wire::MAX_BODY_BYTES {
             return Err(Reject::InvalidSource.into());
@@ -136,14 +137,9 @@ impl Store {
             .await?
             .ok_or(Reject::NotFound)?;
         let run = posting::bind(event, &record).map_err(|_| Reject::InvalidSource)?;
-        let Destination::ParentRun { item: parent, .. } = &run.destination else {
-            return Err(Reject::PlanIneligible.into());
-        };
-        if run.inputs.keys().any(|item| item.revision.is_some()) {
-            return Err(Reject::PlanIneligible.into());
-        }
         let (plan, plan_id, warehouse) = records::plan_header(&record, sales)?;
-        let waiting = records::waiting_guard(plan, sales, plan_id, warehouse)?;
+        let mut waiting = records::waiting_guard(plan, sales, plan_id, warehouse)?;
+        waiting.insert("reserved", 0);
         let reservations = self.db.collection::<Document>("reservations");
         if !reservations
             .find_one(waiting.clone())
@@ -157,40 +153,41 @@ impl Store {
         }
 
         let balances = self.db.collection::<Document>("balances");
-        let receipt_lines = self.db.collection::<Document>(LINES);
+        let execution = Execution {
+            sales,
+            plan: plan_id,
+            warehouse,
+        };
         let mut current = BTreeMap::new();
         let mut stock_keys = BTreeMap::new();
+        let mut child_claims = Vec::new();
         for (item, &required) in &run.inputs {
-            let (expected, _) = records::original(&record, sales, plan_id, item)?;
-            if expected.original.requested != required {
-                return Err(Reject::InvalidState.into());
-            }
-            let hold = match receipt_lines
-                .find_one(doc! {"_id": row_key(&expected.key)})
-                .session(&mut *session)
-                .await?
-            {
-                None => expected.original.held,
-                Some(row) => {
-                    let (line, allocation) = records::read_line(&row)?;
-                    if line.binding.row != expected {
-                        return Err(Reject::InvalidState.into());
+            let hold = match &item.revision {
+                None => {
+                    self.leaf_hold(session, &record, execution, item, required)
+                        .await?
+                }
+                Some(_) => {
+                    // The synthetic proof makes all ten pieces of each child.
+                    // Combining original and new assembly holds is out of scope.
+                    if run.original_holds.get(item) != Some(&0) {
+                        return Err(Reject::PlanIneligible.into());
                     }
-                    allocation.held
+                    let claim = self
+                        .child_hold(session, execution, item, &run.output, required)
+                        .await?;
+                    child_claims.push(claim);
+                    required
                 }
             };
-            let key = stock_key(&expected.key.stock);
+            let key = execution.stock(item);
             current.insert(
                 item.clone(),
                 read_stock(&balances, session, &key, hold).await?,
             );
             stock_keys.insert(item.clone(), key);
         }
-        let output_key = stock_key(&StockKey {
-            scope: sales.scope,
-            warehouse: run.warehouse,
-            item: run.output.clone(),
-        });
+        let output_key = execution.stock(&run.output);
         // This first proof does not make a partially stocked child. A later
         // slice can bind both the original child hold and produced remainder.
         current.insert(
@@ -212,23 +209,38 @@ impl Store {
             .balances
             .get(&run.output)
             .ok_or(Reject::InvalidState)?;
-        let saved = doc! {
-            "_id": key, "schemaVersion": SCHEMA, "reservationKey": sales_key(sales),
+        let mut saved = doc! {
+            "_id": &key, "schemaVersion": SCHEMA, "reservationKey": sales_key(sales),
             "warehouseId": run.warehouse.to_string(), "origin": original,
             "messageId": event.message_id.to_string(), "completionId": fact.completion_id.to_string(), "runId": fact.run_id.to_string(),
             "postingId": stamp.posting.to_string(), "postedAt": stamp.at,
-            "parentHold": {"sku": &parent.sku, "revision": &parent.revision, "pieces": produced.held},
             "outbox": {"pending": true, "messageId": stamp.message.to_string(), "envelope": envelope},
         };
+        let mut reservation_change = doc! {"productionGuard": stamp.posting.to_string()};
+        match &run.destination {
+            Destination::ParentRun { item: parent, .. } => {
+                saved.insert("parentHold", doc! {"sku": &parent.sku, "revision": &parent.revision, "pieces": produced.held});
+            }
+            Destination::SalesLine => {
+                if waiting.get_i32("outstanding") != Ok(produced.held)
+                    || waiting.get_document("stock") != Ok(&execution.stock(&run.output))
+                {
+                    return Err(Reject::InvalidState.into());
+                }
+                reservation_change.insert("reserved", produced.held);
+                reservation_change.insert("outstanding", 0);
+                saved.insert("salesHold", doc! {"pieces": produced.held});
+            }
+        }
         // Real writes on the reservation and every touched physical balance
         // serialize with the receiving boundary and any competing stock write.
-        guard(
-            &reservations,
-            waiting,
-            doc! {"productionGuard": stamp.posting.to_string()},
-            session,
-        )
-        .await?;
+        guard(&reservations, waiting, reservation_change, session).await?;
+        let consumed = self.db.collection::<Document>(CONSUMPTIONS);
+        for mut claim in child_claims {
+            claim.insert("consumerKey", key.clone());
+            claim.insert("consumerPostingId", stamp.posting.to_string());
+            consumed.insert_one(claim).session(&mut *session).await?;
+        }
         let ledger = self.db.collection::<Document>(LEDGER);
         for (item, after) in &posting.balances {
             let before = current.get(item).ok_or(Reject::InvalidState)?;

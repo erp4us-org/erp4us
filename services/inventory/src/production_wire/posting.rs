@@ -30,6 +30,7 @@ pub(crate) struct BoundRun<'a> {
     original_output_hold: i32,
     pub(crate) destination: Destination,
     pub(crate) inputs: BTreeMap<Item, i32>,
+    pub(crate) original_holds: BTreeMap<Item, i32>,
 }
 
 pub(crate) fn bind<'a>(
@@ -73,6 +74,7 @@ pub(crate) fn bind<'a>(
         original_output_hold,
         destination: requirements.destination,
         inputs: requirements.inputs,
+        original_holds: basis.original_holds,
     })
 }
 

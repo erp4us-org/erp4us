@@ -186,7 +186,7 @@ fn field<T>(value: Result<T, impl std::fmt::Debug>) -> Result<T, Reject> {
     value.map_err(|_| Reject::InvalidState)
 }
 
-fn id(record: &Document, name: &str) -> Result<Uuid, Reject> {
+pub(super) fn id(record: &Document, name: &str) -> Result<Uuid, Reject> {
     let text = field(record.get_str(name))?;
     Uuid::try_parse(text)
         .ok()
