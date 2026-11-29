@@ -44,7 +44,7 @@ struct GrossNode {
     children: Vec<GrossNode>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Node {
     pub item: Item,
     per_parent: i32,
@@ -154,7 +154,29 @@ pub(super) fn items(tree: &[Node]) -> BTreeSet<Item> {
     result
 }
 
-type ShortagePaths = BTreeMap<String, Vec<Vec<u16>>>;
+type ShortagePaths = BTreeMap<String, Vec<PathDeficit>>;
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct PathDeficit {
+    pub positions: Vec<u16>,
+    pub initial_missing: i32,
+}
+
+#[cfg(any(test, feature = "preview-receiving-proof"))]
+pub(super) fn leaf_path(tree: &[Node], positions: &[u16], sku: &str) -> Option<Vec<Item>> {
+    if !(1..=MAX_DEPTH).contains(&positions.len()) {
+        return None;
+    }
+    let mut siblings = tree;
+    let mut items = Vec::with_capacity(positions.len());
+    for position in positions {
+        let node = siblings.get(usize::from(position.checked_sub(1)?))?;
+        items.push(node.item.clone());
+        siblings = &node.children;
+    }
+    let leaf = items.last()?;
+    (leaf.sku == sku && leaf.revision.is_none()).then_some(items)
+}
 
 pub(super) struct Allocation {
     pub rows: BTreeMap<Item, NetRow>,
@@ -207,7 +229,10 @@ pub(super) fn allocate(
                     paths
                         .entry(node.item.sku.clone())
                         .or_default()
-                        .push(path.clone());
+                        .push(PathDeficit {
+                            positions: path.clone(),
+                            initial_missing: unmet,
+                        });
                 }
             }
             if allocation.leaf_shortage_paths.is_some() {
@@ -312,7 +337,19 @@ mod tests {
         assert_eq!(untraced.leaf_shortage_paths, None);
         assert_eq!(
             traced.leaf_shortage_paths.unwrap(),
-            BTreeMap::from([("SCREW".into(), vec![vec![3, 1], vec![4, 1]])])
+            BTreeMap::from([(
+                "SCREW".into(),
+                vec![
+                    PathDeficit {
+                        positions: vec![3, 1],
+                        initial_missing: 10
+                    },
+                    PathDeficit {
+                        positions: vec![4, 1],
+                        initial_missing: 20
+                    },
+                ]
+            )])
         );
         assert_eq!(
             traced.rows[&screw],

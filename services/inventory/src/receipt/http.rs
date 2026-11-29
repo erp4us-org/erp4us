@@ -3,18 +3,25 @@
 use super::{
     Binding, Organization, PurchaseLine, Reject, SalesLine,
     application::{Failure, Line, Owner, Receiving},
-    mongo::{self, Allocation, Intent, MaterialAllocation, Post, Prepare, Saved, Store},
+    mongo::{
+        self, Allocation, Intent, MaterialAllocation, PathRead, Post, Prepare, Saved,
+        ShortagePaths, Store,
+    },
     source::verified_scope,
 };
+use crate::{material_plan, netting::Item};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    body::Body,
+    extract::{
+        DefaultBodyLimit, FromRequest, Path, Query, Request, State, rejection::QueryRejection,
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_identity::Auth;
+use erp4us_identity::{Auth, Scope};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -24,6 +31,8 @@ const RECEIPTS: &str = "/v1/inventory/reservations/{order_id}/{line_id}/material
 const INTENT: &str = "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/intent";
 const MATERIAL_ALLOCATION: &str =
     "/v1/inventory/reservations/{order_id}/{line_id}/material-allocation";
+const SHORTAGE_PATHS: &str =
+    "/v1/inventory/reservations/{order_id}/{line_id}/material-allocation/materials/{sku}/paths";
 const READ_PERMISSION: &str = "inventory.purchase-receipt.read";
 pub(super) const ALLOCATION_PERMISSION: &str = "inventory.material-allocation.read";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -45,10 +54,17 @@ pub(super) fn router(
         .route(RECEIPTS, get(allocation).post(confirm))
         .route(INTENT, get(reopen).post(prepare));
     if let Some(epoch) = allocation_epoch {
-        router = router.route(
-            MATERIAL_ALLOCATION,
-            get(move |state, path, request| material_allocation(state, path, request, epoch)),
-        );
+        router = router
+            .route(
+                MATERIAL_ALLOCATION,
+                get(move |state, path, request| material_allocation(state, path, request, epoch)),
+            )
+            .route(
+                SHORTAGE_PATHS,
+                get(move |state, path, query, request| {
+                    shortage_paths(state, path, query, request, epoch)
+                }),
+            );
     }
     router
         .layer(DefaultBodyLimit::max(1024))
@@ -219,25 +235,11 @@ async fn material_allocation(
     request: Request,
     epoch: Uuid,
 ) -> Result<Json<MaterialAllocation>, Rejection> {
-    let scope = verified_scope(&state.auth, request.headers(), ALLOCATION_PERMISSION)?;
-    let sales = SalesLine {
-        scope: Organization {
-            tenant: scope.tenant,
-            organization: scope.organization,
-        },
-        order: id(&order)?,
-        line: id(&line)?,
-    };
-    if request.uri().query().is_some()
-        || !tokio::time::timeout(
-            Duration::from_secs(1),
-            axum::body::to_bytes(request.into_body(), 0),
-        )
-        .await
-        .is_ok_and(|body| body.is_ok())
-    {
+    let (_, sales) = authorized_sales(&state.auth, request.headers(), &order, &line)?;
+    if request.uri().query().is_some() {
         return Err(StatusCode::BAD_REQUEST.into());
     }
+    no_body(request.into_body()).await?;
     state
         .store
         .material_allocation(sales, epoch)
@@ -249,6 +251,94 @@ async fn material_allocation(
             }
             other => other.into(),
         })
+}
+
+fn authorized_sales(
+    auth: &Auth,
+    headers: &HeaderMap,
+    order: &str,
+    line: &str,
+) -> Result<(Scope, SalesLine), Rejection> {
+    let scope = verified_scope(auth, headers, ALLOCATION_PERMISSION)?;
+    let sales = SalesLine {
+        scope: Organization {
+            tenant: scope.tenant,
+            organization: scope.organization,
+        },
+        order: id(order)?,
+        line: id(line)?,
+    };
+    Ok((scope, sales))
+}
+
+async fn no_body(body: Body) -> Result<(), Rejection> {
+    if tokio::time::timeout(Duration::from_secs(1), axum::body::to_bytes(body, 0))
+        .await
+        .is_ok_and(|result| result.is_ok())
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::BAD_REQUEST.into())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathRevision {
+    allocation_revision: String,
+}
+
+async fn shortage_paths(
+    State(state): State<Api>,
+    Path((order, line, sku)): Path<(String, String, String)>,
+    query: Result<Query<PathRevision>, QueryRejection>,
+    request: Request,
+    epoch: Uuid,
+) -> Result<Json<ShortagePaths>, Rejection> {
+    let (parts, body) = request.into_parts();
+    let (scope, sales) = authorized_sales(&state.auth, &parts.headers, &order, &line)?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let leaf = Item {
+        sku,
+        revision: None,
+    };
+    let revision = &query.allocation_revision;
+    if !leaf.valid()
+        || !(1..=64).contains(&revision.len())
+        || !revision
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    no_body(body).await?;
+    let resolution = state
+        .store
+        .shortage_paths(sales, epoch, leaf.sku, revision)
+        .await
+        .map_err(|failure| match failure {
+            mongo::Failure::Rejected(Reject::PlanIneligible) => {
+                Rejection::Conflict("material_shortage_not_established")
+            }
+            other => other.into(),
+        })?;
+    let evidence = match resolution {
+        PathRead::Current(evidence) => evidence,
+        PathRead::RevisionChanged => {
+            return Err(Rejection::Conflict("allocation_revision_changed"));
+        }
+        PathRead::NoShortage => {
+            return Err(Rejection::Conflict("material_shortage_not_established"));
+        }
+    };
+    let pinned =
+        material_plan::fetch_pinned(&parts.headers, scope, &evidence.root, evidence.pieces)
+            .await
+            .map_err(|status| match status {
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => status,
+                _ => UNAVAILABLE,
+            })?;
+    Ok(Json(evidence.corroborate(&pinned)?))
 }
 
 #[derive(Serialize)]

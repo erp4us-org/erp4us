@@ -186,7 +186,7 @@ pub(super) async fn create(
     if demand.pieces == 0 || row.contains_key("cancellation") {
         return Err(CONFLICT);
     }
-    let tree = fetch_pinned(&headers, scope, &demand).await?;
+    let tree = fetch_pinned(&headers, scope, &demand.root, demand.pieces).await?;
     let (plan, created) = persist(&state, scope, id, &demand, &tree)
         .await
         .map_err(|error| match error.get_custom::<PlanningFailure>() {
@@ -206,17 +206,19 @@ pub(super) async fn create(
     ))
 }
 
-async fn fetch_pinned(
+pub(super) async fn fetch_pinned(
     headers: &HeaderMap,
     scope: Scope,
-    demand: &Demand,
+    root: &Item,
+    pieces: i32,
 ) -> Result<Vec<Node>, StatusCode> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let document = serde_json::to_vec(&serde_json::json!({
-        "sku": &demand.root.sku, "revision": &demand.root.revision, "pieces": demand.pieces.to_string(),
-    })).map_err(|_| UNAVAILABLE)?;
+        "sku": &root.sku, "revision": &root.revision, "pieces": pieces.to_string(),
+    }))
+    .map_err(|_| UNAVAILABLE)?;
     let request = Request::post("/v1/manufacturing/requirements:preview")
         .header(header::HOST, "manufacturing")
         .header(header::CONNECTION, "close")
@@ -251,8 +253,7 @@ async fn fetch_pinned(
                     .map_err(|_| UNAVAILABLE)?;
                 let plan: GrossPlan =
                     serde_json::from_slice(&body.to_bytes()).map_err(|_| UNAVAILABLE)?;
-                plan.checked(&demand.root, demand.pieces)
-                    .map_err(|_| CONFLICT)
+                plan.checked(root, pieces).map_err(|_| CONFLICT)
             }
             StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => {
                 Err(CONFLICT)

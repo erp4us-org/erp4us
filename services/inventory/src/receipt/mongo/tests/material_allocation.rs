@@ -134,7 +134,11 @@ async fn current_allocation_reads_real_holds_and_fails_closed_on_gaps() {
     let historical = plans.find_one(selector.clone()).await.unwrap().unwrap();
     assert_eq!(
         historical.get_document("leafShortagePathsV1"),
-        Ok(&doc! {"NM-ENDPLATE": [[1], [2, 1]], "NM-SCREW": [[4]]}),
+        Ok(&doc! {
+            "NM-ENDPLATE": [{"positions": [1], "initial_missing": 2},
+                           {"positions": [2, 1], "initial_missing": 10}],
+            "NM-SCREW": [{"positions": [4], "initial_missing": 10}],
+        }),
     );
     let (status, before) = get(address, &path, SCOPE).await;
     assert_eq!(status, StatusCode::OK, "{before}");

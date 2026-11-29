@@ -1,8 +1,9 @@
 use super::{
     DB_LIMIT, Failure, PlanRow, PlanRowKey, SalesLine, Step, StockKey, Store, primary, records,
     row_key, sales_key,
+    shortage_paths::{PathRead, PreparedPaths},
 };
-use crate::{material_plan::ALLOCATION_PROOF_FIELD, receipt::Reject};
+use crate::{material_plan::ALLOCATION_PROOF_FIELD, netting::Item, receipt::Reject};
 use mongodb::{
     ClientSession,
     bson::{Bson, Document, doc},
@@ -108,7 +109,45 @@ impl Store {
         epoch: Uuid,
     ) -> Result<MaterialAllocation, Failure> {
         self.read_snapshot(async |session| {
-            self.read_material_allocation(session, sales, epoch).await
+            self.read_material_allocation(session, sales, epoch)
+                .await
+                .map(|(view, _)| view)
+        })
+        .await
+    }
+
+    pub(in crate::receipt) async fn shortage_paths(
+        &self,
+        sales: SalesLine,
+        epoch: Uuid,
+        sku: String,
+        allocation_revision: &str,
+    ) -> Result<PathRead, Failure> {
+        self.read_snapshot(async |session| {
+            let (view, record) = self.read_material_allocation(session, sales, epoch).await?;
+            if view.allocation_revision.to_string() != allocation_revision {
+                return Ok(PathRead::RevisionChanged);
+            }
+            let row = view
+                .materials
+                .iter()
+                .find(|row| row.sku == sku)
+                .ok_or(Reject::NotFound)?;
+            if row.missing == "0" {
+                return Ok(PathRead::NoShortage);
+            }
+            let root = Item {
+                sku: view.product_sku,
+                revision: Some(view.product_revision),
+            };
+            let evidence = PreparedPaths::from_record(
+                record,
+                root,
+                view.plan_id,
+                view.allocation_revision,
+                sku,
+            )?;
+            Ok(PathRead::Current(evidence))
         })
         .await
     }
@@ -118,7 +157,7 @@ impl Store {
         session: &mut ClientSession,
         sales: SalesLine,
         epoch: Uuid,
-    ) -> Result<MaterialAllocation, Step> {
+    ) -> Result<(MaterialAllocation, Document), Step> {
         let selector = doc! {"_id": sales_key(sales)};
         let reservation = self
             .db
@@ -171,7 +210,7 @@ impl Store {
             .map_err(|_| Reject::InvalidState)?
             .format(&Rfc3339)
             .map_err(|_| Reject::InvalidState)?;
-        Ok(MaterialAllocation {
+        let view = MaterialAllocation {
             order_id: sales.order,
             line_id: sales.line,
             plan_id,
@@ -182,7 +221,8 @@ impl Store {
             snapshot_at,
             unit: "EA",
             materials,
-        })
+        };
+        Ok((view, record))
     }
 
     async fn received_holds(

@@ -42,6 +42,7 @@ mod material_allocation;
 #[cfg(test)]
 mod outbox;
 mod records;
+mod shortage_paths;
 #[cfg(test)]
 mod tests;
 
@@ -51,6 +52,7 @@ use material_allocation::{RECEIPT_GUARD, ROW_TOKEN};
 use records::{
     SCHEMA, purchase_key, receipt_key, receipt_ref, row_key, sales_key, selection_key, stock_key,
 };
+pub(super) use shortage_paths::{PathRead, ShortagePaths};
 
 const LINES: &str = "purchase_receipt_lines";
 const RECEIPTS: &str = "purchase_receipts";
