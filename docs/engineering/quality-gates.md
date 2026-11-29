@@ -13,11 +13,13 @@ python -m pip install -r tests/contracts/requirements.txt
 (cd ui && npm ci)
 ```
 
+On Windows, run these commands in a POSIX shell with the tools installed in that environment, such as WSL. [Git attributes](../../.gitattributes) keep shell scripts at LF even with `core.autocrlf=true`; EditorConfig alone does not control checkout conversion. An older checkout may still have CRLF scripts: preserve local work and use a fresh checkout to refresh their line endings. No global Git configuration change is needed.
+
 For infrastructure use Docker Compose v2, actionlint 1.7.12 and ShellCheck 0.11.0 on `PATH`. On Linux x86_64, `sh scripts/quality/install-tool.sh <tool> <directory>` downloads the versioned, checksummed upstream binary to a directory you choose. For other platforms use a trusted package of the same version. No validator installs tools or starts services.
 
 | Local group | Existing CI placement | What it checks |
 | --- | --- | --- |
-| `./scripts/quality/check.sh --guidance` | `contracts` | Agent Skills and engineering links (local paths), architecture/ratchet/aggregate fixtures. Not agent behavior or link fragments. |
+| `./scripts/quality/check.sh --guidance` | `contracts` | Agent Skills and engineering links (local paths), shell checkout and architecture/ratchet/aggregate fixtures. Not agent behavior or link fragments. |
 | `./scripts/quality/check.sh --contracts` | `contracts` | OpenAPI, JSON Schema, known semantic references and NATS fixtures, historic Article compatibility, and requirements/index/tests. |
 | `./scripts/quality/check.sh --rust` | `rust` | Cargo metadata ownership, manifest lint inheritance, no direct `async-nats` outside the shared crate, workspace rustfmt/Clippy/locked tests. |
 | `./scripts/quality/check.sh --ui` | `compose` | Prettier with the temporary legacy ratchet, targeted TypeScript/Angular ESLint, strict Playwright typing and strict Angular build. |
