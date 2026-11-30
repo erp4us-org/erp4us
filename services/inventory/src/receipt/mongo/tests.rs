@@ -1465,7 +1465,12 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
         ),
         (2, 12, 0, 20)
     );
-    let closed = command(SCOPE, 14, "1");
+    // Use the actor that owns the final lot regardless of which concurrent
+    // receiver won; a different actor would hit the slot guard first.
+    let closed = Command {
+        actor: winner.actor,
+        ..command(SCOPE, 14, "1")
+    };
     reservations
         .update_one(doc! {"_id": &sales}, doc! {"$set": {"outstanding": 0}})
         .await
