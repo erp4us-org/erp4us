@@ -124,7 +124,7 @@ struct Line {
     unit_price: String,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) enum Unit {
     #[serde(rename = "EA")]
     Each,

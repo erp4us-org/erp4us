@@ -19,7 +19,7 @@ const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
 const SOURCE: &str = "erp4us.sales";
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConfirmedOrder {
     pub order_id: Uuid,

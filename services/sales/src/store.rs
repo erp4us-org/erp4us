@@ -13,6 +13,9 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod dispatch;
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct SavedOrder {
     schema_version: u32,

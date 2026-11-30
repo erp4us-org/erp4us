@@ -1,0 +1,226 @@
+//! Isolated Sales decision. A caller must check current read and dispatch grants
+//! before loading scoped records. Persistence must enforce both uniqueness keys
+//! when saving a new intent; a decision here does not reserve or post stock.
+
+use super::SavedOrder;
+use crate::{
+    delivery::ConfirmedOrder,
+    domain::{Unit, pieces},
+};
+use erp4us_identity::Scope;
+use erp4us_messaging::Envelope;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LineKey {
+    tenant_id: Uuid,
+    organization_id: Uuid,
+    order_id: Uuid,
+    line_id: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Request {
+    line: LineKey,
+    actor: Uuid,
+    command_id: Uuid,
+    expected_revision: u32,
+    pieces: u16,
+}
+
+// Constructed only from a verified, explicitly persisted ship-complete term
+// for this scoped line and confirmation. Absence is never ship-complete.
+#[derive(Clone, Copy)]
+struct VerifiedShipComplete {
+    line: LineKey,
+    confirmation_event_id: Uuid,
+}
+
+impl VerifiedShipComplete {
+    fn from_persisted(line: LineKey, confirmation_event_id: Uuid, term: &str) -> Option<Self> {
+        (term == "ship-complete").then_some(Self {
+            line,
+            confirmation_event_id,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ShipCompleteIntent {
+    request: Request,
+    confirmation_event_id: Uuid,
+    sku: String,
+    product_revision: String,
+    unit: Unit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SavedDispatch {
+    id: Uuid,
+    intent: ShipCompleteIntent,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision<'a> {
+    New(ShipCompleteIntent),
+    Replay(&'a SavedDispatch),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Reject {
+    InvalidRequest,
+    OrderLineNotFound,
+    OrderChanged,
+    DispatchIneligible,
+    ShipCompleteRequired,
+    DispatchConflict,
+    Unavailable,
+}
+
+impl Request {
+    fn new(
+        scope: Scope,
+        order_id: Uuid,
+        line_id: Uuid,
+        command_id: Uuid,
+        expected_revision: u32,
+        requested_pieces: &str,
+    ) -> Result<Self, Reject> {
+        if [
+            scope.tenant,
+            scope.organization,
+            scope.actor,
+            order_id,
+            line_id,
+            command_id,
+        ]
+        .iter()
+        .any(Uuid::is_nil)
+            || expected_revision == 0
+        {
+            return Err(Reject::InvalidRequest);
+        }
+        Ok(Self {
+            line: LineKey {
+                tenant_id: scope.tenant,
+                organization_id: scope.organization,
+                order_id,
+                line_id,
+            },
+            actor: scope.actor,
+            command_id,
+            expected_revision,
+            pieces: pieces(requested_pieces).ok_or(Reject::InvalidRequest)?,
+        })
+    }
+
+    fn decide<'a>(
+        self,
+        order: Option<&SavedOrder>,
+        terms: Option<VerifiedShipComplete>,
+        by_line: Option<&'a SavedDispatch>,
+        by_command: Option<&'a SavedDispatch>,
+    ) -> Result<Decision<'a>, Reject> {
+        if let Some(saved) = self.recover(by_line, by_command)? {
+            return Ok(Decision::Replay(saved));
+        }
+
+        let order = order.ok_or(Reject::OrderLineNotFound)?;
+        if order.tenant_id != self.line.tenant_id.to_string()
+            || order.organization_id != self.line.organization_id.to_string()
+            || order.draft.id != self.line.order_id
+        {
+            return Err(Reject::OrderLineNotFound);
+        }
+        let confirmed = order.draft.confirmation_payload();
+        if confirmed.line_id != self.line.line_id {
+            return Err(Reject::OrderLineNotFound);
+        }
+        let confirmation = order
+            .confirmation
+            .as_ref()
+            .ok_or(Reject::DispatchIneligible)?;
+        let source: Envelope<ConfirmedOrder> =
+            serde_json::from_str(&confirmation.envelope_json).map_err(|_| Reject::Unavailable)?;
+        source.validate().map_err(|_| Reject::Unavailable)?;
+        if order.schema_version != 1
+            || source.message_id != confirmation.message_id
+            || source.timestamp != confirmation.confirmed_at
+            || source.source_service != "erp4us.sales"
+            || source.tenant_id != Some(self.line.tenant_id)
+            || source.organization_id != Some(self.line.organization_id)
+            || source
+                .actor
+                .as_ref()
+                .is_none_or(|actor| actor.id != confirmation.confirmed_by)
+            || confirmation.expected_revision.checked_add(1) != Some(confirmed.revision)
+            || source.payload != confirmed
+        {
+            return Err(Reject::Unavailable);
+        }
+        if self.expected_revision != confirmed.revision {
+            return Err(Reject::OrderChanged);
+        }
+        if !terms.is_some_and(|term| {
+            term.line == self.line && term.confirmation_event_id == confirmation.message_id
+        }) {
+            return Err(Reject::DispatchIneligible);
+        }
+        // No earlier intent exists and this preview has no split shipment.
+        // The immutable confirmed quantity is therefore all outstanding demand.
+        let outstanding = pieces(&confirmed.pieces).ok_or(Reject::Unavailable)?;
+        if self.pieces != outstanding {
+            return Err(Reject::ShipCompleteRequired);
+        }
+
+        Ok(Decision::New(ShipCompleteIntent {
+            request: self,
+            confirmation_event_id: confirmation.message_id,
+            sku: confirmed.sku,
+            product_revision: confirmed.product_revision,
+            unit: confirmed.unit,
+        }))
+    }
+
+    fn recover<'a>(
+        &self,
+        by_line: Option<&'a SavedDispatch>,
+        by_command: Option<&'a SavedDispatch>,
+    ) -> Result<Option<&'a SavedDispatch>, Reject> {
+        if by_line.is_some_and(|saved| saved.intent.request.line != self.line)
+            || by_command.is_some_and(|saved| {
+                let original = saved.intent.request;
+                original.command_id != self.command_id
+                    || original.line.tenant_id != self.line.tenant_id
+                    || original.line.organization_id != self.line.organization_id
+            })
+        {
+            return Err(Reject::Unavailable);
+        }
+
+        match (by_line, by_command) {
+            (None, None) => Ok(None),
+            (Some(line), Some(command)) if line == command => {
+                if command.intent.request != *self {
+                    return Err(Reject::DispatchConflict);
+                }
+                if command.id.is_nil()
+                    || command.id == self.command_id
+                    || command.id == command.intent.confirmation_event_id
+                {
+                    return Err(Reject::Unavailable);
+                }
+                Ok(Some(command))
+            }
+            (Some(line), _) if line.intent.request.command_id != self.command_id => {
+                Err(Reject::DispatchConflict)
+            }
+            (_, Some(command)) if command.intent.request.line != self.line => {
+                Err(Reject::DispatchConflict)
+            }
+            _ => Err(Reject::Unavailable),
+        }
+    }
+}
+
+mod tests;
