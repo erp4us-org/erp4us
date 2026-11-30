@@ -249,7 +249,14 @@ def rehearse(cli, master_data):
             }
             download = (*run, "update", "download", *sign_release(work, "next-release", next_release))
             assert json.loads(command(*download, "--dry-run"))["action"] == "would_download"
-            assert json.loads(command(*download))["action"] == "downloaded"
+            downloaded = json.loads(command(*download))
+            assert downloaded["action"] == "downloaded"
+            assert json.loads(command(*run, "update", "status")) == {
+                "phase": "downloaded",
+                "from": manifest["platform_version"],
+                "to": next_release["platform_version"],
+                "manifest_sha256": downloaded["manifest_sha256"],
+            }
             assert (root / "installed.release").read_bytes() == snapshot
             assert json.loads(command(*run, "status"))["install"]["platform_version"] == manifest["platform_version"]
             after_download = json.loads(docker("inspect", *containers))

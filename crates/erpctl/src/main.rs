@@ -136,6 +136,8 @@ enum UpdateCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show the locally recorded outcome of the latest image download attempt.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -449,6 +451,17 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                 )
             }
         },
+        Command::Update {
+            command: UpdateCommand::Status,
+        } => {
+            let config = DeploymentConfig::load(root)?;
+            let state = update::status(&config, root)?;
+            let message = state.as_ref().map_or(
+                "No download attempt recorded",
+                update::DownloadState::description,
+            );
+            write_result(output, &state, format_args!("{message}"))
+        }
         Command::Update {
             command:
                 UpdateCommand::Download {

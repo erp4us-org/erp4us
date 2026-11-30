@@ -136,7 +136,10 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
          case \"$*\" in '--host unix:///var/run/docker.sock '*);; *) exit 2;; esac\n\
          test -z \"${COMPOSE_FILE-}${DOCKER_HOST-}${DOCKER_CONTEXT-}\" || exit 3\n\
          case \"$*\" in\n\
-           *'image pull --platform linux/amd64 '*) printf '%s\\n' \"$7\" >> \"$TRACE\";\n\
+           *'image pull --platform linux/amd64 '*)\n\
+             IFS= read -r state < \"$DOWNLOAD_STATE\";\n\
+             case \"$state\" in *'\"phase\":\"started\"'*) ;; *) exit 6 ;; esac;\n\
+             printf '%s\\n' \"$7\" >> \"$TRACE\";\n\
              case \"$7\" in ghcr.io/example/master-data@*) test -z \"${FAIL_PULL-}\" && exit 0; exit 1 ;; docker.io/library/mongo@*) exit 0 ;; esac; exit 4 ;;\n\
            '--host unix:///var/run/docker.sock compose '*) ;;\n\
            *) exit 5 ;;\n\
@@ -187,6 +190,7 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
             .args(extra)
             .env("TRACE", &docker_trace)
             .env("PATH", staging.path())
+            .env("DOWNLOAD_STATE", root.join("update-download.json"))
             .env("DOCKER_CONTEXT", "ignored")
             .env("DOCKER_HOST", "ignored");
         if fail {
@@ -283,6 +287,8 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
         dry["plan"]["change"]["migration"],
         "offline_backup_required"
     );
+    let download_status = || result(local(&["--output", "json", "update", "status"]));
+    assert!(download_status().is_null());
     let held = fs::File::open(&lock).unwrap();
     held.lock().unwrap();
     denied(download(&[], false), "operation_locked");
@@ -292,7 +298,10 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
         "pull\npull\nup\n"
     );
     denied(download(&[], true), "update_download_failed");
+    assert_eq!(download_status()["phase"], "failed");
     assert_eq!(result(download(&[], false))["action"], "downloaded");
+    assert_eq!(download_status()["phase"], "downloaded");
+    assert_eq!(download_status()["to"], "0.2.0-nightly.2");
     let refs = format!(
         "docker.io/library/mongo@sha256:{}\nghcr.io/example/master-data@sha256:{}\n",
         "a".repeat(64),

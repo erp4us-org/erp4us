@@ -71,6 +71,8 @@ erpctl --root "$HOME/erp4us-dev" update download --manifest release.json --signa
 
 Remove `--dry-run` to pull the exact image digests for the host architecture through the local Docker daemon. An exact match with the installed release is a no-op; reusing the installed version with different signed content is rejected. A download takes the deployment lock and never restarts services or changes the installed release. If a pull fails, Docker may retain images or layers that it already fetched; retry the same signed release after resolving the error. This command does not reserve disk space, guarantee cache retention, perform migrations or apply an upgrade.
 
+`erpctl update status --output json` reports the latest download attempt from private local metadata, or `null` if there has been no attempt. `started` means the outcome was not recorded: a download may still be running, or it may have been interrupted. Retry with `update download` and the signed candidate; the lock prevents overlapping attempts. `failed` records a pull failure, and `downloaded` records successful pulls, not an installed version or current cache contents. A dry run and an exact same-release no-op leave the previous record unchanged.
+
 ## CI build
 
 The existing Rust CI job compiles and exercises a Linux amd64 executable. On an explicitly dispatched CI run, a passing Rust job also saves it as `erpctl-linux-amd64-ci-only`. This archive is for review and diagnostics, not a signed platform release. It may exist even when a separate required check fails. Do not use it as an authorization or trust source, or deploy it to a public demo.
