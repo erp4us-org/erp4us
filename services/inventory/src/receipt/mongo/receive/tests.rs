@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use std::num::NonZeroU16;
 use uuid::Uuid;
 
+mod acl;
+
 #[test]
 fn delay_is_bounded_before_quarantining_an_exhausted_delivery() {
     for (count, seconds) in (1..=4).zip([1, 2, 4, 8]) {
