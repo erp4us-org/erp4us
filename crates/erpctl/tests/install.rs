@@ -226,7 +226,8 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     let credentials = fs::read(root.join("erpctl.env")).unwrap();
     let server = thread::spawn(move || {
         let limit = Instant::now() + Duration::from_secs(5);
-        loop {
+        let mut responses = 0;
+        while responses < 2 {
             if let Ok((mut socket, _)) = listener.accept() {
                 let mut request = [0; 17];
                 socket
@@ -237,7 +238,7 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
                 socket
                     .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                     .unwrap();
-                return;
+                responses += 1;
             }
             assert!(Instant::now() < limit, "no readiness request");
             thread::sleep(Duration::from_millis(10));
@@ -245,9 +246,22 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     });
     let success = install(&[], false);
     assert!(success.status.success(), "{:?}", success.stderr);
+    let available = local(&["--output", "json", "status", "--require-ready"]);
+    assert!(available.status.success(), "{:?}", available.stderr);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&available.stdout).unwrap()["install"]["ready"],
+        true
+    );
     server.join().unwrap();
     assert!(root.join("installed.release").exists());
     assert_eq!(phase(), "installed");
+    let unavailable = local(&["--output", "json", "status", "--require-ready"]);
+    assert_eq!(unavailable.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unavailable.stderr).unwrap()["code"],
+        "deployment_not_ready"
+    );
+    assert!(unavailable.stdout.is_empty());
     assert_eq!(fs::read(root.join("erpctl.env")).unwrap(), credentials);
     assert_eq!(
         fs::read_to_string(&docker_trace).unwrap(),

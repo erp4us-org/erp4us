@@ -343,8 +343,11 @@ def rehearse(cli, master_data):
                 item["State"]["StartedAt"] for item in observed
             ]
             print("Prefetched signed update digests without restarting the installed stack")
+            observed_ready = json.loads(command(*run, "status", "--require-ready"))
+            assert observed_ready["install"]["ready"] is True
             assert json.loads(command(*run, "stop"))["action"] == "stopped"
             assert json.loads(command(*run, "status"))["install"]["ready"] is False
+            assert_cli_error((*run, "status", "--require-ready"), "deployment_not_ready")
             assert json.loads(command(*run, "start"))["action"] == "started"
             assert json.loads(command(*run, "restart"))["action"] == "restarted"
             after = docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={project}").splitlines()

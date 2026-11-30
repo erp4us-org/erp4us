@@ -66,7 +66,11 @@ enum Command {
     /// Check local configuration, Compose and Docker access without changing services.
     Doctor,
     /// Show local install state and the last observed loopback readiness.
-    Status,
+    Status {
+        /// Exit unsuccessfully unless the installed deployment is ready.
+        #[arg(long)]
+        require_ready: bool,
+    },
     /// Start an existing development installation without pulling or creating containers.
     Start,
     /// Stop the development stack without deleting persistent data.
@@ -202,6 +206,10 @@ enum CliError {
     OpenSignature(io::ErrorKind),
     #[error("the installed erpctl build has an invalid version")]
     Version,
+    #[error("the installed deployment did not respond as ready")]
+    DeploymentNotReady,
+    #[error("the deployment requires operator recovery")]
+    DeploymentRecoveryRequired,
     #[error(transparent)]
     Release(#[from] ReleaseError),
     #[error(transparent)]
@@ -267,6 +275,8 @@ impl CliError {
             Self::Probe(ProbeError::DaemonUnavailable) => ("docker_daemon_unavailable", 9),
             Self::Probe(ProbeError::Timeout) => ("docker_timeout", 9),
             Self::Probe(ProbeError::Io(_)) => ("docker_io", 9),
+            Self::DeploymentNotReady => ("deployment_not_ready", 9),
+            Self::DeploymentRecoveryRequired => ("recovery_required", 8),
             Self::Install(InstallError::Locked) => ("operation_locked", 8),
             Self::Install(InstallError::ReleaseConflict) => ("install_conflict", 8),
             Self::Install(InstallError::NotInstalled) => ("not_installed", 7),
@@ -409,9 +419,17 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                 format_args!("Deployment configuration, Compose and local Docker access are ready"),
             )
         }
-        Command::Status => {
+        Command::Status { require_ready } => {
             let config = DeploymentConfig::load(root)?;
             let status = compose::status(root)?;
+            if require_ready {
+                match status.phase {
+                    "recovery_required" => return Err(CliError::DeploymentRecoveryRequired),
+                    "installed" if status.ready == Some(true) => {}
+                    "installed" => return Err(CliError::DeploymentNotReady),
+                    _ => return Err(InstallError::NotInstalled.into()),
+                }
+            }
             write_result(
                 output,
                 &serde_json::json!({

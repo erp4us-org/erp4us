@@ -38,6 +38,8 @@ Maintainers can rehearse the path against a disposable Docker host: after buildi
 
 After installation, `erpctl stop`, `erpctl start`, and `erpctl restart` use the same local lock and recorded Compose project. They neither pull images nor create or delete containers and volumes. `start` and `restart` wait for the service to become ready. If a container has been removed out of band, repair with the original signed `install` inputs rather than assuming `start` recreates it.
 
+For a host observer, `erpctl status --require-ready --output json` exits nonzero when the installation is absent, unavailable or requires recovery. Unlike `doctor`, this command does not need Docker access. It only inspects local deployment metadata and the loopback readiness endpoint, not the health of the full platform.
+
 ## Back up and restore Master Data
 
 ```sh
