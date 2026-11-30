@@ -4,13 +4,19 @@
 use super::{
     HeldInput, Item, MAX_INPUTS, MAX_PIECES, Observation, ReadinessFailure, http::ReadinessRequest,
 };
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Deserializer};
+use std::{net::SocketAddr, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
 const MAX_BODY: usize = 8 * 1024;
+const PEER_LIMIT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +60,7 @@ fn pieces(value: &str, minimum: i32) -> Option<i32> {
     ((minimum..=MAX_PIECES).contains(&count) && value == count.to_string()).then_some(count)
 }
 
-pub(super) fn request(input: &ReadinessRequest) -> Result<Request<()>, ReadinessFailure> {
+fn request(input: &ReadinessRequest) -> Result<Request<()>, ReadinessFailure> {
     let run = &input.run;
     let revision = run
         .assembly
@@ -79,7 +85,48 @@ pub(super) fn request(input: &ReadinessRequest) -> Result<Request<()>, Readiness
     .map_err(|_| ReadinessFailure::Unavailable)
 }
 
-pub(super) fn parse(
+/// The caller supplies the configured owner address, never a browser origin.
+/// A future runtime mount must confirm the shared issuer and actor bindings.
+pub(super) async fn observe(
+    owner: SocketAddr,
+    input: ReadinessRequest,
+) -> Result<Observation, ReadinessFailure> {
+    let mut request = request(&input)?.map(|()| Empty::<Bytes>::new());
+    request
+        .headers_mut()
+        .insert(header::HOST, HeaderValue::from_static("inventory"));
+    request
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    timeout(PEER_LIMIT, async {
+        let stream = TcpStream::connect(owner)
+            .await
+            .map_err(|_| ReadinessFailure::Unavailable)?;
+        let (mut peer, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| ReadinessFailure::Unavailable)?;
+        let mut connection_task = JoinSet::new();
+        connection_task.spawn(connection);
+        let response = peer
+            .send_request(request)
+            .await
+            .map_err(|_| ReadinessFailure::Unavailable)?;
+        let (head, body) = response.into_parts();
+        if head.status != StatusCode::OK {
+            return parse(&input, head.status, &head.headers, b"");
+        }
+        let body = Limited::new(body, MAX_BODY)
+            .collect()
+            .await
+            .map_err(|_| ReadinessFailure::Unavailable)?
+            .to_bytes();
+        parse(&input, head.status, &head.headers, &body)
+    })
+    .await
+    .map_err(|_| ReadinessFailure::Unavailable)?
+}
+
+fn parse(
     input: &ReadinessRequest,
     status: StatusCode,
     headers: &HeaderMap,
@@ -168,8 +215,7 @@ mod tests {
     use erp4us_identity::Scope;
     use serde_json::{Value, json};
 
-    #[test]
-    fn reads_inventory_fixture_and_does_not_turn_unavailable_or_foreign_evidence_into_ready() {
+    fn fixture() -> (Value, Intent, ReadinessRequest) {
         let sample: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../contracts/examples/inventory/novamotion-frame-readiness-v1.json"
@@ -199,6 +245,13 @@ mod tests {
             run: intent.run.clone(),
             expected_plan: intent.expected_plan,
         };
+        (sample, intent, selection)
+    }
+
+    #[test]
+    fn reads_inventory_fixture_and_does_not_turn_unavailable_or_foreign_evidence_into_ready() {
+        let (sample, intent, selection) = fixture();
+        let scope = selection.scope;
         let outgoing = request(&selection).unwrap();
         assert_eq!(outgoing.uri().host(), None);
         assert!(
@@ -269,6 +322,62 @@ mod tests {
             assert!(
                 matches!(parse(&selection, status, &headers, b""), Err(error) if error == expected)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn exchanges_only_one_scoped_get_over_the_fixed_peer_connection() {
+        use axum::{Router, extract::Request as Incoming};
+        use tokio::net::TcpListener;
+
+        for (status, valid) in [
+            (StatusCode::OK, true),
+            (StatusCode::OK, false),
+            (StatusCode::TEMPORARY_REDIRECT, false),
+        ] {
+            let (sample, intent, selection) = fixture();
+            let scope = selection.scope;
+            let path = request(&selection).unwrap().uri().to_owned();
+            let body = if valid {
+                sample.to_string()
+            } else {
+                " ".repeat(MAX_BODY + 1)
+            };
+            let app = Router::new().fallback(move |request: Incoming| async move {
+                assert_eq!(request.method(), axum::http::Method::GET);
+                assert_eq!(request.uri(), &path);
+                assert_eq!(request.headers()[header::HOST], "inventory");
+                assert_eq!(
+                    request.headers()[header::AUTHORIZATION],
+                    "Bearer synthetic-fixture"
+                );
+                assert_eq!(request.headers()[TENANT_HEADER], scope.tenant.to_string());
+                assert_eq!(
+                    request.headers()[ORGANIZATION_HEADER],
+                    scope.organization.to_string()
+                );
+                (
+                    status,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::LOCATION, "http://example.invalid"),
+                    ],
+                    body,
+                )
+            });
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let owner = socket.local_addr().unwrap();
+            let mut server = JoinSet::new();
+            server.spawn(async move { axum::serve(socket, app).await.unwrap() });
+            let result = observe(owner, selection).await;
+            if valid {
+                assert_eq!(
+                    instruct(&intent, &result.unwrap()),
+                    Err(Reject::InputsBlocked)
+                );
+            } else {
+                assert!(matches!(result, Err(ReadinessFailure::Unavailable)));
+            }
         }
     }
 }
