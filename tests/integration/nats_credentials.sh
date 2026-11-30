@@ -27,7 +27,8 @@ trap cleanup EXIT
 mkdir "$work/nsc" "$work/broker"
 "$nsc" -H "$work/nsc" add operator --name credentials-proof --sys >/dev/null
 "$nsc" -H "$work/nsc" add account --name delivery >/dev/null
-"$nsc" -H "$work/nsc" edit account --name delivery --js-disk-storage 100MiB >/dev/null
+# The four Article Delivery streams reserve 52 MiB in total.
+"$nsc" -H "$work/nsc" edit account --name delivery --js-disk-storage 64MiB >/dev/null
 "$nsc" -H "$work/nsc" add user --account delivery --name provisioner >/dev/null
 "$nsc" -H "$work/nsc" generate creds --account delivery --name provisioner --output-file "$work/user.creds" >/dev/null
 "$nsc" -H "$work/nsc" generate config --mem-resolver >"$work/broker/server.conf"
