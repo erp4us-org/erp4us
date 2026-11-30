@@ -1984,6 +1984,7 @@ dependencies = [
  "axum",
  "erp4us-identity",
  "erp4us-messaging",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -9,6 +9,8 @@ use mongodb::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
+pub(super) mod receive;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Shipment {
     message_id: Uuid,

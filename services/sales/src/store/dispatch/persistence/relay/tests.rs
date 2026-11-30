@@ -314,4 +314,8 @@ async fn relay_keeps_pending_until_expected_ack_and_replays_after_restart() {
             Some(&foreign)
         );
     }
+    crate::store::dispatch::persistence::posting::receive::tests::prove_result_delivery(
+        &reopened, &broker, &original,
+    )
+    .await;
 }

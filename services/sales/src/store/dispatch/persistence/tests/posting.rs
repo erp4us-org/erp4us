@@ -7,7 +7,11 @@ const RESULT: &str = include_str!(
 );
 const POSTED_AT: &str = "2026-11-28T10:30:02Z";
 
-fn result(saved: &Accepted, message_id: Uuid, posting_id: Uuid) -> Value {
+pub(in crate::store::dispatch::persistence) fn result(
+    saved: &Accepted,
+    message_id: Uuid,
+    posting_id: Uuid,
+) -> Value {
     let example: Value = serde_json::from_str(RESULT).unwrap();
     let mut event = example["envelope"].clone();
     let command: Value = serde_json::from_slice(&saved.command_body).unwrap();

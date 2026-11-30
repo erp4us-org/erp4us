@@ -12,7 +12,7 @@ use mongodb::{
 };
 use serde_json::{Value, json};
 
-mod posting;
+pub(super) mod posting;
 
 const OTHER: Uuid = Uuid::from_u128(100);
 const DB_PREFIX: &str = "sales_dispatch_test_";

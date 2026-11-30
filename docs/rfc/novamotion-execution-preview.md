@@ -141,6 +141,8 @@ The [unmounted Sales HTTP adapter](../../services/sales/src/store/dispatch/http.
 
 The [test-only Sales relay](../../services/sales/src/store/dispatch/persistence/relay.rs) selects one scoped pending command and verifies the immutable bytes. An absent stream, unexpected stream or corrupt stored body leaves the marker pending. A replacement database and broker client obtains a duplicate acknowledgement for the original command and advances only its outbox marker. The retained command matches the original bytes and the Sales status remains pending until a matching result.
 
+The same broker test exercises the [Sales result receiver](../../services/sales/src/store/dispatch/persistence/posting/receive.rs) on its separate exact-filter durable. JetStream retaining a result still leaves Sales pending. The receiver accepts a matching synthetic Inventory fact, commits shipment and confirms the acknowledgement, then recovers the same shipment on replay. A conflicting result leaves the shipment unchanged and earns a majority-confirmed payload-free quarantine reference. A direct test dependency on the workspace's existing pinned `futures-util` version allows the bounded pull; no runtime dependency is added. The posted fact in this test is still synthetic, so the joined owner-to-owner dispatch remains to be proven.
+
 ## Acceptance and decisions
 
 - Preserve independent tenant, organization, actor and operation grants, including service actors. Prove denies for missing role, wrong organization and tenant and for booking a run or dispatch without held stock. Terms, lot ownership and recovery cannot be changed by browser metadata.
