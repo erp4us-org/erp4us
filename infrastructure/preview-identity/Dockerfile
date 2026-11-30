@@ -17,10 +17,12 @@ RUN case "$(uname -m)" in \
     && printf '%s  %s\n' "$jdk_sha" /tmp/jdk.tgz | sha256sum --check \
     && mkdir /opt/build-jdk \
     && tar -xzf /tmp/jdk.tgz --strip-components=1 -C /opt/build-jdk \
-    && curl -fsSL --retry 3 -o /tmp/maven.zip https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip \
+    && rm /tmp/jdk.tgz
+RUN curl -fsSL --retry 3 --retry-max-time 90 --connect-timeout 15 --max-time 60 \
+        -o /tmp/maven.zip https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.zip \
     && printf '%s  %s\n' ed41650d42485cfc243fad22158caf9cbb5dc408ce7a09ddb94dd42a019de929ca43065bfa450612cf12bf78b5cafa3884b96c090de326ff590448c933454af3 /tmp/maven.zip | sha512sum --check \
     && unzip -q /tmp/maven.zip -d /opt \
-    && rm /tmp/jdk.tgz /tmp/maven.zip
+    && rm /tmp/maven.zip
 ENV JAVA_HOME=/opt/build-jdk \
     PATH=/opt/build-jdk/bin:$PATH \
     CI=true \
