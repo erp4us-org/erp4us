@@ -223,5 +223,6 @@ impl Request {
     }
 }
 
+mod persistence;
 mod tests;
 mod wire;

@@ -1,0 +1,291 @@
+//! Test-only Sales-owned persistence. The caller must authorize the current read
+//! and dispatch grants first and supply explicit verified fixture terms.
+
+use super::{
+    Decision, Reject, Request, SavedDispatch, ShipCompleteIntent, VerifiedShipComplete,
+    wire::{ActorKind, PendingCommand, Stamp},
+};
+use crate::{
+    domain::Unit,
+    store::{SavedOrder, Store, scoped},
+};
+use erp4us_identity::Scope;
+use mongodb::{
+    ClientSession, Collection, Database, IndexModel,
+    bson::{Binary, Document, doc, spec::BinarySubtype},
+    options::{
+        Acknowledgment, CollectionOptions, IndexOptions, ReadConcern, ReadPreference,
+        SelectionCriteria, WriteConcern,
+    },
+};
+use std::time::Duration;
+use time::OffsetDateTime;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const DISPATCHES: &str = "dispatches";
+const DB_LIMIT: Duration = Duration::from_secs(3);
+const SCHEMA_VERSION: i32 = 1;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Accepted {
+    dispatch: SavedDispatch,
+    command_body: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Created(Accepted),
+    Replay(Accepted),
+}
+
+impl Accepted {
+    fn new(dispatch: SavedDispatch, stamp: Stamp) -> Result<Self, Reject> {
+        let command = PendingCommand::prepare(&dispatch, stamp).map_err(|_| Reject::Unavailable)?;
+        Ok(Self {
+            dispatch,
+            command_body: command.into_body(),
+        })
+    }
+
+    fn record(&self) -> Document {
+        let intent = &self.dispatch.intent;
+        let request = intent.request;
+        doc! {
+            "_id": self.dispatch.id.to_string(),
+            "schema_version": SCHEMA_VERSION,
+            "tenant_id": request.line.tenant_id.to_string(),
+            "organization_id": request.line.organization_id.to_string(),
+            "order_id": request.line.order_id.to_string(),
+            "line_id": request.line.line_id.to_string(),
+            "actor_id": request.actor.to_string(),
+            "command_id": request.command_id.to_string(),
+            "expected_revision": i64::from(request.expected_revision),
+            "pieces": request.pieces.to_string(),
+            "confirmation_event_id": intent.confirmation_event_id.to_string(),
+            "sku": &intent.sku,
+            "product_revision": &intent.product_revision,
+            "unit": "EA",
+            "outbox": {
+                "pending": true,
+                "body": Binary {
+                    subtype: BinarySubtype::Generic,
+                    bytes: self.command_body.clone(),
+                },
+            },
+        }
+    }
+
+    fn read(row: &Document) -> Option<Self> {
+        if row.get_i32("schema_version").ok()? != SCHEMA_VERSION
+            || row.get_str("unit").ok()? != "EA"
+        {
+            return None;
+        }
+        let id = |field| Uuid::parse_str(row.get_str(field).ok()?).ok();
+        let request = Request::new(
+            Scope {
+                tenant: id("tenant_id")?,
+                organization: id("organization_id")?,
+                actor: id("actor_id")?,
+            },
+            id("order_id")?,
+            id("line_id")?,
+            id("command_id")?,
+            row.get_i64("expected_revision").ok()?.try_into().ok()?,
+            row.get_str("pieces").ok()?,
+        )
+        .ok()?;
+        let saved = Self {
+            dispatch: SavedDispatch {
+                id: id("_id")?,
+                intent: ShipCompleteIntent {
+                    request,
+                    confirmation_event_id: id("confirmation_event_id")?,
+                    sku: row.get_str("sku").ok()?.into(),
+                    product_revision: row.get_str("product_revision").ok()?.into(),
+                    unit: Unit::Each,
+                },
+            },
+            command_body: row
+                .get_document("outbox")
+                .ok()?
+                .get_binary_generic("body")
+                .ok()?
+                .clone(),
+        };
+        PendingCommand::verify_body(&saved.dispatch, &saved.command_body).ok()?;
+        // Fail closed on noncanonical BSON or a record outside this proof's
+        // pending-only schema, rather than recreating the command.
+        (saved.record() == *row).then_some(saved)
+    }
+}
+
+fn scope(request: Request) -> Scope {
+    Scope {
+        tenant: request.line.tenant_id,
+        organization: request.line.organization_id,
+        actor: request.actor,
+    }
+}
+
+fn line_selector(request: Request) -> Document {
+    let mut filter = scoped(scope(request));
+    filter.extend(doc! {
+        "order_id": request.line.order_id.to_string(),
+        "line_id": request.line.line_id.to_string(),
+    });
+    filter
+}
+
+fn command_selector(request: Request) -> Document {
+    let mut filter = scoped(scope(request));
+    filter.insert("command_id", request.command_id.to_string());
+    filter
+}
+
+struct DispatchStore {
+    db: Database,
+    orders: Collection<SavedOrder>,
+    dispatches: Collection<Document>,
+}
+
+impl DispatchStore {
+    async fn open(store: &Store) -> Result<Self, Reject> {
+        let dispatches = store.db.collection_with_options(
+            DISPATCHES,
+            CollectionOptions::builder()
+                .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+                .write_concern(
+                    WriteConcern::builder()
+                        .w(Acknowledgment::Majority)
+                        .w_timeout(DB_LIMIT)
+                        .build(),
+                )
+                .build(),
+        );
+        let unique = |keys| {
+            IndexModel::builder()
+                .keys(keys)
+                .options(IndexOptions::builder().unique(true).build())
+                .build()
+        };
+        timeout(
+            DB_LIMIT,
+            dispatches.create_indexes([
+                unique(doc! { "tenant_id": 1, "organization_id": 1, "order_id": 1, "line_id": 1 }),
+                unique(doc! { "tenant_id": 1, "organization_id": 1, "command_id": 1 }),
+            ]),
+        )
+        .await
+        .map_err(|_| Reject::Unavailable)?
+        .map_err(|_| Reject::Unavailable)?;
+        Ok(Self {
+            db: store.db.clone(),
+            orders: store.orders.clone(),
+            dispatches,
+        })
+    }
+
+    async fn row(
+        &self,
+        filter: Document,
+        session: &mut ClientSession,
+    ) -> Result<Option<Accepted>, Reject> {
+        self.dispatches
+            .find_one(filter)
+            .session(session)
+            .max_time(DB_LIMIT)
+            .await
+            .map_err(|_| Reject::Unavailable)?
+            .as_ref()
+            .map(|row| Accepted::read(row).ok_or(Reject::Unavailable))
+            .transpose()
+    }
+
+    async fn lookup(&self, request: Request) -> Result<Option<Accepted>, Reject> {
+        timeout(DB_LIMIT, async {
+            // Both uniqueness keys must see the same majority-committed view,
+            // even when another request inserts between these reads.
+            let mut session = self
+                .db
+                .client()
+                .start_session()
+                .snapshot(true)
+                .await
+                .map_err(|_| Reject::Unavailable)?;
+            let by_line = self.row(line_selector(request), &mut session).await?;
+            let by_command = self.row(command_selector(request), &mut session).await?;
+            match request.recover(
+                by_line.as_ref().map(|saved| &saved.dispatch),
+                by_command.as_ref().map(|saved| &saved.dispatch),
+            )? {
+                Some(_) if by_line == by_command => Ok(by_line),
+                Some(_) => Err(Reject::Unavailable),
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|_| Reject::Unavailable)?
+    }
+
+    async fn accept(
+        &self,
+        request: Request,
+        terms: Option<VerifiedShipComplete>,
+        actor_kind: ActorKind,
+    ) -> Result<Outcome, Reject> {
+        if let Some(saved) = self.lookup(request).await? {
+            return Ok(Outcome::Replay(saved));
+        }
+        let mut filter = scoped(scope(request));
+        filter.insert("draft.id", request.line.order_id.to_string());
+        // New intents use the Sales-owned immutable confirmation. A retry does
+        // not depend on reloading its confirmation or fixture terms.
+        let order = timeout(
+            DB_LIMIT,
+            self.orders
+                .find_one(filter)
+                .read_concern(ReadConcern::majority())
+                .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+                .max_time(DB_LIMIT),
+        )
+        .await
+        .map_err(|_| Reject::Unavailable)?
+        .map_err(|_| Reject::Unavailable)?;
+        let Decision::New(intent) = request.decide(order.as_ref(), terms, None, None)? else {
+            return Err(Reject::Unavailable);
+        };
+        let candidate = Accepted::new(
+            SavedDispatch {
+                id: Uuid::new_v4(),
+                intent,
+            },
+            Stamp {
+                message_id: Uuid::new_v4(),
+                requested_at: OffsetDateTime::now_utc(),
+                actor_kind,
+            },
+        )?;
+        self.insert(candidate).await
+    }
+
+    async fn insert(&self, candidate: Accepted) -> Result<Outcome, Reject> {
+        let result = timeout(DB_LIMIT, self.dispatches.insert_one(candidate.record())).await;
+        if matches!(result, Ok(Ok(_))) {
+            return Ok(Outcome::Created(candidate));
+        }
+        // A duplicate, timeout or write-concern error does not establish whether
+        // this write won. Reconcile once; do not issue another insert here.
+        self.recover_insert(candidate.dispatch.intent.request).await
+    }
+
+    async fn recover_insert(&self, request: Request) -> Result<Outcome, Reject> {
+        self.lookup(request)
+            .await?
+            .map(Outcome::Replay)
+            .ok_or(Reject::Unavailable)
+    }
+}
+
+mod tests;

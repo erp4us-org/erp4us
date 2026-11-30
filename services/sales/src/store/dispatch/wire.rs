@@ -15,7 +15,7 @@ const BODY_LIMIT: usize = 7 * 1024;
 
 // Must come from verified actor context, independently of the request body.
 #[derive(Clone, Copy)]
-enum ActorKind {
+pub(super) enum ActorKind {
     User,
     Service,
     Agent,
@@ -32,10 +32,10 @@ impl ActorKind {
 }
 
 #[derive(Clone, Copy)]
-struct Stamp {
-    message_id: Uuid,
-    requested_at: OffsetDateTime,
-    actor_kind: ActorKind,
+pub(super) struct Stamp {
+    pub(super) message_id: Uuid,
+    pub(super) requested_at: OffsetDateTime,
+    pub(super) actor_kind: ActorKind,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -112,7 +112,7 @@ impl Contract for StockPosted {
     }
 }
 
-struct PendingCommand {
+pub(super) struct PendingCommand {
     request_command_id: Uuid,
     command: Envelope<ShipComplete>,
     body: Vec<u8>,
@@ -121,12 +121,56 @@ struct PendingCommand {
 impl PendingCommand {
     /// Prepare immutable outbox bytes from an owner-validated intent. The caller
     /// must save these bytes in the same commit as the new dispatch.
-    fn prepare(saved: &SavedDispatch, stamp: Stamp) -> Result<Self, Error> {
+    pub(super) fn prepare(saved: &SavedDispatch, stamp: Stamp) -> Result<Self, Error> {
+        let version =
+            Version::parse(env!("CARGO_PKG_VERSION")).map_err(|_| Error::InvalidContract)?;
+        Self::prepare_version(saved, stamp, version)
+    }
+
+    pub(super) fn into_body(self) -> Vec<u8> {
+        self.body
+    }
+
+    /// Compare the persisted bytes to the exact v1 command for this intent.
+    /// Service upgrades must preserve the writer's version and original bytes.
+    pub(super) fn verify_body(saved: &SavedDispatch, body: &[u8]) -> Result<(), Error> {
+        let invalid = || Error::InvalidEnvelope("stored Sales dispatch command");
+        if body.len() > BODY_LIMIT {
+            return Err(invalid());
+        }
+        let command: Envelope<ShipComplete> =
+            serde_json::from_slice(body).map_err(Error::Deserialize)?;
+        let actor_kind = match command.actor.as_ref().map(|actor| actor.kind.as_str()) {
+            Some("user") => ActorKind::User,
+            Some("service") => ActorKind::Service,
+            Some("agent") => ActorKind::Agent,
+            _ => return Err(invalid()),
+        };
+        let stamp = Stamp {
+            message_id: command.message_id,
+            requested_at: OffsetDateTime::parse(&command.timestamp, &Rfc3339)
+                .map_err(|_| invalid())?,
+            actor_kind,
+        };
+        let expected = Self::prepare_version(saved, stamp, command.service_version)?;
+        if body != expected.body {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn prepare_version(
+        saved: &SavedDispatch,
+        stamp: Stamp,
+        service_version: Version,
+    ) -> Result<Self, Error> {
         let invalid = || Error::InvalidEnvelope("Sales pending dispatch command");
         let intent = &saved.intent;
         let request = intent.request;
         let line = request.line;
-        if request.actor.is_nil()
+        if !service_version.pre.is_empty()
+            || !service_version.build.is_empty()
+            || request.actor.is_nil()
             || line.organization_id.is_nil()
             || [request.command_id, intent.confirmation_event_id].contains(&saved.id)
             || [saved.id, request.command_id, intent.confirmation_event_id]
@@ -139,8 +183,7 @@ impl PendingCommand {
             message_type: ShipComplete::ROUTE.subject(1, Scope::Tenant(line.tenant_id), 1)?,
             protocol_version: Version::new(1, 0, 0),
             schema_version: Version::new(1, 0, 0),
-            service_version: Version::parse(env!("CARGO_PKG_VERSION"))
-                .map_err(|_| Error::InvalidContract)?,
+            service_version,
             timestamp: stamp
                 .requested_at
                 .to_offset(UtcOffset::UTC)

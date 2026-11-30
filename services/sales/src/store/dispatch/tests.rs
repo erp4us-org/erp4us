@@ -13,7 +13,7 @@ const DISPATCHER: Scope = Scope {
 };
 const OTHER: Uuid = Uuid::from_u128(100);
 
-fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
+pub(super) fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
     let creator = Scope {
         actor: Uuid::from_u128(4),
         ..DISPATCHER
@@ -76,7 +76,7 @@ fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
     (order, request, terms)
 }
 
-fn new_dispatch(
+pub(super) fn new_dispatch(
     order: &SavedOrder,
     request: Request,
     terms: VerifiedShipComplete,

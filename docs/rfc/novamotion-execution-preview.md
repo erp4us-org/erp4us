@@ -91,6 +91,10 @@ The [Sales wire proof](../../services/sales/src/store/dispatch/wire/tests.rs) pr
 
 The [Inventory dispatch decision](../../services/inventory/src/dispatch/tests.rs) separately validates the configured scope and exact Sales command. It requires the matching pinned reservation, enough physical stock to cover all holds and free stock, and the complete selected hold. Its effect clears just that hold and reduces physical on-hand by ten. No movement, inbox or result outbox is persisted by this decision.
 
+The [Inventory result codec](../../services/inventory/src/dispatch/fact.rs) derives the result bytes from the checked dispatch effect. Its test matches the contract fixture, with the original Sales command as cause and the same attribution and dispatch tuple. The result still needs to be committed with the movement and delivered over the reviewed broker path.
+
+The [Sales persistence proof](../../tests/integration/sales_dispatch.py) is a separate owner test with explicit fixture terms. It uses the Sales-owned confirmation, records the pending dispatch and command bytes in the same majority insert, and recovers both scoped uniqueness keys in one committed snapshot after an uncertain outcome. It does not run a relay or persist an Inventory result or choose production term storage.
+
 ## Acceptance and decisions
 
 - Preserve independent tenant, organization, actor and operation grants, including service actors. Prove denies for missing role, wrong organization and tenant and for booking a run or dispatch without held stock. Terms, lot ownership and recovery cannot be changed by browser metadata.
