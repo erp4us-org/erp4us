@@ -40,6 +40,8 @@ pub enum ReleaseError {
     ClientTooOld,
     #[error("no supported direct upgrade path from the installed version")]
     UnsupportedUpgrade,
+    #[error("the release does not declare support for this host architecture")]
+    UnsupportedArchitecture,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
@@ -52,9 +54,19 @@ pub enum Channel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Architecture {
+pub enum Architecture {
     Amd64,
     Arm64,
+}
+
+impl Architecture {
+    pub fn current() -> Result<Self, ReleaseError> {
+        match std::env::consts::ARCH {
+            "x86_64" => Ok(Self::Amd64),
+            "aarch64" => Ok(Self::Arm64),
+            _ => Err(ReleaseError::UnsupportedArchitecture),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -99,12 +111,101 @@ struct UpgradePath {
     migration: Migration,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Migration {
+pub enum Migration {
     None,
     BackupRequired,
     OfflineBackupRequired,
+}
+
+pub struct VerifiedManifest(Manifest);
+
+#[derive(Serialize)]
+pub struct UpdatePlan<'a> {
+    pub from: &'a Version,
+    pub to: &'a Version,
+    pub channel: Channel,
+    pub architecture: Architecture,
+    pub change: PlannedChange,
+    images: Vec<PlannedImage<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PlannedChange {
+    SameVersion,
+    Upgrade { migration: Migration },
+}
+
+#[derive(Serialize)]
+struct PlannedImage<'a> {
+    service: &'a str,
+    reference: String,
+}
+
+impl PlannedChange {
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::SameVersion => "Same platform version",
+            Self::Upgrade {
+                migration: Migration::None,
+            } => "Upgrade without a declared migration",
+            Self::Upgrade {
+                migration: Migration::BackupRequired,
+            } => "Upgrade requires a verified backup",
+            Self::Upgrade {
+                migration: Migration::OfflineBackupRequired,
+            } => "Upgrade requires downtime and a verified backup",
+        }
+    }
+}
+
+impl VerifiedManifest {
+    /// Validate release structure and require a signature from the independently pinned key.
+    pub fn read(reader: impl Read, signature: &SignatureCheck) -> Result<Self, ReleaseError> {
+        Manifest::read(reader, None, Some(signature)).map(Self)
+    }
+
+    pub fn plan_update<'a>(
+        &'a self,
+        channel: Channel,
+        client_version: &Version,
+        from: &'a Version,
+        architecture: Architecture,
+    ) -> Result<UpdatePlan<'a>, ReleaseError> {
+        let manifest = &self.0;
+        manifest.check_selection(Some(channel), client_version, None)?;
+        if !manifest.compatible_architectures.contains(&architecture) {
+            return Err(ReleaseError::UnsupportedArchitecture);
+        }
+        let change = if manifest.platform_version == *from {
+            PlannedChange::SameVersion
+        } else {
+            let migration = manifest
+                .upgrade_paths
+                .iter()
+                .find(|path| path.from == *from)
+                .ok_or(ReleaseError::UnsupportedUpgrade)?
+                .migration;
+            PlannedChange::Upgrade { migration }
+        };
+        Ok(UpdatePlan {
+            from,
+            to: &manifest.platform_version,
+            channel,
+            architecture,
+            change,
+            images: manifest
+                .images
+                .iter()
+                .map(|image| PlannedImage {
+                    service: &image.service,
+                    reference: format!("{}@{}", image.repository, image.digest),
+                })
+                .collect(),
+        })
+    }
 }
 
 pub struct SignatureCheck {

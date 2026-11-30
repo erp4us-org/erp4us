@@ -1,12 +1,19 @@
 use std::{io, process::Command};
 
-use erpctl::release::{Channel, Manifest, ReleaseError, SignatureCheck};
+use erpctl::release::{
+    Architecture, Channel, Manifest, ReleaseError, SignatureCheck, VerifiedManifest,
+};
 use semver::Version;
 use serde_json::{Value, json};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/nightly.json");
 const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/nightly.json");
 const SHA256: &str = "08848bb20c15ed260e32f31b1063ff6811a73d04cf86fcb689eb107c06c8f353";
+const PUBLIC_KEY: &str = "04510b3675c3f4cfcb0dbb383f8f54e1187a2cd9719827a1252be8622633cf37";
+const DETACHED_SIGNATURE: &str = concat!(
+    "507a0e72398dbfe876d5df08d5ba89da7212248c34a10429d6059e20d7fbf5ec1b",
+    "e0a616b17ad3d0ac8bd6e2bcd90c9ea082127ac603785191f6e3e8ab15ba01",
+);
 
 #[test]
 fn accepts_a_pinned_manifest_and_its_declared_upgrade() {
@@ -71,13 +78,8 @@ fn rejects_substitution_and_bounds_manifest_reads() {
 
 #[test]
 fn verifies_a_detached_signature_and_rejects_substituted_bytes_or_wrong_signer() {
-    let public_key = "04510b3675c3f4cfcb0dbb383f8f54e1187a2cd9719827a1252be8622633cf37";
-    let signature = hex::decode(concat!(
-        "507a0e72398dbfe876d5df08d5ba89da7212248c34a10429d6059e20d7fbf5ec1b",
-        "e0a616b17ad3d0ac8bd6e2bcd90c9ea082127ac603785191f6e3e8ab15ba01",
-    ))
-    .unwrap();
-    let check = SignatureCheck::read(public_key, signature.as_slice()).unwrap();
+    let signature = hex::decode(DETACHED_SIGNATURE).unwrap();
+    let check = SignatureCheck::read(PUBLIC_KEY, signature.as_slice()).unwrap();
     Manifest::read(FIXTURE, Some(SHA256), Some(&check)).unwrap();
     let mut changed = FIXTURE.to_vec();
     changed.push(b'\n');
@@ -93,9 +95,86 @@ fn verifies_a_detached_signature_and_rejects_substituted_bytes_or_wrong_signer()
         Err(ReleaseError::SignatureMismatch)
     ));
     assert!(matches!(
-        SignatureCheck::read(public_key, io::repeat(b' ')),
+        SignatureCheck::read(PUBLIC_KEY, io::repeat(b' ')),
         Err(ReleaseError::InvalidSignature)
     ));
+}
+
+#[test]
+fn plan_checks_architecture_and_distinguishes_same_version() {
+    let signature = hex::decode(DETACHED_SIGNATURE).unwrap();
+    let signature = SignatureCheck::read(PUBLIC_KEY, signature.as_slice()).unwrap();
+    let release = VerifiedManifest::read(FIXTURE, &signature).unwrap();
+    let client = Version::new(0, 1, 0);
+    let current = Version::parse("0.2.0-nightly.1").unwrap();
+    assert!(matches!(
+        release.plan_update(Channel::Nightly, &client, &current, Architecture::Arm64),
+        Err(ReleaseError::UnsupportedArchitecture)
+    ));
+    let same = release
+        .plan_update(Channel::Nightly, &client, &current, Architecture::Amd64)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(same).unwrap()["change"],
+        json!({"action": "same_version"})
+    );
+}
+
+#[test]
+#[cfg(all(unix, target_arch = "x86_64"))]
+fn cli_plans_a_signed_upgrade_without_modifying_deployment() {
+    let files = tempfile::tempdir().unwrap();
+    let root = files.path().join("deployment");
+    let registered = Command::new(env!("CARGO_BIN_EXE_erpctl"))
+        .arg("--root")
+        .arg(&root)
+        .args(["init", "--profile", "demo"])
+        .output()
+        .unwrap();
+    assert!(registered.status.success());
+    let config_file = root.join("deployment.json");
+    let before = std::fs::read(&config_file).unwrap();
+    let signature = files.path().join("fixture.sig");
+    std::fs::write(&signature, hex::decode(DETACHED_SIGNATURE).unwrap()).unwrap();
+
+    let plan = |from: &str| {
+        Command::new(env!("CARGO_BIN_EXE_erpctl"))
+            .arg("--root")
+            .arg(&root)
+            .args([
+                "update",
+                "plan",
+                "--output",
+                "json",
+                "--from",
+                from,
+                "--manifest",
+                FILE,
+                "--signature",
+            ])
+            .arg(&signature)
+            .args(["--public-key", PUBLIC_KEY])
+            .output()
+            .unwrap()
+    };
+    let accepted = plan("0.1.0");
+    assert!(accepted.status.success(), "{:?}", accepted.stderr);
+    let json: Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert_eq!(json["from"], "0.1.0");
+    assert_eq!(json["to"], "0.2.0-nightly.1");
+    assert_eq!(json["change"]["migration"], "offline_backup_required");
+    assert_eq!(
+        json["images"][0]["reference"],
+        "ghcr.io/example/master-data@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+
+    let denied = plan("0.1.1");
+    assert_eq!(denied.status.code(), Some(5));
+    assert!(denied.stdout.is_empty());
+    std::fs::write(&signature, [0; 64]).unwrap();
+    assert_eq!(plan("0.1.0").status.code(), Some(4));
+    assert_eq!(std::fs::read(config_file).unwrap(), before);
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
 }
 
 #[test]

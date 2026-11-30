@@ -146,3 +146,40 @@ fn unsafe_files_and_unrecognized_values_are_not_returned() {
             .contains("private regular file")
     );
 }
+
+#[test]
+fn doctor_uses_the_local_daemon_and_redacts_process_output() {
+    let (parent, root) = target();
+    result(run(&root, &["init", "--profile", "development"]));
+    let docker = parent.path().join("docker");
+    fs::write(
+        &docker,
+        "#!/bin/sh\n\
+         case \"$1 $2 $3\" in\n\
+           'compose version --short') exit 0 ;;\n\
+           '--host unix:///var/run/docker.sock version')\n\
+             test -z \"${DOCKER_CONTEXT-}${DOCKER_HOST-}\" || exit 2\n\
+             if test -n \"${FAIL_DAEMON-}\"; then\n\
+               printf '%s\\n' 'synthetic secret diagnostic' >&2\n\
+               exit 1\n\
+             fi ;;\n\
+           *) exit 2 ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(docker, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = cli(&root);
+    command
+        .arg("doctor")
+        .env("PATH", parent.path())
+        .env("DOCKER_CONTEXT", "ignored")
+        .env("DOCKER_HOST", "ignored");
+    let healthy = result(command.output().unwrap());
+    assert_eq!(healthy["local_docker"], "reachable");
+    let error = failure(
+        command.env("FAIL_DAEMON", "1").output().unwrap(),
+        9,
+        "docker_daemon_unavailable",
+    );
+    assert!(!error.to_string().contains("synthetic secret"));
+}

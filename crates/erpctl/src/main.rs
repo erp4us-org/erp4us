@@ -1,8 +1,11 @@
 use std::{fs::File, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use erpctl::compose::{self, ProbeError};
 use erpctl::config::{ConfigError, DeploymentConfig, Profile};
-use erpctl::release::{Channel, Manifest, ReleaseError, SignatureCheck};
+use erpctl::release::{
+    Architecture, Channel, Manifest, ReleaseError, SignatureCheck, VerifiedManifest,
+};
 use semver::Version;
 use serde::Serialize;
 
@@ -44,12 +47,35 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Check local configuration, Compose and Docker access without changing services.
+    Doctor,
     /// Print the erpctl version.
     Version,
     /// Inspect local release metadata without deploying it.
     Release {
         #[command(subcommand)]
         command: ReleaseCommand,
+    },
+    /// Plan changes to a registered deployment using verified release metadata.
+    Update {
+        #[command(subcommand)]
+        command: UpdateCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateCommand {
+    /// Build a read-only plan from the explicitly reported installed version.
+    Plan {
+        #[arg(long)]
+        from: Version,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+        /// Independently trusted public key (64 lowercase hexadecimal characters).
+        #[arg(long)]
+        public_key: String,
     },
 }
 
@@ -93,6 +119,8 @@ enum CliError {
     Release(#[from] ReleaseError),
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error(transparent)]
+    Probe(#[from] ProbeError),
     #[error("cannot write command output")]
     Output,
 }
@@ -112,7 +140,8 @@ impl CliError {
             Self::Release(
                 ReleaseError::ChannelMismatch
                 | ReleaseError::ClientTooOld
-                | ReleaseError::UnsupportedUpgrade,
+                | ReleaseError::UnsupportedUpgrade
+                | ReleaseError::UnsupportedArchitecture,
             ) => ("incompatible_release", 5),
             Self::Release(_) => ("invalid_manifest", 6),
             Self::Config(ConfigError::NotInitialized) => ("not_initialized", 7),
@@ -120,6 +149,11 @@ impl CliError {
             Self::Config(ConfigError::Io(_)) => ("config_io", 3),
             Self::Config(ConfigError::Serialize) => ("internal", 1),
             Self::Config(_) => ("invalid_config", 6),
+            Self::Probe(ProbeError::DockerMissing) => ("docker_missing", 9),
+            Self::Probe(ProbeError::ComposeUnavailable) => ("compose_unavailable", 9),
+            Self::Probe(ProbeError::DaemonUnavailable) => ("docker_daemon_unavailable", 9),
+            Self::Probe(ProbeError::Timeout) => ("docker_timeout", 9),
+            Self::Probe(ProbeError::Io(_)) => ("docker_io", 9),
             Self::Version | Self::Output => ("internal", 1),
         }
     }
@@ -195,6 +229,47 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
             &serde_json::json!({"version": VERSION}),
             format_args!("erpctl {VERSION}"),
         ),
+        Command::Doctor => {
+            DeploymentConfig::load(root)?;
+            compose::probe_local()?;
+            write_result(
+                output,
+                &serde_json::json!({"config": "valid", "compose": "available", "local_docker": "reachable"}),
+                format_args!("Deployment configuration, Compose and local Docker access are ready"),
+            )
+        }
+        Command::Update {
+            command:
+                UpdateCommand::Plan {
+                    from,
+                    manifest,
+                    signature,
+                    public_key,
+                },
+        } => {
+            let config = DeploymentConfig::load(root)?;
+            let signature = read_signature(signature, &public_key)?;
+            let input = File::open(manifest).map_err(|error| CliError::Open(error.kind()))?;
+            let manifest = VerifiedManifest::read(input, &signature)?;
+            let installed_client = Version::parse(VERSION).map_err(|_| CliError::Version)?;
+            let plan = manifest.plan_update(
+                config.channel(),
+                &installed_client,
+                &from,
+                Architecture::current()?,
+            )?;
+            write_result(
+                output,
+                &plan,
+                format_args!(
+                    "{}: {} -> {} ({})",
+                    plan.change.description(),
+                    plan.from,
+                    plan.to,
+                    plan.channel.as_str(),
+                ),
+            )
+        }
         Command::Release {
             command:
                 ReleaseCommand::Validate {
@@ -209,11 +284,7 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
             let input = File::open(manifest).map_err(|error| CliError::Open(error.kind()))?;
             let signature = signature
                 .zip(public_key)
-                .map(|(path, key)| {
-                    let file =
-                        File::open(path).map_err(|error| CliError::OpenSignature(error.kind()))?;
-                    SignatureCheck::read(&key, file).map_err(CliError::from)
-                })
+                .map(|(path, key)| read_signature(path, &key))
                 .transpose()?;
             let manifest = Manifest::read(input, sha256.as_deref(), signature.as_ref())?;
             let client_version = Version::parse(VERSION).map_err(|_| CliError::Version)?;
@@ -247,6 +318,11 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
             )
         }
     }
+}
+
+fn read_signature(path: PathBuf, public_key: &str) -> Result<SignatureCheck, CliError> {
+    let file = File::open(path).map_err(|error| CliError::OpenSignature(error.kind()))?;
+    Ok(SignatureCheck::read(public_key, file)?)
 }
 
 fn write_result(
