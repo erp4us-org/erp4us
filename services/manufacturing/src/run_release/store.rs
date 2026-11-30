@@ -2,8 +2,8 @@
 //! after verifying current Manufacturing grants and the explicit command.
 
 use super::{
-    Instruction, Intent, Item, MAX_INPUTS, MAX_PIECES, Observation, Reject, Release, RunKey,
-    instruct, recover,
+    Instruction, Intent, Item, MAX_INPUTS, MAX_PIECES, Observation, ReadinessFailure, Reject,
+    Release, RunKey, instruct, recover,
 };
 use erp4us_identity::Scope;
 use mongodb::{
@@ -22,13 +22,14 @@ const SCHEMA: i32 = 1;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
     Rejected(Reject),
+    Readiness(ReadinessFailure),
     Unavailable,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Saved {
     pub(super) release: Release,
-    released_at: DateTime,
+    pub(super) released_at: DateTime,
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -12,6 +12,7 @@ def main():
     tests = (
         "run_release::store::tests::mongo_serializes_release_and_recovers_the_original_instruction",
         "run_release::completion::store::tests::mongo_records_actuals_and_exact_pending_fact_together",
+        "run_release::http::tests::mongo_http_reopens_original_release_and_completion",
     )
     cargo = ["cargo", "test", "--locked", "-p", "manufacturing"]
     ignored = subprocess.check_output(

@@ -21,7 +21,7 @@ const COLLECTION: &str = "production_run_completions";
 const SCHEMA: i32 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Failure {
+pub(in crate::run_release) enum Failure {
     Rejected(Reject),
     AlreadyRecorded,
     CommandConflict,
@@ -29,14 +29,14 @@ enum Failure {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Saved {
-    actuals: AcceptedActuals,
-    stamp: Stamp,
+pub(in crate::run_release) struct Saved {
+    pub(in crate::run_release) actuals: AcceptedActuals,
+    pub(in crate::run_release) stamp: Stamp,
     envelope: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome {
+pub(in crate::run_release) enum Outcome {
     Recorded(Saved),
     Replay(Saved),
 }
@@ -111,14 +111,14 @@ fn read(data: &Document) -> Option<Saved> {
     (canonical == *data).then_some(saved)
 }
 
-struct Store {
+pub(in crate::run_release) struct Store {
     db: Database,
     completions: Collection<Document>,
-    releases: ReleaseStore,
+    pub(in crate::run_release) releases: ReleaseStore,
 }
 
 impl Store {
-    async fn open(db: Database) -> Result<Self, Failure> {
+    pub(in crate::run_release) async fn open(db: Database) -> Result<Self, Failure> {
         let completions = open_scoped_records(&db, COLLECTION, "unique_scoped_completion_command")
             .await
             .map_err(|_| Failure::Unavailable)?;
@@ -147,7 +147,10 @@ impl Store {
             .transpose()
     }
 
-    async fn by_run(&self, run: &RunKey) -> Result<Option<Saved>, Failure> {
+    pub(in crate::run_release) async fn by_run(
+        &self,
+        run: &RunKey,
+    ) -> Result<Option<Saved>, Failure> {
         timeout(READ_LIMIT, async {
             let mut session = self
                 .db
@@ -219,7 +222,11 @@ impl Store {
     }
 
     /// Caller already verified current scoped grants and the actor kind.
-    async fn record(&self, command: Completion, kind: ActorKind) -> Result<Outcome, Failure> {
+    pub(in crate::run_release) async fn record(
+        &self,
+        command: Completion,
+        kind: ActorKind,
+    ) -> Result<Outcome, Failure> {
         let release = self
             .releases
             .instructions(&command.run)

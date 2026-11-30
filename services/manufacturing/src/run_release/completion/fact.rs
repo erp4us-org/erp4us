@@ -15,7 +15,7 @@ const BODY_LIMIT: usize = 7 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum ActorKind {
+pub(in crate::run_release) enum ActorKind {
     User,
     Service,
     Agent,
@@ -32,11 +32,11 @@ impl ActorKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Stamp {
-    pub(super) completion: Uuid,
+pub(in crate::run_release) struct Stamp {
+    pub(in crate::run_release) completion: Uuid,
     pub(super) message: Uuid,
-    pub(super) at: DateTime,
-    pub(super) actor_kind: ActorKind, // Must come from the verified token context.
+    pub(in crate::run_release) at: DateTime,
+    pub(super) actor_kind: ActorKind, // Reviewed binding for the verified actor.
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

@@ -1,45 +1,45 @@
-//! Domain proof for recording measurements. A future adapter checks current
-//! grants, loads the scoped release and persists the actuals with an outbox
-//! fact. An accepted decision here is never a physical posting.
+//! Domain proof for recording measurements. The HTTP adapter checks current
+//! grants before the store loads the scoped release and persists actuals with
+//! an outbox fact. An accepted decision here is never a physical posting.
 
 use super::{Item, MAX_INPUTS, MAX_PIECES, Release, RunKey};
 use erp4us_identity::Scope;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-mod fact;
-mod store;
+pub(super) mod fact;
+pub(super) mod store;
 
-struct Measured {
-    command: Uuid,
-    released_run: Uuid,
-    output: i32,
-    inputs: Vec<(Item, i32)>,
+pub(super) struct Measured {
+    pub(super) command: Uuid,
+    pub(super) released_run: Uuid,
+    pub(super) output: i32,
+    pub(super) inputs: Vec<(Item, i32)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Actuals {
-    output: i32,
-    inputs: BTreeMap<Item, i32>,
+pub(super) struct Actuals {
+    pub(super) output: i32,
+    pub(super) inputs: BTreeMap<Item, i32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Completion {
-    run: RunKey,
+pub(super) struct Completion {
+    pub(super) run: RunKey,
     actor: Uuid,
     command: Uuid,
-    released_run: Uuid,
-    actuals: Actuals,
+    pub(super) released_run: Uuid,
+    pub(super) actuals: Actuals,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct AcceptedActuals {
-    command: Completion,
-    plan: Uuid,
+pub(super) struct AcceptedActuals {
+    pub(super) command: Completion,
+    pub(super) plan: Uuid,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Reject {
+pub(super) enum Reject {
     InvalidCommand,
     HiddenRelease,
     SameActor,
@@ -48,7 +48,7 @@ enum Reject {
 }
 
 impl Completion {
-    fn new(
+    pub(super) fn new(
         scope: Scope,
         order: Uuid,
         line: Uuid,

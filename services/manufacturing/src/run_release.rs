@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 mod completion;
+mod http;
+mod peer;
 mod store;
 
 const MAX_PIECES: i32 = 1_000_000;
@@ -131,6 +133,14 @@ enum Reject {
     InputsBlocked,
     AlreadyReleased,
     CommandConflict,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadinessFailure {
+    Forbidden,
+    NotFound,
+    Ineligible,
+    Unavailable,
 }
 
 /// Return the original release before any owner lookup. Enforce both keys in
