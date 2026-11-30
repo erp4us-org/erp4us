@@ -195,7 +195,7 @@ pub(super) async fn prove_result_application(
         store
             .dispatches
             .update_one(
-                line_selector(request),
+                line_selector(request.line),
                 doc! {"$set": {"outbox.pending": false}}
             )
             .await
@@ -207,6 +207,7 @@ pub(super) async fn prove_result_application(
     assert!(!acknowledged.command_pending);
     assert!(acknowledged.shipped.is_none());
     assert_eq!(acknowledged.command_body, saved.command_body);
+    http::tests::prove_recovery(store, &acknowledged).await;
 
     let (first, concurrent) = tokio::join!(
         apply(store, scope, &event, false),
@@ -231,6 +232,7 @@ pub(super) async fn prove_result_application(
     let mut expected = acknowledged.record();
     expected.insert("shipped", expected_shipment(&event));
     assert_eq!(recovered.record(), expected);
+    http::tests::prove_recovery(&reopened, &recovered).await;
     assert_replay(
         reopened.accept(request, None, ActorKind::User).await,
         &recovered,

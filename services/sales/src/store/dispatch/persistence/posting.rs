@@ -4,7 +4,7 @@ use erp4us_messaging::{Envelope, HeaderMap};
 use mongodb::{
     IndexModel,
     bson::{Binary, Document, doc, spec::BinarySubtype},
-    options::{IndexOptions, ReadConcern},
+    options::IndexOptions,
 };
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -54,6 +54,10 @@ impl Shipment {
             "posted_at": &self.posted_at,
             "body": Binary { subtype: BinarySubtype::Generic, bytes: self.body.clone() },
         }
+    }
+
+    pub(super) fn posting(&self) -> (Uuid, &str) {
+        (self.posting_id, &self.posted_at)
     }
 
     pub(super) fn read(row: &Document, command: &PendingCommand) -> Option<Self> {
@@ -175,18 +179,8 @@ impl DispatchStore {
     }
 
     async fn result_dispatch(&self, filter: Document) -> Result<Option<Accepted>, ResultReject> {
-        timeout(
-            DB_LIMIT,
-            self.dispatches
-                .find_one(filter)
-                .read_concern(ReadConcern::majority())
-                .max_time(DB_LIMIT),
-        )
-        .await
-        .map_err(|_| ResultReject::Unavailable)?
-        .map_err(|_| ResultReject::Unavailable)?
-        .as_ref()
-        .map(|row| Accepted::read(row).ok_or(ResultReject::Unavailable))
-        .transpose()
+        self.committed_row(filter)
+            .await
+            .map_err(|_| ResultReject::Unavailable)
     }
 }

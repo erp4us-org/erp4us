@@ -2,7 +2,7 @@
 //! operation first and supply verified fixture terms for new intents.
 
 use super::{
-    Decision, Reject, Request, SavedDispatch, ShipCompleteIntent, VerifiedShipComplete,
+    Decision, LineKey, Reject, Request, SavedDispatch, ShipCompleteIntent, VerifiedShipComplete,
     wire::{ActorKind, PendingCommand, Stamp},
 };
 use crate::{
@@ -29,15 +29,16 @@ const DB_LIMIT: Duration = Duration::from_secs(3);
 const SCHEMA_VERSION: i32 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
-struct Accepted {
-    dispatch: SavedDispatch,
+pub(super) struct Accepted {
+    pub(super) dispatch: SavedDispatch,
+    pub(super) requested_at: String,
     command_body: Vec<u8>,
     command_pending: bool,
     shipped: Option<Shipment>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome {
+pub(super) enum Outcome {
     Created(Accepted),
     Replay(Accepted),
 }
@@ -47,10 +48,15 @@ impl Accepted {
         let command = PendingCommand::prepare(&dispatch, stamp).map_err(|_| Reject::Unavailable)?;
         Ok(Self {
             dispatch,
+            requested_at: command.requested_at().to_owned(),
             command_body: command.into_body(),
             command_pending: true,
             shipped: None,
         })
+    }
+
+    pub(super) fn posting(&self) -> Option<(Uuid, &str)> {
+        self.shipped.as_ref().map(Shipment::posting)
     }
 
     fn record(&self) -> Document {
@@ -106,22 +112,25 @@ impl Accepted {
         )
         .ok()?;
         let outbox = row.get_document("outbox").ok()?;
-        let mut saved = Self {
-            dispatch: SavedDispatch {
-                id: id("_id")?,
-                intent: ShipCompleteIntent {
-                    request,
-                    confirmation_event_id: id("confirmation_event_id")?,
-                    sku: row.get_str("sku").ok()?.into(),
-                    product_revision: row.get_str("product_revision").ok()?.into(),
-                    unit: Unit::Each,
-                },
+        let dispatch = SavedDispatch {
+            id: id("_id")?,
+            intent: ShipCompleteIntent {
+                request,
+                confirmation_event_id: id("confirmation_event_id")?,
+                sku: row.get_str("sku").ok()?.into(),
+                product_revision: row.get_str("product_revision").ok()?.into(),
+                unit: Unit::Each,
             },
-            command_body: outbox.get_binary_generic("body").ok()?.clone(),
+        };
+        let command_body = outbox.get_binary_generic("body").ok()?;
+        let command = PendingCommand::read_body(&dispatch, command_body).ok()?;
+        let mut saved = Self {
+            dispatch,
+            requested_at: command.requested_at().to_owned(),
+            command_body: command_body.clone(),
             command_pending: outbox.get_bool("pending").ok()?,
             shipped: None,
         };
-        let command = PendingCommand::read_body(&saved.dispatch, &saved.command_body).ok()?;
         if row.contains_key("shipped") {
             saved.shipped = Some(Shipment::read(row.get_document("shipped").ok()?, &command)?);
         }
@@ -138,13 +147,13 @@ fn scope(request: Request) -> Scope {
     }
 }
 
-fn line_selector(request: Request) -> Document {
-    let mut filter = scoped(scope(request));
-    filter.extend(doc! {
-        "order_id": request.line.order_id.to_string(),
-        "line_id": request.line.line_id.to_string(),
-    });
-    filter
+fn line_selector(line: LineKey) -> Document {
+    doc! {
+        "tenant_id": line.tenant_id.to_string(),
+        "organization_id": line.organization_id.to_string(),
+        "order_id": line.order_id.to_string(),
+        "line_id": line.line_id.to_string(),
+    }
 }
 
 fn command_selector(request: Request) -> Document {
@@ -153,7 +162,8 @@ fn command_selector(request: Request) -> Document {
     filter
 }
 
-struct DispatchStore {
+#[derive(Clone)]
+pub(super) struct DispatchStore {
     db: Database,
     orders: Collection<SavedOrder>,
     dispatches: Collection<Document>,
@@ -214,6 +224,26 @@ impl DispatchStore {
             .transpose()
     }
 
+    async fn committed_row(&self, filter: Document) -> Result<Option<Accepted>, Reject> {
+        timeout(
+            DB_LIMIT,
+            self.dispatches
+                .find_one(filter)
+                .read_concern(ReadConcern::majority())
+                .max_time(DB_LIMIT),
+        )
+        .await
+        .map_err(|_| Reject::Unavailable)?
+        .map_err(|_| Reject::Unavailable)?
+        .as_ref()
+        .map(|row| Accepted::read(row).ok_or(Reject::Unavailable))
+        .transpose()
+    }
+
+    pub(super) async fn by_line(&self, line: LineKey) -> Result<Option<Accepted>, Reject> {
+        self.committed_row(line_selector(line)).await
+    }
+
     async fn lookup(&self, request: Request) -> Result<Option<Accepted>, Reject> {
         timeout(DB_LIMIT, async {
             // Both uniqueness keys must see the same majority-committed view,
@@ -225,7 +255,7 @@ impl DispatchStore {
                 .snapshot(true)
                 .await
                 .map_err(|_| Reject::Unavailable)?;
-            let by_line = self.row(line_selector(request), &mut session).await?;
+            let by_line = self.row(line_selector(request.line), &mut session).await?;
             let by_command = self.row(command_selector(request), &mut session).await?;
             match request.recover(
                 by_line.as_ref().map(|saved| &saved.dispatch),
@@ -240,7 +270,7 @@ impl DispatchStore {
         .map_err(|_| Reject::Unavailable)?
     }
 
-    async fn accept(
+    pub(super) async fn accept(
         &self,
         request: Request,
         terms: Option<VerifiedShipComplete>,

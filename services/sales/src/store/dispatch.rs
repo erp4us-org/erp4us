@@ -101,12 +101,7 @@ impl Request {
             return Err(Reject::InvalidRequest);
         }
         Ok(Self {
-            line: LineKey {
-                tenant_id: scope.tenant,
-                organization_id: scope.organization,
-                order_id,
-                line_id,
-            },
+            line: LineKey::in_scope(scope, order_id, line_id),
             actor: scope.actor,
             command_id,
             expected_revision,
@@ -223,6 +218,18 @@ impl Request {
     }
 }
 
+impl LineKey {
+    fn in_scope(scope: Scope, order_id: Uuid, line_id: Uuid) -> Self {
+        Self {
+            tenant_id: scope.tenant,
+            organization_id: scope.organization,
+            order_id,
+            line_id,
+        }
+    }
+}
+
+mod http;
 mod persistence;
 mod tests;
 mod wire;

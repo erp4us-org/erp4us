@@ -166,6 +166,10 @@ impl PendingCommand {
         self.body
     }
 
+    pub(super) fn requested_at(&self) -> &str {
+        &self.command.timestamp
+    }
+
     /// Compare the persisted bytes to the exact v1 command for this intent.
     /// Service upgrades must preserve the writer's version and original bytes.
     pub(super) fn read_body(saved: &SavedDispatch, body: &[u8]) -> Result<Self, Error> {

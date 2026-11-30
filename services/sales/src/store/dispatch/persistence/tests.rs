@@ -1,7 +1,10 @@
 use super::*;
 use crate::store::{
     Confirm, ConfirmOrder, Insert,
-    dispatch::tests::{fixture, new_dispatch},
+    dispatch::{
+        http,
+        tests::{fixture, new_dispatch},
+    },
 };
 use mongodb::{
     Client, bson,
@@ -111,7 +114,7 @@ fn both_recovery_selectors_include_tenant_and_organization() {
     let (_, request, _) = fixture();
     let line = request.line;
     assert_eq!(
-        line_selector(request),
+        line_selector(line),
         doc! {
             "tenant_id": line.tenant_id.to_string(),
             "organization_id": line.organization_id.to_string(),
@@ -272,13 +275,12 @@ async fn mongo_commits_one_pending_dispatch_and_recovers_after_an_uncertain_inse
     }
     assert_eq!(store.dispatches.count_documents(doc! {}).await.unwrap(), 0);
 
-    let Outcome::Created(saved) = store
-        .accept(request, Some(terms), actor_kind)
-        .await
-        .unwrap()
-    else {
-        panic!("first accepted request must create the pending dispatch");
-    };
+    let saved = http::tests::prove_acceptance(&store, request, terms).await;
+    let command: Value = serde_json::from_slice(&saved.command_body).unwrap();
+    assert_eq!(
+        command["actor"],
+        json!({"id": request.actor, "kind": "agent"})
+    );
     assert_eq!(
         saved.dispatch.intent.confirmation_event_id,
         terms.confirmation_event_id
