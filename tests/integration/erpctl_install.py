@@ -144,6 +144,24 @@ def registry_ready(address):
         time.sleep(0.1)
 
 
+def sign_release(work, name, manifest):
+    path = work / f"{name}.json"
+    signature = work / f"{name}.sig"
+    contents = json.dumps(manifest).encode()
+    path.write_bytes(contents)
+    (work / "message").write_bytes(
+        b"erp4us-release-manifest-v1\0" + hashlib.sha256(contents).digest()
+    )
+    command(
+        "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", work / "key.pem",
+        "-in", work / "message", "-out", signature,
+    )
+    return (
+        "--manifest", path, "--signature", signature,
+        "--public-key", (work / "public.der").read_bytes()[-32:].hex(),
+    )
+
+
 def rehearse(cli, master_data):
     with TemporaryDirectory(prefix="erpctl-install-proof-") as directory:
         work = Path(directory)
@@ -182,25 +200,13 @@ def rehearse(cli, master_data):
                 "service": "mongo", "service_version": "8.0.38",
                 "repository": "docker.io/library/mongo", "digest": MONGO_DIGEST,
             })
-            contents = json.dumps(manifest).encode()
-            (work / "release.json").write_bytes(contents)
-            (work / "message").write_bytes(
-                b"erp4us-release-manifest-v1\0" + hashlib.sha256(contents).digest()
-            )
             command("openssl", "genpkey", "-algorithm", "Ed25519", "-out", work / "key.pem")
             subprocess.run(
                 ["openssl", "pkey", "-in", work / "key.pem", "-pubout", "-outform", "DER", "-out", work / "public.der"],
                 check=True,
             )
-            command(
-                "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", work / "key.pem",
-                "-in", work / "message", "-out", work / "release.sig",
-            )
             port = available_port()
-            release_args = (
-                "--manifest", work / "release.json", "--signature", work / "release.sig",
-                "--public-key", (work / "public.der").read_bytes()[-32:].hex(),
-            )
+            release_args = sign_release(work, "release", manifest)
             install = (cli, "--root", root, "install", "--output", "json", *release_args, "--port", port)
             planned = json.loads(command(*install, "--dry-run"))
             assert planned["deployment"]["action"] == "would_install"
@@ -235,6 +241,22 @@ def rehearse(cli, master_data):
                 repository + "@" + digest, "docker.io/library/mongo@" + MONGO_DIGEST,
             }
             run = (cli, "--root", root, "--output", "json")
+            snapshot = (root / "installed.release").read_bytes()
+            next_release = {
+                **manifest,
+                "platform_version": "0.2.0-nightly.2",
+                "upgrade_paths": [{"from": manifest["platform_version"], "migration": "none"}],
+            }
+            download = (*run, "update", "download", *sign_release(work, "next-release", next_release))
+            assert json.loads(command(*download, "--dry-run"))["action"] == "would_download"
+            assert json.loads(command(*download))["action"] == "downloaded"
+            assert (root / "installed.release").read_bytes() == snapshot
+            assert json.loads(command(*run, "status"))["install"]["platform_version"] == manifest["platform_version"]
+            after_download = json.loads(docker("inspect", *containers))
+            assert [item["State"]["StartedAt"] for item in after_download] == [
+                item["State"]["StartedAt"] for item in observed
+            ]
+            print("Prefetched signed update digests without restarting the installed stack")
             assert json.loads(command(*run, "stop"))["action"] == "stopped"
             assert json.loads(command(*run, "status"))["install"]["ready"] is False
             assert json.loads(command(*run, "start"))["action"] == "started"

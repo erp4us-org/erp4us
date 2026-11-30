@@ -62,6 +62,15 @@ erpctl update plan --from 0.1.0 --manifest release.json --signature release.sig 
 
 Use the independently provisioned public key and supply the actual installed version; this command does not detect it. Planning requires a valid signature and checks the registered channel, running CLI version, host architecture and declared direct upgrade path. JSON reports the source, target, declared backup or downtime policy, and digest-pinned images. `same_version` means the input version matches; it does not prove what bytes are on the host. A plan neither authorizes deployment nor checks disk space, the registry, backups or readiness.
 
+On an installed development stack, `update download` reads the installed release record instead of accepting `--from`:
+
+```sh
+erpctl --root "$HOME/erp4us-dev" update download --manifest release.json --signature release.sig \
+  --public-key "$TRUSTED_RELEASE_PUBLIC_KEY" --dry-run --output json
+```
+
+Remove `--dry-run` to pull the exact image digests for the host architecture through the local Docker daemon. An exact match with the installed release is a no-op; reusing the installed version with different signed content is rejected. A download takes the deployment lock and never restarts services or changes the installed release. If a pull fails, Docker may retain images or layers that it already fetched; retry the same signed release after resolving the error. This command does not reserve disk space, guarantee cache retention, perform migrations or apply an upgrade.
+
 ## CI build
 
 The existing Rust CI job compiles and exercises a Linux amd64 executable. On an explicitly dispatched CI run, a passing Rust job also saves it as `erpctl-linux-amd64-ci-only`. This archive is for review and diagnostics, not a signed platform release. It may exist even when a separate required check fails. Do not use it as an authorization or trust source, or deploy it to a public demo.

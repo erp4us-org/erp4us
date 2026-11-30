@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub mod backup;
+pub mod update;
 
 const LOCAL_HOST: &str = "unix:///var/run/docker.sock";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);

@@ -105,9 +105,18 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     signing_seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
     let signing = SigningKey::from_bytes(&signing_seed);
     let public = hex::encode(signing.verifying_key().as_bytes());
-    let write_release = |version| {
+    let write_release = |version, changes: bool, path: bool| {
         let mut release: Value = serde_json::from_str(MANIFEST).unwrap();
         release["platform_version"] = json!(version);
+        if changes {
+            release["release_notes"] = json!("A different signed manifest");
+        }
+        if path {
+            release["upgrade_paths"] = json!([{
+                "from": "0.2.0-nightly.1",
+                "migration": "offline_backup_required",
+            }]);
+        }
         release["images"].as_array_mut().unwrap().push(json!({
             "service": "mongo", "service_version": "8.0.38",
             "repository": "docker.io/library/mongo",
@@ -119,13 +128,19 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
         fs::write(&manifest, bytes).unwrap();
         fs::write(&signature, signing.sign(&signed).to_bytes()).unwrap();
     };
-    write_release("0.2.0-nightly.1");
+    write_release("0.2.0-nightly.1", false, false);
 
     fs::write(
         &docker,
         "#!/bin/sh\n\
-         case \"$*\" in '--host unix:///var/run/docker.sock compose '*);; *) exit 2;; esac\n\
-         test -z \"${COMPOSE_FILE-}${DOCKER_HOST-}\" || exit 3\n\
+         case \"$*\" in '--host unix:///var/run/docker.sock '*);; *) exit 2;; esac\n\
+         test -z \"${COMPOSE_FILE-}${DOCKER_HOST-}${DOCKER_CONTEXT-}\" || exit 3\n\
+         case \"$*\" in\n\
+           *'image pull --platform linux/amd64 '*) printf '%s\\n' \"$7\" >> \"$TRACE\";\n\
+             case \"$7\" in ghcr.io/example/master-data@*) test -z \"${FAIL_PULL-}\" && exit 0; exit 1 ;; docker.io/library/mongo@*) exit 0 ;; esac; exit 4 ;;\n\
+           '--host unix:///var/run/docker.sock compose '*) ;;\n\
+           *) exit 5 ;;\n\
+         esac\n\
          case \"$ERP4US_MONGO_IMAGE $ERP4US_MASTER_DATA_IMAGE\" in *'@sha256:'*'@sha256:'*) ;; *) exit 4 ;; esac\n\
          case \"$*\" in\n\
            *'pull --policy always') printf 'pull\\n' >> \"$TRACE\"; test -z \"${FAIL_PULL-}\" ;;\n\
@@ -153,6 +168,26 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
             .env("TRACE", &docker_trace)
             .env("PATH", staging.path())
             .env("COMPOSE_FILE", "ignored")
+            .env("DOCKER_HOST", "ignored");
+        if fail {
+            command.env("FAIL_PULL", "yes");
+        }
+        command.output().unwrap()
+    };
+    let download = |extra: &[&str], fail: bool| -> Output {
+        let mut command = Command::new(BIN);
+        command
+            .arg("--root")
+            .arg(&root)
+            .args(["update", "download", "--output", "json", "--manifest"])
+            .arg(&manifest)
+            .arg("--signature")
+            .arg(&signature)
+            .args(["--public-key", &public])
+            .args(extra)
+            .env("TRACE", &docker_trace)
+            .env("PATH", staging.path())
+            .env("DOCKER_CONTEXT", "ignored")
             .env("DOCKER_HOST", "ignored");
         if fail {
             command.env("FAIL_PULL", "yes");
@@ -215,10 +250,58 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
         "pull\npull\nup\n"
     );
 
-    write_release("0.2.0-nightly.2");
+    let snapshot = fs::read(root.join("installed.release")).unwrap();
+    let result = |out: Output| {
+        assert!(out.status.success(), "{:?}", out.stderr);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let denied = |out: Output, code: &str| {
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+            code
+        );
+    };
+    assert_eq!(result(download(&[], false))["action"], "already_installed");
+    write_release("0.2.0-nightly.1", true, false);
+    denied(download(&[], false), "release_version_conflict");
+    write_release("0.2.0-nightly.2", false, false);
+    denied(download(&[], false), "incompatible_release");
     assert_eq!(install(&[], false).status.code(), Some(8));
+    write_release("0.2.0-nightly.2", false, true);
+    let signed = fs::read(&signature).unwrap();
+    let mut damaged = signed.clone();
+    damaged[0] ^= 1;
+    fs::write(&signature, damaged).unwrap();
+    denied(download(&[], false), "signature_mismatch");
+    fs::write(&signature, signed).unwrap();
+    let dry = result(download(&["--dry-run"], false));
+    assert_eq!(dry["action"], "would_download");
+    assert_eq!(dry["plan"]["from"], "0.2.0-nightly.1");
+    assert_eq!(
+        dry["plan"]["change"]["migration"],
+        "offline_backup_required"
+    );
+    let held = fs::File::open(&lock).unwrap();
+    held.lock().unwrap();
+    denied(download(&[], false), "operation_locked");
+    drop(held);
     assert_eq!(
         fs::read_to_string(&docker_trace).unwrap(),
         "pull\npull\nup\n"
     );
+    denied(download(&[], true), "update_download_failed");
+    assert_eq!(result(download(&[], false))["action"], "downloaded");
+    let refs = format!(
+        "docker.io/library/mongo@sha256:{}\nghcr.io/example/master-data@sha256:{}\n",
+        "a".repeat(64),
+        "0123456789abcdef".repeat(4),
+    );
+    assert_eq!(
+        fs::read_to_string(&docker_trace).unwrap(),
+        format!("pull\npull\nup\n{refs}{refs}")
+    );
+    assert_eq!(fs::read(root.join("installed.release")).unwrap(), snapshot);
+    assert_eq!(fs::read(root.join("install.intent")).unwrap(), snapshot);
 }

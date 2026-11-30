@@ -136,7 +136,7 @@ pub struct InstallPlan {
 
 #[derive(Serialize)]
 pub struct UpdatePlan<'a> {
-    pub from: &'a Version,
+    pub from: Version,
     pub to: &'a Version,
     pub channel: Channel,
     pub architecture: Architecture,
@@ -232,7 +232,7 @@ impl VerifiedManifest {
         &'a self,
         channel: Channel,
         client_version: &Version,
-        from: &'a Version,
+        from: &Version,
         architecture: Architecture,
     ) -> Result<UpdatePlan<'a>, ReleaseError> {
         let manifest = &self.manifest;
@@ -249,7 +249,7 @@ impl VerifiedManifest {
             PlannedChange::Upgrade { migration }
         };
         Ok(UpdatePlan {
-            from,
+            from: from.clone(),
             to: &manifest.platform_version,
             channel,
             architecture,

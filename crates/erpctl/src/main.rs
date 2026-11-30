@@ -2,6 +2,7 @@ use std::{fs::File, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use erpctl::compose::backup::{self, BackupError};
+use erpctl::compose::update::{self, DownloadError};
 use erpctl::compose::{self, Control, InstallError, ProbeError};
 use erpctl::config::{ConfigError, DeploymentConfig, Profile};
 use erpctl::release::{
@@ -79,7 +80,7 @@ enum Command {
         #[command(subcommand)]
         command: ReleaseCommand,
     },
-    /// Plan changes to a registered deployment using verified release metadata.
+    /// Prepare changes to a registered deployment using verified release metadata.
     Update {
         #[command(subcommand)]
         command: UpdateCommand,
@@ -121,6 +122,19 @@ enum UpdateCommand {
         /// Independently trusted public key (64 lowercase hexadecimal characters).
         #[arg(long)]
         public_key: String,
+    },
+    /// Pull signed update images without changing the installed development stack.
+    Download {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+        /// Independently trusted public key (64 lowercase hexadecimal characters).
+        #[arg(long)]
+        public_key: String,
+        /// Validate inputs and show the planned pulls without contacting Docker.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -170,6 +184,8 @@ enum CliError {
     Install(#[from] InstallError),
     #[error(transparent)]
     Backup(BackupError),
+    #[error(transparent)]
+    Download(DownloadError),
     #[error("cannot write command output")]
     Output,
 }
@@ -179,6 +195,16 @@ impl From<BackupError> for CliError {
         match error {
             BackupError::Install(error) => Self::Install(error),
             error => Self::Backup(error),
+        }
+    }
+}
+
+impl From<DownloadError> for CliError {
+    fn from(error: DownloadError) -> Self {
+        match error {
+            DownloadError::Install(error) => Self::Install(error),
+            DownloadError::Release(error) => Self::Release(error),
+            error => Self::Download(error),
         }
     }
 }
@@ -231,6 +257,8 @@ impl CliError {
             Self::Backup(BackupError::RestoreFailed(_)) => ("recovery_required", 8),
             Self::Backup(BackupError::NotReady | BackupError::Resume) => ("backup_failed", 9),
             Self::Backup(_) => ("invalid_backup", 6),
+            Self::Download(DownloadError::VersionConflict) => ("release_version_conflict", 8),
+            Self::Download(_) => ("update_download_failed", 9),
             Self::Version | Self::Output => ("internal", 1),
         }
     }
@@ -421,6 +449,27 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                 )
             }
         },
+        Command::Update {
+            command:
+                UpdateCommand::Download {
+                    manifest,
+                    signature,
+                    public_key,
+                    dry_run,
+                },
+        } => {
+            let config = DeploymentConfig::load(root)?;
+            if config.profile() != Profile::Development {
+                return Err(InstallError::UnsupportedProfile.into());
+            }
+            let manifest = read_verified(manifest, signature, &public_key)?;
+            let result = update::download(&config, root, &manifest, &client_version()?, dry_run)?;
+            write_result(
+                output,
+                &result,
+                format_args!("{} {}", result.action.description(), result.plan.to),
+            )
+        }
         Command::Update {
             command:
                 UpdateCommand::Plan {
