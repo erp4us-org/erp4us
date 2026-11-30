@@ -2,15 +2,41 @@
 
 The current build can initialize and inspect local deployment metadata, [validate release manifests](../specifications/platform-release-manifest.md), and install, back up and apply compatible signed upgrades to the loopback-only Master Data development stack. It does not install the complete business platform or reset data.
 
-## Prepare a deployment on Linux
+## Rehearse locally without release credentials
+
+From a checkout containing `crates/erpctl`, use a disposable Linux amd64 development host with the repository's Rust toolchain, Docker Engine and its Compose plugin, Python 3, OpenSSL, and disk space for builds and image layers. The CLI uses the local Docker socket; only run the rehearsal where you are authorized to control that daemon.
 
 ```sh
 cargo build --locked --release -p erpctl --bin erpctl
-target/release/erpctl --root "$HOME/erp4us-demo" init --profile demo --dry-run --output json
-target/release/erpctl --root "$HOME/erp4us-demo" init --profile demo
-target/release/erpctl --root "$HOME/erp4us-demo" config validate
-target/release/erpctl --root "$HOME/erp4us-demo" config show --output json
-target/release/erpctl --root "$HOME/erp4us-demo" doctor --output json
+docker --host unix:///var/run/docker.sock build -f services/master-data/Dockerfile -t erp4us-erpctl-rehearsal:local .
+python3 tests/integration/erpctl_install.py \
+  --erpctl target/release/erpctl --master-data-image erp4us-erpctl-rehearsal:local
+```
+
+The script generates a temporary Ed25519 signer, synthetic identity fixtures and signed manifests, then pushes the locally built Master Data image to a temporary loopback registry. It exercises install and readiness, signed prefetch and update, recovery to the last committed release, and scoped backup and restore. It removes its disposable Compose projects, volumes and registry; local images and build cache can remain. The local build is just a fixture for this rehearsal: `erpctl install` itself consumes prebuilt digest-pinned images and does not build on the deployment host. No upstream release credentials, real customer data or public endpoint are needed.
+
+## Command reference
+
+Use `erpctl <command> --help` (or `erpctl <group> <command> --help`) for the installed binary's flags. For automation, pass an explicit `--root` and `--output json`; check the exit code before reading stdout. Readiness is an explicit gate with `status --require-ready`, not implied by a successful plain `status`.
+
+| Commands | What they do |
+|---|---|
+| `version`, `init [--dry-run]`, `config validate`, `config show` | Identify the CLI and initialize or inspect non-secret local deployment metadata. |
+| `doctor`, `status [--require-ready]` | Check local host prerequisites or inspect deployment state and loopback readiness, respectively. |
+| `release validate <manifest>` | Validate a local manifest. `--sha256` pins the bytes; `--signature` with an independently trusted `--public-key` verifies origin. `--channel` and `--from` add compatibility constraints. No registry discovery. |
+| `install [--dry-run]`, `start`, `stop`, `restart` | Install the signed development release or control its existing Compose project. |
+| `update plan`, `update download [--dry-run]`, `update status` | Check a signed candidate, prefetch exact image digests, or inspect the last prefetch attempt. |
+| `update install` (`--dry-run` or `--yes`), `update recover --yes` | Apply an explicitly authorized compatible development update, or reconcile an interrupted update to the last committed release. |
+| `backup create`, `backup list`, `backup verify <bundle>`, `backup restore <bundle> --yes` | Create, list, verify or restore a Master Data backup. Restore requires a separate empty deployment on the exact same release. |
+
+## Prepare a deployment on Linux
+
+```sh
+target/release/erpctl --root "$HOME/erp4us-dev" init --profile development --dry-run --output json
+target/release/erpctl --root "$HOME/erp4us-dev" init --profile development
+target/release/erpctl --root "$HOME/erp4us-dev" config validate
+target/release/erpctl --root "$HOME/erp4us-dev" config show --output json
+target/release/erpctl --root "$HOME/erp4us-dev" doctor --output json
 ```
 
 By default, the directory is `/var/lib/erp4us` and the profile is `production`. Use an existing, operator-controlled parent directory outside any Git checkout. Run subsequent commands from the same operator account; the directory must be private and operator-owned. Do not select a path under a parent other users can rename or replace. New directories are created with at most mode `0700`. The program publishes `deployment.json` as a private file and does not replace existing configuration. Concurrent initializations select one identity. `--dry-run` performs the validation and emits an action without writing anything.
@@ -34,8 +60,6 @@ The manifest must name exactly `mongo` and `master-data` with immutable digests.
 
 An exclusive host lock protects the install. If a pull, start or readiness check fails, the same signed manifest and port can be retried; the intent prevents silently replacing the initial version or changing ports. `erpctl status --output json` distinguishes `not_installed`, `install_incomplete`, `installed` and `recovery_required`; it also probes current loopback readiness after a completed install. Exit `8` includes lock or release conflicts and recovery requirements; `9` reports an orchestration/readiness failure. The installer does not remove any data on failure. Uninstall is not implemented.
 
-Maintainers can rehearse the path against a disposable Docker host: after building `erpctl` and a synthetic Master Data image, run `python3 tests/integration/erpctl_install.py --erpctl target/release/erpctl --master-data-image <local-image>`. The rehearsal uses a loopback registry and an ephemeral signer; it does not publish an artifact.
-
 After installation, `erpctl stop`, `erpctl start`, and `erpctl restart` use the same local lock and recorded Compose project. They neither pull images nor create or delete containers and volumes. `start` and `restart` wait for the service to become ready. If a container has been removed out of band, repair with the original signed `install` inputs rather than assuming `start` recreates it.
 
 For a host observer, `erpctl status --require-ready --output json` exits nonzero when the installation is absent, unavailable or requires recovery. Unlike `doctor`, this command does not need Docker access. It only inspects local deployment metadata and the loopback readiness endpoint, not the health of the full platform.
@@ -55,10 +79,26 @@ Bundle metadata records the exact signed manifest hash, originating deployment, 
 
 Install the exact same signed release under a different development root before restoring. An empty target may contain indexes but must contain no documents. `restore` requires `--yes`, refuses the originating deployment and mismatched releases, and never drops collections or overwrites an existing deployment. If a restore can have applied only partially, `status` reports `recovery_required` and `erpctl` refuses to start, restart or reinstall it. Keep the affected deployment stopped, retain it for operator investigation, and repeat the restore against a fresh target. Do not remove the marker to bypass this safeguard. This is not a production backup, an in-place rollback, or a full-platform recovery procedure.
 
-## Plan an update
+## Deployment and update strategy
+
+The signed [platform manifest](../specifications/platform-release-manifest.md) selects the exact images and admissible upgrade paths together. The local Compose provider owns its projects and persistent data; do not point this workflow at the Compose quickstart's existing containers or edit the generated deployment files. Retain the exact source and candidate manifest/signature pairs, the externally trusted public key, and the previous Master Data image until the update and any recovery are resolved. Releases must be supplied by the operator; no automatic channel discovery, migration, demo reset, or full-platform rollout is available.
+
+```mermaid
+flowchart TD
+    plan[Verify and plan signed candidate] --> prefetch[Prefetch candidate digests]
+    prefetch --> backup[Pause local clients and make a verified backup]
+    backup --> marker[Authorize update and write recovery marker]
+    marker --> deploy[Replace Master Data only]
+    deploy --> ready{Loopback ready?}
+    ready -->|Yes| commit[Commit new release and clear marker]
+    ready -->|No or interrupted| recover[Reconcile last committed release]
+```
+
+### Plan and download
 
 ```sh
-erpctl update plan --from 0.1.0 --manifest release.json --signature release.sig \
+erpctl --root "$HOME/erp4us-dev" update plan --from "$INSTALLED_VERSION" \
+  --manifest candidate.json --signature candidate.sig \
   --public-key "$TRUSTED_RELEASE_PUBLIC_KEY" --output json
 ```
 
@@ -67,7 +107,7 @@ Use the independently provisioned public key and supply the actual installed ver
 On an installed development stack, `update download` reads the installed release record instead of accepting `--from`:
 
 ```sh
-erpctl --root "$HOME/erp4us-dev" update download --manifest release.json --signature release.sig \
+erpctl --root "$HOME/erp4us-dev" update download --manifest candidate.json --signature candidate.sig \
   --public-key "$TRUSTED_RELEASE_PUBLIC_KEY" --dry-run --output json
 ```
 
@@ -75,7 +115,7 @@ Remove `--dry-run` to pull the exact image digests for the host architecture thr
 
 `erpctl update status --output json` reports the latest download attempt from private local metadata, or `null` if there has been no attempt. `started` means the outcome was not recorded: a download may still be running, or it may have been interrupted. Retry with `update download` and the signed candidate; the lock prevents overlapping attempts. `failed` records a pull failure, and `downloaded` records successful pulls, not an installed version or current cache contents. A dry run and an exact same-release no-op leave the previous record unchanged.
 
-## Apply a compatible development update
+### Apply and recover
 
 ```sh
 erpctl --root "$HOME/erp4us-dev" update install \
