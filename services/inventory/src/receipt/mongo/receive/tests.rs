@@ -1,5 +1,6 @@
 use super::*;
 use erp4us_messaging::{ConnectOptions, Connection, Envelope};
+use serde_json::{Value, json};
 use std::num::NonZeroU16;
 use uuid::Uuid;
 
@@ -46,48 +47,26 @@ pub(in crate::receipt::mongo) async fn post_and_replay(
             .streams,
         0
     );
-    let (stream_name, subject) = binding(allowed).unwrap();
+    let intake = Intake::Production;
+    let (stream_name, _) = intake.binding(allowed).unwrap();
+    let durable_name = intake.durable();
     use crate::dispatch::fact::StockPosted;
     let dispatch_result = StockPosted::ROUTE
         .subject(1, Scope::Tenant(allowed.tenant), 1)
         .unwrap();
-    let stream = jetstream
-        .operations()
-        .create_stream(stream::Config {
-            name: stream_name.into(),
-            subjects: vec![subject.clone(), dispatch_result],
-            storage: stream::StorageType::Memory,
-            max_messages: 8,
-            max_message_size: 8192,
-            max_age: Duration::from_secs(120),
-            duplicate_window: Duration::from_secs(120),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    stream
-        .create_consumer(consumer::pull::Config {
-            durable_name: Some(DURABLE.into()),
-            filter_subject: subject,
-            ack_policy: consumer::AckPolicy::Explicit,
-            deliver_policy: consumer::DeliverPolicy::All,
-            ack_wait: ACK_WAIT,
-            max_ack_pending: 1,
-            max_deliver: -1,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let stream = fixture_durable(&jetstream, allowed, intake, vec![dispatch_result]).await;
     let wrong_tenant = Organization {
         tenant: Uuid::new_v4(),
         ..allowed
     };
     assert!(matches!(
-        Receiver::open(store, wrong_tenant, &jetstream).await,
+        Receiver::open(store, wrong_tenant, intake, &jetstream).await,
         Err(Failure::InvalidBinding)
     ));
 
-    let mut receiver = Receiver::open(store, allowed, &jetstream).await.unwrap();
+    let mut receiver = Receiver::open(store, allowed, intake, &jetstream)
+        .await
+        .unwrap();
     let body = serde_json::to_vec(final_event).unwrap();
     let mut foreign: Envelope<CompletionRecorded> = serde_json::from_slice(&body).unwrap();
     foreign.message_id = Uuid::new_v4();
@@ -98,16 +77,16 @@ pub(in crate::receipt::mongo) async fn post_and_replay(
     let quarantine = store.majority_read(QUARANTINE);
     let reference = quarantine.find_one(doc! {"_id": {
         "tenantId": allowed.tenant.to_string(), "organizationId": allowed.organization.to_string(),
-        "stream": stream_name, "durable": DURABLE, "sequence": foreign_ack.sequence.to_string(),
+        "stream": stream_name, "durable": durable_name, "sequence": foreign_ack.sequence.to_string(),
     }}).await.unwrap().unwrap();
-    assert_eq!(reference.get_str("reason"), Ok("invalid-completion"));
+    assert_eq!(reference.get_str("reason"), Ok("invalid-delivery"));
     assert_eq!(reference.len(), 5);
 
     let posting_selector = doc! {
         "_id.tenantId": allowed.tenant.to_string(), "_id.organizationId": allowed.organization.to_string(),
         "messageId": final_event.message_id.to_string(),
     };
-    let postings = store.majority_read(super::super::POSTINGS);
+    let postings = store.majority_read(crate::receipt::mongo::production::POSTINGS);
     let original = jetstream.publish(final_event).await.unwrap();
     assert!(
         postings
@@ -122,7 +101,7 @@ pub(in crate::receipt::mongo) async fn post_and_replay(
         .await
         .unwrap()
         .unwrap();
-    let durable: consumer::PullConsumer = stream.get_consumer(DURABLE).await.unwrap();
+    let durable: consumer::PullConsumer = stream.get_consumer(durable_name).await.unwrap();
     assert_eq!(
         durable.cached_info().ack_floor.stream_sequence,
         original.sequence
@@ -131,11 +110,11 @@ pub(in crate::receipt::mongo) async fn post_and_replay(
     let replay = jetstream.replay::<CompletionRecorded>(&wire).await.unwrap();
     assert_ne!(replay.sequence, original.sequence);
     let replacement = connect(port).await;
-    let mut receiver = Receiver::open(reopened, allowed, &replacement)
+    let mut receiver = Receiver::open(reopened, allowed, intake, &replacement)
         .await
         .unwrap();
     assert_eq!(receiver.poll().await, Ok(Poll::Replayed));
-    let durable: consumer::PullConsumer = stream.get_consumer(DURABLE).await.unwrap();
+    let durable: consumer::PullConsumer = stream.get_consumer(durable_name).await.unwrap();
     assert_eq!(
         durable.cached_info().ack_floor.stream_sequence,
         replay.sequence
@@ -161,11 +140,85 @@ pub(in crate::receipt::mongo) async fn post_and_replay(
     );
     let _ = jetstream.publish(&missing).await.unwrap();
     assert_eq!(receiver.poll().await, Ok(Poll::Retry));
-    let durable: consumer::PullConsumer = stream.get_consumer(DURABLE).await.unwrap();
+    let durable: consumer::PullConsumer = stream.get_consumer(durable_name).await.unwrap();
     assert_eq!(
         durable.cached_info().ack_floor.stream_sequence,
         replay.sequence
     );
     assert_eq!(quarantine.count_documents(doc! {}).await.unwrap(), 1);
     replacement
+}
+
+pub(in crate::receipt::mongo) async fn dispatch_replay(
+    store: &Store,
+    allowed: Organization,
+    jetstream: &JetStream,
+    original: &[u8],
+    changed: &[u8],
+) {
+    let intake = Intake::Dispatch;
+    let (stream_name, _) = intake.binding(allowed).unwrap();
+    let stream = fixture_durable(jetstream, allowed, intake, Vec::new()).await;
+    let mut receiver = Receiver::open(store, allowed, intake, jetstream)
+        .await
+        .unwrap();
+    let mut conflict: Value = serde_json::from_slice(changed).unwrap();
+    let new_message = Uuid::new_v4();
+    conflict["messageId"] = json!(new_message);
+    conflict["correlationId"] = json!(new_message);
+    let conflict: Envelope<dispatch::ShipComplete> = serde_json::from_value(conflict).unwrap();
+    let denied = jetstream.publish(&conflict).await.unwrap();
+    assert_eq!(receiver.poll().await, Ok(Poll::Quarantined));
+    let quarantine = store.majority_read(QUARANTINE);
+    let reference = quarantine.find_one(doc! {"_id": {
+        "tenantId": allowed.tenant.to_string(), "organizationId": allowed.organization.to_string(),
+        "stream": stream_name, "durable": intake.durable(), "sequence": denied.sequence.to_string(),
+    }}).await.unwrap().unwrap();
+    assert_eq!(reference.get_str("reason"), Ok("stock-posting-denied"));
+    let saved: Envelope<dispatch::ShipComplete> = serde_json::from_slice(original).unwrap();
+    let replay = jetstream.publish(&saved).await.unwrap();
+    assert_eq!(receiver.poll().await, Ok(Poll::Replayed));
+    let durable: consumer::PullConsumer = stream.get_consumer(intake.durable()).await.unwrap();
+    assert_eq!(
+        durable.cached_info().ack_floor.stream_sequence,
+        replay.sequence
+    );
+}
+
+async fn fixture_durable(
+    jetstream: &JetStream,
+    allowed: Organization,
+    intake: Intake,
+    mut subjects: Vec<String>,
+) -> stream::Stream {
+    let (stream_name, subject) = intake.binding(allowed).unwrap();
+    subjects.push(subject.clone());
+    let stream = jetstream
+        .operations()
+        .create_stream(stream::Config {
+            name: stream_name.into(),
+            subjects,
+            storage: stream::StorageType::Memory,
+            max_messages: 8,
+            max_message_size: 8192,
+            max_age: Duration::from_secs(120),
+            duplicate_window: Duration::from_secs(120),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    stream
+        .create_consumer(consumer::pull::Config {
+            durable_name: Some(intake.durable().into()),
+            filter_subject: subject,
+            ack_policy: consumer::AckPolicy::Explicit,
+            deliver_policy: consumer::DeliverPolicy::All,
+            ack_wait: ACK_WAIT,
+            max_ack_pending: 1,
+            max_deliver: -1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    stream
 }

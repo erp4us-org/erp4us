@@ -1,19 +1,20 @@
 //! Test-only pull adapter. The caller must supply the already authorized
 //! connection for the exact pre-created durable. The wire actor is attribution.
 
-use super::super::{
-    DB_LIMIT, Failure as StoreFailure, Organization, Reject, SCHEMA, Store, majority_write,
+use super::{
+    DB_LIMIT, Failure as StoreFailure, Organization, Reject, SCHEMA, Store, dispatch::Outcome,
+    majority_write, production::ResultOfPosting,
 };
-use super::ResultOfPosting;
-use crate::production_wire::CompletionRecorded;
-use erp4us_messaging::{AckKind, Contract, Delivery, JetStream, Scope, consumer, stream};
+use crate::{dispatch, production_wire::CompletionRecorded};
+use erp4us_messaging::{
+    AckKind, Contract, Delivery, HeaderMap, JetStream, Scope, consumer, stream,
+};
 use futures_util::StreamExt;
 use mongodb::bson::{DateTime, Document, doc};
 use std::time::Duration;
 use tokio::time::timeout;
 
-const DURABLE: &str = "inventory-production-v1";
-const QUARANTINE: &str = "production_delivery_quarantine";
+const QUARANTINE: &str = "stock_delivery_quarantine";
 const ACK_WAIT: Duration = Duration::from_secs(30);
 const PULL_WAIT: Duration = Duration::from_secs(2);
 const BROKER_LIMIT: Duration = Duration::from_secs(5);
@@ -38,18 +39,73 @@ pub(in crate::receipt::mongo) enum Failure {
 pub(in crate::receipt::mongo) struct Receiver<'a> {
     store: &'a Store,
     allowed: Organization,
+    intake: Intake,
     stream_name: &'static str,
     consumer: consumer::PullConsumer,
 }
 
-fn binding(scope: Organization) -> Result<(&'static str, String), Failure> {
+#[derive(Clone, Copy)]
+pub(super) enum Intake {
+    Production,
+    Dispatch,
+}
+
+impl Intake {
+    fn durable(self) -> &'static str {
+        match self {
+            Self::Production => "inventory-production-v1",
+            Self::Dispatch => "inventory-dispatch-v1",
+        }
+    }
+
+    fn binding(self, scope: Organization) -> Result<(&'static str, String), Failure> {
+        match self {
+            Self::Production => binding::<CompletionRecorded>(scope),
+            Self::Dispatch => binding::<dispatch::ShipComplete>(scope),
+        }
+    }
+
+    async fn post(
+        self,
+        store: &Store,
+        allowed: Organization,
+        subject: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<Poll, StoreFailure> {
+        match self {
+            Self::Production => store
+                .post_production_delivery(allowed, subject, headers, body)
+                .await
+                .map(|result| match result {
+                    ResultOfPosting::Created(_) => Poll::Posted,
+                    ResultOfPosting::Replay(_) => Poll::Replayed,
+                }),
+            Self::Dispatch => {
+                let allowed = dispatch::Organization {
+                    tenant: allowed.tenant,
+                    organization: allowed.organization,
+                };
+                store
+                    .post_dispatch_delivery(allowed, subject, headers, body)
+                    .await
+                    .map(|result| match result {
+                        Outcome::Posted(_) => Poll::Posted,
+                        Outcome::Replay(_) => Poll::Replayed,
+                    })
+            }
+        }
+    }
+}
+
+fn binding<T: Contract>(scope: Organization) -> Result<(&'static str, String), Failure> {
     if scope.tenant.is_nil() || scope.organization.is_nil() {
         return Err(Failure::InvalidBinding);
     }
-    let Delivery::JetStream(stream) = CompletionRecorded::DELIVERY else {
+    let Delivery::JetStream(stream) = T::DELIVERY else {
         return Err(Failure::InvalidBinding);
     };
-    let subject = CompletionRecorded::ROUTE
+    let subject = T::ROUTE
         .subject(1, Scope::Tenant(scope.tenant), 1)
         .map_err(|_| Failure::InvalidBinding)?;
     Ok((stream, subject))
@@ -59,23 +115,25 @@ impl<'a> Receiver<'a> {
     pub(in crate::receipt::mongo) async fn open(
         store: &'a Store,
         allowed: Organization,
+        intake: Intake,
         jetstream: &JetStream,
     ) -> Result<Self, Failure> {
-        let (stream_name, subject) = binding(allowed)?;
+        let (stream_name, subject) = intake.binding(allowed)?;
+        let durable = intake.durable();
         let consumer: consumer::PullConsumer = timeout(BROKER_LIMIT, async {
             let stream: stream::Stream<()> = jetstream
                 .operations()
                 .get_stream_no_info(stream_name)
                 .await
                 .ok()?;
-            stream.get_consumer(DURABLE).await.ok()
+            stream.get_consumer(durable).await.ok()
         })
         .await
         .ok()
         .flatten()
         .ok_or(Failure::BrokerUnavailable)?;
         let config = &consumer.cached_info().config;
-        if config.durable_name.as_deref() != Some(DURABLE)
+        if config.durable_name.as_deref() != Some(durable)
             || config.filter_subject != subject
             || !config.filter_subjects.is_empty()
             || config.ack_policy != consumer::AckPolicy::Explicit
@@ -89,6 +147,7 @@ impl<'a> Receiver<'a> {
         Ok(Self {
             store,
             allowed,
+            intake,
             stream_name,
             consumer,
         })
@@ -117,7 +176,7 @@ impl<'a> Receiver<'a> {
         };
         let info = message.info().map_err(|_| Failure::InvalidBinding)?;
         if info.stream != self.stream_name
-            || info.consumer != DURABLE
+            || info.consumer != self.intake.durable()
             || info.stream_sequence == 0
             || info.delivered < 1
         {
@@ -125,8 +184,9 @@ impl<'a> Receiver<'a> {
         }
         let result = match &message.headers {
             Some(headers) => {
-                self.store
-                    .post_production_delivery(
+                self.intake
+                    .post(
+                        self.store,
                         self.allowed,
                         message.subject.as_str(),
                         headers,
@@ -142,10 +202,7 @@ impl<'a> Receiver<'a> {
                     .await
                     .map_err(|_| Failure::BrokerUnavailable)?
                     .map_err(|_| Failure::BrokerUnavailable)?;
-                return Ok(match posting {
-                    ResultOfPosting::Created(_) => Poll::Posted,
-                    ResultOfPosting::Replay(_) => Poll::Replayed,
-                });
+                return Ok(posting);
             }
             Err(StoreFailure::Unavailable | StoreFailure::Rejected(Reject::NotFound)) => {
                 if let Some(seconds) = retry_delay(info.delivered) {
@@ -157,8 +214,8 @@ impl<'a> Receiver<'a> {
                 }
                 "posting-retry-exhausted"
             }
-            Err(StoreFailure::Rejected(Reject::InvalidSource)) => "invalid-completion",
-            Err(StoreFailure::Rejected(_)) => "completion-posting-denied",
+            Err(StoreFailure::Rejected(Reject::InvalidSource)) => "invalid-delivery",
+            Err(StoreFailure::Rejected(_)) => "stock-posting-denied",
         };
         self.quarantine(info.stream_sequence, info.delivered, reason)
             .await?;
@@ -177,7 +234,7 @@ impl<'a> Receiver<'a> {
     ) -> Result<(), Failure> {
         let key = doc! {
             "tenantId": self.allowed.tenant.to_string(), "organizationId": self.allowed.organization.to_string(),
-            "stream": self.stream_name, "durable": DURABLE, "sequence": sequence.to_string(),
+            "stream": self.stream_name, "durable": self.intake.durable(), "sequence": sequence.to_string(),
         };
         timeout(DB_LIMIT, self.store.db.collection::<Document>(QUARANTINE)
             .update_one(doc! {"_id": key}, doc! {"$setOnInsert": {

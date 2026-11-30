@@ -334,13 +334,8 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
     let reopened = Store::open(&test_database(&client, db.name()))
         .await
         .unwrap();
-    let jetstream = super::production::receive::tests::post_and_replay(
-        &store,
-        &reopened,
-        sales.scope,
-        &final_event,
-    )
-    .await;
+    let jetstream =
+        super::receive::tests::post_and_replay(&store, &reopened, sales.scope, &final_event).await;
     headers.insert("Nats-Msg-Id", format!("replay-1-{message}"));
     assert!(matches!(
         store
@@ -609,6 +604,15 @@ impl Scenario<'_> {
                 .await,
             Err(Failure::Rejected(Reject::IntentChanged))
         );
+        assert_quantities(0).await;
+        super::receive::tests::dispatch_replay(
+            &reopened,
+            self.sales.scope,
+            jetstream,
+            &full,
+            &partial,
+        )
+        .await;
         assert_quantities(0).await;
         self.prove_dispatch_delivery(&reopened, jetstream, &saved)
             .await;

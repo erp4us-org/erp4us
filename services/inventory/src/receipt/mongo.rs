@@ -46,6 +46,8 @@ mod outbox;
 mod production;
 #[cfg(test)]
 mod readiness;
+#[cfg(test)]
+mod receive;
 mod records;
 #[cfg(test)]
 mod tests;

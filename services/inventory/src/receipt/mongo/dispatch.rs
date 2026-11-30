@@ -107,7 +107,6 @@ impl Store {
         let line = sales_key(sales);
         let message = command.message_id.to_string();
         let dispatch = command.dispatch_id.to_string();
-        let origin = serde_json::to_string(&command.origin).map_err(|_| Reject::InvalidSource)?;
         let records = self.db.collection::<Document>(DISPATCHES);
         if let Some(saved) = records
             .find_one(doc! {
@@ -118,10 +117,13 @@ impl Store {
             .session(&mut *session)
             .await?
         {
+            let original: serde_json::Value =
+                serde_json::from_str(saved.get_str("origin").map_err(|_| Reject::InvalidState)?)
+                    .map_err(|_| Reject::InvalidState)?;
             if saved.get_document("_id") != Ok(&line)
                 || saved.get_str("messageId") != Ok(&message)
                 || saved.get_str("dispatchId") != Ok(&dispatch)
-                || saved.get_str("origin") != Ok(&origin)
+                || original != command.origin
             {
                 return Err(Reject::IntentChanged.into());
             }
@@ -239,6 +241,7 @@ impl Store {
             at: DateTime::now(),
         };
         let envelope = domain::fact::encode(&posting, stamp).map_err(|_| Reject::InvalidState)?;
+        let origin = serde_json::to_string(&command.origin).map_err(|_| Reject::InvalidSource)?;
         let saved = doc! {
             "_id": &line, "schemaVersion": SCHEMA, "messageId": &message, "dispatchId": &dispatch,
             "origin": origin, "stock": stock, "postingId": stamp.posting.to_string(), "postedAt": stamp.at,

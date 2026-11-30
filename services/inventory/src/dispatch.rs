@@ -28,7 +28,7 @@ pub(super) struct SalesLine {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ShipComplete {
+pub(crate) struct ShipComplete {
     dispatch_id: Uuid,
     order_id: Uuid,
     line_id: Uuid,

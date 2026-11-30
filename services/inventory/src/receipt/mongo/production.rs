@@ -16,7 +16,6 @@ pub(super) const POSTINGS: &str = "production_stock_postings";
 pub(super) const CONSUMPTIONS: &str = "production_hold_consumptions";
 
 mod holds;
-pub(super) mod receive;
 pub(super) use holds::{Execution, posting_key};
 
 #[derive(Debug, PartialEq)]
