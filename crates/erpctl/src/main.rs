@@ -1,7 +1,7 @@
 use std::{fs::File, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use erpctl::compose::{self, InstallError, ProbeError};
+use erpctl::compose::{self, Control, InstallError, ProbeError};
 use erpctl::config::{ConfigError, DeploymentConfig, Profile};
 use erpctl::release::{
     Architecture, Channel, Manifest, ReleaseError, SignatureCheck, VerifiedManifest,
@@ -65,6 +65,12 @@ enum Command {
     Doctor,
     /// Show local install state and the last observed loopback readiness.
     Status,
+    /// Start an existing development installation without pulling or creating containers.
+    Start,
+    /// Stop the development stack without deleting persistent data.
+    Stop,
+    /// Stop and start the existing development stack without deleting data.
+    Restart,
     /// Print the erpctl version.
     Version,
     /// Inspect local release metadata without deploying it.
@@ -175,6 +181,7 @@ impl CliError {
             Self::Probe(ProbeError::Io(_)) => ("docker_io", 9),
             Self::Install(InstallError::Locked) => ("operation_locked", 8),
             Self::Install(InstallError::ReleaseConflict) => ("install_conflict", 8),
+            Self::Install(InstallError::NotInstalled) => ("not_installed", 7),
             Self::Install(InstallError::Io(_)) => ("install_io", 3),
             Self::Install(InstallError::UnsafeInput | InstallError::UnsupportedProfile) => {
                 ("invalid_install_target", 6)
@@ -311,6 +318,20 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                         None => status.phase,
                     },
                 ),
+            )
+        }
+        Command::Start | Command::Stop | Command::Restart => {
+            let config = DeploymentConfig::load(root)?;
+            let action = match command {
+                Command::Start => Control::Start,
+                Command::Stop => Control::Stop,
+                _ => Control::Restart,
+            };
+            let result = compose::control(&config, root, action)?;
+            write_result(
+                output,
+                &result,
+                format_args!("Deployment {}", result.action),
             )
         }
         Command::Update {

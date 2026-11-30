@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-from identity_fixture import DIRECTORY
+from identity_fixture import ORGANIZATION, TENANT
 
 
 REGISTRY = "docker.io/library/registry@sha256:52b489ad8e6f40d1a676702e3ce398ec796ce38f08fbb786e1f324baa12d84b8"
@@ -35,12 +35,13 @@ def available_port():
 
 
 def identity_fixture(root):
+    fixture = str(Path(__file__).with_name("identity_fixture.py").resolve())
     subprocess.run(
-        ["python3", str(Path(__file__).with_name("identity_fixture.py").resolve())],
+        ["python3", fixture],
         cwd=root,
         check=True,
     )
-    (root / DIRECTORY / "issuer-test.key").unlink()
+    return command("python3", fixture, "token", cwd=root)
 
 
 def registry_ready(address):
@@ -62,7 +63,7 @@ def rehearse(cli, master_data):
         root = work / "deployment"
         result = json.loads(command(cli, "--root", root, "init", "--profile", "development", "--output", "json"))
         project = "erp4us-" + result["deployment_id"].replace("-", "")
-        identity_fixture(root)
+        bearer = identity_fixture(root)
         registry = docker("run", "--detach", "--rm", "-p", "127.0.0.1::5000", REGISTRY)
         staged_image = None
         try:
@@ -118,8 +119,24 @@ def rehearse(cli, master_data):
             assert not (root / "install.intent").exists()
             installed = json.loads(command(*install))
             assert installed["deployment"] == {"action": "installed", "port": int(port), "project": project}
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/ready", timeout=5) as response:
+            origin = f"http://127.0.0.1:{port}"
+            with urllib.request.urlopen(origin + "/health/ready", timeout=5) as response:
                 assert response.status == 204
+            headers = {
+                "Authorization": "Bearer " + bearer,
+                "Content-Type": "application/json",
+                "X-Erp4us-Tenant": TENANT,
+                "X-Erp4us-Organization": ORGANIZATION,
+            }
+            registration = urllib.request.Request(
+                origin + "/v1/articles:register",
+                data=b'{"sku":"INSTALL-PROOF","name":"Synthetic install proof"}',
+                headers=headers,
+            )
+            with urllib.request.urlopen(registration, timeout=5) as response:
+                assert response.status == 201
+                article = json.load(response)
+                location = response.headers["Location"]
             containers = docker(
                 "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"
             ).splitlines()
@@ -129,7 +146,19 @@ def rehearse(cli, master_data):
             assert {item["Config"]["Image"] for item in observed} == {
                 repository + "@" + digest, "docker.io/library/mongo@" + MONGO_DIGEST,
             }
-            print("Signed installation reached Master Data readiness on loopback")
+            run = (cli, "--root", root, "--output", "json")
+            assert json.loads(command(*run, "stop"))["action"] == "stopped"
+            assert json.loads(command(*run, "status"))["install"]["ready"] is False
+            assert json.loads(command(*run, "start"))["action"] == "started"
+            assert json.loads(command(*run, "restart"))["action"] == "restarted"
+            after = docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={project}").splitlines()
+            assert set(after) == set(containers), "running lifecycle operations must not replace containers"
+            volumes = docker("volume", "ls", "--quiet", "--filter", f"label=com.docker.compose.project={project}")
+            assert volumes == project + "_mongo-data"
+            lookup = urllib.request.Request(origin + location, headers=headers)
+            with urllib.request.urlopen(lookup, timeout=5) as response:
+                assert json.load(response) == article
+            print("Signed install, stop, start and restart preserved a scoped synthetic Article")
         finally:
             try:
                 if (root / "erpctl.env").is_file() and (root / "erpctl.compose.yaml").is_file():

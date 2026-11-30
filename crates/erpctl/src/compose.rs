@@ -15,12 +15,13 @@ use uuid::Uuid;
 
 use crate::{
     config::{DeploymentConfig, Profile, private},
-    release::InstallPlan,
+    release::{InstallPlan, pinned_reference},
 };
 
 const LOCAL_HOST: &str = "unix:///var/run/docker.sock";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const COMPOSE: &[u8] = include_bytes!("../../../compose.yaml");
+const OVERRIDE: &[u8] = include_bytes!("../../../infrastructure/compose/erpctl.override.yaml");
 const SCRIPTS: [(&str, &[u8]); 3] = [
     (
         "start-mongo.sh",
@@ -62,6 +63,8 @@ pub enum InstallError {
     UnsafeInput,
     #[error("a different release owns the install intent; use a separate development deployment")]
     ReleaseConflict,
+    #[error("no completed installation exists for this deployment")]
+    NotInstalled,
     #[error("cannot access the deployment layout ({0})")]
     Io(io::ErrorKind),
     #[error("Compose {0} failed; use the same release to retry; no data was removed")]
@@ -85,12 +88,31 @@ pub struct InstallResult {
     pub port: u16,
 }
 
+#[derive(Clone, Copy)]
+pub enum Control {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl Control {
+    fn result(self) -> &'static str {
+        match self {
+            Self::Start => "started",
+            Self::Stop => "stopped",
+            Self::Restart => "restarted",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct InstallRecord {
     platform_version: semver::Version,
     manifest_sha256: String,
     port: u16,
+    master_data: String,
+    mongo: String,
 }
 
 #[derive(Serialize)]
@@ -147,6 +169,8 @@ pub fn install(
         platform_version: plan.platform_version.clone(),
         manifest_sha256: plan.manifest_sha256.clone(),
         port,
+        master_data: plan.master_data.clone(),
+        mongo: plan.mongo.clone(),
     };
     check_intent(&root, &intent)?;
     for name in ["identity-policy.json", "issuer-jwks.json"] {
@@ -160,16 +184,12 @@ pub fn install(
         });
     }
 
-    let lock = open_lock(&root)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Err(InstallError::Locked),
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
+    let _lock = lock_operations(&root)?;
     check_intent(&root, &intent)?;
     let record = serde_json::to_vec(&intent).map_err(|_| InstallError::UnsafeInput)?;
     put_fixed(&root, "install.intent", &record)?;
     put_fixed(&root, "erpctl.compose.yaml", COMPOSE)?;
+    put_fixed(&root, "erpctl.override.yaml", OVERRIDE)?;
     let scripts = checked_dir(&root, "infrastructure")?;
     let scripts = checked_dir(&scripts, "compose")?;
     for (name, contents) in SCRIPTS {
@@ -186,44 +206,17 @@ pub fn install(
         );
         put_fixed(&root, "erpctl.env", env.as_bytes())?;
     }
-    let secret = read_private(&secret_path)?.ok_or(InstallError::UnsafeInput)?;
-    let secret = std::str::from_utf8(&secret).map_err(|_| InstallError::UnsafeInput)?;
-    let mut fields = secret.lines();
-    let root_password = password_field(fields.next(), "DEV_MONGO_ROOT_PASSWORD=")?;
-    let service_password = password_field(fields.next(), "DEV_MASTER_DATA_PASSWORD=")?;
-    if fields.next().is_some() {
-        return Err(InstallError::UnsafeInput);
-    }
-
-    let run = |operation, args: &[&str], timeout| {
-        let mut command = local_docker();
-        command
-            .args(["--host", LOCAL_HOST, "compose"])
-            .arg("--project-directory")
-            .arg(&root)
-            .arg("--project-name")
-            .arg(&project)
-            .arg("--file")
-            .arg(root.join("erpctl.compose.yaml"))
-            .args(["--env-file", "/dev/null"])
-            .env("DEV_MONGO_ROOT_PASSWORD", root_password)
-            .env("DEV_MASTER_DATA_PASSWORD", service_password)
-            .env("ERP4US_MONGO_IMAGE", &plan.mongo)
-            .env("ERP4US_MASTER_DATA_IMAGE", &plan.master_data)
-            .env("ERP4US_PORT", port.to_string())
-            .args(args);
-        match run_command(command, timeout)? {
-            Some(true) => Ok(()),
-            Some(false) => Err(InstallError::Compose(operation)),
-            None => Err(InstallError::Timeout(operation)),
-        }
+    let project_runner = Project {
+        root: &root,
+        name: &project,
+        record: &intent,
     };
-    run(
+    project_runner.run(
         "pull",
         &["pull", "--policy", "always"],
         Duration::from_secs(300),
     )?;
-    run(
+    project_runner.run(
         "up",
         &[
             "up",
@@ -237,6 +230,121 @@ pub fn install(
         ],
         Duration::from_secs(105),
     )?;
+    wait_ready(port)?;
+    put_fixed(&root, "installed.release", &record)?;
+    Ok(InstallResult {
+        action: "installed",
+        project,
+        port,
+    })
+}
+
+pub fn control(
+    config: &DeploymentConfig,
+    root: &Path,
+    action: Control,
+) -> Result<InstallResult, InstallError> {
+    if config.profile() != Profile::Development {
+        return Err(InstallError::UnsupportedProfile);
+    }
+    let root = DeploymentConfig::normalize_root(root).map_err(|_| InstallError::UnsafeInput)?;
+    let _lock = lock_operations(&root)?;
+    let record = read_record(&root.join("installed.release"))?.ok_or(InstallError::NotInstalled)?;
+    if read_record(&root.join("install.intent"))?.as_ref() != Some(&record) {
+        return Err(InstallError::UnsafeInput);
+    }
+    if matches!(action, Control::Start | Control::Restart) {
+        let infrastructure = require_dir(&root, "infrastructure")?;
+        let scripts = require_dir(&infrastructure, "compose")?;
+        for (name, contents) in SCRIPTS {
+            if read_fixed(&scripts.join(name), true)?.as_deref() != Some(contents) {
+                return Err(InstallError::UnsafeInput);
+            }
+        }
+        for name in ["identity-policy.json", "issuer-jwks.json"] {
+            check_identity(&root, name)?;
+        }
+    }
+    let project = format!("erp4us-{}", config.deployment_id().simple());
+    let runner = Project {
+        root: &root,
+        name: &project,
+        record: &record,
+    };
+    if matches!(action, Control::Stop | Control::Restart) {
+        runner.run(
+            "stop",
+            &["stop", "--timeout", "20"],
+            Duration::from_secs(50),
+        )?;
+    }
+    if matches!(action, Control::Start | Control::Restart) {
+        runner.run("start", &["start"], Duration::from_secs(90))?;
+        wait_ready(record.port)?;
+    }
+    Ok(InstallResult {
+        action: action.result(),
+        project,
+        port: record.port,
+    })
+}
+
+struct Project<'a> {
+    root: &'a Path,
+    name: &'a str,
+    record: &'a InstallRecord,
+}
+
+impl Project<'_> {
+    fn run(
+        &self,
+        operation: &'static str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<(), InstallError> {
+        let context = self.root.join("erpctl.compose.yaml");
+        let overlay = self.root.join("erpctl.override.yaml");
+        if read_private(&context)?.as_deref() != Some(COMPOSE)
+            || read_private(&overlay)?.as_deref() != Some(OVERRIDE)
+        {
+            return Err(InstallError::UnsafeInput);
+        }
+        let secret =
+            read_private(&self.root.join("erpctl.env"))?.ok_or(InstallError::UnsafeInput)?;
+        let secret = std::str::from_utf8(&secret).map_err(|_| InstallError::UnsafeInput)?;
+        let mut fields = secret.lines();
+        let root_password = password_field(fields.next(), "DEV_MONGO_ROOT_PASSWORD=")?;
+        let service_password = password_field(fields.next(), "DEV_MASTER_DATA_PASSWORD=")?;
+        if fields.next().is_some() {
+            return Err(InstallError::UnsafeInput);
+        }
+        let mut command = local_docker();
+        command
+            .args(["--host", LOCAL_HOST, "compose"])
+            .arg("--project-directory")
+            .arg(self.root)
+            .arg("--project-name")
+            .arg(self.name)
+            .arg("--file")
+            .arg(context)
+            .arg("--file")
+            .arg(overlay)
+            .args(["--env-file", "/dev/null"])
+            .env("DEV_MONGO_ROOT_PASSWORD", root_password)
+            .env("DEV_MASTER_DATA_PASSWORD", service_password)
+            .env("ERP4US_MONGO_IMAGE", &self.record.mongo)
+            .env("ERP4US_MASTER_DATA_IMAGE", &self.record.master_data)
+            .env("ERP4US_PORT", self.record.port.to_string())
+            .args(args);
+        match run_command(command, timeout)? {
+            Some(true) => Ok(()),
+            Some(false) => Err(InstallError::Compose(operation)),
+            None => Err(InstallError::Timeout(operation)),
+        }
+    }
+}
+
+fn wait_ready(port: u16) -> Result<(), InstallError> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !ready(port) {
         if Instant::now() >= deadline {
@@ -244,12 +352,7 @@ pub fn install(
         }
         sleep(Duration::from_millis(250));
     }
-    put_fixed(&root, "installed.release", &record)?;
-    Ok(InstallResult {
-        action: "installed",
-        project,
-        port,
-    })
+    Ok(())
 }
 
 fn ready(port: u16) -> bool {
@@ -273,6 +376,8 @@ fn read_record(path: &Path) -> Result<Option<InstallRecord>, InstallError> {
             let record: InstallRecord =
                 serde_json::from_slice(&bytes).map_err(|_| InstallError::UnsafeInput)?;
             if record.port == 0
+                || !pinned_reference(&record.master_data)
+                || !pinned_reference(&record.mongo)
                 || record.manifest_sha256.len() != 64
                 || !record
                     .manifest_sha256
@@ -317,6 +422,11 @@ fn checked_dir(parent: &Path, name: &str) -> Result<PathBuf, InstallError> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
+    require_dir(parent, name)
+}
+
+fn require_dir(parent: &Path, name: &str) -> Result<PathBuf, InstallError> {
+    let path = parent.join(name);
     let metadata = fs::symlink_metadata(&path)?;
     if !metadata.is_dir() || !(private(&metadata) || mounted_input(&metadata)) {
         return Err(InstallError::UnsafeInput);
@@ -406,6 +516,15 @@ fn open_lock(root: &Path) -> Result<File, InstallError> {
     }
     read_private(&path)?.ok_or(InstallError::UnsafeInput)?;
     Ok(OpenOptions::new().read(true).write(true).open(path)?)
+}
+
+fn lock_operations(root: &Path) -> Result<File, InstallError> {
+    let lock = open_lock(root)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(InstallError::Locked),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 fn password_field<'a>(line: Option<&'a str>, name: &str) -> Result<&'a str, InstallError> {

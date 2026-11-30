@@ -5,6 +5,7 @@
 !compose.yaml
 !infrastructure/
 !infrastructure/compose/
+!infrastructure/compose/erpctl.override.yaml
 !infrastructure/compose/start-mongo.sh
 !infrastructure/compose/init-master-data.sh
 !infrastructure/compose/init-replica-set.sh

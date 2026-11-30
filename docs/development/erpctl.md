@@ -36,6 +36,8 @@ An exclusive host lock protects the install. If a pull, start or readiness check
 
 Maintainers can rehearse the path against a disposable Docker host: after building `erpctl` and a synthetic Master Data image, run `python3 tests/integration/erpctl_install.py --erpctl target/release/erpctl --master-data-image <local-image>`. The rehearsal uses a loopback registry and an ephemeral signer; it does not publish an artifact.
 
+After installation, `erpctl stop`, `erpctl start`, and `erpctl restart` use the same local lock and recorded Compose project. They neither pull images nor create or delete containers and volumes. `start` and `restart` wait for the service to become ready. If a container has been removed out of band, repair with the original signed `install` inputs rather than assuming `start` recreates it.
+
 ## Plan an update
 
 ```sh

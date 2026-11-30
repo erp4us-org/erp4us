@@ -472,6 +472,12 @@ fn alphanumeric(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
+pub(crate) fn pinned_reference(value: &str) -> bool {
+    value
+        .split_once("@sha256:")
+        .is_some_and(|(repository, digest)| valid_repository(repository) && lower_hex(digest, 64))
+}
+
 fn valid_repository(value: &str) -> bool {
     let Some((registry, path)) = value.split_once('/') else {
         return false;
