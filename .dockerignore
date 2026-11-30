@@ -3,6 +3,10 @@
 !Cargo.lock
 !rust-toolchain.toml
 !crates/
+!crates/erpctl/
+!crates/erpctl/Cargo.toml
+!crates/erpctl/src/
+!crates/erpctl/src/**
 !crates/erp4us-messaging/
 !crates/erp4us-messaging/Cargo.toml
 !crates/erp4us-messaging/src/
