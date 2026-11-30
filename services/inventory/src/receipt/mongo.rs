@@ -37,6 +37,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
+mod dispatch;
 mod fact;
 #[cfg(test)]
 mod outbox;

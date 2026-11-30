@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 const MAX_BODY_BYTES: usize = 7 * 1024;
 
-mod fact;
+pub(super) mod fact;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Organization {
@@ -86,22 +86,22 @@ impl Contract for ShipComplete {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Attribution {
-    id: Uuid,
+pub(super) struct Attribution {
+    pub(super) id: Uuid,
     kind: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Command {
-    sales: SalesLine,
-    message_id: Uuid,
-    dispatch_id: Uuid,
-    confirmation: Uuid,
-    item: Item,
-    pieces: i32,
-    actor: Attribution,
+    pub(super) sales: SalesLine,
+    pub(super) message_id: Uuid,
+    pub(super) dispatch_id: Uuid,
+    pub(super) confirmation: Uuid,
+    pub(super) item: Item,
+    pub(super) pieces: i32,
+    pub(super) actor: Attribution,
     // Compare normalized envelope content, excluding transport delivery IDs.
-    origin: Value,
+    pub(super) origin: Value,
 }
 
 pub(super) fn decode(

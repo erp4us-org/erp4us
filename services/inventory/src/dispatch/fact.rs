@@ -11,10 +11,10 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
-pub(super) struct Stamp {
-    pub(super) message: Uuid,
-    pub(super) posting: Uuid,
-    pub(super) at: DateTime,
+pub(crate) struct Stamp {
+    pub(crate) message: Uuid,
+    pub(crate) posting: Uuid,
+    pub(crate) at: DateTime,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -56,7 +56,7 @@ fn invalid() -> Error {
     Error::InvalidEnvelope("Inventory dispatch posting result")
 }
 
-pub(super) fn encode(posting: &Posting<'_>, stamp: Stamp) -> Result<String, Error> {
+pub(crate) fn encode(posting: &Posting<'_>, stamp: Stamp) -> Result<String, Error> {
     let command = posting.command;
     let sales = command.sales;
     if [stamp.message, stamp.posting].contains(&command.message_id)

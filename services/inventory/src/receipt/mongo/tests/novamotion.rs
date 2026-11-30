@@ -166,7 +166,7 @@ impl Scenario<'_> {
 async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
     use crate::receipt::mongo::production::{CONSUMPTIONS, POSTINGS, ResultOfPosting};
 
-    let (_, db, drop_database) = receipt_fixture().await;
+    let (uri, db, drop_database) = receipt_fixture().await;
     let store = Store::open(&db).await.unwrap();
     store.initialize_production_proof().await.unwrap();
     let seed: Value = serde_json::from_str(include_str!(
@@ -433,11 +433,178 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
             .unwrap(),
         2
     );
+    scenario.ship(&uri, db.name()).await;
     assert_eq!(
         plans.find_one(doc! {"_id": &line_key}).await.unwrap(),
         Some(original)
     );
     if drop_database {
         db.drop().await.unwrap();
+    }
+}
+
+impl Scenario<'_> {
+    async fn ship(&self, uri: &str, database: &str) {
+        use crate::{
+            dispatch::Organization as DispatchScope,
+            receipt::mongo::dispatch::{DISPATCHES, Outcome},
+        };
+
+        self.store.initialize_dispatch_proof().await.unwrap();
+        let scope = DispatchScope {
+            tenant: self.sales.scope.tenant,
+            organization: self.sales.scope.organization,
+        };
+        let sample: Value = serde_json::from_str(include_str!(
+            "../../../../../../contracts/examples/nats/inventory-dispatch-ship-complete-v1.json"
+        ))
+        .unwrap();
+        let subject = sample["subject"].as_str().unwrap();
+        let wire = &sample["envelope"];
+        let full = serde_json::to_vec(wire).unwrap();
+        let mut headers = HeaderMap::new();
+        for (key, value) in sample["headers"].as_object().unwrap() {
+            headers.insert(key.as_str(), value.as_str().unwrap());
+        }
+        let reservations = self.store.majority_read("reservations");
+        let balances = self.store.majority_read("balances");
+        let ledger = self.store.majority_read(LEDGER);
+        let line = sales_key(self.sales);
+        let stock = self.warehouse.stock_key(MODULE, Some("A"));
+        let assert_quantities = async |quantity| {
+            let reservation = reservations
+                .find_one(doc! {"_id": &line})
+                .await
+                .unwrap()
+                .unwrap();
+            let balance = balances
+                .find_one(doc! {"_id": &stock})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reservation.get_i32("reserved"), Ok(quantity));
+            assert_eq!(reservation.get_i32("outstanding"), Ok(0));
+            assert_eq!(balance.get_i32("onHand"), Ok(quantity));
+            assert_eq!(balance.get_i32("available"), Ok(0));
+        };
+        let mut partial = wire.clone();
+        partial["payload"]["pieces"] = json!("6");
+        let partial = serde_json::to_vec(&partial).unwrap();
+        let mut foreign_confirmation = wire.clone();
+        foreign_confirmation["payload"]["confirmationEventId"] = json!(Uuid::new_v4());
+        let foreign_confirmation = serde_json::to_vec(&foreign_confirmation).unwrap();
+        let wrong_organization = DispatchScope {
+            organization: Uuid::new_v4(),
+            ..scope
+        };
+        assert_eq!(
+            self.store
+                .post_dispatch_delivery(wrong_organization, subject, &headers, &full)
+                .await,
+            Err(Failure::Rejected(Reject::InvalidSource))
+        );
+        for denied in [&partial, &foreign_confirmation] {
+            assert_eq!(
+                self.store
+                    .post_dispatch_delivery(scope, subject, &headers, denied)
+                    .await,
+                Err(Failure::Rejected(Reject::PlanIneligible))
+            );
+        }
+        assert_quantities(10).await;
+        let postings = self.store.majority_read(DISPATCHES);
+        assert_eq!(postings.count_documents(doc! {}).await.unwrap(), 0);
+        assert_eq!(
+            ledger
+                .count_documents(doc! {"_id.kind": "dispatch-posting"})
+                .await
+                .unwrap(),
+            0
+        );
+
+        let conflict = doc! {"stock": &stock, "kind": "dispatch-posting",
+        "dispatchId": wire["payload"]["dispatchId"].as_str().unwrap()};
+        ledger
+            .insert_one(doc! {"_id": &conflict, "testConflict": true})
+            .await
+            .unwrap();
+        assert_eq!(
+            self.store
+                .post_dispatch_delivery(scope, subject, &headers, &full)
+                .await,
+            Err(Failure::Unavailable)
+        );
+        assert_quantities(10).await;
+        assert_eq!(postings.count_documents(doc! {}).await.unwrap(), 0);
+        assert_eq!(
+            ledger
+                .delete_one(doc! {"_id": conflict, "testConflict": true})
+                .await
+                .unwrap()
+                .deleted_count,
+            1
+        );
+
+        let (first, second) = tokio::join!(
+            self.store
+                .post_dispatch_delivery(scope, subject, &headers, &full),
+            self.store
+                .post_dispatch_delivery(scope, subject, &headers, &full),
+        );
+        let saved = match (first.unwrap(), second.unwrap()) {
+            (Outcome::Posted(first), Outcome::Replay(second))
+            | (Outcome::Replay(second), Outcome::Posted(first)) => {
+                assert_eq!(first, second);
+                first
+            }
+            outcomes => panic!("one physical movement and its replay: {outcomes:?}"),
+        };
+        assert_quantities(0).await;
+        let fact: Value = serde_json::from_str(
+            saved
+                .get_document("outbox")
+                .unwrap()
+                .get_str("envelope")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fact["causationId"], wire["messageId"]);
+        assert_eq!(fact["payload"]["pieces"], "10");
+        assert_eq!(fact["payload"]["dispatchId"], wire["payload"]["dispatchId"]);
+        assert_eq!(
+            postings
+                .count_documents(doc! {"outbox.pending": true})
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            ledger
+                .count_documents(doc! {"_id.kind": "dispatch-posting", "quantity": -10})
+                .await
+                .unwrap(),
+            1
+        );
+        headers.insert(
+            "Nats-Msg-Id",
+            format!("replay-1-{}", wire["messageId"].as_str().unwrap()),
+        );
+        let client = Client::with_uri_str(uri).await.unwrap();
+        let reopened = Store::open(&test_database(&client, database))
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .post_dispatch_delivery(scope, subject, &headers, &full)
+                .await,
+            Ok(Outcome::Replay(saved))
+        );
+        assert_eq!(
+            reopened
+                .post_dispatch_delivery(scope, subject, &headers, &partial)
+                .await,
+            Err(Failure::Rejected(Reject::IntentChanged))
+        );
+        assert_quantities(0).await;
     }
 }
