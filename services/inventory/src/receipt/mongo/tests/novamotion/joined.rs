@@ -47,6 +47,12 @@ pub(super) async fn dispatch(scenario: &Scenario<'_>, access: &Access) {
         .await
         .unwrap();
     assert_eq!(receiver.poll().await, Ok(Poll::Posted));
+    let recorded = postings.find_one(line.clone()).await.unwrap().unwrap();
+    assert_eq!(receiver.poll().await, Ok(Poll::Replayed));
+    assert_eq!(
+        postings.find_one(line.clone()).await.unwrap().as_ref(),
+        Some(&recorded)
+    );
     let reservation = store
         .majority_read("reservations")
         .find_one(line.clone())
@@ -74,7 +80,6 @@ pub(super) async fn dispatch(scenario: &Scenario<'_>, access: &Access) {
             .unwrap(),
         1
     );
-    let recorded = postings.find_one(line.clone()).await.unwrap().unwrap();
     let outbox = recorded.get_document("outbox").unwrap();
     assert_eq!(outbox.get_bool("pending"), Ok(true));
     assert_eq!(

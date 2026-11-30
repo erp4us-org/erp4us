@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 
 from fixture_mongo import fixture_replica_databases
-from fixture_stock_broker import fixture_stock_broker
+from fixture_stock_broker import restartable_stock_broker
 
 
 STAGES = (
@@ -65,7 +65,7 @@ def main():
 
     with (
         TemporaryDirectory(prefix="erp4us-joined-dispatch-") as directory,
-        fixture_stock_broker() as access,
+        restartable_stock_broker() as (access, restart_broker),
         fixture_replica_databases(databases) as (uris, mongo, internal),
     ):
         assert_owner_database_access(mongo, internal, databases)
@@ -73,7 +73,11 @@ def main():
         broker = json.loads(access)
         uri_names = {"sales": "SALES_DISPATCH_TEST_MONGO_URI",
                      "inventory": "INVENTORY_RECEIPT_TEST_MONGO_URI"}
-        for owner, test, roles in STAGES:
+        for stage, (owner, test, roles) in enumerate(STAGES):
+            if stage > 0:
+                # Each stopped application leaves already-acknowledged
+                # messages on disk for the next owner after broker restart.
+                broker["port"] = restart_broker()
             env = dict(os.environ)
             for name in uri_names.values():
                 env.pop(name, None)

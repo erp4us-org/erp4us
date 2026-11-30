@@ -6,11 +6,17 @@ from pathlib import Path
 import secrets
 from tempfile import TemporaryDirectory
 
-from fixture_nats import fixture_jetstream
+from fixture_nats import restartable_jetstream
 
 
 @contextmanager
 def fixture_stock_broker():
+    with restartable_stock_broker() as (access, _):
+        yield access
+
+
+@contextmanager
+def restartable_stock_broker():
     nova = "ddcae139-c1e8-47d2-8b48-349cb6f30ce5"
     event_stream = "ERP4US_BUSINESS_EVENTS_V1"
     command_stream = "ERP4US_BUSINESS_COMMANDS_V1"
@@ -49,9 +55,12 @@ def fixture_stock_broker():
 
     with TemporaryDirectory(prefix="erp4us-stock-broker-") as directory:
         config = Path(directory, "nats.conf")
-        config.write_text("max_payload: 8192\nauthorization {\nusers: " + json.dumps(users) + "\n}\n")
+        config.write_text(
+            'max_payload: 8192\njetstream { store_dir: "/tmp/erp4us-stock-jetstream" }\n'
+            "authorization {\nusers: " + json.dumps(users) + "\n}\n"
+        )
         # The owner-only parent protects the ephemeral credentials on the
         # host. NATS can read the directly bound file in the test container.
         config.chmod(0o444)
-        with fixture_jetstream(config) as port:
-            yield json.dumps({"port": port, "passwords": passwords})
+        with restartable_jetstream(config) as (port, restart):
+            yield json.dumps({"port": port, "passwords": passwords}), restart

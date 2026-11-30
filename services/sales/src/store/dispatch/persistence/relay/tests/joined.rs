@@ -15,7 +15,10 @@ async fn provision<T: Contract>(broker: &JetStream, durable: &str) -> stream::St
     let subject = T::ROUTE.subject(1, Scope::Tenant(TENANT), 1).unwrap();
     let stream = broker
         .operations()
-        .create_stream(config(name, &subject))
+        .create_stream(stream::Config {
+            storage: stream::StorageType::File,
+            ..config(name, &subject)
+        })
         .await
         .unwrap();
     stream
@@ -105,7 +108,10 @@ async fn publishes_saved_novamotion_dispatch() {
     let wire = commands.get_raw_message(1).await.unwrap();
     access.assert_token_free(&wire.payload);
     assert_eq!(wire.payload.as_ref(), saved.command_body);
-    assert_eq!(commands.get_info().await.unwrap().state.messages, 1);
+    let replay = publisher.replay::<ShipComplete>(&wire).await.unwrap();
+    assert_eq!(replay.sequence, 2);
+    assert!(!replay.duplicate);
+    assert_eq!(commands.get_info().await.unwrap().state.messages, 2);
     assert_eq!(results.get_info().await.unwrap().state.messages, 0);
 
     OpenOptions::new()
