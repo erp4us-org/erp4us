@@ -6,6 +6,55 @@ use crate::run_release::{
 };
 use mongodb::Client;
 
+#[test]
+fn delivery_metadata_does_not_change_immutable_completion_or_replay_bytes() {
+    let fixture = release();
+    let actuals = command(&fixture, measured(&fixture))
+        .unwrap()
+        .accept(&fixture)
+        .unwrap();
+    let stamp = Stamp {
+        completion: Uuid::new_v4(),
+        message: Uuid::new_v4(),
+        at: DateTime::from_millis(1_800_000_000_000),
+        actor_kind: ActorKind::User,
+    };
+    let envelope = fact::encode(&actuals, stamp).unwrap();
+    let original = Saved {
+        actuals,
+        stamp,
+        envelope,
+    };
+    let pending = document(&original).unwrap();
+    assert_eq!(read(&pending).as_ref(), Some(&original));
+
+    let mut delivered = pending.clone();
+    delivered
+        .get_document_mut("outbox")
+        .unwrap()
+        .insert("pending", false);
+    assert!(read(&delivered).is_none());
+    delivered
+        .get_document_mut("outbox")
+        .unwrap()
+        .insert("publishedAt", stamp.at);
+    assert_eq!(read(&delivered).as_ref(), Some(&original));
+    delivered
+        .get_document_mut("outbox")
+        .unwrap()
+        .insert("pending", true);
+    assert!(read(&delivered).is_none());
+    delivered
+        .get_document_mut("outbox")
+        .unwrap()
+        .insert("pending", false);
+    delivered
+        .get_document_mut("outbox")
+        .unwrap()
+        .insert("envelope", "{}");
+    assert!(read(&delivered).is_none());
+}
+
 #[tokio::test]
 #[ignore = "requires the dedicated loopback test replica set from tests/integration/manufacturing_release.py"]
 async fn mongo_records_actuals_and_exact_pending_fact_together() {
@@ -93,6 +142,13 @@ async fn mongo_records_actuals_and_exact_pending_fact_together() {
     );
     assert!(fact::verify(&recorded.actuals, recorded.stamp, &recorded.envelope).is_ok());
 
+    // Simulate an already acknowledged marker by the future relay. This is
+    // a persistence fixture, not evidence of JetStream delivery.
+    let marked = store.completions.update_one(
+        doc! {"_id": run_key(&release.intent.run), "outbox.pending": true, "outbox.messageId": recorded.stamp.message.to_string()},
+        doc! {"$set": {"outbox.pending": false, "outbox.publishedAt": DateTime::now()}},
+    ).await.unwrap();
+    assert_eq!(marked.modified_count, 1);
     let replacement = Client::with_options(options).unwrap();
     let recovered = Store::open(replacement.default_database().unwrap())
         .await
@@ -105,6 +161,14 @@ async fn mongo_records_actuals_and_exact_pending_fact_together() {
             .as_ref(),
         Some(&recorded)
     );
+    let replayed = recovered
+        .record(
+            command(release, measured(release)).unwrap(),
+            ActorKind::User,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(replayed, Outcome::Replay(saved) if saved == recorded));
     assert_eq!(
         recovered
             .releases

@@ -98,7 +98,17 @@ fn read(data: &Document) -> Option<Saved> {
         stamp,
         envelope: body.to_owned(),
     };
-    (document(&saved).ok()? == *data).then_some(saved)
+    let mut canonical = document(&saved).ok()?;
+    if !outbox.get_bool("pending").ok()? {
+        // Delivery is separate from the immutable completion. A later relay
+        // may advance this marker after acknowledgment without changing the
+        // recovered command, actuals or original wire bytes.
+        let published = *outbox.get_datetime("publishedAt").ok()?;
+        let status = canonical.get_document_mut("outbox").ok()?;
+        status.insert("pending", false);
+        status.insert("publishedAt", published);
+    }
+    (canonical == *data).then_some(saved)
 }
 
 struct Store {
