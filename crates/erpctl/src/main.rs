@@ -1,6 +1,7 @@
 use std::{fs::File, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use erpctl::config::{ConfigError, DeploymentConfig, Profile};
 use erpctl::release::{Channel, Manifest, ReleaseError, SignatureCheck};
 use semver::Version;
 use serde::Serialize;
@@ -12,6 +13,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = Output::Text)]
     output: Output,
+
+    /// Operator-owned deployment directory (its parent must exist).
+    #[arg(long, global = true, default_value = "/var/lib/erp4us")]
+    root: PathBuf,
 
     #[command(subcommand)]
     command: Command,
@@ -25,6 +30,20 @@ enum Output {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Initialize deployment identity and policy without starting services.
+    Init {
+        #[arg(long, value_enum, default_value_t = Profile::Production)]
+        profile: Profile,
+        #[arg(long, value_enum)]
+        channel: Option<Channel>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect local deployment configuration, never secrets.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Print the erpctl version.
     Version,
     /// Inspect local release metadata without deploying it.
@@ -32,6 +51,14 @@ enum Command {
         #[command(subcommand)]
         command: ReleaseCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Validate the local deployment configuration.
+    Validate,
+    /// Show the deployment identity, profile and channel.
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -64,6 +91,8 @@ enum CliError {
     Version,
     #[error(transparent)]
     Release(#[from] ReleaseError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
     #[error("cannot write command output")]
     Output,
 }
@@ -86,6 +115,11 @@ impl CliError {
                 | ReleaseError::UnsupportedUpgrade,
             ) => ("incompatible_release", 5),
             Self::Release(_) => ("invalid_manifest", 6),
+            Self::Config(ConfigError::NotInitialized) => ("not_initialized", 7),
+            Self::Config(ConfigError::Conflict) => ("deployment_conflict", 8),
+            Self::Config(ConfigError::Io(_)) => ("config_io", 3),
+            Self::Config(ConfigError::Serialize) => ("internal", 1),
+            Self::Config(_) => ("invalid_config", 6),
             Self::Version | Self::Output => ("internal", 1),
         }
     }
@@ -93,7 +127,7 @@ impl CliError {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli.command, cli.output) {
+    match run(cli.command, cli.output, &cli.root) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let (code, status) = error.kind();
@@ -108,8 +142,54 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command, output: Output) -> Result<(), CliError> {
+fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), CliError> {
     match command {
+        Command::Init {
+            profile,
+            channel,
+            dry_run,
+        } => {
+            let result = DeploymentConfig::init(
+                root,
+                profile,
+                channel.unwrap_or_else(|| profile.default_channel()),
+                dry_run,
+            )?;
+            write_result(
+                output,
+                &result,
+                format_args!(
+                    "{} ({}, {})",
+                    result.action.description(),
+                    result.profile.as_str(),
+                    result.channel.as_str(),
+                ),
+            )
+        }
+        Command::Config { command } => {
+            let config = DeploymentConfig::load(root)?;
+            match command {
+                ConfigCommand::Validate => write_result(
+                    output,
+                    &serde_json::json!({"valid": true}),
+                    format_args!("Deployment configuration is valid"),
+                ),
+                ConfigCommand::Show => write_result(
+                    output,
+                    &serde_json::json!({
+                        "deployment_id": config.deployment_id(),
+                        "profile": config.profile(),
+                        "channel": config.channel(),
+                    }),
+                    format_args!(
+                        "Deployment {} ({}, {})",
+                        config.deployment_id(),
+                        config.profile().as_str(),
+                        config.channel().as_str(),
+                    ),
+                ),
+            }
+        }
         Command::Version => write_result(
             output,
             &serde_json::json!({"version": VERSION}),
