@@ -13,8 +13,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    InstallError, Project, ensure_no_restore, installed_record, lock_operations, private,
-    put_fixed, read_private, ready, wait_ready,
+    InstallError, Project, ensure_operable, installed_record, lock_operations, private, put_fixed,
+    read_private, ready, wait_ready,
 };
 use crate::config::{DeploymentConfig, Profile};
 
@@ -92,7 +92,7 @@ pub struct CreatedBackup {
 pub fn create(config: &DeploymentConfig, root: &Path) -> Result<CreatedBackup, BackupError> {
     let root = development_root(config, root)?;
     let _lock = lock_operations(&root)?;
-    ensure_no_restore(&root)?;
+    ensure_operable(&root)?;
     let installed = installed_record(&root)?;
     if !ready(installed.port) {
         return Err(BackupError::NotReady);
@@ -199,7 +199,7 @@ pub fn restore(
     }
     let root = development_root(config, root)?;
     let _lock = lock_operations(&root)?;
-    ensure_no_restore(&root)?;
+    ensure_operable(&root)?;
     let installed = installed_record(&root)?;
     let (metadata, archive) = verified_archive(bundle)?;
     if metadata.source_deployment == config.deployment_id()

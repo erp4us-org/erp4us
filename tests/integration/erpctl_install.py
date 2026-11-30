@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -162,6 +163,97 @@ def sign_release(work, name, manifest):
     )
 
 
+def publish_image(address, name, image):
+    repository = f"{address}/{name}"
+    tagged = repository + ":proof"
+    docker("image", "tag", image, tagged)
+    try:
+        docker("image", "push", tagged)
+        request = urllib.request.Request(
+            f"http://{address}/v2/{name}/manifests/proof",
+            method="HEAD",
+            headers={"Accept": ", ".join((
+                "application/vnd.oci.image.manifest.v1+json",
+                "application/vnd.oci.image.index.v1+json",
+                "application/vnd.docker.distribution.manifest.v2+json",
+                "application/vnd.docker.distribution.manifest.list.v2+json",
+            ))},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return repository, response.headers["Docker-Content-Digest"]
+    finally:
+        docker("image", "rm", tagged)
+
+
+def rehearse_upgrade(run, work, address, root, source_args, previous, candidate, lookup, article, project):
+    good = sign_release(work, "next-release", candidate)
+    source = ("--source-manifest", source_args[1], "--source-signature", source_args[3])
+    apply = (*run, "update", "install", *source)
+    previous_record = (root / "installed.release").read_bytes()
+    mongo_before = docker(
+        "ps", "-q", "--filter", f"label=com.docker.compose.project={project}",
+        "--filter", "label=com.docker.compose.service=mongo",
+    )
+    assert mongo_before
+    assert_cli_error((*apply, *good), "confirmation_required")
+    assert json.loads(command(*apply, *good, "--dry-run"))["action"] == "would_install"
+    assert not (root / "update.incomplete").exists()
+    incompatible = {**candidate, "database_schemas": [{"component": "master-data", "version": "2.0.0"}]}
+    assert_cli_error((*apply, *sign_release(work, "schema-change", incompatible), "--dry-run"),
+                     "incompatible_release")
+
+    wrong_repo, wrong_digest = publish_image(address, "not-master-data", REGISTRY)
+    bad = {**candidate, "images": [
+        {**candidate["images"][0], "repository": wrong_repo, "digest": wrong_digest},
+        *candidate["images"][1:],
+    ]}
+    assert_cli_error((*apply, *sign_release(work, "broken-release", bad), "--yes"), "recovery_required")
+    assert (root / "installed.release").read_bytes() == previous_record
+    failed = json.loads(command(*run, "status"))["install"]
+    assert failed["phase"] == "recovery_required" and failed["ready"] is False
+    assert_cli_error((*run, "start"), "recovery_required")
+    assert_cli_error((*run, "backup", "create"), "recovery_required")
+    assert json.loads(command(*run, "update", "recover", "--yes")) == {
+        "action": "recovered", "platform_version": previous["platform_version"],
+    }
+    with urllib.request.urlopen(lookup, timeout=5) as response:
+        assert json.load(response) == article
+
+    assert json.loads(command(*apply, *good, "--yes")) == {
+        "action": "installed", "platform_version": candidate["platform_version"],
+    }
+    assert json.loads(command(*apply, *good, "--yes"))["action"] == "already_installed"
+    marker = root / "update.incomplete"
+    assert not marker.exists()
+    # Recreate the durable state at the boundary between committing the new
+    # release and clearing its marker. Recovery must keep the new release.
+    committed = json.loads((root / "installed.release").read_bytes())
+    with os.fdopen(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+        json.dump({
+            "source": json.loads(previous_record)["manifest_sha256"],
+            "target": committed["manifest_sha256"],
+        }, stream)
+    assert json.loads(command(*run, "update", "recover", "--yes")) == {
+        "action": "recovered", "platform_version": candidate["platform_version"],
+    }
+    assert not marker.exists()
+    app = docker(
+        "ps", "-q", "--filter", f"label=com.docker.compose.project={project}",
+        "--filter", "label=com.docker.compose.service=master-data",
+    )
+    image = candidate["images"][0]
+    assert docker("inspect", "--format", "{{.Config.Image}}", app) == (
+        f"{image['repository']}@{image['digest']}"
+    )
+    assert docker(
+        "ps", "-q", "--filter", f"label=com.docker.compose.project={project}",
+        "--filter", "label=com.docker.compose.service=mongo",
+    ) == mongo_before
+    with urllib.request.urlopen(lookup, timeout=5) as response:
+        assert json.load(response) == article
+    print("Recovered a failed signed upgrade and applied a compatible newer release without replacing MongoDB")
+
+
 def rehearse(cli, master_data):
     with TemporaryDirectory(prefix="erpctl-install-proof-") as directory:
         work = Path(directory)
@@ -170,29 +262,11 @@ def rehearse(cli, master_data):
         project = "erp4us-" + result["deployment_id"].replace("-", "")
         bearer = identity_fixture(root)
         registry = docker("run", "--detach", "--rm", "-p", "127.0.0.1::5000", REGISTRY)
-        staged_image = None
         source_removed = False
         try:
             address = docker("port", registry, "5000/tcp")
             registry_ready(address)
-            repository = f"{address}/erp4us-install-proof-master-data"
-            staged_image = repository + ":proof"
-            docker("image", "tag", master_data, staged_image)
-            docker("image", "push", staged_image)
-            request = urllib.request.Request(
-                f"http://{address}/v2/erp4us-install-proof-master-data/manifests/proof",
-                method="HEAD",
-                headers={"Accept": ", ".join((
-                    "application/vnd.oci.image.manifest.v1+json",
-                    "application/vnd.oci.image.index.v1+json",
-                    "application/vnd.docker.distribution.manifest.v2+json",
-                    "application/vnd.docker.distribution.manifest.list.v2+json",
-                ))},
-            )
-            with urllib.request.urlopen(request, timeout=5) as response:
-                digest = response.headers["Docker-Content-Digest"]
-            docker("image", "rm", staged_image)
-            staged_image = None
+            repository, digest = publish_image(address, "erp4us-install-proof-master-data", master_data)
 
             manifest = json.loads(FIXTURE.read_text())
             manifest["images"][0].update(repository=repository, digest=digest)
@@ -242,9 +316,14 @@ def rehearse(cli, master_data):
             }
             run = (cli, "--root", root, "--output", "json")
             snapshot = (root / "installed.release").read_bytes()
+            next_repo, next_digest = publish_image(address, "erp4us-upgrade-proof-master-data", master_data)
             next_release = {
                 **manifest,
                 "platform_version": "0.2.0-nightly.2",
+                "images": [
+                    {**manifest["images"][0], "repository": next_repo, "digest": next_digest},
+                    *manifest["images"][1:],
+                ],
                 "upgrade_paths": [{"from": manifest["platform_version"], "migration": "none"}],
             }
             download = (*run, "update", "download", *sign_release(work, "next-release", next_release))
@@ -279,6 +358,7 @@ def rehearse(cli, master_data):
             bundle, metadata = create_backup(cli, root)
             with urllib.request.urlopen(lookup, timeout=5) as response:
                 assert json.load(response) == article
+            rehearse_upgrade(run, work, address, root, release_args, manifest, next_release, lookup, article, project)
             # The disposable source is no longer needed. Rehearse on separate roots and
             # volumes without requiring multiple MongoDB replica sets to run concurrently.
             remove_deployment(root, project)
@@ -288,8 +368,6 @@ def rehearse(cli, master_data):
             try:
                 if not source_removed:
                     remove_deployment(root, project)
-                if staged_image:
-                    docker("image", "rm", staged_image)
             finally:
                 docker("stop", registry)
 

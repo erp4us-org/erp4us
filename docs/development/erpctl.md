@@ -1,6 +1,6 @@
 # erpctl operator CLI
 
-The current build can initialize and inspect local deployment metadata, [validate release manifests](../specifications/platform-release-manifest.md), install the loopback-only Master Data development stack and plan a signed upgrade. It does not install the complete business platform, apply upgrades, or reset data.
+The current build can initialize and inspect local deployment metadata, [validate release manifests](../specifications/platform-release-manifest.md), and install, back up and apply compatible signed upgrades to the loopback-only Master Data development stack. It does not install the complete business platform or reset data.
 
 ## Prepare a deployment on Linux
 
@@ -32,7 +32,7 @@ erpctl --root "$HOME/erp4us-dev" install --manifest release.json --signature rel
 
 The manifest must name exactly `mongo` and `master-data` with immutable digests. Remove `--dry-run` to fetch these images and run the fixed Compose model (no host builds). The installer generates local database credentials in private files, uses a project ID derived from the deployment UUID, and reports success only after the loopback Master Data readiness endpoint responds. It refuses the `demo` and `production` profiles. This path does not install NATS, Keycloak, UI, inventory or procurement, and there is no public demo or supported production release.
 
-An exclusive host lock protects the install. If a pull, start or readiness check fails, the same signed manifest and port can be retried; the intent prevents silently replacing the initial version or changing ports. `erpctl status --output json` distinguishes `not_installed`, `install_incomplete` and `installed`; it also probes current loopback readiness after a completed install. Exit `8` reports a lock or release conflict; `9` reports an orchestration/readiness failure. The installer does not remove any data on failure. Automatic recovery, safe upgrades and uninstall are separate work.
+An exclusive host lock protects the install. If a pull, start or readiness check fails, the same signed manifest and port can be retried; the intent prevents silently replacing the initial version or changing ports. `erpctl status --output json` distinguishes `not_installed`, `install_incomplete`, `installed` and `recovery_required`; it also probes current loopback readiness after a completed install. Exit `8` includes lock or release conflicts and recovery requirements; `9` reports an orchestration/readiness failure. The installer does not remove any data on failure. Uninstall is not implemented.
 
 Maintainers can rehearse the path against a disposable Docker host: after building `erpctl` and a synthetic Master Data image, run `python3 tests/integration/erpctl_install.py --erpctl target/release/erpctl --master-data-image <local-image>`. The rehearsal uses a loopback registry and an ephemeral signer; it does not publish an artifact.
 
@@ -72,6 +72,21 @@ erpctl --root "$HOME/erp4us-dev" update download --manifest release.json --signa
 Remove `--dry-run` to pull the exact image digests for the host architecture through the local Docker daemon. An exact match with the installed release is a no-op; reusing the installed version with different signed content is rejected. A download takes the deployment lock and never restarts services or changes the installed release. If a pull fails, Docker may retain images or layers that it already fetched; retry the same signed release after resolving the error. This command does not reserve disk space, guarantee cache retention, perform migrations or apply an upgrade.
 
 `erpctl update status --output json` reports the latest download attempt from private local metadata, or `null` if there has been no attempt. `started` means the outcome was not recorded: a download may still be running, or it may have been interrupted. Retry with `update download` and the signed candidate; the lock prevents overlapping attempts. `failed` records a pull failure, and `downloaded` records successful pulls, not an installed version or current cache contents. A dry run and an exact same-release no-op leave the previous record unchanged.
+
+## Apply a compatible development update
+
+```sh
+erpctl --root "$HOME/erp4us-dev" update install \
+  --source-manifest installed.json --source-signature installed.sig \
+  --manifest candidate.json --signature candidate.sig \
+  --public-key "$TRUSTED_RELEASE_PUBLIC_KEY" --dry-run
+```
+
+The source must match the installed manifest and digests exactly. Both manifests must verify against the independently provisioned key. The candidate must declare a direct upgrade with `migration: none`, keep the exact MongoDB image, and keep the declared schema, protocol and demo dataset versions. This path is strictly development-only and does not infer schema compatibility from an image. Stop local writers, take a verified backup, then replace `--dry-run` with `--yes`.
+
+The command pulls the candidate, requires the current Master Data image to be available locally for recovery, and writes a durable recovery marker before draining and replacing only Master Data. MongoDB, its volume, and the original install intent stay unchanged. The update commits the new release record only after loopback readiness. Readiness is not a full business smoke test. Do not prune the previous image during the operation.
+
+If `erpctl status` reports `recovery_required` after an update, stop local clients and make sure no previous Compose/Docker operation is still running. Run `erpctl update recover --yes` against the same deployment root. Recovery reconciles Master Data to the last release recorded as committed. If interruption happened after committing the new release, that release is retained; otherwise the prior image is restored. The marker is cleared only after readiness. Do not remove the marker by hand. This is not a general rollback to arbitrary older releases, a migration mechanism, or a production maintenance gate.
 
 ## CI build
 

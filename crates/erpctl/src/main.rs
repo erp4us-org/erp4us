@@ -138,6 +138,32 @@ enum UpdateCommand {
     },
     /// Show the locally recorded outcome of the latest image download attempt.
     Status,
+    /// Apply a signed development update that requires no migration.
+    Install {
+        #[arg(long)]
+        source_manifest: PathBuf,
+        #[arg(long)]
+        source_signature: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+        /// Independently trusted public key for both releases.
+        #[arg(long)]
+        public_key: String,
+        /// Explicitly allow stopping and replacing Master Data.
+        #[arg(long)]
+        yes: bool,
+        /// Validate the signed upgrade without touching Docker.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Reconcile an interrupted development update to the last committed release.
+    Recover {
+        /// Explicitly allow stopping and reconciling Master Data.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -244,7 +270,9 @@ impl CliError {
             Self::Install(InstallError::Locked) => ("operation_locked", 8),
             Self::Install(InstallError::ReleaseConflict) => ("install_conflict", 8),
             Self::Install(InstallError::NotInstalled) => ("not_installed", 7),
-            Self::Install(InstallError::RestoreIncomplete) => ("recovery_required", 8),
+            Self::Install(InstallError::RestoreIncomplete | InstallError::UpdateIncomplete) => {
+                ("recovery_required", 8)
+            }
             Self::Install(InstallError::Io(_)) => ("install_io", 3),
             Self::Install(InstallError::UnsafeInput | InstallError::UnsupportedProfile) => {
                 ("invalid_install_target", 6)
@@ -260,6 +288,15 @@ impl CliError {
             Self::Backup(BackupError::NotReady | BackupError::Resume) => ("backup_failed", 9),
             Self::Backup(_) => ("invalid_backup", 6),
             Self::Download(DownloadError::VersionConflict) => ("release_version_conflict", 8),
+            Self::Download(DownloadError::Confirmation) => ("confirmation_required", 6),
+            Self::Download(DownloadError::WrongSource | DownloadError::IncompatibleChange) => {
+                ("incompatible_release", 5)
+            }
+            Self::Download(DownloadError::NoRecovery) => ("no_update_recovery", 7),
+            Self::Download(DownloadError::ApplyInterrupted(_)) => ("recovery_required", 8),
+            Self::Download(DownloadError::NotReady | DownloadError::RecoveryImageUnavailable) => {
+                ("update_preflight_failed", 9)
+            }
             Self::Download(_) => ("update_download_failed", 9),
             Self::Version | Self::Output => ("internal", 1),
         }
@@ -451,6 +488,50 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                 )
             }
         },
+        Command::Update {
+            command:
+                UpdateCommand::Install {
+                    source_manifest,
+                    source_signature,
+                    manifest,
+                    signature,
+                    public_key,
+                    yes,
+                    dry_run,
+                },
+        } => {
+            let config = DeploymentConfig::load(root)?;
+            if config.profile() != Profile::Development {
+                return Err(InstallError::UnsupportedProfile.into());
+            }
+            let source = read_verified(source_manifest, source_signature, &public_key)?;
+            let target = read_verified(manifest, signature, &public_key)?;
+            let result = update::apply(
+                &config,
+                root,
+                &source,
+                &target,
+                &client_version()?,
+                yes,
+                dry_run,
+            )?;
+            write_result(
+                output,
+                &result,
+                format_args!("{}: {}", result.action, result.platform_version),
+            )
+        }
+        Command::Update {
+            command: UpdateCommand::Recover { yes },
+        } => {
+            let config = DeploymentConfig::load(root)?;
+            let result = update::recover(&config, root, yes)?;
+            write_result(
+                output,
+                &result,
+                format_args!("Recovered {}", result.platform_version),
+            )
+        }
         Command::Update {
             command: UpdateCommand::Status,
         } => {

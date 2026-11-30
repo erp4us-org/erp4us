@@ -99,7 +99,7 @@ struct Image {
     digest: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ComponentVersion {
     component: String,
@@ -175,6 +175,19 @@ impl PlannedChange {
 }
 
 impl VerifiedManifest {
+    pub fn same_data_contracts(&self, other: &Self) -> bool {
+        let equal = |left: &[ComponentVersion], right: &[ComponentVersion]| {
+            left.len() == right.len() && left.iter().all(|version| right.contains(version))
+        };
+        equal(
+            &self.manifest.database_schemas,
+            &other.manifest.database_schemas,
+        ) && equal(
+            &self.manifest.protocol_versions,
+            &other.manifest.protocol_versions,
+        ) && self.manifest.demo_dataset_version == other.manifest.demo_dataset_version
+    }
+
     /// Validate release structure and require a signature from the independently pinned key.
     pub fn read(reader: impl Read, signature: &SignatureCheck) -> Result<Self, ReleaseError> {
         let bytes = read_manifest_bytes(reader)?;

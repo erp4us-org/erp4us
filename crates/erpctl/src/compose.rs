@@ -72,6 +72,8 @@ pub enum InstallError {
         "a restore may have partially modified this deployment; keep it stopped and use a fresh target"
     )]
     RestoreIncomplete,
+    #[error("an update may have changed the running service; use update recover before continuing")]
+    UpdateIncomplete,
     #[error("cannot access the deployment layout ({0})")]
     Io(io::ErrorKind),
     #[error("Compose operation failed: {0}")]
@@ -112,7 +114,7 @@ impl Control {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct InstallRecord {
     platform_version: semver::Version,
@@ -147,8 +149,10 @@ pub fn status(root: &Path) -> Result<InstallStatus, InstallError> {
             port: Some(record.port),
             ready: None,
         }),
-        (Some(intent), Some(record)) if intent == record => Ok(InstallStatus {
-            phase: if read_private(&root.join("restore.incomplete"))?.is_some() {
+        (Some(intent), Some(record)) if matches_bootstrap(&intent, &record) => Ok(InstallStatus {
+            phase: if read_private(&root.join("restore.incomplete"))?.is_some()
+                || update::pending(&root)?
+            {
                 "recovery_required"
             } else {
                 "installed"
@@ -183,6 +187,7 @@ pub fn install(
         master_data: plan.master_data.clone(),
         mongo: plan.mongo.clone(),
     };
+    ensure_operable(&root)?;
     check_intent(&root, &intent)?;
     for name in ["identity-policy.json", "issuer-jwks.json"] {
         check_identity(&root, name)?;
@@ -196,10 +201,12 @@ pub fn install(
     }
 
     let _lock = lock_operations(&root)?;
-    ensure_no_restore(&root)?;
+    ensure_operable(&root)?;
     check_intent(&root, &intent)?;
     let record = serde_json::to_vec(&intent).map_err(|_| InstallError::UnsafeInput)?;
-    put_fixed(&root, "install.intent", &record)?;
+    if read_record(&root.join("installed.release"))?.is_none() {
+        put_fixed(&root, "install.intent", &record)?;
+    }
     put_fixed(&root, "erpctl.compose.yaml", COMPOSE)?;
     put_fixed(&root, "erpctl.override.yaml", OVERRIDE)?;
     let scripts = checked_dir(&root, "infrastructure")?;
@@ -263,17 +270,8 @@ pub fn control(
     let _lock = lock_operations(&root)?;
     let record = installed_record(&root)?;
     if matches!(action, Control::Start | Control::Restart) {
-        ensure_no_restore(&root)?;
-        let infrastructure = require_dir(&root, "infrastructure")?;
-        let scripts = require_dir(&infrastructure, "compose")?;
-        for (name, contents) in SCRIPTS {
-            if read_fixed(&scripts.join(name), true)?.as_deref() != Some(contents) {
-                return Err(InstallError::UnsafeInput);
-            }
-        }
-        for name in ["identity-policy.json", "issuer-jwks.json"] {
-            check_identity(&root, name)?;
-        }
+        ensure_operable(&root)?;
+        check_bootstrap_files(&root)?;
     }
     let project = format!("erp4us-{}", config.deployment_id().simple());
     let runner = Project {
@@ -301,10 +299,44 @@ pub fn control(
 
 fn installed_record(root: &Path) -> Result<InstallRecord, InstallError> {
     let record = read_record(&root.join("installed.release"))?.ok_or(InstallError::NotInstalled)?;
-    if read_record(&root.join("install.intent"))?.as_ref() != Some(&record) {
+    if !read_record(&root.join("install.intent"))?
+        .is_some_and(|intent| matches_bootstrap(&intent, &record))
+    {
         return Err(InstallError::UnsafeInput);
     }
     Ok(record)
+}
+
+fn matches_bootstrap(intent: &InstallRecord, record: &InstallRecord) -> bool {
+    intent == record
+        || (record
+            .platform_version
+            .cmp_precedence(&intent.platform_version)
+            .is_gt()
+            && intent.port == record.port
+            && intent.mongo == record.mongo)
+}
+
+fn check_bootstrap_files(root: &Path) -> Result<(), InstallError> {
+    let infrastructure = require_dir(root, "infrastructure")?;
+    let scripts = require_dir(&infrastructure, "compose")?;
+    for (name, contents) in SCRIPTS {
+        if read_fixed(&scripts.join(name), true)?.as_deref() != Some(contents) {
+            return Err(InstallError::UnsafeInput);
+        }
+    }
+    for name in ["identity-policy.json", "issuer-jwks.json"] {
+        check_identity(root, name)?;
+    }
+    Ok(())
+}
+
+fn ensure_operable(root: &Path) -> Result<(), InstallError> {
+    ensure_no_restore(root)?;
+    if update::pending(root)? {
+        return Err(InstallError::UpdateIncomplete);
+    }
+    Ok(())
 }
 
 fn ensure_no_restore(root: &Path) -> Result<(), InstallError> {
@@ -433,12 +465,12 @@ fn read_record(path: &Path) -> Result<Option<InstallRecord>, InstallError> {
 }
 
 fn check_intent(root: &Path, expected: &InstallRecord) -> Result<(), InstallError> {
-    for name in ["install.intent", "installed.release"] {
-        if let Some(current) = read_record(&root.join(name))?
-            && current != *expected
-        {
-            return Err(InstallError::ReleaseConflict);
-        }
+    let current = match read_record(&root.join("installed.release"))? {
+        Some(_) => Some(installed_record(root)?),
+        None => read_record(&root.join("install.intent"))?,
+    };
+    if current.is_some_and(|current| current != *expected) {
+        return Err(InstallError::ReleaseConflict);
     }
     Ok(())
 }
