@@ -69,6 +69,15 @@ impl Warehouse {
 pub(super) async fn seed() -> io::Result<()> {
     let warehouse = Warehouse::load()?;
     let db = open().await?;
+    seed_warehouse(&db, warehouse)
+        .await
+        .map_err(|_| io::Error::other("Inventory preview seed unavailable"))
+}
+
+pub(super) async fn seed_warehouse(
+    db: &Database,
+    warehouse: Warehouse,
+) -> mongodb::error::Result<()> {
     // Only the explicitly seeded catalog/warehouse pairs are eligible. The
     // NovaMotion starts with no finished modules or subassemblies. A separate
     // stocked product exercises partial finished-goods allocation.
@@ -89,9 +98,7 @@ pub(super) async fn seed() -> io::Result<()> {
         ("NM-CABLE", None, 10),
         ("NM-PACK", None, 10),
     ] {
-        seed_balance(&db, warehouse.stock_key(sku, revision), opening)
-            .await
-            .map_err(|_| io::Error::other("Inventory preview seed unavailable"))?;
+        seed_balance(db, warehouse.stock_key(sku, revision), opening).await?;
     }
     Ok(())
 }

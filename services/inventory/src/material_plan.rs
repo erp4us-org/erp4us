@@ -322,6 +322,27 @@ struct PlanTransaction<'a> {
     actor: Uuid,
 }
 
+#[cfg(test)]
+pub(crate) async fn plan_for_execution_fixture(
+    db: &Database,
+    scope: Scope,
+    order: Uuid,
+    line: Uuid,
+    gross: GrossPlan,
+) -> Uuid {
+    let id = key(scope, order, line).unwrap();
+    let row = preview::reservations(db)
+        .find_one(doc! {"_id": &id})
+        .await
+        .unwrap()
+        .unwrap();
+    let demand = Demand::read(scope, order, line, &row).unwrap();
+    let tree = gross.checked(&demand.root, demand.pieces).unwrap();
+    let (plan, created) = persist(db, scope, id, &demand, &tree).await.unwrap();
+    assert!(created);
+    plan.id
+}
+
 async fn commit_plan(
     session: &mut ClientSession,
     ctx: &PlanTransaction<'_>,

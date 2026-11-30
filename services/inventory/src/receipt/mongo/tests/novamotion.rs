@@ -1,0 +1,409 @@
+//! Quantitative Inventory owner proof using the published synthetic receipts
+//! and the same opening stock and BOM as the browser scenario.
+
+use super::*;
+use crate::{
+    consumer::ConfirmedOrder, material_plan::plan_for_execution_fixture, preview,
+    production_wire::CompletionRecorded,
+};
+use std::collections::BTreeMap;
+
+const FRAME: &str = "NM-1100";
+const DRIVE: &str = "NM-1200";
+const MODULE: &str = "NM-1000";
+const PIECES: i32 = 10;
+
+fn gross_tree(seed: &Value, sku: &str, revision: &str, pieces: i32) -> Vec<Value> {
+    let recipe = seed["recipes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sku"] == sku && row["revision"] == revision)
+        .unwrap();
+    recipe["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| {
+            let sku = part["sku"].as_str().unwrap();
+            let total = pieces * i32::try_from(part["pieces"].as_i64().unwrap()).unwrap();
+            let children = part["revision"]
+                .as_str()
+                .map_or_else(Vec::new, |revision| gross_tree(seed, sku, revision, total));
+            json!({"sku": sku, "revision": part["revision"], "pieces": total.to_string(), "children": children})
+        })
+        .collect()
+}
+
+fn completion(template: &Value, plan: Uuid, sku: &str, tree: &[Value]) -> Vec<u8> {
+    let mut body = template.clone();
+    let id = Uuid::new_v4();
+    body["messageId"] = json!(id);
+    body["correlationId"] = json!(id);
+    body["payload"]["planId"] = json!(plan);
+    body["payload"]["runId"] = json!(Uuid::new_v4());
+    body["payload"]["completionId"] = json!(Uuid::new_v4());
+    body["payload"]["sku"] = json!(sku);
+    let mut inputs: Vec<_> = tree.iter().collect();
+    inputs.sort_by_key(|part| part["sku"].as_str().unwrap());
+    body["payload"]["inputs"] = json!(
+        inputs
+            .iter()
+            .map(|part| json!({
+                "sku": part["sku"], "revision": part["revision"], "pieces": part["pieces"],
+            }))
+            .collect::<Vec<_>>()
+    );
+    serde_json::to_vec(&body).unwrap()
+}
+
+struct Scenario<'a> {
+    store: &'a Store,
+    sales: SalesLine,
+    plan: Uuid,
+    warehouse: Warehouse,
+}
+
+impl Scenario<'_> {
+    async fn receive(&self, sku: &str, ordered: i32, lots: &[i32]) {
+        let purchase = PurchaseLine {
+            order: PURCHASE.order,
+            line: Uuid::new_v4(),
+        };
+        let destination = StockKey {
+            scope: self.sales.scope,
+            warehouse: self.warehouse.id,
+            item: Item {
+                sku: sku.into(),
+                revision: None,
+            },
+        };
+        let issued = IssuedLine {
+            scope: self.sales.scope,
+            actor: SCOPE.actor,
+            plan: self.plan,
+            purchase,
+            item: &destination.item,
+            unit: "EA",
+            ordered,
+        };
+        let mut previous = None;
+        for (number, &pieces) in lots.iter().enumerate() {
+            let selection = Selection::new(
+                erp4us_identity::Scope {
+                    tenant: self.sales.scope.tenant,
+                    organization: self.sales.scope.organization,
+                    actor: SCOPE.actor,
+                },
+                self.sales.order,
+                self.sales.line,
+                purchase,
+            )
+            .unwrap();
+            let request = Preparation::new(selection, previous, &pieces.to_string()).unwrap();
+            let Prepare::Created(intent) = self
+                .store
+                .prepare(request, &issued, &destination)
+                .await
+                .unwrap()
+            else {
+                panic!("new receipt for {sku}");
+            };
+            let command = intent.command;
+            let Post::Created(saved) = self
+                .store
+                .post(command, &issued, &destination, ActorKind::User)
+                .await
+                .unwrap()
+            else {
+                panic!("commit receipt for {sku}");
+            };
+            assert_eq!(
+                saved.effect.line_open,
+                ordered - lots[..=number].iter().sum::<i32>()
+            );
+            assert_eq!(
+                self.store
+                    .post(command, &issued, &destination, ActorKind::User)
+                    .await,
+                Ok(Post::Replay(saved))
+            );
+            previous = Some(command.receipt_id);
+        }
+    }
+
+    async fn missing(&self, sku: &str) -> BTreeMap<String, i32> {
+        let read = self
+            .store
+            .observe_before_production(
+                erp4us_identity::Scope {
+                    tenant: self.sales.scope.tenant,
+                    organization: self.sales.scope.organization,
+                    actor: SCOPE.actor,
+                },
+                self.sales.order,
+                self.sales.line,
+                &Item {
+                    sku: sku.into(),
+                    revision: Some("A".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.plan, self.plan);
+        assert_eq!(read.output_pieces, PIECES);
+        read.inputs
+            .into_iter()
+            .filter(|(_, evidence)| evidence.missing > 0)
+            .map(|(item, evidence)| (item.sku, evidence.missing))
+            .collect()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires INVENTORY_RECEIPT_TEST_MONGO_URI for a dedicated disposable replica set"]
+async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
+    use crate::receipt::mongo::production::{CONSUMPTIONS, POSTINGS, ResultOfPosting};
+
+    let (_, db, drop_database) = receipt_fixture().await;
+    let store = Store::open(&db).await.unwrap();
+    store.initialize_production_proof().await.unwrap();
+    let seed: Value = serde_json::from_str(include_str!(
+        "../../../../../manufacturing/src/novamotion.json"
+    ))
+    .unwrap();
+    let sale: Envelope<ConfirmedOrder> = serde_json::from_str(include_str!(
+        "../../../../../../contracts/examples/nats/sales-order-confirmed-v1.json"
+    ))
+    .unwrap();
+    sale.validate().unwrap();
+    assert_eq!(sale.payload.quantity(), Some(PIECES));
+    let warehouse = Warehouse {
+        tenant: sale.tenant_id.unwrap(),
+        organization: sale.organization_id.unwrap(),
+        id: WAREHOUSE,
+    };
+    let sales = SalesLine {
+        scope: Organization {
+            tenant: warehouse.tenant,
+            organization: warehouse.organization,
+        },
+        order: sale.payload.order_id,
+        line: sale.payload.line_id,
+    };
+    preview::seed_warehouse(&db, warehouse).await.unwrap();
+    preview::reserve_confirmed(&db, warehouse, &sale)
+        .await
+        .unwrap();
+    let root = gross_tree(&seed, MODULE, "A", PIECES);
+    let gross = serde_json::from_value(json!({
+        "sku": MODULE, "revision": "A", "pieces": PIECES.to_string(), "tree": &root,
+    }))
+    .unwrap();
+    let scope = erp4us_identity::Scope {
+        tenant: warehouse.tenant,
+        organization: warehouse.organization,
+        actor: SCOPE.actor,
+    };
+    let plan = plan_for_execution_fixture(&db, scope, sales.order, sales.line, gross).await;
+    let scenario = Scenario {
+        store: &store,
+        sales,
+        plan,
+        warehouse,
+    };
+    let plans = store.majority_read("material_plans");
+    let line_key = sales_key(sales);
+    let original = plans
+        .find_one(doc! {"_id": &line_key})
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot: Value = serde_json::from_str(include_str!(
+        "../../../../../../contracts/examples/nats/inventory-material-plan-netted-v1.json"
+    ))
+    .unwrap();
+    let published_shortages: BTreeMap<_, _> = snapshot["payload"]["buyRows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["sku"].as_str().unwrap(),
+                row["pieces"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let shortages: BTreeMap<_, _> = original
+        .get_document("plan")
+        .unwrap()
+        .get_array("materials")
+        .unwrap()
+        .iter()
+        .map(|row| row.as_document().unwrap())
+        .filter(|row| row.get_str("uncovered") != Ok("0"))
+        .map(|row| {
+            (
+                row.get_str("sku").unwrap(),
+                row.get_str("uncovered").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(shortages, published_shortages);
+
+    let template: Value = serde_json::from_str(include_str!(
+        "../../../../../../contracts/examples/nats/manufacturing-production-run-completion-recorded-v1.json"
+    )).unwrap();
+    let template = &template["envelope"];
+    let frame = completion(
+        template,
+        plan,
+        FRAME,
+        &gross_tree(&seed, FRAME, "A", PIECES),
+    );
+    let drive = completion(
+        template,
+        plan,
+        DRIVE,
+        &gross_tree(&seed, DRIVE, "A", PIECES),
+    );
+    let module = completion(template, plan, MODULE, &root);
+    let deliver =
+        |body: &[u8]| serde_json::from_slice::<Envelope<CompletionRecorded>>(body).unwrap();
+    // Keep the second plate delivery available on the same purchase line.
+    // Confirm drive supply first to prove that a different branch can post
+    // even while the frame has no complete hold.
+    scenario.receive("NM-MOTOR", 6, &[6]).await;
+    scenario.receive("NM-SPINDLE", 10, &[10]).await;
+    assert!(scenario.missing(DRIVE).await.is_empty());
+    assert_eq!(
+        scenario.missing(FRAME).await,
+        BTreeMap::from([("NM-ENDPLATE".into(), 12)])
+    );
+    assert!(matches!(
+        store.post_production_proof(deliver(&drive)).await,
+        Ok(ResultOfPosting::Created(_))
+    ));
+    assert_eq!(
+        store.post_production_proof(deliver(&frame)).await,
+        Err(Failure::Rejected(Reject::PlanIneligible))
+    );
+    scenario.receive("NM-ENDPLATE", 12, &[6, 6]).await;
+    assert!(scenario.missing(FRAME).await.is_empty());
+    assert!(matches!(
+        store.post_production_proof(deliver(&frame)).await,
+        Ok(ResultOfPosting::Created(_))
+    ));
+    assert_eq!(
+        scenario.missing(MODULE).await,
+        BTreeMap::from([("NM-RAIL".into(), 8), ("NM-SENSOR".into(), 10)])
+    );
+    scenario.receive("NM-RAIL", 8, &[3, 5]).await;
+    scenario.receive("NM-SENSOR", 10, &[10]).await;
+    assert!(scenario.missing(MODULE).await.is_empty());
+    let ResultOfPosting::Created(posting) =
+        store.post_production_proof(deliver(&module)).await.unwrap()
+    else {
+        panic!("one final posting")
+    };
+    assert_eq!(
+        store.post_production_proof(deliver(&module)).await,
+        Ok(ResultOfPosting::Replay(posting))
+    );
+
+    let balances = store.majority_read("balances");
+    let ledger = store.majority_read(LEDGER);
+    let scenario_stock = crate::netting::items(
+        &serde_json::from_value::<crate::netting::GrossPlan>(json!({
+            "sku": MODULE, "revision": "A", "pieces": PIECES.to_string(), "tree": root,
+        }))
+        .unwrap()
+        .checked(
+            &Item {
+                sku: MODULE.into(),
+                revision: Some("A".into()),
+            },
+            PIECES,
+        )
+        .unwrap(),
+    );
+    for item in scenario_stock.into_iter().chain([Item {
+        sku: MODULE.into(),
+        revision: Some("A".into()),
+    }]) {
+        let key = warehouse.stock_key(&item.sku, item.revision.as_deref());
+        let row = balances
+            .find_one(doc! {"_id": &key})
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if item.sku == MODULE { PIECES } else { 0 };
+        assert_eq!(row.get_i32("available"), Ok(0), "{}", item.sku);
+        assert_eq!(row.get_i32("onHand"), Ok(expected), "{}", item.sku);
+        let mut movements = ledger.find(doc! {"_id.stock": &key}).await.unwrap();
+        use futures_util::TryStreamExt;
+        let mut sum = 0;
+        while let Some(movement) = movements.try_next().await.unwrap() {
+            sum += movement.get_i32("quantity").unwrap();
+        }
+        assert_eq!(sum, expected, "ledger for {}", item.sku);
+    }
+    let reservation = store
+        .majority_read("reservations")
+        .find_one(doc! {"_id": &line_key})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            reservation.get_i32("reserved"),
+            reservation.get_i32("outstanding")
+        ),
+        (Ok(10), Ok(0))
+    );
+    assert_eq!(
+        store
+            .majority_read(LINES)
+            .count_documents(doc! {"allocation.open": 0})
+            .await
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        ledger
+            .count_documents(doc! {"_id.kind": "purchase-receipt"})
+            .await
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        ledger
+            .count_documents(doc! {"_id.kind": "production-posting"})
+            .await
+            .unwrap(),
+        15
+    );
+    assert_eq!(
+        store
+            .majority_read(POSTINGS)
+            .count_documents(doc! {"outbox.pending": true})
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        store
+            .majority_read(CONSUMPTIONS)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        plans.find_one(doc! {"_id": &line_key}).await.unwrap(),
+        Some(original)
+    );
+    if drop_database {
+        db.drop().await.unwrap();
+    }
+}

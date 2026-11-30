@@ -4,6 +4,7 @@ use erp4us_messaging::{Contract, Delivery, Envelope, stream};
 use mongodb::{Client, bson, bson::Bson, options::DatabaseOptions};
 use serde_json::{Value, json};
 
+mod novamotion;
 #[path = "../../../../../tests/integration/receipt_transport.rs"]
 mod transport;
 

@@ -17,6 +17,7 @@ def main():
         'mongo_observes_committed_held_inputs_for_the_frozen_run',
         'mongo_posts_leaf_production_once_and_recovers_the_original_result',
         'mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales',
+        'novamotion::mongo_reconciles_all_novamotion_materials_and_final_holds',
     ))
     cargo = ['cargo', 'test', '--locked', '-p', 'inventory']
     # Check the exact names before starting Docker: libtest succeeds if zero match.
