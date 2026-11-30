@@ -31,7 +31,7 @@ pub(in crate::receipt::mongo) async fn post_and_replay(
     reopened: &Store,
     allowed: Organization,
     final_event: &Envelope<CompletionRecorded>,
-) {
+) -> JetStream {
     let port = std::env::var("INVENTORY_PRODUCTION_TEST_NATS_PORT")
         .expect("disposable loopback JetStream port")
         .parse()
@@ -47,15 +47,20 @@ pub(in crate::receipt::mongo) async fn post_and_replay(
         0
     );
     let (stream_name, subject) = binding(allowed).unwrap();
+    use crate::dispatch::fact::StockPosted;
+    let dispatch_result = StockPosted::ROUTE
+        .subject(1, Scope::Tenant(allowed.tenant), 1)
+        .unwrap();
     let stream = jetstream
         .operations()
         .create_stream(stream::Config {
             name: stream_name.into(),
-            subjects: vec![subject.clone()],
+            subjects: vec![subject.clone(), dispatch_result],
             storage: stream::StorageType::Memory,
             max_messages: 8,
             max_message_size: 8192,
             max_age: Duration::from_secs(120),
+            duplicate_window: Duration::from_secs(120),
             ..Default::default()
         })
         .await
@@ -162,4 +167,5 @@ pub(in crate::receipt::mongo) async fn post_and_replay(
         replay.sequence
     );
     assert_eq!(quarantine.count_documents(doc! {}).await.unwrap(), 1);
+    replacement
 }

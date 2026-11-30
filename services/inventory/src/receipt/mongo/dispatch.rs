@@ -10,6 +10,8 @@ use erp4us_messaging::HeaderMap;
 
 pub(super) const DISPATCHES: &str = "dispatch_stock_postings";
 
+pub(super) mod outbox;
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Outcome {
     Posted(Document),
@@ -28,7 +30,7 @@ impl Store {
                 .build()
         });
         dispatches
-            .create_indexes(indexes)
+            .create_indexes(indexes.chain([outbox::pending_index()]))
             .write_concern(majority_write())
             .await
             .map_err(|_| Failure::Unavailable)?;

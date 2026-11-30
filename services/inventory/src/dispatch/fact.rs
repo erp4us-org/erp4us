@@ -1,7 +1,7 @@
 //! Test-only result construction. The caller saves the bytes atomically with
 //! the checked posting; nothing publishes them from this boundary.
 
-use super::{MAX_BODY_BYTES, Posting, ShipComplete};
+use super::{Command, MAX_BODY_BYTES, Posting, ShipComplete};
 use erp4us_messaging::{
     Actor, Contract, Delivery, Envelope, Error, Kind, Layer, Route, Scope, Version,
 };
@@ -19,7 +19,7 @@ pub(crate) struct Stamp {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct StockPosted {
+pub(crate) struct StockPosted {
     posting_id: Uuid,
     #[serde(flatten)]
     dispatch: ShipComplete,
@@ -57,7 +57,36 @@ fn invalid() -> Error {
 }
 
 pub(crate) fn encode(posting: &Posting<'_>, stamp: Stamp) -> Result<String, Error> {
-    let command = posting.command;
+    let version = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|_| Error::InvalidContract)?;
+    let result = event(posting.command, stamp, version)?;
+    let body = serde_json::to_string(&result).map_err(Error::Serialize)?;
+    if body.len() > MAX_BODY_BYTES {
+        return Err(invalid());
+    }
+    Ok(body)
+}
+
+pub(crate) fn recover(
+    command: &Command,
+    stamp: Stamp,
+    body: &str,
+) -> Result<Envelope<StockPosted>, Error> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(invalid());
+    }
+    let saved: Envelope<StockPosted> = serde_json::from_str(body).map_err(Error::Deserialize)?;
+    let expected = event(command, stamp, saved.service_version)?;
+    if serde_json::to_vec(&expected).map_err(Error::Serialize)? != body.as_bytes() {
+        return Err(invalid());
+    }
+    Ok(expected)
+}
+
+fn event(
+    command: &Command,
+    stamp: Stamp,
+    service_version: Version,
+) -> Result<Envelope<StockPosted>, Error> {
     let sales = command.sales;
     if [stamp.message, stamp.posting].contains(&command.message_id)
         || [stamp.posting, command.dispatch_id, command.confirmation].contains(&stamp.message)
@@ -73,8 +102,7 @@ pub(crate) fn encode(posting: &Posting<'_>, stamp: Stamp) -> Result<String, Erro
         message_type: StockPosted::ROUTE.subject(1, Scope::Tenant(sales.scope.tenant), 1)?,
         protocol_version: Version::new(1, 0, 0),
         schema_version: Version::new(1, 0, 0),
-        service_version: Version::parse(env!("CARGO_PKG_VERSION"))
-            .map_err(|_| Error::InvalidContract)?,
+        service_version,
         timestamp: clock.format(&Rfc3339).map_err(|_| invalid())?,
         source_service: "erp4us.inventory".into(),
         tenant_id: Some(sales.scope.tenant),
@@ -102,9 +130,5 @@ pub(crate) fn encode(posting: &Posting<'_>, stamp: Stamp) -> Result<String, Erro
         },
     };
     result.validate()?;
-    let body = serde_json::to_string(&result).map_err(Error::Serialize)?;
-    if body.len() > MAX_BODY_BYTES {
-        return Err(invalid());
-    }
-    Ok(body)
+    Ok(result)
 }

@@ -334,7 +334,7 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
     let reopened = Store::open(&test_database(&client, db.name()))
         .await
         .unwrap();
-    super::production::receive::tests::post_and_replay(
+    let jetstream = super::production::receive::tests::post_and_replay(
         &store,
         &reopened,
         sales.scope,
@@ -437,7 +437,7 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
             .unwrap(),
         2
     );
-    scenario.ship(&uri, db.name()).await;
+    scenario.ship(&uri, db.name(), &jetstream).await;
     assert_eq!(
         plans.find_one(doc! {"_id": &line_key}).await.unwrap(),
         Some(original)
@@ -448,7 +448,7 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
 }
 
 impl Scenario<'_> {
-    async fn ship(&self, uri: &str, database: &str) {
+    async fn ship(&self, uri: &str, database: &str, jetstream: &erp4us_messaging::JetStream) {
         use crate::{
             dispatch::Organization as DispatchScope,
             receipt::mongo::dispatch::{DISPATCHES, Outcome},
@@ -601,7 +601,7 @@ impl Scenario<'_> {
             reopened
                 .post_dispatch_delivery(scope, subject, &headers, &full)
                 .await,
-            Ok(Outcome::Replay(saved))
+            Ok(Outcome::Replay(saved.clone()))
         );
         assert_eq!(
             reopened
@@ -610,5 +610,93 @@ impl Scenario<'_> {
             Err(Failure::Rejected(Reject::IntentChanged))
         );
         assert_quantities(0).await;
+        self.prove_dispatch_delivery(&reopened, jetstream, &saved)
+            .await;
+    }
+
+    async fn prove_dispatch_delivery(
+        &self,
+        reopened: &Store,
+        jetstream: &erp4us_messaging::JetStream,
+        saved: &Document,
+    ) {
+        use crate::dispatch::fact::StockPosted;
+        use crate::receipt::mongo::dispatch::{
+            DISPATCHES,
+            outbox::{Failure, Published},
+        };
+        use erp4us_messaging::{Contract, Delivery};
+
+        let allowed = self.sales.scope;
+        let foreign = Organization {
+            organization: Uuid::new_v4(),
+            ..allowed
+        };
+        assert_eq!(
+            self.store.publish_dispatch_result(foreign, jetstream).await,
+            Ok(None)
+        );
+        let postings = self.store.majority_read(DISPATCHES);
+        let selector = doc! {"_id": sales_key(self.sales)};
+        let body = saved
+            .get_document("outbox")
+            .unwrap()
+            .get_str("envelope")
+            .unwrap();
+        postings
+            .update_one(selector.clone(), doc! {"$set": {"outbox.envelope": "{}"}})
+            .await
+            .unwrap();
+        assert_eq!(
+            self.store.publish_dispatch_result(allowed, jetstream).await,
+            Err(Failure::InvalidPosting)
+        );
+        postings
+            .update_one(selector.clone(), doc! {"$set": {"outbox.envelope": body}})
+            .await
+            .unwrap();
+        let pending = self
+            .store
+            .next_dispatch_result(allowed)
+            .await
+            .unwrap()
+            .unwrap();
+        // Simulate the process ending after publish, before it could mark delivery.
+        let first = jetstream.publish(&pending.event).await.unwrap();
+        assert_eq!(
+            postings.find_one(selector.clone()).await.unwrap().as_ref(),
+            Some(saved)
+        );
+        assert_eq!(
+            reopened.publish_dispatch_result(allowed, jetstream).await,
+            Ok(Some(Published {
+                sequence: first.sequence,
+                duplicate: true,
+                marked: true
+            }))
+        );
+        let Delivery::JetStream(name) = StockPosted::DELIVERY else {
+            panic!("Inventory dispatch results are durable")
+        };
+        let stream = jetstream.operations().get_stream(name).await.unwrap();
+        let wire = stream.get_raw_message(first.sequence).await.unwrap();
+        assert_eq!(wire.payload.as_ref(), body.as_bytes());
+        let mut expected = saved.clone();
+        let outbox = expected.get_document_mut("outbox").unwrap();
+        outbox.insert("pending", false);
+        let actual = postings.find_one(selector).await.unwrap().unwrap();
+        outbox.insert(
+            "publishedAt",
+            *actual
+                .get_document("outbox")
+                .unwrap()
+                .get_datetime("publishedAt")
+                .unwrap(),
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(
+            reopened.publish_dispatch_result(allowed, jetstream).await,
+            Ok(None)
+        );
     }
 }

@@ -110,30 +110,53 @@ pub(super) fn decode(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Command, Error> {
-    let invalid = || Error::InvalidEnvelope("Sales ship-complete dispatch command");
     if allowed.organization.is_nil()
         || body.len() > MAX_BODY_BYTES
         || ShipComplete::ROUTE.subject(1, Scope::Tenant(allowed.tenant), 1)? != subject
     {
-        return Err(invalid());
+        return Err(invalid_command());
     }
     let event = Envelope::<ShipComplete>::decode(subject, headers, body)?;
+    checked_command(allowed, event, body)
+}
+
+fn invalid_command() -> Error {
+    Error::InvalidEnvelope("Sales ship-complete dispatch command")
+}
+
+/// Recover the normalized command saved by the owner transaction. The broker
+/// header and publisher checks already happened on the delivery path.
+pub(super) fn recover_command(allowed: Organization, origin: &str) -> Result<Command, Error> {
+    if origin.len() > MAX_BODY_BYTES {
+        return Err(invalid_command());
+    }
+    let event: Envelope<ShipComplete> = serde_json::from_str(origin).map_err(Error::Deserialize)?;
+    event.validate()?;
+    checked_command(allowed, event, origin.as_bytes())
+}
+
+fn checked_command(
+    allowed: Organization,
+    event: Envelope<ShipComplete>,
+    body: &[u8],
+) -> Result<Command, Error> {
     let payload = event.payload;
-    if event.organization_id != Some(allowed.organization)
+    if event.tenant_id != Some(allowed.tenant)
+        || event.organization_id != Some(allowed.organization)
         || event.source_service != "erp4us.sales"
         || event.correlation_id != event.message_id
         || [payload.dispatch_id, payload.confirmation_event_id].contains(&event.message_id)
         || !OffsetDateTime::parse(&event.timestamp, &Rfc3339)
             .is_ok_and(|clock| clock.offset().is_utc())
     {
-        return Err(invalid());
+        return Err(invalid_command());
     }
     let origin: Value = serde_json::from_slice(body).map_err(Error::Deserialize)?;
-    let actor = event.actor.ok_or_else(invalid)?;
+    let actor = event.actor.ok_or_else(invalid_command)?;
     let actor_id = Uuid::try_parse(&actor.id)
         .ok()
         .filter(|id| !id.is_nil() && id.to_string() == actor.id)
-        .ok_or_else(invalid)?;
+        .ok_or_else(invalid_command)?;
     // Typed transport decoding normalizes UUIDs and optional fields. Check the
     // closed wire shapes and canonical spelling without retaining headers.
     if [
@@ -151,7 +174,7 @@ pub(super) fn decode(
         || origin["actor"] != serde_json::to_value(&actor).map_err(Error::Serialize)?
         || origin["payload"] != serde_json::to_value(&payload).map_err(Error::Serialize)?
     {
-        return Err(invalid());
+        return Err(invalid_command());
     }
 
     Ok(Command {
@@ -164,7 +187,7 @@ pub(super) fn decode(
         dispatch_id: payload.dispatch_id,
         confirmation: payload.confirmation_event_id,
         item: payload.item(),
-        pieces: payload.quantity().ok_or_else(invalid)?,
+        pieces: payload.quantity().ok_or_else(invalid_command)?,
         actor: Attribution {
             id: actor_id,
             kind: actor.kind,
