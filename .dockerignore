@@ -18,6 +18,10 @@
 !crates/erp4us-messaging/Cargo.toml
 !crates/erp4us-messaging/src/
 !crates/erp4us-messaging/src/**
+!crates/nkeys-compat/
+!crates/nkeys-compat/Cargo.toml
+!crates/nkeys-compat/src/
+!crates/nkeys-compat/src/lib.rs
 !services/
 !services/master-data/
 !services/master-data/Cargo.toml

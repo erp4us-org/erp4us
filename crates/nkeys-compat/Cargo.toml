@@ -1,0 +1,13 @@
+[package]
+name = "nkeys"
+version = "0.4.5"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+nkeys-upstream = { package = "nkeys", version = "=0.6.0" }
+
+[lints]
+workspace = true
