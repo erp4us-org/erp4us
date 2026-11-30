@@ -18,6 +18,8 @@ use crate::{
     release::{InstallPlan, pinned_reference},
 };
 
+pub mod backup;
+
 const LOCAL_HOST: &str = "unix:///var/run/docker.sock";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const COMPOSE: &[u8] = include_bytes!("../../../compose.yaml");
@@ -65,13 +67,17 @@ pub enum InstallError {
     ReleaseConflict,
     #[error("no completed installation exists for this deployment")]
     NotInstalled,
+    #[error(
+        "a restore may have partially modified this deployment; keep it stopped and use a fresh target"
+    )]
+    RestoreIncomplete,
     #[error("cannot access the deployment layout ({0})")]
     Io(io::ErrorKind),
-    #[error("Compose {0} failed; use the same release to retry; no data was removed")]
+    #[error("Compose operation failed: {0}")]
     Compose(&'static str),
-    #[error("Compose {0} timed out; inspect the local stack before retrying; no data was removed")]
+    #[error("Compose operation timed out: {0}")]
     Timeout(&'static str),
-    #[error("Master Data did not become ready; use the same release to retry; no data was removed")]
+    #[error("Master Data did not become ready on its configured loopback port")]
     Readiness,
 }
 
@@ -141,7 +147,11 @@ pub fn status(root: &Path) -> Result<InstallStatus, InstallError> {
             ready: None,
         }),
         (Some(intent), Some(record)) if intent == record => Ok(InstallStatus {
-            phase: "installed",
+            phase: if read_private(&root.join("restore.incomplete"))?.is_some() {
+                "recovery_required"
+            } else {
+                "installed"
+            },
             platform_version: Some(record.platform_version),
             port: Some(record.port),
             ready: Some(ready(record.port)),
@@ -185,6 +195,7 @@ pub fn install(
     }
 
     let _lock = lock_operations(&root)?;
+    ensure_no_restore(&root)?;
     check_intent(&root, &intent)?;
     let record = serde_json::to_vec(&intent).map_err(|_| InstallError::UnsafeInput)?;
     put_fixed(&root, "install.intent", &record)?;
@@ -249,11 +260,9 @@ pub fn control(
     }
     let root = DeploymentConfig::normalize_root(root).map_err(|_| InstallError::UnsafeInput)?;
     let _lock = lock_operations(&root)?;
-    let record = read_record(&root.join("installed.release"))?.ok_or(InstallError::NotInstalled)?;
-    if read_record(&root.join("install.intent"))?.as_ref() != Some(&record) {
-        return Err(InstallError::UnsafeInput);
-    }
+    let record = installed_record(&root)?;
     if matches!(action, Control::Start | Control::Restart) {
+        ensure_no_restore(&root)?;
         let infrastructure = require_dir(&root, "infrastructure")?;
         let scripts = require_dir(&infrastructure, "compose")?;
         for (name, contents) in SCRIPTS {
@@ -289,6 +298,21 @@ pub fn control(
     })
 }
 
+fn installed_record(root: &Path) -> Result<InstallRecord, InstallError> {
+    let record = read_record(&root.join("installed.release"))?.ok_or(InstallError::NotInstalled)?;
+    if read_record(&root.join("install.intent"))?.as_ref() != Some(&record) {
+        return Err(InstallError::UnsafeInput);
+    }
+    Ok(record)
+}
+
+fn ensure_no_restore(root: &Path) -> Result<(), InstallError> {
+    if read_private(&root.join("restore.incomplete"))?.is_some() {
+        return Err(InstallError::RestoreIncomplete);
+    }
+    Ok(())
+}
+
 struct Project<'a> {
     root: &'a Path,
     name: &'a str,
@@ -302,6 +326,26 @@ impl Project<'_> {
         args: &[&str],
         timeout: Duration,
     ) -> Result<(), InstallError> {
+        self.run_io(operation, args, timeout, Stdio::null(), Stdio::null())
+    }
+
+    fn run_io(
+        &self,
+        operation: &'static str,
+        args: &[&str],
+        timeout: Duration,
+        stdin: Stdio,
+        stdout: Stdio,
+    ) -> Result<(), InstallError> {
+        let command = self.command(args)?;
+        match run_command_with_io(command, timeout, stdin, stdout)? {
+            Some(true) => Ok(()),
+            Some(false) => Err(InstallError::Compose(operation)),
+            None => Err(InstallError::Timeout(operation)),
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Result<Command, InstallError> {
         let context = self.root.join("erpctl.compose.yaml");
         let overlay = self.root.join("erpctl.override.yaml");
         if read_private(&context)?.as_deref() != Some(COMPOSE)
@@ -336,11 +380,7 @@ impl Project<'_> {
             .env("ERP4US_MASTER_DATA_IMAGE", &self.record.master_data)
             .env("ERP4US_PORT", self.record.port.to_string())
             .args(args);
-        match run_command(command, timeout)? {
-            Some(true) => Ok(()),
-            Some(false) => Err(InstallError::Compose(operation)),
-            None => Err(InstallError::Timeout(operation)),
-        }
+        Ok(command)
     }
 }
 
@@ -584,15 +624,24 @@ fn local_docker() -> Command {
     command
 }
 
-fn run_command(mut command: Command, timeout: Duration) -> io::Result<Option<bool>> {
+fn run_command(command: Command, timeout: Duration) -> io::Result<Option<bool>> {
+    run_command_with_io(command, timeout, Stdio::null(), Stdio::null())
+}
+
+fn run_command_with_io(
+    mut command: Command,
+    timeout: Duration,
+    stdin: Stdio,
+    stdout: Stdio,
+) -> io::Result<Option<bool>> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(stdin)
+        .stdout(stdout)
         .stderr(Stdio::null())
         .spawn()?;
 

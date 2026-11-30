@@ -48,6 +48,17 @@ fn installer_rejects_demo_and_production_before_accessing_any_artifacts() {
             serde_json::from_slice::<Value>(&denied.stderr).unwrap()["code"],
             "invalid_install_target"
         );
+        for args in [
+            &["--output", "json", "backup", "create"][..],
+            &["--output", "json", "backup", "restore", "absent", "--yes"],
+        ] {
+            let denied = cli(args);
+            assert_eq!(denied.status.code(), Some(6));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&denied.stderr).unwrap()["code"],
+                "invalid_backup"
+            );
+        }
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     }
 }
@@ -160,6 +171,11 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     let held = fs::File::open(&lock).unwrap();
     held.lock().unwrap();
     assert_eq!(install(&[], false).status.code(), Some(8));
+    let denied = local(&["--output", "json", "backup", "create"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&denied.stderr).unwrap()["code"],
+        "operation_locked"
+    );
     drop(held);
     assert!(!docker_trace.exists());
 

@@ -1,6 +1,7 @@
 use std::{fs::File, io, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use erpctl::compose::backup::{self, BackupError};
 use erpctl::compose::{self, Control, InstallError, ProbeError};
 use erpctl::config::{ConfigError, DeploymentConfig, Profile};
 use erpctl::release::{
@@ -83,6 +84,28 @@ enum Command {
         #[command(subcommand)]
         command: UpdateCommand,
     },
+    /// Create, inspect, verify or restore a scoped development backup.
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCommand {
+    /// Quiesce Master Data, create a verified archive, and resume the service.
+    Create,
+    /// List complete backup bundles in the local deployment.
+    List,
+    /// Check a local bundle's archive size and SHA-256 without accessing Docker.
+    Verify { bundle: PathBuf },
+    /// Restore a verified backup into a separate empty development deployment.
+    Restore {
+        bundle: PathBuf,
+        /// Explicitly allow restoring into the selected empty target.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -145,8 +168,19 @@ enum CliError {
     Probe(#[from] ProbeError),
     #[error(transparent)]
     Install(#[from] InstallError),
+    #[error(transparent)]
+    Backup(BackupError),
     #[error("cannot write command output")]
     Output,
+}
+
+impl From<BackupError> for CliError {
+    fn from(error: BackupError) -> Self {
+        match error {
+            BackupError::Install(error) => Self::Install(error),
+            error => Self::Backup(error),
+        }
+    }
 }
 
 impl CliError {
@@ -182,11 +216,21 @@ impl CliError {
             Self::Install(InstallError::Locked) => ("operation_locked", 8),
             Self::Install(InstallError::ReleaseConflict) => ("install_conflict", 8),
             Self::Install(InstallError::NotInstalled) => ("not_installed", 7),
+            Self::Install(InstallError::RestoreIncomplete) => ("recovery_required", 8),
             Self::Install(InstallError::Io(_)) => ("install_io", 3),
             Self::Install(InstallError::UnsafeInput | InstallError::UnsupportedProfile) => {
                 ("invalid_install_target", 6)
             }
             Self::Install(_) => ("install_failed", 9),
+            Self::Backup(BackupError::Confirmation) => ("confirmation_required", 6),
+            Self::Backup(BackupError::Integrity) => ("backup_integrity", 4),
+            Self::Backup(BackupError::Io(_)) => ("backup_io", 3),
+            Self::Backup(BackupError::IncompatibleTarget | BackupError::TargetInspection(_)) => {
+                ("invalid_restore_target", 8)
+            }
+            Self::Backup(BackupError::RestoreFailed(_)) => ("recovery_required", 8),
+            Self::Backup(BackupError::NotReady | BackupError::Resume) => ("backup_failed", 9),
+            Self::Backup(_) => ("invalid_backup", 6),
             Self::Version | Self::Output => ("internal", 1),
         }
     }
@@ -312,10 +356,12 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                     "{} ({}): {}",
                     config.profile().as_str(),
                     config.channel().as_str(),
-                    match status.ready {
-                        Some(true) => "installed; loopback endpoint ready",
-                        Some(false) => "installed; loopback endpoint not ready",
-                        None => status.phase,
+                    match (status.phase, status.ready) {
+                        ("recovery_required", _) =>
+                            "recovery required; do not start this deployment",
+                        (_, Some(true)) => "installed; loopback endpoint ready",
+                        (_, Some(false)) => "installed; loopback endpoint not ready",
+                        _ => status.phase,
                     },
                 ),
             )
@@ -334,6 +380,47 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                 format_args!("Deployment {}", result.action),
             )
         }
+        Command::Backup { command } => match command {
+            BackupCommand::Create => {
+                let config = DeploymentConfig::load(root)?;
+                let result = backup::create(&config, root)?;
+                write_result(
+                    output,
+                    &result,
+                    format_args!("Backup created at {}", result.bundle.display()),
+                )
+            }
+            BackupCommand::List => {
+                let config = DeploymentConfig::load(root)?;
+                let entries = backup::list(&config, root)?;
+                let ids = entries
+                    .iter()
+                    .map(|entry| entry.id().to_string())
+                    .collect::<Vec<_>>();
+                write_result(
+                    output,
+                    &entries,
+                    format_args!("{} backups\n{}", entries.len(), ids.join("\n")),
+                )
+            }
+            BackupCommand::Verify { bundle } => {
+                let verified = backup::verify(&bundle)?;
+                write_result(
+                    output,
+                    &verified,
+                    format_args!("Backup {} verified", verified.id()),
+                )
+            }
+            BackupCommand::Restore { bundle, yes } => {
+                let config = DeploymentConfig::load(root)?;
+                let restored = backup::restore(&config, root, &bundle, yes)?;
+                write_result(
+                    output,
+                    &restored,
+                    format_args!("Backup {} restored", restored.id()),
+                )
+            }
+        },
         Command::Update {
             command:
                 UpdateCommand::Plan {

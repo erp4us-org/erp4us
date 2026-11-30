@@ -1,6 +1,7 @@
-"""Rehearse the signed erpctl installation of a synthetic development stack."""
+"""Rehearse signed erpctl installation and recovery of a synthetic development stack."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -27,6 +28,20 @@ def docker(*args):
     return command("docker", "--host", "unix:///var/run/docker.sock", *args)
 
 
+def assert_cli_error(args, code):
+    result = subprocess.run(args, capture_output=True, check=False)
+    assert result.returncode != 0 and not result.stdout, result
+    assert json.loads(result.stderr)["code"] == code, result.stderr
+
+
+def remove_deployment(root, project):
+    if (root / "erpctl.env").is_file() and (root / "erpctl.compose.yaml").is_file():
+        docker(
+            "compose", "--project-directory", root, "--project-name", project,
+            "--env-file", root / "erpctl.env", "--file", root / "erpctl.compose.yaml",
+            "down", "--volumes",
+        )
+
 
 def available_port():
     with socket.socket() as server:
@@ -42,6 +57,78 @@ def identity_fixture(root):
         check=True,
     )
     return command("python3", fixture, "token", cwd=root)
+
+
+@contextmanager
+def restore_target(cli, target, release_args):
+    local = (cli, "--root", target, "--output", "json")
+    identity = json.loads(command(*local, "init", "--profile", "development"))
+    project = "erp4us-" + identity["deployment_id"].replace("-", "")
+    bearer = identity_fixture(target)
+    port = available_port()
+    try:
+        command(*local, "install", *release_args, "--port", port)
+        yield local, port, bearer
+    finally:
+        remove_deployment(target, project)
+
+
+def create_backup(cli, source):
+    backup = (cli, "--root", source, "--output", "json", "backup")
+    assert json.loads(command(*backup, "list")) == []
+    created = json.loads(command(*backup, "create"))
+    bundle = Path(created["bundle"])
+    assert json.loads(command(*backup, "list")) == [created["metadata"]]
+    assert json.loads(command(*backup, "verify", bundle)) == created["metadata"]
+    assert_cli_error((*backup, "restore", bundle), "confirmation_required")
+    assert_cli_error((*backup, "restore", bundle, "--yes"), "invalid_restore_target")
+    return bundle, created["metadata"]
+
+
+def rehearse_restore(cli, work, release_args, bundle, metadata, location, headers, article):
+    verify = (cli, "--output", "json", "backup", "verify")
+    corrupted = work / "corrupted" / bundle.name
+    corrupted.parent.mkdir()
+    shutil.copytree(bundle, corrupted)
+    with (corrupted / "master-data.archive").open("r+b") as archive:
+        original = archive.read(1)
+        archive.seek(0)
+        archive.write(bytes([original[0] ^ 1]))
+    assert_cli_error((*verify, corrupted), "backup_integrity")
+
+    with restore_target(cli, work / "restore-target", release_args) as (local, port, bearer):
+        lookup = urllib.request.Request(
+            f"http://127.0.0.1:{port}{location}",
+            headers={**headers, "Authorization": "Bearer " + bearer},
+        )
+        try:
+            urllib.request.urlopen(lookup, timeout=5).close()
+            raise AssertionError("restore target already contained the source Article")
+        except urllib.error.HTTPError as error:
+            assert error.code == 404
+            error.close()
+        restore = (*local, "backup", "restore", bundle, "--yes")
+        assert json.loads(command(*restore)) == metadata
+        with urllib.request.urlopen(lookup, timeout=5) as response:
+            assert json.load(response) == article
+        assert_cli_error(restore, "invalid_restore_target")
+        with urllib.request.urlopen(lookup, timeout=5) as response:
+            assert json.load(response) == article
+        print("Verified backup, rejected tampering, restored scoped Article into an empty peer and refused overwrite")
+
+    # A matching checksum cannot prove that the bytes are a valid MongoDB archive.
+    bad_metadata = {**metadata, "archive_sha256": hashlib.sha256(
+        (corrupted / "master-data.archive").read_bytes()
+    ).hexdigest()}
+    (corrupted / "metadata.json").write_text(json.dumps(bad_metadata))
+    assert json.loads(command(*verify, corrupted)) == bad_metadata
+    with restore_target(cli, work / "failed-target", release_args) as (local, _, _):
+        assert_cli_error((*local, "backup", "restore", corrupted, "--yes"), "recovery_required")
+        status = json.loads(command(*local, "status"))["install"]
+        assert status["phase"] == "recovery_required" and status["ready"] is False
+        assert_cli_error((*local, "start"), "recovery_required")
+        assert_cli_error((*local, "restart"), "recovery_required")
+    print("A failed restore left only its own target stopped and marked for recovery")
 
 
 def registry_ready(address):
@@ -66,6 +153,7 @@ def rehearse(cli, master_data):
         bearer = identity_fixture(root)
         registry = docker("run", "--detach", "--rm", "-p", "127.0.0.1::5000", REGISTRY)
         staged_image = None
+        source_removed = False
         try:
             address = docker("port", registry, "5000/tcp")
             registry_ready(address)
@@ -109,11 +197,11 @@ def rehearse(cli, master_data):
                 "-in", work / "message", "-out", work / "release.sig",
             )
             port = available_port()
-            install = (
-                cli, "--root", root, "install", "--output", "json",
+            release_args = (
                 "--manifest", work / "release.json", "--signature", work / "release.sig",
-                "--public-key", (work / "public.der").read_bytes()[-32:].hex(), "--port", port,
+                "--public-key", (work / "public.der").read_bytes()[-32:].hex(),
             )
+            install = (cli, "--root", root, "install", "--output", "json", *release_args, "--port", port)
             planned = json.loads(command(*install, "--dry-run"))
             assert planned["deployment"]["action"] == "would_install"
             assert not (root / "install.intent").exists()
@@ -159,14 +247,18 @@ def rehearse(cli, master_data):
             with urllib.request.urlopen(lookup, timeout=5) as response:
                 assert json.load(response) == article
             print("Signed install, stop, start and restart preserved a scoped synthetic Article")
+            bundle, metadata = create_backup(cli, root)
+            with urllib.request.urlopen(lookup, timeout=5) as response:
+                assert json.load(response) == article
+            # The disposable source is no longer needed. Rehearse on separate roots and
+            # volumes without requiring multiple MongoDB replica sets to run concurrently.
+            remove_deployment(root, project)
+            source_removed = True
+            rehearse_restore(cli, work, release_args, bundle, metadata, location, headers, article)
         finally:
             try:
-                if (root / "erpctl.env").is_file() and (root / "erpctl.compose.yaml").is_file():
-                    docker(
-                        "compose", "--project-directory", root, "--project-name", project,
-                        "--env-file", root / "erpctl.env", "--file", root / "erpctl.compose.yaml",
-                        "down", "--volumes",
-                    )
+                if not source_removed:
+                    remove_deployment(root, project)
                 if staged_image:
                     docker("image", "rm", staged_image)
             finally:

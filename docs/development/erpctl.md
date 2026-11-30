@@ -38,6 +38,21 @@ Maintainers can rehearse the path against a disposable Docker host: after buildi
 
 After installation, `erpctl stop`, `erpctl start`, and `erpctl restart` use the same local lock and recorded Compose project. They neither pull images nor create or delete containers and volumes. `start` and `restart` wait for the service to become ready. If a container has been removed out of band, repair with the original signed `install` inputs rather than assuming `start` recreates it.
 
+## Back up and restore Master Data
+
+```sh
+erpctl --root "$SOURCE_ROOT" backup create --output json
+erpctl --root "$SOURCE_ROOT" backup list
+erpctl backup verify "$BUNDLE"
+erpctl --root "$TARGET_ROOT" backup restore "$BUNDLE" --yes
+```
+
+Set `BUNDLE` to the absolute bundle path reported by `backup create`. Backups cover **only** the `master_data` MongoDB database in the development profile. `create` holds the deployment lock, stops the sole Master Data writer, archives the database, and resumes the service. Run it on a ready stack and allow for service downtime and local disk usage. If the process or host is interrupted before resumption, check `status` and use `start` to resume the source; staging directories are not listed as backups.
+
+Bundle metadata records the exact signed manifest hash, originating deployment, archive size, and SHA-256. `verify` checks byte integrity offline, not authenticity, business correctness, or recoverability; use only operator-trusted bundles. Treat the archive as sensitive, keep its files and directory private and owner-controlled, and manage off-host copies, available disk space and retention separately. The local bundle is not encrypted.
+
+Install the exact same signed release under a different development root before restoring. An empty target may contain indexes but must contain no documents. `restore` requires `--yes`, refuses the originating deployment and mismatched releases, and never drops collections or overwrites an existing deployment. If a restore can have applied only partially, `status` reports `recovery_required` and `erpctl` refuses to start, restart or reinstall it. Keep the affected deployment stopped, retain it for operator investigation, and repeat the restore against a fresh target. Do not remove the marker to bypass this safeguard. This is not a production backup, an in-place rollback, or a full-platform recovery procedure.
+
 ## Plan an update
 
 ```sh
