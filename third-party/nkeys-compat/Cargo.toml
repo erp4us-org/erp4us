@@ -9,5 +9,6 @@ publish = false
 [dependencies]
 nkeys-upstream = { package = "nkeys", version = "=0.6.0" }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"

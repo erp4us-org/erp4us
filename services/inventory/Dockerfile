@@ -2,6 +2,7 @@ FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
+COPY third-party/nkeys-compat/ third-party/nkeys-compat/
 COPY services/ services/
 RUN cargo build --locked --release -p inventory
 

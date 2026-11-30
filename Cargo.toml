@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/erp4us-messaging", "crates/erpctl", "crates/nkeys-compat", "services/master-data", "services/article-delivery", "services/inventory", "services/procurement"]
+members = ["crates/erp4us-messaging", "crates/erpctl", "services/master-data", "services/article-delivery", "services/inventory", "services/procurement"]
+exclude = ["third-party/nkeys-compat"]
 resolver = "3"
 
 [workspace.package]
@@ -18,5 +19,6 @@ unsafe_code = "deny"
 unused_must_use = "deny"
 
 [patch.crates-io]
-# Remove when async-nats supports the patched upstream nkeys directly.
-nkeys = { path = "crates/nkeys-compat" }
+# Keep the adapter outside the workspace so Cargo Chef preserves its patch version.
+# Remove it when async-nats supports the patched upstream nkeys directly.
+nkeys = { path = "third-party/nkeys-compat" }
