@@ -19,6 +19,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod readiness;
+
 const RECEIPTS: &str = "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts";
 const INTENT: &str = "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/intent";
 const READ_PERMISSION: &str = "inventory.purchase-receipt.read";
@@ -74,11 +77,11 @@ impl ReceiptPath {
     }
 }
 
-fn id(value: &str) -> Result<Uuid, Rejection> {
+fn id(value: &str) -> Result<Uuid, StatusCode> {
     Uuid::try_parse(value)
         .ok()
         .filter(|parsed| !parsed.is_nil() && parsed.to_string() == value)
-        .ok_or(Rejection::Status(StatusCode::BAD_REQUEST))
+        .ok_or(StatusCode::BAD_REQUEST)
 }
 
 #[derive(Deserialize)]

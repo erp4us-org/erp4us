@@ -18,14 +18,15 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Observation {
-    pub(super) plan: Uuid,
-    pub(super) output_pieces: i32,
-    pub(super) inputs: BTreeMap<Item, InputEvidence>,
+pub(in crate::receipt) struct Observation {
+    pub(in crate::receipt) plan: Uuid,
+    pub(in crate::receipt) output_pieces: i32,
+    pub(in crate::receipt) inputs: BTreeMap<Item, InputEvidence>,
 }
 
 fn reject(error: Unavailable) -> Reject {
     match error {
+        Unavailable::MakeRowNotFound => Reject::NotFound,
         Unavailable::Ineligible => Reject::PlanIneligible,
         Unavailable::InvalidEvidence => Reject::InvalidState,
     }
@@ -33,7 +34,7 @@ fn reject(error: Unavailable) -> Reject {
 
 impl Store {
     /// `scope` is the already verified actor/scope, not selectors from a body.
-    pub(super) async fn observe_before_production(
+    pub(in crate::receipt) async fn observe_before_production(
         &self,
         scope: Scope,
         order: Uuid,

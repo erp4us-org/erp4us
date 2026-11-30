@@ -49,6 +49,8 @@ mod records;
 mod tests;
 
 pub(super) use fact::ActorKind;
+#[cfg(test)]
+pub(super) use readiness::Observation;
 use records::{
     SCHEMA, purchase_key, receipt_key, receipt_ref, row_key, sales_key, selection_key, stock_key,
 };
@@ -212,13 +214,17 @@ impl Store {
                 .write_concern(majority_write())
                 .await
                 .map_err(|_| Failure::Unavailable)?;
-            Ok(Self {
-                db: db.clone(),
-                posting_slots: Arc::new(Semaphore::new(MAX_POSTS)),
-            })
+            Ok(Self::from_database(db))
         })
         .await
         .map_err(|_| Failure::Unavailable)?
+    }
+
+    pub(super) fn from_database(db: &Database) -> Self {
+        Self {
+            db: db.clone(),
+            posting_slots: Arc::new(Semaphore::new(MAX_POSTS)),
+        }
     }
 
     fn majority_read(&self, name: &str) -> Collection<Document> {

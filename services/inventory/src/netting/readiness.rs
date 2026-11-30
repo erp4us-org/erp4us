@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unavailable {
+    MakeRowNotFound,
     Ineligible,
     InvalidEvidence,
 }
@@ -99,10 +100,12 @@ pub(crate) fn select(
     original_make: &BTreeMap<Item, i32>,
     output: &Item,
 ) -> Result<Requirements, Unavailable> {
-    let pieces = *original_make.get(output).ok_or(Unavailable::Ineligible)?;
     if !original_make.contains_key(root) {
         return Err(Unavailable::InvalidEvidence);
     }
+    let pieces = *original_make
+        .get(output)
+        .ok_or(Unavailable::MakeRowNotFound)?;
 
     fn index<'a>(
         tree: &'a [Node],
@@ -281,7 +284,7 @@ fn refuses_unallocated_shared_demand_and_absent_or_inconsistent_make_rows() {
     let only_root = BTreeMap::from([(root.clone(), 10)]);
     assert_eq!(
         select(&root, &tree, &only_root, &frame),
-        Err(Unavailable::Ineligible)
+        Err(Unavailable::MakeRowNotFound)
     );
     let invalid = BTreeMap::from([(root.clone(), 10), (frame, 0)]);
     assert_eq!(
