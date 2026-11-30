@@ -200,6 +200,26 @@ jobs:
       - run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d
       - run: python3 tests/integration/delivery.py
       - run: python3 tests/integration/config.py
+      - name: Verify NATS credentials-file authentication over TLS
+        if: runner.arch == 'X64'
+        run: |
+          work=$(mktemp -d)
+          container=
+          cleanup() {
+            if [ -n "$container" ]; then
+              docker rm "$container" >/dev/null
+            fi
+            rm -f "$work/nsc.zip" "$work/nsc" "$work/article-delivery"
+            rmdir "$work"
+          }
+          trap cleanup EXIT
+          container=$(docker create erp4us-ci-article-delivery:latest)
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://github.com/nats-io/nsc/releases/download/v2.15.1/nsc-linux-amd64.zip -o "$work/nsc.zip"
+          printf '%s  %s\n' d0a69120fd81ed3b5ccff8285f866b16a807eaedd50f4d75a2c9300539aecab1 "$work/nsc.zip" | sha256sum --check
+          unzip -q "$work/nsc.zip" nsc -d "$work"
+          docker cp "$container:/usr/local/bin/article-delivery" "$work/article-delivery"
+          sh tests/integration/nats_credentials.sh "$work/nsc" "$work/article-delivery"
       - name: Rehearse signed erpctl installation and recovery of Master Data
         if: github.event_name == 'workflow_dispatch' && runner.arch == 'X64'
         run: |
