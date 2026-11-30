@@ -2,6 +2,12 @@
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
+!compose.yaml
+!infrastructure/
+!infrastructure/compose/
+!infrastructure/compose/start-mongo.sh
+!infrastructure/compose/init-master-data.sh
+!infrastructure/compose/init-replica-set.sh
 !crates/
 !crates/erpctl/
 !crates/erpctl/Cargo.toml

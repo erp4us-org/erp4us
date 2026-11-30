@@ -189,7 +189,7 @@ impl DeploymentConfig {
         }
     }
 
-    fn normalize_root(root: &Path) -> Result<PathBuf, ConfigError> {
+    pub(crate) fn normalize_root(root: &Path) -> Result<PathBuf, ConfigError> {
         let root = absolute(root)?;
         if root.file_name().is_none() || root.components().any(|part| part == Component::ParentDir)
         {
@@ -282,7 +282,7 @@ fn create_root(_root: &Path, _parent: &Path) -> Result<(), ConfigError> {
     Err(ConfigError::Io(io::ErrorKind::Unsupported))
 }
 
-fn private(metadata: &Metadata) -> bool {
+pub(crate) fn private(metadata: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

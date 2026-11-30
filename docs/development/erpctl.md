@@ -1,6 +1,6 @@
 # erpctl operator CLI
 
-The current build can initialize and inspect local deployment metadata, [validate release manifests](../specifications/platform-release-manifest.md) and plan a signed upgrade. It does not install services, change the selected release, or reset data.
+The current build can initialize and inspect local deployment metadata, [validate release manifests](../specifications/platform-release-manifest.md), install the loopback-only Master Data development stack and plan a signed upgrade. It does not install the complete business platform, apply upgrades, or reset data.
 
 ## Prepare a deployment on Linux
 
@@ -20,6 +20,21 @@ By default, the directory is `/var/lib/erp4us` and the profile is `production`. 
 All commands are non-interactive. JSON results go to stdout; execution errors with a stable `code` and a human-readable `message` go to stderr. Configuration commands add exit `7` for an uninitialized deployment and `8` for conflicting initialization. Exit `6` denotes malformed or unsafe configuration; exit `3` denotes file I/O failure.
 
 `doctor` validates the configuration, probes the Compose plugin and checks access to the local Docker socket at `/var/run/docker.sock`. It ignores a selected remote Docker context, uses bounded probes and does not print Docker output. A Docker check failure exits `9`. A successful result establishes host access only, not installation or application readiness.
+
+## Install the development stack
+
+Initialize an operator-controlled root with `--profile development`. Provide the existing Master Data OIDC policy and public JWKS as `.dev-auth/identity-policy.json` and `.dev-auth/issuer-jwks.json` under that root. The directory must be private; files must be owned by the operator, readable by the service container, and not writable by other users. Only use synthetic credentials and records. Development identity fixtures are never appropriate for production or public demos.
+
+```sh
+erpctl --root "$HOME/erp4us-dev" install --manifest release.json --signature release.sig \
+  --public-key "$TRUSTED_RELEASE_PUBLIC_KEY" --port 8080 --dry-run --output json
+```
+
+The manifest must name exactly `mongo` and `master-data` with immutable digests. Remove `--dry-run` to fetch these images and run the fixed Compose model (no host builds). The installer generates local database credentials in private files, uses a project ID derived from the deployment UUID, and reports success only after the loopback Master Data readiness endpoint responds. It refuses the `demo` and `production` profiles. This path does not install NATS, Keycloak, UI, inventory or procurement, and there is no public demo or supported production release.
+
+An exclusive host lock protects the install. If a pull, start or readiness check fails, the same signed manifest and port can be retried; the intent prevents silently replacing the initial version or changing ports. `erpctl status --output json` distinguishes `not_installed`, `install_incomplete` and `installed`; it also probes current loopback readiness after a completed install. Exit `8` reports a lock or release conflict; `9` reports an orchestration/readiness failure. The installer does not remove any data on failure. Automatic recovery, safe upgrades and uninstall are separate work.
+
+Maintainers can rehearse the path against a disposable Docker host: after building `erpctl` and a synthetic Master Data image, run `python3 tests/integration/erpctl_install.py --erpctl target/release/erpctl --master-data-image <local-image>`. The rehearsal uses a loopback registry and an ephemeral signer; it does not publish an artifact.
 
 ## Plan an update
 

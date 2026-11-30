@@ -10,7 +10,7 @@ The manifest is a UTF-8 JSON object, at most 1 MiB. All fields are required; unk
 | `platform_version` | Exact SemVer release identifier, without build metadata. Stable requires a normal version; preview and nightly require a pre-release version. |
 | `channel` | `nightly` (tested development), `preview` (test installations), or `stable` (approved production). Channel selection and acceptance are separate from discovery. |
 | `git_commit`, `created_at` | Full 40-digit lowercase hexadecimal commit ID and UTC RFC 3339 creation instant. |
-| `images` | Nonempty list with unique `service`, SemVer `service_version`, lowercase fully qualified `repository` (DNS registry with no port, tags or digest in the path) and a `sha256:` digest with 64 lowercase hexadecimal digits. The runtime reference is `repository@digest`. |
+| `images` | Nonempty list with unique `service`, SemVer `service_version`, lowercase fully qualified `repository` (registry hostname or IPv4, optional port, no tags or digest in the path) and a `sha256:` digest with 64 lowercase hexadecimal digits. The runtime reference is `repository@digest`. |
 | `database_schemas`, `protocol_versions` | Nonempty lists of `component` and exact SemVer `version`; names must be unique within each list. Versions describe independent owner contracts. |
 | `demo_dataset_version` | Exact SemVer for the compatible seed bundle, or `null` when the release supplies none. |
 | `min_erpctl_version`, `compatible_architectures` | Minimum SemVer client version and a nonempty list of unique architectures (`amd64`, `arm64`). The publisher needs to prove component coverage for the declared architectures. |

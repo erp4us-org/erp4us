@@ -42,6 +42,8 @@ pub enum ReleaseError {
     UnsupportedUpgrade,
     #[error("the release does not declare support for this host architecture")]
     UnsupportedArchitecture,
+    #[error("this provider requires exactly the mongo and master-data release images")]
+    UnsupportedImageSet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
@@ -119,7 +121,18 @@ pub enum Migration {
     OfflineBackupRequired,
 }
 
-pub struct VerifiedManifest(Manifest);
+pub struct VerifiedManifest {
+    manifest: Manifest,
+    digest: String,
+}
+
+#[derive(Serialize)]
+pub struct InstallPlan {
+    pub platform_version: Version,
+    pub manifest_sha256: String,
+    pub master_data: String,
+    pub mongo: String,
+}
 
 #[derive(Serialize)]
 pub struct UpdatePlan<'a> {
@@ -164,7 +177,55 @@ impl PlannedChange {
 impl VerifiedManifest {
     /// Validate release structure and require a signature from the independently pinned key.
     pub fn read(reader: impl Read, signature: &SignatureCheck) -> Result<Self, ReleaseError> {
-        Manifest::read(reader, None, Some(signature)).map(Self)
+        let bytes = read_manifest_bytes(reader)?;
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let manifest = Manifest::read(bytes.as_slice(), None, Some(signature))?;
+        Ok(Self { manifest, digest })
+    }
+
+    pub fn plan_install(
+        &self,
+        channel: Channel,
+        client_version: &Version,
+        architecture: Architecture,
+    ) -> Result<InstallPlan, ReleaseError> {
+        let manifest = &self.manifest;
+        self.check_target(channel, client_version, architecture)?;
+        if manifest.images.len() != 2 {
+            return Err(ReleaseError::UnsupportedImageSet);
+        }
+        let reference = |service| {
+            manifest
+                .images
+                .iter()
+                .find(|image| image.service == service)
+                .map(|image| format!("{}@{}", image.repository, image.digest))
+                .ok_or(ReleaseError::UnsupportedImageSet)
+        };
+        Ok(InstallPlan {
+            platform_version: manifest.platform_version.clone(),
+            manifest_sha256: self.digest.clone(),
+            master_data: reference("master-data")?,
+            mongo: reference("mongo")?,
+        })
+    }
+
+    fn check_target(
+        &self,
+        channel: Channel,
+        client_version: &Version,
+        architecture: Architecture,
+    ) -> Result<(), ReleaseError> {
+        self.manifest
+            .check_selection(Some(channel), client_version, None)?;
+        if !self
+            .manifest
+            .compatible_architectures
+            .contains(&architecture)
+        {
+            return Err(ReleaseError::UnsupportedArchitecture);
+        }
+        Ok(())
     }
 
     pub fn plan_update<'a>(
@@ -174,11 +235,8 @@ impl VerifiedManifest {
         from: &'a Version,
         architecture: Architecture,
     ) -> Result<UpdatePlan<'a>, ReleaseError> {
-        let manifest = &self.0;
-        manifest.check_selection(Some(channel), client_version, None)?;
-        if !manifest.compatible_architectures.contains(&architecture) {
-            return Err(ReleaseError::UnsupportedArchitecture);
-        }
+        let manifest = &self.manifest;
+        self.check_target(channel, client_version, architecture)?;
         let change = if manifest.platform_version == *from {
             PlannedChange::SameVersion
         } else {
@@ -247,14 +305,7 @@ impl Manifest {
         expected_sha256: Option<&str>,
         signature: Option<&SignatureCheck>,
     ) -> Result<Self, ReleaseError> {
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| ReleaseError::Read(error.kind()))?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(ReleaseError::TooLarge);
-        }
+        let bytes = read_manifest_bytes(reader)?;
         if expected_sha256.is_some() || signature.is_some() {
             let digest = Sha256::digest(&bytes);
             if let Some(expected) = expected_sha256 {
@@ -391,6 +442,18 @@ impl Channel {
     }
 }
 
+fn read_manifest_bytes(reader: impl Read) -> Result<Vec<u8>, ReleaseError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ReleaseError::Read(error.kind()))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(ReleaseError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 fn lower_hex(value: &str, width: usize) -> bool {
     value.len() == width
         && value
@@ -413,9 +476,20 @@ fn valid_repository(value: &str) -> bool {
     let Some((registry, path)) = value.split_once('/') else {
         return false;
     };
+    let host = match registry.split_once(':') {
+        Some((host, port))
+            if !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|value| value != 0) =>
+        {
+            host
+        }
+        Some(_) => return false,
+        None => registry,
+    };
     value.len() <= 255
-        && registry.contains('.')
-        && registry.split('.').all(identifier)
+        && host.contains('.')
+        && host.split('.').all(identifier)
         && path
             .split('/')
             .all(|segment| segment.split(['.', '-', '_']).all(alphanumeric))

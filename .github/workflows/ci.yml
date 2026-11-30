@@ -200,6 +200,12 @@ jobs:
       - run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d
       - run: python3 tests/integration/delivery.py
       - run: python3 tests/integration/config.py
+      - name: Rehearse signed erpctl installation of Master Data
+        if: github.event_name == 'workflow_dispatch' && runner.arch == 'X64'
+        run: |
+          cargo build --locked --release -p erpctl --bin erpctl
+          python3 tests/integration/erpctl_install.py --erpctl target/release/erpctl \
+            --master-data-image erp4us-ci-master-data:latest
       - name: Scan built service images
         run: |
           sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
