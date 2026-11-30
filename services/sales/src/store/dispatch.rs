@@ -224,3 +224,4 @@ impl Request {
 }
 
 mod tests;
+mod wire;

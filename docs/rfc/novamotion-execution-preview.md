@@ -87,6 +87,8 @@ The [proposed dispatch contracts](../../contracts/dispatch-preview-v1.md) specif
 
 The [Sales decision proof](../../services/sales/src/store/dispatch/tests.rs) requires persisted ship-complete evidence for the exact scoped confirmed line and verifies the saved confirmation event against that line. It denies six against ten, absent or mismatched terms and conflicting retries. An exact replay recovers the original request. The decision proof does not choose where terms are stored, persist an intent, send a command or post stock.
 
+The [Sales wire proof](../../services/sales/src/store/dispatch/wire/tests.rs) prepares deterministic pending command bytes from the accepted snapshot. It checks that the Inventory result preserves the whole tuple, both scope IDs, actor and causal message identity, including on transport replay. No result is persisted or reported as shipped by the codec.
+
 ## Acceptance and decisions
 
 - Preserve independent tenant, organization, actor and operation grants, including service actors. Prove denies for missing role, wrong organization and tenant and for booking a run or dispatch without held stock. Terms, lot ownership and recovery cannot be changed by browser metadata.
