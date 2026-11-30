@@ -1,0 +1,199 @@
+//! Test-only pull adapter. The caller must supply the already authorized
+//! connection for the exact pre-created durable. The wire actor is attribution.
+
+use super::super::{
+    DB_LIMIT, Failure as StoreFailure, Organization, Reject, SCHEMA, Store, majority_write,
+};
+use super::ResultOfPosting;
+use crate::production_wire::CompletionRecorded;
+use erp4us_messaging::{AckKind, Contract, Delivery, JetStream, Scope, consumer, stream};
+use futures_util::StreamExt;
+use mongodb::bson::{DateTime, Document, doc};
+use std::time::Duration;
+use tokio::time::timeout;
+
+const DURABLE: &str = "inventory-production-v1";
+const QUARANTINE: &str = "production_delivery_quarantine";
+const ACK_WAIT: Duration = Duration::from_secs(30);
+const PULL_WAIT: Duration = Duration::from_secs(2);
+const BROKER_LIMIT: Duration = Duration::from_secs(5);
+const RETRY_DELAYS: [u64; 4] = [1, 2, 4, 8];
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::receipt::mongo) enum Poll {
+    Idle,
+    Posted,
+    Replayed,
+    Retry,
+    Quarantined,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::receipt::mongo) enum Failure {
+    InvalidBinding,
+    BrokerUnavailable,
+    QuarantineUnavailable,
+}
+
+pub(in crate::receipt::mongo) struct Receiver<'a> {
+    store: &'a Store,
+    allowed: Organization,
+    stream_name: &'static str,
+    consumer: consumer::PullConsumer,
+}
+
+fn binding(scope: Organization) -> Result<(&'static str, String), Failure> {
+    if scope.tenant.is_nil() || scope.organization.is_nil() {
+        return Err(Failure::InvalidBinding);
+    }
+    let Delivery::JetStream(stream) = CompletionRecorded::DELIVERY else {
+        return Err(Failure::InvalidBinding);
+    };
+    let subject = CompletionRecorded::ROUTE
+        .subject(1, Scope::Tenant(scope.tenant), 1)
+        .map_err(|_| Failure::InvalidBinding)?;
+    Ok((stream, subject))
+}
+
+impl<'a> Receiver<'a> {
+    pub(in crate::receipt::mongo) async fn open(
+        store: &'a Store,
+        allowed: Organization,
+        jetstream: &JetStream,
+    ) -> Result<Self, Failure> {
+        let (stream_name, subject) = binding(allowed)?;
+        let consumer: consumer::PullConsumer = timeout(BROKER_LIMIT, async {
+            let stream: stream::Stream<()> = jetstream
+                .operations()
+                .get_stream_no_info(stream_name)
+                .await
+                .ok()?;
+            stream.get_consumer(DURABLE).await.ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or(Failure::BrokerUnavailable)?;
+        let config = &consumer.cached_info().config;
+        if config.durable_name.as_deref() != Some(DURABLE)
+            || config.filter_subject != subject
+            || !config.filter_subjects.is_empty()
+            || config.ack_policy != consumer::AckPolicy::Explicit
+            || config.deliver_policy != consumer::DeliverPolicy::All
+            || config.ack_wait != ACK_WAIT
+            || config.max_ack_pending != 1
+            || config.max_deliver != -1
+        {
+            return Err(Failure::InvalidBinding);
+        }
+        Ok(Self {
+            store,
+            allowed,
+            stream_name,
+            consumer,
+        })
+    }
+
+    pub(in crate::receipt::mongo) async fn poll(&mut self) -> Result<Poll, Failure> {
+        let delivery = timeout(BROKER_LIMIT, async {
+            let mut batch = self
+                .consumer
+                .batch()
+                .max_messages(1)
+                .expires(PULL_WAIT)
+                .messages()
+                .await
+                .map_err(|_| Failure::BrokerUnavailable)?;
+            batch
+                .next()
+                .await
+                .transpose()
+                .map_err(|_| Failure::BrokerUnavailable)
+        })
+        .await
+        .map_err(|_| Failure::BrokerUnavailable)??;
+        let Some(message) = delivery else {
+            return Ok(Poll::Idle);
+        };
+        let info = message.info().map_err(|_| Failure::InvalidBinding)?;
+        if info.stream != self.stream_name
+            || info.consumer != DURABLE
+            || info.stream_sequence == 0
+            || info.delivered < 1
+        {
+            return Err(Failure::InvalidBinding);
+        }
+        let result = match &message.headers {
+            Some(headers) => {
+                self.store
+                    .post_production_delivery(
+                        self.allowed,
+                        message.subject.as_str(),
+                        headers,
+                        &message.payload,
+                    )
+                    .await
+            }
+            None => Err(StoreFailure::Rejected(Reject::InvalidSource)),
+        };
+        let reason = match result {
+            Ok(posting) => {
+                timeout(BROKER_LIMIT, message.double_ack())
+                    .await
+                    .map_err(|_| Failure::BrokerUnavailable)?
+                    .map_err(|_| Failure::BrokerUnavailable)?;
+                return Ok(match posting {
+                    ResultOfPosting::Created(_) => Poll::Posted,
+                    ResultOfPosting::Replay(_) => Poll::Replayed,
+                });
+            }
+            Err(StoreFailure::Unavailable | StoreFailure::Rejected(Reject::NotFound)) => {
+                if let Some(seconds) = retry_delay(info.delivered) {
+                    timeout(BROKER_LIMIT, message.ack_with(AckKind::Nak(Some(seconds))))
+                        .await
+                        .map_err(|_| Failure::BrokerUnavailable)?
+                        .map_err(|_| Failure::BrokerUnavailable)?;
+                    return Ok(Poll::Retry);
+                }
+                "posting-retry-exhausted"
+            }
+            Err(StoreFailure::Rejected(Reject::InvalidSource)) => "invalid-completion",
+            Err(StoreFailure::Rejected(_)) => "completion-posting-denied",
+        };
+        self.quarantine(info.stream_sequence, info.delivered, reason)
+            .await?;
+        timeout(BROKER_LIMIT, message.ack_with(AckKind::Term))
+            .await
+            .map_err(|_| Failure::BrokerUnavailable)?
+            .map_err(|_| Failure::BrokerUnavailable)?;
+        Ok(Poll::Quarantined)
+    }
+
+    async fn quarantine(
+        &self,
+        sequence: u64,
+        deliveries: i64,
+        reason: &'static str,
+    ) -> Result<(), Failure> {
+        let key = doc! {
+            "tenantId": self.allowed.tenant.to_string(), "organizationId": self.allowed.organization.to_string(),
+            "stream": self.stream_name, "durable": DURABLE, "sequence": sequence.to_string(),
+        };
+        timeout(DB_LIMIT, self.store.db.collection::<Document>(QUARANTINE)
+            .update_one(doc! {"_id": key}, doc! {"$setOnInsert": {
+                "schemaVersion": SCHEMA, "deliveryCount": deliveries, "reason": reason, "recordedAt": DateTime::now(),
+            }})
+            .upsert(true).write_concern(majority_write()))
+            .await.map_err(|_| Failure::QuarantineUnavailable)?
+            .map_err(|_| Failure::QuarantineUnavailable)?;
+        Ok(())
+    }
+}
+
+fn retry_delay(deliveries: i64) -> Option<Duration> {
+    let index = usize::try_from(deliveries.checked_sub(1)?).ok()?;
+    RETRY_DELAYS.get(index).copied().map(Duration::from_secs)
+}
+
+#[cfg(test)]
+pub(in crate::receipt::mongo) mod tests;

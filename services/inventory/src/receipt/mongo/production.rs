@@ -1,5 +1,5 @@
 //! Isolated proof for scoped production against the exact frozen plan.
-//! No consumer, route or grants are configured.
+//! No runtime consumer, route or grants are configured.
 
 use super::*;
 use crate::{
@@ -16,6 +16,7 @@ pub(super) const POSTINGS: &str = "production_stock_postings";
 pub(super) const CONSUMPTIONS: &str = "production_hold_consumptions";
 
 mod holds;
+pub(super) mod receive;
 pub(super) use holds::{Execution, posting_key};
 
 #[derive(Debug, PartialEq)]

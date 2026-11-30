@@ -162,7 +162,7 @@ impl Scenario<'_> {
 }
 
 #[tokio::test]
-#[ignore = "requires INVENTORY_RECEIPT_TEST_MONGO_URI for a dedicated disposable replica set"]
+#[ignore = "requires a dedicated disposable replica set and loopback JetStream"]
 async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
     use crate::receipt::mongo::production::{CONSUMPTIONS, POSTINGS, ResultOfPosting};
 
@@ -330,20 +330,24 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
         Err(Failure::Rejected(Reject::InvalidSource))
     );
     headers.insert("Erp4us-Source", "erp4us.manufacturing");
-    let ResultOfPosting::Created(posting) = store
-        .post_production_delivery(sales.scope, subject, &headers, &module)
+    let client = Client::with_uri_str(&uri).await.unwrap();
+    let reopened = Store::open(&test_database(&client, db.name()))
         .await
-        .unwrap()
-    else {
-        panic!("one final posting")
-    };
+        .unwrap();
+    super::production::receive::tests::post_and_replay(
+        &store,
+        &reopened,
+        sales.scope,
+        &final_event,
+    )
+    .await;
     headers.insert("Nats-Msg-Id", format!("replay-1-{message}"));
-    assert_eq!(
+    assert!(matches!(
         store
             .post_production_delivery(sales.scope, subject, &headers, &module)
             .await,
-        Ok(ResultOfPosting::Replay(posting))
-    );
+        Ok(ResultOfPosting::Replay(_))
+    ));
 
     let balances = store.majority_read("balances");
     let ledger = store.majority_read(LEDGER);
