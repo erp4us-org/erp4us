@@ -41,11 +41,10 @@ impl Example {
     }
 
     fn decode(&self, pending: &PendingCommand) -> Result<Envelope<StockPosted>, Error> {
-        pending.decode_result(
-            &self.subject,
-            &self.headers(),
-            &serde_json::to_vec(&self.envelope).unwrap(),
-        )
+        let body = serde_json::to_vec(&self.envelope).unwrap();
+        let event = StockPosted::decode(&self.subject, &self.headers(), &body)?;
+        pending.match_result(&event, &body)?;
+        Ok(event)
     }
 }
 
@@ -190,22 +189,20 @@ fn rejects_wrong_scope_source_causation_or_version_even_when_headers_agree() {
     let mut headers = result.headers();
     headers.insert("Erp4us-Organization-Id", other.as_str());
     assert!(
-        pending
-            .decode_result(
-                &result.subject,
-                &headers,
-                &serde_json::to_vec(&result.envelope).unwrap(),
-            )
-            .is_err()
+        StockPosted::decode(
+            &result.subject,
+            &headers,
+            &serde_json::to_vec(&result.envelope).unwrap(),
+        )
+        .is_err()
     );
     assert!(
-        pending
-            .decode_result(
-                &result.subject,
-                &result.headers(),
-                &vec![b' '; BODY_LIMIT + 1]
-            )
-            .is_err()
+        StockPosted::decode(
+            &result.subject,
+            &result.headers(),
+            &vec![b' '; BODY_LIMIT + 1]
+        )
+        .is_err()
     );
 }
 

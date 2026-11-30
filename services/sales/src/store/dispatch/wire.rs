@@ -40,8 +40,8 @@ pub(super) struct Stamp {
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ShipComplete {
-    dispatch_id: Uuid,
+pub(super) struct ShipComplete {
+    pub(super) dispatch_id: Uuid,
     order_id: Uuid,
     line_id: Uuid,
     confirmation_event_id: Uuid,
@@ -85,10 +85,45 @@ impl Contract for ShipComplete {
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StockPosted {
-    posting_id: Uuid,
+pub(super) struct StockPosted {
+    pub(super) posting_id: Uuid,
     #[serde(flatten)]
-    dispatch: ShipComplete,
+    pub(super) dispatch: ShipComplete,
+}
+
+impl StockPosted {
+    pub(super) fn decode(
+        subject: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<Envelope<Self>, Error> {
+        if body.len() > BODY_LIMIT {
+            return Err(Error::InvalidEnvelope("Inventory dispatch result size"));
+        }
+        Self::check_event(Envelope::<Self>::decode(subject, headers, body)?)
+    }
+
+    pub(super) fn read_body(body: &[u8]) -> Result<Envelope<Self>, Error> {
+        if body.len() > BODY_LIMIT {
+            return Err(Error::InvalidEnvelope(
+                "stored Inventory dispatch result size",
+            ));
+        }
+        let event: Envelope<Self> = serde_json::from_slice(body).map_err(Error::Deserialize)?;
+        event.validate()?;
+        Self::check_event(event)
+    }
+
+    fn check_event(event: Envelope<Self>) -> Result<Envelope<Self>, Error> {
+        if event.source_service != "erp4us.inventory"
+            || event.message_id == event.payload.posting_id
+            || !OffsetDateTime::parse(&event.timestamp, &Rfc3339)
+                .is_ok_and(|clock| clock.offset().is_utc())
+        {
+            return Err(Error::InvalidEnvelope("Inventory dispatch result"));
+        }
+        Ok(event)
+    }
 }
 
 impl Contract for StockPosted {
@@ -133,7 +168,7 @@ impl PendingCommand {
 
     /// Compare the persisted bytes to the exact v1 command for this intent.
     /// Service upgrades must preserve the writer's version and original bytes.
-    pub(super) fn verify_body(saved: &SavedDispatch, body: &[u8]) -> Result<(), Error> {
+    pub(super) fn read_body(saved: &SavedDispatch, body: &[u8]) -> Result<Self, Error> {
         let invalid = || Error::InvalidEnvelope("stored Sales dispatch command");
         if body.len() > BODY_LIMIT {
             return Err(invalid());
@@ -156,7 +191,7 @@ impl PendingCommand {
         if body != expected.body {
             return Err(invalid());
         }
-        Ok(())
+        Ok(expected)
     }
 
     fn prepare_version(
@@ -223,17 +258,12 @@ impl PendingCommand {
         })
     }
 
-    fn decode_result(
+    pub(super) fn match_result(
         &self,
-        subject: &str,
-        headers: &HeaderMap,
+        event: &Envelope<StockPosted>,
         body: &[u8],
-    ) -> Result<Envelope<StockPosted>, Error> {
-        let invalid = || Error::InvalidEnvelope("Inventory result for pending Sales dispatch");
-        if body.len() > BODY_LIMIT {
-            return Err(invalid());
-        }
-        let event = Envelope::<StockPosted>::decode(subject, headers, body)?;
+    ) -> Result<(), Error> {
+        let invalid = || Error::InvalidEnvelope("Inventory result for Sales dispatch");
         let command = &self.command;
         let payload = &event.payload;
         let prior_ids = [
@@ -242,13 +272,9 @@ impl PendingCommand {
             command.payload.confirmation_event_id,
             self.request_command_id,
         ];
-        if event.source_service != "erp4us.inventory"
-            || payload.dispatch != command.payload
-            || event.message_id == payload.posting_id
+        if payload.dispatch != command.payload
             || prior_ids.contains(&event.message_id)
             || prior_ids.contains(&payload.posting_id)
-            || !OffsetDateTime::parse(&event.timestamp, &Rfc3339)
-                .is_ok_and(|clock| clock.offset().is_utc())
         {
             return Err(invalid());
         }
@@ -270,7 +296,7 @@ impl PendingCommand {
         {
             return Err(invalid());
         }
-        Ok(event)
+        Ok(())
     }
 }
 

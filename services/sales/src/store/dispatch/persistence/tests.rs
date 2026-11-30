@@ -9,6 +9,8 @@ use mongodb::{
 };
 use serde_json::{Value, json};
 
+mod posting;
+
 const OTHER: Uuid = Uuid::from_u128(100);
 const DB_PREFIX: &str = "sales_dispatch_test_";
 const REPLICA_SET: &str = "fixture";
@@ -205,7 +207,7 @@ async fn confirm_fixture(orders: &Store, request: Request) -> (SavedOrder, Verif
 
 fn assert_replay(outcome: Result<Outcome, Reject>, saved: &Accepted) {
     let Outcome::Replay(recovered) = outcome.unwrap() else {
-        panic!("expected the original pending dispatch");
+        panic!("expected the original dispatch");
     };
     assert_eq!(&recovered, saved);
 }
@@ -283,7 +285,7 @@ async fn mongo_commits_one_pending_dispatch_and_recovers_after_an_uncertain_inse
     );
     // Simulate an unknown acknowledgment by recovering without using the
     // original response. Retain it only to compare with the durable data.
-    let db = Client::with_options(options)
+    let db = Client::with_options(options.clone())
         .unwrap()
         .default_database()
         .unwrap();
@@ -369,5 +371,9 @@ async fn mongo_commits_one_pending_dispatch_and_recovers_after_an_uncertain_inse
         reopened.dispatches.count_documents(doc! {}).await.unwrap(),
         1
     );
-    assert_eq!(reopened.lookup(request).await.unwrap(), Some(saved));
+    assert_eq!(
+        reopened.lookup(request).await.unwrap().as_ref(),
+        Some(&saved)
+    );
+    posting::prove_result_application(&orders, &reopened, options, saved).await;
 }

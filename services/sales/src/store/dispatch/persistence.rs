@@ -1,5 +1,5 @@
-//! Test-only Sales-owned persistence. The caller must authorize the current read
-//! and dispatch grants first and supply explicit verified fixture terms.
+//! Test-only Sales-owned dispatch persistence. The caller must authorize the
+//! operation first and supply verified fixture terms for new intents.
 
 use super::{
     Decision, Reject, Request, SavedDispatch, ShipCompleteIntent, VerifiedShipComplete,
@@ -18,6 +18,7 @@ use mongodb::{
         SelectionCriteria, WriteConcern,
     },
 };
+use posting::Shipment;
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::time::timeout;
@@ -31,6 +32,8 @@ const SCHEMA_VERSION: i32 = 1;
 struct Accepted {
     dispatch: SavedDispatch,
     command_body: Vec<u8>,
+    command_pending: bool,
+    shipped: Option<Shipment>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,13 +48,15 @@ impl Accepted {
         Ok(Self {
             dispatch,
             command_body: command.into_body(),
+            command_pending: true,
+            shipped: None,
         })
     }
 
     fn record(&self) -> Document {
         let intent = &self.dispatch.intent;
         let request = intent.request;
-        doc! {
+        let mut row = doc! {
             "_id": self.dispatch.id.to_string(),
             "schema_version": SCHEMA_VERSION,
             "tenant_id": request.line.tenant_id.to_string(),
@@ -67,13 +72,17 @@ impl Accepted {
             "product_revision": &intent.product_revision,
             "unit": "EA",
             "outbox": {
-                "pending": true,
+                "pending": self.command_pending,
                 "body": Binary {
                     subtype: BinarySubtype::Generic,
                     bytes: self.command_body.clone(),
                 },
             },
+        };
+        if let Some(shipped) = &self.shipped {
+            row.insert("shipped", shipped.record());
         }
+        row
     }
 
     fn read(row: &Document) -> Option<Self> {
@@ -96,7 +105,8 @@ impl Accepted {
             row.get_str("pieces").ok()?,
         )
         .ok()?;
-        let saved = Self {
+        let outbox = row.get_document("outbox").ok()?;
+        let mut saved = Self {
             dispatch: SavedDispatch {
                 id: id("_id")?,
                 intent: ShipCompleteIntent {
@@ -107,16 +117,15 @@ impl Accepted {
                     unit: Unit::Each,
                 },
             },
-            command_body: row
-                .get_document("outbox")
-                .ok()?
-                .get_binary_generic("body")
-                .ok()?
-                .clone(),
+            command_body: outbox.get_binary_generic("body").ok()?.clone(),
+            command_pending: outbox.get_bool("pending").ok()?,
+            shipped: None,
         };
-        PendingCommand::verify_body(&saved.dispatch, &saved.command_body).ok()?;
-        // Fail closed on noncanonical BSON or a record outside this proof's
-        // pending-only schema, rather than recreating the command.
+        let command = PendingCommand::read_body(&saved.dispatch, &saved.command_body).ok()?;
+        if row.contains_key("shipped") {
+            saved.shipped = Some(Shipment::read(row.get_document("shipped").ok()?, &command)?);
+        }
+        // Reject inconsistent or unexpected fields instead of rebuilding evidence.
         (saved.record() == *row).then_some(saved)
     }
 }
@@ -175,6 +184,8 @@ impl DispatchStore {
             dispatches.create_indexes([
                 unique(doc! { "tenant_id": 1, "organization_id": 1, "order_id": 1, "line_id": 1 }),
                 unique(doc! { "tenant_id": 1, "organization_id": 1, "command_id": 1 }),
+                posting::unique_result_key("shipped.message_id"),
+                posting::unique_result_key("shipped.posting_id"),
             ]),
         )
         .await
@@ -288,4 +299,5 @@ impl DispatchStore {
     }
 }
 
+mod posting;
 mod tests;
