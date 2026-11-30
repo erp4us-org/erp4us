@@ -1,5 +1,6 @@
 """Provision an isolated Mongo replica set with a database-local fixture account."""
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import re
 import secrets
@@ -33,8 +34,19 @@ def wait_for_mongod(container):
 
 @contextmanager
 def fixture_replica_set(database):
+    with fixture_replica_databases({"fixture": database}) as (uris, mongo, internal):
+        yield uris["fixture"], mongo, internal["fixture"]
+
+
+@contextmanager
+def fixture_replica_databases(databases):
+    """Provision distinct database-local credentials on one disposable replica set."""
     image = re.search(r'image: (mongo:\S+)', Path('compose.yaml').read_text())[1]
-    password = secrets.token_hex(32)
+    passwords = {user: secrets.token_hex(32) for user in databases}
+    users = [
+        {"user": user, "pwd": passwords[user], "roles": [{"role": "readWrite", "db": database}]}
+        for user, database in databases.items()
+    ]
     container = output('docker', 'run', '-d', '-p', '127.0.0.1::27017', '--entrypoint', 'sh', image,
                        '-ec', 'umask 077; openssl rand -base64 48 > /tmp/key; '
                        'mkdir /tmp/fixture-db; chown mongodb /tmp/fixture-db /tmp/key; '
@@ -54,8 +66,12 @@ def fixture_replica_set(database):
             const bootstrap="''' + secrets.token_hex(32) + '''";
             admin.createUser({user:"bootstrap",pwd:bootstrap,roles:["root"]});
             admin.auth("bootstrap",bootstrap);
-            admin.createUser({user:"fixture",pwd:"''' + password + '''",roles:[{role:"readWrite",db:"''' + database + '''"}]});''')
-        uri = f'mongodb://fixture:{password}@127.0.0.1:{port}/?authSource=admin&directConnection=true&serverSelectionTimeoutMS=5000'
-        yield uri, mongo, uri.replace(":" + port + "/", ":27017/")
+            for (const user of ''' + json.dumps(users) + ''') admin.createUser(user);''')
+        uris = {
+            user: f'mongodb://{user}:{password}@127.0.0.1:{port}/?authSource=admin&directConnection=true&serverSelectionTimeoutMS=5000'
+            for user, password in passwords.items()
+        }
+        internal = {user: uri.replace(":" + port + "/", ":27017/") for user, uri in uris.items()}
+        yield uris, mongo, internal
     finally:
         subprocess.run(['docker', 'rm', '-fv', container], check=True, stdout=subprocess.DEVNULL)

@@ -12,6 +12,7 @@ use mongodb::{
 };
 use serde_json::{Value, json};
 
+pub(super) mod joined;
 pub(super) mod posting;
 
 const OTHER: Uuid = Uuid::from_u128(100);

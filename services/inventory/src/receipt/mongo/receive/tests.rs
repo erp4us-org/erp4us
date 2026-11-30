@@ -1,10 +1,41 @@
 use super::*;
 use erp4us_messaging::{ConnectOptions, Connection, Envelope};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 use uuid::Uuid;
 
 mod acl;
+
+#[derive(Deserialize)]
+pub(in crate::receipt::mongo) struct Access {
+    port: String,
+    passwords: BTreeMap<String, String>,
+}
+
+impl Access {
+    pub(in crate::receipt::mongo) fn from_environment() -> Self {
+        let access = std::env::var("ERP4US_STOCK_BROKER_TEST_ACCESS")
+            .expect("disposable authenticated stock broker");
+        serde_json::from_str(&access).expect("parse stock broker test access")
+    }
+
+    pub(in crate::receipt::mongo) async fn connect(&self, role: &str) -> JetStream {
+        let port: NonZeroU16 = self.port.parse().unwrap();
+        Connection::connect(
+            &format!("nats://127.0.0.1:{port}"),
+            ConnectOptions::with_user_and_password(role.into(), self.passwords[role].clone())
+                .custom_inbox_prefix(format!("_INBOX.{role}"))
+                .connection_timeout(BROKER_LIMIT)
+                .ignore_discovered_servers()
+                .max_reconnects(1),
+        )
+        .await
+        .unwrap()
+        .jetstream(Duration::from_secs(2))
+    }
+}
 
 #[test]
 fn delay_is_bounded_before_quarantining_an_exhausted_delivery() {

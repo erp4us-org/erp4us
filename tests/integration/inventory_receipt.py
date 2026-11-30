@@ -35,7 +35,7 @@ def main():
     for test in tests:
         if test == acl:
             with fixture_stock_broker() as access:
-                env = dict(os.environ, INVENTORY_STOCK_BROKER_TEST_ACCESS=access)
+                env = dict(os.environ, ERP4US_STOCK_BROKER_TEST_ACCESS=access)
                 subprocess.run(
                     [*cargo, '--', '--ignored', '--exact', test], env=env, check=True, timeout=120,
                 )

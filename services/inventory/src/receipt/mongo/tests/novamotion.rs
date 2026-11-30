@@ -14,6 +14,8 @@ const DRIVE: &str = "NM-1200";
 const MODULE: &str = "NM-1000";
 const PIECES: i32 = 10;
 
+mod joined;
+
 fn gross_tree(seed: &Value, sku: &str, revision: &str, pieces: i32) -> Vec<Value> {
     let recipe = seed["recipes"]
         .as_array()
@@ -36,11 +38,12 @@ fn gross_tree(seed: &Value, sku: &str, revision: &str, pieces: i32) -> Vec<Value
         .collect()
 }
 
-fn completion(template: &Value, plan: Uuid, sku: &str, tree: &[Value]) -> Vec<u8> {
-    let mut body = template.clone();
+fn completion(mut body: Value, sales: SalesLine, plan: Uuid, sku: &str, tree: &[Value]) -> Vec<u8> {
     let id = Uuid::new_v4();
     body["messageId"] = json!(id);
     body["correlationId"] = json!(id);
+    body["payload"]["orderId"] = json!(sales.order);
+    body["payload"]["lineId"] = json!(sales.line);
     body["payload"]["planId"] = json!(plan);
     body["payload"]["runId"] = json!(Uuid::new_v4());
     body["payload"]["completionId"] = json!(Uuid::new_v4());
@@ -164,21 +167,36 @@ impl Scenario<'_> {
 #[tokio::test]
 #[ignore = "requires a dedicated disposable replica set and loopback JetStream"]
 async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
+    let (uri, db, drop_database) = receipt_fixture().await;
+    let sale: Envelope<ConfirmedOrder> = serde_json::from_str(include_str!(
+        "../../../../../../contracts/examples/nats/sales-order-confirmed-v1.json"
+    ))
+    .unwrap();
+    run_scenario(&db, sale, Finish::Standalone { uri: &uri }).await;
+    if drop_database {
+        db.drop().await.unwrap();
+    }
+}
+
+enum Finish<'a> {
+    Standalone { uri: &'a str },
+    Joined(&'a crate::receipt::mongo::receive::tests::Access),
+}
+
+async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Finish<'_>) {
     use crate::receipt::mongo::production::{CONSUMPTIONS, POSTINGS, ResultOfPosting};
 
-    let (uri, db, drop_database) = receipt_fixture().await;
-    let store = Store::open(&db).await.unwrap();
+    let store = Store::open(db).await.unwrap();
     store.initialize_production_proof().await.unwrap();
     let seed: Value = serde_json::from_str(include_str!(
         "../../../../../manufacturing/src/novamotion.json"
     ))
     .unwrap();
-    let sale: Envelope<ConfirmedOrder> = serde_json::from_str(include_str!(
-        "../../../../../../contracts/examples/nats/sales-order-confirmed-v1.json"
-    ))
-    .unwrap();
     sale.validate().unwrap();
     assert_eq!(sale.payload.quantity(), Some(PIECES));
+    assert_eq!(sale.source_service, "erp4us.sales");
+    assert_eq!(sale.payload.sku, MODULE);
+    assert_eq!(sale.payload.product_revision, "A");
     let warehouse = Warehouse {
         tenant: sale.tenant_id.unwrap(),
         organization: sale.organization_id.unwrap(),
@@ -192,8 +210,8 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
         order: sale.payload.order_id,
         line: sale.payload.line_id,
     };
-    preview::seed_warehouse(&db, warehouse).await.unwrap();
-    preview::reserve_confirmed(&db, warehouse, &sale)
+    preview::seed_warehouse(db, warehouse).await.unwrap();
+    preview::reserve_confirmed(db, warehouse, &sale)
         .await
         .unwrap();
     let root = gross_tree(&seed, MODULE, "A", PIECES);
@@ -206,7 +224,7 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
         organization: warehouse.organization,
         actor: SCOPE.actor,
     };
-    let plan = plan_for_execution_fixture(&db, scope, sales.order, sales.line, gross).await;
+    let plan = plan_for_execution_fixture(db, scope, sales.order, sales.line, gross).await;
     let scenario = Scenario {
         store: &store,
         sales,
@@ -257,18 +275,20 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
     )).unwrap();
     let template = &wire["envelope"];
     let frame = completion(
-        template,
+        template.clone(),
+        sales,
         plan,
         FRAME,
         &gross_tree(&seed, FRAME, "A", PIECES),
     );
     let drive = completion(
-        template,
+        template.clone(),
+        sales,
         plan,
         DRIVE,
         &gross_tree(&seed, DRIVE, "A", PIECES),
     );
-    let module = completion(template, plan, MODULE, &root);
+    let module = completion(template.clone(), sales, plan, MODULE, &root);
     let deliver =
         |body: &[u8]| serde_json::from_slice::<Envelope<CompletionRecorded>>(body).unwrap();
     // Keep the second plate delivery available on the same purchase line.
@@ -302,47 +322,26 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
     scenario.receive("NM-RAIL", 8, &[3, 5]).await;
     scenario.receive("NM-SENSOR", 10, &[10]).await;
     assert!(scenario.missing(MODULE).await.is_empty());
-    let final_event = deliver(&module);
-    let subject = &final_event.message_type;
-    let message = final_event.message_id.to_string();
-    let mut headers = HeaderMap::new();
-    for (header, value) in wire["headers"].as_object().unwrap() {
-        headers.insert(header.as_str(), value.as_str().unwrap());
-    }
-    for header in ["Erp4us-Message-Id", "Erp4us-Correlation-Id", "Nats-Msg-Id"] {
-        headers.insert(header, message.as_str());
-    }
-    let foreign = Organization {
-        organization: Uuid::new_v4(),
-        ..sales.scope
+    let jetstream = match finish {
+        Finish::Standalone { uri } => Some(
+            prove_final_delivery(
+                &store,
+                uri,
+                db.name(),
+                sales.scope,
+                &wire["headers"],
+                &module,
+            )
+            .await,
+        ),
+        Finish::Joined(_) => {
+            assert!(matches!(
+                store.post_production_proof(deliver(&module)).await,
+                Ok(ResultOfPosting::Created(_))
+            ));
+            None
+        }
     };
-    assert_eq!(
-        store
-            .post_production_delivery(foreign, subject, &headers, &module)
-            .await,
-        Err(Failure::Rejected(Reject::InvalidSource))
-    );
-    headers.insert("Erp4us-Source", "erp4us.inventory");
-    assert_eq!(
-        store
-            .post_production_delivery(sales.scope, subject, &headers, &module)
-            .await,
-        Err(Failure::Rejected(Reject::InvalidSource))
-    );
-    headers.insert("Erp4us-Source", "erp4us.manufacturing");
-    let client = Client::with_uri_str(&uri).await.unwrap();
-    let reopened = Store::open(&test_database(&client, db.name()))
-        .await
-        .unwrap();
-    let jetstream =
-        super::receive::tests::post_and_replay(&store, &reopened, sales.scope, &final_event).await;
-    headers.insert("Nats-Msg-Id", format!("replay-1-{message}"));
-    assert!(matches!(
-        store
-            .post_production_delivery(sales.scope, subject, &headers, &module)
-            .await,
-        Ok(ResultOfPosting::Replay(_))
-    ));
 
     let balances = store.majority_read("balances");
     let ledger = store.majority_read(LEDGER);
@@ -432,14 +431,67 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
             .unwrap(),
         2
     );
-    scenario.ship(&uri, db.name(), &jetstream).await;
+    match finish {
+        Finish::Standalone { uri } => scenario.ship(uri, db.name(), &jetstream.unwrap()).await,
+        Finish::Joined(access) => joined::dispatch(&scenario, access).await,
+    }
     assert_eq!(
         plans.find_one(doc! {"_id": &line_key}).await.unwrap(),
         Some(original)
     );
-    if drop_database {
-        db.drop().await.unwrap();
+}
+
+async fn prove_final_delivery(
+    store: &Store,
+    uri: &str,
+    database: &str,
+    scope: Organization,
+    example_headers: &Value,
+    module: &[u8],
+) -> erp4us_messaging::JetStream {
+    use crate::receipt::mongo::production::ResultOfPosting;
+
+    let event: Envelope<CompletionRecorded> = serde_json::from_slice(module).unwrap();
+    let subject = &event.message_type;
+    let message = event.message_id.to_string();
+    let mut headers = HeaderMap::new();
+    for (header, value) in example_headers.as_object().unwrap() {
+        headers.insert(header.as_str(), value.as_str().unwrap());
     }
+    for header in ["Erp4us-Message-Id", "Erp4us-Correlation-Id", "Nats-Msg-Id"] {
+        headers.insert(header, message.as_str());
+    }
+    let foreign = Organization {
+        organization: Uuid::new_v4(),
+        ..scope
+    };
+    assert_eq!(
+        store
+            .post_production_delivery(foreign, subject, &headers, module)
+            .await,
+        Err(Failure::Rejected(Reject::InvalidSource))
+    );
+    headers.insert("Erp4us-Source", "erp4us.inventory");
+    assert_eq!(
+        store
+            .post_production_delivery(scope, subject, &headers, module)
+            .await,
+        Err(Failure::Rejected(Reject::InvalidSource))
+    );
+    headers.insert("Erp4us-Source", "erp4us.manufacturing");
+    let client = Client::with_uri_str(uri).await.unwrap();
+    let reopened = Store::open(&test_database(&client, database))
+        .await
+        .unwrap();
+    let jetstream = super::receive::tests::post_and_replay(store, &reopened, scope, &event).await;
+    headers.insert("Nats-Msg-Id", format!("replay-1-{message}"));
+    assert!(matches!(
+        store
+            .post_production_delivery(scope, subject, &headers, module)
+            .await,
+        Ok(ResultOfPosting::Replay(_))
+    ));
+    jetstream
 }
 
 impl Scenario<'_> {

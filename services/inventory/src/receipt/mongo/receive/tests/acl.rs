@@ -3,31 +3,6 @@
 
 use super::*;
 use crate::dispatch::fact::StockPosted;
-use serde::Deserialize;
-use std::collections::BTreeMap;
-
-#[derive(Deserialize)]
-struct Access {
-    port: String,
-    passwords: BTreeMap<String, String>,
-}
-
-impl Access {
-    async fn connect(&self, role: &str) -> JetStream {
-        let port: NonZeroU16 = self.port.parse().unwrap();
-        Connection::connect(
-            &format!("nats://127.0.0.1:{port}"),
-            ConnectOptions::with_user_and_password(role.into(), self.passwords[role].clone())
-                .custom_inbox_prefix(format!("_INBOX.{role}"))
-                .connection_timeout(BROKER_LIMIT)
-                .ignore_discovered_servers()
-                .max_reconnects(1),
-        )
-        .await
-        .unwrap()
-        .jetstream(Duration::from_secs(2))
-    }
-}
 
 fn envelope<T: Contract>(fixture: &str) -> Envelope<T> {
     let fixture: Value = serde_json::from_str(fixture).unwrap();
@@ -68,11 +43,7 @@ async fn pull_and_confirm(
 #[tokio::test]
 #[ignore = "requires a disposable authenticated loopback stock broker"]
 async fn stock_roles_only_publish_and_pull_their_exact_routes() {
-    let access: Access = serde_json::from_str(
-        &std::env::var("INVENTORY_STOCK_BROKER_TEST_ACCESS")
-            .expect("disposable authenticated stock broker"),
-    )
-    .unwrap();
+    let access = Access::from_environment();
     let admin = access.connect("provisioner").await;
     assert_eq!(admin.operations().query_account().await.unwrap().streams, 0);
     let completion: Envelope<CompletionRecorded> = envelope(include_str!(

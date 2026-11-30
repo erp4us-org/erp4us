@@ -11,6 +11,8 @@ use erp4us_messaging::{ConnectOptions, Connection, Contract, Delivery, stream};
 use mongodb::Client;
 use std::{num::NonZeroU16, time::Duration};
 
+mod joined;
+
 #[test]
 fn pending_command_requires_exact_scope_pending_marker_and_bytes() {
     let (order, request, terms) = fixture();

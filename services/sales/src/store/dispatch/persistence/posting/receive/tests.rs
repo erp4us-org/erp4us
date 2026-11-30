@@ -3,6 +3,8 @@ use crate::store::dispatch::persistence::{Accepted, tests::posting::result};
 use erp4us_messaging::Envelope;
 use uuid::Uuid;
 
+mod joined;
+
 pub(in crate::store::dispatch::persistence) async fn prove_result_delivery(
     store: &DispatchStore,
     broker: &JetStream,
