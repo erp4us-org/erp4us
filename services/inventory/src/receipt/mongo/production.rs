@@ -9,7 +9,7 @@ use crate::{
         posting::{self, Stock, fact},
     },
 };
-use erp4us_messaging::Envelope;
+use erp4us_messaging::{Envelope, HeaderMap};
 use std::collections::BTreeMap;
 
 pub(super) const POSTINGS: &str = "production_stock_postings";
@@ -25,6 +25,27 @@ pub(super) enum ResultOfPosting {
 }
 
 impl Store {
+    /// The subscription must already be bound to the reviewed publisher
+    /// subject by the broker. This validates each delivery's wire contract
+    /// against the selected Inventory scope before any lookup or write.
+    pub(super) async fn post_production_delivery(
+        &self,
+        allowed: Organization,
+        subject: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<ResultOfPosting, Failure> {
+        let completion = crate::production_wire::decode(
+            allowed.tenant,
+            allowed.organization,
+            subject,
+            headers,
+            body,
+        )
+        .ok_or(Failure::Rejected(Reject::InvalidSource))?;
+        self.post_production_proof(completion).await
+    }
+
     pub(super) async fn initialize_production_proof(&self) -> Result<(), Failure> {
         let records = self.db.collection::<Document>(POSTINGS);
         let indexes = ["messageId", "completionId", "runId"]

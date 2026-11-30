@@ -108,9 +108,9 @@ If the preview realm seed changes, use `sh scripts/demo-reset.sh --discard-previ
 
 - Permission-aware workflows across all contexts and editable tenant, organization, warehouse and role administration; extend isolation and user lifecycle coverage beyond the scoped planning view.
 - Wire the [scoped runtime receipt projection](../rfc/preview-purchase-issuance.md#procurement-observes-committed-receipts) and reconcile received/open quantities. Receipt and recovery controls passed only in the isolated synthetic build, not the default preview.
-- [Production execution](../rfc/novamotion-execution-preview.md#inventory-posts-physically-and-records-the-allocation): isolated owner proofs cover a frame posting after two receipts and a reduced nested fixture that consumes both child holds and reserves ten final modules for Sales with durable replay. Dispatch, PDF and process history still need owner evidence; no production action is enabled or proven in the browser.
+- [Production execution](../rfc/novamotion-execution-preview.md#inventory-posts-physically-and-records-the-allocation): the [hosted Inventory proof](https://github.com/erp4us-org/erp4us/actions/runs/46445985526/job/141943534818) covers the full NovaMotion BOM, all five purchase lines, and ten of each subassembly and final module. Ten final modules are held for Sales and no consumed component or free scenario stock remains. Other owners' events are fixtures in this test. Dispatch, PDF and process history still need owner evidence; no production action is enabled or proven in the browser.
 - A [reviewed runtime inventory and redacted log boundary](https://github.com/erp4us-org/erp4us/issues/122#issuecomment-7236971940). Do not grant runtime access to any UI, gateway or business container.
-- Generate the ten-unit quantitative evidence and full browser test on a clean launch before a final maintainer review or publishing any claims.
+- Repeat the ten-unit reconciliation in a full browser test on a clean launch before final maintainer review or making end-to-end capability claims.
 
 ### Quantitative acceptance trace (not yet runnable end to end)
 

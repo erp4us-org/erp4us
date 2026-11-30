@@ -138,7 +138,7 @@ impl Contract for CompletionRecorded {
     }
 }
 
-fn decode(
+pub(crate) fn decode(
     tenant: Uuid,
     organization: Uuid,
     subject: &str,

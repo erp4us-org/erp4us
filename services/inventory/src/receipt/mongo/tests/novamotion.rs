@@ -6,6 +6,7 @@ use crate::{
     consumer::ConfirmedOrder, material_plan::plan_for_execution_fixture, preview,
     production_wire::CompletionRecorded,
 };
+use erp4us_messaging::HeaderMap;
 use std::collections::BTreeMap;
 
 const FRAME: &str = "NM-1100";
@@ -251,10 +252,10 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
         .collect();
     assert_eq!(shortages, published_shortages);
 
-    let template: Value = serde_json::from_str(include_str!(
+    let wire: Value = serde_json::from_str(include_str!(
         "../../../../../../contracts/examples/nats/manufacturing-production-run-completion-recorded-v1.json"
     )).unwrap();
-    let template = &template["envelope"];
+    let template = &wire["envelope"];
     let frame = completion(
         template,
         plan,
@@ -301,13 +302,46 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
     scenario.receive("NM-RAIL", 8, &[3, 5]).await;
     scenario.receive("NM-SENSOR", 10, &[10]).await;
     assert!(scenario.missing(MODULE).await.is_empty());
-    let ResultOfPosting::Created(posting) =
-        store.post_production_proof(deliver(&module)).await.unwrap()
+    let final_event = deliver(&module);
+    let subject = &final_event.message_type;
+    let message = final_event.message_id.to_string();
+    let mut headers = HeaderMap::new();
+    for (header, value) in wire["headers"].as_object().unwrap() {
+        headers.insert(header.as_str(), value.as_str().unwrap());
+    }
+    for header in ["Erp4us-Message-Id", "Erp4us-Correlation-Id", "Nats-Msg-Id"] {
+        headers.insert(header, message.as_str());
+    }
+    let foreign = Organization {
+        organization: Uuid::new_v4(),
+        ..sales.scope
+    };
+    assert_eq!(
+        store
+            .post_production_delivery(foreign, subject, &headers, &module)
+            .await,
+        Err(Failure::Rejected(Reject::InvalidSource))
+    );
+    headers.insert("Erp4us-Source", "erp4us.inventory");
+    assert_eq!(
+        store
+            .post_production_delivery(sales.scope, subject, &headers, &module)
+            .await,
+        Err(Failure::Rejected(Reject::InvalidSource))
+    );
+    headers.insert("Erp4us-Source", "erp4us.manufacturing");
+    let ResultOfPosting::Created(posting) = store
+        .post_production_delivery(sales.scope, subject, &headers, &module)
+        .await
+        .unwrap()
     else {
         panic!("one final posting")
     };
+    headers.insert("Nats-Msg-Id", format!("replay-1-{message}"));
     assert_eq!(
-        store.post_production_proof(deliver(&module)).await,
+        store
+            .post_production_delivery(sales.scope, subject, &headers, &module)
+            .await,
         Ok(ResultOfPosting::Replay(posting))
     );
 
