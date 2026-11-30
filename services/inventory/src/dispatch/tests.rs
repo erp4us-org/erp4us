@@ -82,6 +82,61 @@ fn decodes_the_published_command_and_normalizes_transport_replay() {
 }
 
 #[test]
+fn checked_dispatch_encodes_the_exact_inventory_result_without_stock_internals() {
+    use fact::{Stamp, StockPosted, encode};
+    use mongodb::bson::DateTime;
+
+    let command = Example::read().decode().unwrap();
+    let (reservation, balance) = stock(&command);
+    let posting = command.decide(&reservation, &balance).unwrap();
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/examples/nats/inventory-dispatch-stock-posted-v1.json"
+    ))
+    .unwrap();
+    let body = &sample["envelope"];
+    let at = OffsetDateTime::parse(body["timestamp"].as_str().unwrap(), &Rfc3339).unwrap();
+    let stamp = Stamp {
+        message: body["messageId"].as_str().unwrap().parse().unwrap(),
+        posting: body["payload"]["postingId"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+        at: DateTime::from_millis(at.unix_timestamp() * 1000),
+    };
+    let encoded = encode(&posting, stamp).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), *body);
+    assert_eq!(encode(&posting, stamp).unwrap(), encoded);
+    let mut headers = HeaderMap::new();
+    for (key, value) in sample["headers"].as_object().unwrap() {
+        headers.insert(key.as_str(), value.as_str().unwrap());
+    }
+    let decoded = Envelope::<StockPosted>::decode(
+        sample["subject"].as_str().unwrap(),
+        &headers,
+        encoded.as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(decoded.causation_id, Some(command.message_id));
+    for invalid in [
+        Stamp {
+            message: command.message_id,
+            ..stamp
+        },
+        Stamp {
+            posting: command.dispatch_id,
+            ..stamp
+        },
+        Stamp {
+            posting: stamp.message,
+            ..stamp
+        },
+    ] {
+        assert!(encode(&posting, invalid).is_err());
+    }
+}
+
+#[test]
 fn refuses_foreign_scope_wrong_source_versions_or_nonroot_causation() {
     let other = OTHER.to_string();
     for (field, header, value) in [

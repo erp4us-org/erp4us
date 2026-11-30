@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 const MAX_BODY_BYTES: usize = 7 * 1024;
 
+mod fact;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Organization {
     pub(super) tenant: Uuid,

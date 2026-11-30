@@ -1,0 +1,110 @@
+//! Test-only result construction. The caller saves the bytes atomically with
+//! the checked posting; nothing publishes them from this boundary.
+
+use super::{MAX_BODY_BYTES, Posting, ShipComplete};
+use erp4us_messaging::{
+    Actor, Contract, Delivery, Envelope, Error, Kind, Layer, Route, Scope, Version,
+};
+use mongodb::bson::DateTime;
+use serde::{Deserialize, Serialize};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+pub(super) struct Stamp {
+    pub(super) message: Uuid,
+    pub(super) posting: Uuid,
+    pub(super) at: DateTime,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StockPosted {
+    posting_id: Uuid,
+    #[serde(flatten)]
+    dispatch: ShipComplete,
+}
+
+impl Contract for StockPosted {
+    const ROUTE: Route<'static> = Route {
+        layer: Layer::Business,
+        domain: "inventory",
+        kind: Kind::Event,
+        resource: "dispatch",
+        action: "stock-posted",
+    };
+    const SCHEMA_VERSION: &'static str = "1.0.0";
+    const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
+    const SCHEMA_SUPPORT: &'static str = "=1.0.0";
+    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V1");
+
+    fn validate(&self) -> Result<(), Error> {
+        if self.posting_id.is_nil()
+            || [
+                self.dispatch.dispatch_id,
+                self.dispatch.confirmation_event_id,
+            ]
+            .contains(&self.posting_id)
+        {
+            return Err(invalid());
+        }
+        self.dispatch.validate()
+    }
+}
+
+fn invalid() -> Error {
+    Error::InvalidEnvelope("Inventory dispatch posting result")
+}
+
+pub(super) fn encode(posting: &Posting<'_>, stamp: Stamp) -> Result<String, Error> {
+    let command = posting.command;
+    let sales = command.sales;
+    if [stamp.message, stamp.posting].contains(&command.message_id)
+        || [stamp.posting, command.dispatch_id, command.confirmation].contains(&stamp.message)
+    {
+        return Err(invalid());
+    }
+    let clock = OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(stamp.at.timestamp_millis()) * 1_000_000,
+    )
+    .map_err(|_| invalid())?;
+    let result = Envelope {
+        message_id: stamp.message,
+        message_type: StockPosted::ROUTE.subject(1, Scope::Tenant(sales.scope.tenant), 1)?,
+        protocol_version: Version::new(1, 0, 0),
+        schema_version: Version::new(1, 0, 0),
+        service_version: Version::parse(env!("CARGO_PKG_VERSION"))
+            .map_err(|_| Error::InvalidContract)?,
+        timestamp: clock.format(&Rfc3339).map_err(|_| invalid())?,
+        source_service: "erp4us.inventory".into(),
+        tenant_id: Some(sales.scope.tenant),
+        organization_id: Some(sales.scope.organization),
+        actor: Some(Actor {
+            id: command.actor.id.to_string(),
+            kind: command.actor.kind.clone(),
+        }),
+        correlation_id: command.message_id,
+        causation_id: Some(command.message_id),
+        traceparent: None,
+        tracestate: None,
+        payload: StockPosted {
+            posting_id: stamp.posting,
+            dispatch: ShipComplete {
+                dispatch_id: command.dispatch_id,
+                order_id: sales.order,
+                line_id: sales.line,
+                confirmation_event_id: command.confirmation,
+                sku: command.item.sku.clone(),
+                product_revision: command.item.revision.clone().ok_or_else(invalid)?,
+                unit: "EA".into(),
+                pieces: command.pieces.to_string(),
+            },
+        },
+    };
+    result.validate()?;
+    let body = serde_json::to_string(&result).map_err(Error::Serialize)?;
+    if body.len() > MAX_BODY_BYTES {
+        return Err(invalid());
+    }
+    Ok(body)
+}
