@@ -1,10 +1,40 @@
 use super::*;
 use crate::run_release::{
-    HeldInput, Observation,
+    HeldInput, Observation, Release,
     completion::tests::{command, measured, release},
-    store::{Outcome as ReleaseOutcome, tests::fixture_options},
+    store::{Outcome as ReleaseOutcome, Saved as ReleaseSaved, tests::fixture_options},
 };
 use mongodb::Client;
+
+pub(super) async fn establish_fixture(store: &Store, fixture: Release) -> ReleaseSaved {
+    let observation = Observation {
+        run: fixture.intent.run.clone(),
+        observed_for: fixture.intent.actor,
+        plan: fixture.intent.expected_plan,
+        ready: true,
+        output_pieces: fixture.instruction.output_pieces,
+        inputs: fixture
+            .instruction
+            .inputs
+            .iter()
+            .map(|(item, pieces)| HeldInput {
+                item: item.clone(),
+                required: *pieces,
+                held: *pieces,
+                missing: 0,
+            })
+            .collect(),
+    };
+    let ReleaseOutcome::Created(saved) = store
+        .releases
+        .establish(fixture.intent, async || Ok(observation))
+        .await
+        .unwrap()
+    else {
+        panic!("create the scoped release fixture");
+    };
+    saved
+}
 
 #[test]
 fn delivery_metadata_does_not_change_immutable_completion_or_replay_bytes() {
@@ -73,32 +103,7 @@ async fn mongo_records_actuals_and_exact_pending_fact_together() {
             .await,
         Err(Failure::Rejected(Reject::HiddenRelease))
     );
-    let observation = Observation {
-        run: fixture.intent.run.clone(),
-        observed_for: fixture.intent.actor,
-        plan: fixture.intent.expected_plan,
-        ready: true,
-        output_pieces: fixture.instruction.output_pieces,
-        inputs: fixture
-            .instruction
-            .inputs
-            .iter()
-            .map(|(item, pieces)| HeldInput {
-                item: item.clone(),
-                required: *pieces,
-                held: *pieces,
-                missing: 0,
-            })
-            .collect(),
-    };
-    let ReleaseOutcome::Created(original_release) = store
-        .releases
-        .establish(fixture.intent, async || Ok(observation))
-        .await
-        .unwrap()
-    else {
-        panic!("create the scoped release fixture");
-    };
+    let original_release = establish_fixture(&store, fixture).await;
     let release = &original_release.release;
     let mut self_completion = command(release, measured(release)).unwrap();
     self_completion.actor = release.intent.actor;
@@ -140,10 +145,9 @@ async fn mongo_records_actuals_and_exact_pending_fact_together() {
             .unwrap(),
         1
     );
-    assert!(fact::verify(&recorded.actuals, recorded.stamp, &recorded.envelope).is_ok());
+    assert!(fact::decode(&recorded.actuals, recorded.stamp, &recorded.envelope).is_ok());
 
-    // Simulate an already acknowledged marker by the future relay. This is
-    // a persistence fixture, not evidence of JetStream delivery.
+    // Simulate an acknowledged marker to exercise recovery without a broker.
     let marked = store.completions.update_one(
         doc! {"_id": run_key(&release.intent.run), "outbox.pending": true, "outbox.messageId": recorded.stamp.message.to_string()},
         doc! {"$set": {"outbox.pending": false, "outbox.publishedAt": DateTime::now()}},

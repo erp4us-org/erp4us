@@ -54,7 +54,7 @@ fn revision<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Recorded {
+pub(super) struct Recorded {
     completion_id: Uuid,
     run_id: Uuid,
     order_id: Uuid,
@@ -226,14 +226,20 @@ pub(super) fn encode(actuals: &AcceptedActuals, stamp: Stamp) -> Result<String, 
 
 /// Verify the original outbox bytes against the adjacent committed audit.
 /// Do not regenerate a new envelope, timestamp, or message ID during replay.
-pub(super) fn verify(actuals: &AcceptedActuals, stamp: Stamp, body: &str) -> Result<(), Error> {
+pub(super) fn decode(
+    actuals: &AcceptedActuals,
+    stamp: Stamp,
+    body: &str,
+) -> Result<Envelope<Recorded>, Error> {
     if body.len() > BODY_LIMIT {
         return Err(invalid());
     }
     let event: Envelope<Recorded> = serde_json::from_str(body).map_err(|_| invalid())?;
     validate_binding(actuals, stamp, &event)?;
-    if serde_json::to_string(&event).is_ok_and(|canonical| canonical == body) {
-        Ok(())
+    // The shared JetStream publisher serializes this same typed envelope.
+    // Prove that its encoding is byte-for-byte identical to the stored body.
+    if serde_json::to_vec(&event).is_ok_and(|canonical| canonical == body.as_bytes()) {
+        Ok(event)
     } else {
         Err(invalid())
     }
@@ -273,19 +279,19 @@ mod tests {
             actor_kind: ActorKind::User,
         };
         let body = encode(&accepted, stamp).unwrap();
-        assert!(verify(&accepted, stamp, &body).is_ok());
+        assert!(decode(&accepted, stamp, &body).is_ok());
         let event: Envelope<Recorded> = serde_json::from_str(&body).unwrap();
         assert_eq!(event.actor.unwrap().id, accepted.command.actor.to_string());
         let mut changed: Envelope<Recorded> = serde_json::from_str(&body).unwrap();
         changed.organization_id = Some(Uuid::from_u128(13));
-        assert!(verify(&accepted, stamp, &serde_json::to_string(&changed).unwrap()).is_err());
+        assert!(decode(&accepted, stamp, &serde_json::to_string(&changed).unwrap()).is_err());
         changed.organization_id = Some(accepted.command.run.organization);
         changed.payload.inputs[0].pieces = "19".into();
-        assert!(verify(&accepted, stamp, &serde_json::to_string(&changed).unwrap()).is_err());
+        assert!(decode(&accepted, stamp, &serde_json::to_string(&changed).unwrap()).is_err());
         let with_null_parent = body.replacen('{', "{\"causationId\":null,", 1);
-        assert!(verify(&accepted, stamp, &with_null_parent).is_err());
+        assert!(decode(&accepted, stamp, &with_null_parent).is_err());
         assert!(
-            verify(
+            decode(
                 &accepted,
                 Stamp {
                     actor_kind: ActorKind::Agent,

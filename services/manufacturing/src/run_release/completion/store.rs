@@ -10,12 +10,15 @@ use crate::run_release::store::{
     open_scoped_records, pieces, read_inputs, run_key,
 };
 use erp4us_identity::Scope;
+use erp4us_messaging::Envelope;
 use mongodb::{
     ClientSession, Collection, Database,
     bson::{self, DateTime, Document, doc},
 };
 use tokio::time::timeout;
 use uuid::Uuid;
+
+mod relay;
 
 const COLLECTION: &str = "production_run_completions";
 const SCHEMA: i32 = 1;
@@ -58,6 +61,10 @@ fn document(saved: &Saved) -> Result<Document, Failure> {
 }
 
 fn read(data: &Document) -> Option<Saved> {
+    read_with_event(data).map(|(saved, _)| saved)
+}
+
+fn read_with_event(data: &Document) -> Option<(Saved, Envelope<fact::Recorded>)> {
     if data.get_i32("schemaVersion") != Ok(SCHEMA) {
         return None;
     }
@@ -92,7 +99,7 @@ fn read(data: &Document) -> Option<Saved> {
         actor_kind: bson::from_bson(data.get("actorKind")?.clone()).ok()?,
     };
     let body = outbox.get_str("envelope").ok()?;
-    fact::verify(&actuals, stamp, body).ok()?;
+    let event = fact::decode(&actuals, stamp, body).ok()?;
     let saved = Saved {
         actuals,
         stamp,
@@ -100,15 +107,14 @@ fn read(data: &Document) -> Option<Saved> {
     };
     let mut canonical = document(&saved).ok()?;
     if !outbox.get_bool("pending").ok()? {
-        // Delivery is separate from the immutable completion. A later relay
-        // may advance this marker after acknowledgment without changing the
-        // recovered command, actuals or original wire bytes.
+        // Delivery is separate from the immutable completion. The marker may
+        // advance after acknowledgement without changing the recovered bytes.
         let published = *outbox.get_datetime("publishedAt").ok()?;
         let status = canonical.get_document_mut("outbox").ok()?;
         status.insert("pending", false);
         status.insert("publishedAt", published);
     }
-    (canonical == *data).then_some(saved)
+    (canonical == *data).then_some((saved, event))
 }
 
 pub(in crate::run_release) struct Store {
