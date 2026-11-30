@@ -89,6 +89,8 @@ The [Sales decision proof](../../services/sales/src/store/dispatch/tests.rs) req
 
 The [Sales wire proof](../../services/sales/src/store/dispatch/wire/tests.rs) prepares deterministic pending command bytes from the accepted snapshot. It checks that the Inventory result preserves the whole tuple, both scope IDs, actor and causal message identity, including on transport replay. No result is persisted or reported as shipped by the codec.
 
+The [Inventory dispatch decision](../../services/inventory/src/dispatch/tests.rs) separately validates the configured scope and exact Sales command. It requires the matching pinned reservation, enough physical stock to cover all holds and free stock, and the complete selected hold. Its effect clears just that hold and reduces physical on-hand by ten. No movement, inbox or result outbox is persisted by this decision.
+
 ## Acceptance and decisions
 
 - Preserve independent tenant, organization, actor and operation grants, including service actors. Prove denies for missing role, wrong organization and tenant and for booking a run or dispatch without held stock. Terms, lot ownership and recovery cannot be changed by browser metadata.
