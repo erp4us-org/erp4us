@@ -77,6 +77,8 @@ Exact grant bindings, the broker principals and durable, the failure/replay boun
 
 For the first preview, use **explicit ship-complete terms for the synthetic line**, an authorized dispatch command, and one dispatch of the ten held units. Reject a dispatch of six on those terms, with no stock change. A separate agreement permitting `6 + 4` is the LOG-001 counterexample: after dispatch of six, four remain open; a carrier or customer acknowledgement and a one-unit return are independent facts, not edits to the original dispatch. Do not infer that a partial receipt authorizes partial dispatch. A committed Sales request is not evidence of a completed dispatch: Sales needs the committed physical movement from Inventory before recording it as shipped. The document must use a committed dispatch reference and snapshot, not an order total or mutable customer profile.
 
+The [proposed dispatch contracts](../../contracts/dispatch-preview-v1.md) specify the Sales request and recovery endpoints, exact-scope durable command, and Inventory's causal stock-posted result. A saved request is pending. Sales records it as shipped only after matching the committed Inventory posting; the proposal has no implicit partial shipment, automatic replacement, or repair command.
+
 ## Acceptance and decisions
 
 - Preserve independent tenant, organization, actor and operation grants, including service actors. Prove denies for missing role, wrong organization and tenant and for booking a run or dispatch without held stock. Terms, lot ownership and recovery cannot be changed by browser metadata.
