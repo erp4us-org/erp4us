@@ -330,4 +330,5 @@ impl DispatchStore {
 }
 
 mod posting;
+mod relay;
 mod tests;

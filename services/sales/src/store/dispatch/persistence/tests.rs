@@ -138,7 +138,7 @@ fn fixture_db_name(name: &str) -> bool {
         .is_some_and(|(suffix, id)| id.get_version_num() == 4 && id.simple().to_string() == suffix)
 }
 
-async fn fixture_options(uri: &str) -> Option<ClientOptions> {
+pub(super) async fn fixture_options(uri: &str) -> Option<ClientOptions> {
     // Reject SRV before parsing, which would otherwise perform DNS discovery.
     if !uri.starts_with("mongodb://") {
         return None;
