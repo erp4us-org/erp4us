@@ -12,7 +12,8 @@ RUN case "$(uname -m)" in \
         s390x) arch=s390x; jdk_sha=cb4cc8f52538c9a0e2bccdab5ea5e7cb1b14c1731e752f1f764ccc376fcb2225 ;; \
         *) echo 'No verified build JDK for this architecture' >&2; exit 2 ;; \
     esac \
-    && curl -fsSL --retry 3 -o /tmp/jdk.tgz "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_${arch}_linux_hotspot_21.0.13.1_2.tar.gz" \
+    && curl -fsSL --retry 5 --retry-max-time 120 --connect-timeout 20 --max-time 180 \
+        -o /tmp/jdk.tgz "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_${arch}_linux_hotspot_21.0.13.1_2.tar.gz" \
     && printf '%s  %s\n' "$jdk_sha" /tmp/jdk.tgz | sha256sum --check \
     && mkdir /opt/build-jdk \
     && tar -xzf /tmp/jdk.tgz --strip-components=1 -C /opt/build-jdk \
