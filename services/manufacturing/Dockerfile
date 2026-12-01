@@ -8,6 +8,7 @@ RUN cargo chef prepare --recipe-path /recipe.json
 
 FROM chef AS build
 COPY --from=planner /recipe.json /recipe.json
+COPY third-party/nkeys-compat/ third-party/nkeys-compat/
 RUN cargo chef cook --locked --release -p manufacturing --recipe-path /recipe.json
 COPY . .
 ARG ERP4US_EXECUTION_PROOF_BUILD=0

@@ -2,6 +2,11 @@
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
+!third-party/
+!third-party/nkeys-compat/
+!third-party/nkeys-compat/Cargo.toml
+!third-party/nkeys-compat/src/
+!third-party/nkeys-compat/src/**
 !crates/
 !crates/erp4us-messaging/
 !crates/erp4us-messaging/Cargo.toml

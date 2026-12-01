@@ -9,6 +9,7 @@ RUN cargo chef prepare --recipe-path /recipe.json
 FROM chef AS build
 ARG CARGO_BUILD_JOBS
 COPY --from=planner /recipe.json /recipe.json
+COPY third-party/nkeys-compat/ third-party/nkeys-compat/
 RUN cargo chef cook --locked --release -p inventory --recipe-path /recipe.json
 COPY . .
 ARG ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=0
