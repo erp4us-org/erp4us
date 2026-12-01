@@ -86,6 +86,21 @@ jobs:
         run: |
           sh scripts/init-dev.sh
           sh tests/integration/messaging.sh
+      - name: Build and verify the Linux operator CLI
+        run: |
+          cargo build --locked --release -p erpctl --bin erpctl
+          target/release/erpctl version --output json
+          target/release/erpctl release validate crates/erpctl/tests/fixtures/nightly.json --channel nightly --from 0.1.0 --output json
+      - name: Package the CI-only CLI build
+        if: github.event_name == 'workflow_dispatch'
+        run: tar -C target/release -czf "$RUNNER_TEMP/erpctl-linux-amd64.tar.gz" erpctl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: erpctl-linux-amd64-ci-only
+          path: ${{ runner.temp }}/erpctl-linux-amd64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
   contracts:
     needs: [impact, infra]
     if: ${{ !cancelled() }}
@@ -185,6 +200,32 @@ jobs:
       - run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d
       - run: python3 tests/integration/delivery.py
       - run: python3 tests/integration/config.py
+      - name: Verify NATS credentials-file authentication over TLS
+        if: runner.arch == 'X64'
+        run: |
+          work=$(mktemp -d)
+          container=
+          cleanup() {
+            if [ -n "$container" ]; then
+              docker rm "$container" >/dev/null
+            fi
+            rm -f "$work/nsc.zip" "$work/nsc" "$work/article-delivery"
+            rmdir "$work"
+          }
+          trap cleanup EXIT
+          container=$(docker create erp4us-ci-article-delivery:latest)
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://github.com/nats-io/nsc/releases/download/v2.15.1/nsc-linux-amd64.zip -o "$work/nsc.zip"
+          printf '%s  %s\n' d0a69120fd81ed3b5ccff8285f866b16a807eaedd50f4d75a2c9300539aecab1 "$work/nsc.zip" | sha256sum --check
+          unzip -q "$work/nsc.zip" nsc -d "$work"
+          docker cp "$container:/usr/local/bin/article-delivery" "$work/article-delivery"
+          sh tests/integration/nats_credentials.sh "$work/nsc" "$work/article-delivery"
+      - name: Rehearse signed erpctl installation and recovery of Master Data
+        if: github.event_name == 'workflow_dispatch' && runner.arch == 'X64'
+        run: |
+          cargo build --locked --release -p erpctl --bin erpctl
+          python3 tests/integration/erpctl_install.py --erpctl target/release/erpctl \
+            --master-data-image erp4us-ci-master-data:latest
       - name: Scan built service images
         run: |
           sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
