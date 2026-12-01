@@ -3,6 +3,7 @@ mod domain;
 mod http;
 mod partners;
 mod store;
+mod supplier_catalog;
 mod units;
 
 use std::{env, io, net::SocketAddr};
