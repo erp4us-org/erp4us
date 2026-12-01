@@ -791,7 +791,9 @@
         64
       ],
       "prs": [],
-      "tests": [],
+      "tests": [
+        "tests/contracts/check.py"
+      ],
       "evidence": []
     },
     {

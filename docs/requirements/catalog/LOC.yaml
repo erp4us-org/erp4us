@@ -105,8 +105,10 @@
   - 43
   - 64
   prs: []
-  contracts: []
-  tests: []
+  contracts:
+  - contracts/examples/business-date-v1.json
+  tests:
+  - tests/contracts/check.py
   evidence: []
   questions:
   - Who approves local holiday calendars?
