@@ -42,10 +42,18 @@ with fixture_replica_set('procurement') as (uri, mongo, internal_uri):
     run(dict(shortage, missingQuantity=8), error='shortage reference already used with different details')
     run(dict(shortage, unit='BOX'), error='invalid Procurement input')
     run(dict(query, tenantId=env['PROCUREMENT_TENANT_ID']), error='invalid Procurement input')
+    proposal_ids = {first['proposalId']}
     for scope_key in ('PROCUREMENT_TENANT_ID', 'PROCUREMENT_ORGANIZATION_ID'):
-        assert run(query, dict(env, **{scope_key: str(uuid4())})) is None
+        other_scope = {**env, scope_key: str(uuid4())}
+        assert run(query, other_scope) is None
+        other_shortage = dict(shortage, missingQuantity=8)
+        other = run(other_shortage, other_scope)
+        assert other['proposalId'] not in proposal_ids
+        assert other == {**first, 'proposalId': other['proposalId'], 'quantity': 8}
+        assert other == run(query, other_scope) == run(other_shortage, other_scope)
+        proposal_ids.add(other['proposalId'])
     assert run(query) == first
     mongo(f'''const dbp = new Mongo("{internal_uri}").getDB("procurement");
-        if (dbp.drafts.countDocuments({{}}) !== 1) throw Error("expected exactly one persisted draft");''')
+        if (dbp.drafts.countDocuments({{}}) !== 3) throw Error("expected one persisted draft per scope");''')
 
 print('Procurement draft, traceability, no-shortage, conflicting replay and scope checks passed')

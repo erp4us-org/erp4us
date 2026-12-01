@@ -108,8 +108,11 @@
   - 44
   - 65
   prs: []
-  contracts: []
-  tests: []
+  contracts:
+  - contracts/schemas/stock-shortage-v1.json
+  - contracts/schemas/get-draft-proposal-v1.json
+  tests:
+  - tests/integration/procurement.py
   evidence: []
   questions:
   - What is the idempotency window?
