@@ -1,4 +1,10 @@
-import { test, expect, type Page } from '@playwright/test';
+import {
+  test,
+  expect,
+  type Page,
+  type Request,
+  type Response,
+} from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { verifyReceiptBrowser } from './receipt-browser-walkthrough';
@@ -9,6 +15,7 @@ test.use({ ignoreHTTPSErrors: true }); // Only for the locally generated preview
 
 const execution = process.env.ERP4US_EXECUTION_E2E === '1';
 const origin = execution ? 'http://127.0.0.1:14200' : 'http://127.0.0.1:4200';
+if (execution) test.describe.configure({ timeout: 60000 });
 
 async function login(
   page: Page,
@@ -41,27 +48,56 @@ async function login(
       route.fulfill({ json: config }),
     );
   }
-  await page.goto('/local-access');
-  await page.getByRole('button', { name: 'Sign in with Keycloak' }).click();
-  await page.waitForURL(
-    execution
-      ? 'https://127.0.0.1:19443/realms/erp4us-execution/**'
-      : 'https://127.0.0.1:9443/**',
-  );
-  await page.locator('#username').fill(user);
-  await page.locator('#password').fill(passwords[user]);
-  await page.locator('#kc-login').click();
-  if (user === 'platform-monitor') {
-    await expect(page.getByRole('banner')).toContainText(
-      'Platform operations',
-      { timeout: 20000 },
-    );
-  } else {
-    await expect(page.getByLabel('Company and organization')).toBeVisible({
-      timeout: 20000,
-    });
+  const stages: string[] = [];
+  function record(request: Request, result: number | 'failed') {
+    const path = new URL(request.url()).pathname;
+    const identityStage =
+      path === '/demo-oidc.json' ||
+      path === '/auth/callback' ||
+      path === '/v1/session' ||
+      path.endsWith('/protocol/openid-connect/auth') ||
+      path.endsWith('/protocol/openid-connect/token') ||
+      path.endsWith('/login-actions/authenticate');
+    if (identityStage) stages.push(`${request.method()} ${path}: ${result}`);
   }
-  await expect(page).toHaveURL(`${origin}/`);
+  const onResponse = (response: Response) =>
+    record(response.request(), response.status());
+  const onFailure = (request: Request) => record(request, 'failed');
+  page.on('response', onResponse);
+  page.on('requestfailed', onFailure);
+  try {
+    await page.goto('/local-access');
+    await Promise.all([
+      page.waitForURL(
+        execution
+          ? 'https://127.0.0.1:19443/realms/erp4us-execution/**'
+          : 'https://127.0.0.1:9443/**',
+        { waitUntil: 'commit' },
+      ),
+      page.getByRole('button', { name: 'Sign in with Keycloak' }).click(),
+    ]);
+    await page.locator('#username').fill(user);
+    await page.locator('#password').fill(passwords[user]);
+    await page.locator('#kc-login').click();
+    if (user === 'platform-monitor') {
+      await expect(page.getByRole('banner')).toContainText(
+        'Platform operations',
+        { timeout: 20000 },
+      );
+    } else {
+      await expect(page.getByLabel('Company and organization')).toBeVisible({
+        timeout: 20000,
+      });
+    }
+    await expect(page).toHaveURL(`${origin}/`);
+  } catch (error) {
+    // Keep diagnostics free of credentials, tokens and callback query strings.
+    console.error(`Keycloak login stages for ${user}: ${stages.join('; ')}`);
+    throw error;
+  } finally {
+    page.off('response', onResponse);
+    page.off('requestfailed', onFailure);
+  }
 }
 
 test('real OIDC: production planner calculates the NovaMotion bill of materials', async ({

@@ -1,12 +1,12 @@
 """Run the approved NovaMotion browser proof in a new loopback-only project."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import signal
 import socket
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -38,8 +38,11 @@ def run(command, env, *, timeout, input=None):
 def fresh_ports():
     for port in (*PORTS.values(), "14200", "19443"):
         with socket.socket() as probe:
+            # A stopped proof can leave closed loopback connections in TIME_WAIT.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind(("127.0.0.1", int(port)))
+                probe.listen(1)
             except OSError as error:
                 raise RuntimeError(f"Execution proof loopback port {port} is already in use") from error
 
@@ -104,7 +107,7 @@ def reconcile_inventory(compose, env):
         input=f"const inventoryUri = {json.dumps(uri)};\n{script}")
 
 
-def main(check_only=False):
+def main(check_only=False, browser="chromium"):
     if not check_only:
         fresh_ports()
     project = f"erp4us-execution-{uuid4().hex[:12]}"
@@ -132,14 +135,16 @@ def main(check_only=False):
                  "sales-dispatch-relay", "inventory-dispatch-worker", "inventory-dispatch-result-relay",
                  "sales-dispatch-result-worker"], env, timeout=240)
             run(["npm", "--prefix", "ui", "run", "test:e2e", "--", "--workers=1",
-                 "tests/preview-signin.spec.ts"], env, timeout=900)
+                 "--browser", browser, "tests/preview-signin.spec.ts"], env, timeout=900)
             reconcile_inventory(compose, env)
         finally:
             run([*compose, "down", "--volumes"], env, timeout=180)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] != "--check-config"):
-        raise SystemExit("Usage: execution_browser.py [--check-config]")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-config", action="store_true")
+    parser.add_argument("--browser", choices=("chromium", "firefox"), default="chromium")
+    args = parser.parse_args()
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    main(check_only=len(sys.argv) == 2)
+    main(check_only=args.check_config, browser=args.browser)

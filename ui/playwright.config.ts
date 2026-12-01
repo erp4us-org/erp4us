@@ -18,7 +18,11 @@ export default defineConfig({
   testDir: './tests',
   use: { baseURL: url, locale: 'en-US' },
   webServer: {
-    command: port ? `npm start -- --port ${port}` : 'npm start',
+    command: execution
+      ? 'npm start -- --port 14200 --live-reload=false --hmr=false'
+      : port
+        ? `npm start -- --port ${port}`
+        : 'npm start',
     url,
     reuseExistingServer: !execution && !process.env.CI,
   },
