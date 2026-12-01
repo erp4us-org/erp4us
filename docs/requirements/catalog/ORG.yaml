@@ -123,7 +123,8 @@
   actors:
   - Company administrator
   priority: P1
-  status: proposed
+  status: approved
+  disposition: Approved confirmation-time allocation by organization, document kind and series (ADR 0007).
   dependencies:
   - ORG-002
   - INT-003
@@ -131,11 +132,13 @@
   acceptance:
   - Two simultaneous confirmations in one sequence get distinct numbers; retry of the same confirmation allocates
     no second number; cancelled numbers remain explainable.
+  - Allocate the final number at confirmation in the issuing organization, document kind and series; never recycle it.
   scenarios:
   - SC-04
   - SC-08
   decisions:
   - docs/adr/0001-independent-services.md
+  - docs/adr/0007-business-foundation-policies.md
   refines:
   - BD-010
   issues:
@@ -146,5 +149,5 @@
   tests: []
   evidence: []
   questions:
-  - Which local policies permit gaps?
-  revision: 1
+  - Which gap, void and reset rules apply to each series before activation?
+  revision: 2

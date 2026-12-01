@@ -90,18 +90,22 @@
   actors:
   - Integration operator
   priority: P1
-  status: proposed
+  status: approved
+  disposition: Approved a seven-day authorized retry window with no duplicate effect at expiry (ADR 0007).
   dependencies:
   - ORG-001
   milestone: M1
   acceptance:
   - 'Retry with the same key and input: return the first outcome; same key and different input is rejected; another
     tenant cannot retrieve the first response.'
+  - Return the outcome only to the same still-authorized actor in the same scope before seven days have elapsed
+    since commit. At expiry, the command cannot execute again under that key.
   scenarios:
   - SC-05
   - SC-09
   decisions:
   - docs/adr/0003-semantic-contracts.md
+  - docs/adr/0007-business-foundation-policies.md
   refines:
   - BD-019
   issues:
@@ -114,9 +118,8 @@
   tests:
   - tests/integration/procurement.py
   evidence: []
-  questions:
-  - What is the idempotency window?
-  revision: 1
+  questions: []
+  revision: 2
 - id: INT-004
   title: Resolve typed references under authorization
   description: Check the relationship and endpoints before returning navigation or aggregates.
