@@ -60,12 +60,12 @@ def mongo_tool(project, tool, *args):
     ]
 
 
-def mongo_eval(compose, code):
+def mongo_eval(compose, code, *, process_env=None):
     command = mongo_tool(
         compose, "mongosh", "--quiet", "--norc",
         "mongodb://mongo:27017/master_data?replicaSet=erp4us", "--eval", code,
     )
-    return json.loads(subprocess.check_output(command, text=True))
+    return json.loads(subprocess.check_output(command, text=True, env=process_env))
 
 
 def verify_outbox(compose, article, traceparent):
@@ -160,21 +160,32 @@ def verify_restore(compose, path, article, payload):
     image = config["services"]["master-data"]["image"]
     target_env = {**os.environ, "ERP4US_PORT": port, "ERP4US_MASTER_DATA_IMAGE": image}
 
+    count_articles = "print(db.articles.countDocuments({}))"
+    snapshot_count = mongo_eval(compose, count_articles)
     with TemporaryFile() as archive:
+        backup_started = time.monotonic()
         subprocess.run(
             mongo_tool(compose, "mongodump", "--db", "master_data", "--archive"),
             stdout=archive, check=True,
         )
+        backup_seconds = time.monotonic() - backup_started
         archive.seek(0)
+        recovery_started = time.monotonic()
         try:
             subprocess.run(
                 [*target, "up", "--wait", "--wait-timeout", "90", "mongo", "mongo-init"],
                 env=target_env, check=True,
             )
+            restore = mongo_tool(target, "mongorestore", "--archive", "--stopOnError",
+                                 "--nsInclude=master_data.*")
+            assert mongo_eval(target, count_articles, process_env=target_env) == 0
+            corrupt = subprocess.run(
+                restore, input=b"invalid archive header", stderr=subprocess.PIPE, env=target_env,
+            )
+            assert corrupt.returncode != 0 and b"does not appear to be a mongodump archive" in corrupt.stderr
+            assert mongo_eval(target, count_articles, process_env=target_env) == 0
             subprocess.run(
-                mongo_tool(target, "mongorestore", "--archive", "--stopOnError",
-                           "--nsInclude=master_data.*"),
-                stdin=archive, env=target_env, check=True,
+                restore, stdin=archive, env=target_env, check=True,
             )
             subprocess.run(
                 [*target, "up", "--no-build", "--pull", "never", "-d", "master-data"],
@@ -185,7 +196,12 @@ def verify_restore(compose, path, article, payload):
             status, _, restored = request(path, origin=origin)
             assert status == 200 and restored == article
             assert request("/v1/articles:register", payload, origin=origin)[0] == 409
-            print("Master Data backup and restore passed")
+            assert mongo_eval(target, count_articles, process_env=target_env) == snapshot_count
+            assert mongo_eval(compose, count_articles) == snapshot_count
+            assert request(path)[2] == article
+            recovery_seconds = time.monotonic() - recovery_started
+            print(f"Master Data recovery passed: invalid archive rejected; {snapshot_count} articles "
+                  f"in source and target; backup {backup_seconds:.1f}s, rehearsal {recovery_seconds:.1f}s")
         finally:
             subprocess.run([*target, "down", "-v"], env=target_env, check=True)
 
