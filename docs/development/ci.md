@@ -6,6 +6,8 @@ Main pushes, merge groups, manual dispatches, and weekly monitoring always run t
 
 When Rust checks are selected, the `service-images` matrix also builds Inventory and Procurement on separate Linux amd64 runners. It checks each final image's entrypoint, non-root user and executable permissions, and applies the same scan for fixable high and critical vulnerabilities as the Compose images. It does not publish images or substitute for live service integration tests. The aggregate `quality-gate` requires both builds and scans in that case, in addition to the existing Compose build and tests for Master Data and Article Delivery.
 
+On pushes to `main` and manual CI runs on `main`, `erpctl-candidate` runs only after `quality-gate` succeeds. It builds from that run's exact commit, rehearses signature verification with disposable keys, tests the packaged executable and uploads a short-lived Linux amd64 artifact with a checksum and source commit. PRs and other branches cannot produce this gated candidate. The existing `erpctl-linux-amd64-ci-only` artifact from manual branch runs is for debugging and can exist even if another job fails. Neither artifact is a signed platform release.
+
 | Cache | Contents and invalidation | Policy |
 | --- | --- | --- |
 | Rust | Swatinem workspace dependency artifacts and Cargo downloads keyed by runner/toolchain, manifests, lockfile and relevant build settings. CI disables incremental builds and debug info to keep dependencies compact. No workspace binaries or Cargo-installed tools. | Restore on checked refs; save on `main` only. |
