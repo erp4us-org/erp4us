@@ -130,18 +130,21 @@
   actors:
   - Data steward
   priority: P1
-  status: proposed
+  status: approved
+  disposition: Approved two clocks for relevant address corrections and ordinary revisions for simple labels (ADR 0007).
   dependencies:
   - MDM-003
   milestone: M1
   acceptance:
   - On day 10 record an address valid since day 5. An as-known-on-day-7 view shows the old address; a corrected
     day-7 view shows the new address; issued documents keep their snapshot.
+  - Use ordinary revisions for display labels; do not extend both clocks to unrelated fields.
   scenarios:
   - SC-01
   - SC-08
   decisions:
   - docs/adr/0001-independent-services.md
+  - docs/adr/0007-business-foundation-policies.md
   refines:
   - BD-004
   issues:
@@ -151,6 +154,5 @@
   contracts: []
   tests: []
   evidence: []
-  questions:
-  - Which facts warrant both clocks rather than plain revisions?
-  revision: 1
+  questions: []
+  revision: 2

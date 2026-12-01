@@ -560,10 +560,10 @@
       "domain": "INT",
       "capability": "INT.01",
       "type": "functional",
-      "status": "proposed",
+      "status": "approved",
       "priority": "P1",
       "milestone": "M1",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-05",
         "SC-09"
@@ -741,10 +741,10 @@
       "domain": "LOC",
       "capability": "LOC.01",
       "type": "functional",
-      "status": "proposed",
+      "status": "approved",
       "priority": "P2",
       "milestone": "M1",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-07",
         "SC-08"
@@ -923,10 +923,10 @@
       "domain": "MDM",
       "capability": "MDM.01",
       "type": "functional",
-      "status": "proposed",
+      "status": "approved",
       "priority": "P1",
       "milestone": "M1",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-01",
         "SC-08"
@@ -1100,10 +1100,10 @@
       "domain": "ORG",
       "capability": "ORG.01",
       "type": "functional",
-      "status": "proposed",
+      "status": "approved",
       "priority": "P1",
       "milestone": "M1",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-04",
         "SC-08"
