@@ -352,7 +352,10 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
         fs::write(&marker, &contents).unwrap();
         assert_eq!(
             result(update_status()),
-            serde_json::json!({"release_record": recorded_as, "platform_version": "0.2.0-nightly.1"})
+            serde_json::json!({
+                "release_record": recorded_as, "platform_version": "0.2.0-nightly.1",
+                "last_checkpoint": null
+            })
         );
         assert_eq!(fs::read(&marker).unwrap(), contents);
     }

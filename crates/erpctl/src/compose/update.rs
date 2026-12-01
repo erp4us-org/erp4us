@@ -32,6 +32,18 @@ const STOP_MASTER_DATA: &[&str] = &["stop", "--timeout", "20", "master-data"];
 struct ApplyIntent {
     source: String,
     target: String,
+    #[serde(default)]
+    last_checkpoint: Option<ApplyCheckpoint>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ApplyCheckpoint {
+    Draining,
+    Deploying,
+    Verifying,
+    Committing,
+    Recovering,
 }
 
 #[derive(Serialize)]
@@ -42,6 +54,11 @@ enum ReleaseRecord {
 }
 
 impl ApplyIntent {
+    fn advance(&mut self, root: &Path, checkpoint: ApplyCheckpoint) -> Result<(), InstallError> {
+        self.last_checkpoint = Some(checkpoint);
+        persist_state(root, UPDATE_INTENT, self)
+    }
+
     fn release_record(&self, current: &InstallRecord) -> Result<ReleaseRecord, InstallError> {
         if self.source == self.target {
             return Err(InstallError::UnsafeInput);
@@ -60,6 +77,7 @@ impl ApplyIntent {
 pub struct RecoveryStatus {
     release_record: ReleaseRecord,
     pub platform_version: Version,
+    last_checkpoint: Option<ApplyCheckpoint>,
 }
 
 #[derive(Serialize)]
@@ -176,6 +194,7 @@ pub fn recovery_status(
     Ok(Some(RecoveryStatus {
         release_record: intent.release_record(&current)?,
         platform_version: current.platform_version,
+        last_checkpoint: intent.last_checkpoint,
     }))
 }
 
@@ -369,14 +388,18 @@ pub fn apply(
     if !ready(current.port) {
         return Err(DownloadError::NotReady);
     }
-    let intent = ApplyIntent {
+    let mut intent = ApplyIntent {
         source: current.manifest_sha256.clone(),
         target: next.manifest_sha256.clone(),
+        last_checkpoint: Some(ApplyCheckpoint::Draining),
     };
     let bytes = serde_json::to_vec(&intent).map_err(|_| InstallError::UnsafeInput)?;
     put_fixed(&root, UPDATE_INTENT, &bytes)?;
-    let complete = || {
-        reconcile(config, &root, &next)?;
+    let mut complete = || {
+        reconcile(config, &root, &next, |checkpoint| {
+            intent.advance(&root, checkpoint)
+        })?;
+        intent.advance(&root, ApplyCheckpoint::Committing)?;
         persist_state(&root, "installed.release", &next)?;
         clear_intent(&root)
     };
@@ -398,14 +421,15 @@ pub fn recover(
     let root = development_root(config, root)?;
     let _lock = lock_operations(&root)?;
     ensure_no_restore(&root)?;
-    let intent = read_intent(&root)?.ok_or(DownloadError::NoRecovery)?;
+    let mut intent = read_intent(&root)?.ok_or(DownloadError::NoRecovery)?;
     let current = installed_record(&root)?;
     intent.release_record(&current)?;
     check_bootstrap_files(&root)?;
     if !local_image_present(&current.master_data)? {
         return Err(DownloadError::RecoveryImageUnavailable);
     }
-    reconcile(config, &root, &current).map_err(DownloadError::ApplyInterrupted)?;
+    intent.advance(&root, ApplyCheckpoint::Recovering)?;
+    reconcile(config, &root, &current, |_| Ok(())).map_err(DownloadError::ApplyInterrupted)?;
     clear_intent(&root).map_err(DownloadError::ApplyInterrupted)?;
     Ok(ApplyResult {
         action: "recovered",
@@ -417,6 +441,7 @@ fn reconcile(
     config: &DeploymentConfig,
     root: &Path,
     record: &InstallRecord,
+    mut advance: impl FnMut(ApplyCheckpoint) -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
     let name = format!("erp4us-{}", config.deployment_id().simple());
     let project = Project {
@@ -429,6 +454,7 @@ fn reconcile(
         STOP_MASTER_DATA,
         Duration::from_secs(50),
     )?;
+    advance(ApplyCheckpoint::Deploying)?;
     let result = project
         .run(
             "converge Master Data",
@@ -443,7 +469,10 @@ fn reconcile(
             ],
             Duration::from_secs(90),
         )
-        .and_then(|()| wait_ready(record.port));
+        .and_then(|()| {
+            advance(ApplyCheckpoint::Verifying)?;
+            wait_ready(record.port)
+        });
     if result.is_err() {
         project.run(
             "stop unhealthy Master Data",
