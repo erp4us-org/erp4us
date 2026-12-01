@@ -1,7 +1,9 @@
 import json
 from copy import deepcopy
+from datetime import datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import validate_url
@@ -702,6 +704,18 @@ for bad in ({"sku": "A\n", "name": "Name"}, {"sku": "A", "name": "\u0085"},
             {"sku": "A", "name": " ", "tenant_id": str(uuid4())}):
     assert not command.is_valid(bad)
 article_schema = schemas[ROOT / "schemas/article-v1.json"]
+rename = validator("rename-article-v1.json")
+rename.validate({"name": "Steel bracket", "expectedRevision": 4})
+for invalid in ({"expectedRevision": 0}, {"expectedRevision": 4294967295},
+                {"name": " "}, {"tenantId": str(uuid4())}):
+    assert not rename.is_valid({"name": "Steel bracket", "expectedRevision": 4, **invalid})
+supplier_import = validator("import-supplier-catalog-v1.json")
+binding = {"supplierId": str(uuid4()), "value": "077", "articleId": str(uuid4())}
+supplier_import.validate({"bindings": [binding]})
+for invalid in ({"value": " "}, {"value": "77\n"}, {"supplierId": str(UUID(int=0))},
+                {"organizationId": str(uuid4())}):
+    assert not supplier_import.is_valid({"bindings": [{**binding, **invalid}]})
+assert not supplier_import.is_valid({"bindings": [binding] * 21})
 check_article_reader(api, article_schema, previous_article)
 
 additive = deepcopy(article_schema)
@@ -771,4 +785,20 @@ validator("unit-v1.json").validate({
     "id": str(uuid4()), "tenant_id": str(uuid4()), "organization_id": str(uuid4()),
     "created_by": str(uuid4()), "schema_version": 1, "revision": 1, "code": "EA",
 })
+
+business_date = load(ROOT / "examples" / "business-date-v1.json")
+postings = business_date["officePostings"]
+instants = [datetime.fromisoformat(posting["instant"]) for posting in postings]
+assert len(instants) == 2 and instants[0] == instants[1]
+assert all(instant.utcoffset() == timedelta(0) for instant in instants)
+for posting, instant in zip(postings, instants, strict=True):
+    assert posting["calendar"] == "iso8601"
+    local_date = instant.astimezone(ZoneInfo(posting["timeZone"])).date().isoformat()
+    assert posting["businessDate"] == local_date
+assert postings[0]["businessDate"] != postings[1]["businessDate"]
+change = business_date["afterOfficeZoneChange"]
+index = change["postingIndex"]
+assert change["expectedHistoricalDate"] == postings[index]["businessDate"]
+recomputed = instants[index].astimezone(ZoneInfo(change["newDefaultTimeZone"])).date()
+assert recomputed.isoformat() != change["expectedHistoricalDate"]
 print("OpenAPI, JSON Schemas and protocol examples validated")

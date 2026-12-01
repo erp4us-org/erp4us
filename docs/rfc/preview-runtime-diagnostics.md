@@ -1,6 +1,6 @@
 # Diagnose the local preview runtime
 
-**Status: proposed for [#122](https://github.com/erp4us-org/erp4us/issues/122).** The goal is to answer three distinct questions: which expected services are present, which applications are ready, and what bounded diagnostic events explain a failure. This is not a controller, deployment reconciliation, terminal, or generic infrastructure UI. The existing [application observation adapter](../adr/0007-preview-application-observation.md) remains available independently.
+**Status: proposed for [#122](https://github.com/erp4us-org/erp4us/issues/122).** The goal is to answer three distinct questions: which expected services are present, which applications are ready, and what bounded diagnostic events explain a failure. This is not a controller, deployment reconciliation, terminal, or generic infrastructure UI. The existing [application observation adapter](../adr/0008-preview-application-observation.md) remains available independently.
 
 ## Runtime observations
 

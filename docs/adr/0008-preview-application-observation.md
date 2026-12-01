@@ -1,4 +1,4 @@
-# ADR 0007: Read-only application observation for the local preview
+# ADR 0008: Read-only application observation for the local preview
 
 **Status:** draft for integration review; no production runtime trust decision. See [#122](https://github.com/erp4us-org/erp4us/issues/122).
 

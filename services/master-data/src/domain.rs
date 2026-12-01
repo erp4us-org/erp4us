@@ -11,6 +11,23 @@ pub(crate) struct RegisterArticle {
     pub(crate) name: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RenameArticle {
+    pub(crate) name: String,
+    pub(crate) expected_revision: u32,
+}
+
+pub(crate) fn validate_article_name(name: &str) -> Result<(), &'static str> {
+    if !(1..=120).contains(&name.chars().count())
+        || name.chars().any(|c| c.is_ascii_control())
+        || name.trim().is_empty()
+    {
+        return Err("Name must have 1–120 characters, no ASCII controls, and cannot be blank");
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Article {
     #[serde(rename = "_id")]
@@ -41,12 +58,7 @@ impl Article {
             return Err("SKU must have 1–32 uppercase ASCII letters, digits or hyphens");
         }
         let name = command.name;
-        if !(1..=120).contains(&name.chars().count())
-            || name.chars().any(|c| c.is_ascii_control())
-            || name.trim().is_empty()
-        {
-            return Err("Name must have 1–120 characters, no ASCII controls, and cannot be blank");
-        }
+        validate_article_name(&name)?;
         Ok(Self {
             id: Uuid::new_v4(),
             tenant_id: scope.tenant,

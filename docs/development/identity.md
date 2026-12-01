@@ -33,6 +33,10 @@ Example `identity-policy.json`:
 }
 ```
 
+Grant `master-data.article.rename` separately to editors. `POST /v1/articles/{id}/rename` accepts `name` and `expectedRevision` from the last read. A successful response contains the updated Article and incremented revision; on `409`, reload the Article before deciding whether to retry. Foreign and absent Article IDs are indistinguishable to an editor authorized in the requested scope. The command does not change the SKU or publish a registration event.
+
+Supplier catalogue stewards need `master-data.supplier-catalog.import` to submit up to 20 bindings to `POST /v1/supplier-catalog:import`. Each entry supplies `supplierId`, exact `value`, and `articleId`; both records must be in the authorized scope and the partner must have the supplier role. Identical retries return `204`, including after an uncertain response. Contradictions return `409` without applying any new bindings. A temporary persistence failure may return `503`; retry the same batch, not a modified one. Lookups use `GET /v1/supplier-catalog?supplierId=<uuid>&value=<encoded-value>` with `master-data.supplier-catalog.read`. An absent binding and a binding in another scope both return `404`. The catalogue is included in whole-database Master Data backups; do not drop it when rolling back the app.
+
 Send `Authorization: Bearer <access-token>` with the `X-Erp4us-Tenant` and `X-Erp4us-Organization` UUIDs on business requests. Each header selects scope, never grants it. Invalid access tokens return `401`; missing or invalid scope returns `400`; a subject without the exact scope and operation grant receives `403`. For a caller allowed to read the selected scope, IDs outside that scope are indistinguishable from missing IDs (`404`).
 
 Units and partners require their own `master-data.unit.read`, `master-data.unit.register`, `master-data.partner.read`, and `master-data.partner.register` grants. Article grants do not imply access to these resources. The optional Compose Article relay selects only its broker-authorized demo tenant; it leaves other tenants' outbox entries pending. HTTP identity does not grant broker access.

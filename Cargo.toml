@@ -1,5 +1,16 @@
 [workspace]
-members = ["crates/erp4us-identity", "crates/erp4us-messaging", "services/master-data", "services/article-delivery", "services/inventory", "services/procurement", "services/manufacturing", "services/diagnostics", "services/sales"]
+members = [
+    "crates/erp4us-identity",
+    "crates/erp4us-messaging",
+    "crates/erpctl",
+    "services/master-data",
+    "services/article-delivery",
+    "services/inventory",
+    "services/procurement",
+    "services/manufacturing",
+    "services/diagnostics",
+    "services/sales",
+]
 exclude = ["third-party/nkeys-compat"]
 resolver = "3"
 

@@ -21,6 +21,7 @@ EXTERNAL_ORGANIZATION = "2886c61e-85d8-4688-813a-b59c6641f9f8"
 ACTOR = "242a290f-4bbc-438e-aefe-e3697a8bcd16"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
+CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
 
 
 def b64(data):
@@ -60,12 +61,14 @@ def initialize():
                 **grant(TENANT, ORGANIZATION, "read", "register"),
                 "permissions": [f"master-data.{resource}.{action}"
                                 for resource in ("article", "unit", "partner")
-                                 for action in ("read", "register")] + [
-                                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
-                                     "sales.order.confirm", "inventory.reservation.read",
-                                     "inventory.material-plan.read", "inventory.material-plan.create",
-                                     "inventory.material-plan.send", "procurement.proposal.read",
-                                      "procurement.proposal.terms.write", PURCHASE_READ],
+                                for action in ("read", "register")] + [
+                    "master-data.article.rename", *CATALOG_PERMISSIONS,
+                    "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
+                    "sales.order.confirm", "inventory.reservation.read",
+                    "inventory.material-plan.read", "inventory.material-plan.create",
+                    "inventory.material-plan.send", "procurement.proposal.read",
+                    "procurement.proposal.terms.write", PURCHASE_READ,
+                ],
             },
             grant(TENANT, OTHER_ORGANIZATION, "read"),
             {"tenant_id": OTHER_TENANT, "organization_id": EXTERNAL_ORGANIZATION,
@@ -73,7 +76,19 @@ def initialize():
                              "inventory.material-plan.read", "procurement.proposal.read"]},
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
-                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
+                             "grants": [grant(TENANT, ORGANIZATION, "read")]},
+        "synthetic-editor": {"actor_id": "e5bcb9d0-9865-4333-be75-d0a76a099af1",
+                             "grants": [grant(TENANT, ORGANIZATION, "read", "rename"),
+                                        grant(TENANT, OTHER_ORGANIZATION, "rename"),
+                                        grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "rename")]},
+        "synthetic-catalog-steward": {
+            "actor_id": "bcd39949-bac3-4fdb-ae0c-18af79e2b9d1",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization, "permissions": CATALOG_PERMISSIONS}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
         "synthetic-sales-observer": {"actor_id": "9c8188df-9a86-4359-84a8-fd9df8eb0966",
                                      "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                                                  "permissions": ["sales.order.read"]}]},

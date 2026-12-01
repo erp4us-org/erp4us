@@ -1,4 +1,15 @@
 services:
+  # erpctl embeds the base Compose file and validates its fixed .dev-auth mounts.
+  master-data:
+    volumes:
+      - type: bind
+        source: ${ERP4US_IDENTITY_DIR:-./.erp4us-preview}/identity-policy.json
+        target: /etc/erp4us/identity-policy.json
+        read_only: true
+      - type: bind
+        source: ${ERP4US_IDENTITY_DIR:-./.erp4us-preview}/issuer-jwks.json
+        target: /etc/erp4us/issuer-jwks.json
+        read_only: true
   preview-identity:
     image: erp4us-preview-keycloak:26.8.2-guava33.8.0
     pull_policy: never

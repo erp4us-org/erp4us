@@ -75,5 +75,6 @@ Feedback and focused pull requests are welcome. See [Contributing](CONTRIBUTING.
 ## Get oriented
 
 - [Architecture and service boundaries](docs/architecture/baseline.md) · [Threat model](docs/architecture/threat-model.md) · [Decisions](docs/adr/0001-independent-services.md)
+- [erpctl development rehearsal, command reference and update runbook](docs/development/erpctl.md)
 - [Open Business Service Protocol and semantic model](docs/specifications/business-service-protocol.md) · [Roadmap](ROADMAP.md)
 - [Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) · [Security reporting](SECURITY.md)
