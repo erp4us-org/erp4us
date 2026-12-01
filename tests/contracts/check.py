@@ -1,7 +1,7 @@
 import json
 from copy import deepcopy
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import validate_url
@@ -115,6 +115,18 @@ for bad in ({"sku": "A\n", "name": "Name"}, {"sku": "A", "name": "\u0085"},
             {"sku": "A", "name": " ", "tenant_id": str(uuid4())}):
     assert not command.is_valid(bad)
 article_schema = schemas[ROOT / "schemas/article-v1.json"]
+rename = validator("rename-article-v1.json")
+rename.validate({"name": "Steel bracket", "expectedRevision": 4})
+for invalid in ({"expectedRevision": 0}, {"expectedRevision": 4294967295},
+                {"name": " "}, {"tenantId": str(uuid4())}):
+    assert not rename.is_valid({"name": "Steel bracket", "expectedRevision": 4, **invalid})
+supplier_import = validator("import-supplier-catalog-v1.json")
+binding = {"supplierId": str(uuid4()), "value": "077", "articleId": str(uuid4())}
+supplier_import.validate({"bindings": [binding]})
+for invalid in ({"value": " "}, {"value": "77\n"}, {"supplierId": str(UUID(int=0))},
+                {"organizationId": str(uuid4())}):
+    assert not supplier_import.is_valid({"bindings": [{**binding, **invalid}]})
+assert not supplier_import.is_valid({"bindings": [binding] * 21})
 check_article_reader(api, article_schema, previous_article)
 
 additive = deepcopy(article_schema)

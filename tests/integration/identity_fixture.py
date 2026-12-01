@@ -41,6 +41,8 @@ def grant(tenant, organization, *actions):
     return {"tenant_id": tenant, "organization_id": organization,
             "permissions": [f"master-data.article.{action}" for action in actions]}
 
+CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
+
 
 def initialize():
     os.umask(0o077)
@@ -58,13 +60,24 @@ def initialize():
                 **grant(TENANT, ORGANIZATION, "read", "register"),
                 "permissions": [f"master-data.{resource}.{action}"
                                 for resource in ("article", "unit", "partner")
-                                for action in ("read", "register")],
+                                for action in ("read", "register")]
+                + ["master-data.article.rename"] + CATALOG_PERMISSIONS,
             },
             grant(TENANT, OTHER_ORGANIZATION, "read"),
             grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "read"),
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
+        "synthetic-editor": {"actor_id": "e5bcb9d0-9865-4333-be75-d0a76a099af1",
+                             "grants": [grant(TENANT, ORGANIZATION, "read", "rename"),
+                                        grant(TENANT, OTHER_ORGANIZATION, "rename"),
+                                        grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "rename")]},
+        "synthetic-catalog-steward": {"actor_id": "bcd39949-bac3-4fdb-ae0c-18af79e2b9d1",
+                                      "grants": [
+            {"tenant_id": tenant, "organization_id": organization, "permissions": CATALOG_PERMISSIONS}
+            for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                         (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+        ]},
         "synthetic-registration": {"actor_id": "935c486c-37bc-4408-9629-7857100ba57c",
                                    "grants": [grant(TENANT, OTHER_ORGANIZATION, "register"),
                                               grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "register")]},

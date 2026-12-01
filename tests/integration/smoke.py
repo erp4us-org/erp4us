@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
@@ -189,6 +190,83 @@ def verify_restore(compose, path, article, payload):
             subprocess.run([*target, "down", "-v"], env=target_env, check=True)
 
 
+def verify_rename(path, original, writer, reader):
+    editor = token(subject="synthetic-editor")
+    endpoint = f"{path}/rename"
+    revision = original["revision"]
+
+    def rename(name, bearer, scope=(TENANT, ORGANIZATION), target=endpoint):
+        body = json.dumps({"name": name, "expectedRevision": revision}).encode()
+        return request(target, body, bearer, scope)
+
+    while revision < 4:
+        status, _, original = rename(f"Preparation {revision}", writer)
+        assert status == 200 and original["revision"] == revision + 1
+        revision += 1
+    assert request(path, bearer=writer)[2] == original
+    assert request(path, bearer=editor)[2] == original
+    assert rename("Read only", reader)[0] == 403
+    absent = rename("Missing", editor, target=f"/v1/articles/{uuid4()}/rename")
+    assert absent[0] == 404
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        denied = rename("Foreign", editor, scope=scope)
+        assert (denied[0], denied[2]) == (absent[0], absent[2])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(rename, name, bearer) for name, bearer in
+                   (("Edited bracket A", writer), ("Edited bracket B", editor))]
+        results = [result.result() for result in results]
+    assert sorted(result[0] for result in results) == [200, 409]
+    winner = next(body for status, _, body in results if status == 200)
+    assert winner["name"] in ("Edited bracket A", "Edited bracket B")
+    assert winner == {**original, "name": winner["name"], "revision": revision + 1}
+    assert rename(winner["name"], editor)[0] == 409
+    assert request(path, bearer=reader)[2] == winner
+
+
+def verify_supplier_catalog(original, writer, reader):
+    steward = token(subject="synthetic-catalog-steward")
+    endpoint = "/v1/supplier-catalog"
+
+    def create(path, body):
+        status, _, record = request(path, json.dumps(body).encode(), writer)
+        assert status == 201
+        return record["id"]
+
+    def import_bindings(*bindings, bearer=steward, scope=(TENANT, ORGANIZATION)):
+        return request(f"{endpoint}:import", json.dumps({"bindings": bindings}).encode(), bearer, scope)
+
+    def find(supplier, value="77", scope=(TENANT, ORGANIZATION)):
+        return request(f"{endpoint}?supplierId={supplier}&value={value}", bearer=steward, scope=scope)
+
+    suffix = uuid4().hex[:12].upper()
+    a, b, customer = [
+        create("/v1/partners:register",
+               {"code": f"{label}-{suffix}", "name": label, "roles": [role]})
+        for label, role in (("SUPA", "supplier"), ("SUPB", "supplier"), ("CUSTOMER", "customer"))
+    ]
+    other = create("/v1/articles:register", {"sku": f"PLATE-{suffix}", "name": "Steel plate"})
+    first = {"supplierId": a, "value": "77", "articleId": original["id"]}
+    second = {"supplierId": b, "value": "77", "articleId": other}
+    leading_zero = {**first, "value": "077", "articleId": other}
+    fresh = {**first, "value": "55"}
+    assert import_bindings(first, bearer=reader)[0] == 403
+    assert import_bindings(first, {**first, "articleId": other})[0] == 409
+    assert find(a)[0] == 404
+    assert import_bindings(first, second, leading_zero)[0] == 204
+    assert import_bindings(second, leading_zero, first, first)[0] == 204
+    assert import_bindings(fresh, {**first, "articleId": other})[0] == 409
+    assert find(a, "55")[0] == 404
+    assert import_bindings(fresh, {**first, "supplierId": customer})[0] == 404
+    assert import_bindings(fresh, {**first, "articleId": str(uuid4())})[0] == 404
+    assert find(a, "55")[0] == 404
+    assert find(a)[2] == {"articleId": original["id"]}
+    assert find(b)[2] == find(a, "077")[2] == {"articleId": other}
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        status, _, denied = find(a, scope=scope)
+        assert status == 404 and denied == find(str(uuid4()), scope=scope)[2]
+        assert import_bindings(first, scope=scope)[0] == 404
+
+
 def main():
     compose = [os.environ["COMPOSE_BIN"]] if "COMPOSE_BIN" in os.environ else ["docker", "compose"]
     wait_until_ready()
@@ -248,9 +326,11 @@ def main():
         verify_outbox(compose, body, traceparent)
     if "--units" in sys.argv:
         verify_units(compose)
-    print("Master Data HTTP smoke passed" + (" (including restart)" if "--restart" in sys.argv else ""))
     if "--restore" in sys.argv:
         verify_restore(compose, path, body, payload)
+    verify_rename(path, body, writer, reader)
+    verify_supplier_catalog(body, writer, reader)
+    print("Master Data HTTP smoke passed" + (" (including restart)" if "--restart" in sys.argv else ""))
 
 
 if __name__ == "__main__":
