@@ -91,6 +91,8 @@ jobs:
           cargo build --locked --release -p erpctl --bin erpctl
           target/release/erpctl version --output json
           target/release/erpctl release validate crates/erpctl/tests/fixtures/nightly.json --channel nightly --from 0.1.0 --output json
+      - name: Rehearse offline release signing with generated test keys
+        run: python3 tests/integration/erpctl_signing.py --erpctl target/release/erpctl
       - name: Package the CI-only CLI build
         if: github.event_name == 'workflow_dispatch'
         run: tar -C target/release -czf "$RUNNER_TEMP/erpctl-linux-amd64.tar.gz" erpctl

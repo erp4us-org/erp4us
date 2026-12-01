@@ -34,6 +34,12 @@ To check a detached Ed25519 signature, pass `--signature <file> --public-key <he
 
 Successful JSON goes to stdout; execution errors go to stderr with `code` and `message`. Exit codes: `0` success, `1` internal/output failure, `2` argument usage error (standard CLI diagnostics), `3` input I/O, `4` digest or signature mismatch, `5` incompatible release, `6` invalid manifest, digest or signature input. Commands are read-only and non-interactive.
 
+## Rehearse signing offline
+
+Run `python3 tests/integration/erpctl_signing.py --erpctl target/debug/erpctl` with OpenSSL 3 available. The rehearsal generates temporary Ed25519 keys, calls `scripts/sign-release-manifest.py` on a synthetic fixture, and verifies the detached signature with the real CLI. It also checks that a mismatched pin or channel leaves no output, an existing signature is preserved, and modified manifest bytes are rejected.
+
+The helper takes a local test PEM key, an independently supplied hex public pin, a manifest, an expected channel and a new signature path. It validates one snapshot of the input, verifies the result before creating the destination, and does not print tool diagnostics or take private key material on the command line. Use a private, operator-controlled working directory and ephemeral test keys only. This is not a trusted signing service; it has no CI-provenance gate or publishing credentials.
+
 ## Publication and deployment boundaries
 
 ```mermaid
@@ -44,4 +50,4 @@ flowchart LR
   Plan --> Apply[Privileged provider with fixed rollout definitions]
 ```
 
-Only local validation and verification against independently supplied trust pins are implemented here. Future publishing must prove tested image digests, signing identity, approval and manifest completeness before publication. Future providers must verify origin and bind the selected manifest and release-owned rollout inputs to the deployment plan before any privileged operation. These obligations apply to both demo and production; there is no unsigned demo shortcut.
+Local validation, offline test signing and verification against independently supplied trust pins are implemented here. Future publishing must prove tested image digests, signing identity, approval and manifest completeness before publication. Future providers must verify origin and bind the selected manifest and release-owned rollout inputs to the deployment plan before any privileged operation. These obligations apply to both demo and production; there is no unsigned demo shortcut.
