@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Rename Article v1",
+  "type": "object",
+  "required": ["name", "expectedRevision"],
+  "additionalProperties": false,
+  "properties": {
+    "name": { "$ref": "register-article-v1.json#/properties/name" },
+    "expectedRevision": { "type": "integer", "minimum": 1, "maximum": 4294967294 }
+  }
+}

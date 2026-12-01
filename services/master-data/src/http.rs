@@ -1,8 +1,9 @@
 use crate::{
     auth::{Auth, Denial, Permission},
-    domain::{Article, RegisterArticle, Scope},
+    domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name},
     partners,
     store::{InsertError, Store},
+    supplier_catalog,
 };
 use axum::{
     Extension, Json, Router,
@@ -33,6 +34,13 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
             )),
         )
         .route(
+            "/v1/articles/{id}/rename",
+            post(rename).layer(middleware::from_fn_with_state(
+                (auth.clone(), Permission::Rename),
+                authorize,
+            )),
+        )
+        .route(
             "/v1/units:register",
             post(crate::units::register).layer(middleware::from_fn_with_state(
                 (auth.clone(), Permission::RegisterUnit),
@@ -50,6 +58,20 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
             "/v1/partners:register",
             post(partners::register).layer(middleware::from_fn_with_state(
                 (auth.clone(), Permission::RegisterPartner),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/supplier-catalog:import",
+            post(supplier_catalog::import).layer(middleware::from_fn_with_state(
+                (auth.clone(), Permission::ImportSupplierCatalog),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/supplier-catalog",
+            get(supplier_catalog::find).layer(middleware::from_fn_with_state(
+                (auth.clone(), Permission::ReadSupplierCatalog),
                 authorize,
             )),
         )
@@ -179,6 +201,42 @@ async fn find(
         Ok(Some(article)) => Json(ArticleView::from(article)).into_response(),
         Ok(None) => problem(StatusCode::NOT_FOUND, "Article not found"),
         Err(error) => unavailable("find_article", error),
+    }
+}
+
+async fn rename(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+    body: Result<Json<RenameArticle>, JsonRejection>,
+) -> Response {
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid article ID");
+    };
+    let Json(command) = match body {
+        Ok(body) => body,
+        Err(rejection) => return problem(rejection.status(), "Invalid JSON request"),
+    };
+    if command.expected_revision == 0 || command.expected_revision == u32::MAX {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid expected revision",
+        );
+    }
+    if let Err(detail) = validate_article_name(&command.name) {
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, detail);
+    }
+    match store
+        .rename(scope, id, command.expected_revision, &command.name)
+        .await
+    {
+        Ok(Some(article)) => Json(ArticleView::from(article)).into_response(),
+        Ok(None) => match store.get(scope, id).await {
+            Ok(Some(_)) => problem(StatusCode::CONFLICT, "Article revision no longer matches"),
+            Ok(None) => problem(StatusCode::NOT_FOUND, "Article not found"),
+            Err(error) => unavailable("rename_article", error),
+        },
+        Err(error) => unavailable("rename_article", error),
     }
 }
 
