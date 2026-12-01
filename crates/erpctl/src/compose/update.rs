@@ -35,6 +35,34 @@ struct ApplyIntent {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReleaseRecord {
+    Source,
+    Target,
+}
+
+impl ApplyIntent {
+    fn release_record(&self, current: &InstallRecord) -> Result<ReleaseRecord, InstallError> {
+        if self.source == self.target {
+            return Err(InstallError::UnsafeInput);
+        }
+        if current.manifest_sha256 == self.source {
+            Ok(ReleaseRecord::Source)
+        } else if current.manifest_sha256 == self.target {
+            Ok(ReleaseRecord::Target)
+        } else {
+            Err(InstallError::UnsafeInput)
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct RecoveryStatus {
+    release_record: ReleaseRecord,
+    pub platform_version: Version,
+}
+
+#[derive(Serialize)]
 pub struct ApplyResult {
     pub action: &'static str,
     pub platform_version: Version,
@@ -132,6 +160,27 @@ pub fn status(
 ) -> Result<Option<DownloadState>, InstallError> {
     let root = development_root(config, root)?;
     read_private(&root.join(DOWNLOAD_STATE))?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| InstallError::UnsafeInput))
+        .transpose()
+}
+
+pub fn recovery_status(
+    config: &DeploymentConfig,
+    root: &Path,
+) -> Result<Option<RecoveryStatus>, InstallError> {
+    let root = development_root(config, root)?;
+    let Some(intent) = read_intent(&root)? else {
+        return Ok(None);
+    };
+    let current = installed_record(&root)?;
+    Ok(Some(RecoveryStatus {
+        release_record: intent.release_record(&current)?,
+        platform_version: current.platform_version,
+    }))
+}
+
+fn read_intent(root: &Path) -> Result<Option<ApplyIntent>, InstallError> {
+    read_private(&root.join(UPDATE_INTENT))?
         .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| InstallError::UnsafeInput))
         .transpose()
 }
@@ -349,13 +398,9 @@ pub fn recover(
     let root = development_root(config, root)?;
     let _lock = lock_operations(&root)?;
     ensure_no_restore(&root)?;
-    let bytes = read_private(&root.join(UPDATE_INTENT))?.ok_or(DownloadError::NoRecovery)?;
-    let intent: ApplyIntent =
-        serde_json::from_slice(&bytes).map_err(|_| InstallError::UnsafeInput)?;
+    let intent = read_intent(&root)?.ok_or(DownloadError::NoRecovery)?;
     let current = installed_record(&root)?;
-    if current.manifest_sha256 != intent.source && current.manifest_sha256 != intent.target {
-        return Err(InstallError::UnsafeInput.into());
-    }
+    intent.release_record(&current)?;
     check_bootstrap_files(&root)?;
     if !local_image_present(&current.master_data)? {
         return Err(DownloadError::RecoveryImageUnavailable);

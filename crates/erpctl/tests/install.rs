@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     process::{Command, Output},
     thread,
     time::{Duration, Instant},
@@ -327,4 +327,44 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     );
     assert_eq!(fs::read(root.join("installed.release")).unwrap(), snapshot);
     assert_eq!(fs::read(root.join("install.intent")).unwrap(), snapshot);
+
+    let update_status = || local(&["--output", "json", "update", "status", "--recovery"]);
+    assert!(result(update_status()).is_null());
+    let recorded: Value = serde_json::from_slice(&snapshot).unwrap();
+    let actual_digest = recorded["manifest_sha256"].as_str().unwrap();
+    let other_digest = "f".repeat(64);
+    let marker = root.join("update.incomplete");
+    let marker_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&marker)
+        .unwrap();
+    drop(marker_file);
+    let held = fs::File::open(&lock).unwrap();
+    held.lock().unwrap();
+    for (source, target, recorded_as) in [
+        (actual_digest, other_digest.as_str(), "source"),
+        (other_digest.as_str(), actual_digest, "target"),
+    ] {
+        let contents =
+            serde_json::to_vec(&serde_json::json!({"source": source, "target": target})).unwrap();
+        fs::write(&marker, &contents).unwrap();
+        assert_eq!(
+            result(update_status()),
+            serde_json::json!({"release_record": recorded_as, "platform_version": "0.2.0-nightly.1"})
+        );
+        assert_eq!(fs::read(&marker).unwrap(), contents);
+    }
+    fs::write(
+        &marker,
+        serde_json::json!({"source": actual_digest, "target": actual_digest}).to_string(),
+    )
+    .unwrap();
+    denied(update_status(), "invalid_install_target");
+    assert_eq!(fs::read(root.join("installed.release")).unwrap(), snapshot);
+    assert_eq!(
+        fs::read_to_string(&docker_trace).unwrap(),
+        format!("pull\npull\nup\n{refs}{refs}")
+    );
 }

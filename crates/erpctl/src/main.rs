@@ -140,8 +140,12 @@ enum UpdateCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Show the locally recorded outcome of the latest image download attempt.
-    Status,
+    /// Inspect local update metadata without accessing Docker.
+    Status {
+        /// Report which release is recorded if an apply or recovery may be incomplete.
+        #[arg(long)]
+        recovery: bool,
+    },
     /// Apply a signed development update that requires no migration.
     Install {
         #[arg(long)]
@@ -551,9 +555,22 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
             )
         }
         Command::Update {
-            command: UpdateCommand::Status,
+            command: UpdateCommand::Status { recovery },
         } => {
             let config = DeploymentConfig::load(root)?;
+            if recovery {
+                let state = update::recovery_status(&config, root)?;
+                let message = state.as_ref().map_or_else(
+                    || "No update recovery marker found".to_owned(),
+                    |state| {
+                        format!(
+                            "Update recovery marker found; recorded release: {}",
+                            state.platform_version
+                        )
+                    },
+                );
+                return write_result(output, &state, format_args!("{message}"));
+            }
             let state = update::status(&config, root)?;
             let message = state.as_ref().map_or(
                 "No download attempt recorded",
