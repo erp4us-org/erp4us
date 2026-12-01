@@ -906,7 +906,9 @@
         63
       ],
       "prs": [],
-      "tests": [],
+      "tests": [
+        "tests/integration/smoke.py"
+      ],
       "evidence": []
     },
     {

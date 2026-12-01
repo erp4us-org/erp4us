@@ -4,7 +4,7 @@ use mongodb::{
     Client, Collection, Database, IndexModel,
     bson::{Document, doc},
     error::{Error, ErrorKind, WriteFailure},
-    options::IndexOptions,
+    options::{IndexOptions, ReturnDocument},
 };
 use uuid::Uuid;
 
@@ -166,6 +166,24 @@ impl Store {
         id: Uuid,
     ) -> mongodb::error::Result<Option<Article>> {
         self.articles.find_one(Self::scoped_id(scope, id)).await
+    }
+
+    pub(crate) async fn rename(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        expected_revision: u32,
+        name: &str,
+    ) -> mongodb::error::Result<Option<Article>> {
+        let mut filter = Self::scoped_id(scope, id);
+        filter.insert("revision", i64::from(expected_revision));
+        self.articles
+            .find_one_and_update(
+                filter,
+                doc! { "$set": { "name": name }, "$inc": { "revision": 1 } },
+            )
+            .return_document(ReturnDocument::After)
+            .await
     }
 
     fn scoped_id(scope: Scope, id: Uuid) -> Document {

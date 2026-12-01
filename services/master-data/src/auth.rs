@@ -46,6 +46,8 @@ pub(crate) enum Permission {
     Read,
     #[serde(rename = "master-data.article.register")]
     Register,
+    #[serde(rename = "master-data.article.rename")]
+    Rename,
     #[serde(rename = "master-data.unit.read")]
     ReadUnit,
     #[serde(rename = "master-data.unit.register")]

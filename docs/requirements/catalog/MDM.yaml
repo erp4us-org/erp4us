@@ -107,8 +107,10 @@
   - 40
   - 63
   prs: []
-  contracts: []
-  tests: []
+  contracts:
+  - contracts/schemas/rename-article-v1.json
+  tests:
+  - tests/integration/smoke.py
   evidence: []
   questions:
   - Which fields permit deliberate merges?

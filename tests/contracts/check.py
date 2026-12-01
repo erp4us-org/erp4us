@@ -115,6 +115,11 @@ for bad in ({"sku": "A\n", "name": "Name"}, {"sku": "A", "name": "\u0085"},
             {"sku": "A", "name": " ", "tenant_id": str(uuid4())}):
     assert not command.is_valid(bad)
 article_schema = schemas[ROOT / "schemas/article-v1.json"]
+rename = validator("rename-article-v1.json")
+rename.validate({"name": "Steel bracket", "expectedRevision": 4})
+for invalid in ({"expectedRevision": 0}, {"expectedRevision": 4294967295},
+                {"name": " "}, {"tenantId": str(uuid4())}):
+    assert not rename.is_valid({"name": "Steel bracket", "expectedRevision": 4, **invalid})
 check_article_reader(api, article_schema, previous_article)
 
 additive = deepcopy(article_schema)
