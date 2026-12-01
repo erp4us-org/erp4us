@@ -2,6 +2,19 @@
 
 The current build can initialize and inspect local deployment metadata, [validate release manifests](../specifications/platform-release-manifest.md), and install, back up and apply compatible signed upgrades to the loopback-only Master Data development stack. It does not install the complete business platform or reset data.
 
+## Try a CI candidate without a checkout
+
+In the repository's Actions tab, open a successful **CI** run on `main` and download `erpctl-linux-amd64-candidate-<commit>` from **Artifacts**. Extract the downloaded ZIP, then run these commands from its contents on Linux amd64:
+
+```sh
+cat source-commit.txt
+sha256sum --check SHA256SUMS
+tar -xzf erpctl-linux-amd64.tar.gz
+./erpctl version --output json
+```
+
+Compare the recorded commit with the run's commit before using the binary. The checksum detects corruption, not authenticity. Use the candidate for development only: it expires after seven days, is not a signed release, and does not provide a platform manifest or images. Do not substitute the manual `ci-only` artifact for a gated candidate.
+
 ## Rehearse locally without release credentials
 
 From a checkout containing `crates/erpctl`, use a disposable Linux amd64 development host with the repository's Rust toolchain, Docker Engine and its Compose plugin, Python 3, OpenSSL, and disk space for builds and image layers. The CLI uses the local Docker socket; only run the rehearsal where you are authorized to control that daemon.
