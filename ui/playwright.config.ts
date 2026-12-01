@@ -1,11 +1,14 @@
 import { defineConfig } from '@playwright/test';
 
+const port = process.env.ERP4US_UI_PORT || '4200';
+const baseURL = `http://127.0.0.1:${port}`;
+
 export default defineConfig({
   testDir: './tests',
-  use: { baseURL: 'http://127.0.0.1:4200', locale: 'en-US' },
+  use: { baseURL, locale: 'en-US' },
   webServer: {
-    command: 'npm start',
-    url: 'http://127.0.0.1:4200',
-    reuseExistingServer: !process.env.CI
-  }
+    command: `npm start -- --port ${Number(port)}`,
+    url: baseURL,
+    reuseExistingServer: !process.env.CI,
+  },
 });

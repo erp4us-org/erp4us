@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -96,7 +97,7 @@ for kind, example in config.items():
 
 assert (manifest_path.parent / manifest["openapi"]).resolve() == OPENAPI
 api = yaml.safe_load(OPENAPI.read_text())
-operations = {op["operationId"]: method for path in api["paths"].values()
+operations = {op["operationId"]: (url, method, op) for url, path in api["paths"].items()
               for method, op in path.items() if isinstance(op, dict) and "operationId" in op}
 for ref in manifest["entities"]:
     entity_path = (manifest_path.parent / ref).resolve()
@@ -104,9 +105,42 @@ for ref in manifest["entities"]:
     validator("semantic-entity-v1.json").validate(entity)
     assert (entity_path.parent / entity["schema"]).resolve() in schemas
     for operation in entity["operations"].values():
-        assert operations[operation["operationId"]] == {"command": "post", "query": "get"}[operation["kind"]]
+        url, method, op = operations[operation["operationId"]]
+        assert method == {"command": "post", "query": "get"}[operation["kind"]]
+        if "discovery" not in operation:
+            continue
+        assert entity["entity"] in manifest["capabilities"]
+        discovery = operation["discovery"]
+        discovery_url, discovery_method, discovery_op = operations[discovery["authorizationOperationId"]]
+        assert discovery_url == url and discovery_method == "head" and "204" in discovery_op["responses"]
+        assert op.get("security", api["security"]) == discovery_op.get("security", api["security"]) == api["security"]
+        parameter, = op["parameters"]
+        assert parameter["in"] == "query" and parameter["required"] and parameter["name"] == discovery["parameter"]
+        assert all(phrase == " ".join(phrase.lower().split()) for phrases in discovery["phrases"].values()
+                   for phrase in phrases)
+        bad = deepcopy(entity)
+        entry = next(value for value in bad["operations"].values() if "discovery" in value)
+        entry["kind"] = "command"
+        assert not validator("semantic-entity-v1.json").is_valid(bad)
 for path in manifest["health"].values():
     assert api["paths"][path]["get"]["security"] == []
+
+name_matches = validator("article-name-matches-v1.json")
+name_item = {"id": str(uuid4()), "sku": "MOTOR-A", "name": "Drive  housing", "revision": 1}
+name_matches.validate({"matches": [], "hasMore": False})
+name_matches.validate({"matches": [name_item], "hasMore": False})
+valid_group = [{**name_item, "id": str(uuid4()), "sku": f"MOTOR-{i}"} for i in range(5)]
+name_matches.validate({"matches": valid_group, "hasMore": True})
+for invalid_matches in (
+    {"matches": valid_group + [name_item], "hasMore": False},
+    {"matches": [], "hasMore": True},
+    {"matches": [{"sku": "MOTOR-A"}], "hasMore": False},
+    {"matches": [{**name_item, "name": " \u0085"}], "hasMore": False},
+):
+    assert not name_matches.is_valid(invalid_matches)
+assert operations["findArticlesByName"][2]["responses"]["200"]["content"]["application/json"]["schema"] == {
+    "$ref": "../schemas/article-name-matches-v1.json"
+}
 
 command = validator("register-article-v1.json")
 previous_article = load(Path(__file__).with_name("fixtures") / "article-reader-v1.json")
@@ -184,4 +218,75 @@ validator("unit-v1.json").validate({
     "id": str(uuid4()), "tenant_id": str(uuid4()), "organization_id": str(uuid4()),
     "created_by": str(uuid4()), "schema_version": 1, "revision": 1, "code": "EA",
 })
+
+
+def check_material_allocation_proposal():
+    path = ROOT / "proposals/inventory-material-allocation-v1.yaml"
+    validate_url(path.as_uri())
+    proposal = yaml.safe_load(path.read_text())
+    assert proposal["x-contract-status"] == "proposed"
+    allocation_path = "/v1/inventory/reservations/{order_id}/{line_id}/material-allocation"
+    paths = proposal["paths"]
+    assert set(paths) == {allocation_path, f"{allocation_path}/materials/{{sku}}/paths"}
+    assert all(set(route) == {"get"} for route in paths.values())
+    route = paths[allocation_path]
+    responses = route["get"]["responses"]
+    media = responses["200"]["content"]["application/json"]
+    success = Draft202012Validator(
+        {"$ref": media["schema"]["$ref"], "components": proposal["components"]},
+        format_checker=FormatChecker(),
+    )
+    before, after = (media["examples"][name]["value"] for name in ("beforeReceipt", "afterAllocation"))
+    for example, expected in ((before, ("20", "8", "12")), (after, ("20", "14", "6"))):
+        success.validate(example)
+        row, = example["materials"]
+        quantities = tuple(row[field] for field in ("required", "held", "missing"))
+        assert quantities == expected
+        required, held, missing = map(int, quantities)
+        assert required - held == missing
+    for field in ("order_id", "line_id", "plan_id", "warehouse_id", "product_sku", "product_revision"):
+        assert before[field] == after[field]
+    assert before["allocation_revision"] != after["allocation_revision"]
+    assert datetime.fromisoformat(before["snapshot_at"]) < datetime.fromisoformat(after["snapshot_at"])
+
+    for field in ("allocation_revision", "snapshot_at"):
+        assert not success.is_valid({key: value for key, value in before.items() if key != field})
+    assert not success.is_valid({**before, "snapshot_at": "2026-01-12T10:00:00"})
+    assert not success.is_valid({**before, "materials": before["materials"] * 257})
+    for changes in ({"held": 8}, {"missing": "012"}, {"expected": "6"}, {"required": "0"}):
+        assert not success.is_valid({**before, "materials": [{**before["materials"][0], **changes}]})
+    assert not success.is_valid({"code": "material_allocation_not_established"})
+    unavailable = Draft202012Validator(responses["409"]["content"]["application/json"]["schema"])
+    unavailable.validate({"code": "material_allocation_not_established"})
+    assert not unavailable.is_valid({"code": "material_allocation_not_established", "materials": []})
+
+    drilldown = paths[f"{allocation_path}/materials/{{sku}}/paths"]["get"]
+    revision, = [p for p in drilldown["parameters"] if p["in"] == "query"]
+    assert revision["required"] and revision["name"] == "allocation_revision"
+    responses = drilldown["responses"]
+    media = responses["200"]["content"]["application/json"]
+    attribution = Draft202012Validator(
+        {"$ref": media["schema"]["$ref"], "components": proposal["components"]},
+        format_checker=FormatChecker(),
+    )
+    single, shared = (media["examples"][key]["value"] for key in ("single", "shared"))
+    assert single["allocation_revision"] == after["allocation_revision"]
+    assert single["plan_id"] == after["plan_id"]
+    for example in (single, shared):
+        attribution.validate(example)
+        references = {path["reference"] for path in example["paths"]}
+        assert len(references) == len(example["paths"])
+        for path in example["paths"]:
+            *ancestors, leaf = path["segments"]
+            assert all(segment["revision"] is not None for segment in ancestors)
+            assert leaf == {"sku": example["sku"], "revision": None}
+    assert not attribution.is_valid({**single, "attribution": "contributing_paths"})
+    assert not attribution.is_valid({**shared, "attribution": "single_affected_path"})
+    assert not attribution.is_valid({**single, "paths": [{**single["paths"][0], "missing": "6"}]})
+    obsolete = Draft202012Validator(responses["409"]["content"]["application/json"]["schema"])
+    obsolete.validate({"code": "allocation_revision_changed"})
+    assert not obsolete.is_valid({"code": "allocation_revision_changed", "paths": single["paths"]})
+
+
+check_material_allocation_proposal()
 print("OpenAPI, JSON Schemas and protocol examples validated")
