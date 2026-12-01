@@ -4,6 +4,8 @@ The [CI workflow](../../.github/workflows/ci.yml) validates changes; it does not
 
 Main pushes, merge groups, manual dispatches, and weekly monitoring always run the full system suite, including restart, backup/restore, JetStream, UI, and supply-chain checks. PR branches do not have a second `push` pipeline. Concurrency cancels superseded runs for the same event and ref; a main push still validates the integrated tree. Infrastructure image advisories retain their separate digest-change and weekly checks. There is no release workflow today. Before release, dispatch a full run on the reviewed commit and treat packaging, attestations and publication as a separate protected workflow.
 
+When Rust checks are selected, the `service-images` matrix also builds Inventory and Procurement on separate Linux amd64 runners. It checks each final image's entrypoint, non-root user and executable permissions, and applies the same scan for fixable high and critical vulnerabilities as the Compose images. It does not publish images or substitute for live service integration tests. The aggregate `quality-gate` requires both builds and scans in that case, in addition to the existing Compose build and tests for Master Data and Article Delivery.
+
 | Cache | Contents and invalidation | Policy |
 | --- | --- | --- |
 | Rust | Swatinem workspace dependency artifacts and Cargo downloads keyed by runner/toolchain, manifests, lockfile and relevant build settings. CI disables incremental builds and debug info to keep dependencies compact. No workspace binaries or Cargo-installed tools. | Restore on checked refs; save on `main` only. |
