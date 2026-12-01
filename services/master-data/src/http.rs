@@ -3,6 +3,7 @@ use crate::{
     domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name},
     partners,
     store::{InsertError, Store},
+    supplier_catalog,
 };
 use axum::{
     Extension, Json, Router,
@@ -57,6 +58,20 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
             "/v1/partners:register",
             post(partners::register).layer(middleware::from_fn_with_state(
                 (auth.clone(), Permission::RegisterPartner),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/supplier-catalog:import",
+            post(supplier_catalog::import).layer(middleware::from_fn_with_state(
+                (auth.clone(), Permission::ImportSupplierCatalog),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/supplier-catalog",
+            get(supplier_catalog::find).layer(middleware::from_fn_with_state(
+                (auth.clone(), Permission::ReadSupplierCatalog),
                 authorize,
             )),
         )

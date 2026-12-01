@@ -56,6 +56,10 @@ pub(crate) enum Permission {
     ReadPartner,
     #[serde(rename = "master-data.partner.register")]
     RegisterPartner,
+    #[serde(rename = "master-data.supplier-catalog.import")]
+    ImportSupplierCatalog,
+    #[serde(rename = "master-data.supplier-catalog.read")]
+    ReadSupplierCatalog,
 }
 
 #[derive(Deserialize)]

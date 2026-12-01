@@ -70,8 +70,10 @@
   - 40
   - 62
   prs: []
-  contracts: []
-  tests: []
+  contracts:
+  - contracts/schemas/import-supplier-catalog-v1.json
+  tests:
+  - tests/integration/smoke.py
   evidence: []
   questions:
   - Who resolves conflicting mappings?

@@ -41,6 +41,8 @@ def grant(tenant, organization, *actions):
     return {"tenant_id": tenant, "organization_id": organization,
             "permissions": [f"master-data.article.{action}" for action in actions]}
 
+CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
+
 
 def initialize():
     os.umask(0o077)
@@ -59,7 +61,7 @@ def initialize():
                 "permissions": [f"master-data.{resource}.{action}"
                                 for resource in ("article", "unit", "partner")
                                 for action in ("read", "register")]
-                + ["master-data.article.rename"],
+                + ["master-data.article.rename"] + CATALOG_PERMISSIONS,
             },
             grant(TENANT, OTHER_ORGANIZATION, "read"),
             grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "read"),
@@ -70,6 +72,12 @@ def initialize():
                              "grants": [grant(TENANT, ORGANIZATION, "read", "rename"),
                                         grant(TENANT, OTHER_ORGANIZATION, "rename"),
                                         grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "rename")]},
+        "synthetic-catalog-steward": {"actor_id": "bcd39949-bac3-4fdb-ae0c-18af79e2b9d1",
+                                      "grants": [
+            {"tenant_id": tenant, "organization_id": organization, "permissions": CATALOG_PERMISSIONS}
+            for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                         (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+        ]},
         "synthetic-registration": {"actor_id": "935c486c-37bc-4408-9629-7857100ba57c",
                                    "grants": [grant(TENANT, OTHER_ORGANIZATION, "register"),
                                               grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "register")]},

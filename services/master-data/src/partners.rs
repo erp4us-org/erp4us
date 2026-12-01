@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use mongodb::{
-    Collection, Database, IndexModel,
+    ClientSession, Collection, Database, IndexModel,
     bson::doc,
     error::{ErrorKind, WriteFailure},
     options::IndexOptions,
@@ -110,6 +110,21 @@ impl Partner {
 
 fn collection(database: &Database) -> Collection<Partner> {
     database.collection("partners")
+}
+
+pub(crate) async fn supplier_exists(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    session: &mut ClientSession,
+) -> mongodb::error::Result<bool> {
+    let mut filter = Store::scoped_id(scope, id);
+    filter.insert("roles", "supplier");
+    Ok(collection(store.database())
+        .find_one(filter)
+        .session(session)
+        .await?
+        .is_some())
 }
 
 pub(crate) async fn ensure_index(database: &Database) -> mongodb::error::Result<()> {

@@ -1,7 +1,7 @@
 use crate::domain::{Article, Scope};
 use crate::units::Unit;
 use mongodb::{
-    Client, Collection, Database, IndexModel,
+    Client, ClientSession, Collection, Database, IndexModel,
     bson::{Document, doc},
     error::{Error, ErrorKind, WriteFailure},
     options::{IndexOptions, ReturnDocument},
@@ -186,7 +186,21 @@ impl Store {
             .await
     }
 
-    fn scoped_id(scope: Scope, id: Uuid) -> Document {
+    pub(crate) async fn article_exists(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        session: &mut ClientSession,
+    ) -> mongodb::error::Result<bool> {
+        Ok(self
+            .articles
+            .find_one(Self::scoped_id(scope, id))
+            .session(session)
+            .await?
+            .is_some())
+    }
+
+    pub(crate) fn scoped_id(scope: Scope, id: Uuid) -> Document {
         doc! {
             "_id": id.to_string(),
             "tenant_id": scope.tenant.to_string(),
