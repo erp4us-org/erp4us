@@ -1,0 +1,21 @@
+{
+  "officePostings": [
+    {
+      "instant": "2026-03-01T00:30:00Z",
+      "timeZone": "Europe/Berlin",
+      "calendar": "iso8601",
+      "businessDate": "2026-03-01"
+    },
+    {
+      "instant": "2026-03-01T00:30:00Z",
+      "timeZone": "America/New_York",
+      "calendar": "iso8601",
+      "businessDate": "2026-02-28"
+    }
+  ],
+  "afterOfficeZoneChange": {
+    "postingIndex": 1,
+    "newDefaultTimeZone": "Europe/Berlin",
+    "expectedHistoricalDate": "2026-02-28"
+  }
+}

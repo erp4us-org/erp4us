@@ -1,7 +1,9 @@
 import json
 from copy import deepcopy
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import validate_url
@@ -184,4 +186,20 @@ validator("unit-v1.json").validate({
     "id": str(uuid4()), "tenant_id": str(uuid4()), "organization_id": str(uuid4()),
     "created_by": str(uuid4()), "schema_version": 1, "revision": 1, "code": "EA",
 })
+
+business_date = load(ROOT / "examples" / "business-date-v1.json")
+postings = business_date["officePostings"]
+instants = [datetime.fromisoformat(posting["instant"]) for posting in postings]
+assert len(instants) == 2 and instants[0] == instants[1]
+assert all(instant.utcoffset() == timedelta(0) for instant in instants)
+for posting, instant in zip(postings, instants, strict=True):
+    assert posting["calendar"] == "iso8601"
+    local_date = instant.astimezone(ZoneInfo(posting["timeZone"])).date().isoformat()
+    assert posting["businessDate"] == local_date
+assert postings[0]["businessDate"] != postings[1]["businessDate"]
+change = business_date["afterOfficeZoneChange"]
+index = change["postingIndex"]
+assert change["expectedHistoricalDate"] == postings[index]["businessDate"]
+recomputed = instants[index].astimezone(ZoneInfo(change["newDefaultTimeZone"])).date()
+assert recomputed.isoformat() != change["expectedHistoricalDate"]
 print("OpenAPI, JSON Schemas and protocol examples validated")
