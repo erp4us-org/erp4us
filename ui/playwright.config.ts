@@ -1,6 +1,9 @@
 import { defineConfig } from '@playwright/test';
 
 const requestedPort = process.env.ERP4US_PLAYWRIGHT_FIXTURE_PORT;
+const execution =
+  process.env.ERP4US_REAL_OIDC_E2E === '1' &&
+  process.env.ERP4US_EXECUTION_E2E === '1';
 const fixturePort =
   process.env.ERP4US_REAL_OIDC_E2E !== '1' &&
   requestedPort &&
@@ -8,14 +11,15 @@ const fixturePort =
   Number(requestedPort) <= 65535
     ? requestedPort
     : undefined;
-const url = `http://127.0.0.1:${fixturePort || '4200'}`;
+const port = execution ? '14200' : fixturePort;
+const url = `http://127.0.0.1:${port || '4200'}`;
 
 export default defineConfig({
   testDir: './tests',
   use: { baseURL: url, locale: 'en-US' },
   webServer: {
-    command: fixturePort ? `npm start -- --port ${fixturePort}` : 'npm start',
+    command: port ? `npm start -- --port ${port}` : 'npm start',
     url,
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: !execution && !process.env.CI,
   },
 });

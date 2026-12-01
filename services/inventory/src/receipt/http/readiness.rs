@@ -1,9 +1,9 @@
-//! Standalone adapter for the proposed execution-readiness read. The serving
-//! binary does not mount this router, including in the receiving proof.
+//! Permission-checked readiness read for the opted-in execution warehouse.
 
 use super::{UNAVAILABLE, id, private_response};
 use crate::{
     netting::Item,
+    preview::Warehouse,
     receipt::{
         Reject,
         mongo::{Failure, Observation, Store},
@@ -30,13 +30,18 @@ const READINESS_READ: &str = "inventory.production-readiness.read";
 struct Api {
     store: Store,
     auth: Auth,
+    allowed: Warehouse,
 }
 
-fn router(store: Store, auth: Auth) -> Router {
+pub(in crate::receipt) fn router(store: Store, auth: Auth, allowed: Warehouse) -> Router {
     Router::new()
         .route(PATH, get(lookup))
         .layer(middleware::from_fn(private_response))
-        .with_state(Api { store, auth })
+        .with_state(Api {
+            store,
+            auth,
+            allowed,
+        })
 }
 
 #[derive(Deserialize)]
@@ -77,6 +82,9 @@ async fn lookup(
 ) -> Result<Json<ReadinessView>, StatusCode> {
     let scope = verified_scope(&state.auth, &headers, PLAN_READ)?;
     verified_scope(&state.auth, &headers, READINESS_READ)?;
+    if scope.tenant != state.allowed.tenant || scope.organization != state.allowed.organization {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let Path(path) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
     let run = path.parse()?;
     let observation = state

@@ -1,4 +1,4 @@
-//! Test-only producer codec. The stored envelope attests to actuals, not
+//! Producer codec. The stored envelope attests to actuals, not
 //! Inventory posting. Only the owner-side completion transaction can create it.
 
 use super::{AcceptedActuals, Item, MAX_INPUTS, MAX_PIECES};

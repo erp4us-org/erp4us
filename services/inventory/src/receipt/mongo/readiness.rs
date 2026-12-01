@@ -1,4 +1,4 @@
-//! Read-only production readiness proof; this is not a routed API.
+//! Read-only production readiness from a scoped Inventory snapshot.
 
 use super::{
     Failure, Organization, Reject, SalesLine, Store,
@@ -60,6 +60,7 @@ impl Store {
             let basis =
                 execution_basis::decode(&saved, scope, order, line, output).map_err(reject)?;
             let (plan, id, warehouse) = records::plan_header(&saved, sales)?;
+            self.check_execution_warehouse(warehouse)?;
             let revision = output.revision.as_deref().ok_or(Reject::InvalidState)?;
             let key = posting_key(sales, id, &output.sku, revision);
             if let Some(posted) = self

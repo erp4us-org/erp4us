@@ -32,7 +32,10 @@ pub(super) struct Line {
 
 #[derive(Clone, Copy)]
 pub(super) enum Owner {
-    #[cfg(feature = "preview-receiving-proof")]
+    #[cfg(any(
+        feature = "preview-receiving-proof",
+        feature = "preview-execution-proof"
+    ))]
     Preview,
     #[cfg(test)]
     Loopback(std::net::SocketAddr),
@@ -46,7 +49,10 @@ impl Owner {
         purchase: PurchaseLine,
     ) -> Result<Selected, StatusCode> {
         match self {
-            #[cfg(feature = "preview-receiving-proof")]
+            #[cfg(any(
+                feature = "preview-receiving-proof",
+                feature = "preview-execution-proof"
+            ))]
             Self::Preview => receiver.fetch(("procurement", 8094), plan, purchase).await,
             #[cfg(test)]
             Self::Loopback(peer) => receiver.fetch(peer, plan, purchase).await,

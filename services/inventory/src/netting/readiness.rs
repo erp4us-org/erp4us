@@ -203,6 +203,7 @@ impl Requirements {
     }
 }
 
+#[cfg(test)]
 fn item(sku: &str, revision: Option<&str>) -> Item {
     Item {
         sku: sku.into(),
@@ -210,6 +211,7 @@ fn item(sku: &str, revision: Option<&str>) -> Item {
     }
 }
 
+#[cfg(test)]
 fn edge(item: Item, per_parent: i32, children: Vec<Node>) -> Node {
     Node {
         item,

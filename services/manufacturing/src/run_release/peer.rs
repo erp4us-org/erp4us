@@ -10,9 +10,13 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Deserializer};
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{net::TcpStream, task::JoinSet, time::timeout};
+use tokio::{
+    net::{TcpStream, ToSocketAddrs},
+    task::JoinSet,
+    time::timeout,
+};
 use uuid::Uuid;
 
 const MAX_BODY: usize = 8 * 1024;
@@ -86,9 +90,8 @@ fn request(input: &ReadinessRequest) -> Result<Request<()>, ReadinessFailure> {
 }
 
 /// The caller supplies the configured owner address, never a browser origin.
-/// A future runtime mount must confirm the shared issuer and actor bindings.
 pub(super) async fn observe(
-    owner: SocketAddr,
+    owner: impl ToSocketAddrs,
     input: ReadinessRequest,
 ) -> Result<Observation, ReadinessFailure> {
     let mut request = request(&input)?.map(|()| Empty::<Bytes>::new());
@@ -243,7 +246,6 @@ mod tests {
             authorization: "Bearer synthetic-fixture".parse().unwrap(),
             scope,
             run: intent.run.clone(),
-            expected_plan: intent.expected_plan,
         };
         (sample, intent, selection)
     }

@@ -3,9 +3,15 @@ import { toSignal } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { LucideListChecks, LucideRefreshCw } from '@lucide/angular';
 import { ArticleApi, isArticleId } from './article-api';
+import {
+  ExecutionPreview,
+  isPreviewProduct,
+  runPins,
+} from './execution-preview-api';
 import type { Message } from './messages';
 import { Preferences } from './preferences';
 import { ProcurementHandoffPanel } from './procurement-handoff';
+import { ProductionExecution } from './production-execution';
 import { PurchaseReceiptPanel } from './purchase-receipt';
 import { Feedback, PageHeading } from './ui';
 
@@ -53,6 +59,7 @@ interface Access {
     PageHeading,
     ProcurementHandoffPanel,
     PurchaseReceiptPanel,
+    ProductionExecution,
   ],
   template: `
     <erp-page-heading
@@ -144,6 +151,17 @@ interface Access {
                 [lineId]="context.line"
                 [planId]="context.plan"
               />
+              @if (preview.access()?.readiness && isPreviewReservation()) {
+                <h3>{{ preview.texts().heading }}</h3>
+                @for (sku of previewPins(stored); track sku) {
+                  <erp-production-execution
+                    [orderId]="context.order"
+                    [lineId]="context.line"
+                    [planId]="context.plan"
+                    [sku]="sku"
+                  />
+                }
+              }
             }
           } @else if (
             api.canCreateMaterialPlan() && reservation()?.outstanding !== '0'
@@ -183,6 +201,7 @@ interface Access {
 })
 export class OrderReservation {
   readonly api = inject(ArticleApi);
+  readonly preview = inject(ExecutionPreview);
   readonly t = inject(Preferences).t;
   private readonly params = toSignal(inject(ActivatedRoute).paramMap);
   readonly refresh = signal(0);
@@ -306,6 +325,17 @@ export class OrderReservation {
 
   hasShortages(plan: MaterialPlan) {
     return plan.materials.some((row) => row.uncovered !== '0');
+  }
+
+  isPreviewReservation() {
+    const row = this.reservation();
+    return row !== null && isPreviewProduct(row.sku, row.product_revision);
+  }
+
+  previewPins(plan: MaterialPlan) {
+    return runPins.filter((sku) =>
+      plan.production.some((row) => row.sku === sku && row.revision === 'A'),
+    );
   }
 
   planMaterials() {

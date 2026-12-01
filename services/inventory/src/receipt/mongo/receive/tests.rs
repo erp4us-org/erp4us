@@ -45,6 +45,60 @@ fn delay_is_bounded_before_quarantining_an_exhausted_delivery() {
     for invalid in [0, 5, i64::MAX, i64::MIN] {
         assert_eq!(retry_delay(invalid), None);
     }
+    for count in 1..=5 {
+        assert_eq!(
+            PostingAccess::for_delivery(count),
+            PostingAccess::NewOrReplay
+        );
+    }
+    assert_eq!(PostingAccess::for_delivery(6), PostingAccess::ReplayOnly);
+}
+
+#[test]
+fn live_durable_must_match_the_exact_filter_and_unlimited_broker_delivery() {
+    let allowed = Organization {
+        tenant: uuid::uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5"),
+        organization: uuid::uuid!("3e793fb5-75a7-45f6-8f66-45a58fcec674"),
+    };
+    for (intake, stream, durable, suffix) in [
+        (
+            Intake::Production,
+            "ERP4US_BUSINESS_EVENTS_V1",
+            "inventory-production-v1",
+            "manufacturing.event.production-run.completion-recorded.v1",
+        ),
+        (
+            Intake::Dispatch,
+            "ERP4US_BUSINESS_COMMANDS_V1",
+            "inventory-dispatch-v1",
+            "inventory.command.dispatch.ship-complete.v1",
+        ),
+    ] {
+        let expected = format!("v1.business.{}.{suffix}", allowed.tenant);
+        assert_eq!(intake.binding(allowed), Ok((stream, expected.clone())));
+        assert_eq!(intake.durable(), durable);
+        let mut config = consumer::Config {
+            durable_name: Some(durable.into()),
+            filter_subject: expected.clone(),
+            ack_policy: consumer::AckPolicy::Explicit,
+            ack_wait: ACK_WAIT,
+            max_ack_pending: 1,
+            max_deliver: -1,
+            ..Default::default()
+        };
+        assert_eq!(intake.check_config(&config, &expected), Ok(()));
+        config.max_deliver = 5;
+        assert_eq!(
+            intake.check_config(&config, &expected),
+            Err(Failure::InvalidBinding)
+        );
+        config.max_deliver = -1;
+        config.filter_subject = format!("v1.business.*.{suffix}");
+        assert_eq!(
+            intake.check_config(&config, &expected),
+            Err(Failure::InvalidBinding)
+        );
+    }
 }
 
 async fn connect(port: NonZeroU16) -> JetStream {

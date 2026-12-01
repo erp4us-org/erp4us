@@ -37,10 +37,35 @@ struct VerifiedShipComplete {
 }
 
 impl VerifiedShipComplete {
+    #[cfg(test)]
     fn from_persisted(line: LineKey, confirmation_event_id: Uuid, term: &str) -> Option<Self> {
         (term == "ship-complete").then_some(Self {
             line,
             confirmation_event_id,
+        })
+    }
+
+    #[cfg(feature = "preview-execution-proof")]
+    fn from_confirmed(order: &SavedOrder) -> Option<Self> {
+        use crate::{domain::ShipmentTerms, preview};
+
+        let confirmation = order.confirmation.as_ref()?;
+        if order.tenant_id != preview::TENANT.to_string()
+            || order.organization_id != preview::ORGANIZATION.to_string()
+            || confirmation.shipment_terms != Some(ShipmentTerms::ShipComplete)
+            || order.shipment_terms != confirmation.shipment_terms
+            || !order.draft.matches_preview_dispatch_line(&order.input)
+        {
+            return None;
+        }
+        Some(Self {
+            line: LineKey {
+                tenant_id: preview::TENANT,
+                organization_id: preview::ORGANIZATION,
+                order_id: order.draft.id,
+                line_id: order.draft.confirmation_payload().line_id,
+            },
+            confirmation_event_id: confirmation.message_id,
         })
     }
 }
@@ -231,5 +256,38 @@ impl LineKey {
 
 mod http;
 mod persistence;
+#[cfg(test)]
 mod tests;
 mod wire;
+
+#[cfg(feature = "preview-execution-proof")]
+pub(crate) use persistence::posting::receive::provision;
+
+#[cfg(feature = "preview-execution-proof")]
+use {super::Store, persistence::DispatchStore, std::io};
+
+#[cfg(feature = "preview-execution-proof")]
+async fn open(store: &Store) -> io::Result<DispatchStore> {
+    DispatchStore::open(store)
+        .await
+        .map_err(|_| io::Error::other("Could not initialize Sales dispatch storage"))
+}
+
+#[cfg(feature = "preview-execution-proof")]
+pub(crate) async fn router(
+    auth: erp4us_identity::Auth,
+    store: &Store,
+    dispatcher: Scope,
+) -> io::Result<axum::Router> {
+    Ok(http::router(auth, open(store).await?, dispatcher))
+}
+
+#[cfg(feature = "preview-execution-proof")]
+pub(crate) async fn relay(store: Store) -> io::Result<()> {
+    persistence::relay::run(&open(&store).await?).await
+}
+
+#[cfg(feature = "preview-execution-proof")]
+pub(crate) async fn consume(store: Store) -> io::Result<()> {
+    persistence::posting::receive::run(&open(&store).await?).await
+}

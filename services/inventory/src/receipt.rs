@@ -444,11 +444,16 @@ fn subtract(left: i32, right: i32) -> Option<i32> {
 mod tests;
 
 mod application;
+#[cfg(feature = "preview-execution-proof")]
+pub(super) mod execution;
 mod http;
 mod mongo;
 mod source;
 
-#[cfg(feature = "preview-receiving-proof")]
+#[cfg(any(
+    feature = "preview-receiving-proof",
+    feature = "preview-execution-proof"
+))]
 pub(super) async fn proof_router(
     db: &mongodb::Database,
     auth: erp4us_identity::Auth,

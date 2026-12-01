@@ -1,5 +1,7 @@
 use super::*;
-use crate::run_release::{Release, fixture, instruct, store::tests::fixture_options};
+use crate::run_release::{
+    PREVIEW_SCOPE, Release, fixture, instruct, store::tests::fixture_options,
+};
 use axum::{body::to_bytes, http::Method, serve::Listener};
 use mongodb::Client;
 use serde_json::{Value, json};
@@ -267,6 +269,7 @@ fn api(
     routes(Api {
         store,
         auth: auth(scope, permissions),
+        allowed_scope: (SCOPE.tenant, SCOPE.organization),
         observe: Box::new(|_| panic!("unexpected readiness lookup")),
         completion_actors,
     })
@@ -338,6 +341,35 @@ async fn each_post_requires_current_read_and_operation_grants_before_recovery() 
                     .0,
                 StatusCode::FORBIDDEN,
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn execution_rejects_granted_foreign_scopes_before_reading_owner_state() {
+    let (tenant, organization) = PREVIEW_SCOPE;
+    for (tenant, organization) in [(SCOPE.tenant, organization), (tenant, SCOPE.organization)] {
+        let scope = Scope {
+            tenant,
+            organization,
+            ..COMPLETER
+        };
+        let app = routes(Api {
+            store: FixtureRecords::default(),
+            auth: auth(scope, &[RUN_READ, RUN_RELEASE, RUN_COMPLETE]),
+            allowed_scope: PREVIEW_SCOPE,
+            observe: Box::new(|_| panic!("unexpected readiness lookup")),
+            completion_actors: vec![binding(scope, ActorKind::User)],
+        });
+        for resource in ["release", "completion"] {
+            for method in [Method::GET, Method::POST] {
+                assert_eq!(
+                    call(&app, method, &uri(resource), headers(scope), "")
+                        .await
+                        .0,
+                    StatusCode::FORBIDDEN,
+                );
+            }
         }
     }
 }
@@ -415,6 +447,7 @@ async fn each_command_enforces_its_byte_limit_and_exact_content() {
             ..Default::default()
         },
         auth: auth(SCOPE, &[RUN_READ, RUN_RELEASE]),
+        allowed_scope: (SCOPE.tenant, SCOPE.organization),
         observe: Box::new(|request| {
             Box::pin(async move {
                 assert_eq!(request.authorization, BEARER);
@@ -423,7 +456,6 @@ async fn each_command_enforces_its_byte_limit_and_exact_content() {
                 assert_eq!(request.scope.tenant, SCOPE.tenant);
                 assert_eq!(request.scope.organization, SCOPE.organization);
                 assert_eq!(request.run, fixture().0.run);
-                assert_eq!(request.expected_plan, PLAN);
                 let mut observation = fixture().1;
                 observation.ready = true;
                 observation.inputs[0].held = 20;
@@ -646,6 +678,7 @@ async fn mongo_http_reopens_original_release_and_completion() {
     let release = router(
         completed::Store::open(db.clone()).await.unwrap(),
         auth(SCOPE, &[RUN_READ, RUN_RELEASE]),
+        (SCOPE.tenant, SCOPE.organization),
         |_| async {
             let mut observation = fixture().1;
             observation.ready = true;
@@ -674,6 +707,7 @@ async fn mongo_http_reopens_original_release_and_completion() {
     let original_release = router(
         completed::Store::open(db.clone()).await.unwrap(),
         auth(SCOPE, &[RUN_READ, RUN_RELEASE]),
+        (SCOPE.tenant, SCOPE.organization),
         |_| async { panic!("exact recovery must not invoke the readiness callback") },
         vec![],
     );
@@ -703,6 +737,7 @@ async fn mongo_http_reopens_original_release_and_completion() {
     let app = router(
         completed::Store::open(db).await.unwrap(),
         auth(COMPLETER, &[RUN_READ, RUN_COMPLETE]),
+        (SCOPE.tenant, SCOPE.organization),
         |_| async { panic!("completion must not invoke readiness") },
         vec![binding(COMPLETER, ActorKind::User)],
     );

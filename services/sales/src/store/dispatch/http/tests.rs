@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::dispatch::tests::fixture;
+use crate::store::dispatch::{VerifiedShipComplete, persistence::DispatchStore, tests::fixture};
 use axum::{body::Body, http::Method, serve::Listener};
 use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use http_body_util::BodyExt;
@@ -163,12 +163,7 @@ impl Records for NoOwner {
         panic!("denied or invalid read reached the Sales store");
     }
 
-    async fn accept(
-        &self,
-        _: Request,
-        _: Option<VerifiedShipComplete>,
-        _: ActorKind,
-    ) -> Result<Outcome, Reject> {
+    async fn accept(&self, _: Request, _: ActorKind) -> Result<Outcome, Reject> {
         panic!("denied or invalid action reached the Sales store");
     }
 }
@@ -177,7 +172,8 @@ fn denial_router(scope: Scope, grants: &[&str], dispatchers: Vec<DispatcherBindi
     routes(Api {
         store: NoOwner,
         auth: auth(scope, grants),
-        fixture_terms: None,
+        tenant: scope.tenant,
+        organization: scope.organization,
         dispatchers,
     })
 }
@@ -242,6 +238,27 @@ async fn current_grants_and_verified_scope_precede_parsing_or_lookup() {
                 status,
             );
         }
+    }
+
+    // Even an otherwise valid Sales read grant must match the enabled route's organization.
+    let foreign_grant = Scope {
+        organization: OTHER,
+        ..scope
+    };
+    let app = routes(Api {
+        store: NoOwner,
+        auth: auth(foreign_grant, &[READ, DISPATCH]),
+        tenant: scope.tenant,
+        organization: scope.organization,
+        dispatchers: vec![dispatcher(foreign_grant)],
+    });
+    for method in [Method::GET, Method::POST] {
+        assert_eq!(
+            call(&app, method, &malformed_path, headers(foreign_grant), "{")
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+        );
     }
 }
 
@@ -373,6 +390,37 @@ fn contract_view(saved: &Accepted) -> Value {
     view
 }
 
+struct FixtureRecords {
+    store: DispatchStore,
+    terms: Option<VerifiedShipComplete>,
+}
+
+impl Records for FixtureRecords {
+    async fn by_line(&self, line: LineKey) -> Result<Option<Accepted>, Reject> {
+        self.store.by_line(line).await
+    }
+
+    async fn accept(&self, request: Request, kind: ActorKind) -> Result<Outcome, Reject> {
+        self.store.accept(request, self.terms, kind).await
+    }
+}
+
+fn fixture_router(
+    auth: Auth,
+    store: DispatchStore,
+    allowed: Scope,
+    terms: Option<VerifiedShipComplete>,
+    dispatchers: Vec<DispatcherBinding>,
+) -> Router {
+    routes(Api {
+        auth,
+        store: FixtureRecords { store, terms },
+        tenant: allowed.tenant,
+        organization: allowed.organization,
+        dispatchers,
+    })
+}
+
 pub(in crate::store::dispatch) async fn prove_acceptance(
     store: &DispatchStore,
     request: Request,
@@ -381,7 +429,13 @@ pub(in crate::store::dispatch) async fn prove_acceptance(
     let scope = caller(request);
     let auth = auth(scope, &[READ, DISPATCH]);
     let path = uri(request.line);
-    let without_terms = router(auth.clone(), store.clone(), None, vec![dispatcher(scope)]);
+    let without_terms = fixture_router(
+        auth.clone(),
+        store.clone(),
+        scope,
+        None,
+        vec![dispatcher(scope)],
+    );
     assert_eq!(
         call(&without_terms, Method::GET, &path, headers(scope), "").await,
         (StatusCode::NOT_FOUND, Value::Null),
@@ -397,7 +451,13 @@ pub(in crate::store::dispatch) async fn prove_acceptance(
         .await,
         (StatusCode::CONFLICT, json!({"code": "dispatch_ineligible"})),
     );
-    let app = router(auth, store.clone(), Some(terms), vec![dispatcher(scope)]);
+    let app = fixture_router(
+        auth,
+        store.clone(),
+        scope,
+        Some(terms),
+        vec![dispatcher(scope)],
+    );
     for (changed, code) in [
         (
             Request {
@@ -460,14 +520,15 @@ pub(in crate::store::dispatch) async fn prove_recovery(store: &DispatchStore, sa
         actor: OTHER,
         ..scope
     };
-    let read = router(auth(other, &[READ]), store.clone(), None, vec![]);
+    let read = fixture_router(auth(other, &[READ]), store.clone(), scope, None, vec![]);
     assert_eq!(
         call(&read, Method::GET, &path, headers(other), "").await,
         (StatusCode::OK, contract_view(saved)),
     );
-    let retry = router(
+    let retry = fixture_router(
         auth(scope, &[READ, DISPATCH]),
         store.clone(),
+        scope,
         None,
         vec![dispatcher(scope)],
     );
@@ -482,9 +543,10 @@ pub(in crate::store::dispatch) async fn prove_recovery(store: &DispatchStore, sa
         .await,
         (StatusCode::OK, contract_view(saved)),
     );
-    let different_actor = router(
+    let different_actor = fixture_router(
         auth(other, &[READ, DISPATCH]),
         store.clone(),
+        scope,
         None,
         vec![dispatcher(other)],
     );
@@ -509,10 +571,11 @@ pub(in crate::store::dispatch) async fn prove_recovery(store: &DispatchStore, sa
             ..other
         },
     ] {
-        let foreign_read = router(auth(foreign, &[READ]), store.clone(), None, vec![]);
+        let foreign_read =
+            fixture_router(auth(foreign, &[READ]), store.clone(), scope, None, vec![]);
         assert_eq!(
             call(&foreign_read, Method::GET, &path, headers(foreign), "").await,
-            (StatusCode::NOT_FOUND, Value::Null),
+            (StatusCode::FORBIDDEN, Value::Null),
         );
     }
 }

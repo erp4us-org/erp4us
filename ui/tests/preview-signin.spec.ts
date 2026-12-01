@@ -1,9 +1,14 @@
 import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { verifyReceiptBrowser } from './receipt-browser-walkthrough';
 import { verifyReceiptOwners } from './receipt-owner-probe';
+import { executionWalkthrough } from './execution-browser-walkthrough';
 
 test.use({ ignoreHTTPSErrors: true }); // Only for the locally generated preview certificate.
+
+const execution = process.env.ERP4US_EXECUTION_E2E === '1';
+const origin = execution ? 'http://127.0.0.1:14200' : 'http://127.0.0.1:4200';
 
 async function login(
   page: Page,
@@ -14,14 +19,35 @@ async function login(
     | 'department-approver'
     | 'budget-approver'
     | 'purchase-issuer'
-    | 'purchase-receiver',
+    | 'purchase-receiver'
+    | 'manufacturing-releaser'
+    | 'manufacturing-completer'
+    | 'sales-dispatcher',
 ) {
+  const identity = execution
+    ? process.env.ERP4US_IDENTITY_DIR
+    : '../.erp4us-preview';
+  if (!identity) throw new Error('The isolated execution identity is required');
   const passwords: Record<string, string> = JSON.parse(
-    readFileSync('../.erp4us-preview/credentials.json', 'utf8'),
+    readFileSync(join(identity, 'credentials.json'), 'utf8'),
   );
+  if (execution) {
+    const config = JSON.parse(
+      readFileSync(join(identity, 'demo-oidc.json'), 'utf8'),
+    );
+    // Vite still serves the Angular UI; only the public local realm
+    // metadata comes from the disposable directory.
+    await page.route('**/demo-oidc.json', (route) =>
+      route.fulfill({ json: config }),
+    );
+  }
   await page.goto('/local-access');
   await page.getByRole('button', { name: 'Sign in with Keycloak' }).click();
-  await page.waitForURL('https://127.0.0.1:9443/**');
+  await page.waitForURL(
+    execution
+      ? 'https://127.0.0.1:19443/realms/erp4us-execution/**'
+      : 'https://127.0.0.1:9443/**',
+  );
   await page.locator('#username').fill(user);
   await page.locator('#password').fill(passwords[user]);
   await page.locator('#kc-login').click();
@@ -35,7 +61,7 @@ async function login(
       timeout: 20000,
     });
   }
-  await expect(page).toHaveURL('http://127.0.0.1:4200/');
+  await expect(page).toHaveURL(`${origin}/`);
 }
 
 test('real OIDC: production planner calculates the NovaMotion bill of materials', async ({
@@ -177,13 +203,15 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
     );
   if (process.env.ERP4US_BUDGET_APPROVAL_E2E === '1') {
     test.setTimeout(
-      receiptBrowser
-        ? 210000
-        : receiptProbe
-          ? 150000
-          : issuance
-            ? 100000
-            : 70000,
+      execution
+        ? 420000
+        : receiptBrowser
+          ? 210000
+          : receiptProbe
+            ? 150000
+            : issuance
+              ? 100000
+              : 70000,
     );
   }
   await login(page, 'production');
@@ -194,6 +222,11 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
     .selectOption({ label: 'CUS-ATLAS · Atlas Handling Technologies GmbH' });
   await expect(page.getByRole('option', { name: /NM-1000/ })).toHaveCount(1);
   await page.getByLabel('Pieces', { exact: true }).fill('10');
+  if (execution) {
+    const terms = page.getByTestId('sales-ship-complete');
+    await expect(terms).not.toBeChecked();
+    await terms.check();
+  }
   const saved = page.waitForResponse(
     (response) =>
       response.url().endsWith('/v1/sales/orders') &&
@@ -202,7 +235,16 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
   await page.getByRole('button', { name: 'Save draft' }).click();
   const draft = await saved;
   expect(draft.status()).toBe(201);
-  const { id } = await draft.json();
+  const { id, line } = await draft.json();
+  if (execution) {
+    expect(line).toMatchObject({
+      sku: 'NM-1000',
+      product_revision: 'A',
+      pieces: '10',
+      unit_price: '2490.00',
+      shipment_terms: 'ship-complete',
+    });
+  }
   await expect(page.getByText('Draft saved: EUR 24900.00')).toBeVisible();
   await page.getByRole('link', { name: 'Manufacturing' }).click();
   await page.getByRole('link', { name: 'Sales orders' }).click();
@@ -223,7 +265,13 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
     response.url().endsWith(`/v1/sales/orders/${id}/confirmation`),
   );
   await page.getByRole('button', { name: 'Confirm order' }).click();
-  expect((await committed).status()).toBe(200);
+  const confirmation = await committed;
+  expect(confirmation.status()).toBe(200);
+  if (execution)
+    expect(await confirmation.json()).toMatchObject({
+      line: { id: line.id, shipment_terms: 'ship-complete' },
+      total: '24900.00',
+    });
   await expect(
     match.getByRole('cell', { name: 'Confirmed', exact: true }),
   ).toBeVisible();
@@ -334,7 +382,10 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
       ['department-approver', 'Department approval'],
       ['budget-approver', 'Budget approval'],
     ] as const) {
-      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      const context = await browser.newContext({
+        baseURL: origin,
+        ignoreHTTPSErrors: true,
+      });
       try {
         const approver = await context.newPage();
         await login(approver, user);
@@ -382,7 +433,10 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
     const confirmationName = 'Issue local purchase orders';
     const heading = 'Issued purchase orders';
     await expect(page.getByRole('button', { name: reviewName })).toHaveCount(0);
-    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const context = await browser.newContext({
+      baseURL: origin,
+      ignoreHTTPSErrors: true,
+    });
     let purchaseOrderId: string;
     try {
       const issuer = await context.newPage();
@@ -466,8 +520,25 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
         verifyReceiptOwners(browser, login, batch));
     }
     if (receiptBrowser) {
+      const walkthrough = execution
+        ? executionWalkthrough(browser, login, origin, id, line.id)
+        : undefined;
       await test.step('Receive all issued material through the browser, including recovery after a lost reply', () =>
-        verifyReceiptBrowser(browser, login, id));
+        verifyReceiptBrowser(browser, login, id, {
+          baseURL: origin,
+          afterPartial: walkthrough?.afterPartialReceipt,
+          splitRails: execution,
+        }));
+      if (walkthrough) {
+        await test.step(
+          'Release and complete three exact runs through distinct actors',
+          walkthrough.manufacture,
+        );
+        await test.step(
+          'Reject partial dispatch, ship all ten and reopen the committed posting',
+          walkthrough.dispatch,
+        );
+      }
     }
   }
 });

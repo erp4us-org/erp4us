@@ -1,4 +1,4 @@
-//! Unmounted HTTP boundary for the proposed production-run contracts.
+//! HTTP boundary for the production-run contracts.
 
 use super::{
     Intent, Item, MAX_PIECES, Observation, ReadinessFailure, Reject, RunKey, completion,
@@ -39,7 +39,6 @@ pub(super) struct ReadinessRequest {
     pub(super) authorization: HeaderValue,
     pub(super) scope: Scope,
     pub(super) run: RunKey,
-    pub(super) expected_plan: Uuid,
 }
 
 type ObservationFuture =
@@ -56,6 +55,7 @@ pub(super) struct CompletionActorBinding {
 struct Api<S> {
     store: S,
     auth: Auth,
+    allowed_scope: (Uuid, Uuid),
     observe: Box<Observe>,
     completion_actors: Vec<CompletionActorBinding>,
 }
@@ -63,6 +63,7 @@ struct Api<S> {
 pub(super) fn router<F>(
     store: completed::Store,
     auth: Auth,
+    allowed_scope: (Uuid, Uuid),
     observe: impl Fn(ReadinessRequest) -> F + Send + Sync + 'static,
     completion_actors: Vec<CompletionActorBinding>,
 ) -> Router
@@ -72,6 +73,7 @@ where
     routes(Api {
         store,
         auth,
+        allowed_scope,
         observe: Box::new(move |request| Box::pin(observe(request))),
         completion_actors,
     })
@@ -201,25 +203,28 @@ fn scope_id(headers: &HeaderMap, name: &str) -> Result<Uuid, Rejection> {
     }
 }
 
-fn authorize(
-    auth: &Auth,
-    headers: &HeaderMap,
-    operation: Option<&str>,
-) -> Result<Scope, Rejection> {
-    let read = auth.authorize(headers, RUN_READ);
-    if matches!(read, Err(Denial::Unauthenticated)) {
-        return Err(StatusCode::UNAUTHORIZED.into());
+impl<S> Api<S> {
+    fn authorize(&self, headers: &HeaderMap, operation: Option<&str>) -> Result<Scope, Rejection> {
+        let read = self.auth.authorize(headers, RUN_READ);
+        if matches!(read, Err(Denial::Unauthenticated)) {
+            return Err(StatusCode::UNAUTHORIZED.into());
+        }
+        let tenant = scope_id(headers, TENANT_HEADER)?;
+        let organization = scope_id(headers, ORGANIZATION_HEADER)?;
+        let scope = read.map_err(auth_status)?;
+        if (scope.tenant, scope.organization) != (tenant, organization)
+            || (tenant, organization) != self.allowed_scope
+            || scope.actor.is_nil()
+        {
+            return Err(StatusCode::FORBIDDEN.into());
+        }
+        if let Some(permission) = operation {
+            self.auth
+                .authorize(headers, permission)
+                .map_err(auth_status)?;
+        }
+        Ok(scope)
     }
-    let tenant = scope_id(headers, TENANT_HEADER)?;
-    let organization = scope_id(headers, ORGANIZATION_HEADER)?;
-    let scope = read.map_err(auth_status)?;
-    if let Some(permission) = operation {
-        auth.authorize(headers, permission).map_err(auth_status)?;
-    }
-    if scope.tenant != tenant || scope.organization != organization || scope.actor.is_nil() {
-        return Err(StatusCode::FORBIDDEN.into());
-    }
-    Ok(scope)
 }
 
 fn auth_status(denial: Denial) -> StatusCode {
@@ -343,7 +348,7 @@ async fn get_release<S: Records>(
     path: Result<Path<RunPath>, PathRejection>,
     headers: HeaderMap,
 ) -> Result<Json<ReleaseView>, Rejection> {
-    let scope = authorize(&api.auth, &headers, None)?;
+    let scope = api.authorize(&headers, None)?;
     let run = selected(path, scope)?;
     let saved = api
         .store
@@ -358,7 +363,7 @@ async fn post_release<S: Records>(
     path: Result<Path<RunPath>, PathRejection>,
     request: Request,
 ) -> Result<(StatusCode, Json<ReleaseView>), Rejection> {
-    let scope = authorize(&api.auth, request.headers(), Some(RUN_RELEASE))?;
+    let scope = api.authorize(request.headers(), Some(RUN_RELEASE))?;
     let run = selected(path, scope)?;
     let mut authorization = request
         .headers()
@@ -382,7 +387,6 @@ async fn post_release<S: Records>(
             authorization,
             scope,
             run,
-            expected_plan,
         };
         tokio::time::timeout(OBSERVATION_LIMIT, async { (api.observe)(request).await })
             .await
@@ -401,7 +405,7 @@ async fn get_completion<S: Records>(
     path: Result<Path<RunPath>, PathRejection>,
     headers: HeaderMap,
 ) -> Result<Json<CompletionView>, Rejection> {
-    let scope = authorize(&api.auth, &headers, None)?;
+    let scope = api.authorize(&headers, None)?;
     let run = selected(path, scope)?;
     let saved = api
         .store
@@ -416,7 +420,7 @@ async fn post_completion<S: Records>(
     path: Result<Path<RunPath>, PathRejection>,
     request: Request,
 ) -> Result<(StatusCode, Json<CompletionView>), Rejection> {
-    let scope = authorize(&api.auth, request.headers(), Some(RUN_COMPLETE))?;
+    let scope = api.authorize(request.headers(), Some(RUN_COMPLETE))?;
     let kind = completing_actor(&api.completion_actors, scope)?;
     let run = selected(path, scope)?;
     let input: CompletionBody = body(request).await?;

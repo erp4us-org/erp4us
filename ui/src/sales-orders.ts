@@ -1,17 +1,35 @@
-import { Component, effect, inject, signal } from '@angular/core';
+import {
+  afterNextRender,
+  Component,
+  computed,
+  effect,
+  ElementRef,
+  inject,
+  Injector,
+  signal,
+  viewChild,
+} from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import {
   LucideArrowRight,
   LucideCheck,
   LucideClipboardCheck,
+  LucideListChecks,
   LucidePlus,
   LucideSave,
   LucideX,
 } from '@lucide/angular';
 import { ArticleApi } from './article-api';
+import {
+  ExecutionPreview,
+  isPreviewProduct,
+  runPins,
+} from './execution-preview-api';
 import type { Message } from './messages';
 import { Preferences } from './preferences';
+import { ProductionExecution } from './production-execution';
+import { SalesDispatch } from './sales-dispatch';
 import { Feedback, PageHeading } from './ui';
 
 interface Customer {
@@ -42,6 +60,7 @@ interface Order {
     pieces: string;
     unit_price: string;
     unit: string;
+    shipment_terms?: 'ship-complete';
   };
 }
 interface Page<T> {
@@ -83,11 +102,14 @@ async function fetchJson<T>(
     LucideArrowRight,
     LucideCheck,
     LucideClipboardCheck,
+    LucideListChecks,
     LucidePlus,
     LucideSave,
     LucideX,
     Feedback,
     PageHeading,
+    ProductionExecution,
+    SalesDispatch,
   ],
   template: `
     <erp-page-heading
@@ -105,7 +127,8 @@ async function fetchJson<T>(
           <select
             id="sales-customer"
             name="customer"
-            [(ngModel)]="customerIndex"
+            [ngModel]="customerIndex"
+            (ngModelChange)="selectCustomer($event)"
             [disabled]="saving() || !!saved()"
           >
             @for (item of customers(); track item.id; let i = $index) {
@@ -126,7 +149,8 @@ async function fetchJson<T>(
           <select
             id="sales-product"
             name="product"
-            [(ngModel)]="productIndex"
+            [ngModel]="productIndex"
+            (ngModelChange)="selectProduct($event)"
             [disabled]="saving() || !!saved()"
           >
             @for (item of products(); track $index; let i = $index) {
@@ -146,6 +170,21 @@ async function fetchJson<T>(
             [disabled]="saving() || !!saved()"
             required
           />
+          @if (canChooseTerms()) {
+            <label>
+              <input
+                type="checkbox"
+                class="shipment-terms"
+                name="shipComplete"
+                data-testid="sales-ship-complete"
+                [(ngModel)]="shipComplete"
+                aria-describedby="sales-ship-complete-help"
+                [disabled]="saving() || !!saved()"
+              />
+              {{ preview.texts().terms }}
+            </label>
+            <p id="sales-ship-complete-help">{{ preview.texts().termsHelp }}</p>
+          }
           <div class="actions">
             @if (saved(); as order) {
               <p>
@@ -169,6 +208,9 @@ async function fetchJson<T>(
             }
           </div>
           <erp-feedback [message]="formMessage() ? t()(formMessage()!) : ''" />
+          @if (termsInvalid()) {
+            <erp-feedback [message]="preview.texts().termsHelp" />
+          }
         </form>
       }
       <section class="card sales-list">
@@ -183,7 +225,7 @@ async function fetchJson<T>(
                 <th scope="col">{{ t()('planningPieces') }}</th>
                 <th scope="col">{{ t()('salesOrderTotal') }}</th>
                 <th scope="col">{{ t()('salesOrderStatus') }}</th>
-                @if (api.canConfirmSales() || api.canReadReservation()) {
+                @if (showActions()) {
                   <th scope="col">{{ t()('salesActions') }}</th>
                 }
               </tr>
@@ -208,7 +250,7 @@ async function fetchJson<T>(
                       )
                     }}
                   </td>
-                  @if (api.canConfirmSales() || api.canReadReservation()) {
+                  @if (showActions()) {
                     <td>
                       @if (order.status === 'draft' && api.canConfirmSales()) {
                         <button
@@ -233,6 +275,24 @@ async function fetchJson<T>(
                           >{{ t()('reservationLink') }}</a
                         >
                       }
+                      @if (canOpenExecution(order)) {
+                        <button
+                          type="button"
+                          data-testid="execution-details-open"
+                          [attr.aria-expanded]="
+                            executionOrder()?.id === order.id
+                          "
+                          [attr.aria-controls]="
+                            executionOrder()?.id === order.id
+                              ? 'sales-execution'
+                              : null
+                          "
+                          (click)="toggleExecution(order)"
+                        >
+                          <svg lucideListChecks aria-hidden="true"></svg
+                          >{{ preview.texts().details }}
+                        </button>
+                      }
                     </td>
                   }
                 </tr>
@@ -246,6 +306,43 @@ async function fetchJson<T>(
           </button>
         }
       </section>
+      @if (executionOrder(); as order) {
+        @if (canOpenExecution(order)) {
+          <section
+            id="sales-execution"
+            aria-labelledby="sales-execution-heading"
+          >
+            <h2 #executionHeading id="sales-execution-heading" tabindex="-1">
+              {{ preview.texts().details }} · {{ order.customer.name }}
+            </h2>
+            <p>
+              {{ order.id }} · {{ order.line.sku }}/{{
+                order.line.product_revision
+              }}
+              · {{ order.line.pieces }} {{ order.line.unit }}
+            </p>
+            @if (preview.access()?.readiness || preview.access()?.runRead) {
+              <h3>{{ preview.texts().heading }}</h3>
+              @for (sku of runPins; track sku) {
+                <erp-production-execution
+                  [orderId]="order.id"
+                  [lineId]="order.line.id"
+                  [sku]="sku"
+                />
+              }
+            }
+            @if (
+              preview.access()?.dispatch ||
+              order.line.shipment_terms === 'ship-complete'
+            ) {
+              <erp-sales-dispatch
+                [orderId]="order.id"
+                [lineId]="order.line.id"
+              />
+            }
+          </section>
+        }
+      }
       @if (api.canConfirmSales() && reviewOrder(); as order) {
         <section
           class="card form-width"
@@ -260,6 +357,11 @@ async function fetchJson<T>(
             {{ order.total }}
           </p>
           <p>{{ t()('salesConfirmationHelp') }}</p>
+          @if (
+            preview.enabled() && order.line.shipment_terms === 'ship-complete'
+          ) {
+            <p>{{ preview.texts().savedTerms }}</p>
+          }
           <erp-feedback
             [message]="confirmationMessage() ? t()(confirmationMessage()!) : ''"
           />
@@ -311,17 +413,23 @@ async function fetchJson<T>(
         font-weight: normal;
         overflow-wrap: anywhere;
       }
+      .shipment-terms {
+        width: auto;
+      }
     `,
   ],
 })
 export class SalesOrders {
   readonly api = inject(ArticleApi);
+  readonly preview = inject(ExecutionPreview);
+  readonly runPins = runPins;
   readonly t = inject(Preferences).t;
   readonly customers = signal<Customer[]>([]);
   readonly products = signal<Product[]>([]);
   readonly nextCustomer = signal<string | null>(null);
   readonly orders = signal<Page<Order>>({ items: [], next_after: null });
   readonly formMessage = signal<Message | null>(null);
+  readonly termsInvalid = signal(false);
   readonly listMessage = signal<Message | null>(null);
   readonly saving = signal(false);
   readonly saved = signal<Order | null>(null);
@@ -329,9 +437,29 @@ export class SalesOrders {
   readonly confirmationPending = signal(false);
   readonly confirmationMessage = signal<Message | null>(null);
   readonly confirmationNotice = signal<Message | null>(null);
+  private readonly executionSelection = signal<{
+    order: Order;
+    context: ReturnType<ArticleApi['scopedContext']>;
+  } | null>(null);
+  readonly executionOrder = computed(() => {
+    const selection = this.executionSelection();
+    return selection?.context === this.api.scopedContext()
+      ? selection.order
+      : null;
+  });
+  private readonly injector = inject(Injector);
+  private readonly executionHeading =
+    viewChild<ElementRef<HTMLHeadingElement>>('executionHeading');
+  readonly showActions = computed(
+    () =>
+      this.api.canConfirmSales() ||
+      this.api.canReadReservation() ||
+      this.orders().items.some((order) => this.canOpenExecution(order)),
+  );
   customerIndex = 0;
   productIndex = 0;
   pieces = '';
+  shipComplete = false;
   private access?: { headers: Record<string, string>; signal: AbortSignal };
   private orderLoad?: AbortController;
   private customerLoad?: AbortController;
@@ -348,6 +476,7 @@ export class SalesOrders {
       this.products.set([]);
       this.nextCustomer.set(null);
       this.orders.set({ items: [], next_after: null });
+      this.executionSelection.set(null);
       this.newDraft();
       this.cancelReview();
       this.confirmationPending.set(false);
@@ -381,6 +510,7 @@ export class SalesOrders {
       const page = await fetchJson<Page<Order>>(path, access.headers, signal);
       if (!signal.aborted) {
         this.orders.set(page);
+        this.executionSelection.set(null);
         this.listMessage.set(page.items.length ? null : 'salesNoOrders');
       }
     } catch {
@@ -403,7 +533,7 @@ export class SalesOrders {
         signal,
       );
       if (!signal.aborted) {
-        this.customerIndex = 0;
+        this.selectCustomer(0);
         this.customers.set(
           page.items.filter((customer) => customer.profile?.currency === 'EUR'),
         );
@@ -434,7 +564,60 @@ export class SalesOrders {
     this.command = undefined;
     this.saved.set(null);
     this.formMessage.set(null);
+    this.termsInvalid.set(false);
     this.pieces = '';
+    this.shipComplete = false;
+  }
+
+  selectProduct(index: number) {
+    this.productIndex = index;
+    this.shipComplete = false;
+    this.termsInvalid.set(false);
+  }
+
+  selectCustomer(index: number) {
+    this.customerIndex = index;
+    this.shipComplete = false;
+    this.termsInvalid.set(false);
+  }
+
+  canChooseTerms() {
+    const product = this.products()[this.productIndex];
+    return (
+      !!this.preview.access() &&
+      this.customers()[this.customerIndex]?.code === 'CUS-ATLAS' &&
+      !!product &&
+      isPreviewProduct(product.sku, product.revision)
+    );
+  }
+
+  canOpenExecution(order: Order) {
+    const access = this.preview.access();
+    return (
+      !!access?.salesRead &&
+      order.status === 'confirmed' &&
+      isPreviewProduct(order.line.sku, order.line.product_revision) &&
+      (access.readiness ||
+        access.runRead ||
+        access.dispatch ||
+        order.line.shipment_terms === 'ship-complete')
+    );
+  }
+
+  toggleExecution(order: Order) {
+    if (!this.canOpenExecution(order)) return;
+    if (this.executionOrder()?.id === order.id) {
+      this.executionSelection.set(null);
+      return;
+    }
+    this.executionSelection.set({ order, context: this.api.scopedContext() });
+    afterNextRender(
+      () => {
+        if (this.executionOrder()?.id === order.id)
+          this.executionHeading()?.nativeElement.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   async create() {
@@ -448,6 +631,7 @@ export class SalesOrders {
       !this.api.canCreateSalesDraft()
     )
       return;
+    this.termsInvalid.set(false);
     if (
       !customer ||
       !product ||
@@ -456,11 +640,18 @@ export class SalesOrders {
       this.formMessage.set('salesInvalid');
       return;
     }
+    if (this.shipComplete && (!this.canChooseTerms() || this.pieces !== '10')) {
+      this.termsInvalid.set(true);
+      return;
+    }
     const input = {
       customer_id: customer.id,
       sku: product.sku,
       product_revision: product.revision,
       pieces: this.pieces,
+      ...(this.shipComplete
+        ? { shipment_terms: 'ship-complete' as const }
+        : {}),
     };
     const identity = JSON.stringify(input);
     if (this.command?.identity !== identity)

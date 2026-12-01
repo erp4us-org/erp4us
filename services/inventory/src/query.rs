@@ -108,20 +108,37 @@ fn proof_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
     }
 }
 
-pub(super) async fn serve() -> io::Result<()> {
+pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<()> {
     let receiving_proof = proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())?;
     let auth = Auth::load(
         &preview::required("ERP4US_IDENTITY_POLICY")?,
         &preview::required("ERP4US_ISSUER_JWKS")?,
     )?;
-    let db = preview::open().await?;
-    #[cfg(feature = "preview-receiving-proof")]
+    let db = if execution.is_some() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), preview::open())
+            .await
+            .map_err(|_| {
+                io::Error::other("Inventory execution storage configuration timed out")
+            })??
+    } else {
+        preview::open().await?
+    };
+    #[cfg(feature = "preview-execution-proof")]
+    let readiness = execution
+        .map(|warehouse| crate::receipt::execution::readiness_router(&db, auth.clone(), warehouse));
+    #[cfg(any(
+        feature = "preview-receiving-proof",
+        feature = "preview-execution-proof"
+    ))]
     let proof = if receiving_proof {
         Some(crate::receipt::proof_router(&db, auth.clone()).await?)
     } else {
         None
     };
-    #[cfg(not(feature = "preview-receiving-proof"))]
+    #[cfg(not(any(
+        feature = "preview-receiving-proof",
+        feature = "preview-execution-proof"
+    )))]
     let _ = receiving_proof;
     let ready = db.clone();
     let bind = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8093".into());
@@ -166,9 +183,17 @@ pub(super) async fn serve() -> io::Result<()> {
             },
         ))
         .with_state(Inventory { db, auth });
-    #[cfg(feature = "preview-receiving-proof")]
+    #[cfg(any(
+        feature = "preview-receiving-proof",
+        feature = "preview-execution-proof"
+    ))]
     let router = match proof {
         Some(proof) => router.merge(proof),
+        None => router,
+    };
+    #[cfg(feature = "preview-execution-proof")]
+    let router = match readiness {
+        Some(readiness) => router.merge(readiness),
         None => router,
     };
     axum::serve(listener, router).await

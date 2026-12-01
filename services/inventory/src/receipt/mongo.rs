@@ -1,4 +1,4 @@
-//! Test-gated Inventory persistence for the proposed waiting-plan receipt.
+//! Inventory persistence for the waiting-plan receipt and execution proof.
 //!
 //! A scoped receipt ID is reserved at preparation. A separate fixed-size slot
 //! points to the current receipt for the verified actor and selection. Advancing
@@ -37,23 +37,25 @@ use tokio::{
 };
 use uuid::Uuid;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "preview-execution-proof"))]
 mod dispatch;
 mod fact;
 #[cfg(test)]
 mod outbox;
-#[cfg(test)]
+#[cfg(any(test, feature = "preview-execution-proof"))]
 mod production;
-#[cfg(test)]
+#[cfg(any(test, feature = "preview-execution-proof"))]
 mod readiness;
-#[cfg(test)]
-mod receive;
+#[cfg(any(test, feature = "preview-execution-proof"))]
+pub(super) mod receive;
 mod records;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "preview-execution-proof")]
+pub(super) use dispatch::outbox::Failure as DispatchRelayFailure;
 pub(super) use fact::ActorKind;
-#[cfg(test)]
+#[cfg(any(test, feature = "preview-execution-proof"))]
 pub(super) use readiness::Observation;
 use records::{
     SCHEMA, purchase_key, receipt_key, receipt_ref, row_key, sales_key, selection_key, stock_key,
@@ -194,6 +196,8 @@ fn purchase_index() -> IndexModel {
 pub(super) struct Store {
     db: Database,
     posting_slots: Arc<Semaphore>,
+    #[cfg(any(test, feature = "preview-execution-proof"))]
+    execution_warehouse: Option<Uuid>,
 }
 
 impl Store {
@@ -228,7 +232,28 @@ impl Store {
         Self {
             db: db.clone(),
             posting_slots: Arc::new(Semaphore::new(MAX_POSTS)),
+            #[cfg(any(test, feature = "preview-execution-proof"))]
+            execution_warehouse: None,
         }
+    }
+
+    #[cfg(any(test, feature = "preview-execution-proof"))]
+    pub(super) fn for_execution(db: &Database, warehouse: Uuid) -> Self {
+        Self {
+            execution_warehouse: Some(warehouse),
+            ..Self::from_database(db)
+        }
+    }
+
+    #[cfg(any(test, feature = "preview-execution-proof"))]
+    fn check_execution_warehouse(&self, warehouse: Uuid) -> Result<(), Reject> {
+        if self
+            .execution_warehouse
+            .is_some_and(|allowed| allowed != warehouse)
+        {
+            return Err(Reject::UnverifiedDestination);
+        }
+        Ok(())
     }
 
     fn majority_read(&self, name: &str) -> Collection<Document> {

@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / ".erp4us-preview"
 ISSUER = "https://127.0.0.1:9443/realms/erp4us-preview"
 ORIGIN = "http://127.0.0.1:4200"
+EXECUTION_REALM = "erp4us-execution"
+EXECUTION_ISSUER = f"https://127.0.0.1:19443/realms/{EXECUTION_REALM}"
+EXECUTION_ORIGIN = "http://127.0.0.1:14200"
 CLIENT = "erp4us-workspace"
 AUDIENCE = "erp4us-master-data"
 NOVA = ("ddcae139-c1e8-47d2-8b48-349cb6f30ce5", "3e793fb5-75a7-45f6-8f66-45a58fcec674")
@@ -30,6 +33,18 @@ ISSUANCE_PREVIEW = os.getenv("ERP4US_PREVIEW_PURCHASE_ISSUANCE") == "1"
 RECEIVING_PREVIEW = os.getenv("ERP4US_PREVIEW_RECEIVING") == "1"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
+EXECUTION_ROLES = {
+    "manufacturing-releaser": ("a14f4575-645d-464d-b761-e934a411ce34", [
+        "sales.order.read", "inventory.material-plan.read", "inventory.production-readiness.read",
+        "manufacturing.production-run.read", "manufacturing.production-run.release",
+    ]),
+    "manufacturing-completer": ("77fdd437-656f-4696-9dbb-fc948592ee30", [
+        "sales.order.read", "manufacturing.production-run.read", "manufacturing.production-run.complete",
+    ]),
+    "sales-dispatcher": ("e10bb4e1-669c-46c9-94c9-a5b00b6d6851", [
+        "sales.order.read", "inventory.reservation.read", "sales.order.dispatch",
+    ]),
+}
 if BUDGET_PREVIEW:
     USERS.update({name: subject for name, (subject, _) in APPROVERS.items()})
 if BUDGET_PREVIEW and ISSUANCE_PREVIEW:
@@ -49,7 +64,7 @@ def grant(scope, permissions):
     return {"tenant_id": scope[0], "organization_id": scope[1], "permissions": permissions}
 
 
-def identity_policy():
+def identity_policy(issuer=ISSUER, *, execution=False):
     principals = {
         USERS["production"]: {"actor_id": USERS["production"], "grants": [grant(NOVA, [
             "manufacturing.plan.read", "master-data.article.read", "master-data.article.register",
@@ -72,8 +87,8 @@ def identity_policy():
     if "purchase-issuer" in USERS:
         buyer = principals[USERS["production"]]["grants"][0]
         buyer["permissions"].append(PURCHASE_READ)
-        issuer = USERS["purchase-issuer"]
-        principals[issuer] = {"actor_id": issuer, "grants": [grant(NOVA, [
+        issuer_subject = USERS["purchase-issuer"]
+        principals[issuer_subject] = {"actor_id": issuer_subject, "grants": [grant(NOVA, [
             "sales.order.read", "inventory.reservation.read", "inventory.material-plan.read",
             "procurement.proposal.read", PURCHASE_READ, PURCHASE_ISSUE,
         ])]}
@@ -84,28 +99,42 @@ def identity_policy():
             "procurement.purchase-order.receipt-source.read",
             "inventory.purchase-receipt.read", "inventory.purchase-receipt.post",
         ])]}
-    return {"issuer": ISSUER, "audience": AUDIENCE, "principals": principals}
+    if execution:
+        for subject, permissions in EXECUTION_ROLES.values():
+            principals[subject] = {"actor_id": subject, "grants": [grant(NOVA, permissions)]}
+    return {"issuer": issuer, "audience": AUDIENCE, "principals": principals}
 
 
-def prepare():
+def prepare(demo=DEMO, *, execution=False):
     if RECEIVING_PREVIEW and not (BUDGET_PREVIEW and ISSUANCE_PREVIEW):
         raise SystemExit("The receiving test realm requires both the budget and purchase issuance preview options")
     if ISSUANCE_PREVIEW and not BUDGET_PREVIEW:
         raise SystemExit("The purchase issuance preview requires ERP4US_PREVIEW_BUDGET_APPROVALS=1")
-    if DEMO.exists():
-        if not (DEMO / "credentials.json").is_file():
+    if execution and not RECEIVING_PREVIEW:
+        raise SystemExit("The isolated execution realm requires the receiving proof")
+    issuer = EXECUTION_ISSUER if execution else ISSUER
+    origin = EXECUTION_ORIGIN if execution else ORIGIN
+    realm = EXECUTION_REALM if execution else "erp4us-preview"
+    users = dict(USERS)
+    if execution:
+        users.update((name, subject) for name, (subject, _) in EXECUTION_ROLES.items())
+    policy = identity_policy(issuer, execution=execution)
+    if demo.exists():
+        if execution:
+            raise SystemExit("The isolated execution realm must start in a fresh directory")
+        if not (demo / "credentials.json").is_file():
             raise SystemExit("Incomplete preview identity directory; inspect it before retrying")
-        if set(json.loads((DEMO / "credentials.json").read_text())) != USERS.keys():
+        if set(json.loads((demo / "credentials.json").read_text())) != users.keys():
             raise SystemExit("Preview accounts differ; use the original options to preserve the existing preview")
-        save(DEMO / "identity-policy.json", identity_policy(), 0o644)
+        save(demo / "identity-policy.json", policy, 0o644)
         return
-    DEMO.mkdir(mode=0o700)
+    demo.mkdir(mode=0o700)
     for name in ("provider", "realm"):
-        directory = DEMO / name
+        directory = demo / name
         directory.mkdir()
         directory.chmod(0o755)
-    certificate = DEMO / "provider/localhost.crt"
-    key = DEMO / "provider/localhost.key"
+    certificate = demo / "provider/localhost.crt"
+    key = demo / "provider/localhost.key"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
         "-subj", "/CN=erp4us local preview", "-addext", "subjectAltName=IP:127.0.0.1",
@@ -115,16 +144,16 @@ def prepare():
     # prevents local host users other than the operator from reading these files.
     certificate.chmod(0o644)
     key.chmod(0o644)
-    credentials = {user: secrets.token_urlsafe(24) for user in USERS}
-    save(DEMO / "realm/erp4us-preview-realm.json", {
-        "realm": "erp4us-preview", "enabled": True, "registrationAllowed": False,
+    credentials = {user: secrets.token_urlsafe(24) for user in users}
+    save(demo / f"realm/{realm}-realm.json", {
+        "realm": realm, "enabled": True, "registrationAllowed": False,
         "accessTokenLifespan": 900,
         "clients": [{"clientId": CLIENT, "protocol": "openid-connect", "publicClient": True,
                      "standardFlowEnabled": True, "implicitFlowEnabled": False,
                      "directAccessGrantsEnabled": False,
-                     "redirectUris": [ORIGIN + "/auth/callback"], "webOrigins": [ORIGIN],
+                     "redirectUris": [origin + "/auth/callback"], "webOrigins": [origin],
                      "attributes": {"pkce.code.challenge.method": "S256",
-                                    "post.logout.redirect.uris": ORIGIN + "/local-access"},
+                                     "post.logout.redirect.uris": origin + "/local-access"},
                      "protocolMappers": [{"name": "erp4us resource audience", "protocol": "openid-connect",
                                           "protocolMapper": "oidc-audience-mapper", "config": {
                                               "included.custom.audience": AUDIENCE,
@@ -134,23 +163,30 @@ def prepare():
                    "firstName": "Demo", "lastName": username.title(),
                    "email": f"{username}@example.invalid", "emailVerified": True,
                    "credentials": [{"type": "password", "value": credentials[username], "temporary": False}]}
-                  for username, subject in USERS.items()],
+                   for username, subject in users.items()],
     }, 0o644)
-    save(DEMO / "identity-policy.json", identity_policy(), 0o644)
-    save(DEMO / "credentials.json", credentials)
+    save(demo / "identity-policy.json", policy, 0o644)
+    save(demo / "credentials.json", credentials)
 
 
-def configure():
-    context = ssl.create_default_context(cafile=DEMO / "provider/localhost.crt")
+def configure(demo=DEMO, *, execution=False):
+    issuer = EXECUTION_ISSUER if execution else ISSUER
+    if json.loads((demo / "identity-policy.json").read_text())["issuer"] != issuer:
+        raise SystemExit("The identity directory belongs to another preview")
+    context = ssl.create_default_context(cafile=demo / "provider/localhost.crt")
     opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         try:
-            with opener.open(ISSUER + "/protocol/openid-connect/certs", timeout=3) as response:
+            with opener.open(issuer + "/protocol/openid-connect/certs", timeout=3) as response:
                 data = json.load(response)
             if any(key.get("alg") == "RS256" and key.get("use") == "sig" for key in data["keys"]):
-                save(DEMO / "issuer-jwks.json", data, 0o644)
-                save(ROOT / "ui/public/demo-oidc.json", {"issuer": ISSUER, "clientId": CLIENT}, 0o644)
+                save(demo / "issuer-jwks.json", data, 0o644)
+                config = {"issuer": issuer, "clientId": CLIENT}
+                if execution:
+                    save(demo / "demo-oidc.json", dict(config, executionPreview=True))
+                else:
+                    save(ROOT / "ui/public/demo-oidc.json", config, 0o644)
                 return
         except (URLError, TimeoutError):
             time.sleep(1)
@@ -163,5 +199,12 @@ if __name__ == "__main__":
         prepare()
     elif sys.argv[1:] == ["configure"]:
         configure()
+    elif len(sys.argv) == 3 and sys.argv[1] in ("prepare-execution", "configure-execution"):
+        directory = Path(sys.argv[2]).resolve()
+        if (directory.is_relative_to(DEMO.resolve()) or not directory.parent.is_dir()
+                or directory.parent.stat().st_mode & 0o077):
+            raise SystemExit("Use a separate identity directory under a private temporary directory")
+        action = prepare if sys.argv[1] == "prepare-execution" else configure
+        action(directory, execution=True)
     else:
-        raise SystemExit("Usage: preview-identity.py prepare|configure")
+        raise SystemExit("Usage: preview-identity.py prepare|configure|prepare-execution DIR|configure-execution DIR")

@@ -1,5 +1,4 @@
-//! Test-only Sales-owned dispatch persistence. The caller must authorize the
-//! operation first and supply verified fixture terms for new intents.
+//! Sales-owned dispatch persistence. The caller must authorize the operation first.
 
 use super::{
     Decision, LineKey, Reject, Request, SavedDispatch, ShipCompleteIntent, VerifiedShipComplete,
@@ -170,7 +169,7 @@ pub(super) struct DispatchStore {
 }
 
 impl DispatchStore {
-    async fn open(store: &Store) -> Result<Self, Reject> {
+    pub(super) async fn open(store: &Store) -> Result<Self, Reject> {
         let dispatches = store.db.collection_with_options(
             DISPATCHES,
             CollectionOptions::builder()
@@ -270,11 +269,31 @@ impl DispatchStore {
         .map_err(|_| Reject::Unavailable)?
     }
 
+    #[cfg(feature = "preview-execution-proof")]
+    pub(super) async fn accept_confirmed(
+        &self,
+        request: Request,
+        actor_kind: ActorKind,
+    ) -> Result<Outcome, Reject> {
+        self.accept_using(request, actor_kind, VerifiedShipComplete::from_confirmed)
+            .await
+    }
+
+    #[cfg(test)]
     pub(super) async fn accept(
         &self,
         request: Request,
         terms: Option<VerifiedShipComplete>,
         actor_kind: ActorKind,
+    ) -> Result<Outcome, Reject> {
+        self.accept_using(request, actor_kind, |_| terms).await
+    }
+
+    async fn accept_using(
+        &self,
+        request: Request,
+        actor_kind: ActorKind,
+        verified_terms: impl FnOnce(&SavedOrder) -> Option<VerifiedShipComplete>,
     ) -> Result<Outcome, Reject> {
         if let Some(saved) = self.lookup(request).await? {
             return Ok(Outcome::Replay(saved));
@@ -282,7 +301,7 @@ impl DispatchStore {
         let mut filter = scoped(scope(request));
         filter.insert("draft.id", request.line.order_id.to_string());
         // New intents use the Sales-owned immutable confirmation. A retry does
-        // not depend on reloading its confirmation or fixture terms.
+        // not depend on reloading its confirmation or terms.
         let order = timeout(
             DB_LIMIT,
             self.orders
@@ -294,6 +313,7 @@ impl DispatchStore {
         .await
         .map_err(|_| Reject::Unavailable)?
         .map_err(|_| Reject::Unavailable)?;
+        let terms = order.as_ref().and_then(verified_terms);
         let Decision::New(intent) = request.decide(order.as_ref(), terms, None, None)? else {
             return Err(Reject::Unavailable);
         };
@@ -329,6 +349,7 @@ impl DispatchStore {
     }
 }
 
-mod posting;
-mod relay;
+pub(super) mod posting;
+pub(super) mod relay;
+#[cfg(test)]
 mod tests;

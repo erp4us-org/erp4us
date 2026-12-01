@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod readiness;
 
 pub(super) const MAX_PIECES: i32 = 1_000_000;

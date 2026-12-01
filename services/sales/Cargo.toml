@@ -6,10 +6,14 @@ rust-version.workspace = true
 publish = false
 license.workspace = true
 
+[features]
+preview-execution-proof = ["dep:futures-util"]
+
 [dependencies]
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
+futures-util = { version = "=0.3.32", optional = true }
 http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }

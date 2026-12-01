@@ -1,4 +1,4 @@
-//! Test-only result construction. The caller saves the bytes atomically with
+//! Dispatch result construction. The caller saves the bytes atomically with
 //! the checked posting; nothing publishes them from this boundary.
 
 use super::{Command, MAX_BODY_BYTES, Posting, ShipComplete};

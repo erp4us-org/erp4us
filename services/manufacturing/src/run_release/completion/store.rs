@@ -1,5 +1,4 @@
-//! Test-only owner storage. This atomically records measured actuals and one
-//! pending fact; it never starts a relay, grants access or writes Inventory data.
+//! Owner storage for atomically recording measured actuals and one pending fact.
 
 use super::{
     AcceptedActuals, Completion, Measured, Reject, RunKey,
@@ -18,7 +17,7 @@ use mongodb::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
-mod relay;
+pub(in crate::run_release) mod relay;
 
 const COLLECTION: &str = "production_run_completions";
 const SCHEMA: i32 = 1;

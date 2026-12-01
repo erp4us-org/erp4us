@@ -2,6 +2,7 @@
 //! and the same opening stock and BOM as the browser scenario.
 
 use super::*;
+use crate::receipt::mongo::receive::PostingAccess::{NewOrReplay, ReplayOnly};
 use crate::{
     consumer::ConfirmedOrder, material_plan::plan_for_execution_fixture, preview,
     production_wire::CompletionRecorded,
@@ -210,7 +211,7 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
         order: sale.payload.order_id,
         line: sale.payload.line_id,
     };
-    preview::seed_warehouse(db, warehouse).await.unwrap();
+    preview::seed_warehouse(db, warehouse, true).await.unwrap();
     preview::reserve_confirmed(db, warehouse, &sale)
         .await
         .unwrap();
@@ -467,18 +468,24 @@ async fn prove_final_delivery(
     };
     assert_eq!(
         store
-            .post_production_delivery(foreign, subject, &headers, module)
+            .post_production_delivery(foreign, subject, &headers, module, NewOrReplay)
             .await,
         Err(Failure::Rejected(Reject::InvalidSource))
     );
     headers.insert("Erp4us-Source", "erp4us.inventory");
     assert_eq!(
         store
-            .post_production_delivery(scope, subject, &headers, module)
+            .post_production_delivery(scope, subject, &headers, module, NewOrReplay)
             .await,
         Err(Failure::Rejected(Reject::InvalidSource))
     );
     headers.insert("Erp4us-Source", "erp4us.manufacturing");
+    assert_eq!(
+        store
+            .post_production_delivery(scope, subject, &headers, module, ReplayOnly)
+            .await,
+        Err(Failure::Rejected(Reject::NotFound))
+    );
     let client = Client::with_uri_str(uri).await.unwrap();
     let reopened = Store::open(&test_database(&client, database))
         .await
@@ -487,7 +494,7 @@ async fn prove_final_delivery(
     headers.insert("Nats-Msg-Id", format!("replay-1-{message}"));
     assert!(matches!(
         store
-            .post_production_delivery(scope, subject, &headers, module)
+            .post_production_delivery(scope, subject, &headers, module, ReplayOnly)
             .await,
         Ok(ResultOfPosting::Replay(_))
     ));
@@ -550,18 +557,24 @@ impl Scenario<'_> {
         };
         assert_eq!(
             self.store
-                .post_dispatch_delivery(wrong_organization, subject, &headers, &full)
+                .post_dispatch_delivery(wrong_organization, subject, &headers, &full, NewOrReplay)
                 .await,
             Err(Failure::Rejected(Reject::InvalidSource))
         );
         for denied in [&partial, &foreign_confirmation] {
             assert_eq!(
                 self.store
-                    .post_dispatch_delivery(scope, subject, &headers, denied)
+                    .post_dispatch_delivery(scope, subject, &headers, denied, NewOrReplay)
                     .await,
                 Err(Failure::Rejected(Reject::PlanIneligible))
             );
         }
+        assert_eq!(
+            self.store
+                .post_dispatch_delivery(scope, subject, &headers, &full, ReplayOnly)
+                .await,
+            Err(Failure::Rejected(Reject::NotFound))
+        );
         assert_quantities(10).await;
         let postings = self.store.majority_read(DISPATCHES);
         assert_eq!(postings.count_documents(doc! {}).await.unwrap(), 0);
@@ -581,7 +594,7 @@ impl Scenario<'_> {
             .unwrap();
         assert_eq!(
             self.store
-                .post_dispatch_delivery(scope, subject, &headers, &full)
+                .post_dispatch_delivery(scope, subject, &headers, &full, NewOrReplay)
                 .await,
             Err(Failure::Unavailable)
         );
@@ -598,9 +611,9 @@ impl Scenario<'_> {
 
         let (first, second) = tokio::join!(
             self.store
-                .post_dispatch_delivery(scope, subject, &headers, &full),
+                .post_dispatch_delivery(scope, subject, &headers, &full, NewOrReplay),
             self.store
-                .post_dispatch_delivery(scope, subject, &headers, &full),
+                .post_dispatch_delivery(scope, subject, &headers, &full, NewOrReplay),
         );
         let saved = match (first.unwrap(), second.unwrap()) {
             (Outcome::Posted(first), Outcome::Replay(second))
@@ -646,13 +659,13 @@ impl Scenario<'_> {
             .unwrap();
         assert_eq!(
             reopened
-                .post_dispatch_delivery(scope, subject, &headers, &full)
+                .post_dispatch_delivery(scope, subject, &headers, &full, ReplayOnly)
                 .await,
             Ok(Outcome::Replay(saved.clone()))
         );
         assert_eq!(
             reopened
-                .post_dispatch_delivery(scope, subject, &headers, &partial)
+                .post_dispatch_delivery(scope, subject, &headers, &partial, NewOrReplay)
                 .await,
             Err(Failure::Rejected(Reject::IntentChanged))
         );

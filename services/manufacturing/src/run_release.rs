@@ -1,6 +1,5 @@
-//! Decision proof only. Callers must authorize before looking up either key,
-//! independently verify the Inventory peer, and serialize both uniqueness keys
-//! when persisting the instruction. Nothing here grants access or posts stock.
+//! Opt-in manufacturing execution. Callers must authorize before either
+//! lookup, independently verify readiness, and enforce both uniqueness keys.
 
 use erp4us_identity::Scope;
 use std::collections::BTreeMap;
@@ -9,8 +8,14 @@ use uuid::Uuid;
 mod completion;
 mod http;
 mod peer;
+#[cfg(feature = "preview-execution-proof")]
+pub(super) mod runtime;
 mod store;
 
+const PREVIEW_SCOPE: (Uuid, Uuid) = (
+    uuid::uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5"),
+    uuid::uuid!("3e793fb5-75a7-45f6-8f66-45a58fcec674"),
+);
 const MAX_PIECES: i32 = 1_000_000;
 const MAX_INPUTS: usize = 32;
 
@@ -208,6 +213,7 @@ fn instruct(intent: &Intent, evidence: &Observation) -> Result<Instruction, Reje
     })
 }
 
+#[cfg(test)]
 fn fixture() -> (Intent, Observation) {
     let scope = Scope {
         tenant: Uuid::from_u128(1),

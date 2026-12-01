@@ -14,15 +14,19 @@ use uuid::Uuid;
 
 mod cancellation;
 mod consumer;
-#[cfg(test)]
+#[cfg(any(test, feature = "preview-execution-proof"))]
 mod dispatch;
 mod material_plan;
 mod netting;
 mod preview;
-#[cfg(test)]
+#[cfg(any(test, feature = "preview-execution-proof"))]
 mod production_wire;
 mod query;
-#[cfg(any(test, feature = "preview-receiving-proof"))]
+#[cfg(any(
+    test,
+    feature = "preview-execution-proof",
+    feature = "preview-receiving-proof"
+))]
 mod receipt;
 
 #[derive(Deserialize)]
@@ -179,22 +183,38 @@ async fn run() -> Result<(), &'static str> {
     println!("{reply}");
     Ok(())
 }
+async fn run_role(mode: Option<&str>) -> io::Result<()> {
+    let execution = preview::execution_warehouse()?;
+    match mode {
+        None if execution.is_some() => Err(io::Error::other(
+            "Inventory execution requires an explicit role",
+        )),
+        None => run().await.map_err(io::Error::other),
+        Some("serve") => query::serve(execution).await,
+        Some("seed-preview") => preview::seed(execution).await,
+        Some("provision-consumer") => consumer::provision().await,
+        Some("consume") => consumer::consume().await,
+        Some("relay-plans") => material_plan::handoff::relay().await,
+        Some(_role) => {
+            #[cfg(feature = "preview-execution-proof")]
+            if let Some(role) = receipt::execution::Role::from_arg(_role) {
+                let warehouse = execution.ok_or_else(|| {
+                    io::Error::other("Inventory execution requires ERP4US_PREVIEW_EXECUTION=1")
+                })?;
+                return role.run(warehouse).await;
+            }
+            Err(io::Error::other("Unknown Inventory role"))
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let mode = env::args().nth(1);
     if mode.is_some() {
         tracing_subscriber::fmt().json().init();
     }
-    let outcome = match mode.as_deref() {
-        None => run().await.map_err(io::Error::other),
-        Some("serve") => query::serve().await,
-        Some("seed-preview") => preview::seed().await,
-        Some("provision-consumer") => consumer::provision().await,
-        Some("consume") => consumer::consume().await,
-        Some("relay-plans") => material_plan::handoff::relay().await,
-        Some(_) => Err(io::Error::other("Unknown Inventory role")),
-    };
-    match outcome {
+    match run_role(mode.as_deref()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");

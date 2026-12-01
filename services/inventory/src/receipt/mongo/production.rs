@@ -1,6 +1,6 @@
-//! Isolated proof for scoped production against the exact frozen plan.
-//! No runtime consumer, route or grants are configured.
+//! Scoped production against the exact frozen plan.
 
+use super::receive::PostingAccess;
 use super::*;
 use crate::{
     netting::{Item, readiness::Destination},
@@ -34,6 +34,7 @@ impl Store {
         subject: &str,
         headers: &HeaderMap,
         body: &[u8],
+        posting_access: PostingAccess,
     ) -> Result<ResultOfPosting, Failure> {
         let completion = crate::production_wire::decode(
             allowed.tenant,
@@ -43,10 +44,10 @@ impl Store {
             body,
         )
         .ok_or(Failure::Rejected(Reject::InvalidSource))?;
-        self.post_production_proof(completion).await
+        self.post_production(completion, posting_access).await
     }
 
-    pub(super) async fn initialize_production_proof(&self) -> Result<(), Failure> {
+    pub(in crate::receipt) async fn initialize_production_proof(&self) -> Result<(), Failure> {
         let records = self.db.collection::<Document>(POSTINGS);
         let indexes = ["messageId", "completionId", "runId"]
             .into_iter()
@@ -60,17 +61,27 @@ impl Store {
             });
         records
             .create_indexes(indexes)
+            .write_concern(majority_write())
             .await
             .map_err(|_| Failure::Unavailable)?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn post_production_proof(
         &self,
         completion: Envelope<CompletionRecorded>,
     ) -> Result<ResultOfPosting, Failure> {
-        // This test adapter takes a synthetic attestation. A future consumer
-        // must verify the reviewed publisher principal and transport first.
+        self.post_production(completion, PostingAccess::NewOrReplay)
+            .await
+    }
+
+    async fn post_production(
+        &self,
+        completion: Envelope<CompletionRecorded>,
+        posting_access: PostingAccess,
+    ) -> Result<ResultOfPosting, Failure> {
+        // The caller must verify the reviewed publisher principal and transport.
         let store = self.clone();
         let deadline = Instant::now() + DB_LIMIT;
         bounded_post(&self.posting_slots, deadline, async move {
@@ -80,7 +91,10 @@ impl Store {
                     break;
                 }
                 begin_snapshot(&mut session).await?;
-                match store.apply_production(&mut session, &completion).await {
+                match store
+                    .apply_production(&mut session, &completion, posting_access)
+                    .await
+                {
                     Ok(result) => {
                         if confirm_commit(&mut session).await? {
                             return Ok(result);
@@ -109,6 +123,7 @@ impl Store {
         &self,
         session: &mut ClientSession,
         event: &Envelope<CompletionRecorded>,
+        posting_access: PostingAccess,
     ) -> Result<ResultOfPosting, Step> {
         event.validate().map_err(|_| Reject::InvalidSource)?;
         let scope = owner_context(event).ok_or(Reject::InvalidSource)?;
@@ -147,7 +162,11 @@ impl Store {
             {
                 return Err(Reject::IntentChanged.into());
             }
+            self.check_execution_warehouse(records::id(&saved, "warehouseId")?)?;
             return Ok(ResultOfPosting::Replay(saved));
+        }
+        if posting_access == PostingAccess::ReplayOnly {
+            return Err(Reject::NotFound.into());
         }
 
         let record = self
@@ -159,6 +178,7 @@ impl Store {
             .ok_or(Reject::NotFound)?;
         let run = posting::bind(event, &record).map_err(|_| Reject::InvalidSource)?;
         let (plan, plan_id, warehouse) = records::plan_header(&record, sales)?;
+        self.check_execution_warehouse(warehouse)?;
         let mut waiting = records::waiting_guard(plan, sales, plan_id, warehouse)?;
         waiting.insert("reserved", 0);
         let reservations = self.db.collection::<Document>("reservations");

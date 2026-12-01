@@ -64,22 +64,47 @@ async fn checks_both_current_scope_grants_before_parsing_or_reading() {
     let db = Client::with_options(options)
         .unwrap()
         .database("execution_readiness_http_no_storage");
-    let store = Store::from_database(&db);
+    let allowed = Warehouse {
+        tenant: SCOPE.tenant,
+        organization: SCOPE.organization,
+        id: Uuid::from_u128(4),
+    };
+    let store = Store::for_execution(&db, allowed.id);
     let app = Router::new()
         .nest(
             "/both",
             router(
                 store.clone(),
                 fixture_auth(SCOPE, None, &[PLAN_READ, READINESS_READ]),
+                allowed,
             ),
         )
         .nest(
             "/plan-only",
-            router(store.clone(), fixture_auth(SCOPE, None, &[PLAN_READ])),
+            router(
+                store.clone(),
+                fixture_auth(SCOPE, None, &[PLAN_READ]),
+                allowed,
+            ),
         )
         .nest(
             "/readiness-only",
-            router(store, fixture_auth(SCOPE, None, &[READINESS_READ])),
+            router(
+                store.clone(),
+                fixture_auth(SCOPE, None, &[READINESS_READ]),
+                allowed,
+            ),
+        )
+        .nest(
+            "/foreign-binding",
+            router(
+                store,
+                fixture_auth(SCOPE, None, &[PLAN_READ, READINESS_READ]),
+                Warehouse {
+                    organization: Uuid::from_u128(5),
+                    ..allowed
+                },
+            ),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -93,6 +118,18 @@ async fn checks_both_current_scope_grants_before_parsing_or_reading() {
     };
     let valid = get("both", ORDER, LINE, "NM-1100", "A");
     let invalid = get("both", ORDER, LINE, "NM-1100", "%FF");
+    let foreign_binding = get("foreign-binding", ORDER, LINE, "NM-1100", "A");
+    assert_eq!(
+        call(
+            address,
+            Method::GET,
+            &foreign_binding,
+            fixture_headers(SCOPE)
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
     let mut invalid_bearer = fixture_headers(SCOPE);
     invalid_bearer.insert(
         header::AUTHORIZATION,

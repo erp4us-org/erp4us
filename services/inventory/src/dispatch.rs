@@ -1,4 +1,4 @@
-//! Test-only ship-complete intake and stock decision. The caller must already
+//! Ship-complete intake and stock decision. The caller must already
 //! authorize the publisher and supply Inventory's configured scope. Actor and
 //! source in the envelope are evidence, not credentials.
 
@@ -306,4 +306,5 @@ impl Command {
     }
 }
 
+#[cfg(test)]
 mod tests;

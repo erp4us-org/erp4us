@@ -1,4 +1,4 @@
-//! Test-only Sales pull adapter for the scoped, pre-created result durable.
+//! Sales pull adapter for the scoped, pre-created result durable.
 
 use super::{DB_LIMIT, DispatchStore, PostingScope, ResultOutcome, ResultReject, StockPosted};
 use erp4us_messaging::{AckKind, Contract, Delivery, JetStream, Scope, consumer, stream};
@@ -53,6 +53,27 @@ fn binding(allowed: PostingScope) -> Result<(&'static str, String), Failure> {
     Ok((stream, subject))
 }
 
+fn check_binding(info: &consumer::Info, stream: &str, subject: &str) -> Result<(), Failure> {
+    let config = &info.config;
+    if info.stream_name != stream
+        || info.name != DURABLE
+        || config.durable_name.as_deref() != Some(DURABLE)
+        || config.deliver_subject.is_some()
+        || config.filter_subject != subject
+        || !config.filter_subjects.is_empty()
+        || config.ack_policy != consumer::AckPolicy::Explicit
+        || config.deliver_policy != consumer::DeliverPolicy::All
+        || config.ack_wait != ACK_WAIT
+        || config.max_ack_pending != 1
+        || config.max_deliver != -1
+        || !config.backoff.is_empty()
+        || config.headers_only
+    {
+        return Err(Failure::InvalidBinding);
+    }
+    Ok(())
+}
+
 impl<'a> Receiver<'a> {
     /// The reviewed worker connection must be allowed to pull only this
     /// durable. The owner receiver also validates the organization and result.
@@ -74,18 +95,7 @@ impl<'a> Receiver<'a> {
         .ok()
         .flatten()
         .ok_or(Failure::BrokerUnavailable)?;
-        let config = &consumer.cached_info().config;
-        if config.durable_name.as_deref() != Some(DURABLE)
-            || config.filter_subject != expected
-            || !config.filter_subjects.is_empty()
-            || config.ack_policy != consumer::AckPolicy::Explicit
-            || config.deliver_policy != consumer::DeliverPolicy::All
-            || config.ack_wait != ACK_WAIT
-            || config.max_ack_pending != 1
-            || config.max_deliver != -1
-        {
-            return Err(Failure::InvalidBinding);
-        }
+        check_binding(consumer.cached_info(), stream_name, &expected)?;
         Ok(Self {
             store,
             allowed,
@@ -123,18 +133,24 @@ impl<'a> Receiver<'a> {
         {
             return Err(Failure::InvalidBinding);
         }
-        let outcome = match &message.headers {
-            Some(headers) => {
-                self.store
-                    .apply_result(
-                        self.allowed,
-                        message.subject.as_str(),
-                        headers,
-                        &message.payload,
-                    )
-                    .await
+        let outcome = if info.delivered > 1 + RETRY.len() as i64 {
+            // A failed quarantine write or terminal ACK must not give an
+            // exhausted delivery a new chance to advance a shipment.
+            Err(ResultReject::Unavailable)
+        } else {
+            match &message.headers {
+                Some(headers) => {
+                    self.store
+                        .apply_result(
+                            self.allowed,
+                            message.subject.as_str(),
+                            headers,
+                            &message.payload,
+                        )
+                        .await
+                }
+                None => Err(ResultReject::InvalidResult),
             }
-            None => Err(ResultReject::InvalidResult),
         };
         let reason = match outcome {
             Ok(effect) => {
@@ -199,4 +215,81 @@ impl<'a> Receiver<'a> {
     }
 }
 
+#[cfg(feature = "preview-execution-proof")]
+const PREVIEW_SCOPE: PostingScope = PostingScope {
+    tenant: crate::preview::TENANT,
+    organization: crate::preview::ORGANIZATION,
+};
+
+#[cfg(feature = "preview-execution-proof")]
+pub(crate) async fn provision() -> std::io::Result<()> {
+    use std::io;
+
+    let provision = |stage| {
+        io::Error::other(format!(
+            "Could not provision Sales result durable: {stage:?}"
+        ))
+    };
+    let (stream_name, subject) = binding(PREVIEW_SCOPE).map_err(provision)?;
+    let broker = crate::preview::connect("provisioner").await?;
+    timeout(BROKER_LIMIT, async {
+        let stream = broker
+            .operations()
+            .get_stream(stream_name)
+            .await
+            .map_err(|_| Failure::BrokerUnavailable)?;
+        if stream.cached_info().config.storage != stream::StorageType::File {
+            return Err(Failure::InvalidBinding);
+        }
+        let durable = stream
+            .get_or_create_consumer(
+                DURABLE,
+                consumer::pull::Config {
+                    durable_name: Some(DURABLE.into()),
+                    filter_subject: subject.clone(),
+                    ack_policy: consumer::AckPolicy::Explicit,
+                    deliver_policy: consumer::DeliverPolicy::All,
+                    ack_wait: ACK_WAIT,
+                    max_ack_pending: 1,
+                    max_deliver: -1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| Failure::BrokerUnavailable)?;
+        check_binding(durable.cached_info(), stream_name, &subject)
+    })
+    .await
+    .map_err(|_| provision(Failure::BrokerUnavailable))?
+    .map_err(provision)
+}
+
+#[cfg(feature = "preview-execution-proof")]
+pub(in crate::store::dispatch) async fn run(store: &DispatchStore) -> std::io::Result<()> {
+    use std::io;
+    use tokio::time::sleep;
+
+    let broker = crate::preview::connect("sales_dispatch").await?;
+    let mut receiver = Receiver::open(store, PREVIEW_SCOPE, &broker)
+        .await
+        .map_err(|_| io::Error::other("Could not attach to Sales result durable"))?;
+    let idle = Duration::from_millis(300);
+    let mut backoff = idle;
+    loop {
+        match receiver.poll().await {
+            Ok(Poll::Quarantined) => {
+                backoff = idle;
+                tracing::warn!("Sales dispatch result quarantined");
+            }
+            Ok(_) => backoff = idle,
+            Err(stage) => {
+                tracing::warn!(?stage, "Sales dispatch result not confirmed; backing off");
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(BROKER_LIMIT);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(in crate::store::dispatch::persistence) mod tests;

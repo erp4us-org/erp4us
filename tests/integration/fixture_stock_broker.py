@@ -1,4 +1,4 @@
-"""Generate ephemeral stock-proof ACLs; never used by the preview runtime."""
+"""Generate ephemeral stock-proof ACLs for disposable test brokers."""
 
 from contextlib import contextmanager
 import json
@@ -15,8 +15,17 @@ def fixture_stock_broker():
         yield access
 
 
-@contextmanager
-def restartable_stock_broker():
+def stock_credentials():
+    return {
+        role: secrets.token_hex(24)
+        for role in (
+            "manufacturing_completion_relay", "sales_dispatch_relay", "inventory_dispatch_relay",
+            "inventory_production", "inventory_dispatch", "sales_dispatch",
+        )
+    }
+
+
+def stock_users(passwords):
     nova = "ddcae139-c1e8-47d2-8b48-349cb6f30ce5"
     event_stream = "ERP4US_BUSINESS_EVENTS_V1"
     command_stream = "ERP4US_BUSINESS_COMMANDS_V1"
@@ -30,11 +39,6 @@ def restartable_stock_broker():
         "inventory_dispatch": (command_stream, "inventory-dispatch-v1"),
         "sales_dispatch": (event_stream, "sales-dispatch-v1"),
     }
-    passwords = {
-        user: secrets.token_hex(24)
-        for user in (*publishers, *consumers, "provisioner")
-    }
-
     def user(name, grants):
         return {
             "user": name,
@@ -42,7 +46,7 @@ def restartable_stock_broker():
             "permissions": {"publish": grants, "subscribe": [f"_INBOX.{name}.>"]},
         }
 
-    users = [{"user": "provisioner", "password": passwords["provisioner"]}]
+    users = []
     for name, subject in publishers.items():
         users.append(user(name, [subject]))
     for name, (stream, durable) in consumers.items():
@@ -53,6 +57,13 @@ def restartable_stock_broker():
             f"$JS.ACK.{identifier}.>",
         ]))
 
+    return users
+
+
+@contextmanager
+def restartable_stock_broker():
+    passwords = dict(stock_credentials(), provisioner=secrets.token_hex(24))
+    users = [{"user": "provisioner", "password": passwords["provisioner"]}, *stock_users(passwords)]
     with TemporaryDirectory(prefix="erp4us-stock-broker-") as directory:
         config = Path(directory, "nats.conf")
         config.write_text(

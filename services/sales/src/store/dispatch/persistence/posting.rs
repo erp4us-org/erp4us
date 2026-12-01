@@ -9,7 +9,7 @@ use mongodb::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
-pub(super) mod receive;
+pub(in crate::store::dispatch) mod receive;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Shipment {

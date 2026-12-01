@@ -1,4 +1,4 @@
-//! Test-only codec. A receiver must authorize the Inventory publisher before
+//! Dispatch wire codec. A receiver must authorize the Inventory publisher before
 //! decoding. Matching a result here does not commit a Sales state transition.
 
 use super::SavedDispatch;
@@ -304,4 +304,5 @@ impl PendingCommand {
     }
 }
 
+#[cfg(test)]
 mod tests;

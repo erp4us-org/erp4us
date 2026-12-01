@@ -12,9 +12,11 @@ COPY --from=planner /recipe.json /recipe.json
 RUN cargo chef cook --locked --release -p inventory --recipe-path /recipe.json
 COPY . .
 ARG ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=0
-RUN case "$ERP4US_INVENTORY_RECEIVING_PROOF_BUILD" in \
-      0) cargo build --locked --release -p inventory ;; \
-      1) cargo build --locked --release -p inventory --features preview-receiving-proof ;; \
+ARG ERP4US_EXECUTION_PROOF_BUILD=0
+RUN case "$ERP4US_EXECUTION_PROOF_BUILD:$ERP4US_INVENTORY_RECEIVING_PROOF_BUILD" in \
+      0:0) cargo build --locked --release -p inventory ;; \
+      0:1) cargo build --locked --release -p inventory --features preview-receiving-proof ;; \
+      1:1) cargo build --locked --release -p inventory --features preview-receiving-proof,preview-execution-proof ;; \
       *) exit 2 ;; \
     esac
 

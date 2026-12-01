@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     delivery,
-    domain::{CreateDraft, Draft},
+    domain::{CreateDraft, Draft, ShipmentTerms},
     store::Confirmation,
 };
 use serde_json::json;
@@ -18,6 +18,38 @@ pub(super) fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
         actor: Uuid::from_u128(4),
         ..DISPATCHER
     };
+    let mut order = atlas_draft(creator, "ATLAS", None);
+    let event = delivery::event(creator, order.draft.confirmation_payload(), None).unwrap();
+    order.confirmation = Some(Confirmation {
+        command_id: Uuid::from_u128(7),
+        expected_revision: 1,
+        confirmed_by: creator.actor.to_string(),
+        confirmed_at: event.timestamp.clone(),
+        message_id: event.message_id,
+        envelope_json: serde_json::to_string(&event).unwrap(),
+        pending: false,
+        shipment_terms: None,
+    });
+    let request = Request::new(
+        DISPATCHER,
+        order.draft.id,
+        event.payload.line_id,
+        Uuid::from_u128(8),
+        2,
+        "10",
+    )
+    .unwrap();
+    let terms =
+        VerifiedShipComplete::from_persisted(request.line, event.message_id, "ship-complete")
+            .unwrap();
+    (order, request, terms)
+}
+
+fn atlas_draft(
+    creator: Scope,
+    customer_code: &str,
+    shipment_terms: Option<ShipmentTerms>,
+) -> SavedOrder {
     let order_id = Uuid::from_u128(5);
     let customer_id = Uuid::from_u128(6);
     let input = CreateDraft {
@@ -26,12 +58,13 @@ pub(super) fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
         sku: "NM-1000".into(),
         product_revision: "A".into(),
         pieces: "10".into(),
+        shipment_terms,
     };
     let address = json!({
         "street": "Example 1", "postal_code": "12345", "city": "Example", "country": "DE"
     });
     let customer = serde_json::from_value(json!({
-        "id": customer_id, "revision": 1, "code": "ATLAS", "name": "Atlas",
+        "id": customer_id, "revision": 1, "code": customer_code, "name": "Atlas",
         "profile": {
             "contact": "Dispatch", "address": address, "delivery_address": address,
             "payment_days": 30, "currency": "EUR", "language": "en"
@@ -50,30 +83,93 @@ pub(super) fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
         "2026-11-27T09:00:00Z".into(),
     )
     .unwrap();
-    let mut order = SavedOrder::new(creator, input, draft);
-    let event = delivery::event(creator, order.draft.confirmation_payload(), None).unwrap();
-    order.confirmation = Some(Confirmation {
-        command_id: Uuid::from_u128(7),
+    SavedOrder::new(creator, input, draft)
+}
+
+#[cfg(feature = "preview-execution-proof")]
+#[test]
+fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() {
+    use crate::{preview, store::ConfirmOrder};
+    use mongodb::bson;
+
+    let creator = Scope {
+        tenant: preview::TENANT,
+        organization: preview::ORGANIZATION,
+        actor: Uuid::new_v4(),
+    };
+    let dispatcher = Scope {
+        actor: Uuid::new_v4(),
+        ..creator
+    };
+    let command = ConfirmOrder {
+        command_id: Uuid::new_v4(),
         expected_revision: 1,
-        confirmed_by: creator.actor.to_string(),
-        confirmed_at: event.timestamp.clone(),
-        message_id: event.message_id,
-        envelope_json: serde_json::to_string(&event).unwrap(),
-        pending: false,
-    });
-    let request = Request::new(
-        DISPATCHER,
-        order_id,
-        event.payload.line_id,
-        Uuid::from_u128(8),
-        2,
-        "10",
-    )
-    .unwrap();
-    let terms =
-        VerifiedShipComplete::from_persisted(request.line, event.message_id, "ship-complete")
-            .unwrap();
-    (order, request, terms)
+    };
+    let confirm = |order: &SavedOrder| Confirmation::new(order, creator, &command, None).unwrap();
+
+    let mut prior = atlas_draft(creator, "CUS-ATLAS", None);
+    prior.confirmation = Some(confirm(&prior));
+    let mut prior: SavedOrder = bson::from_document(bson::to_document(&prior).unwrap()).unwrap();
+    assert!(VerifiedShipComplete::from_confirmed(&prior).is_none());
+    // A term on a draft cannot retroactively qualify an older confirmation.
+    prior.shipment_terms = Some(ShipmentTerms::ShipComplete);
+    assert!(VerifiedShipComplete::from_confirmed(&prior).is_none());
+    assert!(
+        serde_json::to_value(prior.view()).unwrap()["line"]
+            .get("shipment_terms")
+            .is_none()
+    );
+
+    let mut explicit = atlas_draft(creator, "CUS-ATLAS", Some(ShipmentTerms::ShipComplete));
+    let reopen = |order: &SavedOrder| -> SavedOrder {
+        bson::from_document(bson::to_document(order).unwrap()).unwrap()
+    };
+    assert_eq!(
+        serde_json::to_value(reopen(&explicit).draft_view()).unwrap()["line"]["shipment_terms"],
+        "ship-complete"
+    );
+    let mut same_input = explicit.input.clone();
+    assert!(!explicit.is_retry(creator, &same_input));
+    same_input.shipment_terms = Some(ShipmentTerms::ShipComplete);
+    assert!(explicit.is_retry(creator, &same_input));
+    assert!(VerifiedShipComplete::from_confirmed(&explicit).is_none());
+    explicit.confirmation = Some(confirm(&explicit));
+    assert_eq!(
+        explicit.confirmation.as_ref().unwrap().shipment_terms,
+        Some(ShipmentTerms::ShipComplete)
+    );
+    assert_eq!(
+        serde_json::to_value(reopen(&explicit).view()).unwrap()["line"]["shipment_terms"],
+        "ship-complete"
+    );
+    let row = bson::to_document(&explicit).unwrap();
+    assert!(
+        !row.get_document("input")
+            .unwrap()
+            .contains_key("shipment_terms")
+    );
+    let mut saved: SavedOrder = bson::from_document(row).unwrap();
+    let line = saved.draft.confirmation_payload().line_id;
+    let request = Request::new(dispatcher, saved.draft.id, line, Uuid::new_v4(), 2, "10").unwrap();
+    let terms = VerifiedShipComplete::from_confirmed(&saved);
+    assert!(matches!(
+        request.decide(Some(&saved), terms, None, None),
+        Ok(Decision::New(_))
+    ));
+    assert_eq!(
+        Request {
+            pieces: 6,
+            ..request
+        }
+        .decide(Some(&saved), terms, None, None),
+        Err(Reject::ShipCompleteRequired)
+    );
+    saved.input.pieces = "6".into();
+    assert!(VerifiedShipComplete::from_confirmed(&saved).is_none());
+    let mut other_customer =
+        atlas_draft(creator, "CUS-BLUEPEAK", Some(ShipmentTerms::ShipComplete));
+    other_customer.confirmation = Some(confirm(&other_customer));
+    assert!(VerifiedShipComplete::from_confirmed(&other_customer).is_none());
 }
 
 pub(super) fn new_dispatch(

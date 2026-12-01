@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 pub(super) mod handoff;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod execution_basis;
 
 const CONFLICT: StatusCode = StatusCode::CONFLICT;

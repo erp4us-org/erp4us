@@ -1,8 +1,10 @@
-//! Unmounted HTTP boundary for the proposed Sales dispatch contract.
+//! Owner HTTP boundary for Sales dispatch.
 
+#[cfg(feature = "preview-execution-proof")]
+use super::persistence::DispatchStore;
 use super::{
-    LineKey, Reject, Request, VerifiedShipComplete,
-    persistence::{Accepted, DispatchStore, Outcome},
+    LineKey, Reject, Request,
+    persistence::{Accepted, Outcome},
     wire::ActorKind,
 };
 use crate::{READ, command_rejection, domain::Unit};
@@ -34,23 +36,22 @@ pub(super) struct DispatcherBinding {
 struct Api<S> {
     auth: Auth,
     store: S,
-    fixture_terms: Option<VerifiedShipComplete>,
+    tenant: Uuid,
+    organization: Uuid,
     dispatchers: Vec<DispatcherBinding>,
 }
 
-/// Inject the verified term from the persisted synthetic fixture explicitly.
-/// Absence denies new dispatches; existing records remain accessible.
-pub(super) fn router(
-    auth: Auth,
-    store: DispatchStore,
-    fixture_terms: Option<VerifiedShipComplete>,
-    dispatchers: Vec<DispatcherBinding>,
-) -> Router {
+#[cfg(feature = "preview-execution-proof")]
+pub(super) fn router(auth: Auth, store: DispatchStore, dispatcher: Scope) -> Router {
     routes(Api {
         auth,
         store,
-        fixture_terms,
-        dispatchers,
+        tenant: crate::preview::TENANT,
+        organization: crate::preview::ORGANIZATION,
+        dispatchers: vec![DispatcherBinding {
+            scope: dispatcher,
+            kind: ActorKind::User,
+        }],
     })
 }
 
@@ -88,32 +89,28 @@ trait Records: Send + Sync + 'static {
     fn accept(
         &self,
         request: Request,
-        terms: Option<VerifiedShipComplete>,
         kind: ActorKind,
     ) -> impl Future<Output = Result<Outcome, Reject>> + Send;
 }
 
+#[cfg(feature = "preview-execution-proof")]
 impl Records for DispatchStore {
     async fn by_line(&self, line: LineKey) -> Result<Option<Accepted>, Reject> {
         self.by_line(line).await
     }
 
-    async fn accept(
-        &self,
-        request: Request,
-        terms: Option<VerifiedShipComplete>,
-        kind: ActorKind,
-    ) -> Result<Outcome, Reject> {
-        self.accept(request, terms, kind).await
+    async fn accept(&self, request: Request, kind: ActorKind) -> Result<Outcome, Reject> {
+        self.accept_confirmed(request, kind).await
     }
 }
 
-fn read_scope(auth: &Auth, headers: &HeaderMap) -> Result<Scope, StatusCode> {
-    let scope = crate::scope(auth, headers, READ)?;
+fn read_scope<S>(api: &Api<S>, headers: &HeaderMap) -> Result<Scope, StatusCode> {
+    let scope = crate::scope(&api.auth, headers, READ)?;
     if scope.tenant.is_nil() || scope.organization.is_nil() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if scope.actor.is_nil() {
+    if scope.actor.is_nil() || scope.tenant != api.tenant || scope.organization != api.organization
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(scope)
@@ -167,7 +164,7 @@ async fn get_dispatch<S: Records>(
     State(api): State<Arc<Api<S>>>,
     request: HttpRequest,
 ) -> Result<Json<DispatchView>, Rejection> {
-    let scope = read_scope(&api.auth, request.headers())?;
+    let scope = read_scope(&api, request.headers())?;
     let (mut parts, _) = request.into_parts();
     let line = selected(&mut parts, scope).await?;
     let saved = api
@@ -182,7 +179,7 @@ async fn post_dispatch<S: Records>(
     State(api): State<Arc<Api<S>>>,
     request: HttpRequest,
 ) -> Result<(StatusCode, Json<DispatchView>), Rejection> {
-    let scope = read_scope(&api.auth, request.headers())?;
+    let scope = read_scope(&api, request.headers())?;
     crate::scope(&api.auth, request.headers(), DISPATCH)?;
     let kind = dispatcher_kind(&api.dispatchers, scope)?;
 
@@ -199,7 +196,7 @@ async fn post_dispatch<S: Records>(
         input.expected_revision,
         &input.pieces,
     )?;
-    let (status, saved) = match api.store.accept(command, api.fixture_terms, kind).await? {
+    let (status, saved) = match api.store.accept(command, kind).await? {
         Outcome::Created(saved) => (StatusCode::ACCEPTED, saved),
         Outcome::Replay(saved) => (StatusCode::OK, saved),
     };
@@ -303,4 +300,5 @@ impl IntoResponse for Rejection {
     }
 }
 
+#[cfg(test)]
 pub(super) mod tests;

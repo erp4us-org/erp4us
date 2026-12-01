@@ -1,8 +1,9 @@
 //! Isolated ship-complete transaction for a freshly produced NovaMotion line.
-//! Reuses the receiving transaction guards; no new route or broker role.
+//! Reuses the receiving transaction guards.
 
 use super::{
     production::{self, POSTINGS, posting_key},
+    receive::PostingAccess,
     *,
 };
 use crate::{dispatch as domain, preview::Warehouse};
@@ -19,7 +20,7 @@ pub(super) enum Outcome {
 }
 
 impl Store {
-    pub(super) async fn initialize_dispatch_proof(&self) -> Result<(), Failure> {
+    pub(in crate::receipt) async fn initialize_dispatch_proof(&self) -> Result<(), Failure> {
         let dispatches = self.db.collection::<Document>(DISPATCHES);
         let indexes = ["messageId", "dispatchId"].into_iter().map(|field| {
             let mut key = doc! {"_id.tenantId": 1, "_id.organizationId": 1};
@@ -53,6 +54,7 @@ impl Store {
         subject: &str,
         headers: &HeaderMap,
         body: &[u8],
+        posting_access: PostingAccess,
     ) -> Result<Outcome, Failure> {
         let command = domain::decode(allowed, subject, headers, body)
             .map_err(|_| Failure::Rejected(Reject::InvalidSource))?;
@@ -65,7 +67,10 @@ impl Store {
                     break;
                 }
                 begin_snapshot(&mut session).await?;
-                match store.apply_dispatch(&mut session, &command).await {
+                match store
+                    .apply_dispatch(&mut session, &command, posting_access)
+                    .await
+                {
                     Ok(outcome) => {
                         if confirm_commit(&mut session).await? {
                             return Ok(outcome);
@@ -94,6 +99,7 @@ impl Store {
         &self,
         session: &mut ClientSession,
         command: &domain::Command,
+        posting_access: PostingAccess,
     ) -> Result<Outcome, Step> {
         let source = command.sales;
         let sales = SalesLine {
@@ -131,7 +137,16 @@ impl Store {
             {
                 return Err(Reject::InvalidState.into());
             }
+            self.check_execution_warehouse(records::id(
+                saved
+                    .get_document("stock")
+                    .map_err(|_| Reject::InvalidState)?,
+                "warehouseId",
+            )?)?;
             return Ok(Outcome::Replay(saved));
+        }
+        if posting_access == PostingAccess::ReplayOnly {
+            return Err(Reject::NotFound.into());
         }
 
         // This storage proof covers the approved NovaMotion ship-complete
@@ -154,6 +169,7 @@ impl Store {
             .get_document("stock")
             .map_err(|_| Reject::InvalidState)?;
         let warehouse = records::id(stock, "warehouseId")?;
+        self.check_execution_warehouse(warehouse)?;
         let warehouse = Warehouse {
             tenant: sales.scope.tenant,
             organization: sales.scope.organization,

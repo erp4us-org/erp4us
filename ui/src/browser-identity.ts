@@ -1,9 +1,11 @@
-import { Injectable, inject, signal } from '@angular/core';
+import { Injectable, computed, inject, signal } from '@angular/core';
 import { ArticleApi, isLoopback } from './article-api';
+import { readBoundedJson } from './bounded-json';
 
 interface Settings {
   issuer: string;
   clientId: string;
+  executionPreview: boolean;
 }
 interface Pending {
   verifier: string;
@@ -25,9 +27,13 @@ export class BrowserIdentity {
   private readonly api = inject(ArticleApi);
   private readonly configuration = signal<Settings | null>(null);
   readonly available = this.configuration.asReadonly();
+  readonly executionPreview = computed(
+    () => this.configuration()?.executionPreview === true,
+  );
 
   async configure(): Promise<Settings | null> {
     if (!isLoopback()) return null;
+    this.configuration.set(null);
     try {
       const response = await fetch('/demo-oidc.json', {
         signal: AbortSignal.timeout(5000),
@@ -35,16 +41,36 @@ export class BrowserIdentity {
         redirect: 'error',
       });
       if (!response.ok) return null;
-      const config: Partial<Settings> = await response.json();
-      // This adapter is exclusively the known loopback demo, not an arbitrary
-      // identity-provider URL forwarding tokens or user credentials.
+      const config = await readBoundedJson(response, 4096);
       if (
-        config.issuer !== 'https://127.0.0.1:9443/realms/erp4us-preview' ||
-        config.clientId !== 'erp4us-workspace' ||
-        location.origin !== 'http://127.0.0.1:4200'
+        !config ||
+        typeof config !== 'object' ||
+        !('issuer' in config) ||
+        !('clientId' in config)
       )
         return null;
-      const settings = { issuer: config.issuer, clientId: config.clientId };
+      const executionFlag =
+        'executionPreview' in config ? config.executionPreview : undefined;
+      const executionPreview = executionFlag === true;
+      // Only the two reviewed loopback origin/issuer pairs can initiate sign-in.
+      const issuer = executionPreview
+        ? 'https://127.0.0.1:19443/realms/erp4us-execution'
+        : 'https://127.0.0.1:9443/realms/erp4us-preview';
+      const origin = executionPreview
+        ? 'http://127.0.0.1:14200'
+        : 'http://127.0.0.1:4200';
+      if (
+        config.issuer !== issuer ||
+        config.clientId !== 'erp4us-workspace' ||
+        location.origin !== origin ||
+        (executionFlag !== undefined && typeof executionFlag !== 'boolean')
+      )
+        return null;
+      const settings = {
+        issuer,
+        clientId: config.clientId,
+        executionPreview,
+      };
       this.configuration.set(settings);
       return settings;
     } catch {

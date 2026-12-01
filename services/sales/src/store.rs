@@ -1,6 +1,6 @@
 use crate::{
     delivery::{self, ConfirmedOrder},
-    domain::{CreateDraft, Draft},
+    domain::{CreateDraft, Draft, ShipmentTerms},
 };
 use erp4us_identity::Scope;
 use erp4us_messaging::Envelope;
@@ -13,8 +13,8 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[cfg(test)]
-mod dispatch;
+#[cfg(any(test, feature = "preview-execution-proof"))]
+pub(crate) mod dispatch;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct SavedOrder {
@@ -24,6 +24,8 @@ pub(crate) struct SavedOrder {
     created_by: String,
     input: CreateDraft,
     pub draft: Draft,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shipment_terms: Option<ShipmentTerms>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmation: Option<Confirmation>,
 }
@@ -46,6 +48,30 @@ struct Confirmation {
     message_id: Uuid,
     envelope_json: String,
     pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shipment_terms: Option<ShipmentTerms>,
+}
+
+impl Confirmation {
+    fn new(
+        order: &SavedOrder,
+        scope: Scope,
+        input: &ConfirmOrder,
+        traceparent: Option<String>,
+    ) -> Result<Self, Error> {
+        let event = delivery::event(scope, order.draft.confirmation_payload(), traceparent)
+            .map_err(Error::custom)?;
+        Ok(Self {
+            command_id: input.command_id,
+            expected_revision: input.expected_revision,
+            confirmed_by: scope.actor.to_string(),
+            confirmed_at: event.timestamp.clone(),
+            message_id: event.message_id,
+            envelope_json: serde_json::to_string(&event).map_err(Error::custom)?,
+            pending: true,
+            shipment_terms: order.shipment_terms,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,7 +110,10 @@ impl PendingEvent {
 }
 
 impl SavedOrder {
-    pub(crate) fn new(scope: Scope, input: CreateDraft, draft: Draft) -> Self {
+    pub(crate) fn new(scope: Scope, mut input: CreateDraft, draft: Draft) -> Self {
+        // Keep the original stored input shape for older readers. The term
+        // applies to this order's single immutable draft line.
+        let shipment_terms = input.shipment_terms.take();
         Self {
             schema_version: 1,
             tenant_id: scope.tenant.to_string(),
@@ -92,25 +121,40 @@ impl SavedOrder {
             created_by: scope.actor.to_string(),
             input,
             draft,
+            shipment_terms,
             confirmation: None,
         }
     }
 
     pub(crate) fn is_retry(&self, scope: Scope, input: &CreateDraft) -> bool {
-        self.created_by == scope.actor.to_string() && &self.input == input
+        if self.created_by != scope.actor.to_string() {
+            return false;
+        }
+        let original = CreateDraft {
+            shipment_terms: self.shipment_terms,
+            ..self.input.clone()
+        };
+        &original == input
     }
 
     pub(crate) fn is_same_command_as(&self, other: &Self) -> bool {
-        self.created_by == other.created_by && self.input == other.input
+        self.created_by == other.created_by
+            && self.input == other.input
+            && self.shipment_terms == other.shipment_terms
     }
 
     pub(crate) fn view(self) -> Draft {
         if let Some(confirmation) = self.confirmation {
             self.draft
                 .confirmed(confirmation.confirmed_at, confirmation.message_id)
+                .with_shipment_terms(confirmation.shipment_terms)
         } else {
-            self.draft
+            self.draft_view()
         }
+    }
+
+    pub(crate) fn draft_view(self) -> Draft {
+        self.draft.with_shipment_terms(self.shipment_terms)
     }
 
     fn confirm_retry(self, scope: Scope, input: &ConfirmOrder) -> Confirm {
@@ -235,17 +279,7 @@ impl Store {
         if order.confirmation.is_some() || input.expected_revision != 1 {
             return Ok(order.confirm_retry(scope, &input));
         }
-        let event = delivery::event(scope, order.draft.confirmation_payload(), traceparent)
-            .map_err(Error::custom)?;
-        let confirmation = Confirmation {
-            command_id: input.command_id,
-            expected_revision: input.expected_revision,
-            confirmed_by: scope.actor.to_string(),
-            confirmed_at: event.timestamp.clone(),
-            message_id: event.message_id,
-            envelope_json: serde_json::to_string(&event).map_err(Error::custom)?,
-            pending: true,
-        };
+        let confirmation = Confirmation::new(&order, scope, &input, traceparent)?;
         let mut filter = scoped(scope);
         filter.extend(doc! {
             "draft.id": id.to_string(),

@@ -1,4 +1,4 @@
-//! Test-only publication of majority-committed Sales dispatch commands.
+//! Publication of majority-committed Sales dispatch commands.
 
 use super::{Accepted, DB_LIMIT, DispatchStore};
 use crate::store::dispatch::wire::ShipComplete;
@@ -63,7 +63,7 @@ struct Relay<'a> {
 }
 
 impl<'a> Relay<'a> {
-    /// The caller supplies the fixture's configured scope.
+    /// The caller supplies the configured scope.
     async fn open(
         store: &'a DispatchStore,
         tenant: Uuid,
@@ -143,4 +143,34 @@ impl<'a> Relay<'a> {
     }
 }
 
+#[cfg(feature = "preview-execution-proof")]
+pub(in crate::store::dispatch) async fn run(store: &DispatchStore) -> std::io::Result<()> {
+    use crate::preview;
+    use std::{io, time::Duration};
+    use tokio::time::sleep;
+
+    let broker = preview::connect("sales_dispatch_relay").await?;
+    let relay = Relay::open(store, preview::TENANT, preview::ORGANIZATION)
+        .await
+        .map_err(|_| io::Error::other("Could not initialize Sales dispatch relay"))?;
+    let idle = Duration::from_millis(300);
+    let max_backoff = Duration::from_secs(5);
+    let mut backoff = idle;
+    loop {
+        match relay.publish_next(&broker).await {
+            Ok(Some(_)) => backoff = idle,
+            Ok(None) => {
+                backoff = idle;
+                sleep(idle).await;
+            }
+            Err(stage) => {
+                tracing::warn!(?stage, "Sales dispatch command pending; backing off");
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(max_backoff);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests;

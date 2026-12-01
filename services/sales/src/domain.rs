@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateDraft {
     #[serde(with = "uuid::serde::hyphenated")]
@@ -11,6 +11,25 @@ pub(crate) struct CreateDraft {
     pub sku: String,
     pub product_revision: String,
     pub pieces: String,
+    #[serde(
+        default,
+        deserialize_with = "explicit_shipment_terms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shipment_terms: Option<ShipmentTerms>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ShipmentTerms {
+    ShipComplete,
+}
+
+fn explicit_shipment_terms<'de, D>(value: D) -> Result<Option<ShipmentTerms>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    ShipmentTerms::deserialize(value).map(Some)
 }
 
 impl CreateDraft {
@@ -23,6 +42,11 @@ impl CreateDraft {
             return None;
         }
         pieces(&self.pieces)
+    }
+
+    #[cfg(feature = "preview-execution-proof")]
+    pub(crate) fn is_preview_dispatch_line(&self) -> bool {
+        self.sku == "NM-1000" && self.product_revision == "A" && self.pieces == "10"
     }
 }
 
@@ -122,6 +146,8 @@ struct Line {
     unit: Unit,
     pieces: String,
     unit_price: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shipment_terms: Option<ShipmentTerms>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -200,6 +226,7 @@ impl Draft {
                 unit: Unit::Each,
                 pieces: input.pieces.clone(),
                 unit_price: product.price_eur,
+                shipment_terms: None,
             },
             currency: Currency::Eur,
             total: format!("{}.{:02}", total / 100, total % 100),
@@ -218,6 +245,22 @@ impl Draft {
             unit: self.line.unit,
             pieces: self.line.pieces.clone(),
         }
+    }
+
+    pub(crate) fn with_shipment_terms(mut self, terms: Option<ShipmentTerms>) -> Self {
+        self.line.shipment_terms = terms;
+        self
+    }
+
+    #[cfg(feature = "preview-execution-proof")]
+    pub(crate) fn matches_preview_dispatch_line(&self, input: &CreateDraft) -> bool {
+        input.is_preview_dispatch_line()
+            && self.id == input.id
+            && self.customer.id == input.customer_id
+            && self.customer.code == "CUS-ATLAS"
+            && self.line.sku == input.sku
+            && self.line.product_revision == input.product_revision
+            && self.line.pieces == input.pieces
     }
 
     pub(crate) fn confirmed(mut self, timestamp: String, message_id: Uuid) -> Self {
@@ -250,11 +293,36 @@ mod tests {
             sku: "NM-1000".into(),
             product_revision: "A".into(),
             pieces: "10".into(),
+            shipment_terms: None,
         };
         assert_eq!(draft.quantity(), Some(10));
         for invalid in ["0", "010", "1001", "+10", "10.0", "1e1", " 10"] {
             draft.pieces = invalid.into();
             assert_eq!(draft.quantity(), None);
+        }
+    }
+
+    #[test]
+    fn draft_terms_are_optional_but_require_the_exact_explicit_value_when_present() {
+        let mut body = serde_json::json!({
+            "id": Uuid::new_v4(),
+            "customer_id": Uuid::new_v4(),
+            "sku": "NM-1000",
+            "product_revision": "A",
+            "pieces": "10",
+        });
+        let draft: CreateDraft = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(draft.shipment_terms, None);
+        assert_eq!(serde_json::to_value(draft).unwrap(), body);
+
+        body["shipment_terms"] = "ship-complete".into();
+        let draft: CreateDraft = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(draft.shipment_terms, Some(ShipmentTerms::ShipComplete));
+        assert_eq!(serde_json::to_value(draft).unwrap(), body);
+
+        for invalid in [serde_json::Value::Null, "partial".into(), true.into()] {
+            body["shipment_terms"] = invalid;
+            assert!(serde_json::from_value::<CreateDraft>(body.clone()).is_err());
         }
     }
 }

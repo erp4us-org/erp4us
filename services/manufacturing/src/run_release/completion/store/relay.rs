@@ -1,4 +1,4 @@
-//! Opt-in test-only publication of majority-committed Manufacturing actuals.
+//! Opt-in publication of majority-committed Manufacturing actuals.
 
 use super::{READ_LIMIT, Saved, Store, fact, read_with_event, run_key};
 use erp4us_messaging::{Envelope, JetStream};
@@ -10,10 +10,13 @@ use mongodb::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
+#[cfg(feature = "preview-execution-proof")]
+use std::{io, time::Duration};
+
 const PENDING_INDEX: &str = "scoped_pending_completion";
 
 #[derive(Debug, PartialEq, Eq)]
-enum Failure {
+pub(in crate::run_release) enum Failure {
     InvalidScope,
     Unavailable,
     InvalidFact,
@@ -27,15 +30,19 @@ struct Published {
     marked: bool,
 }
 
-struct Relay<'a> {
+pub(in crate::run_release) struct Relay<'a> {
     store: &'a Store,
     tenant: Uuid,
     organization: Uuid,
 }
 
 impl<'a> Relay<'a> {
-    /// The caller supplies the fixture's configured scope, never an HTTP claim.
-    async fn open(store: &'a Store, tenant: Uuid, organization: Uuid) -> Result<Self, Failure> {
+    /// The caller supplies the configured preview scope, never an HTTP claim.
+    pub(in crate::run_release) async fn open(
+        store: &'a Store,
+        tenant: Uuid,
+        organization: Uuid,
+    ) -> Result<Self, Failure> {
         if tenant.is_nil() || organization.is_nil() {
             return Err(Failure::InvalidScope);
         }
@@ -122,6 +129,36 @@ impl<'a> Relay<'a> {
             duplicate: ack.duplicate,
             marked: update.modified_count == 1,
         }))
+    }
+
+    #[cfg(feature = "preview-execution-proof")]
+    pub(in crate::run_release) async fn run(&self, jetstream: &JetStream) -> io::Result<()> {
+        const RETRY_DELAYS: [u64; 4] = [1, 2, 4, 8];
+        const IDLE: Duration = Duration::from_millis(300);
+        let mut consecutive_failures = 0;
+        loop {
+            match self.publish_next(jetstream).await {
+                Ok(Some(published)) => {
+                    consecutive_failures = 0;
+                    tracing::debug!(?published, "Manufacturing completion publish acknowledged");
+                }
+                Ok(None) => {
+                    consecutive_failures = 0;
+                    tokio::time::sleep(IDLE).await;
+                }
+                Err(failure) => {
+                    tracing::warn!(?failure, "Manufacturing completion remains pending");
+                    if matches!(failure, Failure::InvalidFact | Failure::InvalidScope) {
+                        return Err(io::Error::other("Invalid Manufacturing completion outbox"));
+                    }
+                    let delay = RETRY_DELAYS.get(consecutive_failures).ok_or_else(|| {
+                        io::Error::other("Manufacturing completion relay retries exhausted")
+                    })?;
+                    consecutive_failures += 1;
+                    tokio::time::sleep(Duration::from_secs(*delay)).await;
+                }
+            }
+        }
     }
 }
 

@@ -181,7 +181,7 @@ async fn seed_waiting_endplates(db: &Database, command: Command, component: &Doc
 }
 
 async fn seed_tracked_endplates(db: &Database, command: Command, component: &Document) {
-    crate::preview::seed_balance(db, component.clone(), 8)
+    crate::preview::seed_balance(db, component.clone(), 8, true)
         .await
         .unwrap();
     // This test fixture supplies the plan/reservation that netting would pin.
@@ -454,7 +454,7 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     let screws = warehouse.stock_key("NM-SCREW", None);
     let balances = store.majority_read("balances");
     for (key, opening) in [(&frames, 0), (&profiles, 20), (&screws, 120)] {
-        crate::preview::seed_balance(&db, key.clone(), opening)
+        crate::preview::seed_balance(&db, key.clone(), opening, true)
             .await
             .unwrap();
         if opening > 0 {
@@ -694,7 +694,7 @@ async fn mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales() 
         ("NM-MOTOR", None, 10),
     ] {
         let key = warehouse.stock_key(sku, revision);
-        crate::preview::seed_balance(&db, key.clone(), opening)
+        crate::preview::seed_balance(&db, key.clone(), opening, true)
             .await
             .unwrap();
         if opening > 0 {
@@ -1558,7 +1558,7 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
     let reservation_key = doc! {"_id": sales_key(sample.sales)};
     let balance_key = doc! {"_id": &component};
     let original_balance = balances.find_one(balance_key.clone()).await.unwrap();
-    crate::preview::seed_balance(&db, component.clone(), 8)
+    crate::preview::seed_balance(&db, component.clone(), 8, true)
         .await
         .unwrap();
     assert_eq!(

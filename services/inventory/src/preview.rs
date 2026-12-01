@@ -34,11 +34,49 @@ pub(super) async fn open() -> io::Result<Database> {
         .map_err(|_| io::Error::other("Could not configure Inventory storage"))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Warehouse {
     pub tenant: Uuid,
     pub organization: Uuid,
     pub id: Uuid,
+}
+
+#[cfg(any(test, feature = "preview-execution-proof"))]
+const EXECUTION_WAREHOUSE: Warehouse = Warehouse {
+    tenant: uuid::uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5"),
+    organization: uuid::uuid!("3e793fb5-75a7-45f6-8f66-45a58fcec674"),
+    id: uuid::uuid!("49e7372b-0b8d-4363-b610-99ce38348825"),
+};
+
+fn execution_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
+    match value {
+        Err(env::VarError::NotPresent) | Ok("0") => Ok(false),
+        Ok("1") if cfg!(feature = "preview-execution-proof") => Ok(true),
+        _ => Err(io::Error::other(
+            "Inventory execution requires the dedicated proof build and ERP4US_PREVIEW_EXECUTION=1",
+        )),
+    }
+}
+
+pub(super) fn execution_warehouse() -> io::Result<Option<Warehouse>> {
+    let enabled = execution_setting(env::var("ERP4US_PREVIEW_EXECUTION").as_deref())?;
+    #[cfg(feature = "preview-execution-proof")]
+    if enabled {
+        return checked_execution_warehouse(Warehouse::load()?).map(Some);
+    }
+    #[cfg(not(feature = "preview-execution-proof"))]
+    let _ = enabled;
+    Ok(None)
+}
+
+#[cfg(any(test, feature = "preview-execution-proof"))]
+fn checked_execution_warehouse(warehouse: Warehouse) -> io::Result<Warehouse> {
+    if warehouse != EXECUTION_WAREHOUSE {
+        return Err(io::Error::other(
+            "Inventory execution scope is not NovaMotion",
+        ));
+    }
+    Ok(warehouse)
 }
 
 pub(super) fn scoped(tenant: Uuid, organization: Uuid) -> Document {
@@ -66,17 +104,31 @@ impl Warehouse {
     }
 }
 
-pub(super) async fn seed() -> io::Result<()> {
-    let warehouse = Warehouse::load()?;
-    let db = open().await?;
-    seed_warehouse(&db, warehouse)
-        .await
-        .map_err(|_| io::Error::other("Inventory preview seed unavailable"))
+pub(super) async fn seed(execution: Option<Warehouse>) -> io::Result<()> {
+    let warehouse = match execution {
+        Some(warehouse) => warehouse,
+        None => Warehouse::load()?,
+    };
+    let physical = execution.is_some() || cfg!(any(test, feature = "preview-receiving-proof"));
+    let seed = async {
+        let db = open().await?;
+        seed_warehouse(&db, warehouse, physical)
+            .await
+            .map_err(|_| io::Error::other("Inventory preview seed unavailable"))
+    };
+    if execution.is_some() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), seed)
+            .await
+            .map_err(|_| io::Error::other("Inventory execution seed timed out"))?
+    } else {
+        seed.await
+    }
 }
 
 pub(super) async fn seed_warehouse(
     db: &Database,
     warehouse: Warehouse,
+    physical: bool,
 ) -> mongodb::error::Result<()> {
     // Only the explicitly seeded catalog/warehouse pairs are eligible. The
     // NovaMotion starts with no finished modules or subassemblies. A separate
@@ -98,7 +150,7 @@ pub(super) async fn seed_warehouse(
         ("NM-CABLE", None, 10),
         ("NM-PACK", None, 10),
     ] {
-        seed_balance(db, warehouse.stock_key(sku, revision), opening).await?;
+        seed_balance(db, warehouse.stock_key(sku, revision), opening, physical).await?;
     }
     Ok(())
 }
@@ -107,6 +159,7 @@ pub(super) async fn seed_balance(
     db: &Database,
     key: Document,
     opening: i32,
+    physical: bool,
 ) -> mongodb::error::Result<()> {
     let balances = db.collection::<Document>("balances");
     let ledger = db.collection::<Document>("stock_movements");
@@ -118,7 +171,7 @@ pub(super) async fn seed_balance(
         let mut balance = doc! {"_id": &key, "available": opening, "expected": 0, "schemaVersion": 1};
         // Initialize only alongside the opening movement, never on a re-seed
         // of a legacy row. Default builds still create the existing shape.
-        if cfg!(any(test, feature = "preview-receiving-proof")) {
+        if physical {
             balance.insert("onHand", opening);
         }
         balances.insert_one(balance).session(&mut *session).await?;
@@ -179,4 +232,43 @@ pub(super) async fn reserve_confirmed(
 
 pub(super) fn reservations(db: &Database) -> Collection<Document> {
     db.collection("reservations")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_requires_the_feature_and_exact_opt_in() {
+        assert!(!execution_setting(Err(&env::VarError::NotPresent)).unwrap());
+        assert!(!execution_setting(Ok("0")).unwrap());
+        assert!(execution_setting(Ok("true")).is_err());
+        if cfg!(feature = "preview-execution-proof") {
+            assert!(execution_setting(Ok("1")).unwrap());
+        } else {
+            assert!(execution_setting(Ok("1")).is_err());
+        }
+    }
+
+    #[test]
+    fn execution_denies_each_scope_override() {
+        assert!(checked_execution_warehouse(EXECUTION_WAREHOUSE).is_ok());
+        let foreign = Uuid::from_u128(42);
+        for warehouse in [
+            Warehouse {
+                tenant: foreign,
+                ..EXECUTION_WAREHOUSE
+            },
+            Warehouse {
+                organization: foreign,
+                ..EXECUTION_WAREHOUSE
+            },
+            Warehouse {
+                id: foreign,
+                ..EXECUTION_WAREHOUSE
+            },
+        ] {
+            assert!(checked_execution_warehouse(warehouse).is_err());
+        }
+    }
 }

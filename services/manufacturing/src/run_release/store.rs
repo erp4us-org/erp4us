@@ -1,4 +1,4 @@
-//! Test-only Manufacturing persistence proof. The application calls this only
+//! Manufacturing release persistence. The application calls this only
 //! after verifying current Manufacturing grants and the explicit command.
 
 use super::{

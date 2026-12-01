@@ -18,10 +18,11 @@ async function withReceiver<T>(
   browser: Browser,
   login: Login,
   orderId: string,
+  baseURL: string,
   run: (page: Page) => Promise<T>,
 ): Promise<T> {
   const context = await browser.newContext({
-    baseURL: 'http://127.0.0.1:4200',
+    baseURL,
     ignoreHTTPSErrors: true,
   });
   try {
@@ -151,40 +152,60 @@ export async function verifyReceiptBrowser(
   browser: Browser,
   login: Login,
   orderId: string,
+  options: {
+    baseURL?: string;
+    afterPartial?: () => Promise<void>;
+    splitRails?: boolean;
+  } = {},
 ) {
-  const first = await withReceiver(browser, login, orderId, async (page) => {
-    await selectLine(page, 'NM-ENDPLATE', 404);
-    const intent = await prepare(page, 6, null);
-    let ownerStatus: number | undefined;
-    await page.route(`**${intent.path}`, async (route) => {
-      if (route.request().method() !== 'POST') return route.continue();
-      try {
-        const delivered = await route.fetch({
-          maxRedirects: 0,
-          timeout: 15000,
-        });
-        ownerStatus = delivered.status();
-      } finally {
-        await route.abort('connectionreset');
+  const baseURL = options.baseURL ?? 'http://127.0.0.1:4200';
+  const driveSupply = shortages.filter(
+    ({ sku }) =>
+      options.afterPartial && (sku === 'NM-MOTOR' || sku === 'NM-SPINDLE'),
+  );
+  const first = await withReceiver(
+    browser,
+    login,
+    orderId,
+    baseURL,
+    async (page) => {
+      for (const { sku, buy, needed } of driveSupply) {
+        await selectLine(page, sku, 404);
+        await confirm(page, await prepare(page, buy, null), 1, needed, 0, buy);
       }
-    });
-    const failed = page.waitForEvent('requestfailed', {
-      predicate: (request) =>
-        request.method() === 'POST' && request.url().endsWith(intent.path),
-    });
-    await panel(page)
-      .getByRole('button', { name: 'Confirm and post receipt' })
-      .click();
-    await failed;
-    expect(ownerStatus).toBe(201);
-    await expect(
-      panel(page).getByRole('region', { name: 'Original receipt snapshot' }),
-    ).toHaveCount(0);
-    return intent;
-  });
+      await selectLine(page, 'NM-ENDPLATE', 404);
+      const intent = await prepare(page, 6, null);
+      let ownerStatus: number | undefined;
+      await page.route(`**${intent.path}`, async (route) => {
+        if (route.request().method() !== 'POST') return route.continue();
+        try {
+          const delivered = await route.fetch({
+            maxRedirects: 0,
+            timeout: 15000,
+          });
+          ownerStatus = delivered.status();
+        } finally {
+          await route.abort('connectionreset');
+        }
+      });
+      const failed = page.waitForEvent('requestfailed', {
+        predicate: (request) =>
+          request.method() === 'POST' && request.url().endsWith(intent.path),
+      });
+      await panel(page)
+        .getByRole('button', { name: 'Confirm and post receipt' })
+        .click();
+      await failed;
+      expect(ownerStatus).toBe(201);
+      await expect(
+        panel(page).getByRole('region', { name: 'Original receipt snapshot' }),
+      ).toHaveCount(0);
+      return intent;
+    },
+  );
 
   // A new browser context must not need the old tab, local storage, or a receipt ID as input.
-  await withReceiver(browser, login, orderId, async (page) => {
+  await withReceiver(browser, login, orderId, baseURL, async (page) => {
     const reopened = await selectLine(page, 'NM-ENDPLATE', 200);
     expect(await reopened.json()).toMatchObject({
       state: 'confirmed',
@@ -204,6 +225,7 @@ export async function verifyReceiptBrowser(
     await expect(original).toContainText(first.receipt_id);
     await expect(original).toContainText('14 EA');
     await expect(original).toContainText('6 EA');
+    await options.afterPartial?.();
     const second = await prepare(page, 6, first.receipt_id);
     expect(second.receipt_id).not.toBe(first.receipt_id);
     await confirm(page, second, 2, 20, 0, 12);
@@ -227,9 +249,18 @@ export async function verifyReceiptBrowser(
     ).toBeVisible();
     await expect(original).toContainText(second.receipt_id);
 
-    for (const { sku, buy, needed } of shortages.slice(1)) {
+    for (const line of shortages.slice(1)) {
+      if (driveSupply.includes(line)) continue;
+      const { sku, buy, needed } = line;
       await selectLine(page, sku, 404);
-      await confirm(page, await prepare(page, buy, null), 1, needed, 0, buy);
+      if (sku === 'NM-RAIL' && options.splitRails) {
+        const partial = await prepare(page, 4, null);
+        await confirm(page, partial, 1, 16, 4, 4);
+        const remainder = await prepare(page, 4, partial.receipt_id);
+        await confirm(page, remainder, 2, 20, 0, 8);
+      } else {
+        await confirm(page, await prepare(page, buy, null), 1, needed, 0, buy);
+      }
     }
     const plan = page.getByRole('table', { name: 'Material requirements' });
     for (const { sku, buy } of shortages) {

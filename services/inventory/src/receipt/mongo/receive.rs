@@ -1,4 +1,4 @@
-//! Test-only pull adapter. The caller must supply the already authorized
+//! Pull adapter. The caller must supply the already authorized
 //! connection for the exact pre-created durable. The wire actor is attribution.
 
 use super::{
@@ -20,8 +20,24 @@ const PULL_WAIT: Duration = Duration::from_secs(2);
 const BROKER_LIMIT: Duration = Duration::from_secs(5);
 const RETRY_DELAYS: [u64; 4] = [1, 2, 4, 8];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PostingAccess {
+    NewOrReplay,
+    ReplayOnly,
+}
+
+impl PostingAccess {
+    fn for_delivery(deliveries: i64) -> Self {
+        if deliveries > 1 + RETRY_DELAYS.len() as i64 {
+            Self::ReplayOnly
+        } else {
+            Self::NewOrReplay
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::receipt::mongo) enum Poll {
+pub(in crate::receipt) enum Poll {
     Idle,
     Posted,
     Replayed,
@@ -30,13 +46,13 @@ pub(in crate::receipt::mongo) enum Poll {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::receipt::mongo) enum Failure {
+pub(in crate::receipt) enum Failure {
     InvalidBinding,
     BrokerUnavailable,
     QuarantineUnavailable,
 }
 
-pub(in crate::receipt::mongo) struct Receiver<'a> {
+pub(in crate::receipt) struct Receiver<'a> {
     store: &'a Store,
     allowed: Organization,
     intake: Intake,
@@ -45,7 +61,7 @@ pub(in crate::receipt::mongo) struct Receiver<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Intake {
+pub(in crate::receipt) enum Intake {
     Production,
     Dispatch,
 }
@@ -65,6 +81,64 @@ impl Intake {
         }
     }
 
+    fn check_config(self, config: &consumer::Config, subject: &str) -> Result<(), Failure> {
+        if config.durable_name.as_deref() != Some(self.durable())
+            || config.filter_subject != subject
+            || !config.filter_subjects.is_empty()
+            || config.deliver_subject.is_some()
+            || config.ack_policy != consumer::AckPolicy::Explicit
+            || config.deliver_policy != consumer::DeliverPolicy::All
+            || config.replay_policy != consumer::ReplayPolicy::Instant
+            || config.ack_wait != ACK_WAIT
+            || config.max_ack_pending != 1
+            || config.max_deliver != -1
+            || !config.inactive_threshold.is_zero()
+            || !config.backoff.is_empty()
+        {
+            return Err(Failure::InvalidBinding);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "preview-execution-proof")]
+    pub(in crate::receipt) async fn provision(
+        self,
+        scope: Organization,
+        jetstream: &JetStream,
+    ) -> Result<(), Failure> {
+        let (stream_name, subject) = self.binding(scope)?;
+        timeout(BROKER_LIMIT, async {
+            let stream = jetstream
+                .operations()
+                .get_stream(stream_name)
+                .await
+                .map_err(|_| Failure::BrokerUnavailable)?;
+            if stream.cached_info().config.storage != stream::StorageType::File {
+                return Err(Failure::InvalidBinding);
+            }
+            let durable = self.durable();
+            let consumer = stream
+                .get_or_create_consumer(
+                    durable,
+                    consumer::pull::Config {
+                        durable_name: Some(durable.into()),
+                        filter_subject: subject.clone(),
+                        deliver_policy: consumer::DeliverPolicy::All,
+                        ack_policy: consumer::AckPolicy::Explicit,
+                        ack_wait: ACK_WAIT,
+                        max_ack_pending: 1,
+                        max_deliver: -1,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|_| Failure::BrokerUnavailable)?;
+            self.check_config(&consumer.cached_info().config, &subject)
+        })
+        .await
+        .map_err(|_| Failure::BrokerUnavailable)?
+    }
+
     async fn post(
         self,
         store: &Store,
@@ -72,10 +146,11 @@ impl Intake {
         subject: &str,
         headers: &HeaderMap,
         body: &[u8],
+        posting_access: PostingAccess,
     ) -> Result<Poll, StoreFailure> {
         match self {
             Self::Production => store
-                .post_production_delivery(allowed, subject, headers, body)
+                .post_production_delivery(allowed, subject, headers, body, posting_access)
                 .await
                 .map(|result| match result {
                     ResultOfPosting::Created(_) => Poll::Posted,
@@ -87,7 +162,7 @@ impl Intake {
                     organization: allowed.organization,
                 };
                 store
-                    .post_dispatch_delivery(allowed, subject, headers, body)
+                    .post_dispatch_delivery(allowed, subject, headers, body, posting_access)
                     .await
                     .map(|result| match result {
                         Outcome::Posted(_) => Poll::Posted,
@@ -112,7 +187,7 @@ fn binding<T: Contract>(scope: Organization) -> Result<(&'static str, String), F
 }
 
 impl<'a> Receiver<'a> {
-    pub(in crate::receipt::mongo) async fn open(
+    pub(in crate::receipt) async fn open(
         store: &'a Store,
         allowed: Organization,
         intake: Intake,
@@ -132,18 +207,7 @@ impl<'a> Receiver<'a> {
         .ok()
         .flatten()
         .ok_or(Failure::BrokerUnavailable)?;
-        let config = &consumer.cached_info().config;
-        if config.durable_name.as_deref() != Some(durable)
-            || config.filter_subject != subject
-            || !config.filter_subjects.is_empty()
-            || config.ack_policy != consumer::AckPolicy::Explicit
-            || config.deliver_policy != consumer::DeliverPolicy::All
-            || config.ack_wait != ACK_WAIT
-            || config.max_ack_pending != 1
-            || config.max_deliver != -1
-        {
-            return Err(Failure::InvalidBinding);
-        }
+        intake.check_config(&consumer.cached_info().config, &subject)?;
         Ok(Self {
             store,
             allowed,
@@ -153,7 +217,7 @@ impl<'a> Receiver<'a> {
         })
     }
 
-    pub(in crate::receipt::mongo) async fn poll(&mut self) -> Result<Poll, Failure> {
+    pub(in crate::receipt) async fn poll(&mut self) -> Result<Poll, Failure> {
         let delivery = timeout(BROKER_LIMIT, async {
             let mut batch = self
                 .consumer
@@ -182,6 +246,17 @@ impl<'a> Receiver<'a> {
         {
             return Err(Failure::InvalidBinding);
         }
+        let terminate = || async {
+            timeout(BROKER_LIMIT, message.ack_with(AckKind::Term))
+                .await
+                .map_err(|_| Failure::BrokerUnavailable)?
+                .map_err(|_| Failure::BrokerUnavailable)?;
+            Ok(Poll::Quarantined)
+        };
+        let key = self.quarantine_key(info.stream_sequence);
+        if self.is_quarantined(&key).await? {
+            return terminate().await;
+        }
         let result = match &message.headers {
             Some(headers) => {
                 self.intake
@@ -191,6 +266,7 @@ impl<'a> Receiver<'a> {
                         message.subject.as_str(),
                         headers,
                         &message.payload,
+                        PostingAccess::for_delivery(info.delivered),
                     )
                     .await
             }
@@ -217,25 +293,37 @@ impl<'a> Receiver<'a> {
             Err(StoreFailure::Rejected(Reject::InvalidSource)) => "invalid-delivery",
             Err(StoreFailure::Rejected(_)) => "stock-posting-denied",
         };
-        self.quarantine(info.stream_sequence, info.delivered, reason)
-            .await?;
-        timeout(BROKER_LIMIT, message.ack_with(AckKind::Term))
-            .await
-            .map_err(|_| Failure::BrokerUnavailable)?
-            .map_err(|_| Failure::BrokerUnavailable)?;
-        Ok(Poll::Quarantined)
+        self.quarantine(key, info.delivered, reason).await?;
+        terminate().await
+    }
+
+    fn quarantine_key(&self, sequence: u64) -> Document {
+        doc! {
+            "tenantId": self.allowed.tenant.to_string(), "organizationId": self.allowed.organization.to_string(),
+            "stream": self.stream_name, "durable": self.intake.durable(), "sequence": sequence.to_string(),
+        }
+    }
+
+    async fn is_quarantined(&self, key: &Document) -> Result<bool, Failure> {
+        let collection = self.store.majority_read(QUARANTINE);
+        timeout(
+            DB_LIMIT,
+            collection
+                .find_one(doc! {"_id": key})
+                .projection(doc! {"_id": 1}),
+        )
+        .await
+        .map_err(|_| Failure::QuarantineUnavailable)?
+        .map(|found| found.is_some())
+        .map_err(|_| Failure::QuarantineUnavailable)
     }
 
     async fn quarantine(
         &self,
-        sequence: u64,
+        key: Document,
         deliveries: i64,
         reason: &'static str,
     ) -> Result<(), Failure> {
-        let key = doc! {
-            "tenantId": self.allowed.tenant.to_string(), "organizationId": self.allowed.organization.to_string(),
-            "stream": self.stream_name, "durable": self.intake.durable(), "sequence": sequence.to_string(),
-        };
         timeout(DB_LIMIT, self.store.db.collection::<Document>(QUARANTINE)
             .update_one(doc! {"_id": key}, doc! {"$setOnInsert": {
                 "schemaVersion": SCHEMA, "deliveryCount": deliveries, "reason": reason, "recordedAt": DateTime::now(),

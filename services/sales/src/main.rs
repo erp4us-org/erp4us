@@ -1,6 +1,8 @@
 mod catalog;
 mod delivery;
 mod domain;
+#[cfg(feature = "preview-execution-proof")]
+mod preview;
 mod store;
 
 use axum::{
@@ -24,6 +26,8 @@ use uuid::Uuid;
 struct Sales {
     auth: Auth,
     orders: Store,
+    #[cfg(feature = "preview-execution-proof")]
+    execution: bool,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +63,19 @@ async fn create(
 ) -> Result<(StatusCode, Json<Draft>), StatusCode> {
     let scope = scope(&app.auth, &headers, CREATE)?;
     let Json(input) = input.map_err(command_rejection)?;
+    if input.shipment_terms.is_some() {
+        #[cfg(not(feature = "preview-execution-proof"))]
+        return Err(StatusCode::BAD_REQUEST);
+        #[cfg(feature = "preview-execution-proof")]
+        {
+            if !app.execution {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if !preview::matches_scope(scope) || !input.is_preview_dispatch_line() {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+        }
+    }
     let quantity = input.quantity().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     // An identical retry returns the original snapshots even if an upstream owner is down.
     if let Some(old) = app.orders.get(scope, input.id).await.map_err(storage)? {
@@ -70,9 +87,13 @@ async fn create(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let draft = Draft::new(&input, quantity, customer, product, created_at)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    #[cfg(feature = "preview-execution-proof")]
+    if input.shipment_terms.is_some() && !draft.matches_preview_dispatch_line(&input) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let order = SavedOrder::new(scope, input, draft);
     match app.orders.insert(&order).await.map_err(storage)? {
-        Insert::Created => Ok((StatusCode::CREATED, Json(order.draft))),
+        Insert::Created => Ok((StatusCode::CREATED, Json(order.draft_view()))),
         Insert::AlreadyExists => {
             let saved = app
                 .orders
@@ -81,7 +102,7 @@ async fn create(
                 .map_err(storage)?
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             if order.is_same_command_as(&saved) {
-                Ok((StatusCode::OK, Json(saved.draft)))
+                Ok((StatusCode::OK, Json(saved.draft_view())))
             } else {
                 Err(StatusCode::CONFLICT)
             }
@@ -130,7 +151,7 @@ fn retry(
     input: &CreateDraft,
 ) -> Result<(StatusCode, Json<Draft>), StatusCode> {
     if old.is_retry(scope, input) {
-        Ok((StatusCode::OK, Json(old.draft)))
+        Ok((StatusCode::OK, Json(old.draft_view())))
     } else {
         Err(StatusCode::CONFLICT)
     }
@@ -182,65 +203,90 @@ fn required(key: &str) -> io::Result<String> {
 #[tokio::main]
 async fn main() -> io::Result<()> {
     tracing_subscriber::fmt().json().init();
-    let relay = match env::args().nth(1).as_deref() {
-        None => false,
-        Some("relay") => true,
-        Some(_) => return Err(io::Error::other("Unknown Sales role")),
-    };
+    match env::args().nth(1).as_deref() {
+        None => serve().await,
+        Some("relay") => delivery::relay(open_orders().await?).await,
+        #[cfg(feature = "preview-execution-proof")]
+        Some("execution-provision") if preview::enabled() => store::dispatch::provision().await,
+        #[cfg(feature = "preview-execution-proof")]
+        Some("dispatch-relay") if preview::enabled() => {
+            store::dispatch::relay(open_orders().await?).await
+        }
+        #[cfg(feature = "preview-execution-proof")]
+        Some("dispatch-result-worker") if preview::enabled() => {
+            store::dispatch::consume(open_orders().await?).await
+        }
+        Some(_) => Err(io::Error::other("Unknown or disabled Sales role")),
+    }
+}
+
+async fn open_orders() -> io::Result<Store> {
     let uri = required("SALES_MONGODB_URI")?;
     let db = Client::with_uri_str(uri)
         .await
         .map_err(|_| io::Error::other("Invalid Sales storage configuration"))?
         .database("sales");
-    let orders = Store::open(db)
+    Store::open(db)
         .await
-        .map_err(|_| io::Error::other("Could not initialize Sales storage"))?;
-    if relay {
-        return delivery::relay(orders).await;
-    }
+        .map_err(|_| io::Error::other("Could not initialize Sales storage"))
+}
+
+async fn serve() -> io::Result<()> {
+    #[cfg(feature = "preview-execution-proof")]
+    let dispatcher = preview::enabled().then(preview::dispatcher).transpose()?;
+    let orders = open_orders().await?;
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
     )?;
+    #[cfg(feature = "preview-execution-proof")]
+    let dispatch = match dispatcher {
+        Some(binding) => store::dispatch::router(auth.clone(), &orders, binding).await?,
+        None => Router::new(),
+    };
     let ready = orders.clone();
     let listener = tokio::net::TcpListener::bind(
         env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8092".into()),
     )
     .await?;
-    tracing::info!("Sales listening");
-    axum::serve(
-        listener,
-        Router::new()
-            .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
-            .route(
-                "/health/ready",
-                get(move || async move {
-                    if ready.ready().await {
-                        StatusCode::NO_CONTENT
-                    } else {
-                        StatusCode::SERVICE_UNAVAILABLE
-                    }
-                }),
-            )
-            .route("/v1/sales/orders", get(list).post(create))
-            .route("/v1/sales/orders/{id}", get(detail))
-            .route("/v1/sales/orders/{id}/confirmation", post(confirm))
-            .layer(DefaultBodyLimit::max(4096))
-            .layer(middleware::from_fn(
-                |request: Request, next: Next| async move {
-                    let mut response: Response = next.run(request).await;
+    let router = Router::new()
+        .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/health/ready",
+            get(move || async move {
+                if ready.ready().await {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        )
+        .route("/v1/sales/orders", get(list).post(create))
+        .route("/v1/sales/orders/{id}", get(detail))
+        .route("/v1/sales/orders/{id}/confirmation", post(confirm))
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(middleware::from_fn(
+            |request: Request, next: Next| async move {
+                let mut response: Response = next.run(request).await;
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                if response.status() == StatusCode::UNAUTHORIZED {
                     response
                         .headers_mut()
-                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                    if response.status() == StatusCode::UNAUTHORIZED {
-                        response
-                            .headers_mut()
-                            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                    }
-                    response.into_response()
-                },
-            ))
-            .with_state(Sales { auth, orders }),
-    )
-    .await
+                        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                }
+                response.into_response()
+            },
+        ))
+        .with_state(Sales {
+            auth,
+            orders,
+            #[cfg(feature = "preview-execution-proof")]
+            execution: dispatcher.is_some(),
+        });
+    #[cfg(feature = "preview-execution-proof")]
+    let router = router.merge(dispatch);
+    tracing::info!("Sales listening");
+    axum::serve(listener, router).await
 }

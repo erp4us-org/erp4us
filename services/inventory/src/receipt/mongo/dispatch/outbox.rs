@@ -1,4 +1,4 @@
-//! Test-only delivery from committed Inventory dispatch postings.
+//! Delivery from committed Inventory dispatch postings.
 
 use super::{DISPATCHES, domain, *};
 use erp4us_messaging::{Envelope, JetStream};
@@ -7,14 +7,14 @@ use mongodb::options::Hint;
 const PENDING_INDEX: &str = "scoped_pending_dispatch_results";
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::receipt::mongo) enum Failure {
+pub(in crate::receipt) enum Failure {
     Storage,
     InvalidPosting,
     NotAcknowledged,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::receipt::mongo) struct Published {
+pub(in crate::receipt) struct Published {
     pub(in crate::receipt::mongo) sequence: u64,
     pub(in crate::receipt::mongo) duplicate: bool,
     pub(in crate::receipt::mongo) marked: bool,
@@ -96,12 +96,21 @@ impl Store {
             .max_time(DB_LIMIT)
             .await
         }).await.map_err(|_| Failure::Storage)?.map_err(|_| Failure::Storage)?;
-        row.as_ref()
-            .map(|row| Pending::read(allowed, row).ok_or(Failure::InvalidPosting))
-            .transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let stock = row
+            .get_document("stock")
+            .map_err(|_| Failure::InvalidPosting)?;
+        let warehouse = records::id(stock, "warehouseId").map_err(|_| Failure::InvalidPosting)?;
+        self.check_execution_warehouse(warehouse)
+            .map_err(|_| Failure::InvalidPosting)?;
+        Pending::read(allowed, &row)
+            .map(Some)
+            .ok_or(Failure::InvalidPosting)
     }
 
-    pub(in crate::receipt::mongo) async fn publish_dispatch_result(
+    pub(in crate::receipt) async fn publish_dispatch_result(
         &self,
         allowed: Organization,
         broker: &JetStream,
