@@ -43,16 +43,15 @@ def main():
     }
 
     with tempfile.TemporaryDirectory() as directory:
-        fixture.DEMO = Path(directory) / 'disposable-preview'
-        fixture.prepare()
-        credentials = fixture.DEMO / 'credentials.json'
-        policy = fixture.DEMO / 'identity-policy.json'
-        realm = fixture.DEMO / 'realm/erp4us-preview-realm.json'
+        demo = Path(directory) / 'disposable-preview'
+        fixture.prepare(demo)
+        credentials = demo / 'credentials.json'
+        policy = demo / 'identity-policy.json'
+        realm = demo / 'realm/erp4us-preview-realm.json'
         assert {user['id'] for user in json.loads(realm.read_text())['users']} == set(fixture.USERS.values())
         originals = [(path, path.read_bytes()) for path in (credentials, policy, realm)]
-        default.DEMO = fixture.DEMO
         try:
-            default.prepare()
+            default.prepare(demo)
         except SystemExit as error:
             assert 'accounts differ' in str(error)
         else:
@@ -60,14 +59,25 @@ def main():
         assert all(path.read_bytes() == before for path, before in originals)
 
         incomplete = identity(receiving=True)
-        incomplete.DEMO = Path(directory) / 'missing-prerequisite'
+        missing = Path(directory) / 'missing-prerequisite'
         try:
-            incomplete.prepare()
+            incomplete.prepare(missing)
         except SystemExit as error:
             assert 'requires both' in str(error)
         else:
             raise AssertionError('receiving must not skip purchasing approval and issuance')
-        assert not incomplete.DEMO.exists()
+        assert not missing.exists()
+
+        execution = Path(directory) / 'disposable-execution'
+        fixture.prepare(execution, execution=True)
+        execution_policy = json.loads((execution / 'identity-policy.json').read_text())
+        assert execution_policy['issuer'] == fixture.EXECUTION_ISSUER
+        execution_grants = execution_policy['principals']
+        assert all(execution_grants[actor] == grant for actor, grant in grants.items())
+        assert set(execution_grants) - grants.keys() == {
+            subject for subject, _ in fixture.EXECUTION_ROLES.values()
+        }
+        assert all(path.read_bytes() == before for path, before in originals)
 
 
 if __name__ == '__main__':
