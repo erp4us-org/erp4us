@@ -139,7 +139,7 @@ def registry_ready(address):
             with urllib.request.urlopen(f"http://{address}/v2/", timeout=1) as response:
                 if response.status == 200:
                     return
-        except (urllib.error.URLError, TimeoutError) as error:
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError) as error:
             if time.monotonic() >= deadline:
                 raise RuntimeError("The disposable registry did not become ready") from error
         time.sleep(0.1)
@@ -211,11 +211,17 @@ def rehearse_upgrade(run, work, address, root, source_args, previous, candidate,
     assert (root / "installed.release").read_bytes() == previous_record
     failed = json.loads(command(*run, "status"))["install"]
     assert failed["phase"] == "recovery_required" and failed["ready"] is False
+    observation = (*run, "update", "status", "--recovery")
+    assert json.loads(command(*observation)) == {
+        "release_record": "source", "platform_version": previous["platform_version"],
+        "last_checkpoint": "verifying",
+    }
     assert_cli_error((*run, "start"), "recovery_required")
     assert_cli_error((*run, "backup", "create"), "recovery_required")
     assert json.loads(command(*run, "update", "recover", "--yes")) == {
         "action": "recovered", "platform_version": previous["platform_version"],
     }
+    assert json.loads(command(*observation)) is None
     with urllib.request.urlopen(lookup, timeout=5) as response:
         assert json.load(response) == article
 
@@ -232,7 +238,12 @@ def rehearse_upgrade(run, work, address, root, source_args, previous, candidate,
         json.dump({
             "source": json.loads(previous_record)["manifest_sha256"],
             "target": committed["manifest_sha256"],
+            "last_checkpoint": "committing",
         }, stream)
+    assert json.loads(command(*observation)) == {
+        "release_record": "target", "platform_version": candidate["platform_version"],
+        "last_checkpoint": "committing",
+    }
     assert json.loads(command(*run, "update", "recover", "--yes")) == {
         "action": "recovered", "platform_version": candidate["platform_version"],
     }

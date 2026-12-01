@@ -119,9 +119,11 @@ class RatchetTests(unittest.TestCase):
 
 class CiResultTests(unittest.TestCase):
     def test_allowed_skips_and_blocking_outcomes(self):
-        result = {name: {"result": "success"} for name in ("impact", "rust", "infra", "compose", "audit", "contracts", "coverage")}
+        result = {name: {"result": "success"} for name in (
+            "impact", "rust", "infra", "compose", "audit", "contracts", "coverage", "service-images",
+        )}
         result["impact"]["outputs"] = {"rust": "false", "audit": "false", "compose": "true"}
-        for group in ("rust", "audit", "coverage"):
+        for group in ("rust", "audit", "coverage", "service-images"):
             result[group]["result"] = "skipped"
         self.assertEqual(ci["check"]("pull_request", result), [])
         for state in ("cancelled", "failure", "skipped"):
@@ -131,9 +133,13 @@ class CiResultTests(unittest.TestCase):
         self.assertIn("impact: expected success, got failure", ci["check"]("pull_request", result))
 
     def test_main_runs_full_checks_and_schedule_needs_coverage(self):
-        result = {name: {"result": "success"} for name in ("impact", "rust", "infra", "compose", "audit", "contracts", "coverage")}
+        result = {name: {"result": "success"} for name in (
+            "impact", "rust", "infra", "compose", "audit", "contracts", "coverage", "service-images",
+        )}
         result["impact"]["result"] = result["coverage"]["result"] = "skipped"
         self.assertEqual(ci["check"]("push", result), [])
         self.assertIn("coverage: expected success, got skipped", ci["check"]("schedule", result))
         result["coverage"]["result"] = "success"
         self.assertEqual(ci["check"]("schedule", result), [])
+        result["service-images"]["result"] = "failure"
+        self.assertIn("service-images: expected success, got failure", ci["check"]("schedule", result))

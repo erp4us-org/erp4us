@@ -25,7 +25,7 @@ Use `erpctl <command> --help` (or `erpctl <group> <command> --help`) for the ins
 | `doctor`, `status [--require-ready]` | Check local host prerequisites or inspect deployment state and loopback readiness, respectively. |
 | `release validate <manifest>` | Validate a local manifest. `--sha256` pins the bytes; `--signature` with an independently trusted `--public-key` verifies origin. `--channel` and `--from` add compatibility constraints. No registry discovery. |
 | `install [--dry-run]`, `start`, `stop`, `restart` | Install the signed development release or control its existing Compose project. |
-| `update plan`, `update download [--dry-run]`, `update status` | Check a signed candidate, prefetch exact image digests, or inspect the last prefetch attempt. |
+| `update plan`, `update download [--dry-run]`, `update status [--recovery]` | Check a signed candidate, prefetch exact image digests, or inspect the last prefetch attempt or pending recovery record. |
 | `update install` (`--dry-run` or `--yes`), `update recover --yes` | Apply an explicitly authorized compatible development update, or reconcile an interrupted update to the last committed release. |
 | `backup create`, `backup list`, `backup verify <bundle>`, `backup restore <bundle> --yes` | Create, list, verify or restore a Master Data backup. Restore requires a separate empty deployment on the exact same release. |
 
@@ -129,6 +129,8 @@ The source must match the installed manifest and digests exactly. Both manifests
 The command pulls the candidate, requires the current Master Data image to be available locally for recovery, and writes a durable recovery marker before draining and replacing only Master Data. MongoDB, its volume, and the original install intent stay unchanged. The update commits the new release record only after loopback readiness. Readiness is not a full business smoke test. Do not prune the previous image during the operation.
 
 If `erpctl status` reports `recovery_required` after an update, stop local clients and make sure no previous Compose/Docker operation is still running. Run `erpctl update recover --yes` against the same deployment root. Recovery reconciles Master Data to the last release recorded as committed. If interruption happened after committing the new release, that release is retained; otherwise the prior image is restored. The marker is cleared only after readiness. Do not remove the marker by hand. This is not a general rollback to arbitrary older releases, a migration mechanism, or a production maintenance gate.
+
+Use `erpctl update status --recovery --output json` to inspect the marker without Docker access or changing the deployment. It returns `null` when no update marker exists, or `release_record` (`source` or `target`), the `platform_version` that recovery would reconcile to, and `last_checkpoint`. A checkpoint records the last step prepared durably, not whether that step finished: `draining`, `deploying`, `verifying`, `committing`, or `recovering`. Older markers report a `null` checkpoint. Recovery still relies on the committed release record, not on the checkpoint. Do not downgrade erpctl while an operation is pending. A marker can also be present during an actively running update. This reads local records, not the live containers, and does not authorize recovery or report a separate interrupted restore.
 
 ## CI build
 
