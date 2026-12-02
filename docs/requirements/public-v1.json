@@ -550,9 +550,15 @@
         44,
         61
       ],
-      "prs": [],
-      "tests": [],
-      "evidence": []
+      "prs": [
+        94
+      ],
+      "tests": [
+        "tests/contracts/check.py"
+      ],
+      "evidence": [
+        "https://github.com/erp4us-org/erp4us/actions/runs/45558134153"
+      ]
     },
     {
       "id": "INT-003",
