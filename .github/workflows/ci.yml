@@ -192,27 +192,36 @@ jobs:
           npm ci
           npm audit --audit-level=high
       - run: ./scripts/quality/check.sh --ui
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - name: Build Master Data release image
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
         with:
-          context: .
-          file: services/master-data/Dockerfile
-          tags: erp4us-ci-master-data:latest
-          load: true
+          version: v28.5.2
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+          set-host: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          version: v0.31.1
+          cache-binary: false
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
+      - name: Build Master Data release image
+        uses: ./.github/actions/runtime-image
+        with:
+          service: master-data
+          arch: amd64
           cache-from: type=gha,scope=master-data-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope=master-data-{0}', env.CACHE_NAMESPACE) || '' }}
       - name: Build Article Delivery release image
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        uses: ./.github/actions/runtime-image
         with:
-          context: .
-          file: services/article-delivery/Dockerfile
-          tags: erp4us-ci-article-delivery:latest
-          load: true
+          service: article-delivery
+          arch: amd64
           cache-from: type=gha,scope=article-delivery-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope=article-delivery-{0}', env.CACHE_NAMESPACE) || '' }}
-      - run: docker compose config --quiet && docker compose up --no-build -d
-      - run: python3 tests/integration/smoke.py --restart --outbox --units --restore
+      - name: Bootstrap a clean synthetic stack and rehearse recovery
+        run: |
+          docker compose config --quiet
+          docker compose up --no-build --wait --wait-timeout 90
+          python3 tests/integration/smoke.py --restart --outbox --units --restore
       - run: python3 tests/integration/partners.py
       - run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d
       - run: python3 tests/integration/delivery.py
@@ -332,12 +341,11 @@ jobs:
             up --no-build -d inventory-plan-relay procurement procurement-worker
           ERP4US_PROCUREMENT_E2E=1 ERP4US_PURCHASE_TERMS_E2E=1 ERP4US_PIPELINE_DIAGNOSTICS_E2E=1 ERP4US_BUDGET_APPROVAL_E2E=1 ERP4US_PURCHASE_ISSUANCE_E2E=1 \
             python3 tests/integration/material_plan.py
-      - name: Scan built service images
+      - name: Scan the remaining service images used by Compose
         run: |
-          sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
-          for service in master-data article-relay manufacturing diagnostics sales inventory procurement; do
+          for service in manufacturing diagnostics sales inventory procurement; do
             container=$(docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.inventory.yaml -f compose.procurement.yaml ps -q "$service")
-            image=$(docker inspect --format '{{.Config.Image}}' "$container")
+            image=$(docker inspect --format '{{.Image}}' "$container")
             sh scripts/quality/scan-runtime-image.sh "$RUNNER_TEMP/tools/trivy" "$image"
           done
       - name: Exercise the Article workspace
@@ -427,38 +435,47 @@ jobs:
   service-images:
     needs: impact
     if: ${{ !cancelled() && (needs.impact.result != 'success' || needs.impact.outputs.rust != 'false') }}
-    name: service-images (${{ matrix.service }})
-    runs-on: ubuntu-24.04
+    name: service-images (${{ matrix.service }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
-      SERVICE: ${{ matrix.service }}
     strategy:
       fail-fast: false
       matrix:
-        service: [inventory, procurement]
+        service: [master-data, article-delivery, inventory, procurement]
+        arch: [amd64, arm64]
+        exclude:
+          # Compose already builds and scans these two amd64 images.
+          - service: master-data
+            arch: amd64
+          - service: article-delivery
+            arch: amd64
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: { persist-credentials: false }
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - name: Build runtime image locally
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
         with:
-          context: .
-          file: services/${{ matrix.service }}/Dockerfile
-          tags: erp4us-ci-${{ matrix.service }}:candidate
-          load: true
-      - name: Verify the runtime executable and default user
-        run: |
-          image="erp4us-ci-$SERVICE:candidate"
-          test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 10001:10001
-          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$image")" = "[\"/usr/local/bin/$SERVICE\"]"
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --entrypoint /usr/bin/test "$image" -x "/usr/local/bin/$SERVICE"
-      - name: Scan the runtime image
-        run: |
-          sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
-          sh scripts/quality/scan-runtime-image.sh "$RUNNER_TEMP/tools/trivy" "erp4us-ci-$SERVICE:candidate"
+          version: v28.5.2
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+          set-host: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          version: v0.31.1
+          cache-binary: false
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
+      - uses: ./.github/actions/runtime-image
+        with:
+          service: ${{ matrix.service }}
+          arch: ${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ matrix.service }}-${{ matrix.arch }}-${{ env.CACHE_NAMESPACE }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope={0}-{1}-{2}', matrix.service, matrix.arch, env.CACHE_NAMESPACE) || '' }}
   audit:
     needs: impact
     if: ${{ !cancelled() && (needs.impact.result != 'success' || needs.impact.outputs.audit != 'false') }}
