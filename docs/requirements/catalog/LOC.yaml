@@ -49,7 +49,8 @@
   actors:
   - Translator and local reviewer
   priority: P2
-  status: proposed
+  status: approved
+  disposition: Approved offline human review tied to the exact source revision for M1 (ADR 0007).
   dependencies:
   - LOC-001
   - MDM-003
@@ -57,11 +58,13 @@
   acceptance:
   - After source revision changes mark the old translation stale; retry an old job and retain approved text; prohibited
     text causes zero outbound provider calls.
+  - Require human approval for the exact source revision and locale; use no external provider in the M1 flow.
   scenarios:
   - SC-07
   - SC-08
   decisions:
   - docs/adr/0003-semantic-contracts.md
+  - docs/adr/0007-business-foundation-policies.md
   refines:
   - BD-006
   issues:
@@ -72,8 +75,8 @@
   tests: []
   evidence: []
   questions:
-  - Which content permits translation memory reuse?
-  revision: 1
+  - Which content, if any, may use optional provider or shared memory in a later flow?
+  revision: 2
 - id: LOC-003
   title: Carry business date, zone and calendar
   description: Resolve effective business dates using the applicable calendar and zone rather than server date.
@@ -105,8 +108,10 @@
   - 43
   - 64
   prs: []
-  contracts: []
-  tests: []
+  contracts:
+  - contracts/examples/business-date-v1.json
+  tests:
+  - tests/contracts/check.py
   evidence: []
   questions:
   - Who approves local holiday calendars?

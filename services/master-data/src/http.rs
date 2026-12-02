@@ -1,8 +1,8 @@
 use crate::{
-    auth::{Auth, Denial, Permission},
-    domain::{Article, RegisterArticle, Scope},
+    domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name},
     partners,
     store::{InsertError, Store},
+    supplier_catalog,
 };
 use axum::{
     Extension, Json, Router,
@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use erp4us_identity::{Auth, Denial};
 use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -21,44 +22,90 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
         .route(
             "/v1/articles:register",
             post(register).layer(middleware::from_fn_with_state(
-                (auth.clone(), Permission::Register),
+                (auth.clone(), "master-data.article.register"),
                 authorize,
             )),
         )
         .route(
             "/v1/articles/{id}",
             get(find).layer(middleware::from_fn_with_state(
-                (auth.clone(), Permission::Read),
+                (auth.clone(), "master-data.article.read"),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/articles/{id}/rename",
+            post(rename).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.article.rename"),
                 authorize,
             )),
         )
         .route(
             "/v1/units:register",
             post(crate::units::register).layer(middleware::from_fn_with_state(
-                (auth.clone(), Permission::RegisterUnit),
+                (auth.clone(), "master-data.unit.register"),
                 authorize,
             )),
         )
         .route(
             "/v1/units/{id}",
             get(crate::units::find).layer(middleware::from_fn_with_state(
-                (auth.clone(), Permission::ReadUnit),
+                (auth.clone(), "master-data.unit.read"),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/partners",
+            get(partners::list).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.partner.read"),
                 authorize,
             )),
         )
         .route(
             "/v1/partners:register",
             post(partners::register).layer(middleware::from_fn_with_state(
-                (auth.clone(), Permission::RegisterPartner),
+                (auth.clone(), "master-data.partner.register"),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/supplier-catalog:import",
+            post(supplier_catalog::import).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.supplier-catalog.import"),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/supplier-catalog",
+            get(supplier_catalog::find).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.supplier-catalog.read"),
                 authorize,
             )),
         )
         .route(
             "/v1/partners/{id}",
             get(partners::find).layer(middleware::from_fn_with_state(
-                (auth, Permission::ReadPartner),
+                (auth.clone(), "master-data.partner.read"),
                 authorize,
             )),
+        )
+        .route(
+            "/v1/session",
+            get(move |headers: axum::http::HeaderMap| async move {
+                let mut response = match auth.authenticate(&headers) {
+                    Ok(principal) => Json(principal).into_response(),
+                    Err(Denial::Unauthenticated) => (
+                        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+                        StatusCode::UNAUTHORIZED,
+                    )
+                        .into_response(),
+                    Err(_) => StatusCode::FORBIDDEN.into_response(),
+                };
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }),
         )
         .layer(DefaultBodyLimit::max(4096))
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
@@ -67,7 +114,7 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
 }
 
 async fn authorize(
-    State((auth, permission)): State<(Auth, Permission)>,
+    State((auth, permission)): State<(Auth, &'static str)>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -179,6 +226,42 @@ async fn find(
         Ok(Some(article)) => Json(ArticleView::from(article)).into_response(),
         Ok(None) => problem(StatusCode::NOT_FOUND, "Article not found"),
         Err(error) => unavailable("find_article", error),
+    }
+}
+
+async fn rename(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+    body: Result<Json<RenameArticle>, JsonRejection>,
+) -> Response {
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid article ID");
+    };
+    let Json(command) = match body {
+        Ok(body) => body,
+        Err(rejection) => return problem(rejection.status(), "Invalid JSON request"),
+    };
+    if command.expected_revision == 0 || command.expected_revision == u32::MAX {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid expected revision",
+        );
+    }
+    if let Err(detail) = validate_article_name(&command.name) {
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, detail);
+    }
+    match store
+        .rename(scope, id, command.expected_revision, &command.name)
+        .await
+    {
+        Ok(Some(article)) => Json(ArticleView::from(article)).into_response(),
+        Ok(None) => match store.get(scope, id).await {
+            Ok(Some(_)) => problem(StatusCode::CONFLICT, "Article revision no longer matches"),
+            Ok(None) => problem(StatusCode::NOT_FOUND, "Article not found"),
+            Err(error) => unavailable("rename_article", error),
+        },
+        Err(error) => unavailable("rename_article", error),
     }
 }
 

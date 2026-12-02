@@ -4,7 +4,7 @@
 
 erp4us aims to make business software composable: organizations should be able to run their own ERP and combine independently maintained business services without handing over their data or depending on any particular cloud or AI provider. People and agents operate on the same business commands, under the same authorization and audit rules. An open protocol and semantic models make those commands discoverable without exposing a service's database.
 
-**Status: foundation, not an ERP release.** Master Data accepts verified OAuth access tokens and enforces operator-managed tenant and organization grants. The Angular workspace uses the synthetic local scope. An optional JetStream demo delivers registration events to a separate receipt service for that scope only. Do not deploy the Compose fixture publicly or enter real business data. Project materials are licensed under [Apache-2.0](LICENSE).
+**Status: integration preview, not an ERP release.** Master Data accepts verified OAuth access tokens and enforces tenant and organization grants. The [First Working ERP integration](docs/development/first-working-erp.md) adds an isolated Keycloak demo login and a stored NovaMotion bill-of-materials preview. The full customer-order-to-shipment process is not yet available. Do not deploy publicly or use real business data. Project materials are licensed under [Apache-2.0](LICENSE).
 
 ## Run the first slice
 
@@ -23,7 +23,7 @@ Use the pinned Rust toolchain for `cargo test --locked`, `cargo fmt --all -- --c
 
 Compose initializes a single-member MongoDB replica set for transactions. An existing demo volume can be reused with its original `.env`; take a logical dump before upgrading. Existing articles are not backfilled. To roll back, restore that dump into a fresh volume on the old Compose configuration rather than reusing the replica-set volume.
 
-The Compose CI job also runs the smoke test with `--outbox --units --restore` and the separate partner integration test (`tests/integration/partners.py`). Run these checks only with a disposable synthetic demo database and no concurrent writers. The outbox check temporarily rejects event inserts to prove that article registration rolls back. The restore check takes a logical dump of `master_data`, restores it into a fresh Compose project, and verifies that the article is readable and its SKU still cannot be registered twice. The restore API uses `127.0.0.1:8081` by default; set `ERP4US_RESTORE_PORT` to a free port if needed. The test leaves the source volume in place and removes the temporary project and dump. This is a local recovery drill, not a production backup procedure.
+The Compose CI job also runs the smoke test with `--outbox --units --restore` and the separate partner integration test (`tests/integration/partners.py`). The [synthetic recovery demo](docs/development/recovery-demo.md) reproduces the clean bootstrap, restart and restore checks and explains what they cover.
 
 The demo API also supports registering and fetching units of measure (for example `EA` for pieces). Submit `{"code":"EA"}` to `POST /v1/units:register` with a scoped access token and use its `Location` header to fetch the unit. Codes are local to the tenant and organization; a code does not imply a conversion factor or a universal catalog entry. This does not yet link units to articles or perform quantity calculations.
 
@@ -37,7 +37,7 @@ python3 tests/integration/delivery.py
 docker compose -f compose.yaml -f compose.delivery.yaml down
 ```
 
-The delivery check deliberately stops the broker, forces receipt writes to fail, and replays a synthetic event. Do not run it against a shared stack. If you have an older `.env`, keep its existing credentials and append independently generated `openssl rand -hex 32` values for any missing keys: `DEV_NATS_ADMIN_PASSWORD`, `DEV_NATS_RELAY_PASSWORD`, `DEV_NATS_RECEIPTS_PASSWORD`, `DEV_NATS_REPLAY_PASSWORD`, `DEV_NATS_CONFIG_READER_PASSWORD` and `DEV_RECEIPTS_MONGO_PASSWORD`. Neither the broker nor MongoDB is published to the host.
+The delivery check deliberately stops the broker, forces receipt writes to fail, and replays a synthetic event. Do not run it against a shared stack. If you have an older `.env`, keep its existing credentials and append independently generated `openssl rand -hex 32` values for any missing keys required by the Compose overlays. See `scripts/init-dev.sh` for the list. Neither the broker nor MongoDB is published to the host.
 
 See the [heartbeat operations guide](infrastructure/nats/README.md#revisioned-relay-heartbeat-local-reference) to query or change the relay heartbeat without rebuilding the service. Read the [NATS wire specification](docs/specifications/nats-messaging.md) and the [cutover runbook](infrastructure/nats/README.md#cutover-from-articles) before upgrading a stack with an `ARTICLES` stream. On the demo stack, after fixing a receipt persistence failure, take the numeric suffix from the retry-exhausted quarantine `_id` (`ERP4US_BUSINESS_EVENTS_V1:<sequence>`) and run:
 
@@ -75,5 +75,6 @@ Feedback and focused pull requests are welcome. See [Contributing](CONTRIBUTING.
 ## Get oriented
 
 - [Architecture and service boundaries](docs/architecture/baseline.md) · [Threat model](docs/architecture/threat-model.md) · [Decisions](docs/adr/0001-independent-services.md)
+- [erpctl development rehearsal, command reference and update runbook](docs/development/erpctl.md)
 - [Open Business Service Protocol and semantic model](docs/specifications/business-service-protocol.md) · [Roadmap](ROADMAP.md)
 - [Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) · [Security reporting](SECURITY.md)

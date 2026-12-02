@@ -1,0 +1,228 @@
+mod domain;
+#[cfg(any(test, feature = "preview-execution-proof"))]
+mod run_release;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::Response,
+    routing::{get, post},
+};
+use domain::{Catalog, Demand, PlanError};
+use erp4us_identity::{Auth, Denial};
+use mongodb::{
+    Client, Collection, Database,
+    bson::{self, Document, doc},
+};
+use serde::Deserialize;
+use std::{env, io};
+use uuid::Uuid;
+
+const PLAN_READ: &str = "manufacturing.plan.read";
+
+#[derive(Deserialize)]
+struct Record {
+    catalog: Catalog,
+}
+
+#[derive(Clone)]
+struct App {
+    auth: Auth,
+    catalogs: Collection<Record>,
+}
+
+#[tokio::main]
+async fn main() -> io::Result<()> {
+    tracing_subscriber::fmt().json().init();
+    let uri = required("MANUFACTURING_MONGODB_URI")?;
+    let database = Client::with_uri_str(uri)
+        .await
+        .map_err(storage_failure)?
+        .database("manufacturing");
+    match env::args().nth(1).as_deref() {
+        Some("seed-preview") => seed(database.collection("catalogs")).await,
+        #[cfg(feature = "preview-execution-proof")]
+        Some("completion-relay") if execution_enabled()? => {
+            run_release::runtime::completion_relay(database).await
+        }
+        Some("completion-relay") => Err(execution_required()),
+        None => serve(database).await,
+        Some(_) => Err(io::Error::other("Unknown manufacturing command")),
+    }
+}
+
+fn execution_required() -> io::Error {
+    io::Error::other(
+        "Manufacturing execution requires the proof build and ERP4US_PREVIEW_EXECUTION=1",
+    )
+}
+
+fn execution_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
+    match value {
+        Err(env::VarError::NotPresent) | Ok("0") => Ok(false),
+        Ok("1") if cfg!(feature = "preview-execution-proof") => Ok(true),
+        _ => Err(execution_required()),
+    }
+}
+
+fn execution_enabled() -> io::Result<bool> {
+    execution_setting(env::var("ERP4US_PREVIEW_EXECUTION").as_deref())
+}
+
+async fn serve(database: Database) -> io::Result<()> {
+    let execution = execution_enabled()?;
+    let auth = Auth::load(
+        &required("ERP4US_IDENTITY_POLICY")?,
+        &required("ERP4US_ISSUER_JWKS")?,
+    )?;
+    #[cfg(feature = "preview-execution-proof")]
+    let execution_routes = if execution {
+        Some(run_release::runtime::router(database.clone(), auth.clone()).await?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "preview-execution-proof"))]
+    let _ = execution;
+
+    let catalogs = database.collection("catalogs");
+    let router = Router::new()
+        .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/health/ready",
+            get(move || async move {
+                match database.run_command(doc! {"ping": 1}).await {
+                    Ok(_) => StatusCode::NO_CONTENT,
+                    Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+                }
+            }),
+        )
+        .route("/v1/manufacturing/products", get(products))
+        .route("/v1/manufacturing/requirements:preview", post(plan))
+        .layer(middleware::from_fn(
+            |request: Request, next: Next| async move {
+                let mut response: Response = next.run(request).await;
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                if response.status() == StatusCode::UNAUTHORIZED {
+                    response
+                        .headers_mut()
+                        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                }
+                response
+            },
+        ))
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state(App { auth, catalogs });
+    #[cfg(feature = "preview-execution-proof")]
+    let router = match execution_routes {
+        Some(routes) => router.merge(routes),
+        None => router,
+    };
+
+    let bind = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    tracing::info!("Manufacturing planning listening");
+    axum::serve(listener, router).await
+}
+
+async fn seed(catalogs: Collection<Record>) -> io::Result<()> {
+    let tenant = seed_scope("ERP4US_SEED_TENANT")?;
+    let organization = seed_scope("ERP4US_SEED_ORGANIZATION")?;
+    let catalog: Catalog =
+        serde_json::from_str(include_str!("novamotion.json")).map_err(io::Error::other)?;
+    catalog
+        .validate()
+        .map_err(|_| io::Error::other("Invalid manufacturing seed"))?;
+    let payload = bson::to_document(&catalog).map_err(io::Error::other)?;
+    catalogs
+        .update_one(
+            scope_filter(tenant, organization),
+            doc! { "$setOnInsert": {
+                "catalog": payload, "schemaVersion": 1,
+            }},
+        )
+        .upsert(true)
+        .await
+        .map_err(storage_failure)?;
+    tracing::info!("NovaMotion planning seed applied");
+    Ok(())
+}
+
+fn seed_scope(key: &str) -> io::Result<Uuid> {
+    Uuid::parse_str(&required(key)?)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| io::Error::other(format!("Invalid {key}")))
+}
+
+fn required(key: &str) -> io::Result<String> {
+    env::var(key).map_err(|_| io::Error::other(format!("{key} is required")))
+}
+
+fn storage_failure(_: mongodb::error::Error) -> io::Error {
+    io::Error::other("Manufacturing storage is unavailable")
+}
+
+fn scope_filter(tenant: Uuid, organization: Uuid) -> Document {
+    doc! { "_id": { "tenant": tenant.to_string(), "organization": organization.to_string() } }
+}
+
+async fn load(app: App, headers: HeaderMap) -> Result<Catalog, StatusCode> {
+    let scope = app
+        .auth
+        .authorize(&headers, PLAN_READ)
+        .map_err(|denial| match denial {
+            Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
+            Denial::InvalidScope => StatusCode::BAD_REQUEST,
+            Denial::Forbidden => StatusCode::FORBIDDEN,
+        })?;
+    app.catalogs
+        .find_one(scope_filter(scope.tenant, scope.organization))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map(|record| record.catalog)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn products(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<domain::Product>>, StatusCode> {
+    Ok(Json(load(app, headers).await?.products))
+}
+
+async fn plan(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(request): Json<Demand>,
+) -> Result<Json<domain::Plan>, StatusCode> {
+    load(app, headers)
+        .await?
+        .plan(request)
+        .map(Json)
+        .map_err(|error| match error {
+            PlanError::UnknownProduct => StatusCode::NOT_FOUND,
+            PlanError::InvalidQuantity | PlanError::Overflow => StatusCode::UNPROCESSABLE_ENTITY,
+            PlanError::Cycle | PlanError::InvalidStructure => StatusCode::CONFLICT,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_requires_the_proof_feature_and_exact_runtime_opt_in() {
+        assert!(!execution_setting(Err(&env::VarError::NotPresent)).unwrap());
+        assert!(!execution_setting(Ok("0")).unwrap());
+        assert!(execution_setting(Ok("true")).is_err());
+        assert!(execution_setting(Ok("")).is_err());
+        assert_eq!(
+            execution_setting(Ok("1")).ok(),
+            cfg!(feature = "preview-execution-proof").then_some(true)
+        );
+    }
+}

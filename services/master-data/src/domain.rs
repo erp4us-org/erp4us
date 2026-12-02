@@ -2,18 +2,30 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[derive(Clone, Copy)]
-pub(crate) struct Scope {
-    pub(crate) tenant: Uuid,
-    pub(crate) organization: Uuid,
-    pub(crate) actor: Uuid,
-}
+pub(crate) use erp4us_identity::Scope;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegisterArticle {
     pub(crate) sku: String,
     pub(crate) name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RenameArticle {
+    pub(crate) name: String,
+    pub(crate) expected_revision: u32,
+}
+
+pub(crate) fn validate_article_name(name: &str) -> Result<(), &'static str> {
+    if !(1..=120).contains(&name.chars().count())
+        || name.chars().any(|c| c.is_ascii_control())
+        || name.trim().is_empty()
+    {
+        return Err("Name must have 1–120 characters, no ASCII controls, and cannot be blank");
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,12 +58,7 @@ impl Article {
             return Err("SKU must have 1–32 uppercase ASCII letters, digits or hyphens");
         }
         let name = command.name;
-        if !(1..=120).contains(&name.chars().count())
-            || name.chars().any(|c| c.is_ascii_control())
-            || name.trim().is_empty()
-        {
-            return Err("Name must have 1–120 characters, no ASCII controls, and cannot be blank");
-        }
+        validate_article_name(&name)?;
         Ok(Self {
             id: Uuid::new_v4(),
             tenant_id: scope.tenant,
