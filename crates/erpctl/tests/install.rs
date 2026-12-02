@@ -221,6 +221,10 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     let failure = install(&[], true);
     assert_eq!(failure.status.code(), Some(9));
     assert!(root.join("install.intent").exists());
+    for path in ["infrastructure", "infrastructure/compose"] {
+        let permissions = fs::metadata(root.join(path)).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o077, 0);
+    }
     assert!(!root.join("installed.release").exists());
     assert_eq!(phase(), "install_incomplete");
     let credentials = fs::read(root.join("erpctl.env")).unwrap();

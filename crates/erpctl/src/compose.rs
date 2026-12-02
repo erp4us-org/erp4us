@@ -490,7 +490,14 @@ fn check_identity(root: &Path, name: &str) -> Result<(), InstallError> {
 
 fn checked_dir(parent: &Path, name: &str) -> Result<PathBuf, InstallError> {
     let path = parent.join(name);
-    match fs::create_dir(&path) {
+    #[cfg(unix)]
+    let creation = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&path)
+    };
+    #[cfg(not(unix))]
+    let creation = fs::create_dir(&path);
+    match creation {
         Ok(()) => File::open(parent)?.sync_all()?,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),

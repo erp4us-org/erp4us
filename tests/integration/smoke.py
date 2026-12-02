@@ -13,13 +13,13 @@ from identity_fixture import (ACTOR, EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_
                               OTHER_TENANT, TENANT, token)
 
 
-env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines()
+env = dict(line.split("=", 1) for line in Path(os.getenv("ERP4US_TEST_ENV_FILE", ".env")).read_text().splitlines()
            if line.strip() and not line.lstrip().startswith("#"))
 base = f"http://127.0.0.1:{os.getenv('ERP4US_PORT', env.get('ERP4US_PORT', '8080'))}"
 DEFAULT_BEARER = object()
 
 
-def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION), *, origin=base):
+def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION), *, origin=base, timeout=7):
     headers = {"Accept": "application/json"}
     if bearer is DEFAULT_BEARER:
         bearer = token()
@@ -31,7 +31,7 @@ def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION)
         headers["Content-Type"] = "application/json"
     req = Request(origin + path, data=data, headers=headers)
     try:
-        response = urlopen(req, timeout=7)
+        response = urlopen(req, timeout=timeout)
     except HTTPError as exc:
         response = exc
     with response:
@@ -60,12 +60,12 @@ def mongo_tool(project, tool, *args):
     ]
 
 
-def mongo_eval(compose, code):
+def mongo_eval(compose, code, *, process_env=None):
     command = mongo_tool(
         compose, "mongosh", "--quiet", "--norc",
         "mongodb://mongo:27017/master_data?replicaSet=erp4us", "--eval", code,
     )
-    return json.loads(subprocess.check_output(command, text=True))
+    return json.loads(subprocess.check_output(command, text=True, env=process_env))
 
 
 def verify_outbox(compose, article, traceparent):
@@ -160,21 +160,32 @@ def verify_restore(compose, path, article, payload):
     image = config["services"]["master-data"]["image"]
     target_env = {**os.environ, "ERP4US_PORT": port, "ERP4US_MASTER_DATA_IMAGE": image}
 
+    count_articles = "print(db.articles.countDocuments({}))"
+    snapshot_count = mongo_eval(compose, count_articles)
     with TemporaryFile() as archive:
+        backup_started = time.monotonic()
         subprocess.run(
             mongo_tool(compose, "mongodump", "--db", "master_data", "--archive"),
             stdout=archive, check=True,
         )
+        backup_seconds = time.monotonic() - backup_started
         archive.seek(0)
+        recovery_started = time.monotonic()
         try:
             subprocess.run(
                 [*target, "up", "--wait", "--wait-timeout", "90", "mongo", "mongo-init"],
                 env=target_env, check=True,
             )
+            restore = mongo_tool(target, "mongorestore", "--archive", "--stopOnError",
+                                 "--nsInclude=master_data.*")
+            assert mongo_eval(target, count_articles, process_env=target_env) == 0
+            corrupt = subprocess.run(
+                restore, input=b"invalid archive header", stderr=subprocess.PIPE, env=target_env,
+            )
+            assert corrupt.returncode != 0 and b"does not appear to be a mongodump archive" in corrupt.stderr
+            assert mongo_eval(target, count_articles, process_env=target_env) == 0
             subprocess.run(
-                mongo_tool(target, "mongorestore", "--archive", "--stopOnError",
-                           "--nsInclude=master_data.*"),
-                stdin=archive, env=target_env, check=True,
+                restore, stdin=archive, env=target_env, check=True,
             )
             subprocess.run(
                 [*target, "up", "--no-build", "--pull", "never", "-d", "master-data"],
@@ -185,7 +196,12 @@ def verify_restore(compose, path, article, payload):
             status, _, restored = request(path, origin=origin)
             assert status == 200 and restored == article
             assert request("/v1/articles:register", payload, origin=origin)[0] == 409
-            print("Master Data backup and restore passed")
+            assert mongo_eval(target, count_articles, process_env=target_env) == snapshot_count
+            assert mongo_eval(compose, count_articles) == snapshot_count
+            assert request(path)[2] == article
+            recovery_seconds = time.monotonic() - recovery_started
+            print(f"Master Data recovery passed: invalid archive rejected; {snapshot_count} articles "
+                  f"in source and target; backup {backup_seconds:.1f}s, rehearsal {recovery_seconds:.1f}s")
         finally:
             subprocess.run([*target, "down", "-v"], env=target_env, check=True)
 
@@ -223,20 +239,20 @@ def verify_rename(path, original, writer, reader):
     assert request(path, bearer=reader)[2] == winner
 
 
-def verify_supplier_catalog(original, writer, reader):
+def verify_supplier_catalog(original, writer, reader, foreign_article_ids):
     steward = token(subject="synthetic-catalog-steward")
     endpoint = "/v1/supplier-catalog"
 
-    def create(path, body):
-        status, _, record = request(path, json.dumps(body).encode(), writer)
+    def create(path, body, bearer=writer, scope=(TENANT, ORGANIZATION)):
+        status, _, record = request(path, json.dumps(body).encode(), bearer, scope)
         assert status == 201
         return record["id"]
 
     def import_bindings(*bindings, bearer=steward, scope=(TENANT, ORGANIZATION)):
         return request(f"{endpoint}:import", json.dumps({"bindings": bindings}).encode(), bearer, scope)
 
-    def find(supplier, value="77", scope=(TENANT, ORGANIZATION)):
-        return request(f"{endpoint}?supplierId={supplier}&value={value}", bearer=steward, scope=scope)
+    def find(supplier, value="77", scope=(TENANT, ORGANIZATION), *, bearer=steward):
+        return request(f"{endpoint}?supplierId={supplier}&value={value}", bearer=bearer, scope=scope)
 
     suffix = uuid4().hex[:12].upper()
     a, b, customer = [
@@ -244,6 +260,12 @@ def verify_supplier_catalog(original, writer, reader):
                {"code": f"{label}-{suffix}", "name": label, "roles": [role]})
         for label, role in (("SUPA", "supplier"), ("SUPB", "supplier"), ("CUSTOMER", "customer"))
     ]
+    foreign_supplier = create(
+        "/v1/partners:register",
+        {"code": f"SUPFOREIGN-{suffix}", "name": "Foreign supplier", "roles": ["supplier"]},
+        bearer=token(subject="synthetic-foreign-supplier-writer"),
+        scope=(TENANT, OTHER_ORGANIZATION),
+    )
     other = create("/v1/articles:register", {"sku": f"PLATE-{suffix}", "name": "Steel plate"})
     first = {"supplierId": a, "value": "77", "articleId": original["id"]}
     second = {"supplierId": b, "value": "77", "articleId": other}
@@ -253,10 +275,14 @@ def verify_supplier_catalog(original, writer, reader):
     assert import_bindings(first, {**first, "articleId": other})[0] == 409
     assert find(a)[0] == 404
     assert import_bindings(first, second, leading_zero)[0] == 204
+    assert find(a, bearer=reader)[0] == 403
     assert import_bindings(second, leading_zero, first, first)[0] == 204
     assert import_bindings(fresh, {**first, "articleId": other})[0] == 409
     assert find(a, "55")[0] == 404
     assert import_bindings(fresh, {**first, "supplierId": customer})[0] == 404
+    assert import_bindings(fresh, {**first, "supplierId": foreign_supplier})[0] == 404
+    for foreign_article_id in foreign_article_ids:
+        assert import_bindings(fresh, {**first, "articleId": foreign_article_id})[0] == 404
     assert import_bindings(fresh, {**first, "articleId": str(uuid4())})[0] == 404
     assert find(a, "55")[0] == 404
     assert find(a)[2] == {"articleId": original["id"]}
@@ -308,6 +334,7 @@ def main():
     assert request(path, bearer=separate_writer)[0] == 403
     assert request(f"/v1/articles/{uuid4()}", bearer=writer)[0] == 404
     assert request(path, bearer=writer, scope=(OTHER_TENANT, ORGANIZATION))[0] == 403
+    foreign_article_ids = []
     for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
         assert request(path, bearer=reader, scope=scope)[0] == 403
         assert request(path, bearer=writer, scope=scope)[0] == 404
@@ -315,6 +342,7 @@ def main():
         status, _, sibling = request(collection, payload, separate_writer, scope)
         assert status == 201 and tuple(sibling[key] for key in ("tenant_id", "organization_id")) == scope
         assert request(f"/v1/articles/{sibling['id']}", bearer=writer)[0] == 404
+        foreign_article_ids.append(sibling["id"])
     status, headers, problem = request(collection, payload, writer)
     assert status == problem["status"] == 409
     assert headers.get_content_type() == "application/problem+json"
@@ -329,7 +357,7 @@ def main():
     if "--restore" in sys.argv:
         verify_restore(compose, path, body, payload)
     verify_rename(path, body, writer, reader)
-    verify_supplier_catalog(body, writer, reader)
+    verify_supplier_catalog(body, writer, reader, foreign_article_ids)
     print("Master Data HTTP smoke passed" + (" (including restart)" if "--restart" in sys.argv else ""))
 
 

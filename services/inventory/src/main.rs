@@ -1,4 +1,4 @@
-//! Trusted, one-shot fixture adapter for the first Inventory use case.
+//! Inventory runtime plus the preserved trusted, one-shot stock fixture adapter.
 use mongodb::{
     Client, ClientSession, Collection, Database,
     bson::{DateTime, Document, doc},
@@ -13,6 +13,21 @@ use std::{
 use uuid::Uuid;
 
 mod cancellation;
+mod consumer;
+#[cfg(any(test, feature = "preview-execution-proof"))]
+mod dispatch;
+mod material_plan;
+mod netting;
+mod preview;
+#[cfg(any(test, feature = "preview-execution-proof"))]
+mod production_wire;
+mod query;
+#[cfg(any(
+    test,
+    feature = "preview-execution-proof",
+    feature = "preview-receiving-proof"
+))]
+mod receipt;
 
 #[derive(Deserialize)]
 #[serde(tag = "contract", deny_unknown_fields, rename_all_fields = "camelCase")]
@@ -86,7 +101,7 @@ async fn allocate(
         .await?
     {
         if old.get_document("stock") != Ok(stock_key) || old.get_i32("requested") != Ok(requested) {
-            return Err(Error::custom("conflicting confirmed line"));
+            return Err(Error::custom(preview::Rule::ConflictingLine));
         }
         return Ok(Allocation {
             reserved: old.get_i32("reserved").map_err(Error::custom)?,
@@ -168,9 +183,38 @@ async fn run() -> Result<(), &'static str> {
     println!("{reply}");
     Ok(())
 }
+async fn run_role(mode: Option<&str>) -> io::Result<()> {
+    let execution = preview::execution_warehouse()?;
+    match mode {
+        None if execution.is_some() => Err(io::Error::other(
+            "Inventory execution requires an explicit role",
+        )),
+        None => run().await.map_err(io::Error::other),
+        Some("serve") => query::serve(execution).await,
+        Some("seed-preview") => preview::seed(execution).await,
+        Some("provision-consumer") => consumer::provision().await,
+        Some("consume") => consumer::consume().await,
+        Some("relay-plans") => material_plan::handoff::relay().await,
+        Some(_role) => {
+            #[cfg(feature = "preview-execution-proof")]
+            if let Some(role) = receipt::execution::Role::from_arg(_role) {
+                let warehouse = execution.ok_or_else(|| {
+                    io::Error::other("Inventory execution requires ERP4US_PREVIEW_EXECUTION=1")
+                })?;
+                return role.run(warehouse).await;
+            }
+            Err(io::Error::other("Unknown Inventory role"))
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run().await {
+    let mode = env::args().nth(1);
+    if mode.is_some() {
+        tracing_subscriber::fmt().json().init();
+    }
+    match run_role(mode.as_deref()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");

@@ -2,6 +2,26 @@
 
 This is a priority order, not a release schedule. Run the smallest useful slice continuously and keep new services independently deployable.
 
+## Current integration: a complete manufacturing preview
+
+The [Manufacturing Preview milestone](https://github.com/erp4us-org/erp4us/milestone/5) uses [tracker #119](https://github.com/erp4us-org/erp4us/issues/119) and one [draft integration PR #120](https://github.com/erp4us-org/erp4us/pull/120). The following steps describe draft-branch evidence and remaining acceptance checks.
+
+| Step | Evidence or next gate |
+|---|---|
+| Sign-in, catalog and order | The draft branch runs real local Keycloak sign-in with verified tenant scope, persisted partners and pinned BOMs. An Atlas order for 10 `NM-1000` at EUR 2,490 confirms durably; Inventory reserves eligible finished stock after JetStream delivery without allocating again on replay. |
+| Net material planning | The [tested checkpoint](https://github.com/erp4us-org/erp4us/commit/eaf5ee9) commits one pinned plan and actual component reservations. It recommends making ten of each subassembly and the final module and identifies five exact purchase shortages. |
+| Procurement draft | The draft branch creates one Procurement-owned proposal from an authorized handoff of the five shortages. Local Compose and browser tests verify the handoff survives broker outage and replay without changing the proposal. The buyer can record scoped suppliers and exact EUR unit prices without approving or ordering anything. |
+| Staged purchasing approval | An explicit [synthetic policy](docs/rfc/preview-budget-approvals.md) requires two decisions for the EUR 1,882.40 draft. Local tests prove distinct actors, stable retry and revision changes without reusing old approval. An approved draft is not a purchase order. |
+| Purchase order and partial receipts | The draft branch adds [explicit local issuance](docs/rfc/preview-purchase-issuance.md) for [#23](https://github.com/erp4us-org/erp4us/issues/23): one immutable batch per plan after complete approval, with no supplier transmission. The [hosted synthetic walkthrough](https://github.com/erp4us-org/erp4us/actions/runs/46244886946/job/141289729124) verifies receiving all five lines through browser controls and recovering the first lot after loss of its reply and a real OIDC re-login. [Separate transport tests](https://github.com/erp4us-org/erp4us/actions/runs/46168424565) verify JetStream acknowledgment and replay; the scoped runtime projection is still open. |
+| Production and fulfillment | The [isolated browser and ledger proof](docs/development/first-working-erp.md#run-the-isolated-production-and-dispatch-proof) records ten units at each of the three runs and ships ten. Sales shows zero outstanding delivery. The ledger confirms one dispatch, no remaining scenario stock or holds, and no duplicate or negative stock effects. The [private shipment PDF](docs/rfc/preview-document-release.md) and [linked process history](docs/rfc/novamotion-process-history.md) are still open. |
+| Operational acceptance | The draft branch shows application readiness, Article Relay heartbeat age and live JetStream counters for Article, Inventory and Procurement consumers. The clean browser proof includes tenant denial and receipt recovery after re-login. Read-only [runtime inventory and redacted logs](docs/rfc/preview-runtime-diagnostics.md), editable administration and coordinated restore remain open. |
+
+Functional evidence can be collected independently of the [Keycloak reference image advisory #121](https://github.com/erp4us-org/erp4us/issues/121) in the synthetic, loopback-only preview. A [locally rebuilt candidate](docs/development/identity.md#reference-image-qualification) passed the unchanged scan and two OIDC browser checks on amd64. The preview and CI build the approved temporary replacement without publishing an image. Real OIDC workflow checks and the image scan serve different purposes: the former proves the user journey, and the latter must pass on the selected artifact before final acceptance or distribution of the packaged preview.
+
+See the [preview runbook](docs/development/first-working-erp.md) for the exact scope and remaining checks.
+
+## Platform priorities
+
 | Priority | Deliverable | Exit evidence |
 |---|---|---|
 | Now | Foundation and Master Data article register/get | Compose smoke reaches MongoDB; duplicate SKU is rejected; service restart preserves the article. Draft contract checks, governance and initial threat model are present. |

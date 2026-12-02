@@ -1,0 +1,36 @@
+services:
+  # erpctl embeds the base Compose file and validates its fixed .dev-auth mounts.
+  master-data:
+    volumes:
+      - type: bind
+        source: ${ERP4US_IDENTITY_DIR:-./.erp4us-preview}/identity-policy.json
+        target: /etc/erp4us/identity-policy.json
+        read_only: true
+      - type: bind
+        source: ${ERP4US_IDENTITY_DIR:-./.erp4us-preview}/issuer-jwks.json
+        target: /etc/erp4us/issuer-jwks.json
+        read_only: true
+  preview-identity:
+    image: erp4us-preview-keycloak:26.8.2-guava33.8.0
+    pull_policy: never
+    build:
+      context: ./infrastructure/preview-identity
+    command:
+      - start-dev
+      - --import-realm
+      - --hostname=https://127.0.0.1:9443
+      - --http-enabled=false
+      - --https-certificate-file=/opt/keycloak/preview/localhost.crt
+      - --https-certificate-key-file=/opt/keycloak/preview/localhost.key
+    environment:
+      KC_HEALTH_ENABLED: 'true'
+    volumes:
+      - preview-identity-data:/opt/keycloak/data
+      - ./.erp4us-preview/provider:/opt/keycloak/preview:ro
+      - ./.erp4us-preview/realm:/opt/keycloak/data/import:ro
+    ports:
+      - "127.0.0.1:9443:8443"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  preview-identity-data:
