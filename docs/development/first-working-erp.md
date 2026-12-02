@@ -117,7 +117,7 @@ If the preview realm seed changes, use `sh scripts/demo-reset.sh --discard-previ
 - Permission-aware workflows across all contexts and editable tenant, organization, warehouse and role administration; extend isolation and user lifecycle coverage beyond the scoped planning view.
 - Wire the [scoped runtime receipt projection](../rfc/preview-purchase-issuance.md#procurement-observes-committed-receipts) and reconcile received/open quantities. Receipt and recovery controls passed only in the isolated synthetic build, not the default preview.
 - [Private shipment PDF](../rfc/preview-document-release.md) and [live process history](../rfc/novamotion-process-history.md) still need browser evidence and recovery tied to the posted shipment.
-- A [reviewed runtime inventory and redacted log boundary](https://github.com/erp4us-org/erp4us/issues/122#issuecomment-7236971940). Do not grant runtime access to any UI, gateway or business container.
+- Verify [runtime inventory and redacted logs](../rfc/preview-runtime-diagnostics.md) through the opt-in observer in a disposable loopback Compose project. The default preview uses application health, counters and heartbeat independently.
 - Verify coordinated restore across owners. The separate [joined replay test](../../tests/integration/joined_dispatch.py) covers broker restart and one physical dispatch with synthetic upstream inputs. Final acceptance also requires green checks on the PR merge tree and maintainer review.
 
 ### Quantitative acceptance trace

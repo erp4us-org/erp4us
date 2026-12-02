@@ -174,7 +174,7 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           sh scripts/init-dev.sh
-          python3 tests/integration/identity_fixture.py
+          ERP4US_RUNTIME_DIAGNOSTICS_E2E=1 python3 tests/integration/identity_fixture.py
           while IFS='=' read -r _name value; do
             printf '::add-mask::%s\n' "$value"
           done < .env
@@ -359,6 +359,12 @@ jobs:
         run: |
           npx playwright install --with-deps chromium
           npm run test:e2e
+      - name: Prove scoped runtime inventory and redacted logs through Compose and the browser
+        env:
+          ERP4US_RUNTIME_DIAGNOSTICS_E2E: '1'
+        run: |
+          python3 -m unittest discover -s tests/integration -p test_preview_observer.py
+          python3 tests/integration/runtime_diagnostics.py
       - name: Build the loopback identity image from pinned source
         run: docker compose -f compose.yaml -f compose.preview-identity.yaml build preview-identity
       - name: Verify real preview login and receiving through the browser

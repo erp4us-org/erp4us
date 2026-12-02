@@ -48,6 +48,10 @@ check_infra() {
     run 'Fix the reported shell file; ShellCheck must be on PATH.' sh scripts/quality/check-shell.sh
     run 'Install Docker Compose v2 and fix the base/overlay model.' docker compose \
         --env-file tests/quality/compose.env -f compose.yaml -f compose.delivery.yaml config --quiet
+    run 'Fix the opt-in Diagnostics artifact mount.' env ERP4US_DIAGNOSTICS_ARTIFACT_DIR=./fixture-artifacts \
+        docker compose --env-file tests/quality/compose.env -p erp4us-diagnostics-config \
+        -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml \
+        -f compose.diagnostics-observer.yaml config --quiet
 }
 
 [ "$#" -ne 0 ] || set -- --all

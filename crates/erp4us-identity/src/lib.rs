@@ -171,12 +171,16 @@ impl Auth {
     }
 
     pub fn authorize_platform(&self, headers: &HeaderMap, permission: &str) -> Result<(), Denial> {
+        self.platform_actor(headers, permission).map(|_| ())
+    }
+
+    pub fn platform_actor(&self, headers: &HeaderMap, permission: &str) -> Result<Uuid, Denial> {
         let principal = self.authenticate(headers)?;
         principal
             .platform_permissions
             .iter()
             .any(|grant| grant == permission)
-            .then_some(())
+            .then_some(principal.actor_id)
             .ok_or(Denial::Forbidden)
     }
 }

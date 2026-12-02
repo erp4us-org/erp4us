@@ -21,7 +21,10 @@ const SEVERITIES = {
   error: 'logsError',
 } as const satisfies Record<string, Message>;
 const LOG_CODES = {
-  manufacturing: { plan_read_unavailable: 'logsPlanReadUnavailable' },
+  manufacturing: {
+    manufacturing_listening: 'logsManufacturingListening',
+    plan_read_unavailable: 'logsPlanReadUnavailable',
+  },
   'article-relay': {
     relay_connected: 'logsRelayConnected',
     relay_delivery_delayed: 'logsRelayDeliveryDelayed',

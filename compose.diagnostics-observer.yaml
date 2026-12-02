@@ -1,0 +1,17 @@
+services:
+  manufacturing:
+    environment:
+      ERP4US_PREVIEW_DIAGNOSTIC_CODES: "1"
+  article-relay:
+    environment:
+      ERP4US_PREVIEW_DIAGNOSTIC_CODES: "1"
+  diagnostics:
+    environment:
+      ERP4US_DIAGNOSTICS_PROJECT: ${COMPOSE_PROJECT_NAME:?Choose a disposable Compose project}
+    volumes:
+      - type: bind
+        source: ${ERP4US_DIAGNOSTICS_ARTIFACT_DIR:?Create a dedicated observer directory}
+        target: /run/erp4us/diagnostics
+        read_only: true
+        bind:
+          create_host_path: false

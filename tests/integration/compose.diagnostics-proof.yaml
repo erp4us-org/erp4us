@@ -1,0 +1,11 @@
+services:
+  manufacturing:
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        printf '%s\n' 'synthetic-fixture-credential-122' \
+          'erp4us-diagnostic-v1 manufacturing_listening synthetic-fixture-payload-122' \
+          'erp4us-diagnostic-v1 unknown_code'
+        printf 'erp4us-diagnostic-v1 manufacturing_listening %01024d\n' 0
+        exec /usr/local/bin/manufacturing

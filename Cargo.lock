@@ -615,12 +615,14 @@ name = "diagnostics"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "erp4us-identity",
  "erp4us-messaging",
  "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

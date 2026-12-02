@@ -1,5 +1,6 @@
 //! Read-only application health, deliberately independent of the host runtime.
 mod heartbeat;
+mod preview;
 
 use axum::{
     Json, Router,
@@ -36,6 +37,7 @@ struct Diagnostics {
     broker: Connection,
     heartbeat: heartbeat::Observer,
     probes: Arc<Semaphore>,
+    preview: Option<Arc<preview::Source>>,
 }
 
 #[derive(Clone, Copy)]
@@ -122,14 +124,27 @@ async fn health(State(state): State<Diagnostics>, headers: HeaderMap) -> Respons
             Ok(_permit) => report(&state).await,
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
-        Err(Denial::Unauthenticated) => (
+        Err(denial) => platform_denial(denial),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
+fn platform_denial(denial: Denial) -> Response {
+    match denial {
+        Denial::Unauthenticated => (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
         )
             .into_response(),
-        Err(_) => StatusCode::FORBIDDEN.into_response(),
-    };
-    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+        _ => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+fn unix_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
 }
 
 async fn report(state: &Diagnostics) -> Response {
@@ -138,11 +153,7 @@ async fn report(state: &Diagnostics) -> Response {
         observe(MANUFACTURING),
         jetstream::observe(&state.broker)
     );
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-    match now {
+    match unix_ms() {
         Some(observed_at_unix_ms) => Json(Report {
             observed_at_unix_ms,
             application_checks: [master_data, manufacturing, jetstream_health],
@@ -305,6 +316,11 @@ async fn main() -> io::Result<()> {
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
     )?;
+    let preview = match env::var("ERP4US_DIAGNOSTICS_PROJECT") {
+        Ok(project) => Some(Arc::new(preview::Source::new(project)?)),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(io::Error::other(error)),
+    };
     let (broker, heartbeat) = heartbeat::Observer::connect(
         &required("NATS_URL")?,
         ConnectOptions::with_user_and_password(
@@ -326,11 +342,14 @@ async fn main() -> io::Result<()> {
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
             .route("/v1/admin/application-health", get(health))
+            .route("/v1/admin/runtime", get(preview::runtime))
+            .route("/v1/admin/diagnostic-logs", get(preview::logs))
             .with_state(Diagnostics {
                 auth,
                 broker,
                 heartbeat,
                 probes: Arc::new(Semaphore::new(4)),
+                preview,
             }),
     )
     .await

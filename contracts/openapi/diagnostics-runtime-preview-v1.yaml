@@ -1,17 +1,16 @@
 openapi: 3.1.0
 info:
-  title: erp4us proposed runtime diagnostics preview
+  title: erp4us runtime diagnostics preview
   version: 0.1.0
   description: >
-    UI and fixture proposal for issue #122, not an implemented API or an approved trust decision.
-    The intended source is a bounded, sanitized artifact from an optional observer for the fixed local
-    preview project. No route, observer, grant provisioning, proxy or runtime control is provided here.
+    Read-only observation of one disposable loopback Compose project. The optional host
+    observer publishes a bounded, sanitized artifact. With no valid source, the API reports
+    unavailable; application health remains independent.
     Do not derive runtime state from HTTP, NATS or application heartbeats. Bound each JSON
     response body to 64 KiB in addition to the page and record shape limits.
-x-preview-proposed: true
 externalDocs:
-  description: Unapproved host-observer boundary proposal for issue #122
-  url: https://github.com/erp4us-org/erp4us/issues/122#issuecomment-7236971940
+  description: Approved local preview boundary for issue #122
+  url: https://github.com/erp4us-org/erp4us/issues/122#issuecomment-7336715050
 security:
   - AccessToken: []
 paths:
@@ -29,6 +28,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RuntimeReport' }
+        '400': { description: Unsupported query or scope selector }
         '401': { description: No verified access token }
         '403': { description: Missing platform runtime grant }
         '503': { description: Reporting endpoint unavailable }
@@ -39,7 +39,7 @@ paths:
         Requires exactly platform.logs.read on the verified platform principal; no implication from
         health, runtime, tenant or organization grants. Sources are fixed by this contract. Reject
         unknown query parameters, including host, container, source path, URL, tenant, or engine filters.
-        The proposed sanitized retention ceiling is 24 hours or 5 MiB total, whichever comes first.
+        The sanitized retention ceiling is 24 hours or 5 MiB total, whichever comes first.
         Collectors must drop unrecognized, free-form and oversized lines before retention. No raw
         log text, IDs, fields from payloads, credentials, or command inputs are served.
       parameters:
@@ -102,7 +102,7 @@ components:
               $ref: '#/components/schemas/Timestamp'
               description: Strictly later than the scan time by at most 30 seconds. Clients stop showing current states on expiry.
             services:
-              description: Initial proposed long-running service subset; excludes other projects and one-shot jobs.
+              description: Fixed long-running service subset; excludes other projects and one-shot jobs.
               type: object
               additionalProperties: false
               required: [master-data, manufacturing, article-relay]
@@ -177,11 +177,11 @@ components:
         observed_at_unix_ms: { $ref: '#/components/schemas/Timestamp' }
         service: { enum: [manufacturing, article-relay] }
         severity: { enum: [info, warning, error] }
-        code: { enum: [plan_read_unavailable, relay_connected, relay_delivery_delayed] }
+        code: { enum: [manufacturing_listening, plan_read_unavailable, relay_connected, relay_delivery_delayed] }
       oneOf:
         - properties:
             service: { const: manufacturing }
-            code: { const: plan_read_unavailable }
+            code: { enum: [manufacturing_listening, plan_read_unavailable] }
         - properties:
             service: { const: article-relay }
             code: { enum: [relay_connected, relay_delivery_delayed] }

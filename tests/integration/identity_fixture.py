@@ -149,6 +149,20 @@ def initialize():
                                    "grants": [grant(TENANT, OTHER_ORGANIZATION, "register"),
                                               grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "register")]},
     }}
+    if os.getenv("ERP4US_RUNTIME_DIAGNOSTICS_E2E") == "1":
+        policy["principals"].update({
+            "synthetic-tenant-admin": {
+                "actor_id": "d2580cc1-fd50-4bd0-9f32-fd34bd32ef62",
+                "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                            "permissions": ["tenant.admin", "platform.runtime.read", "platform.logs.read"]}],
+            },
+            "synthetic-runtime": {"actor_id": "1aeefb38-e817-4b9d-a14d-e8acd9ecc768",
+                                  "grants": [], "platform_permissions": ["platform.runtime.read"]},
+            "synthetic-logs": {"actor_id": "87dfb945-1960-414c-a1e6-433fa802134c",
+                               "grants": [], "platform_permissions": ["platform.logs.read"]},
+            "synthetic-second-logs": {"actor_id": "1fc8e50a-8cb7-48ef-be87-4a346401b74c",
+                                      "grants": [], "platform_permissions": ["platform.logs.read"]},
+        })
     for filename, contents in (("issuer-jwks.json", jwks), ("identity-policy.json", policy)):
         path = DIRECTORY / filename
         path.write_text(json.dumps(contents, indent=2) + "\n")
@@ -159,7 +173,9 @@ def initialize():
 if __name__ == "__main__":
     if sys.argv[1:] == ["token"]:
         print(token())
+    elif len(sys.argv) == 3 and sys.argv[1] == "token":
+        print(token(subject=sys.argv[2]))
     elif not sys.argv[1:]:
         initialize()
     else:
-        sys.exit("Usage: identity_fixture.py [token]")
+        sys.exit("Usage: identity_fixture.py [token [subject]]")
