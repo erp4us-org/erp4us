@@ -23,25 +23,25 @@ ERP by everyone, for everyone. Start with the [review guide](guide.md), [scenari
 | [IND-001](catalog/IND.yaml) | Prevent package authority escalation | M7 | P1 | proposed |
 | [INT-001](catalog/INT.yaml) | Deliver durable events with one local effect | M0 | P0 | in-implementation |
 | [INT-002](catalog/INT.yaml) | Reject incompatible contract changes | M0 | P1 | proposed |
-| [INT-003](catalog/INT.yaml) | Retry a command without duplicating its effect | M1 | P1 | proposed |
+| [INT-003](catalog/INT.yaml) | Retry a command without duplicating its effect | M1 | P1 | approved |
 | [INT-004](catalog/INT.yaml) | Resolve typed references under authorization | M1 | P1 | proposed |
 | [INT-005](catalog/INT.yaml) | Report partial outcomes for bulk commands | M1 | P2 | proposed |
 | [INT-006](catalog/INT.yaml) | Exchange data through replaceable adapters | M7 | P3 | proposed |
-| [INV-001](catalog/INV.yaml) | Conserve available stock under competing reservations | M3 | P1 | approved |
+| [INV-001](catalog/INV.yaml) | Conserve available stock under competing reservations | M3 | P1 | in-implementation |
 | [LOC-001](catalog/LOC.yaml) | Keep resource keys independent of locale | M0 | P1 | proposed |
-| [LOC-002](catalog/LOC.yaml) | Protect approved translations across revisions | M1 | P2 | proposed |
+| [LOC-002](catalog/LOC.yaml) | Protect approved translations across revisions | M1 | P2 | approved |
 | [LOC-003](catalog/LOC.yaml) | Carry business date, zone and calendar | M1 | P1 | proposed |
 | [LOG-001](catalog/LOG.yaml) | Relate shipments to accepted delivery | M3 | P2 | proposed |
 | [MDM-001](catalog/MDM.yaml) | Register and retrieve an article in the local slice | M0 | P0 | implemented |
 | [MDM-002](catalog/MDM.yaml) | Preserve external identifier namespaces | M1 | P1 | proposed |
 | [MDM-003](catalog/MDM.yaml) | Detect a stale edit | M1 | P1 | proposed |
-| [MDM-004](catalog/MDM.yaml) | Separate valid time from recorded time | M1 | P1 | proposed |
+| [MDM-004](catalog/MDM.yaml) | Separate valid time from recorded time | M1 | P1 | approved |
 | [MFG-001](catalog/MFG.yaml) | Reconcile measured outputs rather than assumed yield | M4 | P2 | proposed |
 | [MNT-001](catalog/MNT.yaml) | Block use during repair | M5 | P2 | proposed |
 | [ORG-001](catalog/ORG.yaml) | Isolate equal identifiers across tenants | M0 | P0 | proposed |
 | [ORG-002](catalog/ORG.yaml) | Distinguish operating and legal responsibility | M1 | P1 | proposed |
 | [ORG-003](catalog/ORG.yaml) | Share only nominated master records | M1 | P1 | approved |
-| [ORG-004](catalog/ORG.yaml) | Allocate scoped business numbers | M1 | P1 | proposed |
+| [ORG-004](catalog/ORG.yaml) | Allocate scoped business numbers | M1 | P1 | approved |
 | [PIM-001](catalog/PIM.yaml) | Publish a market-specific product description | M2 | P2 | proposed |
 | [PLM-001](catalog/PLM.yaml) | Compare delivered and maintained configuration | M5 | P2 | proposed |
 | [PLT-001](catalog/PLT.yaml) | Restore a synthetic installation | M0 | P0 | in-implementation |

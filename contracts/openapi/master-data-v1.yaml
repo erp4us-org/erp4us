@@ -1,13 +1,42 @@
 openapi: 3.1.0
 info:
-  title: erp4us Master Data (local demo)
-  version: 0.1.0
+  title: erp4us Master Data
+  version: 0.2.0
 servers:
   - url: http://127.0.0.1:8080
 security:
-  - LocalDemoBearer: []
+  - AccessToken: []
 paths:
+  /v1/session:
+    get:
+      operationId: getVerifiedSession
+      description: Return the operator-configured actor and grants for this verified bearer. Does not accept a tenant or organization selector.
+      responses:
+        '200':
+          description: Actor and its organization-scoped permission grants. Not cacheable.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [actor_id, grants]
+                properties:
+                  actor_id: { type: string, format: uuid }
+                  platform_permissions: { type: array, items: { type: string } }
+                  grants:
+                    type: array
+                    items:
+                      type: object
+                      required: [tenant_id, organization_id, permissions]
+                      properties:
+                        tenant_id: { type: string, format: uuid }
+                        organization_id: { type: string, format: uuid }
+                        permissions: { type: array, items: { type: string } }
+        '401': { description: Missing or invalid access token }
+        '403': { description: No operator grant policy for the principal }
   /v1/articles:register:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
     post:
       operationId: registerArticle
       description: Register a unique SKU in the authenticated scope. A repeated SKU returns 409. Request bodies are limited to 4096 bytes.
@@ -34,12 +63,16 @@ paths:
               schema: { $ref: ../schemas/article-v1.json }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '415': { $ref: '#/components/responses/Problem' }
         '422': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
     get:
       operationId: getArticle
       parameters:
@@ -55,6 +88,228 @@ paths:
               schema: { $ref: ../schemas/article-v1.json }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/rename:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: renameArticle
+      description: Requires master-data.article.rename. Replaces only the name and increments the revision atomically if expectedRevision matches. Reload after a conflict. An absent or foreign Article produces the same 404. Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: ../schemas/rename-article-v1.json }
+      responses:
+        '200':
+          description: The updated Article.
+          content:
+            application/json:
+              schema: { $ref: ../schemas/article-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/supplier-catalog:import:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: importSupplierCatalog
+      description: Requires master-data.supplier-catalog.import. Atomically binds exact catalogue values to Articles for Suppliers in the authenticated scope. Identical retries do not write. Contradictions reject the whole batch. Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: ../schemas/import-supplier-catalog-v1.json }
+      responses:
+        '204':
+          description: All bindings are recorded or already existed as supplied.
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/supplier-catalog:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: getSupplierCatalogBinding
+      description: Requires master-data.supplier-catalog.read. Returns the Article ID bound to this supplier and exact catalogue value in scope.
+      parameters:
+        - in: query
+          name: supplierId
+          required: true
+          schema: { $ref: ../schemas/import-supplier-catalog-v1.json#/$defs/nonNilUuid }
+        - in: query
+          name: value
+          required: true
+          schema: { $ref: ../schemas/import-supplier-catalog-v1.json#/$defs/value }
+      responses:
+        '200':
+          description: Scoped binding.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [articleId]
+                properties:
+                  articleId: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/units:register:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: registerUnit
+      description: Register a local unit code unique within the authenticated tenant and organization.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: ../schemas/register-unit-v1.json }
+      responses:
+        '201':
+          description: Unit registered.
+          headers:
+            Location:
+              required: true
+              schema: { type: string, format: uri-reference }
+          content:
+            application/json:
+              schema: { $ref: ../schemas/unit-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/units/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: getUnit
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Unit in the authenticated scope.
+          content:
+            application/json:
+              schema: { $ref: ../schemas/unit-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/partners:
+    get:
+      operationId: listPartners
+      description: List partners in the authorized organization ordered by code. The cursor is exclusive and scoped by the same filters.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - in: query
+          name: role
+          schema: { type: string, enum: [customer, supplier] }
+        - in: query
+          name: after
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+      responses:
+        '200':
+          description: Scoped page. Null cursor indicates the final page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_after]
+                properties:
+                  items: { type: array, items: { $ref: '../schemas/partner-v1.json' } }
+                  next_after: { type: [string, 'null'] }
+        '400': { description: 'Invalid scope, filter, or cursor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/partners:register:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: registerPartner
+      description: Register a partner with one or both commercial roles. Codes are unique in the authenticated tenant and organization.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: ../schemas/register-partner-v1.json }
+      responses:
+        '201':
+          description: Partner registered.
+          headers:
+            Location:
+              required: true
+              schema: { type: string, format: uri-reference }
+          content:
+            application/json:
+              schema: { $ref: ../schemas/partner-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/partners/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: getPartner
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Partner in the authenticated scope.
+          content:
+            application/json:
+              schema: { $ref: ../schemas/partner-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /health/live:
@@ -72,17 +327,36 @@ paths:
         '503': { description: Database is unavailable. }
 components:
   securitySchemes:
-    LocalDemoBearer:
+    AccessToken:
       type: http
       scheme: bearer
-      description: Local development only; not an OAuth access token.
+      bearerFormat: JWT
+      description: RS256 OAuth access token issued for the configured resource audience.
+  parameters:
+    Tenant:
+      in: header
+      name: X-Erp4us-Tenant
+      description: Requested tenant; access requires a matching grant.
+      required: true
+      schema: { type: string, format: uuid }
+    Organization:
+      in: header
+      name: X-Erp4us-Organization
+      description: Requested organization within the tenant; access requires a matching grant.
+      required: true
+      schema: { type: string, format: uuid }
   responses:
     Unauthorized:
-      description: A valid demo bearer token is required.
+      description: A valid bearer access token is required.
       headers:
         WWW-Authenticate:
           required: true
           schema: { const: Bearer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: The authenticated subject has no grant for this operation in the selected scope.
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }

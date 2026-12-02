@@ -1,6 +1,6 @@
 # Shared terms for boundary reviews
 
-Use these meanings when comparing proposals. This is an engineering vocabulary, not a legal definition or the introductory storytelling task in [#33](https://github.com/erp4us-org/erp4us/issues/33).
+Use these meanings when comparing proposals. This is an engineering vocabulary, not a legal definition. For the introductory ten-bracket example, see the [order-to-procurement glossary](order-to-procurement.md).
 
 | Term | Meaning and boundary |
 |---|---|

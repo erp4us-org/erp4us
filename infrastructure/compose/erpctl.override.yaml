@@ -1,0 +1,5 @@
+services:
+  mongo:
+    image: ${ERP4US_MONGO_IMAGE:?erpctl requires a verified MongoDB digest}
+  mongo-init:
+    image: ${ERP4US_MONGO_IMAGE:?erpctl requires a verified MongoDB digest}

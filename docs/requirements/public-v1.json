@@ -560,10 +560,10 @@
       "domain": "INT",
       "capability": "INT.01",
       "type": "functional",
-      "status": "proposed",
+      "status": "approved",
       "priority": "P1",
       "milestone": "M1",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-05",
         "SC-09"
@@ -580,7 +580,9 @@
         65
       ],
       "prs": [],
-      "tests": [],
+      "tests": [
+        "tests/integration/procurement.py"
+      ],
       "evidence": []
     },
     {
@@ -677,7 +679,7 @@
       "domain": "INV",
       "capability": "INV.01",
       "type": "functional",
-      "status": "approved",
+      "status": "in-implementation",
       "priority": "P1",
       "milestone": "M3",
       "revision": 2,
@@ -694,10 +696,18 @@
       "issues": [
         16,
         24,
-        58
+        58,
+        91,
+        93
       ],
-      "prs": [],
-      "tests": [],
+      "prs": [
+        120
+      ],
+      "tests": [
+        "tests/integration/inventory.py",
+        "tests/integration/sales_inventory.py",
+        "tests/integration/material_plan.py"
+      ],
       "evidence": []
     },
     {
@@ -735,10 +745,10 @@
       "domain": "LOC",
       "capability": "LOC.01",
       "type": "functional",
-      "status": "proposed",
+      "status": "approved",
       "priority": "P2",
       "milestone": "M1",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-07",
         "SC-08"
@@ -785,7 +795,9 @@
         64
       ],
       "prs": [],
-      "tests": [],
+      "tests": [
+        "tests/contracts/check.py"
+      ],
       "evidence": []
     },
     {
@@ -873,7 +885,9 @@
         62
       ],
       "prs": [],
-      "tests": [],
+      "tests": [
+        "tests/integration/smoke.py"
+      ],
       "evidence": []
     },
     {
@@ -902,7 +916,9 @@
         63
       ],
       "prs": [],
-      "tests": [],
+      "tests": [
+        "tests/integration/smoke.py"
+      ],
       "evidence": []
     },
     {
@@ -911,10 +927,10 @@
       "domain": "MDM",
       "capability": "MDM.01",
       "type": "functional",
-      "status": "proposed",
+      "status": "approved",
       "priority": "P1",
       "milestone": "M1",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-01",
         "SC-08"
@@ -1088,10 +1104,10 @@
       "domain": "ORG",
       "capability": "ORG.01",
       "type": "functional",
-      "status": "proposed",
+      "status": "approved",
       "priority": "P1",
       "milestone": "M1",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-04",
         "SC-08"
@@ -1434,7 +1450,7 @@
       "status": "proposed",
       "priority": "P1",
       "milestone": "M3",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-05"
       ],
@@ -1447,10 +1463,19 @@
       ],
       "issues": [
         16,
-        23
+        23,
+        92
       ],
-      "prs": [],
-      "tests": [],
+      "prs": [
+        120
+      ],
+      "tests": [
+        "tests/integration/procurement.py",
+        "tests/integration/procurement_handoff.py",
+        "tests/integration/procurement_terms.py",
+        "tests/integration/procurement_approval.py",
+        "tests/integration/procurement_issuance.py"
+      ],
       "evidence": []
     },
     {
@@ -1507,8 +1532,13 @@
         16,
         27
       ],
-      "prs": [],
-      "tests": [],
+      "prs": [
+        120
+      ],
+      "tests": [
+        "tests/integration/sales_drafts.py",
+        "tests/integration/sales_confirmation.py"
+      ],
       "evidence": []
     },
     {

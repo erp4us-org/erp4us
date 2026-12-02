@@ -1,0 +1,59 @@
+"""Run the shortage and buyer-query fixtures as separate Procurement processes."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+from uuid import UUID, uuid4
+
+from fixture_mongo import fixture_replica_set
+
+
+shortage = json.loads(Path('contracts/fixtures/stock-shortage-v1.json').read_text())
+query = {'contract': 'get-draft-proposal.v1', 'shortageId': shortage['shortageId']}
+
+with fixture_replica_set('procurement') as (uri, mongo, internal_uri):
+    env = dict(os.environ, PROCUREMENT_MONGO_URI=uri, PROCUREMENT_TENANT_ID=str(uuid4()),
+               PROCUREMENT_ORGANIZATION_ID=str(uuid4()))
+
+    def run(data, environment=env, error=None):
+        result = subprocess.run(['target/debug/procurement'], input=json.dumps(data),
+                                env=environment, text=True, capture_output=True, timeout=60)
+        if error is None:
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
+        assert result.returncode != 0 and result.stderr.strip() == error, result.stderr
+
+    assert run(query) is None
+    covered = dict(shortage, shortageId=str(uuid4()), missingQuantity=0)
+    assert run(covered) is None
+    assert run(dict(query, shortageId=covered['shortageId'])) is None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, duplicate = pool.map(run, [shortage, shortage])
+    assert first == duplicate == run(query) == run(shortage)
+    assert UUID(first['proposalId']).version == 4
+    assert first['proposalId'] != first['shortageId']
+    assert first == {
+        'proposalId': first['proposalId'], 'status': 'draft', 'quantity': 4,
+        **{key: shortage[key] for key in ('shortageId', 'orderId', 'lineId', 'articleId', 'unit')},
+    }
+
+    run(dict(shortage, missingQuantity=8), error='shortage reference already used with different details')
+    run(dict(shortage, unit='BOX'), error='invalid Procurement input')
+    run(dict(query, tenantId=env['PROCUREMENT_TENANT_ID']), error='invalid Procurement input')
+    proposal_ids = {first['proposalId']}
+    for scope_key in ('PROCUREMENT_TENANT_ID', 'PROCUREMENT_ORGANIZATION_ID'):
+        other_scope = {**env, scope_key: str(uuid4())}
+        assert run(query, other_scope) is None
+        other_shortage = dict(shortage, missingQuantity=8)
+        other = run(other_shortage, other_scope)
+        assert other['proposalId'] not in proposal_ids
+        assert other == {**first, 'proposalId': other['proposalId'], 'quantity': 8}
+        assert other == run(query, other_scope) == run(other_shortage, other_scope)
+        proposal_ids.add(other['proposalId'])
+    assert run(query) == first
+    mongo(f'''const dbp = new Mongo("{internal_uri}").getDB("procurement");
+        if (dbp.drafts.countDocuments({{}}) !== 3) throw Error("expected one persisted draft per scope");''')
+
+print('Procurement draft, traceability, no-shortage, conflicting replay and scope checks passed')
