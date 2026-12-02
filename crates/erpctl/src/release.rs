@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
+mod trust;
+pub use trust::TrustPolicy;
+
 const MAX_BYTES: u64 = 1024 * 1024;
 const SIGNING_CONTEXT: &[u8] = b"erp4us-release-manifest-v1\0";
 
@@ -28,6 +31,16 @@ pub enum ReleaseError {
     InvalidSignature,
     #[error("manifest signature did not verify against the pinned key")]
     SignatureMismatch,
+    #[error("cannot read the release trust policy ({0})")]
+    ReadPolicy(std::io::ErrorKind),
+    #[error("release trust policy SHA-256 does not match the operator pin")]
+    PolicyMismatch,
+    #[error("invalid release trust policy, pin or signature statement")]
+    InvalidTrust,
+    #[error("release trust policy is not currently valid")]
+    InactivePolicy,
+    #[error("signer is not authorized for this release channel and workflow")]
+    UnauthorizedSigner,
     #[error("invalid manifest JSON (line {0}, column {1})")]
     InvalidJson(usize, usize),
     #[error("unsupported manifest schema; expected 1")]
@@ -128,10 +141,18 @@ pub struct VerifiedManifest {
 
 #[derive(Serialize)]
 pub struct InstallPlan {
-    pub platform_version: Version,
-    pub manifest_sha256: String,
-    pub master_data: String,
-    pub mongo: String,
+    pub(crate) platform_version: Version,
+    #[serde(skip)]
+    pub(crate) channel: Channel,
+    pub(crate) manifest_sha256: String,
+    pub(crate) master_data: String,
+    pub(crate) mongo: String,
+}
+
+impl InstallPlan {
+    pub fn platform_version(&self) -> &Version {
+        &self.platform_version
+    }
 }
 
 #[derive(Serialize)]
@@ -188,12 +209,12 @@ impl VerifiedManifest {
         ) && self.manifest.demo_dataset_version == other.manifest.demo_dataset_version
     }
 
-    /// Validate release structure and require a signature from the independently pinned key.
-    pub fn read(reader: impl Read, signature: &SignatureCheck) -> Result<Self, ReleaseError> {
-        let bytes = read_manifest_bytes(reader)?;
-        let digest = hex::encode(Sha256::digest(&bytes));
-        let manifest = Manifest::read(bytes.as_slice(), None, Some(signature))?;
-        Ok(Self { manifest, digest })
+    pub fn summary(&self) -> Summary<'_> {
+        self.manifest.summary()
+    }
+
+    pub fn manifest_sha256(&self) -> &str {
+        &self.digest
     }
 
     pub fn plan_install(
@@ -217,6 +238,7 @@ impl VerifiedManifest {
         };
         Ok(InstallPlan {
             platform_version: manifest.platform_version.clone(),
+            channel,
             manifest_sha256: self.digest.clone(),
             master_data: reference("master-data")?,
             mongo: reference("mongo")?,
@@ -286,14 +308,7 @@ pub struct SignatureCheck {
 
 impl SignatureCheck {
     pub fn read(public_key: &str, reader: impl Read) -> Result<Self, ReleaseError> {
-        let mut key = [0; 32];
-        if !lower_hex(public_key, 64) || hex::decode_to_slice(public_key, &mut key).is_err() {
-            return Err(ReleaseError::InvalidPublicKey);
-        }
-        let key = VerifyingKey::from_bytes(&key).map_err(|_| ReleaseError::InvalidPublicKey)?;
-        if key.is_weak() {
-            return Err(ReleaseError::InvalidPublicKey);
-        }
+        let key = parse_public_key(public_key)?;
         let mut signature = Vec::new();
         reader
             .take(65)
@@ -309,6 +324,18 @@ impl SignatureCheck {
             .verify_strict(&[SIGNING_CONTEXT, digest].concat(), &self.signature)
             .map_err(|_| ReleaseError::SignatureMismatch)
     }
+}
+
+fn parse_public_key(public_key: &str) -> Result<VerifyingKey, ReleaseError> {
+    let mut key = [0; 32];
+    if !lower_hex(public_key, 64) || hex::decode_to_slice(public_key, &mut key).is_err() {
+        return Err(ReleaseError::InvalidPublicKey);
+    }
+    let key = VerifyingKey::from_bytes(&key).map_err(|_| ReleaseError::InvalidPublicKey)?;
+    if key.is_weak() {
+        return Err(ReleaseError::InvalidPublicKey);
+    }
+    Ok(key)
 }
 
 impl Manifest {
@@ -334,7 +361,11 @@ impl Manifest {
             }
         }
 
-        let manifest: Self = serde_json::from_slice(&bytes)
+        Self::parse(&bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, ReleaseError> {
+        let manifest: Self = serde_json::from_slice(bytes)
             .map_err(|error| ReleaseError::InvalidJson(error.line(), error.column()))?;
         manifest.validate()?;
         Ok(manifest)

@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 
 from identity_fixture import ORGANIZATION, TENANT
+from erpctl_signing import new_key, sign_statement, write_trust_policy
 
 
 REGISTRY = "docker.io/library/registry@sha256:52b489ad8e6f40d1a676702e3ce398ec796ce38f08fbb786e1f324baa12d84b8"
@@ -145,22 +146,12 @@ def registry_ready(address):
         time.sleep(0.1)
 
 
-def sign_release(work, name, manifest):
+def sign_release(work, name, manifest, key, trust):
     path = work / f"{name}.json"
-    signature = work / f"{name}.sig"
-    contents = json.dumps(manifest).encode()
-    path.write_bytes(contents)
-    (work / "message").write_bytes(
-        b"erp4us-release-manifest-v1\0" + hashlib.sha256(contents).digest()
-    )
-    command(
-        "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", work / "key.pem",
-        "-in", work / "message", "-out", signature,
-    )
-    return (
-        "--manifest", path, "--signature", signature,
-        "--public-key", (work / "public.der").read_bytes()[-32:].hex(),
-    )
+    signature = work / f"{name}.statement.json"
+    path.write_text(json.dumps(manifest))
+    sign_statement(work, path, signature, key)
+    return "--manifest", path, "--signature", signature, *trust
 
 
 def publish_image(address, name, image):
@@ -185,8 +176,8 @@ def publish_image(address, name, image):
         docker("image", "rm", tagged)
 
 
-def rehearse_upgrade(run, work, address, root, source_args, previous, candidate, lookup, article, project):
-    good = sign_release(work, "next-release", candidate)
+def rehearse_upgrade(run, sign, address, root, source_args, previous, candidate, lookup, article, project):
+    good = sign("next-release", candidate)
     source = ("--source-manifest", source_args[1], "--source-signature", source_args[3])
     apply = (*run, "update", "install", *source)
     previous_record = (root / "installed.release").read_bytes()
@@ -199,7 +190,7 @@ def rehearse_upgrade(run, work, address, root, source_args, previous, candidate,
     assert json.loads(command(*apply, *good, "--dry-run"))["action"] == "would_install"
     assert not (root / "update.incomplete").exists()
     incompatible = {**candidate, "database_schemas": [{"component": "master-data", "version": "2.0.0"}]}
-    assert_cli_error((*apply, *sign_release(work, "schema-change", incompatible), "--dry-run"),
+    assert_cli_error((*apply, *sign("schema-change", incompatible), "--dry-run"),
                      "incompatible_release")
 
     wrong_repo, wrong_digest = publish_image(address, "not-master-data", REGISTRY)
@@ -207,7 +198,7 @@ def rehearse_upgrade(run, work, address, root, source_args, previous, candidate,
         {**candidate["images"][0], "repository": wrong_repo, "digest": wrong_digest},
         *candidate["images"][1:],
     ]}
-    assert_cli_error((*apply, *sign_release(work, "broken-release", bad), "--yes"), "recovery_required")
+    assert_cli_error((*apply, *sign("broken-release", bad), "--yes"), "recovery_required")
     assert (root / "installed.release").read_bytes() == previous_record
     failed = json.loads(command(*run, "status"))["install"]
     assert failed["phase"] == "recovery_required" and failed["ready"] is False
@@ -285,13 +276,14 @@ def rehearse(cli, master_data):
                 "service": "mongo", "service_version": "8.0.38",
                 "repository": "docker.io/library/mongo", "digest": MONGO_DIGEST,
             })
-            command("openssl", "genpkey", "-algorithm", "Ed25519", "-out", work / "key.pem")
-            subprocess.run(
-                ["openssl", "pkey", "-in", work / "key.pem", "-pubout", "-outform", "DER", "-out", work / "public.der"],
-                check=True,
-            )
+            key, public_key = new_key(work, "key.pem")
+            trust = write_trust_policy(work / "policy.json", public_key)
+
+            def sign(name, release):
+                return sign_release(work, name, release, key, trust)
+
             port = available_port()
-            release_args = sign_release(work, "release", manifest)
+            release_args = sign("release", manifest)
             install = (cli, "--root", root, "install", "--output", "json", *release_args, "--port", port)
             planned = json.loads(command(*install, "--dry-run"))
             assert planned["deployment"]["action"] == "would_install"
@@ -337,7 +329,7 @@ def rehearse(cli, master_data):
                 ],
                 "upgrade_paths": [{"from": manifest["platform_version"], "migration": "none"}],
             }
-            download = (*run, "update", "download", *sign_release(work, "next-release", next_release))
+            download = (*run, "update", "download", *sign("next-release", next_release))
             assert json.loads(command(*download, "--dry-run"))["action"] == "would_download"
             downloaded = json.loads(command(*download))
             assert downloaded["action"] == "downloaded"
@@ -372,7 +364,7 @@ def rehearse(cli, master_data):
             bundle, metadata = create_backup(cli, root)
             with urllib.request.urlopen(lookup, timeout=5) as response:
                 assert json.load(response) == article
-            rehearse_upgrade(run, work, address, root, release_args, manifest, next_release, lookup, article, project)
+            rehearse_upgrade(run, sign, address, root, release_args, manifest, next_release, lookup, article, project)
             # The disposable source is no longer needed. Rehearse on separate roots and
             # volumes without requiring multiple MongoDB replica sets to run concurrently.
             remove_deployment(root, project)

@@ -36,7 +36,8 @@ Use `erpctl <command> --help` (or `erpctl <group> <command> --help`) for the ins
 |---|---|
 | `version`, `init [--dry-run]`, `config validate`, `config show` | Identify the CLI and initialize or inspect non-secret local deployment metadata. |
 | `doctor`, `status [--require-ready]` | Check local host prerequisites or inspect deployment state and loopback readiness, respectively. |
-| `release validate <manifest>` | Validate a local manifest. `--sha256` pins the bytes; `--signature` with an independently trusted `--public-key` verifies origin. `--channel` and `--from` add compatibility constraints. No registry discovery. |
+| `release validate <manifest>` | Inspect a local manifest. `--sha256` compares exact bytes; `--signature` with `--public-key` checks a detached signature. `--channel` and `--from` add compatibility constraints. |
+| `release verify --manifest <manifest> --channel <channel>` | Verify a signed release statement and the exact manifest against an independently pinned trust policy, without accessing Docker. |
 | `install [--dry-run]`, `start`, `stop`, `restart` | Install the signed development release or control its existing Compose project. |
 | `update plan`, `update download [--dry-run]`, `update status [--recovery]` | Check a signed candidate, prefetch exact image digests, or inspect the last prefetch attempt or pending recovery record. |
 | `update install` (`--dry-run` or `--yes`), `update recover --yes` | Apply an explicitly authorized compatible development update, or reconcile an interrupted update to the last committed release. |
@@ -64,9 +65,13 @@ All commands are non-interactive. JSON results go to stdout; execution errors wi
 
 Initialize an operator-controlled root with `--profile development`. Provide the existing Master Data OIDC policy and public JWKS as `.dev-auth/identity-policy.json` and `.dev-auth/issuer-jwks.json` under that root. The directory must be private; files must be owned by the operator, readable by the service container, and not writable by other users. Only use synthetic credentials and records. Development identity fixtures are never appropriate for production or public demos.
 
+Provision `TRUST_POLICY` (a policy file path) and `TRUST_SHA256` (the current pin from independent trusted operator configuration). Use the [signed release statement and trust policy](../rfc/platform-release-trust.md) for all operations that take in release artifacts. Older raw `.sig` files and `--public-key` remain usable with `release validate` only; issue a statement over the original manifest bytes to use an existing release with this workflow. Never derive the trusted pin from the download being considered.
+
 ```sh
-erpctl --root "$HOME/erp4us-dev" install --manifest release.json --signature release.sig \
-  --public-key "$TRUSTED_RELEASE_PUBLIC_KEY" --port 8080 --dry-run --output json
+erpctl release verify --channel nightly --manifest release.json --signature release.statement.json \
+  --trust-policy "$TRUST_POLICY" --trust-sha256 "$TRUST_SHA256" --output json
+erpctl --root "$HOME/erp4us-dev" install --manifest release.json --signature release.statement.json \
+  --trust-policy "$TRUST_POLICY" --trust-sha256 "$TRUST_SHA256" --port 8080 --dry-run --output json
 ```
 
 The manifest must name exactly `mongo` and `master-data` with immutable digests. Remove `--dry-run` to fetch these images and run the fixed Compose model (no host builds). The installer generates local database credentials in private files, uses a project ID derived from the deployment UUID, and reports success only after the loopback Master Data readiness endpoint responds. It refuses the `demo` and `production` profiles. This path does not install NATS, Keycloak, UI, inventory or procurement, and there is no public demo or supported production release.
@@ -94,7 +99,7 @@ Install the exact same signed release under a different development root before 
 
 ## Deployment and update strategy
 
-The signed [platform manifest](../specifications/platform-release-manifest.md) selects the exact images and admissible upgrade paths together. The local Compose provider owns its projects and persistent data; do not point this workflow at the Compose quickstart's existing containers or edit the generated deployment files. Retain the exact source and candidate manifest/signature pairs, the externally trusted public key, and the previous Master Data image until the update and any recovery are resolved. Releases must be supplied by the operator; no automatic channel discovery, migration, demo reset, or full-platform rollout is available.
+The signed [platform manifest](../specifications/platform-release-manifest.md) selects the exact images and admissible upgrade paths together. The local Compose provider owns its projects and persistent data; do not point this workflow at the Compose quickstart's existing containers or edit the generated deployment files. Retain the exact source and candidate manifest/statement pairs and the previous Master Data image until the update and any recovery are resolved. Releases and the current trust pin must be supplied by the operator; no automatic channel discovery, migration, demo reset, or full-platform rollout is available.
 
 ```mermaid
 flowchart TD
@@ -111,17 +116,17 @@ flowchart TD
 
 ```sh
 erpctl --root "$HOME/erp4us-dev" update plan --from "$INSTALLED_VERSION" \
-  --manifest candidate.json --signature candidate.sig \
-  --public-key "$TRUSTED_RELEASE_PUBLIC_KEY" --output json
+  --manifest candidate.json --signature candidate.statement.json \
+  --trust-policy "$TRUST_POLICY" --trust-sha256 "$TRUST_SHA256" --output json
 ```
 
-Use the independently provisioned public key and supply the actual installed version; this command does not detect it. Planning requires a valid signature and checks the registered channel, running CLI version, host architecture and declared direct upgrade path. JSON reports the source, target, declared backup or downtime policy, and digest-pinned images. `same_version` means the input version matches; it does not prove what bytes are on the host. A plan neither authorizes deployment nor checks disk space, the registry, backups or readiness.
+Supply the actual installed version; this command does not detect it. Planning verifies the signed candidate for the registered channel, then checks the running CLI version, host architecture and declared direct upgrade path. JSON reports the source, target, declared backup or downtime policy, and digest-pinned images. `same_version` means the input version matches; it does not prove what bytes are on the host. A plan neither authorizes deployment nor checks disk space, the registry, backups or readiness.
 
 On an installed development stack, `update download` reads the installed release record instead of accepting `--from`:
 
 ```sh
-erpctl --root "$HOME/erp4us-dev" update download --manifest candidate.json --signature candidate.sig \
-  --public-key "$TRUSTED_RELEASE_PUBLIC_KEY" --dry-run --output json
+erpctl --root "$HOME/erp4us-dev" update download --manifest candidate.json --signature candidate.statement.json \
+  --trust-policy "$TRUST_POLICY" --trust-sha256 "$TRUST_SHA256" --dry-run --output json
 ```
 
 Remove `--dry-run` to pull the exact image digests for the host architecture through the local Docker daemon. An exact match with the installed release is a no-op; reusing the installed version with different signed content is rejected. A download takes the deployment lock and never restarts services or changes the installed release. If a pull fails, Docker may retain images or layers that it already fetched; retry the same signed release after resolving the error. This command does not reserve disk space, guarantee cache retention, perform migrations or apply an upgrade.
@@ -132,12 +137,12 @@ Remove `--dry-run` to pull the exact image digests for the host architecture thr
 
 ```sh
 erpctl --root "$HOME/erp4us-dev" update install \
-  --source-manifest installed.json --source-signature installed.sig \
-  --manifest candidate.json --signature candidate.sig \
-  --public-key "$TRUSTED_RELEASE_PUBLIC_KEY" --dry-run
+  --source-manifest installed.json --source-signature installed.statement.json \
+  --manifest candidate.json --signature candidate.statement.json \
+  --trust-policy "$TRUST_POLICY" --trust-sha256 "$TRUST_SHA256" --dry-run
 ```
 
-The source must match the installed manifest and digests exactly. Both manifests must verify against the independently provisioned key. The candidate must declare a direct upgrade with `migration: none`, keep the exact MongoDB image, and keep the declared schema, protocol and demo dataset versions. This path is strictly development-only and does not infer schema compatibility from an image. Stop local writers, take a verified backup, then replace `--dry-run` with `--yes`.
+The source must match the installed manifest and digests exactly. Both manifests must verify against the same current policy, which can authorize two different keys during rotation. The candidate must declare a direct upgrade with `migration: none`, keep the exact MongoDB image, and keep the declared schema, protocol and demo dataset versions. This path is strictly development-only and does not infer schema compatibility from an image. Stop local writers, take a verified backup, then replace `--dry-run` with `--yes`.
 
 The command pulls the candidate, requires the current Master Data image to be available locally for recovery, and writes a durable recovery marker before draining and replacing only Master Data. MongoDB, its volume, and the original install intent stay unchanged. The update commits the new release record only after loopback readiness. Readiness is not a full business smoke test. Do not prune the previous image during the operation.
 

@@ -175,7 +175,7 @@ pub fn install(
     if config.profile() != Profile::Development {
         return Err(InstallError::UnsupportedProfile);
     }
-    if port == 0 {
+    if port == 0 || plan.channel != config.channel() {
         return Err(InstallError::UnsafeInput);
     }
     let root = DeploymentConfig::normalize_root(root).map_err(|_| InstallError::UnsafeInput)?;

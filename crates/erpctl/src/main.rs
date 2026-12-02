@@ -1,12 +1,12 @@
 use std::{fs::File, io, path::PathBuf, process::ExitCode};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use erpctl::compose::backup::{self, BackupError};
 use erpctl::compose::update::{self, DownloadError};
 use erpctl::compose::{self, Control, InstallError, ProbeError};
 use erpctl::config::{ConfigError, DeploymentConfig, Profile};
 use erpctl::release::{
-    Architecture, Channel, Manifest, ReleaseError, SignatureCheck, VerifiedManifest,
+    Architecture, Channel, Manifest, ReleaseError, SignatureCheck, TrustPolicy, VerifiedManifest,
 };
 use semver::Version;
 use serde::Serialize;
@@ -46,13 +46,8 @@ enum Command {
     },
     /// Install the loopback-only Master Data development stack from a signed release.
     Install {
-        #[arg(long)]
-        manifest: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
-        /// Independently trusted public key (64 lowercase hexadecimal characters).
-        #[arg(long)]
-        public_key: String,
+        #[command(flatten)]
+        release: ReleaseInput,
         #[arg(long, default_value_t = 8080, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
         #[arg(long)]
@@ -119,23 +114,13 @@ enum UpdateCommand {
     Plan {
         #[arg(long)]
         from: Version,
-        #[arg(long)]
-        manifest: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
-        /// Independently trusted public key (64 lowercase hexadecimal characters).
-        #[arg(long)]
-        public_key: String,
+        #[command(flatten)]
+        release: ReleaseInput,
     },
     /// Pull signed update images without changing the installed development stack.
     Download {
-        #[arg(long)]
-        manifest: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
-        /// Independently trusted public key (64 lowercase hexadecimal characters).
-        #[arg(long)]
-        public_key: String,
+        #[command(flatten)]
+        release: ReleaseInput,
         /// Validate inputs and show the planned pulls without contacting Docker.
         #[arg(long)]
         dry_run: bool,
@@ -152,13 +137,8 @@ enum UpdateCommand {
         source_manifest: PathBuf,
         #[arg(long)]
         source_signature: PathBuf,
-        #[arg(long)]
-        manifest: PathBuf,
-        #[arg(long)]
-        signature: PathBuf,
-        /// Independently trusted public key for both releases.
-        #[arg(long)]
-        public_key: String,
+        #[command(flatten)]
+        release: ReleaseInput,
         /// Explicitly allow stopping and replacing Master Data.
         #[arg(long)]
         yes: bool,
@@ -184,6 +164,13 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum ReleaseCommand {
+    /// Verify a release against a pinned policy without accessing Docker.
+    Verify {
+        #[command(flatten)]
+        release: ReleaseInput,
+        #[arg(long, value_enum)]
+        channel: Channel,
+    },
     /// Validate a local manifest and optionally check a trusted pin or signature.
     Validate {
         manifest: PathBuf,
@@ -200,6 +187,34 @@ enum ReleaseCommand {
         #[arg(long)]
         from: Option<Version>,
     },
+}
+
+#[derive(Args)]
+struct ReleaseInput {
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Signed release statement (JSON).
+    #[arg(long)]
+    signature: PathBuf,
+    /// Release trust policy (JSON).
+    #[arg(long)]
+    trust_policy: PathBuf,
+    /// Independently provisioned SHA-256 pin for the current trust policy.
+    #[arg(long)]
+    trust_sha256: String,
+}
+
+impl ReleaseInput {
+    fn policy(&self) -> Result<TrustPolicy, CliError> {
+        let file = File::open(&self.trust_policy)
+            .map_err(|error| ReleaseError::ReadPolicy(error.kind()))?;
+        Ok(TrustPolicy::read(file, &self.trust_sha256)?)
+    }
+
+    fn verify(self, channel: Channel) -> Result<VerifiedManifest, CliError> {
+        let policy = self.policy()?;
+        read_verified(self.manifest, self.signature, &policy, channel)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -255,6 +270,12 @@ impl CliError {
             Self::Open(_) | Self::Release(ReleaseError::Read(_)) => ("manifest_io", 3),
             Self::Release(ReleaseError::DigestMismatch) => ("digest_mismatch", 4),
             Self::Release(ReleaseError::SignatureMismatch) => ("signature_mismatch", 4),
+            Self::Release(ReleaseError::ReadPolicy(_)) => ("trust_policy_io", 3),
+            Self::Release(ReleaseError::PolicyMismatch) => ("trust_policy_mismatch", 4),
+            Self::Release(ReleaseError::InactivePolicy | ReleaseError::UnauthorizedSigner) => {
+                ("release_trust_denied", 4)
+            }
+            Self::Release(ReleaseError::InvalidTrust) => ("invalid_release_trust", 6),
             Self::OpenSignature(_) | Self::Release(ReleaseError::ReadSignature(_)) => {
                 ("signature_io", 3)
             }
@@ -337,9 +358,7 @@ fn main() -> ExitCode {
 fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), CliError> {
     match command {
         Command::Install {
-            manifest,
-            signature,
-            public_key,
+            release,
             port,
             dry_run,
         } => {
@@ -347,7 +366,7 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
             if config.profile() != Profile::Development {
                 return Err(InstallError::UnsupportedProfile.into());
             }
-            let release = read_verified(manifest, signature, &public_key)?;
+            let release = release.verify(config.channel())?;
             let plan = release.plan_install(
                 config.channel(),
                 &client_version()?,
@@ -359,7 +378,9 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                 &serde_json::json!({"deployment": &result, "release": &plan}),
                 format_args!(
                     "{}: {} on 127.0.0.1:{}",
-                    result.action, plan.platform_version, result.port
+                    result.action,
+                    plan.platform_version(),
+                    result.port
                 ),
             )
         }
@@ -515,9 +536,7 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                 UpdateCommand::Install {
                     source_manifest,
                     source_signature,
-                    manifest,
-                    signature,
-                    public_key,
+                    release,
                     yes,
                     dry_run,
                 },
@@ -526,8 +545,15 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
             if config.profile() != Profile::Development {
                 return Err(InstallError::UnsupportedProfile.into());
             }
-            let source = read_verified(source_manifest, source_signature, &public_key)?;
-            let target = read_verified(manifest, signature, &public_key)?;
+            let policy = release.policy()?;
+            let source =
+                read_verified(source_manifest, source_signature, &policy, config.channel())?;
+            let target = read_verified(
+                release.manifest,
+                release.signature,
+                &policy,
+                config.channel(),
+            )?;
             let result = update::apply(
                 &config,
                 root,
@@ -579,19 +605,13 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
             write_result(output, &state, format_args!("{message}"))
         }
         Command::Update {
-            command:
-                UpdateCommand::Download {
-                    manifest,
-                    signature,
-                    public_key,
-                    dry_run,
-                },
+            command: UpdateCommand::Download { release, dry_run },
         } => {
             let config = DeploymentConfig::load(root)?;
             if config.profile() != Profile::Development {
                 return Err(InstallError::UnsupportedProfile.into());
             }
-            let manifest = read_verified(manifest, signature, &public_key)?;
+            let manifest = release.verify(config.channel())?;
             let result = update::download(&config, root, &manifest, &client_version()?, dry_run)?;
             write_result(
                 output,
@@ -600,16 +620,10 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
             )
         }
         Command::Update {
-            command:
-                UpdateCommand::Plan {
-                    from,
-                    manifest,
-                    signature,
-                    public_key,
-                },
+            command: UpdateCommand::Plan { from, release },
         } => {
             let config = DeploymentConfig::load(root)?;
-            let manifest = read_verified(manifest, signature, &public_key)?;
+            let manifest = release.verify(config.channel())?;
             let plan = manifest.plan_update(
                 config.channel(),
                 &client_version()?,
@@ -625,6 +639,25 @@ fn run(command: Command, output: Output, root: &std::path::Path) -> Result<(), C
                     plan.from,
                     plan.to,
                     plan.channel.as_str(),
+                ),
+            )
+        }
+        Command::Release {
+            command: ReleaseCommand::Verify { release, channel },
+        } => {
+            let manifest = release.verify(channel)?;
+            let summary = manifest.summary();
+            write_result(
+                output,
+                &serde_json::json!({
+                    "release": &summary,
+                    "manifest_sha256": manifest.manifest_sha256(),
+                }),
+                format_args!(
+                    "Verified release: {} ({}; SHA-256 {})",
+                    summary.platform_version,
+                    summary.channel.as_str(),
+                    manifest.manifest_sha256(),
                 ),
             )
         }
@@ -689,11 +722,12 @@ fn client_version() -> Result<Version, CliError> {
 fn read_verified(
     manifest: PathBuf,
     signature: PathBuf,
-    public_key: &str,
+    policy: &TrustPolicy,
+    channel: Channel,
 ) -> Result<VerifiedManifest, CliError> {
-    let signature = read_signature(signature, public_key)?;
+    let signature = File::open(signature).map_err(|error| CliError::OpenSignature(error.kind()))?;
     let input = File::open(manifest).map_err(|error| CliError::Open(error.kind()))?;
-    Ok(VerifiedManifest::read(input, &signature)?)
+    Ok(VerifiedManifest::read(input, signature, policy, channel)?)
 }
 
 fn write_result(

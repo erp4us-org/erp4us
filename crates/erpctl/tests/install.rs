@@ -10,10 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+mod support;
+use support::{WORKFLOW, policy, signer_rule, statement};
 
 const BIN: &str = env!("CARGO_BIN_EXE_erpctl");
 const MANIFEST: &str = include_str!("fixtures/nightly.json");
@@ -40,7 +43,9 @@ fn installer_rejects_demo_and_production_before_accessing_any_artifacts() {
             "absent",
             "--signature",
             "absent",
-            "--public-key",
+            "--trust-policy",
+            "absent",
+            "--trust-sha256",
             "absent",
         ]);
         assert_eq!(denied.status.code(), Some(6));
@@ -69,6 +74,7 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     let root = staging.path().join("deployment");
     let manifest = staging.path().join("manifest.json");
     let signature = staging.path().join("manifest.sig");
+    let trust_policy = staging.path().join("trust.json");
     let docker = staging.path().join("docker");
     let docker_trace = staging.path().join("trace");
     let local = |args: &[&str]| {
@@ -104,7 +110,9 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     signing_seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     signing_seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
     let signing = SigningKey::from_bytes(&signing_seed);
-    let public = hex::encode(signing.verifying_key().as_bytes());
+    let policy = policy(vec![signer_rule("release", &signing)]).to_string();
+    let trust_pin = hex::encode(Sha256::digest(policy.as_bytes()));
+    fs::write(&trust_policy, &policy).unwrap();
     let write_release = |version, changes: bool, path: bool| {
         let mut release: Value = serde_json::from_str(MANIFEST).unwrap();
         release["platform_version"] = json!(version);
@@ -123,10 +131,9 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
             "digest": format!("sha256:{}", "a".repeat(64)),
         }));
         let bytes = serde_json::to_vec(&release).unwrap();
-        let digest = Sha256::digest(&bytes);
-        let signed = [b"erp4us-release-manifest-v1\0".as_slice(), &digest].concat();
+        let signed = statement(&bytes, "release", WORKFLOW, "nightly", &signing);
         fs::write(&manifest, bytes).unwrap();
-        fs::write(&signature, signing.sign(&signed).to_bytes()).unwrap();
+        fs::write(&signature, signed.to_string()).unwrap();
     };
     write_release("0.2.0-nightly.1", false, false);
 
@@ -166,7 +173,9 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
             .arg(&manifest)
             .arg("--signature")
             .arg(&signature)
-            .args(["--public-key", &public])
+            .arg("--trust-policy")
+            .arg(&trust_policy)
+            .args(["--trust-sha256", &trust_pin])
             .args(extra)
             .env("TRACE", &docker_trace)
             .env("PATH", staging.path())
@@ -186,7 +195,9 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
             .arg(&manifest)
             .arg("--signature")
             .arg(&signature)
-            .args(["--public-key", &public])
+            .arg("--trust-policy")
+            .arg(&trust_policy)
+            .args(["--trust-sha256", &trust_pin])
             .args(extra)
             .env("TRACE", &docker_trace)
             .env("PATH", staging.path())
@@ -198,6 +209,22 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
         }
         command.output().unwrap()
     };
+    let denied = |out: Output, code: &str| {
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+            code
+        );
+    };
+    fs::write(&trust_policy, format!("{policy}\n")).unwrap();
+    denied(install(&[], false), "trust_policy_mismatch");
+    fs::write(&trust_policy, policy).unwrap();
+    let original = fs::read(&manifest).unwrap();
+    fs::write(&manifest, b"not the signed manifest").unwrap();
+    denied(install(&[], false), "digest_mismatch");
+    fs::write(&manifest, original).unwrap();
+    assert!(!root.join("operation.lock").exists());
     let dry = install(&["--dry-run"], false);
     assert!(dry.status.success(), "{:?}", dry.stderr);
     assert!(!docker_trace.exists());
@@ -210,10 +237,9 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     let held = fs::File::open(&lock).unwrap();
     held.lock().unwrap();
     assert_eq!(install(&[], false).status.code(), Some(8));
-    let denied = local(&["--output", "json", "backup", "create"]);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&denied.stderr).unwrap()["code"],
-        "operation_locked"
+    denied(
+        local(&["--output", "json", "backup", "create"]),
+        "operation_locked",
     );
     drop(held);
     assert!(!docker_trace.exists());
@@ -277,14 +303,6 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
         assert!(out.status.success(), "{:?}", out.stderr);
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    let denied = |out: Output, code: &str| {
-        assert!(!out.status.success());
-        assert!(out.stdout.is_empty());
-        assert_eq!(
-            serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
-            code
-        );
-    };
     assert_eq!(result(download(&[], false))["action"], "already_installed");
     write_release("0.2.0-nightly.1", true, false);
     denied(download(&[], false), "release_version_conflict");
@@ -293,9 +311,9 @@ fn install_stages_only_fixed_assets_and_retries_the_same_release() {
     assert_eq!(install(&[], false).status.code(), Some(8));
     write_release("0.2.0-nightly.2", false, true);
     let signed = fs::read(&signature).unwrap();
-    let mut damaged = signed.clone();
-    damaged[0] ^= 1;
-    fs::write(&signature, damaged).unwrap();
+    let mut damaged: Value = serde_json::from_slice(&signed).unwrap();
+    damaged["signature"] = json!("00".repeat(64));
+    fs::write(&signature, damaged.to_string()).unwrap();
     denied(download(&[], false), "signature_mismatch");
     fs::write(&signature, signed).unwrap();
     let dry = result(download(&["--dry-run"], false));

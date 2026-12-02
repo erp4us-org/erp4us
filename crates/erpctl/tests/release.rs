@@ -1,10 +1,15 @@
 use std::{io, process::Command};
 
+use ed25519_dalek::SigningKey;
 use erpctl::release::{
-    Architecture, Channel, Manifest, ReleaseError, SignatureCheck, VerifiedManifest,
+    Architecture, Channel, Manifest, ReleaseError, SignatureCheck, TrustPolicy, VerifiedManifest,
 };
 use semver::Version;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+mod support;
+use support::{WORKFLOW, policy, signer_rule, statement};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/nightly.json");
 const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/nightly.json");
@@ -102,9 +107,11 @@ fn verifies_a_detached_signature_and_rejects_substituted_bytes_or_wrong_signer()
 
 #[test]
 fn plan_checks_architecture_and_distinguishes_same_version() {
-    let signature = hex::decode(DETACHED_SIGNATURE).unwrap();
-    let signature = SignatureCheck::read(PUBLIC_KEY, signature.as_slice()).unwrap();
-    let release = VerifiedManifest::read(FIXTURE, &signature).unwrap();
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let policy = pinned_policy(&policy(vec![signer_rule("old", &key)]));
+    let signed = statement(FIXTURE, "old", WORKFLOW, "nightly", &key).to_string();
+    let release =
+        VerifiedManifest::read(FIXTURE, signed.as_bytes(), &policy, Channel::Nightly).unwrap();
     let client = Version::new(0, 1, 0);
     let current = Version::parse("0.2.0-nightly.1").unwrap();
     assert!(matches!(
@@ -134,8 +141,14 @@ fn cli_plans_a_signed_upgrade_without_modifying_deployment() {
     assert!(registered.status.success());
     let config_file = root.join("deployment.json");
     let before = std::fs::read(&config_file).unwrap();
+    let key = SigningKey::from_bytes(&[42; 32]);
     let signature = files.path().join("fixture.sig");
-    std::fs::write(&signature, hex::decode(DETACHED_SIGNATURE).unwrap()).unwrap();
+    let mut signed = statement(FIXTURE, "old", WORKFLOW, "nightly", &key);
+    std::fs::write(&signature, signed.to_string()).unwrap();
+    let trust_policy = files.path().join("policy.json");
+    let policy = policy(vec![signer_rule("old", &key)]).to_string();
+    let pin = hex::encode(Sha256::digest(policy.as_bytes()));
+    std::fs::write(&trust_policy, policy).unwrap();
 
     let plan = |from: &str| {
         Command::new(env!("CARGO_BIN_EXE_erpctl"))
@@ -153,7 +166,9 @@ fn cli_plans_a_signed_upgrade_without_modifying_deployment() {
                 "--signature",
             ])
             .arg(&signature)
-            .args(["--public-key", PUBLIC_KEY])
+            .arg("--trust-policy")
+            .arg(&trust_policy)
+            .args(["--trust-sha256", &pin])
             .output()
             .unwrap()
     };
@@ -171,10 +186,128 @@ fn cli_plans_a_signed_upgrade_without_modifying_deployment() {
     let denied = plan("0.1.1");
     assert_eq!(denied.status.code(), Some(5));
     assert!(denied.stdout.is_empty());
-    std::fs::write(&signature, [0; 64]).unwrap();
+    signed["signature"] = json!("00".repeat(64));
+    std::fs::write(&signature, signed.to_string()).unwrap();
     assert_eq!(plan("0.1.0").status.code(), Some(4));
     assert_eq!(std::fs::read(config_file).unwrap(), before);
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+}
+
+fn pinned_policy(document: &Value) -> TrustPolicy {
+    let bytes = serde_json::to_vec(document).unwrap();
+    let pin = hex::encode(Sha256::digest(&bytes));
+    TrustPolicy::read(bytes.as_slice(), &pin).unwrap()
+}
+
+#[test]
+fn release_authority_checks_signer_workflow_channel_and_exact_manifest() {
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let outsider = SigningKey::from_bytes(&[43; 32]);
+    let trust = pinned_policy(&policy(vec![signer_rule("release", &key)]));
+    let signed = statement(FIXTURE, "release", WORKFLOW, "nightly", &key);
+    let verify = |manifest, claim: &Value, channel| {
+        VerifiedManifest::read(manifest, claim.to_string().as_bytes(), &trust, channel)
+    };
+    assert!(verify(FIXTURE, &signed, Channel::Nightly).is_ok());
+    assert!(matches!(
+        verify(FIXTURE, &signed, Channel::Preview),
+        Err(ReleaseError::UnauthorizedSigner)
+    ));
+    for (id, workflow, channel) in [
+        ("outsider", WORKFLOW, "nightly"),
+        ("release", "different-workflow", "nightly"),
+        ("release", WORKFLOW, "preview"),
+    ] {
+        let claim = statement(FIXTURE, id, workflow, channel, &key);
+        assert!(matches!(
+            verify(FIXTURE, &claim, Channel::Nightly),
+            Err(ReleaseError::UnauthorizedSigner)
+        ));
+    }
+    let forged = statement(FIXTURE, "release", WORKFLOW, "nightly", &outsider);
+    assert!(matches!(
+        verify(FIXTURE, &forged, Channel::Nightly),
+        Err(ReleaseError::SignatureMismatch)
+    ));
+    let rewritten = statement(FIXTURE, "release", "different-workflow", "nightly", &key);
+    let mut rewritten = rewritten;
+    rewritten["workflow"] = json!(WORKFLOW);
+    assert!(matches!(
+        verify(FIXTURE, &rewritten, Channel::Nightly),
+        Err(ReleaseError::SignatureMismatch)
+    ));
+    let mut changed: Value = serde_json::from_slice(FIXTURE).unwrap();
+    changed["images"][0]["digest"] = json!(format!("sha256:{}", "a".repeat(64)));
+    let bytes = changed.to_string();
+    assert!(matches!(
+        verify(bytes.as_bytes(), &signed, Channel::Nightly),
+        Err(ReleaseError::DigestMismatch)
+    ));
+    let mut rewritten_digest = signed.clone();
+    rewritten_digest["manifest_sha256"] = json!(hex::encode(Sha256::digest(bytes.as_bytes())));
+    assert!(matches!(
+        verify(bytes.as_bytes(), &rewritten_digest, Channel::Nightly),
+        Err(ReleaseError::SignatureMismatch)
+    ));
+    changed["channel"] = json!("preview");
+    let bytes = changed.to_string();
+    let wrong_manifest_channel = statement(bytes.as_bytes(), "release", WORKFLOW, "nightly", &key);
+    assert!(matches!(
+        verify(bytes.as_bytes(), &wrong_manifest_channel, Channel::Nightly),
+        Err(ReleaseError::ChannelMismatch)
+    ));
+    assert!(matches!(
+        verify(b"substituted invalid JSON", &signed, Channel::Nightly),
+        Err(ReleaseError::DigestMismatch)
+    ));
+}
+
+#[test]
+fn policy_rotation_requires_a_new_pin_and_denies_stale_or_revoked_trust() {
+    let old = SigningKey::from_bytes(&[42; 32]);
+    let new = SigningKey::from_bytes(&[43; 32]);
+    let old_rule = signer_rule("old", &old);
+    let new_rule = signer_rule("new", &new);
+    let original = policy(vec![old_rule.clone()]);
+    let original_pin = hex::encode(Sha256::digest(original.to_string().as_bytes()));
+    let overlap = policy(vec![old_rule, new_rule]);
+    let trust = pinned_policy(&overlap);
+    let old_statement = statement(FIXTURE, "old", WORKFLOW, "nightly", &old).to_string();
+    let new_statement = statement(FIXTURE, "new", WORKFLOW, "nightly", &new).to_string();
+    let verify = |trust: &TrustPolicy, signed: &str| {
+        VerifiedManifest::read(FIXTURE, signed.as_bytes(), trust, Channel::Nightly)
+    };
+    assert!(matches!(
+        TrustPolicy::read(overlap.to_string().as_bytes(), &original_pin),
+        Err(ReleaseError::PolicyMismatch)
+    ));
+    assert!(verify(&trust, &old_statement).is_ok());
+    assert!(verify(&trust, &new_statement).is_ok());
+    let mut revoked = overlap.clone();
+    revoked["signers"][0]["revoked"] = json!(true);
+    let current_pin = hex::encode(Sha256::digest(revoked.to_string().as_bytes()));
+    assert!(matches!(
+        TrustPolicy::read(original.to_string().as_bytes(), &current_pin),
+        Err(ReleaseError::PolicyMismatch)
+    ));
+    let trust = pinned_policy(&revoked);
+    assert!(matches!(
+        verify(&trust, &old_statement),
+        Err(ReleaseError::UnauthorizedSigner)
+    ));
+    assert!(verify(&trust, &new_statement).is_ok());
+
+    let mut expired = overlap.clone();
+    expired["valid_from"] = json!("1999-01-01T00:00:00Z");
+    expired["expires_at"] = json!("2000-01-01T00:00:00Z");
+    let mut future = overlap;
+    future["valid_from"] = json!("2098-01-01T00:00:00Z");
+    for inactive in [expired, future] {
+        assert!(matches!(
+            verify(&pinned_policy(&inactive), &new_statement),
+            Err(ReleaseError::InactivePolicy)
+        ));
+    }
 }
 
 #[test]
