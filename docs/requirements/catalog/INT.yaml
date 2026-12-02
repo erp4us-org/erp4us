@@ -68,12 +68,15 @@
   - 20
   - 44
   - 61
-  prs: []
+  prs:
+  - 94
   contracts:
   - contracts/openapi/master-data-v1.yaml
   - contracts/entities/article-v1.json
-  tests: []
-  evidence: []
+  tests:
+  - tests/contracts/check.py
+  evidence:
+  - https://github.com/erp4us-org/erp4us/actions/runs/45558134153
   questions:
   - Which changes require a parallel major version?
   revision: 1
