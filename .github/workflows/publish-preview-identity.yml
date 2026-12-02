@@ -1,0 +1,41 @@
+name: Publish preview identity candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build pinned preview identity
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: infrastructure/preview-identity
+          platforms: linux/amd64
+          tags: ghcr.io/erp4us-org/preview-keycloak:source-${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/erp4us-org/erp4us
+          load: true
+          cache-from: type=gha,scope=preview-identity-publish-v1
+          cache-to: type=gha,mode=max,scope=preview-identity-publish-v1
+      - name: Scan exact candidate before publishing
+        run: sh scripts/scan-preview-identity.sh "ghcr.io/erp4us-org/preview-keycloak:source-$GITHUB_SHA" "$RUNNER_TEMP/identity-scan"
+      - name: Publish scanned candidate and record digest
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/erp4us-org/preview-keycloak:source-$GITHUB_SHA"
+          docker push "$image"
+          digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" | grep -E '^ghcr\.io/erp4us-org/preview-keycloak@sha256:[0-9a-f]{64}$')
+          printf 'Candidate: %s\nSource: %s\n' "$digest" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
