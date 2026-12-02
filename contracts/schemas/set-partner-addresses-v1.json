@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Set partner addresses command v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["expected_revision", "addresses"],
+  "properties": {
+    "expected_revision": { "type": "integer", "minimum": 1, "maximum": 4294967294 },
+    "addresses": { "$ref": "partner-addresses-v1.json" }
+  }
+}

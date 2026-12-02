@@ -19,6 +19,7 @@ ORGANIZATION = "3e793fb5-75a7-45f6-8f66-45a58fcec674"
 OTHER_ORGANIZATION = "8af68084-19d6-4e31-8203-f9f4708b9bee"
 EXTERNAL_ORGANIZATION = "2886c61e-85d8-4688-813a-b59c6641f9f8"
 ACTOR = "242a290f-4bbc-438e-aefe-e3697a8bcd16"
+PARTNER_STEWARD = "85a5f228-751d-40c5-b316-f06e537f1868"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
@@ -63,6 +64,7 @@ def initialize():
                                 for resource in ("article", "unit", "partner")
                                 for action in ("read", "register")] + [
                     "master-data.article.rename", *CATALOG_PERMISSIONS,
+                    "master-data.partner.addresses.write", "master-data.partner.roles.assign",
                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
                     "sales.order.confirm", "inventory.reservation.read",
                     "inventory.material-plan.read", "inventory.material-plan.create",
@@ -111,6 +113,21 @@ def initialize():
             "actor_id": "9d588e80-4f8e-4e59-b10c-25fbd9feb4e7",
             "grants": [{"tenant_id": TENANT, "organization_id": OTHER_ORGANIZATION,
                         "permissions": ["master-data.partner.read", "master-data.partner.register"]}],
+        },
+        "synthetic-foreign-master-data-steward": {
+            "actor_id": "bcab6a94-6af2-4c12-89b7-27262e56c6aa",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": ["master-data.partner.read", "master-data.partner.register",
+                                 "master-data.partner.addresses.write", "master-data.partner.roles.assign",
+                                 "master-data.unit.read", "master-data.unit.register"]}
+                for tenant, organization in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
+        "synthetic-partner-steward": {
+            "actor_id": PARTNER_STEWARD,
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["master-data.partner.addresses.write", "master-data.partner.roles.assign"]}],
         },
         "synthetic-department-approver": {
             "actor_id": "f54dff7f-ac9b-4551-b7f1-c60b58dcb360",

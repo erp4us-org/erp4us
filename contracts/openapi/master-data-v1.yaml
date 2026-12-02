@@ -213,6 +213,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
     get:
       operationId: getUnit
+      description: Resolve a unit reference in the authenticated tenant and organization. Requires master-data.unit.read.
       parameters:
         - in: path
           name: id
@@ -296,6 +297,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
     get:
       operationId: getPartner
+      description: Resolve a partner's current roles and optional billing and delivery addresses. Requires master-data.partner.read.
       parameters:
         - in: path
           name: id
@@ -311,6 +313,56 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/partners/{id}/set-addresses:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/PartnerId'
+    post:
+      operationId: setPartnerAddresses
+      description: Replace the billing and delivery addresses together at the expected partner revision. Requires master-data.partner.addresses.write. An existing profile reflects the same addresses.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: ../schemas/set-partner-addresses-v1.json }
+      responses:
+        '204': { description: Addresses replaced. Read the updated partner using getPartner. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/partners/{id}/assign-role:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/PartnerId'
+    post:
+      operationId: assignPartnerRole
+      description: Add a customer or supplier role at the expected partner revision. Requires master-data.partner.roles.assign. A stale revision or an already-assigned role returns 409 and makes no change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: ../schemas/assign-partner-role-v1.json }
+      responses:
+        '204': { description: Role assigned. Read the updated partner using getPartner. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /health/live:
     get:
@@ -333,6 +385,11 @@ components:
       bearerFormat: JWT
       description: RS256 OAuth access token issued for the configured resource audience.
   parameters:
+    PartnerId:
+      in: path
+      name: id
+      required: true
+      schema: { type: string, format: uuid }
     Tenant:
       in: header
       name: X-Erp4us-Tenant

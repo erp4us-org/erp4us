@@ -11,7 +11,7 @@ use axum::{
 };
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
-    bson::{self, doc},
+    bson::{self, Document, doc},
     error::{ErrorKind, WriteFailure},
     options::IndexOptions,
 };
@@ -23,6 +23,15 @@ use uuid::Uuid;
 enum Role {
     Customer,
     Supplier,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Customer => "customer",
+            Self::Supplier => "supplier",
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -46,13 +55,20 @@ struct Profile {
     language: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Address {
     street: String,
     postal_code: String,
     city: String,
     country: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Addresses {
+    billing: Address,
+    delivery: Address,
 }
 
 fn text(value: &str) -> bool {
@@ -96,6 +112,10 @@ struct Partner {
     created_by: Uuid,
     schema_version: u32,
     revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    addresses: Option<Addresses>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_by: Option<String>,
     #[serde(flatten)]
     details: RegisterPartner,
 }
@@ -108,6 +128,10 @@ struct PartnerView {
     created_by: Uuid,
     schema_version: u32,
     revision: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    addresses: Option<Addresses>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_by: Option<String>,
     #[serde(flatten)]
     details: RegisterPartner,
 }
@@ -146,11 +170,22 @@ impl Partner {
             created_by: scope.actor,
             revision: 1,
             schema_version: 1,
+            addresses: None,
+            updated_by: None,
             details,
         })
     }
 
     fn view(self) -> PartnerView {
+        let addresses = self
+            .details
+            .profile
+            .as_ref()
+            .map(|profile| Addresses {
+                billing: profile.address.clone(),
+                delivery: profile.delivery_address.clone(),
+            })
+            .or(self.addresses);
         PartnerView {
             id: self.id,
             tenant_id: self.tenant_id,
@@ -158,6 +193,8 @@ impl Partner {
             created_by: self.created_by,
             schema_version: self.schema_version,
             revision: self.revision,
+            addresses,
+            updated_by: self.updated_by,
             details: self.details,
         }
     }
@@ -223,13 +260,7 @@ pub(crate) async fn list(
         "organization_id": scope.organization.to_string(),
     };
     if let Some(role) = query.role {
-        filter.insert(
-            "roles",
-            match role {
-                Role::Customer => "customer",
-                Role::Supplier => "supplier",
-            },
-        );
+        filter.insert("roles", role.as_str());
     }
     if let Some(after) = query.after {
         if after.is_empty()
@@ -276,7 +307,7 @@ pub(crate) async fn supplier_exists(
     session: &mut ClientSession,
 ) -> mongodb::error::Result<bool> {
     let mut filter = Store::scoped_id(scope, id);
-    filter.insert("roles", "supplier");
+    filter.insert("roles", Role::Supplier.as_str());
     Ok(collection(store.database())
         .find_one(filter)
         .session(session)
@@ -339,15 +370,146 @@ pub(crate) async fn find(
         return problem(StatusCode::BAD_REQUEST, "Invalid partner ID");
     };
     match collection(store.database())
-        .find_one(doc! {
-            "_id": id.to_string(),
-            "tenant_id": scope.tenant.to_string(),
-            "organization_id": scope.organization.to_string(),
-        })
+        .find_one(Store::scoped_id(scope, id))
         .await
     {
         Ok(Some(partner)) => Json(partner.view()).into_response(),
         Ok(None) => problem(StatusCode::NOT_FOUND, "Partner not found"),
         Err(error) => unavailable("find_partner", error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetAddresses {
+    expected_revision: u32,
+    addresses: Addresses,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AssignRole {
+    expected_revision: u32,
+    role: Role,
+}
+
+enum Change {
+    Addresses(Addresses),
+    Role(Role),
+}
+
+pub(crate) async fn set_addresses(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+    body: Result<Json<SetAddresses>, JsonRejection>,
+) -> Response {
+    let Json(command) = match body {
+        Ok(body) => body,
+        Err(rejection) => return problem(rejection.status(), "Invalid JSON request"),
+    };
+    if !command.addresses.billing.is_valid() || !command.addresses.delivery.is_valid() {
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, "Invalid partner address");
+    }
+    change_partner(
+        &store,
+        scope,
+        &id,
+        command.expected_revision,
+        Change::Addresses(command.addresses),
+    )
+    .await
+}
+
+pub(crate) async fn assign_role(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+    body: Result<Json<AssignRole>, JsonRejection>,
+) -> Response {
+    let Json(command) = match body {
+        Ok(body) => body,
+        Err(rejection) => return problem(rejection.status(), "Invalid JSON request"),
+    };
+    change_partner(
+        &store,
+        scope,
+        &id,
+        command.expected_revision,
+        Change::Role(command.role),
+    )
+    .await
+}
+
+impl Change {
+    fn update(self, current: &Partner, actor: Uuid) -> Result<Document, bson::ser::Error> {
+        let mut fields = doc! { "updated_by": actor.to_string() };
+        let mut update = doc! { "$inc": { "revision": 1 } };
+        match self {
+            Self::Addresses(addresses) if current.details.profile.is_some() => {
+                // Keep one source of truth for legacy profiles and their v1 consumers.
+                fields.insert("profile.address", bson::to_document(&addresses.billing)?);
+                fields.insert(
+                    "profile.delivery_address",
+                    bson::to_document(&addresses.delivery)?,
+                );
+            }
+            Self::Addresses(addresses) => {
+                fields.insert("addresses", bson::to_document(&addresses)?);
+            }
+            Self::Role(role) => {
+                update.insert("$addToSet", doc! { "roles": role.as_str() });
+            }
+        }
+        update.insert("$set", fields);
+        Ok(update)
+    }
+}
+
+async fn change_partner(
+    store: &Store,
+    scope: Scope,
+    id: &str,
+    expected_revision: u32,
+    change: Change,
+) -> Response {
+    let Ok(id) = Uuid::parse_str(id) else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid partner ID");
+    };
+    if expected_revision == 0 || expected_revision == u32::MAX {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid expected revision",
+        );
+    }
+    let target = collection(store.database());
+    let mut filter = Store::scoped_id(scope, id);
+    let current = match target.find_one(filter.clone()).await {
+        Ok(Some(partner)) => partner,
+        Ok(None) => return problem(StatusCode::NOT_FOUND, "Partner not found"),
+        Err(error) => return unavailable("read_partner_for_change", error),
+    };
+    if current.revision != expected_revision {
+        return problem(StatusCode::CONFLICT, "Partner revision no longer matches");
+    }
+    if let Change::Role(role) = &change
+        && current.details.roles.contains(role)
+    {
+        return problem(StatusCode::CONFLICT, "Partner role already assigned");
+    }
+    let update = match change.update(&current, scope.actor) {
+        Ok(update) => update,
+        Err(_) => {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot encode partner change",
+            );
+        }
+    };
+    filter.insert("revision", i64::from(expected_revision));
+    match target.update_one(filter, update).await {
+        Ok(result) if result.matched_count == 1 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => problem(StatusCode::CONFLICT, "Partner revision no longer matches"),
+        Err(error) => unavailable("change_partner", error),
     }
 }

@@ -1,13 +1,12 @@
 import json
-import os
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
-from identity_fixture import token
-from smoke import mongo_eval, request, wait_until_ready
+from identity_fixture import ACTOR, ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, PARTNER_STEWARD, TENANT, token
+from smoke import DEFAULT_BEARER, request, wait_until_ready
 
 
 def main():
-    compose = [os.environ["COMPOSE_BIN"]] if "COMPOSE_BIN" in os.environ else ["docker", "compose"]
     wait_until_ready()
     path = "/v1/partners:register"
     partner = {"code": f"BP-{uuid4().hex[:16].upper()}",
@@ -37,15 +36,79 @@ def main():
     assert register({**partner, "code": f"BP-{uuid4().hex[:16].upper()}",
                      "roles": ["supplier"]})[0] == 201
 
-    for field in ("tenant_id", "organization_id"):
-        other_id = str(uuid4())
-        fixture = {**created, "_id": other_id, field: str(uuid4())}
-        del fixture["id"]
-        try:
-            assert mongo_eval(compose, f"print(db.partners.insertOne({json.dumps(fixture)}).acknowledged)")
-            assert request(f"/v1/partners/{other_id}")[0] == 404
-        finally:
-            mongo_eval(compose, f"print(db.partners.deleteOne({{_id: {json.dumps(other_id)}}}).deletedCount)")
+    billing = {"street": "Market Street 1", "postal_code": "01067", "city": "Dresden", "country": "DE"}
+    delivery = {**billing, "street": "Industrial Road 2"}
+    addresses = {"billing": billing, "delivery": delivery}
+    profile = {"contact": "Dispatch", "address": billing, "delivery_address": billing,
+               "payment_days": 30, "currency": "EUR", "language": "de"}
+
+    def command(location, action, revision=1, *, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION), **fields):
+        body = {"expected_revision": revision, **fields}
+        return request(f"{location}/{action}", json.dumps(body).encode(), bearer=bearer, scope=scope)
+
+    # Existing v1 profiles remain readable, with both views tracking the same address.
+    code = f"BP-{uuid4().hex[:16].upper()}"
+    status, headers, legacy = register({**partner, "code": code, "roles": ["customer"], "profile": profile})
+    assert status == 201 and legacy["profile"] == profile
+    legacy_location = headers["Location"]
+    assert command(legacy_location, "assign-role", role="supplier", bearer=reader)[0] == 403
+    assert command(legacy_location, "set-addresses", addresses=addresses, bearer=reader)[0] == 403
+    assert command(legacy_location, "assign-role", role="other")[0] == 422
+    assert command(legacy_location, "assign-role", role="supplier", tenant_id=str(uuid4()))[0] == 422
+    assert command(legacy_location, "set-addresses", revision=0, addresses=addresses)[0] == 422
+    invalid = {**addresses, "delivery": {**delivery, "country": "de"}}
+    assert command(legacy_location, "set-addresses", addresses=invalid)[0] == 422
+    assert command(legacy_location, "assign-role", role="customer")[0] == 409
+    assert request(legacy_location)[2] == legacy
+
+    # Two authorized writers racing on revision 1 cannot both commit.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: command(legacy_location, "assign-role", role="supplier"), range(2)))
+    assert sorted(result[0] for result in results) == [204, 409]
+    assert next(result[2] for result in results if result[0] == 204) is None
+    assigned = request(legacy_location)[2]
+    assert assigned == {**legacy, "roles": ["customer", "supplier"], "revision": 2, "updated_by": ACTOR}
+    assert command(legacy_location, "set-addresses", addresses=addresses)[0] == 409
+    assert request(legacy_location)[2] == assigned
+    status, _, body = command(legacy_location, "set-addresses", revision=2, addresses=addresses)
+    assert status == 204 and body is None
+    changed = request(legacy_location)[2]
+    assert changed == {**assigned, "revision": 3, "addresses": addresses,
+                       "profile": {**profile, "delivery_address": delivery}}
+
+    # A partner without a contact profile can also have addresses.
+    steward = token(subject="synthetic-partner-steward")
+    status, _, body = command(location, "set-addresses", addresses=addresses, bearer=steward)
+    assert status == 204 and body is None
+    assert request(location, bearer=steward)[0] == 403
+    updated = request(location)[2]
+    assert updated == {**created, "revision": 2, "addresses": addresses, "updated_by": PARTNER_STEWARD}
+
+    foreign_steward = token(subject="synthetic-foreign-master-data-steward")
+    missing_location = f"/v1/partners/{uuid4()}"
+    missing_status, _, missing = command(missing_location, "assign-role", role="supplier")
+    assert missing_status == 404
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
+        context = {"scope": scope, "bearer": foreign_steward}
+        status, headers, foreign = register(partner, **context)
+        assert status == 201 and foreign["id"] != created["id"]
+        foreign_location = headers["Location"]
+        assert request(foreign_location, **context)[2] == foreign
+        assert request(foreign_location)[0] == request(location, **context)[0] == 404
+        assert command(location, "set-addresses", revision=2, addresses=addresses, **context)[0] == 404
+        denied_status, _, denied = command(foreign_location, "assign-role", role="supplier")
+        assert denied_status == 404 and denied == missing
+        page = request(f"/v1/partners?role=customer&after={partner['code'][:-1]}", **context)[2]
+        assert foreign in page["items"] and updated not in page["items"]
+        if scope == (TENANT, OTHER_ORGANIZATION):
+            registrar = token(subject="synthetic-foreign-supplier-writer")
+            assert request(foreign_location, bearer=registrar, scope=scope)[0] == 200
+            assert command(foreign_location, "assign-role", role="supplier", bearer=registrar, scope=scope)[0] == 403
+            assert command(foreign_location, "set-addresses", addresses=addresses,
+                           bearer=registrar, scope=scope)[0] == 403
+    assert request(location)[2] == updated
+    supplier_page = request(f"/v1/partners?role=supplier&after={code[:-1]}")[2]
+    assert changed in supplier_page["items"]
     print("Master Data business partner and scope checks passed")
 
 

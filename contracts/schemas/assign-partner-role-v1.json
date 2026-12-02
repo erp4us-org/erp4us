@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Assign partner role command v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["expected_revision", "role"],
+  "properties": {
+    "expected_revision": { "type": "integer", "minimum": 1, "maximum": 4294967294 },
+    "role": { "$ref": "register-partner-v1.json#/properties/roles/items" }
+  }
+}
