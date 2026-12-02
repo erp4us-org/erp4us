@@ -14,7 +14,9 @@ An entity links its representation schema and translation key, and maps names of
 
 Breaking payload or behavioral changes introduce a new major contract; compatible response additions must be optional for readers, and servers must not add mandatory request inputs to an existing version. Validate shipped fixtures and references in CI. The draft itself can change before the protocol is stabilized; keep producer and consumer examples in sync.
 
-For INT-002, the [Article v1 reader fixture](../../tests/contracts/fixtures/article-reader-v1.json) freezes example data and required HTTP operations from its recorded source commit. The [contract check](../../tests/contracts/check.py) verifies the historic request and response still validate, and that both operations and their guaranteed response fields remain. This is a regression check for the Article draft, not a full schema-diff tool or a stability promise. Do not update the historical fixture to pass an incompatible change: a breaking Article v1-to-v2 migration must name both versions and document how clients move to the new major contract.
+For [INT-002](../requirements/catalog/INT.yaml), the [Article v1 reader fixture](../../tests/contracts/fixtures/article-reader-v1.json) freezes example data and required HTTP operations from its recorded source commit. Run `./scripts/quality/check.sh --contracts` to verify that the historic request and response still validate. The [contract check](../../tests/contracts/check.py) also exercises candidate changes: adding an optional response field passes, while removing the `getArticle` operation or dropping the response's `name` guarantee fails. This fixture covers the Article HTTP draft; it does not establish general schema compatibility or a stability promise.
+
+Keep the historical fixture intact when planning a breaking change. For example, a migration that removes a guaranteed Article v1 response field must name Article v1 as the source and Article v2 as the target and document how clients move to Article v2.
 
 ## Messaging transport
 
