@@ -3,6 +3,8 @@ import { expect, test, type Page } from '@playwright/test';
 
 const administration = 'Administration';
 const runtimeName = 'Runtime inventory (preview)';
+// The panel polls every 6 s and a failed first fetch only retries on the next tick.
+const pollTimeout = 20_000;
 const logsName = 'Diagnostic logs (preview)';
 
 async function signIn(page: Page, subject: string) {
@@ -50,7 +52,7 @@ test.describe('live local diagnostics observer', () => {
     ).toBeVisible();
     await expect(
       page.getByRole('row', { name: /Manufacturing Ready/ }),
-    ).toBeVisible();
+    ).toBeVisible({ timeout: pollTimeout });
     await expect(page.getByRole('region', { name: runtimeName })).toHaveCount(
       0,
     );
