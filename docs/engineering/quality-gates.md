@@ -35,11 +35,10 @@ On schedule and manual dispatch, CI additionally runs `cargo-llvm-cov` 0.9.2 wit
 
 ```sh
 rustup component add llvm-tools-preview
-cargo llvm-cov --workspace --locked --lcov --output-path target/workspace.lcov
-cargo llvm-cov report --workspace --summary-only
+sh scripts/quality/owner-coverage.sh target/owner-coverage
 ```
 
-Compare coverage for affected files against the same instrumentation on the reviewed main revision. This is a test-runner measurement, not HTTP, broker or browser coverage. Explain reductions in critical exercised paths and replace lost evidence before merge; do not optimize for a global number.
+See the [owner-path coverage runbook](../development/owner-coverage.md) for the affected-path policy, package reports, live suites and assertion guard. Compare affected files with the same instrumentation on the reviewed main revision. Explain reductions in critical exercised paths and replace lost evidence before merge.
 
 ## CI adoption and review-only checks
 
