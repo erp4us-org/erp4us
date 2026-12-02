@@ -100,12 +100,14 @@
   issues:
   - 18
   - 60
-  prs: []
+  prs:
+  - 186
   contracts:
   - contracts/openapi/master-data-v1.yaml
   tests:
   - tests/integration/article_baseline.py
   evidence:
+  - https://github.com/erp4us-org/erp4us/actions/runs/46963735457/job/143758855906
   - https://github.com/erp4us-org/erp4us/issues/60#issuecomment-7354917214
   questions:
   - What SLO follows from the first measurements?

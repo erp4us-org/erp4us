@@ -54,8 +54,47 @@ consuming them.
 
 ## Demonstrated evidence
 
+[Hosted Compose run](https://github.com/erp4us-org/erp4us/actions/runs/46963735457/job/143758855906)
+measured PR #186's merge tree `e8c8e8b18dbc04b920730970d5f594ff666d1ddf`.
+The Ubuntu 24.04 runner image was `20261122.23.1`, Linux `7.0.0-1020-azure`
+on x86-64, AMD EPYC 9V74, with four logical CPUs available and 15.61 GiB
+of visible RAM. It used Docker Engine 28.5.2 and Compose 2.38.2.
+
+The four stacks used the same Master Data OCI manifest
+`sha256:4d948efe2d31f2d89dd774b08a282cd8370dccd9581f19e7ad3c7f9c2d947015`
+and MongoDB 8.0.38 image
+`sha256:479e85ced54ffb8a40dade1dcde2da2a9ae858515b9415e9cc54bfb8f0575d01`.
+Both trials matched on request counts and failures: **800/800 timed requests
+succeeded**. Each stack ended with 200 Articles and 200 outbox entries, and all
+four untimed read-only registration probes returned 403.
+
+| Trial | Concurrency | Operation | p50 ms | p95 ms | Failed / attempted | Master Data CPU ms / sampled peak MiB | MongoDB CPU ms / sampled peak MiB |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 1 | 1 | Read | 0.679 | 0.730 | 0 / 100 | 34.304 / 2.99 | 18.658 / 214.74 |
+| 1 | 1 | Register | 1.957 | 2.187 | 0 / 100 | 56.400 / 3.20 | 59.692 / 215.24 |
+| 1 | 8 | Read | 2.912 | 5.424 | 0 / 100 | 34.115 / 3.76 | 26.213 / 211.99 |
+| 1 | 8 | Register | 4.543 | 7.482 | 0 / 100 | 51.786 / 3.73 | 66.189 / 212.22 |
+| 2 | 1 | Read | 0.693 | 0.787 | 0 / 100 | 34.965 / 3.03 | 18.718 / 210.99 |
+| 2 | 1 | Register | 1.948 | 2.321 | 0 / 100 | 58.225 / 3.02 | 59.365 / 211.49 |
+| 2 | 8 | Read | 3.014 | 5.498 | 0 / 100 | 34.907 / 3.77 | 25.611 / 215.30 |
+| 2 | 8 | Register | 4.265 | 6.668 | 0 / 100 | 53.520 / 3.98 | 67.525 / 216.04 |
+
+Container lifetime memory peaks through the timed workload, including startup
+and seeding (MiB):
+
+| Trial | Concurrency | Master Data | MongoDB |
+|---:|---:|---:|---:|
+| 1 | 1 | 4.50 | 383.30 |
+| 1 | 8 | 4.61 | 431.12 |
+| 2 | 1 | 4.28 | 378.44 |
+| 2 | 8 | 4.77 | 382.87 |
+
+The concurrency-8 registration p95 varied from 6.668 to 7.482 ms on
+the unchanged build. These short samples do not establish a production SLO;
+that needs repeated sustained measurements on representative hardware and
+datasets, with an error budget.
+
 [Two native-process trials](https://github.com/erp4us-org/erp4us/issues/60#issuecomment-7354917214)
 completed with 800 successful timed requests and zero failures. Their process
 CPU and RSS measurements use a different resource accounting boundary from
-Compose. The Compose evidence must come from an actual hosted or local Docker
-run. The first 100-request samples do not establish a production SLO.
+Compose and are supplementary evidence.
