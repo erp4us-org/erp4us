@@ -1272,8 +1272,12 @@
         60
       ],
       "prs": [],
-      "tests": [],
-      "evidence": []
+      "tests": [
+        "tests/integration/article_baseline.py"
+      ],
+      "evidence": [
+        "https://github.com/erp4us-org/erp4us/issues/60#issuecomment-7354917214"
+      ]
     },
     {
       "id": "PLT-004",

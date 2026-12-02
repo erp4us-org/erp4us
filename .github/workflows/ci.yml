@@ -14,6 +14,10 @@ on:
         type: choice
         options: [v1, benchmark-v1]
         default: v1
+      article_baseline:
+        description: Measure the synthetic Article baseline on this hosted runner
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,6 +38,7 @@ jobs:
       rust: ${{ steps.diff.outputs.rust }}
       audit: ${{ steps.diff.outputs.audit }}
       compose: ${{ steps.diff.outputs.compose }}
+      article_baseline: ${{ steps.diff.outputs.article_baseline }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -46,6 +51,10 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           python3 scripts/quality/check-ui-format.py --base "$BASE_SHA"
           git diff --no-renames --name-only -z "$BASE_SHA" HEAD | python3 scripts/ci-impact.py >> "$GITHUB_OUTPUT"
+          benchmark_diff=$(git diff --name-only "$BASE_SHA" HEAD -- tests/integration/article_baseline.py)
+          if [[ -n "$benchmark_diff" ]]; then
+            echo 'article_baseline=true' >> "$GITHUB_OUTPUT"
+          fi
   infra:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -210,6 +219,24 @@ jobs:
           arch: amd64
           cache-from: type=gha,scope=master-data-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope=master-data-{0}', env.CACHE_NAMESPACE) || '' }}
+      - name: Measure the synthetic Article baseline
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.article_baseline) ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+          needs.impact.outputs.article_baseline == 'true')
+        id: article-baseline
+        run: |
+          python3 tests/integration/article_baseline.py --prebuilt-image erp4us-ci-master-data:latest \
+            --manifest-digest-file "$RUNNER_TEMP/master-data-evidence/image-digest.txt" \
+            > "$RUNNER_TEMP/article-baseline.json"
+      - name: Preserve the redacted Article baseline
+        if: ${{ !cancelled() && steps.article-baseline.outcome != 'skipped' && steps.article-baseline.outcome != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: article-baseline
+          path: ${{ runner.temp }}/article-baseline.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Build Article Delivery release image
         uses: ./.github/actions/runtime-image
         with:
