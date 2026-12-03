@@ -26,15 +26,22 @@ def main():
     status, _, partners = request("/v1/partners?role=customer&after=BZ")
     assert status == 200
     atlas = next(partner for partner in partners["items"] if partner["code"] == "CUS-ATLAS")
-    status, _, suppliers = request("/v1/partners?role=supplier")
-    assert status == 200 and suppliers["items"]
+    status, _, suppliers = request("/v1/partners?role=supplier&after=SUP-")
+    assert status == 200
+    # Earlier partner tests create randomly ordered dual-role partners with valid profiles.
+    # Use a known supplier-only seed, never the first arbitrary supplier in the directory.
+    supplier = next((partner for partner in suppliers["items"]
+                     if partner["code"] == "SUP-ALUFORM"), None)
+    assert supplier is not None, "Missing seeded supplier SUP-ALUFORM"
+    assert supplier["roles"] == ["supplier"] and supplier["profile"]["currency"] == "EUR"
     draft = {"id": str(uuid4()), "customer_id": atlas["id"],
              "sku": "NM-1000", "product_revision": "A", "pieces": "10"}
     for change in ({"unit_price": "1.00"}, {"status": "confirmed"}):
         assert post({**draft, **change})[0] == 400
     for change in ({"pieces": "10.0"}, {"product_revision": "MISSING"},
-                   {"customer_id": str(uuid4())}, {"customer_id": suppliers["items"][0]["id"]}):
-        assert post({**draft, **change})[0] == 422
+                   {"customer_id": str(uuid4())}, {"customer_id": supplier["id"]}):
+        status, _, _ = post({**draft, **change})
+        assert status == 422, f"Invalid Sales draft field {next(iter(change))}: expected 422, got {status}"
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         outcomes = list(pool.map(post, [draft, draft]))
