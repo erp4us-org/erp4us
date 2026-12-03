@@ -4,6 +4,11 @@ on:
     paths:
       - infrastructure/builders/java/**
       - .github/workflows/java-builder.yml
+  push:
+    branches: [main]
+    paths:
+      - infrastructure/builders/java/**
+      - .github/workflows/java-builder.yml
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,7 +29,7 @@ jobs:
       - name: Scan exact builder
         run: sh scripts/scan-preview-identity.sh erp4us-java-builder:check "$RUNNER_TEMP/builder-scan"
   publish:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -37,8 +42,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
-      - name: Build candidate
-        run: docker buildx build --load --platform linux/amd64 -t "ghcr.io/erp4us-org/erp4us-builder-java:source-$GITHUB_SHA" infrastructure/builders/java
+      - name: Build candidate with trusted main cache
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: infrastructure/builders/java
+          platforms: linux/amd64
+          tags: ghcr.io/erp4us-org/erp4us-builder-java:source-${{ github.sha }}
+          load: true
+          cache-from: type=gha,scope=java-builder-main-v1
+          cache-to: type=gha,mode=max,scope=java-builder-main-v1
       - name: Verify and scan exact candidate
         run: |
           image="ghcr.io/erp4us-org/erp4us-builder-java:source-$GITHUB_SHA"
