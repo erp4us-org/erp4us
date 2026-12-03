@@ -11,7 +11,7 @@ axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
 mongodb = "=3.10.2"
-serde = { version = "=1.0.228", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive"] }
 serde_json.workspace = true
 time = { version = "=0.3.55", features = ["serde-well-known"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"] }
