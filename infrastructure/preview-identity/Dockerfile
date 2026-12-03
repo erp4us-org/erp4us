@@ -1,6 +1,9 @@
 # Temporary loopback-only source build. Return to a qualified upstream digest
 # when Keycloak ships the fix tracked in erp4us #121.
-FROM registry.access.redhat.com/ubi9/ubi@sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd AS source
+# The registry lane passes the reviewed digest explicitly. The default retains
+# the independent source toolchain for local development and other architectures.
+ARG IDENTITY_BUILDER=source-toolchain
+FROM registry.access.redhat.com/ubi9/ubi@sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd AS source-toolchain
 SHELL ["/bin/bash", "-e", "-u", "-o", "pipefail", "-c"]
 RUN dnf install -y git-core tar gzip unzip findutils \
     && dnf clean all
@@ -30,6 +33,8 @@ ENV JAVA_HOME=/opt/build-jdk \
     MAVEN_OPTS="-Xmx1150m -XX:ActiveProcessorCount=2 -Djava.awt.headless=true" \
     NODE_OPTIONS=--max-old-space-size=1096
 
+FROM ${IDENTITY_BUILDER} AS source
+SHELL ["/bin/bash", "-e", "-u", "-o", "pipefail", "-c"]
 WORKDIR /src
 RUN git init --quiet \
     && git fetch --depth=1 https://github.com/keycloak/keycloak.git refs/tags/26.8.2 \
