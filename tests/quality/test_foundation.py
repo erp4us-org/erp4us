@@ -120,7 +120,7 @@ class RatchetTests(unittest.TestCase):
 class CiResultTests(unittest.TestCase):
     def test_allowed_skips_and_blocking_outcomes(self):
         result = {name: {"result": "success"} for name in (
-            "impact", "rust", "infra", "compose", "compose-oidc", "audit", "contracts", "coverage", "service-images",
+            "impact", "rust", "infra", "compose", "compose-oidc", "compose-images", "audit", "contracts", "coverage", "service-images",
         )}
         result["impact"]["outputs"] = {"rust": "false", "audit": "false", "compose": "true"}
         for group in ("rust", "audit", "coverage", "service-images"):
@@ -134,7 +134,7 @@ class CiResultTests(unittest.TestCase):
 
     def test_oidc_follows_compose_selection_and_blocks_on_unexpected_result(self):
         result = {name: {"result": "success"} for name in (
-            "impact", "rust", "infra", "compose", "compose-oidc", "audit", "contracts", "coverage", "service-images",
+            "impact", "rust", "infra", "compose", "compose-oidc", "compose-images", "audit", "contracts", "coverage", "service-images",
         )}
         result["coverage"]["result"] = "skipped"
         result["impact"]["outputs"] = {"compose": "true"}
@@ -143,7 +143,7 @@ class CiResultTests(unittest.TestCase):
             result["compose-oidc"]["result"] = state
             self.assertIn(f"compose-oidc: expected success, got {state}", ci["check"]("pull_request", result))
         result["impact"]["outputs"]["compose"] = "false"
-        result["compose"]["result"] = result["compose-oidc"]["result"] = "skipped"
+        result["compose-images"]["result"] = result["compose"]["result"] = result["compose-oidc"]["result"] = "skipped"
         self.assertEqual(ci["check"]("pull_request", result), [])
         result["compose-oidc"]["result"] = "success"
         self.assertIn("compose-oidc: expected skipped, got success", ci["check"]("pull_request", result))
@@ -151,9 +151,20 @@ class CiResultTests(unittest.TestCase):
         result["compose-oidc"]["result"] = "skipped"
         self.assertIn("compose-oidc: expected success, got skipped", ci["check"]("pull_request", result))
 
+    def test_compose_image_matrix_cannot_be_skipped_or_fail_when_required(self):
+        result = {name: {"result": "success"} for name in (
+            "impact", "rust", "infra", "compose", "compose-oidc", "compose-images", "audit", "contracts", "coverage", "service-images",
+        )}
+        result["coverage"]["result"] = "skipped"
+        result["impact"]["outputs"] = {"compose": "true"}
+        self.assertEqual(ci["check"]("pull_request", result), [])
+        for state in ("failure", "cancelled", "skipped"):
+            result["compose-images"]["result"] = state
+            self.assertIn(f"compose-images: expected success, got {state}", ci["check"]("pull_request", result))
+
     def test_main_runs_full_checks_and_schedule_needs_coverage(self):
         result = {name: {"result": "success"} for name in (
-            "impact", "rust", "infra", "compose", "compose-oidc", "audit", "contracts", "coverage", "service-images",
+            "impact", "rust", "infra", "compose", "compose-oidc", "compose-images", "audit", "contracts", "coverage", "service-images",
         )}
         result["impact"]["result"] = result["coverage"]["result"] = "skipped"
         self.assertEqual(ci["check"]("push", result), [])
