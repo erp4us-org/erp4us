@@ -1,5 +1,9 @@
 name: Publish preview identity candidate
 on:
+  pull_request:
+    paths:
+      - infrastructure/preview-identity/**
+      - .github/workflows/publish-preview-identity.yml
   push:
     branches: [main]
     paths:
@@ -9,8 +13,54 @@ on:
 permissions:
   contents: read
 jobs:
+  verify-registry-builder:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Authenticate read access to the pinned builder
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify builder digest and producer identity
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILDER_IMAGE: ghcr.io/erp4us-org/erp4us-builder-java@sha256:3136b51f2ac5a04861df7bab5b66f74e96ede4481bc082065fa18cec9a765d36
+          BUILDER_SOURCE: 003d1d1d865b5f655993987dcbd449b3d074a3c3
+        run: |
+          set -euo pipefail
+          gh version
+          gh attestation verify "oci://$BUILDER_IMAGE" --repo erp4us-org/erp4us \
+            --signer-workflow erp4us-org/erp4us/.github/workflows/java-builder.yml \
+            --source-ref refs/heads/main --source-digest "$BUILDER_SOURCE" \
+            --cert-oidc-issuer https://token.actions.githubusercontent.com \
+            --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners
+          docker pull --platform linux/amd64 "$BUILDER_IMAGE"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$BUILDER_IMAGE")" = linux/amd64
+      - name: Build pinned preview identity
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: infrastructure/preview-identity
+          platforms: linux/amd64
+          build-args: |
+            IDENTITY_BUILDER=ghcr.io/erp4us-org/erp4us-builder-java@sha256:3136b51f2ac5a04861df7bab5b66f74e96ede4481bc082065fa18cec9a765d36
+          tags: ghcr.io/erp4us-org/preview-keycloak:source-${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/erp4us-org/erp4us
+          load: true
+          cache-from: type=gha,scope=preview-identity-publish-v1
+      - name: Scan exact candidate before publishing
+        run: sh scripts/scan-preview-identity.sh "ghcr.io/erp4us-org/preview-keycloak:source-$GITHUB_SHA" "$RUNNER_TEMP/identity-scan"
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
