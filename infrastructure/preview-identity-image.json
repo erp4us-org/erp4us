@@ -1,0 +1,14 @@
+{
+  "image": "ghcr.io/erp4us-org/preview-keycloak@sha256:6516ee25d7eb95cc6eaf222eace815333314d8f52ddae74fcbcaf7d6d1cd9520",
+  "source": "014ce2eae7cfba52aae415027e45597f6591be14",
+  "files": [
+    {
+      "path": "infrastructure/preview-identity/Dockerfile",
+      "sha": "923ebe35d32c24f675cd925786d00b49889d27e7"
+    },
+    {
+      "path": "infrastructure/preview-identity/guava-dependency.patch",
+      "sha": "52be5c9df72ea4c90a1f11f6c0bed6f682dea6a1"
+    }
+  ]
+}
