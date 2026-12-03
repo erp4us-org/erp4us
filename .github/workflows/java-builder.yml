@@ -1,0 +1,68 @@
+name: Java Maven builder candidate
+on:
+  pull_request:
+    paths:
+      - infrastructure/builders/java/**
+      - .github/workflows/java-builder.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Build and verify exact tools
+        run: |
+          docker buildx build --load --platform linux/amd64 -t erp4us-java-builder:check infrastructure/builders/java
+          docker run --rm --network none erp4us-java-builder:check java -version
+          docker run --rm --network none erp4us-java-builder:check mvn --version
+      - name: Scan exact builder
+        run: sh scripts/scan-preview-identity.sh erp4us-java-builder:check "$RUNNER_TEMP/builder-scan"
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Build candidate
+        run: docker buildx build --load --platform linux/amd64 -t "ghcr.io/erp4us-org/erp4us-builder-java:source-$GITHUB_SHA" infrastructure/builders/java
+      - name: Verify and scan exact candidate
+        run: |
+          image="ghcr.io/erp4us-org/erp4us-builder-java:source-$GITHUB_SHA"
+          docker run --rm --network none "$image" java -version
+          docker run --rm --network none "$image" mvn --version
+          sh scripts/scan-preview-identity.sh "$image" "$RUNNER_TEMP/builder-scan"
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push and record digest
+        id: publish
+        run: |
+          set -euo pipefail
+          image="ghcr.io/erp4us-org/erp4us-builder-java:source-$GITHUB_SHA"
+          docker push "$image"
+          ref=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" | grep -E '^ghcr\.io/erp4us-org/erp4us-builder-java@sha256:[0-9a-f]{64}$')
+          printf 'digest=%s\n' "${ref##*@}" >> "$GITHUB_OUTPUT"
+          printf 'Builder: %s\nSource: %s\n' "$ref" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ghcr.io/erp4us-org/erp4us-builder-java
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
