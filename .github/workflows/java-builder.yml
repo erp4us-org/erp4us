@@ -20,8 +20,7 @@ jobs:
       - name: Build and verify exact tools
         run: |
           docker buildx build --load --platform linux/amd64 -t erp4us-java-builder:check infrastructure/builders/java
-          docker run --rm --network none erp4us-java-builder:check java -version
-          docker run --rm --network none erp4us-java-builder:check mvn --version
+          sh infrastructure/builders/java/smoke.sh erp4us-java-builder:check
       - name: Scan exact builder
         run: sh scripts/scan-preview-identity.sh erp4us-java-builder:check "$RUNNER_TEMP/builder-scan"
   publish:
@@ -43,8 +42,7 @@ jobs:
       - name: Verify and scan exact candidate
         run: |
           image="ghcr.io/erp4us-org/erp4us-builder-java:source-$GITHUB_SHA"
-          docker run --rm --network none "$image" java -version
-          docker run --rm --network none "$image" mvn --version
+          sh infrastructure/builders/java/smoke.sh "$image"
           sh scripts/scan-preview-identity.sh "$image" "$RUNNER_TEMP/builder-scan"
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
