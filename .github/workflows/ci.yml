@@ -462,7 +462,10 @@ jobs:
           tags: erp4us-ci-inventory-receiving-proof:latest
           build-args: ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=1
           load: true
-          cache-from: type=gha,scope=inventory-${{ env.CACHE_NAMESPACE }}
+          cache-from: |
+            type=gha,scope=inventory-receiving-proof-${{ env.CACHE_NAMESPACE }}
+            type=gha,scope=inventory-${{ env.CACHE_NAMESPACE }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && format('type=gha,mode=max,ignore-error=true,scope=inventory-receiving-proof-{0}', env.CACHE_NAMESPACE) || '' }}
       - name: Build Procurement release image
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
@@ -473,7 +476,13 @@ jobs:
           cache-from: type=gha,scope=procurement-${{ env.CACHE_NAMESPACE }}
           cache-to: ''
       - name: Build the loopback identity image from pinned source
-        run: docker compose -f compose.yaml -f compose.preview-identity.yaml build preview-identity
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: infrastructure/preview-identity
+          tags: erp4us-preview-keycloak:26.8.2-guava33.8.0
+          load: true
+          cache-from: type=gha,scope=preview-identity-${{ env.CACHE_NAMESPACE }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && format('type=gha,mode=max,ignore-error=true,scope=preview-identity-{0}', env.CACHE_NAMESPACE) || '' }}
       - name: Install Chromium for real OIDC tests
         working-directory: ui
         run: npx playwright install --with-deps chromium

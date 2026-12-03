@@ -123,7 +123,7 @@ def configure_outbox_validator(compose, validator):
         raise RuntimeError("Could not configure the outbox validator")
 
 
-def verify_units(compose):
+def verify_units():
     path = "/v1/units:register"
     payload = json.dumps({"code": f"EA-{uuid4().hex[:12].upper()}"}).encode()
     assert request(path, payload, bearer=None)[0] == 401
@@ -140,16 +140,13 @@ def verify_units(compose):
     assert request(location, bearer=reader)[0] == 403
     assert request(location)[2] == unit
     assert request(path, payload)[0] == 409
-    # Fixture rows exercise both database scope filters.
-    for scope_field in ("tenant_id", "organization_id"):
-        other_id = str(uuid4())
-        fixture = {**unit, "_id": other_id, scope_field: str(uuid4())}
-        del fixture["id"]
-        try:
-            assert mongo_eval(compose, f"print(db.units.insertOne({json.dumps(fixture)}).acknowledged)")
-            assert request(f"/v1/units/{other_id}")[0] == 404
-        finally:
-            mongo_eval(compose, f"print(db.units.deleteOne({{_id: {json.dumps(other_id)}}}).deletedCount)")
+    steward = token(subject="synthetic-foreign-master-data-steward")
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
+        status, headers, foreign = request(path, payload, bearer=steward, scope=scope)
+        assert status == 201 and foreign["code"] == unit["code"] and foreign["id"] != unit["id"]
+        assert request(headers["Location"], bearer=steward, scope=scope)[2] == foreign
+        assert request(headers["Location"])[0] == 404
+        assert request(location, bearer=steward, scope=scope)[0] == 404
     print("Master Data unit registration and scope checks passed")
 
 
@@ -353,7 +350,7 @@ def main():
     if "--outbox" in sys.argv:
         verify_outbox(compose, body, traceparent)
     if "--units" in sys.argv:
-        verify_units(compose)
+        verify_units()
     if "--restore" in sys.argv:
         verify_restore(compose, path, body, payload)
     verify_rename(path, body, writer, reader)
