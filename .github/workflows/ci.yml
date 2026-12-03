@@ -49,9 +49,15 @@ jobs:
   infra:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      compose-matrix: ${{ steps.catalog.outputs.compose }}
+      arm-matrix: ${{ steps.catalog.outputs.arm }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: Validate service catalog and generate matrices
+        id: catalog
+        run: python3 scripts/quality/service-catalog.py >> "$GITHUB_OUTPUT"
       - name: Validate workflows, shell and Compose
         run: |
           sh scripts/quality/install-tool.sh actionlint "$RUNNER_TEMP/quality-tools"
@@ -160,8 +166,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   compose-images:
-    needs: impact
-    if: ${{ !cancelled() && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
+    needs: [impact, infra]
+    if: ${{ !cancelled() && needs.infra.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
     name: compose-images (${{ matrix.service }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -170,15 +176,7 @@ jobs:
       SERVICE: ${{ matrix.service }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { service: master-data, evidence: true }
-          - { service: article-delivery, evidence: true }
-          - { service: manufacturing, evidence: false }
-          - { service: diagnostics, evidence: false }
-          - { service: sales, evidence: false }
-          - { service: inventory, evidence: true }
-          - { service: procurement, evidence: true }
+      matrix: ${{ fromJSON(needs.infra.outputs.compose-matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -511,8 +509,8 @@ jobs:
             docker compose -p erp4us-ci-identity -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.preview-identity.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f tests/integration/compose.receiving-proof.yaml down -v
           fi
   service-images:
-    needs: impact
-    if: ${{ !cancelled() && (needs.impact.result != 'success' || needs.impact.outputs.rust != 'false') }}
+    needs: [impact, infra]
+    if: ${{ !cancelled() && needs.infra.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.rust != 'false') }}
     name: service-images (${{ matrix.service }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -520,13 +518,7 @@ jobs:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     strategy:
       fail-fast: false
-      matrix:
-        service: [master-data, article-delivery, inventory, procurement]
-        # All amd64 runtime evidence is produced by compose-images.
-        arch: [arm64]
-        include:
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+      matrix: ${{ fromJSON(needs.infra.outputs.arm-matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }

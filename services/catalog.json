@@ -1,0 +1,55 @@
+[
+  {
+    "service": "master-data",
+    "evidence": true,
+    "architectures": [
+      "amd64",
+      "arm64"
+    ]
+  },
+  {
+    "service": "article-delivery",
+    "evidence": true,
+    "architectures": [
+      "amd64",
+      "arm64"
+    ]
+  },
+  {
+    "service": "manufacturing",
+    "evidence": false,
+    "architectures": [
+      "amd64"
+    ]
+  },
+  {
+    "service": "diagnostics",
+    "evidence": false,
+    "architectures": [
+      "amd64"
+    ]
+  },
+  {
+    "service": "sales",
+    "evidence": false,
+    "architectures": [
+      "amd64"
+    ]
+  },
+  {
+    "service": "inventory",
+    "evidence": true,
+    "architectures": [
+      "amd64",
+      "arm64"
+    ]
+  },
+  {
+    "service": "procurement",
+    "evidence": true,
+    "architectures": [
+      "amd64",
+      "arm64"
+    ]
+  }
+]
