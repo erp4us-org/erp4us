@@ -11,6 +11,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -28,6 +30,7 @@ jobs:
       - name: Scan exact candidate before publishing
         run: sh scripts/scan-preview-identity.sh "ghcr.io/erp4us-org/preview-keycloak:source-$GITHUB_SHA" "$RUNNER_TEMP/identity-scan"
       - name: Publish scanned candidate and record digest
+        id: publish
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -39,4 +42,11 @@ jobs:
           image="ghcr.io/erp4us-org/preview-keycloak:source-$GITHUB_SHA"
           docker push "$image"
           digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" | grep -E '^ghcr\.io/erp4us-org/preview-keycloak@sha256:[0-9a-f]{64}$')
+          printf 'digest=%s\n' "${digest##*@}" >> "$GITHUB_OUTPUT"
           printf 'Candidate: %s\nSource: %s\n' "$digest" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Attest published image provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ghcr.io/erp4us-org/preview-keycloak
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
