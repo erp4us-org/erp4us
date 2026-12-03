@@ -13,6 +13,11 @@
     "code": { "$ref": "register-partner-v1.json#/properties/code" },
     "name": { "$ref": "register-partner-v1.json#/properties/name" },
     "roles": { "$ref": "register-partner-v1.json#/properties/roles" },
-    "profile": { "$ref": "partner-profile-v1.json" }
+    "profile": { "$ref": "partner-profile-v1.json" },
+    "addresses": {
+      "description": "Absent if no addresses have been set. When a profile is present, billing maps to profile.address and delivery to profile.delivery_address.",
+      "$ref": "partner-addresses-v1.json"
+    },
+    "updated_by": { "type": "string", "format": "uuid" }
   }
 }

@@ -647,6 +647,24 @@ for pieces in (0, "0", "01", "1.0", "1000001"):
 assert not netted_wire.is_valid({**netted, "actor": {"kind": "user", "id": "non-uuid"}})
 for partner in load(ROOT.parent / "services/master-data/src/novamotion-partners.json"):
     validator("register-partner-v1.json").validate(partner)
+billing = {"street": "Market Street 1", "postal_code": "01067", "city": "Dresden", "country": "DE"}
+addresses = {"billing": billing, "delivery": {**billing, "street": "Industrial Road 2"}}
+set_addresses = validator("set-partner-addresses-v1.json")
+assign_role = validator("assign-partner-role-v1.json")
+set_addresses.validate({"expected_revision": 1, "addresses": addresses})
+assign_role.validate({"expected_revision": 1, "role": "supplier"})
+assert not set_addresses.is_valid({"expected_revision": 1, "addresses": {"billing": billing}})
+assert not assign_role.is_valid({"expected_revision": 1, "role": "carrier"})
+for revision in (0, 4294967295, "1"):
+    assert not set_addresses.is_valid({"expected_revision": revision, "addresses": addresses})
+    assert not assign_role.is_valid({"expected_revision": revision, "role": "supplier"})
+assert not set_addresses.is_valid({"expected_revision": 1, "addresses": addresses, "tenant_id": str(uuid4())})
+partner_view = {key: str(uuid4()) for key in ("id", "tenant_id", "organization_id", "created_by")}
+partner_view.update(schema_version=1, revision=1, code="P-1", name="Example Trading", roles=["customer"])
+validator("partner-v1.json").validate(partner_view)
+validator("partner-v1.json").validate({
+    **partner_view, "revision": 2, "addresses": addresses, "updated_by": str(uuid4()),
+})
 manifest_path = ROOT / "manifests/master-data-v1.json"
 manifest = load(manifest_path)
 validator("service-manifest-v1.json").validate(manifest)

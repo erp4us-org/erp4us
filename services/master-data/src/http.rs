@@ -90,6 +90,20 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
             )),
         )
         .route(
+            "/v1/partners/{id}/set-addresses",
+            post(partners::set_addresses).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.partner.addresses.write"),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/partners/{id}/assign-role",
+            post(partners::assign_role).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.partner.roles.assign"),
+                authorize,
+            )),
+        )
+        .route(
             "/v1/session",
             get(move |headers: axum::http::HeaderMap| async move {
                 let mut response = match auth.authenticate(&headers) {
