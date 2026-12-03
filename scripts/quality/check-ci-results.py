@@ -16,6 +16,7 @@ def check(event, needs):
             and impact["outputs"].get(group) == "false"
         )
         result[group] = "skipped" if skip else "success"
+    result["compose-oidc"] = result["compose"]
     result["service-images"] = result["rust"]
     return [
         f"{name}: expected {expected}, got {actual}"

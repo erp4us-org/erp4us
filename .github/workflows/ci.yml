@@ -288,18 +288,6 @@ jobs:
           load: true
           cache-from: type=gha,scope=inventory-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope=inventory-{0}', env.CACHE_NAMESPACE) || '' }}
-      - name: Build the separate synthetic Inventory receiving proof image
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
-        with:
-          context: .
-          file: services/inventory/Dockerfile
-          tags: erp4us-ci-inventory-receiving-proof:latest
-          build-args: ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=1
-          load: true
-          cache-from: |
-            type=gha,scope=inventory-receiving-proof-${{ env.CACHE_NAMESPACE }}
-            type=gha,scope=inventory-${{ env.CACHE_NAMESPACE }}
-          cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && format('type=gha,mode=max,ignore-error=true,scope=inventory-receiving-proof-{0}', env.CACHE_NAMESPACE) || '' }}
       - name: Build Procurement release image
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
@@ -362,6 +350,131 @@ jobs:
         run: |
           npx playwright install --with-deps chromium
           npm run test:e2e
+      - name: Save trusted npm download cache
+        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.npm/_cacache
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
+      - if: failure()
+        run: docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml logs --no-color --tail=80
+      - if: always()
+        run: if [ -f .env ]; then docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml down -v; fi
+
+  compose-oidc:
+    needs: impact
+    if: ${{ !cancelled() && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      COMPOSE_PROJECT_NAME: erp4us-ci
+      ERP4US_HEARTBEAT_SECONDS: "2"
+      ERP4US_PROCUREMENT_BUDGET_POLICY_FILE: ./contracts/examples/procurement/budget-policy-v1.json
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          sh scripts/init-dev.sh
+          python3 tests/integration/identity_fixture.py
+          while IFS='=' read -r _name value; do
+            printf '::add-mask::%s\n' "$value"
+          done < .env
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version-file: ui/.nvmrc, package-manager-cache: false }
+      - name: Restore npm download cache
+        id: npm-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.npm/_cacache
+          key: npm-${{ env.CACHE_NAMESPACE }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ui/.nvmrc', 'ui/package-lock.json') }}
+      - name: Install and audit UI dependencies
+        working-directory: ui
+        run: |
+          npm ci
+          npm audit --audit-level=high
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          version: v28.5.2
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+          set-host: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          version: v0.31.1
+          cache-binary: false
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
+      - name: Build Master Data release image
+        uses: ./.github/actions/runtime-image
+        with:
+          service: master-data
+          arch: amd64
+          cache-from: type=gha,scope=master-data-${{ env.CACHE_NAMESPACE }}
+          cache-to: ''
+      - name: Build Article Delivery release image
+        uses: ./.github/actions/runtime-image
+        with:
+          service: article-delivery
+          arch: amd64
+          cache-from: type=gha,scope=article-delivery-${{ env.CACHE_NAMESPACE }}
+          cache-to: ''
+      - name: Build Manufacturing release image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: services/manufacturing/Dockerfile
+          tags: erp4us-ci-manufacturing:latest
+          load: true
+          cache-from: type=gha,scope=manufacturing-${{ env.CACHE_NAMESPACE }}
+          cache-to: ''
+      - name: Build Diagnostics release image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: services/diagnostics/Dockerfile
+          tags: erp4us-ci-diagnostics:latest
+          load: true
+          cache-from: type=gha,scope=diagnostics-${{ env.CACHE_NAMESPACE }}
+          cache-to: ''
+      - name: Build Sales release image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: services/sales/Dockerfile
+          tags: erp4us-ci-sales:latest
+          load: true
+          cache-from: type=gha,scope=sales-${{ env.CACHE_NAMESPACE }}
+          cache-to: ''
+      - name: Build Inventory release image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: services/inventory/Dockerfile
+          tags: erp4us-ci-inventory:latest
+          load: true
+          cache-from: type=gha,scope=inventory-${{ env.CACHE_NAMESPACE }}
+          cache-to: ''
+      - name: Build the separate synthetic Inventory receiving proof image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: services/inventory/Dockerfile
+          tags: erp4us-ci-inventory-receiving-proof:latest
+          build-args: ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=1
+          load: true
+          cache-from: |
+            type=gha,scope=inventory-receiving-proof-${{ env.CACHE_NAMESPACE }}
+            type=gha,scope=inventory-${{ env.CACHE_NAMESPACE }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && format('type=gha,mode=max,ignore-error=true,scope=inventory-receiving-proof-{0}', env.CACHE_NAMESPACE) || '' }}
+      - name: Build Procurement release image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: services/procurement/Dockerfile
+          tags: erp4us-ci-procurement:latest
+          load: true
+          cache-from: type=gha,scope=procurement-${{ env.CACHE_NAMESPACE }}
+          cache-to: ''
       - name: Build the loopback identity image from pinned source
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
@@ -370,6 +483,9 @@ jobs:
           load: true
           cache-from: type=gha,scope=preview-identity-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && format('type=gha,mode=max,ignore-error=true,scope=preview-identity-{0}', env.CACHE_NAMESPACE) || '' }}
+      - name: Install Chromium for real OIDC tests
+        working-directory: ui
+        run: npx playwright install --with-deps chromium
       - name: Verify real preview login and receiving through the browser
         env:
           ERP4US_PORT: '8180'
@@ -424,16 +540,6 @@ jobs:
           test -n "$container"
           image=$(docker inspect --format '{{.Image}}' "$container")
           sh scripts/scan-preview-identity.sh "$image" "$RUNNER_TEMP/preview-identity-used"
-      - name: Save trusted npm download cache
-        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.npm/_cacache
-          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
-      - if: failure()
-        run: docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml logs --no-color --tail=80
-      - if: always()
-        run: if [ -f .env ]; then docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml down -v; fi
       - if: always()
         env:
           ERP4US_IDENTITY_DIR: ./.erp4us-preview
@@ -502,7 +608,7 @@ jobs:
           "$RUNNER_TEMP/tools/cargo-deny" --locked --workspace --all-features check licenses sources bans
   quality-gate:
     if: ${{ always() }}
-    needs: [impact, infra, contracts, coverage, rust, compose, service-images, audit]
+    needs: [impact, infra, contracts, coverage, rust, compose, compose-oidc, service-images, audit]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
