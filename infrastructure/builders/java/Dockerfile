@@ -19,6 +19,8 @@ RUN case "$(uname -m)" in \
     && rm /tmp/jdk.tgz
 RUN (curl -fsSL --retry 2 --retry-max-time 120 --connect-timeout 15 --max-time 90 \
         -o /tmp/maven.zip https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip \
+     || curl -fsSL --retry 2 --retry-max-time 180 --connect-timeout 20 --max-time 120 \
+        -o /tmp/maven.zip https://maven-central.storage-download.googleapis.com/maven2/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip \
      || curl -fsSL --retry 2 --retry-max-time 900 --connect-timeout 20 --max-time 300 \
         -o /tmp/maven.zip https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.zip) \
     && printf '%s  %s\n' ed41650d42485cfc243fad22158caf9cbb5dc408ce7a09ddb94dd42a019de929ca43065bfa450612cf12bf78b5cafa3884b96c090de326ff590448c933454af3 /tmp/maven.zip | sha512sum --check \
@@ -29,6 +31,8 @@ RUN (curl -fsSL --retry 2 --retry-max-time 120 --connect-timeout 15 --max-time 9
 # using the same reviewed Guava version and hash as preview identity.
 RUN (curl -fsSL --retry 2 --retry-max-time 120 --connect-timeout 15 --max-time 90 \
         -o /tmp/guava.jar https://repo.maven.apache.org/maven2/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar \
+     || curl -fsSL --retry 2 --retry-max-time 180 --connect-timeout 20 --max-time 120 \
+        -o /tmp/guava.jar https://maven-central.storage-download.googleapis.com/maven2/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar \
      || curl -fsSL --retry 2 --retry-max-time 300 --connect-timeout 20 --max-time 120 \
         -o /tmp/guava.jar https://repo1.maven.org/maven2/com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar) \
     && printf '%s  %s\n' 97b79ec3f2c0a6313a0c2df51ce1abdf8907e6531803467b81efcaaf99b35161 /tmp/guava.jar | sha256sum --check \
