@@ -5,6 +5,7 @@ allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "ISC", "Unicode-3.0", "CC0-1.0", "
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/erp4us-org/erp4us-sdk"]
 
 [bans]
 multiple-versions = "warn"
