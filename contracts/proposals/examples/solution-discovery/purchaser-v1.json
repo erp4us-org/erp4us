@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "1.0-draft",
+  "kind": "synthetic-discovery-draft",
+  "draftId": "draft-purchaser",
+  "revision": 1,
+  "scenario": "purchaser",
+  "evidence": [
+    { "id": "e-article", "sourceRole": "purchaser", "question": "article-lookup", "value": "needed" },
+    { "id": "e-amount", "sourceRole": "purchaser", "question": "purchase-threshold", "value": "5000.00" },
+    { "id": "e-buyer-currency", "sourceRole": "purchaser", "question": "threshold-currency", "value": "EUR" },
+    { "id": "e-finance-currency", "sourceRole": "finance-reviewer", "question": "threshold-currency", "value": "USD" }
+  ],
+  "answers": [
+    { "question": "article-lookup", "status": "confirmed", "value": "needed", "evidenceRefs": ["e-article"] },
+    { "question": "purchase-threshold", "status": "confirmed", "value": "5000.00", "evidenceRefs": ["e-amount"] },
+    { "question": "threshold-currency", "status": "contradictory", "evidenceRefs": ["e-buyer-currency", "e-finance-currency"] },
+    { "question": "threshold-tax-basis", "status": "unresolved", "evidenceRefs": [] }
+  ],
+  "blueprint": [
+    { "need": "article-lookup", "answerRef": "article-lookup", "outcome": "mapped", "capabilityId": "master-data.article" },
+    { "need": "purchase-approval", "answerRef": "purchase-threshold", "outcome": "gap" }
+  ],
+  "reviewState": "needs-clarification"
+}

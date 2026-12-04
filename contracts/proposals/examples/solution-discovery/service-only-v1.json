@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "1.0-draft",
+  "kind": "synthetic-discovery-draft",
+  "draftId": "draft-service-only",
+  "revision": 1,
+  "scenario": "service-only",
+  "evidence": [
+    { "id": "e-delivery", "sourceRole": "service-owner", "question": "delivery-scope", "value": "non-physical-only" }
+  ],
+  "answers": [
+    { "question": "delivery-scope", "status": "confirmed", "value": "non-physical-only", "evidenceRefs": ["e-delivery"] }
+  ],
+  "blueprint": [
+    { "need": "manufacturing", "answerRef": "delivery-scope", "outcome": "excluded" },
+    { "need": "procurement", "answerRef": "delivery-scope", "outcome": "excluded" },
+    { "need": "service-sales", "answerRef": "delivery-scope", "outcome": "gap" },
+    { "need": "warehouse", "answerRef": "delivery-scope", "outcome": "excluded" }
+  ],
+  "reviewState": "ready-for-review"
+}

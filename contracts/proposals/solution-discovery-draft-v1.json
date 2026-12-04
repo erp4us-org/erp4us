@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Solution Designer discovery-to-blueprint draft (proposal)",
+  "x-contract-status": "proposed",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "draftId", "revision", "scenario", "evidence", "answers", "blueprint", "reviewState"],
+  "properties": {
+    "schemaVersion": { "const": "1.0-draft" },
+    "kind": { "const": "synthetic-discovery-draft" },
+    "draftId": { "type": "string", "pattern": "^draft-[a-z0-9-]{1,48}(?![\\s\\S])" },
+    "revision": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+    "scenario": { "enum": ["purchaser", "service-only"] },
+    "evidence": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/evidence" } },
+    "answers": { "type": "array", "minItems": 1, "maxItems": 4, "items": { "$ref": "#/$defs/answer" } },
+    "blueprint": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/mapping" } },
+    "reviewState": { "enum": ["needs-clarification", "ready-for-review"] }
+  },
+  "$defs": {
+    "evidenceId": { "type": "string", "pattern": "^e-[a-z0-9-]{1,48}(?![\\s\\S])" },
+    "question": {
+      "enum": ["article-lookup", "purchase-threshold", "threshold-currency", "threshold-tax-basis", "delivery-scope"]
+    },
+    "questionValue": {
+      "properties": { "question": { "$ref": "#/$defs/question" } },
+      "allOf": [
+        {
+          "if": { "properties": { "question": { "const": "article-lookup" } } },
+          "then": { "properties": { "value": { "enum": ["needed", "not-needed"] } } }
+        },
+        {
+          "if": { "properties": { "question": { "const": "purchase-threshold" } } },
+          "then": {
+            "properties": {
+              "value": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,11})\\.[0-9]{2}(?![\\s\\S])",
+                "not": { "const": "0.00" }
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "question": { "const": "threshold-currency" } } },
+          "then": { "properties": { "value": { "enum": ["EUR", "USD"] } } }
+        },
+        {
+          "if": { "properties": { "question": { "const": "threshold-tax-basis" } } },
+          "then": { "properties": { "value": { "enum": ["before-tax", "after-tax"] } } }
+        },
+        {
+          "if": { "properties": { "question": { "const": "delivery-scope" } } },
+          "then": { "properties": { "value": { "const": "non-physical-only" } } }
+        }
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "sourceRole", "question", "value"],
+      "properties": {
+        "id": { "$ref": "#/$defs/evidenceId" },
+        "sourceRole": { "enum": ["purchaser", "finance-reviewer", "service-owner"] },
+        "question": { "$ref": "#/$defs/question" },
+        "value": {}
+      },
+      "$ref": "#/$defs/questionValue"
+    },
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question", "status", "evidenceRefs"],
+      "properties": {
+        "question": { "$ref": "#/$defs/question" },
+        "status": { "enum": ["confirmed", "unresolved", "contradictory"] },
+        "evidenceRefs": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/evidenceId" }
+        },
+        "value": {}
+      },
+      "$ref": "#/$defs/questionValue",
+      "if": { "properties": { "status": { "const": "confirmed" } } },
+      "then": { "required": ["value"], "properties": { "evidenceRefs": { "minItems": 1 } } },
+      "else": { "not": { "required": ["value"] } }
+    },
+    "mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["need", "answerRef", "outcome"],
+      "properties": {
+        "need": {
+          "enum": ["article-lookup", "purchase-approval", "service-sales", "procurement", "warehouse", "manufacturing"]
+        },
+        "answerRef": { "$ref": "#/$defs/question" },
+        "outcome": { "enum": ["mapped", "gap", "excluded"] },
+        "capabilityId": { "const": "master-data.article" }
+      },
+      "if": { "properties": { "outcome": { "const": "mapped" } } },
+      "then": { "required": ["capabilityId"] },
+      "else": { "not": { "required": ["capabilityId"] } }
+    }
+  }
+}
