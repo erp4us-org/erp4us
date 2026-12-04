@@ -703,17 +703,66 @@ for kind, example in config.items():
 
 assert (manifest_path.parent / manifest["openapi"]).resolve() == OPENAPI
 api = yaml.safe_load(OPENAPI.read_text())
-operations = {op["operationId"]: method for path in api["paths"].values()
+operations = {op["operationId"]: (url, method, op) for url, path in api["paths"].items()
               for method, op in path.items() if isinstance(op, dict) and "operationId" in op}
 for ref in manifest["entities"]:
     entity_path = (manifest_path.parent / ref).resolve()
     entity = load(entity_path)
     validator("semantic-entity-v1.json").validate(entity)
     assert (entity_path.parent / entity["schema"]).resolve() in schemas
-    for operation in entity["operations"].values():
-        assert operations[operation["operationId"]] == {"command": "post", "query": "get"}[operation["kind"]]
+    for key, operation in entity["operations"].items():
+        url, method, spec = operations[operation["operationId"]]
+        assert method == {"command": "post", "query": "get"}[operation["kind"]]
+        if "discovery" not in operation:
+            continue
+        assert entity["entity"] in manifest["capabilities"]
+        assert operation["permission"] == entity["operations"]["get"]["permission"]
+        discovery = operation["discovery"]
+        probe_url, probe_method, probe = operations[discovery["authorizationOperationId"]]
+        assert (probe_url, probe_method) == (url, "head")
+        assert set(api["paths"][url]) == {"parameters", "head", "get"}
+        assert set(probe["responses"]) == {"204", "400", "401", "403"}
+        assert api["security"] == [{"AccessToken": []}]
+        assert "security" not in spec and "security" not in probe
+        assert api["paths"][url]["parameters"] == [
+            {"$ref": "#/components/parameters/Tenant"},
+            {"$ref": "#/components/parameters/Organization"},
+        ]
+        parameter, = spec["parameters"]
+        assert parameter["in"] == "query" and parameter["required"]
+        assert parameter["name"] == discovery["parameter"]
+        assert all(phrase == " ".join(phrase.lower().split()) for phrases in discovery["phrases"].values()
+                   for phrase in phrases)
+        bad = deepcopy(entity)
+        bad["operations"][key]["kind"] = "command"
+        assert not validator("semantic-entity-v1.json").is_valid(bad)
 for path in manifest["health"].values():
     assert api["paths"][path]["get"]["security"] == []
+
+name_matches = validator("article-name-matches-v1.json")
+name_item = {"id": str(uuid4()), "sku": "MOTOR-A", "name": "Drive  housing", "revision": 1}
+name_matches.validate({"matches": [], "hasMore": False})
+name_matches.validate({"matches": [name_item], "hasMore": False})
+valid_group = [{**name_item, "id": str(uuid4()), "sku": f"MOTOR-{i}"} for i in range(5)]
+for has_more in (True, False):
+    name_matches.validate({"matches": valid_group, "hasMore": has_more})
+for invalid_matches in (
+    {"matches": valid_group + [name_item], "hasMore": False},
+    {"matches": [], "hasMore": True},
+    {"matches": [{"sku": "MOTOR-A"}], "hasMore": False},
+    {"matches": [{**name_item, "name": " \u0085"}], "hasMore": False},
+):
+    assert not name_matches.is_valid(invalid_matches)
+for operation_id, schema in (
+    ("findArticleBySku", "article-v1.json"),
+    ("findArticlesByName", "article-name-matches-v1.json"),
+):
+    responses = operations[operation_id][2]["responses"]
+    expected_statuses = {"200", "400", "401", "403", "503"}
+    if operation_id == "findArticleBySku":
+        expected_statuses.add("404")
+    assert set(responses) == expected_statuses
+    assert responses["200"]["content"]["application/json"]["schema"] == {"$ref": f"../schemas/{schema}"}
 
 command = validator("register-article-v1.json")
 previous_article = load(Path(__file__).with_name("fixtures") / "article-reader-v1.json")
