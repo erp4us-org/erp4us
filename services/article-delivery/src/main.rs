@@ -1,6 +1,6 @@
 use erp4us_messaging::{
-    AckKind, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind,
-    Layer, Route, Scope, consumer, stream,
+    AckKind, ConnectOptions, Connection, ConnectionEvent, Contract, Delivery, Envelope, Error,
+    JetStream, Kind, Layer, Route, Scope, consumer, stream,
 };
 use futures_util::StreamExt;
 use mongodb::{
@@ -207,6 +207,17 @@ async fn run(role: &str, sequence: Option<u64>) -> Result<()> {
     let options = options
         .custom_inbox_prefix(format!("_INBOX.article-{inbox_role}"))
         .connection_timeout(Duration::from_secs(3));
+    let diagnostic_codes =
+        role == "relay" && env::var("ERP4US_PREVIEW_DIAGNOSTIC_CODES").as_deref() == Ok("1");
+    let options = if diagnostic_codes {
+        options.event_callback(|event| async move {
+            if matches!(event, ConnectionEvent::Connected) {
+                println!("erp4us-diagnostic-v1 relay_connected");
+            }
+        })
+    } else {
+        options
+    };
     let options = if sequence.is_none() && role != "get-heartbeat" {
         options.retry_on_initial_connect()
     } else {
@@ -242,7 +253,7 @@ async fn run(role: &str, sequence: Option<u64>) -> Result<()> {
         let settings = settings::Settings::new(&db, fallback);
         let (period, updates) = tokio::sync::watch::channel(None);
         tokio::select! {
-            result = relay(&js, db.collection("outbox"), tenant) => result,
+            result = relay(&js, db.collection("outbox"), tenant, diagnostic_codes) => result,
             result = settings.serve(&nats) => result,
             _ = settings.refresh(&js, period) => Ok(()),
             _ = heartbeat(&nats, updates) => Ok(()),
@@ -468,11 +479,17 @@ async fn provision(js: &JetStream) -> Result<()> {
     Ok(())
 }
 
-async fn relay(js: &JetStream, outbox: Collection<Document>, tenant: Option<Uuid>) -> Result<()> {
+async fn relay(
+    js: &JetStream,
+    outbox: Collection<Document>,
+    tenant: Option<Uuid>,
+    diagnostic_codes: bool,
+) -> Result<()> {
     loop {
         match publish_next(js, &outbox, tenant).await {
             Ok(true) => continue,
             Ok(false) => {}
+            Err(_) if diagnostic_codes => eprintln!("erp4us-diagnostic-v1 relay_delivery_delayed"),
             Err(_) => eprintln!("Outbox delivery failed; will retry"),
         }
         tokio::time::sleep(PAUSE).await;
