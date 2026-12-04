@@ -8,8 +8,21 @@ fi
 
 out=$1
 mkdir -p -- "$out"
+out=$(cd "$out" && pwd)
 cargo llvm-cov --workspace --locked --remap-path-prefix --lcov --output-path "$out/workspace.lcov"
-for package in erp4us-identity erp4us-messaging master-data article-delivery inventory procurement; do
+for package in master-data article-delivery inventory procurement; do
     cargo llvm-cov report --locked --remap-path-prefix -p "$package" --lcov --output-path "$out/$package.lcov"
 done
 git rev-parse HEAD > "$out/source-commit.txt"
+
+# External crates have their own workspace, fixtures and coverage profiles.
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+sdk=$scratch/sdk
+sh scripts/quality/checkout-sdk.sh "$sdk"
+cd "$sdk"
+cargo llvm-cov --workspace --locked --remap-path-prefix --no-report
+for package in erp4us-identity erp4us-messaging; do
+    cargo llvm-cov report --locked --remap-path-prefix -p "$package" --lcov --output-path "$out/$package.lcov"
+done
+git rev-parse HEAD > "$out/sdk-source-commit.txt"

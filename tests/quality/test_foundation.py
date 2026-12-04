@@ -86,6 +86,18 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(sum("service-owned package reader" in issue for issue in errors), 2)
         self.assertTrue(any("direct async-nats" in issue for issue in errors))
 
+    def test_retained_sdk_sources_are_not_orphaned_workspace_members(self):
+        manifest = self.root / "Cargo.toml"
+        declarations = (
+            '[workspace.dependencies]\n'
+            'erp4us-identity = { git = "https://github.com/erp4us-org/erp4us-sdk" }\n'
+        )
+        manifest.write_text(manifest.read_text() + declarations)
+        identity = Path("crates/erp4us-identity/Cargo.toml")
+        messaging = Path("crates/erp4us-messaging/Cargo.toml")
+        errors = workspace["check"](self.metadata, [*self.manifests, identity, messaging])
+        self.assertEqual(errors, [f"{messaging}: include this first-party crate in the workspace"])
+
 
 class RatchetTests(unittest.TestCase):
     def test_changing_legacy_bytes_reenables_formatting(self):
