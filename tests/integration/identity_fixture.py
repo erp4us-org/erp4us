@@ -73,6 +73,7 @@ def initialize():
                 ],
             },
             grant(TENANT, OTHER_ORGANIZATION, "read"),
+            grant(OTHER_TENANT, ORGANIZATION, "read"),
             {"tenant_id": OTHER_TENANT, "organization_id": EXTERNAL_ORGANIZATION,
              "permissions": ["master-data.article.read", "sales.order.read", "inventory.reservation.read",
                              "inventory.material-plan.read", "procurement.proposal.read"]},
@@ -164,7 +165,8 @@ def initialize():
                                "grants": [], "platform_permissions": ["platform.health.read"]},
         "synthetic-registration": {"actor_id": "935c486c-37bc-4408-9629-7857100ba57c",
                                    "grants": [grant(TENANT, OTHER_ORGANIZATION, "register"),
-                                              grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "register")]},
+                                              grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "register"),
+                                              grant(OTHER_TENANT, ORGANIZATION, "register")]},
     }}
     for filename, contents in (("issuer-jwks.json", jwks), ("identity-policy.json", policy)):
         path = DIRECTORY / filename

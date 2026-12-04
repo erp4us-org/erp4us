@@ -18,6 +18,17 @@ pub(crate) struct RenameArticle {
     pub(crate) expected_revision: u32,
 }
 
+pub(crate) fn validate_sku(sku: &str) -> Result<(), &'static str> {
+    if !(1..=32).contains(&sku.len())
+        || !sku
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("SKU must have 1–32 uppercase ASCII letters, digits or hyphens");
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_article_name(name: &str) -> Result<(), &'static str> {
     if !(1..=120).contains(&name.chars().count())
         || name.chars().any(|c| c.is_ascii_control())
@@ -47,16 +58,26 @@ pub(crate) struct Article {
     pub(crate) name: String,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ArticleNameMatch {
+    #[serde(rename(deserialize = "_id"), with = "uuid::serde::hyphenated")]
+    id: Uuid,
+    sku: String,
+    name: String,
+    revision: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ArticleNameMatches {
+    pub(crate) matches: Vec<ArticleNameMatch>,
+    pub(crate) has_more: bool,
+}
+
 impl Article {
     pub(crate) fn register(scope: Scope, command: RegisterArticle) -> Result<Self, &'static str> {
         let sku = command.sku;
-        if !(1..=32).contains(&sku.len())
-            || !sku
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err("SKU must have 1–32 uppercase ASCII letters, digits or hyphens");
-        }
+        validate_sku(&sku)?;
         let name = command.name;
         validate_article_name(&name)?;
         Ok(Self {

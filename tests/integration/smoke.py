@@ -5,7 +5,9 @@ import subprocess
 import sys
 from tempfile import TemporaryFile
 import time
+import unicodedata
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -17,9 +19,13 @@ env = dict(line.split("=", 1) for line in Path(os.getenv("ERP4US_TEST_ENV_FILE",
            if line.strip() and not line.lstrip().startswith("#"))
 base = f"http://127.0.0.1:{os.getenv('ERP4US_PORT', env.get('ERP4US_PORT', '8080'))}"
 DEFAULT_BEARER = object()
+FOREIGN_ARTICLE_SCOPES = (
+    (TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION),
+)
 
 
-def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION), *, origin=base, timeout=7):
+def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION), *,
+            origin=base, timeout=7, method=None):
     headers = {"Accept": "application/json"}
     if bearer is DEFAULT_BEARER:
         bearer = token()
@@ -29,7 +35,7 @@ def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION)
         headers["X-Erp4us-Tenant"], headers["X-Erp4us-Organization"] = scope
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = Request(origin + path, data=data, headers=headers)
+    req = Request(origin + path, data=data, headers=headers, method=method)
     try:
         response = urlopen(req, timeout=timeout)
     except HTTPError as exc:
@@ -203,6 +209,96 @@ def verify_restore(compose, path, article, payload):
             subprocess.run([*target, "down", "-v"], env=target_env, check=True)
 
 
+def verify_lookup_access(endpoint, path, reader, registration_only):
+    status, headers, body = request(endpoint, bearer=reader, method="HEAD")
+    assert status == 204 and headers["Cache-Control"] == "no-store" and body is None
+    for address, method in ((endpoint, "HEAD"), (path, "GET")):
+        assert request(address, bearer=None, method=method)[0] == 401
+        assert request(address, bearer=token(exp=int(time.time()) - 1), method=method)[0] == 401
+        assert request(address, bearer=reader, scope=None, method=method)[0] == 400
+        assert request(address, bearer=registration_only, method=method)[0] == 403
+        for scope in FOREIGN_ARTICLE_SCOPES:
+            assert request(address, bearer=reader, scope=scope, method=method)[0] == 403
+    assert request(path, b"{}", reader)[0] == 405
+
+
+def verify_name_lookup(reader, writer, registration_only):
+    endpoint = "/v1/articles:find-by-name"
+    marker = uuid4().hex[:12].upper()
+    name = f"Servo  Gehäuse {marker}"
+    foreign_only_name = f"Private part {marker}"
+    local_scope = (TENANT, ORGANIZATION)
+
+    def register(sku, label, bearer=writer, scope=local_scope):
+        body = json.dumps({"sku": sku, "name": label}).encode()
+        status, _, result = request("/v1/articles:register", body, bearer, scope)
+        assert status == 201
+        return {key: result[key] for key in ("id", "sku", "name", "revision")}
+
+    path = f"{endpoint}?{urlencode({'name': name})}"
+    verify_lookup_access(endpoint, path, reader, registration_only)
+    for scope in FOREIGN_ARTICLE_SCOPES:
+        foreign = register(f"A-FOREIGN-{marker}", name, registration_only, scope)
+        register(f"B-FOREIGN-{marker}", foreign_only_name, registration_only, scope)
+        assert request(path, bearer=writer, scope=scope)[2] == {"matches": [foreign], "hasMore": False}
+    for query in ("", "?name=", "?name=%20", "?name=A%0A", "?name=A&name=B", "?name=A&limit=100",
+                  "?name%5B%24regex%5D=%2E", f"?name={'A' * 121}"):
+        assert request(endpoint + query, bearer=reader)[0] == 400
+    for unequal in (name.lower(), name.replace("  ", " "), unicodedata.normalize("NFD", name), foreign_only_name):
+        status, _, entity = request(f"{endpoint}?{urlencode({'name': unequal})}", bearer=reader)
+        assert status == 200 and entity == {"matches": [], "hasMore": False}
+
+    records = [register(f"NAME-{marker}-{i}", name) for i in reversed(range(5))]
+    ordered = list(reversed(records))
+    assert request(path, bearer=reader)[2] == {"matches": ordered, "hasMore": False}
+    last = register(f"NAME-{marker}-5", name)
+    expected = {"matches": ordered, "hasMore": True}
+    status, headers, entity = request(path, bearer=reader)
+    assert status == 200 and headers["Cache-Control"] == "no-store" and entity == expected
+    assert request(path, bearer=reader)[2] == expected
+
+    # A name lookup returns current evidence after a revisioned rename.
+    article = ordered[0]
+    new_name = f"Renamed {name}"
+    rename = json.dumps({"name": new_name, "expectedRevision": article["revision"]}).encode()
+    assert request(f"/v1/articles/{article['id']}/rename", rename, writer)[0] == 200
+    status, _, entity = request(f"{endpoint}?{urlencode({'name': new_name})}", bearer=reader)
+    assert status == 200 and entity == {
+        "matches": [{**article, "name": new_name, "revision": article["revision"] + 1}],
+        "hasMore": False,
+    }
+    remaining = {"matches": ordered[1:] + [last], "hasMore": False}
+    assert request(path, bearer=reader)[2] == remaining
+    return path, remaining
+
+
+def verify_lookup_failure(compose, reader):
+    marker = uuid4().hex[:12].upper()
+    sku, name = f"FAULT-{marker}", f"Lookup fault probe {marker}"
+    status, _, article = request("/v1/articles:register", json.dumps({"sku": sku, "name": name}).encode())
+    assert status == 201
+    selector = json.dumps({"_id": article["id"], "tenant_id": TENANT, "organization_id": ORGANIZATION})
+    lookups = (
+        ("/v1/articles:find-by-sku", {"sku": sku}),
+        ("/v1/articles:find-by-name", {"name": name}),
+    )
+    try:
+        # A scoped storage decode error must not appear as an empty search result or leak raw details.
+        fault = json.dumps({"$set": {"revision": "unreadable"}})
+        assert mongo_eval(compose, f"print(db.articles.updateOne({selector}, {fault}).modifiedCount)") == 1
+        for endpoint, query in lookups:
+            assert request(endpoint, bearer=reader, method="HEAD")[0] == 204
+            status, headers, entity = request(f"{endpoint}?{urlencode(query)}", bearer=reader)
+            assert status == 503 and entity == {"status": 503, "detail": "Persistence unavailable"}
+            assert headers["Cache-Control"] == "no-store"
+            assert headers.get_content_type() == "application/problem+json"
+    finally:
+        repair = json.dumps({"$set": {"revision": article["revision"]}})
+        assert mongo_eval(compose, f"print(db.articles.updateOne({selector}, {repair}).matchedCount)") == 1
+    for endpoint, query in lookups:
+        assert request(f"{endpoint}?{urlencode(query)}", bearer=reader)[0] == 200
+
+
 def verify_rename(path, original, writer, reader):
     editor = token(subject="synthetic-editor")
     endpoint = f"{path}/rename"
@@ -330,24 +426,42 @@ def main():
     assert request(path, bearer=reader)[2] == body
     assert request(path, bearer=separate_writer)[0] == 403
     assert request(f"/v1/articles/{uuid4()}", bearer=writer)[0] == 404
-    assert request(path, bearer=writer, scope=(OTHER_TENANT, ORGANIZATION))[0] == 403
+    assert request(path, bearer=writer, scope=(OTHER_TENANT, OTHER_ORGANIZATION))[0] == 403
+    sku_endpoint = "/v1/articles:find-by-sku"
+    sku_path = f"{sku_endpoint}?sku={article['sku']}"
+    verify_lookup_access(sku_endpoint, sku_path, reader, separate_writer)
+    status, headers, found = request(sku_path, bearer=reader)
+    assert status == 200 and headers["Cache-Control"] == "no-store" and found == body
+    for query in ("", "?sku=", "?sku=lowercase", "?sku=ABC%0A", "?sku=ABC%2FDEF", f"?sku={'A' * 33}",
+                  "?sku=A&sku=B", "?sku=A&organization_id=B"):
+        assert request(sku_endpoint + query, bearer=reader)[0] == 400
     foreign_article_ids = []
-    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+    for scope in FOREIGN_ARTICLE_SCOPES:
         assert request(path, bearer=reader, scope=scope)[0] == 403
         assert request(path, bearer=writer, scope=scope)[0] == 404
+        assert request(sku_path, bearer=writer, scope=scope)[0] == 404
         assert request(collection, payload, writer, scope)[0] == 403
         status, _, sibling = request(collection, payload, separate_writer, scope)
         assert status == 201 and tuple(sibling[key] for key in ("tenant_id", "organization_id")) == scope
         assert request(f"/v1/articles/{sibling['id']}", bearer=writer)[0] == 404
+        assert request(sku_path, bearer=writer, scope=scope)[2] == sibling
+        private_sku = f"PRIVATE-{uuid4().hex[:12].upper()}"
+        private = json.dumps({"sku": private_sku, "name": "Other scope"}).encode()
+        assert request(collection, private, separate_writer, scope)[0] == 201
+        assert request(f"{sku_endpoint}?sku={private_sku}", bearer=reader)[0] == 404
         foreign_article_ids.append(sibling["id"])
     status, headers, problem = request(collection, payload, writer)
     assert status == problem["status"] == 409
     assert headers.get_content_type() == "application/problem+json"
+    name_path, name_result = verify_name_lookup(reader, writer, separate_writer)
     if "--restart" in sys.argv:
         subprocess.run([*compose, "restart", "master-data"], check=True)
         wait_until_ready()
         assert request(path, bearer=token())[2] == body
+        assert request(sku_path, bearer=token(subject="synthetic-reader"))[2] == body
+        assert request(name_path, bearer=token(subject="synthetic-reader"))[2] == name_result
     if "--outbox" in sys.argv:
+        verify_lookup_failure(compose, reader)
         verify_outbox(compose, body, traceparent)
     if "--units" in sys.argv:
         verify_units()
