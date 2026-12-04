@@ -696,7 +696,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "erp4us-identity"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4ce1833e0a663272ce3c3ffed4af88920bcc7ce7#4ce1833e0a663272ce3c3ffed4af88920bcc7ce7"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=22a40011935fa0e6d8b0c04d86812ad3db9c18ae#22a40011935fa0e6d8b0c04d86812ad3db9c18ae"
 dependencies = [
  "axum",
  "jsonwebtoken",
@@ -708,7 +708,7 @@ dependencies = [
 [[package]]
 name = "erp4us-messaging"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4ce1833e0a663272ce3c3ffed4af88920bcc7ce7#4ce1833e0a663272ce3c3ffed4af88920bcc7ce7"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=22a40011935fa0e6d8b0c04d86812ad3db9c18ae#22a40011935fa0e6d8b0c04d86812ad3db9c18ae"
 dependencies = [
  "async-nats",
  "semver",
