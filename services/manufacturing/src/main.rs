@@ -125,6 +125,9 @@ async fn serve(database: Database) -> io::Result<()> {
     let bind = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("Manufacturing planning listening");
+    if preview_diagnostic_codes() {
+        println!("erp4us-diagnostic-v1 manufacturing_listening");
+    }
     axum::serve(listener, router).await
 }
 
@@ -162,6 +165,10 @@ fn required(key: &str) -> io::Result<String> {
     env::var(key).map_err(|_| io::Error::other(format!("{key} is required")))
 }
 
+fn preview_diagnostic_codes() -> bool {
+    env::var("ERP4US_PREVIEW_DIAGNOSTIC_CODES").as_deref() == Ok("1")
+}
+
 fn storage_failure(_: mongodb::error::Error) -> io::Error {
     io::Error::other("Manufacturing storage is unavailable")
 }
@@ -182,7 +189,12 @@ async fn load(app: App, headers: HeaderMap) -> Result<Catalog, StatusCode> {
     app.catalogs
         .find_one(scope_filter(scope.tenant, scope.organization))
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| {
+            if preview_diagnostic_codes() {
+                eprintln!("erp4us-diagnostic-v1 plan_read_unavailable");
+            }
+            StatusCode::SERVICE_UNAVAILABLE
+        })?
         .map(|record| record.catalog)
         .ok_or(StatusCode::NOT_FOUND)
 }
