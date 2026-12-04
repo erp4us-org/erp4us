@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from runpy import run_path
 import subprocess
@@ -15,6 +16,48 @@ guidance = run_path(str(SCRIPTS / "check-guidance.py"))
 workspace = run_path(str(SCRIPTS / "check-workspace.py"))
 formatting = run_path(str(SCRIPTS / "check-ui-format.py"))
 ci = run_path(str(SCRIPTS / "check-ci-results.py"))
+
+
+class CheckoutTests(unittest.TestCase):
+    def test_shell_checkouts_preserve_lf_without_changing_other_text(self):
+        paths = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "*.sh"], cwd=ROOT, text=True
+        ).split("\0")
+        scripts = {Path(path): (ROOT / path).read_bytes() for path in paths if path}
+        for autocrlf in ("true", "input", "false"):
+            with self.subTest(autocrlf=autocrlf), TemporaryDirectory() as directory:
+                root = Path(directory)
+                git = [
+                    "git", "-c", f"core.autocrlf={autocrlf}",
+                    "-c", "core.safecrlf=false", "-c", f"core.attributesFile={os.devnull}",
+                ]
+                subprocess.run([*git, "init", "-q"], cwd=root, check=True)
+                (root / ".gitattributes").write_bytes((ROOT / ".gitattributes").read_bytes())
+                for path, source in scripts.items():
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_bytes(source)
+                note = root / "notes.txt"
+                note.write_bytes(b"Ordinary text.\n")
+                subprocess.run(
+                    [*git, "add", "--", ".gitattributes", "notes.txt",
+                     *(path.as_posix() for path in scripts)],
+                    cwd=root, check=True,
+                )
+                for path in scripts:
+                    (root / path).unlink()
+                note.unlink()
+                subprocess.run([*git, "checkout-index", "--all"], cwd=root, check=True)
+                for path, source in scripts.items():
+                    self.assertEqual(
+                        (root / path).read_bytes(), source.replace(b"\r\n", b"\n"), str(path)
+                    )
+                expected_note = b"Ordinary text.\r\n" if autocrlf == "true" else b"Ordinary text.\n"
+                self.assertEqual(note.read_bytes(), expected_note)
+                result = subprocess.run(
+                    ["sh", "scripts/quality/check.sh", "--help"],
+                    cwd=root, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class GuidanceTests(unittest.TestCase):
