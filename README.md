@@ -6,6 +6,19 @@ erp4us aims to make business software composable: organizations should be able t
 
 **Status: integration preview, not an ERP release.** Master Data accepts verified OAuth access tokens and enforces tenant and organization grants. The [First Working ERP integration](docs/development/first-working-erp.md) adds an isolated Keycloak demo login and a stored NovaMotion bill-of-materials preview. The full customer-order-to-shipment process is not yet available. Do not deploy publicly or use real business data. Project materials are licensed under [Apache-2.0](LICENSE).
 
+## Public repository map
+
+The initial extraction under [migration #190](https://github.com/erp4us-org/erp4us/issues/190) has landed in the following repositories:
+
+| Repository | Responsibility |
+| --- | --- |
+| [erp4us](https://github.com/erp4us-org/erp4us) | Business services, architecture, requirements and roadmap |
+| [erp4us-ui](https://github.com/erp4us-org/erp4us-ui) | Angular workspace, design system and browser tests |
+| [erp4us-sdk](https://github.com/erp4us-org/erp4us-sdk) | Technical Rust crates and shared protocol compatibility |
+| [erp4us-platform](https://github.com/erp4us-org/erp4us-platform) | Public orchestration, integration and lifecycle tooling |
+
+See the [project website](https://erp4us.org) for the public entry point. The extraction is not yet a completed cutover: existing monorepo development paths below remain supported during reconciliation of open PRs and validation of replacement integration paths. The SDK consumer rehearsal uses immutable Cargo Git revisions; a crates.io distribution is deferred. No independent production distribution is claimed.
+
 ## Run the first slice
 
 Prerequisites: Docker Engine 28+ or Docker Desktop with Compose v2, `openssl`, and Python 3 for the smoke test. From the repository root:
