@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 use tokio::time::{Instant, timeout_at};
 
 mod fake;
+mod openai;
 pub use fake::FakeProvider;
+pub use openai::{OpenAiConfigError, OpenAiProvider};
 
 /// One configured model profile; its ID is independent of the provider protocol.
 pub struct ModelDescriptor<'a> {
@@ -83,6 +85,7 @@ pub enum ModelError {
     InvalidRequest,
     BudgetExceeded,
     MalformedResult,
+    Refused,
     Cancelled,
 }
 
@@ -102,10 +105,12 @@ pub enum ModelOutcome {
 /// Payload-free dependency errors; providers must redact diagnostics at their boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderError {
+    UnsupportedCapability,
     Unavailable,
     TimedOut,
     BudgetExceeded,
     MalformedResult,
+    Refused,
 }
 
 pub trait ModelProvider {
@@ -181,8 +186,12 @@ impl<P: ModelProvider> ModelAdapter<P> {
                     FallbackReason::TimedOut,
                 ));
             }
+            Ok(Err(ProviderError::UnsupportedCapability)) => {
+                return Err(ModelError::UnsupportedCapability);
+            }
             Ok(Err(ProviderError::BudgetExceeded)) => return Err(ModelError::BudgetExceeded),
             Ok(Err(ProviderError::MalformedResult)) => return Err(ModelError::MalformedResult),
+            Ok(Err(ProviderError::Refused)) => return Err(ModelError::Refused),
         };
         response
             .validate(request, &descriptor, budget)
