@@ -2,7 +2,9 @@
 
 Development checkpoint: 2026-12-05. This is a dependency and priority order, not a release schedule. Workstreams may overlap. The existing GitHub milestone IDs, requirement IDs and historical evidence remain stable. A verified development slice is not a production release.
 
-## Delivery sequence
+## GitHub milestone map
+
+### Delivery sequence
 
 | Order | Workstream and existing milestone | State | Exit evidence / remaining work |
 |---|---|---|---|
