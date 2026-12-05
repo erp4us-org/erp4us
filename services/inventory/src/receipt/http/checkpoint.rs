@@ -1,4 +1,5 @@
-use super::{Api, ReceiptPath, Rejection, UNAVAILABLE, application};
+use super::{Api, ReceiptPath, Rejection, UNAVAILABLE};
+use crate::receipt::application;
 use axum::{
     Json, Router,
     extract::{Path, State},

@@ -2344,7 +2344,8 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(prepared["state"], "prepared");
-    assert_ne!(prepared["receipt_id"], body["receipt"]["receipt_id"]);
+    let original_receipt_id = intent.command.receipt_id.to_string();
+    assert_ne!(prepared["receipt_id"], original_receipt_id);
     let (status, _, posted) = call(
         address,
         Method::POST,
