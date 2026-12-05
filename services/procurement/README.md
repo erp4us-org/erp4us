@@ -22,6 +22,22 @@ The route requires `procurement.manual-draft.write`. Article lookup also require
 
 Review the non-binding proposal before separately posting its `command` to `/v1/procurement/manual-drafts/{draft_id}`. The Article evidence is not a stored reference; the proposed line carries the description, quantity and unit. Supplier and price are missing. The preview does not resolve a machine, check stock or a BOM, consult suppliers, reserve IDs, or save anything. This additive route requires no migration, deployment change, or new grant. Removing it on rollback does not affect drafts saved via the existing endpoint.
 
+## Review a pasted supplier confirmation
+
+On an issued purchase batch, a buyer with `procurement.purchase-order.read` can send `{"text":"…"}` to `POST /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview`. Use the supplier code and the purchase order and line UUIDs shown by the authorized purchase batch read. For example, paste:
+
+```text
+Supplier: SUP-1042
+Purchase order: 00000000-0000-4000-8000-000000000101
+Line: 00000000-0000-4000-8000-000000000102
+Quantity: 20 EA
+Delivery date: 2027-03-17
+```
+
+The [v1 contract](../../contracts/openapi/procurement-v1.yaml) defines this bounded format. Review the proposed quantity and date against the numbered lines of the original paste. A match shows the issued line, historical supplier and ordered quantity, and flags a quantity difference. Check any missing, invalid, duplicate or unrecognized lines against the source before relying on the proposal. For example, `Delivery date: as agreed` cannot establish a date. The issued record has no requested or previously confirmed date to compare. The plan selects the batch; neither the text nor a guessed ID can extend the verified scope. A matching code identifies the issued supplier snapshot, not the sender.
+
+This is the read-only slice of [#139](https://github.com/erp4us-org/erp4us/issues/139). The paste and result are not retained, and the endpoint neither produces an executable command nor contacts suppliers or other services. The same text against the same batch produces the same proposal without a model. There is no migration or new grant. Rolling back removes only the preview route.
+
 ## Save and reopen a manual purchase draft
 
 The [manual purchase slice](https://github.com/erp4us-org/erp4us/issues/228) lets a buyer save a single line, such as a one-off calibration service, without Inventory, a material plan, a BOM or a catalog item. Use `POST /v1/procurement/manual-drafts/{draft_id}` with a client-generated UUID and `expected_revision: 0` to start. Send a new `command_id` and the current revision to replace the line. `GET` on the same path reopens the latest revision. This is an additive change to the [v1 Procurement HTTP contract](../../contracts/openapi/procurement-v1.yaml).

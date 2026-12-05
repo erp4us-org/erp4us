@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.2.0
+  version: 1.3.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -304,6 +304,49 @@ paths:
         '409':
           description: 'Incomplete approvals, stale terms or policy, changed command intent, or plan already issued'
         '503': { description: 'No applicable policy, storage unavailable, or commit outcome uncertain' }
+  /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/ReceiptPlan'
+    post:
+      operationId: previewSupplierConfirmation
+      description: >
+        Read-only review of pasted text for one issued purchase line. Requires
+        procurement.purchase-order.read in the verified tenant and organization.
+        Within the issued batch for this plan, matches an exact supplier code from
+        the issuance snapshot, purchase order UUID and purchase line UUID. The
+        text does not authenticate the supplier. Exposes issued quantity for
+        comparison, with no inferred requested or prior confirmed date (the
+        issued batch has neither). Even a complete match is non-binding: this
+        review saves nothing, generates no command and calls no other service.
+        Identical input against the same issued batch has the same result.
+        JSON bodies are limited to 8192 bytes and responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PreviewSupplierConfirmation' }
+            example:
+              text: |
+                Supplier: SUP-1042
+                Purchase order: 00000000-0000-4000-8000-000000000101
+                Line: 00000000-0000-4000-8000-000000000102
+                Quantity: 20 EA
+                Delivery date: 2027-03-17
+      responses:
+        '200':
+          description: Extracted evidence and review gaps, with issued line details only for an exact match
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierConfirmationReview' }
+        '400': { description: 'Invalid scope selectors, plan ID, JSON object or paste limits' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No issued batch for this plan in the verified scope }
+        '503': { description: Review capacity exhausted or issued purchase evidence unavailable }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/receipt-source:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -881,6 +924,109 @@ components:
         terms_revision: { $ref: '#/components/schemas/PositiveRevision' }
         policy_id: { $ref: '#/components/schemas/CanonicalId' }
         policy_revision: { $ref: '#/components/schemas/PositiveRevision' }
+    PreviewSupplierConfirmation:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: >
+            Non-blank UTF-8 paste, at most 4096 decoded bytes and 32 physical lines.
+            Use LF or CRLF and one case-sensitive label per line, followed immediately
+            by a colon: Supplier (issued code), Purchase order (issued canonical
+            UUID), Line (issued canonical UUID), Quantity (1–1000000 unpadded whole
+            pieces followed by one space and EA), Delivery date (actual Gregorian
+            YYYY-MM-DD, year 0001–9999). The order of labels is free. Surrounding
+            spaces and tabs are trimmed; blank lines are ignored. Other control
+            characters are rejected. Unrecognized non-blank lines are reported
+            by number and never interpreted; repeated labels are ambiguous even
+            if their values agree. No multi-line or split schedules are inferred.
+    ConfirmationSourceLines:
+      type: array
+      maxItems: 32
+      uniqueItems: true
+      items: { type: integer, minimum: 1, maximum: 32 }
+      description: One-based physical line numbers in pasted text, in input order.
+    ConfirmationField:
+      type: object
+      additionalProperties: false
+      required: [status, value, source_lines]
+      properties:
+        status: { type: string, enum: [missing, invalid, ambiguous, extracted] }
+        value:
+          type: [string, 'null']
+          description: Only present as a non-null value for a unique, valid occurrence.
+        source_lines: { $ref: '#/components/schemas/ConfirmationSourceLines' }
+      oneOf:
+        - properties: { status: { const: missing }, value: { type: 'null' }, source_lines: { maxItems: 0 } }
+        - properties: { status: { const: invalid }, value: { type: 'null' }, source_lines: { minItems: 1, maxItems: 1 } }
+        - properties: { status: { const: ambiguous }, value: { type: 'null' }, source_lines: { minItems: 2 } }
+        - properties: { status: { const: extracted }, value: { type: string }, source_lines: { minItems: 1, maxItems: 1 } }
+    SupplierConfirmationReview:
+      type: object
+      additionalProperties: false
+      required: [plan_id, extracted, resolution]
+      properties:
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        extracted:
+          type: object
+          additionalProperties: false
+          required: [supplier_code, purchase_order_id, purchase_line_id, proposed_pieces, proposed_delivery_date, unrecognized_lines]
+          properties:
+            supplier_code:
+              $ref: '#/components/schemas/ConfirmationField'
+              properties:
+                value: { pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
+            purchase_order_id:
+              $ref: '#/components/schemas/ConfirmationField'
+              properties:
+                value: { oneOf: [{ $ref: '#/components/schemas/CanonicalId' }, { type: 'null' }] }
+            purchase_line_id:
+              $ref: '#/components/schemas/ConfirmationField'
+              properties:
+                value: { oneOf: [{ $ref: '#/components/schemas/CanonicalId' }, { type: 'null' }] }
+            proposed_pieces:
+              $ref: '#/components/schemas/ConfirmationField'
+              properties:
+                value: { oneOf: [{ $ref: '#/components/schemas/Pieces' }, { type: 'null' }] }
+              description: Proposed quantity in EA, as an exact whole-piece string.
+            proposed_delivery_date:
+              $ref: '#/components/schemas/ConfirmationField'
+              properties:
+                value: { format: date, pattern: '^(?!0000)[0-9]{4}-[0-9]{2}-[0-9]{2}(?![\s\S])' }
+              description: Proposed calendar date, with no time or timezone.
+            unrecognized_lines: { $ref: '#/components/schemas/ConfirmationSourceLines' }
+        resolution:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: { type: string, enum: [incomplete_references, no_match] }
+              description: At least one reference was missing, invalid or ambiguous, or the exact triple did not match in this batch.
+            - type: object
+              additionalProperties: false
+              required: [status, line, quantity_differs]
+              properties:
+                status: { const: matched }
+                quantity_differs:
+                  type: [boolean, 'null']
+                  description: Comparison with the issued quantity; null when no valid quantity was extracted.
+                line:
+                  type: object
+                  additionalProperties: false
+                  required: [purchase_order_id, purchase_line_id, supplier, sku, revision, unit, ordered_pieces]
+                  properties:
+                    purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+                    purchase_line_id: { $ref: '#/components/schemas/CanonicalId' }
+                    supplier: { $ref: '#/components/schemas/SupplierSnapshot' }
+                    sku: { $ref: '#/components/schemas/Sku' }
+                    revision: { $ref: '#/components/schemas/OptionalRevision' }
+                    unit: { const: EA }
+                    ordered_pieces: { $ref: '#/components/schemas/Pieces' }
     IssuedPurchaseLine:
       type: object
       additionalProperties: false
@@ -899,20 +1045,21 @@ components:
       required: [purchase_order_id, supplier, total, lines]
       properties:
         purchase_order_id: { $ref: '#/components/schemas/Id' }
-        supplier:
-          type: object
-          additionalProperties: false
-          required: [id, code, name]
-          properties:
-            id: { $ref: '#/components/schemas/Id' }
-            code: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
-            name: { type: string, minLength: 1, maxLength: 120 }
+        supplier: { $ref: '#/components/schemas/SupplierSnapshot' }
         total: { $ref: '#/components/schemas/Amount' }
         lines:
           type: array
           minItems: 1
           maxItems: 32
           items: { $ref: '#/components/schemas/IssuedPurchaseLine' }
+    SupplierSnapshot:
+      type: object
+      additionalProperties: false
+      required: [id, code, name]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        code: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
+        name: { type: string, minLength: 1, maxLength: 120 }
     IssuedPurchaseBatch:
       type: object
       additionalProperties: false

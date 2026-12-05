@@ -238,6 +238,17 @@ struct ReceiptSourceLine {
     ordered_pieces: String,
 }
 
+#[derive(Serialize)]
+pub(super) struct ConfirmationLine {
+    purchase_order_id: Uuid,
+    purchase_line_id: Uuid,
+    supplier: Supplier,
+    sku: String,
+    revision: Option<String>,
+    unit: &'static str,
+    pub(super) ordered_pieces: String,
+}
+
 impl Batch {
     /// Call only for a new issuance after verifying scope, issuer separation and all
     /// stages against the same policy, saved terms, and whole EUR total. The caller
@@ -326,6 +337,44 @@ impl Batch {
 
     pub(super) fn plan_id(&self) -> Uuid {
         self.plan_id
+    }
+
+    pub(super) fn confirmation_line(
+        &self,
+        supplier_code: &str,
+        order_id: Uuid,
+        line_id: Uuid,
+    ) -> Result<Option<ConfirmationLine>, IssueFailure> {
+        let mut matches = self
+            .orders
+            .iter()
+            .filter(|order| order.order_id == order_id && order.supplier.code == supplier_code)
+            .flat_map(|order| order.lines.iter().map(move |line| (order, line)))
+            .filter(|(_, line)| line.line_id == line_id);
+        let Some((order, line)) = matches.next() else {
+            return Ok(None);
+        };
+        let (item, pin) = line.row.key();
+        if matches.next().is_some()
+            || !valid_supplier(&order.supplier)
+            || !sku(item)
+            || pin.is_some_and(|value| !revision(value))
+        {
+            return Err(IssueFailure::Unavailable);
+        }
+        Ok(Some(ConfirmationLine {
+            purchase_order_id: order_id,
+            purchase_line_id: line_id,
+            supplier: order.supplier.clone(),
+            sku: item.into(),
+            revision: pin.map(str::to_owned),
+            unit: "EA",
+            ordered_pieces: line
+                .row
+                .whole_pieces()
+                .ok_or(IssueFailure::Unavailable)?
+                .to_string(),
+        }))
     }
 
     pub(super) fn replay(self, intent: Intent, actor_id: Uuid) -> Result<Self, IssueFailure> {
@@ -570,11 +619,7 @@ impl TryFrom<Batch> for IssuedBatch {
 // Check the historical snapshot shape, not whether the supplier is still active.
 fn valid_supplier(supplier: &Supplier) -> bool {
     !supplier.id.is_nil()
-        && (1..=32).contains(&supplier.code.len())
-        && supplier
-            .code
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'-')
+        && Supplier::valid_code(&supplier.code)
         && (1..=120).contains(&supplier.name.chars().count())
         && !supplier.name.trim().is_empty()
         && !supplier.name.chars().any(char::is_control)
@@ -647,6 +692,27 @@ pub(super) mod tests {
 
     fn ids() -> impl Iterator<Item = Uuid> {
         (100..).map(Uuid::from_u128)
+    }
+
+    #[test]
+    fn confirmation_matches_only_a_line_of_the_exact_issued_order_and_supplier() {
+        let (draft, terms, _) = fixture(true);
+        let mut ids = ids();
+        let batch = Batch::form(&draft, &terms, ORIGIN, APPROVED, || ids.next().unwrap()).unwrap();
+        let [first, second] = batch.orders.as_slice() else {
+            panic!("expected two issued orders");
+        };
+        let find = |supplier, line| {
+            batch
+                .confirmation_line(supplier, first.order_id, line)
+                .unwrap()
+        };
+        let matched = find(&first.supplier.code, first.lines[0].line_id).unwrap();
+        assert_eq!(matched.purchase_order_id, first.order_id);
+        assert_eq!(matched.purchase_line_id, first.lines[0].line_id);
+        assert_eq!(matched.supplier, first.supplier);
+        assert!(find(&first.supplier.code, second.lines[0].line_id).is_none());
+        assert!(find(&second.supplier.code, first.lines[0].line_id).is_none());
     }
 
     pub(crate) fn approval_fixture() -> (Scope, Draft, Saved, Policy, Intent, [Record; 2]) {

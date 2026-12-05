@@ -686,6 +686,51 @@ for invalid in (
     }}},
 ):
     assert not preview_result.is_valid({**preview_base, "resolution": invalid})
+confirmation_operation = procurement_api["paths"][
+    "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview"
+]["post"]
+assert confirmation_operation["operationId"] == "previewSupplierConfirmation"
+assert set(confirmation_operation["responses"]) == {"200", "400", "401", "403", "404", "503"}
+confirmation_input = api_validator(procurement_api, "PreviewSupplierConfirmation")
+confirmation_example = confirmation_operation["requestBody"]["content"]["application/json"]["example"]
+confirmation_input.validate(confirmation_example)
+for invalid in ({}, {"text": ""}, {"text": "x" * 4097}, {**confirmation_example, "tenant_id": str(uuid4())}):
+    assert not confirmation_input.is_valid(invalid)
+
+confirmation_review = api_validator(procurement_api, "SupplierConfirmationReview")
+confirmation_line = {
+    "purchase_order_id": str(uuid4()), "purchase_line_id": str(uuid4()),
+    "supplier": {"id": str(uuid4()), "code": "SUP-1042", "name": "Synthetic supplier"},
+    "sku": "ENDPLATE", "revision": None, "unit": "EA", "ordered_pieces": "12",
+}
+confirmed = {
+    "plan_id": str(uuid4()),
+    "extracted": {
+        key: {"status": "extracted", "value": value, "source_lines": [index]}
+        for index, (key, value) in enumerate((
+            ("supplier_code", "SUP-1042"), ("purchase_order_id", confirmation_line["purchase_order_id"]),
+            ("purchase_line_id", confirmation_line["purchase_line_id"]),
+            ("proposed_pieces", "20"), ("proposed_delivery_date", "2027-03-17"),
+        ), start=1)
+    },
+    "resolution": {"status": "matched", "line": confirmation_line, "quantity_differs": True},
+}
+confirmed["extracted"]["unrecognized_lines"] = []
+confirmation_review.validate(confirmed)
+incomplete_confirmation = deepcopy(confirmed)
+incomplete_confirmation["extracted"]["purchase_line_id"] = {
+    "status": "ambiguous", "value": None, "source_lines": [3, 6],
+}
+incomplete_confirmation["resolution"] = {"status": "incomplete_references"}
+confirmation_review.validate(incomplete_confirmation)
+for key, value in (("proposed_pieces", "20.5"), ("proposed_delivery_date", "2027-02-29"),
+                   ("supplier_code", "sup-1042"), ("purchase_line_id", None)):
+    invalid = deepcopy(confirmed)
+    invalid["extracted"][key]["value"] = value
+    assert not confirmation_review.is_valid(invalid)
+assert not confirmation_review.is_valid({**confirmed, "command": {}})
+assert not confirmation_review.is_valid({**confirmed, "resolution": {"status": "no_match", "line": confirmation_line}})
+
 draft_terms = api_validator(procurement_api, "SavePurchaseTerms")
 terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
     {"sku": "NM-ENDPLATE", "revision": None, "supplier_id": str(uuid4()), "unit_price": "30.10"},
