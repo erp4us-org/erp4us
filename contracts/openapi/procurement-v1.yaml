@@ -1,11 +1,44 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.1.0
+  version: 1.2.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
 paths:
+  /v1/procurement/manual-draft-preview:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: previewManualPurchaseDraft
+      description: >
+        Read-only preview for an explicitly selected manual purchase origin. Requires
+        procurement.manual-draft.write. Text, exact name and exact SKU also require
+        master-data.article.read and use the exact Master Data Article API with the same
+        bearer and verified scope. A unique match is shown as evidence for review; missing
+        and ambiguous matches have no proposed command. Choose free_text explicitly to
+        use an unverified description without consulting Master Data. Nothing is saved or
+        reserved by this request, including the IDs. No machine, BOM, supplier or price is
+        inferred. Review the proposal before separately calling saveManualPurchaseDraft
+        using the proposed draft_id and command. Keep those same IDs and body when retrying
+        an uncertain save. The save endpoint still enforces its own grants and revisions.
+        Request bodies are limited to 4096 bytes; responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PreviewManualDraft' }
+      responses:
+        '200':
+          description: A non-binding proposal or an exact lookup that requires clarification
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManualDraftPreview' }
+        '400': { description: 'Invalid scope selectors, malformed or oversized input, unsupported syntax, quantity or origin' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant in Procurement or Master Data }
+        '503': { description: Preview capacity exhausted or Master Data unavailable or returned invalid evidence }
   /v1/procurement/manual-drafts/{draft_id}:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -439,6 +472,139 @@ components:
               pattern: '^https?://'
               maxLength: 2048
               description: Absolute ASCII HTTP(S) URL with a host and without userinfo or whitespace. Stored as supplied.
+    PreviewManualDraft:
+      type: object
+      additionalProperties: false
+      required: [origin, draft_id, command_id, input]
+      properties:
+        origin: { type: string, const: manual }
+        draft_id:
+          $ref: '#/components/schemas/CanonicalId'
+          description: Client-generated draft ID for a separate create.
+        command_id:
+          $ref: '#/components/schemas/CanonicalId'
+          description: Client-generated command ID for a separate create.
+        input:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [kind, text]
+              properties:
+                kind: { type: string, const: text }
+                text:
+                  type: string
+                  maxLength: 560
+                  description: >
+                    At most 560 UTF-8 bytes and no control characters. Supported forms:
+                    "Order <quantity> new <Article name> for the machine",
+                    "Bestelle <quantity> neue <Article name> für die Maschine", or
+                    "Bestell mir bitte <quantity> neue <Article name> für die Maschine".
+                    Optional final period. Quantity is 1–999999 in canonical decimal digits,
+                    or twenty/zwanzig in the corresponding language. The Article name uses
+                    case-, whitespace- and normalization-sensitive equality.
+            - type: object
+              additionalProperties: false
+              required: [kind, name, quantity]
+              properties:
+                kind: { type: string, const: exact_name }
+                name: { $ref: '#/components/schemas/PreviewArticleName' }
+                quantity: { $ref: '#/components/schemas/PreviewPieces' }
+            - type: object
+              additionalProperties: false
+              required: [kind, sku, quantity]
+              properties:
+                kind: { type: string, const: exact_sku }
+                sku: { $ref: '#/components/schemas/PreviewArticleSku' }
+                quantity: { $ref: '#/components/schemas/PreviewPieces' }
+            - type: object
+              additionalProperties: false
+              required: [kind, description, quantity]
+              properties:
+                kind: { type: string, const: free_text }
+                description: { $ref: '#/components/schemas/ManualDraftDescription' }
+                quantity: { $ref: '#/components/schemas/PreviewPieces' }
+    PreviewPieces: { type: integer, minimum: 1, maximum: 999999, description: Whole pieces (EA). }
+    PreviewArticleName:
+      type: string
+      minLength: 1
+      maxLength: 120
+      description: Non-blank exact Article name without control characters.
+    PreviewArticleSku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
+    PreviewArticle:
+      type: object
+      additionalProperties: false
+      required: [id, sku, name, revision]
+      properties:
+        id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/PreviewArticleSku' }
+        name: { $ref: '#/components/schemas/PreviewArticleName' }
+        revision: { type: integer, minimum: 1, maximum: 4294967295, description: Master Data Article record revision. }
+    ProposedManualDraft:
+      type: object
+      additionalProperties: false
+      required: [draft_id, missing_details, command]
+      properties:
+        draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        missing_details: { type: array, const: [supplier, price] }
+        command:
+          allOf:
+            - $ref: '#/components/schemas/SaveManualDraft'
+            - properties:
+                expected_revision: { const: 0 }
+                line:
+                  required: [quantity, unit]
+                  properties:
+                    quantity: { $ref: '#/components/schemas/PreviewQuantity' }
+                    unit: { const: EA }
+                    price: { type: 'null' }
+                    supplier_id: { type: 'null' }
+                    source: { type: 'null' }
+          description: An unsaved create command. Even with Article evidence, only the description and exact quantity in EA are carried into the draft line.
+    PreviewQuantity: { type: string, pattern: '^[1-9][0-9]{0,5}(?![\s\S])', description: Exact whole-piece quantity. }
+    ManualDraftPreview:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, organization_id, actor_id, quantity, unit, resolution]
+      properties:
+        tenant_id: { $ref: '#/components/schemas/CanonicalId' }
+        organization_id: { $ref: '#/components/schemas/CanonicalId' }
+        actor_id: { $ref: '#/components/schemas/CanonicalId' }
+        quantity: { $ref: '#/components/schemas/PreviewQuantity' }
+        unit: { type: string, const: EA }
+        resolution:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [status, article, proposal]
+              properties:
+                status: { type: string, const: exact_article }
+                article: { $ref: '#/components/schemas/PreviewArticle' }
+                proposal: { $ref: '#/components/schemas/ProposedManualDraft' }
+            - type: object
+              additionalProperties: false
+              required: [status, proposal]
+              properties:
+                status: { type: string, const: free_text, description: Explicitly selected unverified description. }
+                proposal: { $ref: '#/components/schemas/ProposedManualDraft' }
+            - type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: { type: string, const: no_match }
+            - type: object
+              additionalProperties: false
+              required: [status, candidates, has_more]
+              properties:
+                status: { type: string, const: ambiguous }
+                candidates:
+                  type: array
+                  minItems: 2
+                  maxItems: 5
+                  description: Exact scoped matches sorted by SKU. Select an exact SKU or explicitly switch to free text to proceed.
+                  items: { $ref: '#/components/schemas/PreviewArticle' }
+                has_more: { type: boolean, description: Master Data found more than five matches. }
+              if: { properties: { has_more: { const: true } } }
+              then: { properties: { candidates: { minItems: 5 } } }
     SaveManualDraft:
       type: object
       additionalProperties: false

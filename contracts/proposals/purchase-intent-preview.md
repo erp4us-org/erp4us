@@ -1,11 +1,12 @@
 # Purchase intent to terms review proof
 
-Status: in-process backend proof for [#225](https://github.com/erp4us-org/erp4us/issues/225), supporting the reference scenario in [#192](https://github.com/erp4us-org/erp4us/issues/192). It adds no published API, capability, permission, dependencies or stored data. The existing contracts are unchanged; there is no migration.
+Status: in-process terms review proof for [#225](https://github.com/erp4us-org/erp4us/issues/225), supporting the reference scenario in [#192](https://github.com/erp4us-org/erp4us/issues/192). The planned-terms proof adds no API, permission, dependencies or stored data. The separate [manual purchase preview](../../services/procurement/README.md#preview-a-manual-purchase) uses the same parser and does not use this terms planner.
 
 A buyer can interpret “Order twenty new input sockets for the machine” as **20 EA**, then see whether an existing scoped proposal can represent those exact terms. `procurement::purchase_intent` accepts the following bounded text forms, with optional final period:
 
 - `Order <quantity> new <Article name> for the machine`
 - `Bestelle <quantity> neue <Article name> für die Maschine`
+- `Bestell mir bitte <quantity> neue <Article name> für die Maschine`
 
 Quantity is a positive integer from 1 to 1,000,000, or `twenty` / `zwanzig` in the respective form. Names are passed verbatim to exact Master Data lookup. Structured input accepts the same quantity and either an exact name or an exact SKU; the proof requires no AI. The buyer selects a machine context and, where applicable, the existing shortage plan to review. Here, machine context means a Manufacturing product and revision, not an installed asset or a maintenance record. The parser does not resolve pronouns, infer a quantity to purchase from gross demand, or select a machine or supplier.
 
@@ -26,6 +27,6 @@ The only price source in this proof is the saved EUR unit price for the exact pr
 
 If eligible, the result contains the scoped evidence, quantity, supplier and exact EUR total plus the path and body for the existing `saveDraftPurchaseTermsByPlan` POST. The body contains only a fresh command ID supplied for review, the expected terms revision, and the complete row key, supplier ID and canonical unit price; a missing material revision is explicitly `null`. Quantity and unit are shown separately because the owner takes them from its immutable proposal. A separate authorized save would create a new non-binding terms revision on the existing proposal; approvals of earlier revisions would not carry over. The planner makes no network calls or writes, and it does not approve, issue, communicate with suppliers or place orders. Owner reads are snapshots; only the owner can revalidate authorization, command identity and revision at write time.
 
-A missing selection or missing proposal is shown as missing context. Explicit ad hoc origin is unsupported even if a matching shortage plan happens to exist. For example, a consultant buying a one-off service without a BOM needs a Procurement-owned manual-origin draft and a way to save and reopen it under the owner’s rules. That remains an implementation dependency in [#125](https://github.com/erp4us-org/erp4us/issues/125).
+A missing selection or missing proposal is shown as missing context. This terms planner does not support ad hoc origins even if a matching shortage plan happens to exist. For a one-off service without a BOM, use the [manual draft contract](../../services/procurement/README.md#save-and-reopen-a-manual-purchase-draft).
 
 Run `cargo test --locked -p procurement` for the synthetic proof. These tests cover the in-process decision and exact command serialization, not live owner reads, authorization or persistence.

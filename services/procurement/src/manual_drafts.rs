@@ -78,7 +78,7 @@ struct SavedLine {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum MissingDetail {
+pub(super) enum MissingDetail {
     Quantity,
     Unit,
     Supplier,
@@ -170,6 +170,27 @@ impl Source {
 }
 
 impl Command {
+    pub(super) fn proposed_create(
+        command_id: Uuid,
+        description: String,
+        quantity: String,
+    ) -> Result<Self, Failure> {
+        let command = Self {
+            command_id,
+            expected_revision: 0,
+            line: Line {
+                description,
+                quantity: Some(quantity),
+                unit: Some("EA".into()),
+                price: None,
+                supplier_id: None,
+                source: None,
+            },
+        };
+        command.validate()?;
+        Ok(command)
+    }
+
     pub(super) fn validate(&self) -> Result<(), Failure> {
         if self.expected_revision < 0
             || !valid_text(&self.line.description)

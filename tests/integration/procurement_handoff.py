@@ -204,6 +204,8 @@ def exercise(plan, expected):
     if os.getenv("ERP4US_PURCHASE_TERMS_E2E") == "1":
         from procurement_terms import exercise as exercise_terms
         from procurement_manual_drafts import exercise as exercise_manual_drafts
+        from procurement_manual_preview import exercise as exercise_manual_preview
 
         exercise_manual_drafts(PROCUREMENT, manage)
+        exercise_manual_preview(PROCUREMENT, manage)
         exercise_terms(proposal)

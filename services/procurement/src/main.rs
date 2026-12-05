@@ -5,6 +5,7 @@ mod budget_policy;
 mod consumer;
 mod drafts;
 mod manual_drafts;
+mod master_data;
 mod material_plan;
 mod partners;
 mod purchase_batch;

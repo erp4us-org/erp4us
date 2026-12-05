@@ -29,7 +29,7 @@ pub enum InvalidIntent {
 
 impl<'a> Intent<'a> {
     /// Supported forms: `Order <quantity> new <Article name> for the machine`
-    /// and `Bestelle <quantity> neue <Article name> für die Maschine`.
+    /// and `Bestelle` / `Bestell mir bitte <quantity> neue <Article name> für die Maschine`.
     /// The Article name is passed verbatim to Master Data's exact-name lookup.
     pub fn parse(text: &'a str) -> Result<Self, InvalidIntent> {
         if text.len() > 560 || text.chars().any(char::is_control) {
@@ -44,6 +44,7 @@ impl<'a> Intent<'a> {
             (body, "new ", "twenty")
         } else if let Some(body) = text
             .strip_prefix("Bestelle ")
+            .or_else(|| text.strip_prefix("Bestell mir bitte "))
             .and_then(|text| text.strip_suffix(" für die Maschine"))
         {
             (body, "neue ", "zwanzig")

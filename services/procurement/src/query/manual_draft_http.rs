@@ -20,7 +20,7 @@ use axum::{
 use tokio::time::Instant;
 
 const READ_PERMISSION: &str = "procurement.manual-draft.read";
-const WRITE_PERMISSION: &str = "procurement.manual-draft.write";
+pub(super) const WRITE_PERMISSION: &str = "procurement.manual-draft.write";
 const BODY_LIMIT: usize = 8 * 1024;
 
 pub(super) fn routes() -> Router<Api> {
