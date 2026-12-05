@@ -27,6 +27,53 @@ Pass multiple named groups in order or use `--all` (also the default). Use `./sc
 
 When changing enforcement, also run `python3 tests/quality/prove_native.py`. It exercises both passing and intentionally invalid inputs with the installed Rust, UI, OpenAPI and workflow tools. It uses temporary files or standard input, never application sources.
 
+### Backend development image
+
+Prefer the Linux amd64 Sortie backend image for local `--rust` checks. [Platform publication run 47545474634, attempt 1](https://github.com/erp4us-org/erp4us-platform/actions/runs/47545474634/attempts/1) qualified tag `source-46ec6438e3fb8923c23819daf91456eb89803b00-run-47545474634-1` on `main` at `46ec6438e3fb8923c23819daf91456eb89803b00`. Pull by the manifest subject digest below. For pin updates, verify the producer workflow and source revision as described in the [Platform runbook](https://github.com/erp4us-org/erp4us-platform/blob/46ec6438e3fb8923c23819daf91456eb89803b00/docs/development/sortie-images.md) and follow the existing dependency maintenance policy.
+
+Run from the root of the assigned checkout as its non-root owner on a disposable runner. Use synthetic fixtures and a checkout free of local credentials or `.env` files. Pull on the host using anonymous access if available or approved runner-scoped package-read access. Keep GitHub operations on the host.
+
+```sh
+(
+  set -eu
+  image=ghcr.io/erp4us-org/erp4us-sortie-backend@sha256:56f9d522592d9a1b2792d3e3cd721bca9ace5080ea3cc47f84fb8e8137e134fe
+  test "$(id -u)" -ne 0
+  test -O "$PWD"
+  git rev-parse HEAD
+  docker pull --platform linux/amd64 "$image"
+  docker run --rm --init --platform linux/amd64 \
+    --user "$(id -u):$(id -g)" --workdir /workspace \
+    --env HOME=/tmp/agent-home \
+    --env CARGO_HOME=/tmp/agent-home/cargo \
+    --env CARGO_TARGET_DIR=/tmp/agent-home/target \
+    --env MAVEN_OPTS=-Duser.home=/tmp/agent-home \
+    --mount "type=bind,src=$PWD,dst=/workspace" \
+    "$image" /bin/bash -ec '
+      id
+      test "$(id -u)" -ne 0
+      test ! -e /var/run/docker.sock
+      mkdir -p "$CARGO_HOME"
+      probe=$(mktemp /workspace/.backend-smoke.XXXXXX)
+      trap "rm -f -- \"\$probe\"" EXIT
+      printf "%s\n" synthetic-backend-smoke > "$probe"
+      test "$(cat "$probe")" = synthetic-backend-smoke
+      rustc -V
+      cargo -V
+      cargo fmt --version
+      cargo clippy --version
+      python3 --version
+      java -version
+      mvn -version
+      cargo fetch --locked
+      ./scripts/quality/check.sh --rust
+    '
+)
+```
+
+The image includes Rust 1.100.0 with rustfmt and Clippy, Python 3.13, Temurin 21.0.13.1+2 and Maven 3.9.16. Use the checkout's `rust-toolchain.toml` to check compatibility. Cargo uses public dependencies from `Cargo.lock`; Java and Maven need no dependency installation for this repository's Rust suite. The example uses a disposable home, download cache and build directory. If reusing a cache, keep only dependency downloads, scoped to the checkout or agent slot and trust context; invalidate on toolchain, architecture or lockfile changes. Keep build outputs, credentials and dependency configuration out of shared caches.
+
+Use the [native setup above](#local-checks) on a disposable runner when Docker, GHCR access or a compatible verified image is unavailable. With the pinned toolchain installed, run `cargo fetch --locked` and `./scripts/quality/check.sh --rust`. Use the native Python environment for `--guidance` and `--contracts`; the backend image does not supply their Python packages. Run Docker-backed integration checks separately with the documented synthetic fixtures on a disposable runner with an isolated daemon. Do not mount a host home, credential store, another checkout or a shared Docker socket, and do not use privileged mode. Record the checkout revision, commands and results, including any fallback. Publication smoke evidence does not establish that the local checkout invocation passed.
+
 ## Mandatory runtime and supply-chain checks
 
 The wrapper is a static and workspace-unit entry point, not a substitute for real dependency tests or advisories. CI MUST retain the existing real MongoDB replica-set fixtures, NATS integration, Compose restart/outbox/restore and scope tests, npm audit, Playwright and axe, Rust advisories and cargo-deny, service image scan and independent infrastructure image scans. The Manufacturing Preview's separate identity advisory gate and explicit proof feature combinations are not modified by this foundation. For local equivalents see the [application quickstart](../../README.md) and [CI runbook](../development/ci.md). Use an isolated Compose project and unused loopback ports for integration work.
