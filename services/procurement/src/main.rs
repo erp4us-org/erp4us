@@ -15,6 +15,7 @@ mod receipt_projection;
 #[cfg(test)]
 mod receipt_wire;
 mod store;
+mod supplier_confirmation;
 mod terms;
 mod terms_store;
 

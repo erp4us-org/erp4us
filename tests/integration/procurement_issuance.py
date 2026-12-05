@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from identity_fixture import EXTERNAL_ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
 from procurement_handoff import PROCUREMENT, manage
+from procurement_supplier_confirmation import exercise as exercise_supplier_confirmation
 from sales_inventory import INVENTORY
 from smoke import request, wait_until_ready
 
@@ -95,6 +96,7 @@ def exercise(proposal, original_terms, original_command):
     assert not by_item and len(ids) == 2 + len(order["lines"])
     assert all(str(UUID(value)) == value and UUID(value).int for value in ids)
     assert sum(Decimal(line["line_total"]) for line in order["lines"]) == Decimal(batch["total"])
+    exercise_supplier_confirmation(call, base, batch)
 
     assert purchase(base, {**issue, "command_id": str(uuid4())}, bearer=issuer)[0] == 409
     # A distinct actor cannot use the original idempotency receipt.

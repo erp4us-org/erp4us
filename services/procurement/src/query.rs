@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 mod manual_draft_http;
 mod manual_preview_http;
+mod supplier_confirmation_http;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -535,6 +536,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .route("/v1/procurement/proposals/by-plan/{plan_id}", get(lookup))
             .merge(manual_draft_http::routes())
             .merge(manual_preview_http::routes())
+            .merge(supplier_confirmation_http::routes())
             .route(
                 "/v1/procurement/proposals/by-plan/{plan_id}/terms",
                 get(latest_terms)

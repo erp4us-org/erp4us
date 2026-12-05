@@ -125,6 +125,15 @@ pub(super) struct Supplier {
     pub name: String,
 }
 
+impl Supplier {
+    pub(super) fn valid_code(code: &str) -> bool {
+        (1..=32).contains(&code.len())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+    }
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum Currency {
     #[serde(rename = "EUR")]
