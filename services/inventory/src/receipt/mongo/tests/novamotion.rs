@@ -270,6 +270,20 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
         })
         .collect();
     assert_eq!(shortages, published_shortages);
+    let explanation = async || {
+        let read = crate::material_plan::shortages::read(db, scope, sales.order, sales.line, plan)
+            .await
+            .unwrap();
+        serde_json::to_value(read).unwrap()
+    };
+    let frozen = explanation().await;
+    assert_eq!(
+        frozen["shortages"][0],
+        json!({
+            "sku": "NM-ENDPLATE", "requested": "20", "reserved": "8", "uncovered": "12",
+            "parent_paths": [[{"sku": "NM-1000", "revision": "A"}, {"sku": "NM-1100", "revision": "A"}]],
+        })
+    );
 
     let wire: Value = serde_json::from_str(include_str!(
         "../../../../../../contracts/examples/nats/manufacturing-production-run-completion-recorded-v1.json"
@@ -440,6 +454,7 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
         plans.find_one(doc! {"_id": &line_key}).await.unwrap(),
         Some(original)
     );
+    assert_eq!(explanation().await, frozen);
 }
 
 async fn prove_final_delivery(

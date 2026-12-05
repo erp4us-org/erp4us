@@ -2,8 +2,7 @@
 //! plan, exclude already posted runs and load eligible holds in one scoped
 //! Inventory snapshot. Derive input ownership from the original make rows.
 
-use super::{Item, MAX_DEPTH, MAX_NODES, MAX_PIECES, Node};
-use mongodb::bson::{Bson, Document};
+use super::{Item, MAX_PIECES, Node};
 use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,67 +30,6 @@ pub(crate) struct InputEvidence {
     pub(crate) required: i32,
     pub(crate) held: i32,
     pub(crate) missing: i32,
-}
-
-/// Read only the previously committed normalized tree. No current catalog,
-/// browser-provided structure, or inference from aggregated plan rows.
-pub(crate) fn decode_frozen(raw: &[Bson]) -> Result<Vec<Node>, Unavailable> {
-    fn read(raw: &[Bson], depth: usize, seen: &mut usize) -> Result<Vec<Node>, Unavailable> {
-        let bad = Unavailable::InvalidEvidence;
-        if depth > MAX_DEPTH || raw.is_empty() || raw.len() > MAX_NODES.saturating_sub(*seen) {
-            return Err(bad);
-        }
-        *seen += raw.len();
-        raw.iter()
-            .map(|entry| {
-                let row = entry.as_document().ok_or(Unavailable::InvalidEvidence)?;
-                let key = row
-                    .get_document("item")
-                    .map_err(|_| Unavailable::InvalidEvidence)?;
-                let item = read_item(key)?;
-                let per_parent = row
-                    .get_i32("per_parent")
-                    .ok()
-                    .filter(|r| (1..=MAX_PIECES).contains(r))
-                    .ok_or(Unavailable::InvalidEvidence)?;
-                let children = row
-                    .get_array("children")
-                    .map_err(|_| Unavailable::InvalidEvidence)?;
-                let children = if item.revision.is_some() {
-                    read(children, depth + 1, seen)?
-                } else if children.is_empty() {
-                    Vec::new()
-                } else {
-                    return Err(Unavailable::InvalidEvidence);
-                };
-                Ok(Node {
-                    item,
-                    per_parent,
-                    children,
-                })
-            })
-            .collect()
-    }
-    read(raw, 1, &mut 0)
-}
-
-fn read_item(key: &Document) -> Result<Item, Unavailable> {
-    let sku = key
-        .get_str("sku")
-        .map_err(|_| Unavailable::InvalidEvidence)?;
-    let revision = match key.get("revision") {
-        Some(Bson::Null) => None,
-        Some(Bson::String(value)) => Some(value.clone()),
-        _ => return Err(Unavailable::InvalidEvidence),
-    };
-    let item = Item {
-        sku: sku.into(),
-        revision,
-    };
-    if !item.valid() {
-        return Err(Unavailable::InvalidEvidence);
-    }
-    Ok(item)
 }
 
 pub(crate) fn select(

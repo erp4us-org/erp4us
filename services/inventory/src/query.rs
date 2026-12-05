@@ -164,6 +164,10 @@ pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<(
             get(material_plan::get).post(material_plan::create),
         )
         .route(
+            material_plan::shortages::PATH,
+            get(material_plan::shortages::get),
+        )
+        .route(
             "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff",
             get(material_plan::handoff::get).post(material_plan::handoff::send),
         )

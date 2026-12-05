@@ -226,6 +226,16 @@ fn physical_update_preserves_legacy_absence_and_rejects_bad_evidence() {
 #[tokio::test]
 #[ignore = "requires INVENTORY_RECEIPT_TEST_MONGO_URI for a dedicated disposable replica set"]
 async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
+    use crate::{
+        material_plan::shortages,
+        query::Inventory,
+        receipt::source::{fixture_auth, fixture_headers},
+    };
+    use axum::{
+        extract::{Path, State},
+        http::StatusCode,
+    };
+
     let (_, db, drop_database) = receipt_fixture().await;
     let store = Store::open(&db).await.unwrap();
     let command = command(SCOPE, 11, "6");
@@ -265,6 +275,53 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         .await
         .unwrap();
     let original = plans.find_one(filter.clone()).await.unwrap().unwrap();
+    let route = async |scope, grants: &[&str], plan: Uuid, line: Uuid| {
+        shortages::get(
+            State(Inventory {
+                db: db.clone(),
+                auth: fixture_auth(SCOPE, None, grants),
+            }),
+            fixture_headers(scope),
+            Ok(Path((
+                ORDER.to_string(),
+                line.to_string(),
+                plan.to_string(),
+            ))),
+        )
+        .await
+        .map(|body| serde_json::to_value(body.0).unwrap())
+    };
+    let both = ["inventory.material-plan.read", "manufacturing.plan.read"];
+    let frozen = async || route(SCOPE, &both, PLAN, LINE).await.unwrap();
+    let explanation = frozen().await;
+    assert_eq!(explanation["basis"], "frozen_net_plan");
+    assert_eq!(explanation["current_allocation"], "not_evaluated");
+    assert_eq!(
+        explanation["expected_open_purchase_supply"],
+        "not_evaluated"
+    );
+    assert_eq!(explanation["unit"], "EA");
+    assert_eq!(
+        explanation["shortages"],
+        json!([{
+            "sku": "NM-ENDPLATE", "requested": "20", "reserved": "8", "uncovered": "12",
+            "parent_paths": [[{"sku": "NM-1000", "revision": "A"}, {"sku": "NM-1100", "revision": "A"}]],
+        }])
+    );
+    for grant in both {
+        assert_eq!(
+            route(SCOPE, &[grant], PLAN, LINE).await,
+            Err(StatusCode::FORBIDDEN)
+        );
+    }
+    assert_eq!(
+        route(SCOPE, &both, WAREHOUSE, LINE).await,
+        Err(StatusCode::CONFLICT)
+    );
+    assert_eq!(
+        route(SCOPE, &both, PLAN, WAREHOUSE).await,
+        Err(StatusCode::NOT_FOUND)
+    );
     let physical = async || {
         let balance = store
             .majority_read("balances")
@@ -300,6 +357,16 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         },
     ] {
         assert_eq!(
+            route(denied, &both, PLAN, LINE).await,
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            shortages::read(&db, denied, ORDER, LINE, PLAN)
+                .await
+                .unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
             store
                 .observe_before_production(denied, ORDER, LINE, &frame)
                 .await,
@@ -309,6 +376,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
     let issued = source(command, &destination.item);
     let first = prepare_new(&store, command, None, &destination).await;
     assert_eq!(plates().await, (8, 12)); // Preparation and expected stock do not count.
+    assert_eq!(frozen().await, explanation);
     assert_eq!(physical().await, 8);
     let Post::Created(first_result) = store
         .post(first, &issued, &destination, ActorKind::User)
@@ -318,6 +386,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         panic!("the first distinct lot must post");
     };
     assert_eq!(plates().await, (14, 6));
+    assert_eq!(frozen().await, explanation);
     assert_eq!(physical().await, 14);
     assert_eq!(
         store
@@ -337,9 +406,11 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         Post::Created(_)
     ));
     assert_eq!(plates().await, (20, 0));
+    assert_eq!(frozen().await, explanation);
     assert_eq!(physical().await, 20);
     assert_eq!(plans.find_one(filter).await.unwrap(), Some(original));
     let ledger = store.majority_read(LEDGER);
+    assert_eq!(ledger.count_documents(doc! {}).await.unwrap(), 3);
     let mut opening = doc! {"stock": &plate_key, "kind": "preview-opening"};
     let mut recorded = ledger
         .find_one(doc! {"_id": &opening})

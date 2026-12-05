@@ -27,6 +27,7 @@ use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
 pub(super) mod handoff;
+pub(super) mod shortages;
 
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod execution_basis;
@@ -74,6 +75,23 @@ impl PlanRow {
             reserved: row.reserved.to_string(),
             uncovered: row.uncovered().to_string(),
         }
+    }
+
+    fn checked(&self) -> Option<NetRow> {
+        let pieces = |s: &str| {
+            if s == "0" {
+                Some(0)
+            } else {
+                netting::positive(s)
+            }
+        };
+        let requested = netting::positive(&self.requested)?;
+        let reserved = pieces(&self.reserved)?;
+        let uncovered = pieces(&self.uncovered)?;
+        (self.item.valid() && reserved + uncovered == requested).then_some(NetRow {
+            requested,
+            reserved,
+        })
     }
 }
 
