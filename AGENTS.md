@@ -14,6 +14,13 @@
 
 Read the [canonical standards](docs/engineering/README.md). Before non-trivial work, use [erp4us-engineering](.agents/skills/erp4us-engineering/SKILL.md) and the [skills for the affected boundaries](docs/engineering/agent-workflow.md); if discovery is unavailable, open the linked `SKILL.md` files directly. Review comparable implementations, requirements and active PRs. Run the applicable `./scripts/quality/check.sh` groups from the [check matrix](docs/engineering/quality-gates.md); use `format.sh` only for explicit formatting. Finish with [erp4us-code-review](.agents/skills/erp4us-code-review/SKILL.md) and the [Definition of Done](docs/engineering/agent-workflow.md#definition-of-done), including negative authorization/scope and replay tests when applicable. Report what ran or was blocked, and never weaken a gate to pass.
 
+## Commit and push requirements (DCO)
+
+- Follow the [DCO policy](CONTRIBUTING.md#sign-off-your-contributions). Use `git commit -s` for every contribution commit, including fixes and documentation. Verify the configured author identity before committing; never invent an identity or sign for another contributor.
+- Before every push and PR handoff, fetch the target branch and run `python3 scripts/quality/check-dco.py origin/main HEAD` (replace `origin/main` with the actual PR base). Check all introduced non-merge commits, not just HEAD. A failed check blocks the push; report an unresolved identity or authorization problem on the issue.
+- Fix missing sign-offs only for contributions you are authorized to certify. Preserve co-authors and existing trailers. Do not rewrite shared history without explicit authorization; use a lease and verify unchanged content for a sign-off-only rewrite. Merge commits that introduce no independent contribution are excluded from the automated check; any manual conflict-resolution contribution still requires appropriate certification.
+- Sortie and other agent launchers must execute the same check as a pre-push gate; repository guidance alone is not enforcement. Never bypass it.
+
 ## Start with the user's decision
 
 - Design around what someone needs to accomplish, not around CRUD screens, tables, or service boundaries. State the actor, the question or task, the desired outcome, and what would prevent it. Keep lists and tables available for comparison, bulk work and detailed evidence; do not make users reconcile several views to get the first useful answer.
