@@ -21,6 +21,7 @@ use tokio::{
 use uuid::Uuid;
 
 const POST_PERMISSION: &str = "inventory.purchase-receipt.post";
+pub(in crate::receipt) const READ_PERMISSION: &str = "inventory.purchase-receipt.read";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -57,7 +58,22 @@ impl Receiver {
         auth: &Auth,
         incoming: &HeaderMap,
     ) -> Result<Self, StatusCode> {
-        let identity = verified_scope(auth, incoming, POST_PERMISSION)?;
+        Self::with_permission(auth, incoming, POST_PERMISSION)
+    }
+
+    pub(in crate::receipt) fn verify_read(
+        auth: &Auth,
+        incoming: &HeaderMap,
+    ) -> Result<Self, StatusCode> {
+        Self::with_permission(auth, incoming, READ_PERMISSION)
+    }
+
+    fn with_permission(
+        auth: &Auth,
+        incoming: &HeaderMap,
+        permission: &str,
+    ) -> Result<Self, StatusCode> {
+        let identity = verified_scope(auth, incoming, permission)?;
         let mut bearer = incoming
             .get(header::AUTHORIZATION)
             .ok_or(StatusCode::UNAUTHORIZED)?
@@ -288,6 +304,21 @@ pub(in crate::receipt) mod tests {
         ] {
             assert_eq!(Receiver::verify(policy, &incoming).err(), Some(expected));
         }
+    }
+
+    #[test]
+    fn checkpoint_requires_read_permission() {
+        let reader = owner_auth(AUDIENCE, &[READ_PERMISSION]);
+        let writer = owner_auth(AUDIENCE, &[POST_PERMISSION]);
+        assert!(Receiver::verify_read(&reader, &headers()).is_ok());
+        assert_eq!(
+            Receiver::verify_read(&writer, &headers()).err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            Receiver::verify(&reader, &headers()).err(),
+            Some(StatusCode::FORBIDDEN)
+        );
     }
 
     fn response(status: StatusCode, content_type: &'static str, body: Vec<u8>) -> Response<Body> {

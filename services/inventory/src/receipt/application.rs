@@ -3,7 +3,7 @@
 
 use super::{
     Command, Preparation, PurchaseLine, Reject, Selection, StockKey,
-    mongo::{self, ActorKind, Intent, Post, Prepare, Store},
+    mongo::{self, ActorKind, Checkpoint, Intent, Post, Prepare, Store},
     source::{Receiver, Selected},
 };
 use axum::http::{HeaderMap, StatusCode};
@@ -63,6 +63,27 @@ impl Owner {
 pub(super) struct Receiving<'a> {
     store: &'a Store,
     receiver: Receiver,
+}
+
+pub(super) async fn checkpoint(
+    store: &Store,
+    auth: &Auth,
+    headers: &HeaderMap,
+    line: Line,
+    peer: Owner,
+) -> Result<Checkpoint, Failure> {
+    let receiver = Receiver::verify_read(auth, headers).map_err(Failure::Owner)?;
+    let selection = Selection::new(receiver.scope(), line.order, line.line, line.purchase)
+        .map_err(Failure::Request)?;
+    let (plan, _) = store.plan_destination(selection.sales).await?;
+    let source = peer
+        .fetch(&receiver, plan, selection.purchase)
+        .await
+        .map_err(Failure::Owner)?;
+    store
+        .receipt_checkpoint(selection, &source.as_issued())
+        .await
+        .map_err(Failure::from)
 }
 
 impl<'a> Receiving<'a> {
