@@ -141,7 +141,8 @@ records have separate timestamps and no common receipt watermark.
 `outstanding_pieces: null` with `balance_status: unavailable` is the bounded
 answer, even with a confirmed date. The per-line receipt projection exists
 only in tests, and the Preview issuance model has no cancellation or closure
-record. Neither initial order quantities nor absent receipts establish
+record. See the [remaining-quantity prerequisites](#remaining-quantity-prerequisites).
+Neither initial order quantities nor absent receipts establish
 outstanding supply. An empty `lines` array only means no matching issuance
 within that batch; `404` means no visible issued batch and `503` means the
 owner could not verify the evidence. The read uses existing grants and data;
@@ -162,9 +163,76 @@ show that the open quantity is unavailable. A service-only order with no
 material plan needs no purchase lookup. No purchase action follows from
 this explanation.
 
+### Remaining-quantity prerequisites
+
+[#257](https://github.com/erp4us-org/erp4us/issues/257) follows the bounded
+read in [#255](https://github.com/erp4us-org/erp4us/pull/255). A planner needs
+to know how many pieces are still expected on an exact issued line. That
+requires evidence from both owners for the same verified tenant, organization,
+plan, purchase order and purchase line, with the issued SKU, revision and unit
+as consistency checks. Neither owner reads the other's database.
+
+1. **Inventory receipts and completeness.** Inventory owns accepted quantities:
+   only committed receipt results count. [#23's approved preview work][receipt-work]
+   covers the scoped producer and Procurement observation. Reuse the
+   [receipt-posted contract][receipt-event] (protocol and schema `1.0.0`),
+   its exact Inventory publisher binding, tenant subject and verified
+   organization, and the [Procurement projection proof][receipt-projection].
+   Persist inbox and projection changes before ACK. Exact replay leaves the
+   original effect unchanged; conflicting identities and known sequence gaps
+   cannot advance a usable balance. The
+   proposed `getPreviewPurchaseReceiptStatus` is only an observation through
+   the last applied sequence. A contiguous prefix does not prove that no
+   later receipt is in flight, and `projected_at` and broker lag do not
+   establish source freshness. For #257, define a separately authorized
+   Inventory read or checkpoint that proves the latest committed position for
+   that exact line at a stated observation point, including how a complete
+   empty history is attested. Define revision, freshness and recovery rules
+   before using it. Until then, absence of receipts is not evidence of zero
+   received. This work extends the [receipt observation design][observation].
+2. **Procurement cancellation and closure.** The
+   [issuance design][issuance] leaves cancellations and corrections to later
+   work. Define a scoped, revisioned Procurement lifecycle record against the
+   immutable issued line under [PUR-001][pur]. Owner review must establish who
+   may cancel or close, the meaning of each transition and any canceled
+   quantity, and how the outcome is made consistent with a concurrent or
+   late Inventory receipt. Require a reviewed cross-owner handoff or
+   reconciliation contract for that boundary before enabling the transitions.
+   There is no approved rule for these operations in #257. The absence of a
+   lifecycle record on an older issued line cannot be treated as proof that
+   the line is open.
+3. **Procurement remaining-quantity read.** Once both prerequisites are
+   verified at a compatible evidence point, Procurement can reconcile the
+   immutable issuance, accepted receipts and lifecycle evidence. Keep the
+   `procurement.purchase-order.read` entitlement and verified scope. Publish
+   exact line references, source revisions and freshness for a numeric result
+   under a reviewed contract. The existing v1 `ExpectedPurchaseSupply` schema
+   permits only `unavailable` and `null` for the balance; introducing numeric
+   results requires explicit contract evolution. No inferred delivery date,
+   warehouse association or stock allocation follows from this read.
+
+| Synthetic acceptance case | Required evidence or result |
+|---|---|
+| 12 ordered, 8 accepted, line verified open | With complete, compatible evidence, 4 EA outstanding. The existing receipt-observation contract can represent 8 received / 4 open through sequence 1, but that alone still leaves expected supply unavailable. |
+| Exact replay or duplicate receipt | The accepted total is still 8. Conflicting reuse of a receipt identity or sequence must not produce an outstanding quantity. |
+| Verified canceled or closed line | Exclude it from expected open supply after applying the approved lifecycle and receipt reconciliation rules; retain the original issuance and accepted receipts as separate facts. |
+| Missing sequence, unseen tail without an owner checkpoint, or stale or incompatible evidence | Unavailable, even when the response was just generated or the last observed receipt was recent. |
+| Foreign tenant, organization, or mismatched issued tuple | Outside the caller's authority or visible scope; no quantity is disclosed and unrelated evidence cannot affect the selected line. |
+| Receipt or lifecycle source unavailable | Unavailable, not zero. Preserve visible issuance and confirmed dates when they are independently verifiable. |
+
+These are synthetic acceptance cases for the separated work. The current API
+does not implement a reconciled balance or change Inventory's held or missing
+quantities.
+
 [plan]: ../../contracts/openapi/inventory-v1.yaml
 [bom]: ../../contracts/openapi/manufacturing-v1.yaml
 [purchase]: ../../contracts/openapi/procurement-v1.yaml
 [blocker]: https://github.com/erp4us-org/erp4us/issues/126
 [planner]: https://github.com/erp4us-org/erp4us/issues/256
 [execution-overlay]: ../../tests/integration/compose.execution-proof.yaml
+[receipt-work]: https://github.com/erp4us-org/erp4us/issues/23#issuecomment-7326774144
+[receipt-event]: ../specifications/nats-messaging.md#proposed-inventory-purchase-receipt-posted-v1
+[receipt-projection]: ../../services/procurement/src/receipt_projection.rs
+[observation]: ../rfc/preview-purchase-issuance.md#procurement-observes-committed-receipts
+[issuance]: ../rfc/preview-purchase-issuance.md#procurement-owns-issuance
+[pur]: ../requirements/catalog/PUR.yaml
