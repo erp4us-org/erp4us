@@ -31,6 +31,7 @@ APPROVERS = {
 BUDGET_PREVIEW = os.getenv("ERP4US_PREVIEW_BUDGET_APPROVALS") == "1"
 ISSUANCE_PREVIEW = os.getenv("ERP4US_PREVIEW_PURCHASE_ISSUANCE") == "1"
 RECEIVING_PREVIEW = os.getenv("ERP4US_PREVIEW_RECEIVING") == "1"
+MATERIAL_EVIDENCE_PROOF = os.getenv("ERP4US_PREVIEW_MATERIAL_EVIDENCE_PROOF") == "1"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
 EXECUTION_ROLES = {
@@ -43,6 +44,13 @@ EXECUTION_ROLES = {
     ]),
     "sales-dispatcher": ("e10bb4e1-669c-46c9-94c9-a5b00b6d6851", [
         "sales.order.read", "inventory.reservation.read", "sales.order.dispatch",
+    ]),
+}
+MATERIAL_EVIDENCE_ROLE = {
+    "material-evidence-planner": ("1d227475-9d43-46db-af55-58a20d8b15ce", [
+        "inventory.material-plan.read",
+        "manufacturing.plan.read",
+        "inventory.production-readiness.read",
     ]),
 }
 if BUDGET_PREVIEW:
@@ -62,6 +70,12 @@ def save(path, value, mode=0o600):
 
 def grant(scope, permissions):
     return {"tenant_id": scope[0], "organization_id": scope[1], "permissions": permissions}
+
+
+def execution_roles(issuer):
+    if issuer == EXECUTION_ISSUER and MATERIAL_EVIDENCE_PROOF:
+        return EXECUTION_ROLES | MATERIAL_EVIDENCE_ROLE
+    return EXECUTION_ROLES
 
 
 def identity_policy(issuer=ISSUER, *, execution=False):
@@ -100,7 +114,7 @@ def identity_policy(issuer=ISSUER, *, execution=False):
             "inventory.purchase-receipt.read", "inventory.purchase-receipt.post",
         ])]}
     if execution:
-        for subject, permissions in EXECUTION_ROLES.values():
+        for subject, permissions in execution_roles(issuer).values():
             principals[subject] = {"actor_id": subject, "grants": [grant(NOVA, permissions)]}
     return {"issuer": issuer, "audience": AUDIENCE, "principals": principals}
 
@@ -117,7 +131,7 @@ def prepare(demo=DEMO, *, execution=False):
     realm = EXECUTION_REALM if execution else "erp4us-preview"
     users = dict(USERS)
     if execution:
-        users.update((name, subject) for name, (subject, _) in EXECUTION_ROLES.items())
+        users.update((name, subject) for name, (subject, _) in execution_roles(issuer).items())
     policy = identity_policy(issuer, execution=execution)
     if demo.exists():
         if execution:
