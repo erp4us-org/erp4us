@@ -4,6 +4,7 @@ use erp4us_messaging::{Contract, Delivery, Envelope, stream};
 use mongodb::{Client, bson, bson::Bson, options::DatabaseOptions};
 use serde_json::{Value, json};
 
+mod checkpoint;
 mod novamotion;
 #[path = "../../../../../tests/integration/receipt_transport.rs"]
 mod transport;
@@ -2285,7 +2286,54 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+    let checkpoint_path = format!("{receipt_path}/checkpoint");
+    let get_checkpoint = |scope| {
+        call(
+            address,
+            Method::GET,
+            &checkpoint_path,
+            fixture_headers(scope),
+            None,
+        )
+    };
+    let (status, _, body) = get_checkpoint(SCOPE).await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::SERVICE_UNAVAILABLE, Value::Null)
+    );
     online.store(true, Ordering::Relaxed);
+    let (status, _, mut body) = get_checkpoint(SCOPE).await;
+    assert_eq!(status, StatusCode::OK);
+    let observed_at = body.as_object_mut().unwrap().remove("observed_at").unwrap();
+    assert!(DateTime::parse_rfc3339_str(observed_at.as_str().unwrap()).is_ok());
+    assert_eq!(
+        body,
+        json!({
+            "tenant_id": SCOPE.tenant, "organization_id": SCOPE.organization,
+            "order_id": ORDER, "line_id": LINE, "plan_id": PLAN,
+            "purchase_order_id": PURCHASE.order, "purchase_line_id": PURCHASE.line,
+            "sku": "NM-ENDPLATE", "revision": null, "unit": "EA",
+            "accepted_pieces": "6", "through_receipt_sequence": 1, "completeness": "complete"
+        })
+    );
+    for scope in [
+        erp4us_identity::Scope {
+            tenant: PLAN,
+            ..SCOPE
+        },
+        erp4us_identity::Scope {
+            organization: PLAN,
+            ..SCOPE
+        },
+    ] {
+        let (status, _, body) = get_checkpoint(scope).await;
+        assert_eq!((status, body), (StatusCode::FORBIDDEN, Value::Null));
+    }
+    let foreign = checkpoint_path.replace(&PURCHASE.line.to_string(), &PLAN.to_string());
+    let (status, _, body) =
+        call(address, Method::GET, &foreign, fixture_headers(SCOPE), None).await;
+    assert_eq!((status, body), (StatusCode::NOT_FOUND, Value::Null));
+    let calls_before_second = calls.load(Ordering::Relaxed);
     let (status, _, prepared) = call(
         address,
         Method::POST,
@@ -2296,7 +2344,8 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(prepared["state"], "prepared");
-    assert_ne!(prepared["receipt_id"], body["receipt"]["receipt_id"]);
+    let original_receipt_id = intent.command.receipt_id.to_string();
+    assert_ne!(prepared["receipt_id"], original_receipt_id);
     let (status, _, posted) = call(
         address,
         Method::POST,
@@ -2309,7 +2358,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     assert_eq!(posted["allocation_after"]["through_receipt_sequence"], 2);
     assert_eq!(posted["allocation_after"]["plan_held_pieces"], "20");
     assert_eq!(posted["allocation_after"]["line_open_pieces"], "0");
-    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    assert_eq!(calls.load(Ordering::Relaxed), calls_before_second + 2);
     tasks.shutdown().await;
     if drop_database {
         db.drop().await.unwrap();
