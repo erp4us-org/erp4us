@@ -1,11 +1,59 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.0.0
-  description: Read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
+  version: 1.1.0
+  description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
 paths:
+  /v1/procurement/manual-drafts/{draft_id}:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - in: path
+        name: draft_id
+        required: true
+        description: Client-generated UUID local to the verified tenant and organization.
+        schema: { $ref: '#/components/schemas/CanonicalId' }
+    get:
+      operationId: getManualPurchaseDraft
+      description: Requires procurement.manual-draft.read. Returns the latest saved snapshot in the verified scope, without a live supplier lookup.
+      responses:
+        '200': { $ref: '#/components/responses/ManualDraft' }
+        '400': { description: Invalid scope selectors or draft ID }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped manual draft read grant }
+        '404': { description: No manual draft with this ID in the verified scope }
+        '503': { description: Procurement storage unavailable }
+    post:
+      operationId: saveManualPurchaseDraft
+      description: >
+        Requires procurement.manual-draft.write and, when supplier_id is supplied,
+        master-data.partner.read in the verified scope. Master Data verifies new supplier
+        choices with the same actor and scope. Saves a complete replacement snapshot of
+        one line with no plan, BOM, SKU or warehouse. Use expected_revision 0 to create,
+        or the latest positive revision to edit. Omission or null clears optional
+        fields. Command IDs are unique within the verified tenant and organization.
+        After current grant checks, the same actor retrying the same draft ID, command
+        ID, expected revision and line receives the original revision without another
+        supplier lookup. Retry uncertain outcomes with the same command.
+        The draft cannot enter planned approval, issuance or receipt. No events,
+        supplier communication, payment, stock writes or cost attribution result.
+        Cost attribution is unsupported; attribution input is rejected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SaveManualDraft' }
+      responses:
+        '200': { $ref: '#/components/responses/ManualDraft' }
+        '201': { $ref: '#/components/responses/ManualDraft' }
+        '400': { description: 'Invalid scope, draft ID, malformed or oversized command, unsupported field, or invalid supplier' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing required scoped grant in Procurement or Master Data }
+        '404': { description: No manual draft to edit in the verified scope }
+        '409': { description: Stale or exhausted revision or command ID already used for a different actor or intent }
+        '503': { description: Procurement storage or supplier verification unavailable or save outcome uncertain }
   /v1/procurement/proposals/by-plan/{plan_id}:
     get:
       operationId: getDraftProposalByPlan
@@ -321,6 +369,14 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    ManualDraft:
+      description: Non-binding manual draft snapshot; 201 is a new revision and 200 is a read or replay.
+      headers:
+        Cache-Control:
+          schema: { type: string, const: no-store }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ManualDraft' }
     Unauthorized:
       description: Missing or invalid bearer token
       headers:
@@ -342,6 +398,108 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/IssuedPurchaseBatch' }
   schemas:
+    ManualDraftDescription:
+      type: string
+      minLength: 1
+      maxLength: 240
+      description: Non-blank description without control characters.
+    ManualDraftQuantity:
+      type: string
+      pattern: '^(?:[1-9][0-9]{0,5}(?:\.[0-9]{0,2}[1-9])?|0\.[0-9]{0,2}[1-9])(?![\s\S])'
+      description: Exact positive decimal, up to six integer and three fractional digits, with no trailing fractional zero.
+    ManualDraftUnit:
+      type: string
+      pattern: '^[A-Z][A-Z0-9_-]{0,15}(?![\s\S])'
+      description: Buyer-entered unit of measure (for example H or EA); not a catalog or Inventory unit binding.
+    ManualDraftPrice:
+      type: object
+      additionalProperties: false
+      required: [currency, unit_price]
+      properties:
+        currency: { type: string, const: EUR }
+        unit_price: { $ref: '#/components/schemas/UnitPrice' }
+      description: Buyer-entered unit price. EUR only, aligned with Procurement terms. No tax, totals or currency conversion.
+    ManualDraftSource:
+      description: Inert evidence. Do not send secrets. Procurement does not visit URLs or retrieve quotes.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind, value]
+          properties:
+            kind: { type: string, const: quote_reference }
+            value: { type: string, minLength: 1, maxLength: 240, description: Non-blank quote reference without control characters. }
+        - type: object
+          additionalProperties: false
+          required: [kind, value]
+          properties:
+            kind: { type: string, const: url }
+            value:
+              type: string
+              format: uri
+              pattern: '^https?://'
+              maxLength: 2048
+              description: Absolute ASCII HTTP(S) URL with a host and without userinfo or whitespace. Stored as supplied.
+    SaveManualDraft:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_revision, line]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { type: integer, minimum: 0, maximum: 2147483647 }
+        line:
+          type: object
+          additionalProperties: false
+          required: [description]
+          properties:
+            description: { $ref: '#/components/schemas/ManualDraftDescription' }
+            quantity:
+              oneOf: [{ $ref: '#/components/schemas/ManualDraftQuantity' }, { type: 'null' }]
+            unit:
+              oneOf: [{ $ref: '#/components/schemas/ManualDraftUnit' }, { type: 'null' }]
+            price:
+              oneOf: [{ $ref: '#/components/schemas/ManualDraftPrice' }, { type: 'null' }]
+            supplier_id:
+              oneOf: [{ $ref: '#/components/schemas/CanonicalId' }, { type: 'null' }]
+            source:
+              oneOf: [{ $ref: '#/components/schemas/ManualDraftSource' }, { type: 'null' }]
+    ManualDraft:
+      type: object
+      additionalProperties: false
+      required: [draft_id, revision, status, line, missing_details, cost_attribution]
+      properties:
+        draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        revision: { $ref: '#/components/schemas/PositiveRevision' }
+        status: { type: string, const: draft }
+        cost_attribution: { type: string, const: unsupported }
+        missing_details:
+          type: array
+          uniqueItems: true
+          items: { type: string, enum: [quantity, unit, supplier, price] }
+          description: Missing commercial fields; an empty list does not make the draft issuable.
+        line:
+          type: object
+          additionalProperties: false
+          required: [description, quantity, unit, source, supplier, price]
+          properties:
+            description: { $ref: '#/components/schemas/ManualDraftDescription' }
+            quantity:
+              oneOf: [{ $ref: '#/components/schemas/ManualDraftQuantity' }, { type: 'null' }]
+            unit:
+              oneOf: [{ $ref: '#/components/schemas/ManualDraftUnit' }, { type: 'null' }]
+            price:
+              oneOf: [{ $ref: '#/components/schemas/ManualDraftPrice' }, { type: 'null' }]
+            source:
+              oneOf: [{ $ref: '#/components/schemas/ManualDraftSource' }, { type: 'null' }]
+            supplier:
+              oneOf:
+                - type: 'null'
+                - type: object
+                  additionalProperties: false
+                  required: [id, code, name]
+                  properties:
+                    id: { $ref: '#/components/schemas/CanonicalId' }
+                    code: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
+                    name: { type: string, minLength: 1, maxLength: 120 }
     Id:
       type: string
       format: uuid

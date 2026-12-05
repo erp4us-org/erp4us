@@ -230,7 +230,7 @@ fn transient(error: &MongoError) -> bool {
     error.contains_label(TRANSIENT_TRANSACTION_ERROR)
 }
 
-fn duplicate_key(error: &MongoError) -> bool {
+pub(super) fn duplicate_key(error: &MongoError) -> bool {
     matches!(&*error.kind, ErrorKind::Write(WriteFailure::WriteError(err)) if err.code == 11000)
 }
 
