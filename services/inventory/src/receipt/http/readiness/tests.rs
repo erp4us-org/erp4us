@@ -192,6 +192,37 @@ async fn checks_both_current_scope_grants_before_parsing_or_reading() {
             .0,
         UNAVAILABLE
     );
+
+    let leaf = |policy: &str, plan: &str| {
+        format!(
+            "/{policy}/v1/inventory/reservations/{ORDER}/{LINE}/material-plan/{plan}/current-leaf-allocation"
+        )
+    };
+    for (path, expected) in [
+        (leaf("both", PLAN), UNAVAILABLE),
+        (leaf("both", &PLAN.to_uppercase()), StatusCode::BAD_REQUEST),
+        (leaf("plan-only", PLAN), StatusCode::FORBIDDEN),
+        (leaf("readiness-only", PLAN), StatusCode::FORBIDDEN),
+        (leaf("foreign-binding", PLAN), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            call(address, Method::GET, &path, fixture_headers(SCOPE))
+                .await
+                .0,
+            expected
+        );
+    }
+    assert_eq!(
+        call(
+            address,
+            Method::POST,
+            &leaf("both", PLAN),
+            fixture_headers(SCOPE)
+        )
+        .await
+        .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
 }
 
 #[test]

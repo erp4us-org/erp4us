@@ -40,6 +40,8 @@ use uuid::Uuid;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod dispatch;
 mod fact;
+#[cfg(any(test, feature = "preview-execution-proof"))]
+mod leaf_allocation;
 #[cfg(test)]
 mod outbox;
 #[cfg(any(test, feature = "preview-execution-proof"))]
@@ -55,6 +57,8 @@ mod tests;
 #[cfg(feature = "preview-execution-proof")]
 pub(super) use dispatch::outbox::Failure as DispatchRelayFailure;
 pub(super) use fact::ActorKind;
+#[cfg(any(test, feature = "preview-execution-proof"))]
+pub(super) use leaf_allocation::{LeafAllocation, LeafSnapshot, Unresolved};
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(super) use readiness::Observation;
 use records::{

@@ -149,7 +149,7 @@ paths:
         '400': { description: Invalid scope or selector }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing required grant or outside the configured execution scope or warehouse }
-        '404': { description: No material plan for this line in the authorized scope, or execution preview disabled }
+        '404': { description: 'No material plan for this line in the authorized scope, or execution preview disabled' }
         '409': { description: The selected plan ID does not match the stored plan; reopen the authorized material plan }
         '503': { description: No consistent Inventory snapshot or invalid or unverifiable evidence }
       externalDocs:
