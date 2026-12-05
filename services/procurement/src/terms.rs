@@ -80,7 +80,7 @@ impl<'de> Deserialize<'de> for Cents {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
-struct UnitPrice(Cents);
+pub(super) struct UnitPrice(Cents);
 
 impl<'de> Deserialize<'de> for UnitPrice {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {

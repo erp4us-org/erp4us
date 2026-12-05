@@ -1,4 +1,4 @@
-# Procurement: draft a proposal for a material-plan shortage
+# Procurement: manual drafts and material-plan proposals
 
 For [SC-05 / PUR-001](../../docs/requirements/catalog/PUR.yaml), Procurement uses Inventory's material plan to draft a recommendation for missing buy components. For example, if Inventory needs ten motors and can reserve six, the draft recommends buying four. A plan with no positive buy shortages produces no draft. An authorized editor may explicitly select a supplier and save exact EUR terms for those four motors; the proposal stays a draft. Saving terms cannot approve purchases, contact suppliers, commit spend, issue orders or receive stock.
 
@@ -13,6 +13,16 @@ For [SC-05 / PUR-001](../../docs/requirements/catalog/PUR.yaml), Procurement use
 The worker verifies the exact tenant subject, organization, producer, actor identity, correlation and causation, and the protocol and schema versions before writing a draft. These checks complement the broker's producer subject grants; the source header alone is not authentication. The worker saves draft and inbox receipt in one majority-acknowledged local transaction before acknowledging the delivery. `procurement.material_plan_drafts` uses a unique tenant/organization/plan key; `procurement.material_plan_inbox` uses a unique tenant/organization/message key. Identical broker replay and identical snapshots under new message IDs keep the original proposal ID and quantities, even if buy rows arrive in a different order. Rows are sorted by SKU, then revision (null first).
 
 Invalid or out-of-scope events and conflicting snapshots go to `procurement.material_plan_quarantine`. Transient transaction failures get four delayed retries; after the final attempt only quarantine persistence is retried. The quarantine stores broker stream/sequence, reason, delivery count and creation metadata, not the message body. The worker waits for MongoDB to resolve the current effect before reading another delivery or deciding whether to quarantine it. It uses bounded best-effort progress notifications, not an exclusive distributed lock. The worker terminates delivery only after a majority read confirms the quarantine reference. Retain the data and durable while rolling back by stopping the API and worker; no legacy documents require migration.
+
+## Save and reopen a manual purchase draft
+
+The [manual purchase slice](https://github.com/erp4us-org/erp4us/issues/228) lets a buyer save a single line, such as a one-off calibration service, without Inventory, a material plan, a BOM or a catalog item. Use `POST /v1/procurement/manual-drafts/{draft_id}` with a client-generated UUID and `expected_revision: 0` to start. Send a new `command_id` and the current revision to replace the line. `GET` on the same path reopens the latest revision. This is an additive change to the [v1 Procurement HTTP contract](../../contracts/openapi/procurement-v1.yaml).
+
+Operators grant `procurement.manual-draft.write` and `procurement.manual-draft.read` independently per verified tenant and organization. Saving a supplier also requires `master-data.partner.read`; Procurement delegates verification to the same scoped Master Data HTTP lookup as planned terms. Reads and authorized replays return the original supplier snapshot, even during a Master Data outage. Replays require the original actor, draft ID, command ID, expected revision and line. If the save outcome is uncertain, repeat the same command.
+
+The response lists missing quantity, unit, supplier and price. Quantity is an exact decimal and the optional EUR unit price is exact to cents. A buyer-entered unit does not identify an Inventory unit. The source is an optional quote reference or HTTP(S) URL kept as supplied and never dereferenced; do not include secrets in either. Procurement accepts no cost target because there is no scoped owner lookup for attribution in this slice. Even with all details present, the result stays `draft` and cannot enter approval, issuance, receiving or payment.
+
+The API creates scoped unique revision and command indexes at startup on `procurement.manual_purchase_draft_revisions`. Each majority-acknowledged insert contains one revision and its command identity together. No backfill or new broker subjects are required. Retain the collection, including prior revisions, with the Procurement backup to preserve replay protection. On rollback, stop the newer API and retain the collection; earlier versions do not serve this route.
 
 ## Save non-binding purchase terms
 

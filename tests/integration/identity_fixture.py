@@ -22,6 +22,8 @@ ACTOR = "242a290f-4bbc-438e-aefe-e3697a8bcd16"
 PARTNER_STEWARD = "85a5f228-751d-40c5-b316-f06e537f1868"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
+MANUAL_DRAFT_READ = "procurement.manual-draft.read"
+MANUAL_DRAFT_WRITE = "procurement.manual-draft.write"
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
 
 
@@ -69,7 +71,7 @@ def initialize():
                     "sales.order.confirm", "inventory.reservation.read",
                     "inventory.material-plan.read", "inventory.material-plan.create",
                     "inventory.material-plan.send", "procurement.proposal.read",
-                    "procurement.proposal.terms.write", PURCHASE_READ,
+                    "procurement.proposal.terms.write", PURCHASE_READ, MANUAL_DRAFT_READ, MANUAL_DRAFT_WRITE,
                 ],
             },
             grant(TENANT, OTHER_ORGANIZATION, "read"),
@@ -109,6 +111,15 @@ def initialize():
             "actor_id": "280fd531-8e7a-4dea-a555-a12636f56c0b",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                         "permissions": ["procurement.proposal.read"]}],
+        },
+        "synthetic-manual-buyer": {
+            "actor_id": "049ae76b-e839-48b0-8d55-efd1b94c6c3e",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [MANUAL_DRAFT_READ, MANUAL_DRAFT_WRITE]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
         },
         "synthetic-foreign-supplier-writer": {
             "actor_id": "9d588e80-4f8e-4e59-b10c-25fbd9feb4e7",

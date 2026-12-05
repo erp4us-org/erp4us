@@ -161,6 +161,12 @@ impl Store {
         crate::approval_store::Store::open(&self.0).await
     }
 
+    pub(super) async fn open_manual_drafts(
+        &self,
+    ) -> io::Result<crate::manual_drafts::store::Store> {
+        crate::manual_drafts::store::Store::open(&self.0).await
+    }
+
     pub async fn get(&self, scope: Scope, plan_id: Uuid) -> Result<Option<Draft>, Failure> {
         Ok(self
             .0

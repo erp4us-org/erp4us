@@ -27,6 +27,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod manual_draft_http;
+
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OPERATIONS: usize = 16;
@@ -44,6 +46,7 @@ const READ_RECEIPT_SOURCE_PERMISSION: &str = "procurement.purchase-order.receipt
 #[derive(Clone)]
 struct Api {
     store: Store,
+    manual_drafts: crate::manual_drafts::store::Store,
     terms: terms_store::Store,
     approvals: approval_store::Store,
     budget_policy: Option<Arc<Policy>>,
@@ -498,6 +501,7 @@ pub(super) async fn serve() -> io::Result<()> {
     let store = Store::open().await?;
     let terms = store.open_terms().await?;
     let approvals = store.open_approvals().await?;
+    let manual_drafts = store.open_manual_drafts().await?;
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
     let ready_operations = operations.clone();
@@ -528,6 +532,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 }),
             )
             .route("/v1/procurement/proposals/by-plan/{plan_id}", get(lookup))
+            .merge(manual_draft_http::routes())
             .route(
                 "/v1/procurement/proposals/by-plan/{plan_id}/terms",
                 get(latest_terms)
@@ -565,6 +570,7 @@ pub(super) async fn serve() -> io::Result<()> {
             ))
             .with_state(Api {
                 store,
+                manual_drafts,
                 terms,
                 approvals,
                 budget_policy,
