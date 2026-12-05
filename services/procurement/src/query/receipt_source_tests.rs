@@ -4,13 +4,14 @@ use std::fs;
 
 #[path = "../../../../tests/integration/receipt_identity.rs"]
 mod receipt_identity;
-use receipt_identity::{AUDIENCE, BEARER, ISSUER, JWKS, SUBJECT};
+pub(super) use receipt_identity::AUDIENCE;
+use receipt_identity::{BEARER, ISSUER, JWKS, SUBJECT};
 
-const TENANT: &str = "ddcae139-c1e8-47d2-8b48-349cb6f30ce5";
-const ORG: &str = "3e793fb5-75a7-45f6-8f66-45a58fcec674";
-const PLAN: &str = "8af68084-19d6-4e31-8203-f9f4708b9bee";
-const ACTOR: Uuid = Uuid::from_u128(11);
-fn auth(actor: Uuid, audience: &str, permissions: &[&str]) -> Auth {
+pub(super) const TENANT: &str = "ddcae139-c1e8-47d2-8b48-349cb6f30ce5";
+pub(super) const ORG: &str = "3e793fb5-75a7-45f6-8f66-45a58fcec674";
+pub(super) const PLAN: &str = "8af68084-19d6-4e31-8203-f9f4708b9bee";
+pub(super) const ACTOR: Uuid = Uuid::from_u128(11);
+pub(super) fn auth(actor: Uuid, audience: &str, permissions: &[&str]) -> Auth {
     let grants = |tenant: &str, organization: &str, permissions: &[&str]| -> Value {
         json!({"tenant_id": tenant, "organization_id": organization, "permissions": permissions})
     };
@@ -36,7 +37,7 @@ fn auth(actor: Uuid, audience: &str, permissions: &[&str]) -> Auth {
     result.unwrap()
 }
 
-fn headers(tenant: &'static str, org: &'static str) -> HeaderMap {
+pub(super) fn headers(tenant: &'static str, org: &'static str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION, HeaderValue::from_static(BEARER));
     headers.insert(TENANT_HEADER, HeaderValue::from_static(tenant));

@@ -142,11 +142,15 @@ fn decide(
 pub(super) struct Store(Database);
 
 impl Store {
+    pub(super) fn new(db: Database) -> Self {
+        Self(db)
+    }
+
     pub async fn open() -> io::Result<Self> {
         let client = Client::with_uri_str(required("PROCUREMENT_MONGO_URI")?)
             .await
             .map_err(|_| io::Error::other("Invalid Procurement database configuration"))?;
-        Ok(Self(client.database("procurement")))
+        Ok(Self::new(client.database("procurement")))
     }
 
     pub async fn ready(&self) -> bool {

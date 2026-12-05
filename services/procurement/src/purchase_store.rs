@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-const BATCHES: &str = "issued_purchase_batches";
+pub(super) const BATCHES: &str = "issued_purchase_batches";
 
 #[derive(Clone)]
 pub(super) struct Store(Collection<Record>);
@@ -218,7 +218,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::purchase_batch::{
         IssuedBatch,
@@ -227,7 +227,7 @@ mod tests {
     use mongodb::bson::Bson;
     use serde_json::json;
 
-    fn receipt_fixture() -> (Scope, Uuid, Document) {
+    pub(crate) fn receipt_fixture() -> (Scope, Uuid, Document) {
         let (scope, draft, approved_terms, policy, intent, decisions) = approval_fixture();
         let plan = draft.plan.plan_id;
         let batch = Issuance::new(scope, &approved_terms, Some(&policy), intent, ISSUER)
