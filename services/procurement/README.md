@@ -36,7 +36,17 @@ Delivery date: 2027-03-17
 
 The [v1 contract](../../contracts/openapi/procurement-v1.yaml) defines this bounded format. Review the proposed quantity and date against the numbered lines of the original paste. A match shows the issued line, historical supplier and ordered quantity, and flags a quantity difference. Check any missing, invalid, duplicate or unrecognized lines against the source before relying on the proposal. For example, `Delivery date: as agreed` cannot establish a date. The issued record has no requested or previously confirmed date to compare. The plan selects the batch; neither the text nor a guessed ID can extend the verified scope. A matching code identifies the issued supplier snapshot, not the sender.
 
-This is the read-only slice of [#139](https://github.com/erp4us-org/erp4us/issues/139). The paste and result are not retained, and the endpoint neither produces an executable command nor contacts suppliers or other services. The same text against the same batch produces the same proposal without a model. There is no migration or new grant. Rolling back removes only the preview route.
+The preview paste and result are not retained, and the endpoint neither produces an executable command nor contacts suppliers or other services. The same text against the same batch produces the same proposal without a model.
+
+## Apply a reviewed supplier confirmation date
+
+For [#241](https://github.com/erp4us-org/erp4us/issues/241), read `GET .../by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation` with `procurement.purchase-order.read`. It gives the current confirmed date and line confirmation revision (`0` and a null date before the first confirmation). The requested date remains `null` because the issued snapshot does not contain one.
+
+After review, explicitly `POST` to the same path with an independently granted `procurement.purchase-order.confirmation.write` in that tenant and organization. Include a fresh `command_id`, the reviewed `expected_revision`, `supplier_id`, `supplier_code`, `confirmed_pieces`, `confirmed_delivery_date` and the reviewed `source_excerpt`. All five labeled lines must be present once and match the typed values and issued line. Keep quantity differences in review. The persisted excerpt is attributable to the verified buyer and is not proof of the sender's identity.
+
+Procurement appends one revision containing the exact command, actor, recording time and previous and new dates. Issued prices, quantities and original source facts remain unchanged. No downstream state is written. If the result is uncertain, repeat the exact command with the same ID; the original actor receives the original result, even after a later confirmation. On a stale revision, read and review again before submitting a fresh command.
+
+Startup creates scoped unique revision and command indexes on `procurement.supplier_confirmation_revisions`. Existing batches need no backfill. Retain the collection with the issued batches in Procurement backups to preserve both history and replay. Rolling back the API removes the new read and command; retain the collection for re-upgrade.
 
 ## Save and reopen a manual purchase draft
 

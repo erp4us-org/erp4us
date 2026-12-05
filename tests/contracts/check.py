@@ -731,6 +731,37 @@ for key, value in (("proposed_pieces", "20.5"), ("proposed_delivery_date", "2027
 assert not confirmation_review.is_valid({**confirmed, "command": {}})
 assert not confirmation_review.is_valid({**confirmed, "resolution": {"status": "no_match", "line": confirmation_line}})
 
+confirmation_resource = procurement_api["paths"][
+    "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/"
+    "{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation"
+]
+assert confirmation_resource["get"]["operationId"] == "getSupplierConfirmation"
+assert confirmation_resource["post"]["operationId"] == "applySupplierConfirmation"
+assert set(confirmation_resource["post"]["responses"]) == {"200", "201", "400", "401", "403", "404", "409", "503"}
+apply_confirmation = api_validator(procurement_api, "ApplySupplierConfirmation")
+confirmation_command = {
+    "command_id": str(uuid4()), "expected_revision": 0, "supplier_id": confirmation_line["supplier"]["id"],
+    "supplier_code": "SUP-1042", "confirmed_pieces": "20", "confirmed_delivery_date": "2027-03-17",
+    "source_excerpt": confirmation_example["text"],
+}
+apply_confirmation.validate(confirmation_command)
+for field in confirmation_command:
+    assert not apply_confirmation.is_valid({key: value for key, value in confirmation_command.items() if key != field})
+for invalid in ({"actor_id": str(uuid4())}, {"confirmed_pieces": "20.0"}, {"expected_revision": -1},
+                {"confirmed_delivery_date": "2027-02-29"}, {"source_excerpt": ""}):
+    assert not apply_confirmation.is_valid({**confirmation_command, **invalid})
+current_confirmation = api_validator(procurement_api, "SupplierConfirmationState")
+current_confirmation.validate({"revision": 0, "requested_delivery_date": None, "confirmed_delivery_date": None})
+current_confirmation.validate({"revision": 1, "requested_delivery_date": None, "confirmed_delivery_date": "2027-03-17"})
+assert not current_confirmation.is_valid({
+    "revision": 1, "requested_delivery_date": "2027-03-16", "confirmed_delivery_date": "2027-03-17",
+})
+confirmation_result = api_validator(procurement_api, "SupplierConfirmationResult")
+confirmation_result.validate({
+    "command_id": confirmation_command["command_id"], "revision": 1, "previous_confirmed_delivery_date": None,
+    "confirmed_delivery_date": "2027-03-17", "recorded_at": "2026-12-05T12:15:00Z",
+})
+
 draft_terms = api_validator(procurement_api, "SavePurchaseTerms")
 terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
     {"sku": "NM-ENDPLATE", "revision": None, "supplier_id": str(uuid4()), "unit_price": "30.10"},

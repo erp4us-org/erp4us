@@ -23,6 +23,7 @@ MANUAL_PREVIEW_BUYER = "b07a7669-54a2-4caa-a63e-8ee2efb10e90"
 PARTNER_STEWARD = "85a5f228-751d-40c5-b316-f06e537f1868"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
+CONFIRMATION_WRITE = "procurement.purchase-order.confirmation.write"
 MANUAL_DRAFT_READ = "procurement.manual-draft.read"
 MANUAL_DRAFT_WRITE = "procurement.manual-draft.write"
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
@@ -178,6 +179,19 @@ def initialize():
             "actor_id": "12f3837a-0083-4994-9177-1e8c368d5817",
             "grants": [
                 {"tenant_id": tenant, "organization_id": org, "permissions": [PURCHASE_READ, PURCHASE_ISSUE]}
+                for tenant, org in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                    (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
+        "synthetic-confirmation-buyer": {
+            "actor_id": "ace8ab00-15d7-435e-8ee2-c136858be102",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": [PURCHASE_READ, CONFIRMATION_WRITE]}],
+        },
+        "synthetic-other-confirmation-buyer": {
+            "actor_id": "a2c4f6e8-1357-4bdf-8ace-246813579bdf",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": org, "permissions": [PURCHASE_READ, CONFIRMATION_WRITE]}
                 for tenant, org in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
                                     (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],

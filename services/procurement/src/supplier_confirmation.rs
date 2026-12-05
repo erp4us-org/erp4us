@@ -1,16 +1,115 @@
-//! A pasted confirmation is evidence for review, never a business command.
+//! Pasted evidence and the explicit action that records a reviewed date.
 
 use crate::{
-    material_plan::{canonical_uuid, pieces},
+    material_plan::{canonical_id, canonical_uuid, pieces},
     purchase_batch::{Batch, ConfirmationLine, IssueFailure},
     terms::Supplier,
 };
 use mongodb::bson::DateTime;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_LINES: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Target {
+    #[serde(with = "canonical_id")]
+    pub plan_id: Uuid,
+    #[serde(with = "canonical_id")]
+    pub purchase_order_id: Uuid,
+    #[serde(with = "canonical_id")]
+    pub purchase_line_id: Uuid,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Command {
+    #[serde(with = "canonical_id")]
+    pub command_id: Uuid,
+    pub expected_revision: i32,
+    #[serde(with = "canonical_id")]
+    supplier_id: Uuid,
+    supplier_code: String,
+    confirmed_pieces: String,
+    confirmed_delivery_date: String,
+    source_excerpt: String,
+}
+
+impl Command {
+    pub(super) fn validate(&self, target: Target) -> Result<(), IssueFailure> {
+        let evidence =
+            Confirmation::parse(&self.source_excerpt).map_err(|_| IssueFailure::Invalid)?;
+        if self.expected_revision < 0
+            || !evidence.unrecognized_lines.is_empty()
+            || evidence.supplier_code.value.as_ref() != Some(&self.supplier_code)
+            || evidence.purchase_order_id.value != Some(target.purchase_order_id)
+            || evidence.purchase_line_id.value != Some(target.purchase_line_id)
+            || evidence.proposed_pieces.value.as_ref() != Some(&self.confirmed_pieces)
+            || evidence.proposed_delivery_date.value.as_ref() != Some(&self.confirmed_delivery_date)
+        {
+            return Err(IssueFailure::Invalid);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_issued_line(&self, line: &ConfirmationLine) -> Result<(), IssueFailure> {
+        if (
+            self.supplier_id,
+            &self.supplier_code,
+            &self.confirmed_pieces,
+        ) != (line.supplier.id, &line.supplier.code, &line.ordered_pieces)
+        {
+            return Err(IssueFailure::Conflict);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct State {
+    revision: i32,
+    // The issued snapshot has no requested date.
+    requested_delivery_date: Option<()>,
+    confirmed_delivery_date: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Recorded {
+    #[serde(with = "canonical_id")]
+    command_id: Uuid,
+    pub revision: i32,
+    previous_confirmed_delivery_date: Option<String>,
+    confirmed_delivery_date: String,
+    recorded_at: String,
+}
+
+impl Recorded {
+    pub(super) fn state(self) -> State {
+        State {
+            revision: self.revision,
+            requested_delivery_date: None,
+            confirmed_delivery_date: Some(self.confirmed_delivery_date),
+        }
+    }
+}
+
+impl State {
+    pub(super) fn record(self, command: &Command, now: DateTime) -> Result<Recorded, IssueFailure> {
+        if command.expected_revision != self.revision {
+            return Err(IssueFailure::Conflict);
+        }
+        Ok(Recorded {
+            command_id: command.command_id,
+            revision: self.revision.checked_add(1).ok_or(IssueFailure::Conflict)?,
+            previous_confirmed_delivery_date: self.confirmed_delivery_date,
+            confirmed_delivery_date: command.confirmed_delivery_date.clone(),
+            recorded_at: now
+                .try_to_rfc3339_string()
+                .map_err(|_| IssueFailure::Unavailable)?,
+        })
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct InvalidText;
