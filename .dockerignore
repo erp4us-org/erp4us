@@ -15,6 +15,10 @@
 !infrastructure/compose/init-master-data.sh
 !infrastructure/compose/init-replica-set.sh
 !crates/
+!crates/erp4us-model-adapter/
+!crates/erp4us-model-adapter/Cargo.toml
+!crates/erp4us-model-adapter/src/
+!crates/erp4us-model-adapter/src/**
 !crates/erpctl/
 !crates/erpctl/Cargo.toml
 !crates/erpctl/src/

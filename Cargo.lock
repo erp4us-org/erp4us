@@ -722,6 +722,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp4us-model-adapter"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "erpctl"
 version = "0.1.0"
 dependencies = [

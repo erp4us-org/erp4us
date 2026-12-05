@@ -1,0 +1,281 @@
+use std::{future::Future, num::NonZeroU16};
+
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use tokio::time::{Instant, timeout_at};
+
+mod fake;
+pub use fake::FakeProvider;
+
+/// One configured model profile; its ID is independent of the provider protocol.
+pub struct ModelDescriptor<'a> {
+    pub model_id: &'a str,
+    pub generation: bool,
+    pub structured_proposals: bool,
+    pub embedding_dimensions: Option<NonZeroU16>,
+}
+
+// Payload-bearing types deliberately do not implement Debug.
+#[derive(Clone, Copy)]
+pub enum ModelRequest<'a> {
+    Generate {
+        prompt: &'a str,
+    },
+    Propose {
+        prompt: &'a str,
+        /// A single operation selected from approved metadata by the caller.
+        operation: &'a str,
+    },
+    Embed {
+        text: &'a str,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub struct CallBudget {
+    pub max_input_bytes: usize,
+    pub max_output_bytes: usize,
+    pub max_input_tokens: u32,
+    pub max_output_tokens: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
+pub struct ModelResponse {
+    pub output: ModelOutput,
+    /// Actual provider-reported counts, or `None` when unknown. Cost is unknown in v1.
+    pub usage: Option<TokenUsage>,
+}
+
+pub enum ModelOutput {
+    Generation(String),
+    Proposal(UntrustedProposal),
+    Embedding(Vec<f32>),
+}
+
+/// Structurally checked data. The owner must validate the arguments and authorize
+/// any subsequent command, including exact-action approval where required.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UntrustedProposal {
+    pub operation: String,
+    pub arguments: Map<String, Value>,
+}
+
+pub struct ProviderResponse {
+    pub output: ProviderOutput,
+    pub usage: Option<TokenUsage>,
+}
+
+pub enum ProviderOutput {
+    Generation(String),
+    ProposalJson(String),
+    Embedding(Vec<f32>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelError {
+    UnsupportedCapability,
+    InvalidRequest,
+    BudgetExceeded,
+    MalformedResult,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackReason {
+    Disabled,
+    Unavailable,
+    TimedOut,
+}
+
+pub enum ModelOutcome {
+    Model(ModelResponse),
+    /// Continue with the existing deterministic workflow. Carries no model data.
+    DeterministicFallback(FallbackReason),
+}
+
+/// Payload-free dependency errors; providers must redact diagnostics at their boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderError {
+    Unavailable,
+    TimedOut,
+    BudgetExceeded,
+    MalformedResult,
+}
+
+pub trait ModelProvider {
+    fn descriptor(&self) -> ModelDescriptor<'_>;
+
+    /// Enforce byte and token limits before/during provider work, including any
+    /// adapter-added input. Reject budgets that cannot be enforced. The future
+    /// must cooperate with cancellation by releasing local work when dropped.
+    fn invoke(
+        &self,
+        request: ModelRequest<'_>,
+        budget: CallBudget,
+    ) -> impl Future<Output = Result<ProviderResponse, ProviderError>> + Send;
+}
+
+#[derive(Default)]
+pub enum ModelAdapter<P> {
+    #[default]
+    Disabled,
+    Enabled(P),
+}
+
+impl<P: ModelProvider> ModelAdapter<P> {
+    /// Run one call. The caller supplies its absolute deadline and a future that
+    /// resolves when cancelled. No retry or secondary provider is invoked.
+    pub async fn execute(
+        &self,
+        request: ModelRequest<'_>,
+        budget: CallBudget,
+        deadline: Instant,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<ModelOutcome, ModelError> {
+        tokio::select! {
+            biased;
+            () = cancelled => Err(ModelError::Cancelled),
+            outcome = self.execute_until(request, budget, deadline) => outcome,
+        }
+    }
+
+    async fn execute_until(
+        &self,
+        request: ModelRequest<'_>,
+        budget: CallBudget,
+        deadline: Instant,
+    ) -> Result<ModelOutcome, ModelError> {
+        let Self::Enabled(provider) = self else {
+            return Ok(ModelOutcome::DeterministicFallback(
+                FallbackReason::Disabled,
+            ));
+        };
+        let descriptor = provider.descriptor();
+        request.check(&descriptor, budget)?;
+        if Instant::now() >= deadline {
+            return Ok(ModelOutcome::DeterministicFallback(
+                FallbackReason::TimedOut,
+            ));
+        }
+        let response = timeout_at(deadline, provider.invoke(request, budget)).await;
+        if Instant::now() >= deadline {
+            return Ok(ModelOutcome::DeterministicFallback(
+                FallbackReason::TimedOut,
+            ));
+        }
+        let response = match response {
+            Ok(Ok(response)) => response,
+            Ok(Err(ProviderError::Unavailable)) => {
+                return Ok(ModelOutcome::DeterministicFallback(
+                    FallbackReason::Unavailable,
+                ));
+            }
+            Err(_) | Ok(Err(ProviderError::TimedOut)) => {
+                return Ok(ModelOutcome::DeterministicFallback(
+                    FallbackReason::TimedOut,
+                ));
+            }
+            Ok(Err(ProviderError::BudgetExceeded)) => return Err(ModelError::BudgetExceeded),
+            Ok(Err(ProviderError::MalformedResult)) => return Err(ModelError::MalformedResult),
+        };
+        response
+            .validate(request, &descriptor, budget)
+            .map(ModelOutcome::Model)
+    }
+}
+
+impl ModelRequest<'_> {
+    fn check(
+        &self,
+        descriptor: &ModelDescriptor<'_>,
+        budget: CallBudget,
+    ) -> Result<(), ModelError> {
+        let (input, operation) = match *self {
+            Self::Generate { prompt } if descriptor.generation => (prompt, None),
+            Self::Propose { prompt, operation } if descriptor.structured_proposals => {
+                (prompt, Some(operation))
+            }
+            Self::Embed { text } => {
+                let dimensions = descriptor
+                    .embedding_dimensions
+                    .ok_or(ModelError::UnsupportedCapability)?;
+                if usize::from(dimensions.get()) * size_of::<f32>() > budget.max_output_bytes {
+                    return Err(ModelError::BudgetExceeded);
+                }
+                (text, None)
+            }
+            _ => return Err(ModelError::UnsupportedCapability),
+        };
+        if input.len().saturating_add(operation.map_or(0, str::len)) > budget.max_input_bytes
+            || budget.max_output_bytes == 0
+        {
+            return Err(ModelError::BudgetExceeded);
+        }
+        if input.trim().is_empty() || operation.is_some_and(|name| name.trim().is_empty()) {
+            return Err(ModelError::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+impl ProviderResponse {
+    fn validate(
+        self,
+        request: ModelRequest<'_>,
+        descriptor: &ModelDescriptor<'_>,
+        budget: CallBudget,
+    ) -> Result<ModelResponse, ModelError> {
+        let output_bytes = match &self.output {
+            ProviderOutput::Generation(text) | ProviderOutput::ProposalJson(text) => text.len(),
+            ProviderOutput::Embedding(values) => size_of_val(values.as_slice()),
+        };
+        if output_bytes > budget.max_output_bytes
+            || self.usage.is_some_and(|usage| {
+                usage.input_tokens > budget.max_input_tokens
+                    || usage.output_tokens > budget.max_output_tokens
+            })
+        {
+            return Err(ModelError::BudgetExceeded);
+        }
+        let output = match (request, self.output) {
+            (ModelRequest::Generate { .. }, ProviderOutput::Generation(text)) => {
+                ModelOutput::Generation(text)
+            }
+            (ModelRequest::Propose { operation, .. }, ProviderOutput::ProposalJson(json)) => {
+                // Serde also accepts positional arrays for structs; v1 requires named fields.
+                if !json.trim_start().starts_with('{') {
+                    return Err(ModelError::MalformedResult);
+                }
+                let proposal: UntrustedProposal =
+                    serde_json::from_str(&json).map_err(|_| ModelError::MalformedResult)?;
+                if proposal.operation != operation {
+                    return Err(ModelError::MalformedResult);
+                }
+                ModelOutput::Proposal(proposal)
+            }
+            (ModelRequest::Embed { .. }, ProviderOutput::Embedding(values))
+                if descriptor
+                    .embedding_dimensions
+                    .map(|size| usize::from(size.get()))
+                    == Some(values.len())
+                    && values.iter().all(|value| value.is_finite()) =>
+            {
+                ModelOutput::Embedding(values)
+            }
+            _ => return Err(ModelError::MalformedResult),
+        };
+        Ok(ModelResponse {
+            output,
+            usage: self.usage,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
