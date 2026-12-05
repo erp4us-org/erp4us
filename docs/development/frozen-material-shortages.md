@@ -60,17 +60,59 @@ readiness or authorize work.
   to exact run consumption and release. The service cannot use original holds
   to fill that gap. [`getPreviewRunStockReadiness`][plan] still answers only for
   a supported pending run's direct inputs.
-- **Expected open purchase supply:** Procurement still needs an authorized,
-  plan-scoped open-supply read keyed by exact material and issued purchase line,
-  with balance freshness and uncertainty. Its existing
-  [`getPreviewPurchaseReceiptSource`][purchase] is an immutable issuance source,
-  and [`getPreviewPurchaseReceiptStatus`][purchase] is a proposed per-line
-  receipt projection. Expected supply is never added to Inventory holds.
+- **Expected open purchase supply:** [Procurement's expected-supply read](#check-purchase-evidence-for-a-shortage)
+  supplies issued-line and confirmed delivery-date evidence. Remaining
+  quantity is explicitly unavailable in the current runtime.
 
 Both live evidence fields on the historical endpoint remain `not_evaluated`.
 The new GET uses existing grants and records, with no writes or migration.
 Rollback removes the GET and leaves existing reads and data usable.
 
+## Check purchase evidence for a shortage
+
+Call [`getPreviewExpectedPurchaseSupply`][purchase] with the same exact
+`plan_id` and `?sku=NM-ENDPLATE`. The buyer or planner needs
+`procurement.purchase-order.read` in the same verified tenant and organization.
+The query covers that plan's single issued batch and exact SKU; the purchase
+record has no warehouse association. A warehouse filter is rejected, and this
+read cannot answer whether any other plan or warehouse has ordered plates.
+A draft (including a manual one) is not issuance.
+
+The batch ID, issuance time, purchase order and line IDs, and material
+revision (including null) identify the source. Lines are sorted by purchase
+order and line IDs. Shared assembly paths reuse the same row for the same
+issued tuple; different revisions remain distinct. `ordered_pieces` is the
+original exact EA quantity. Each date is either `unknown` or the last
+confirmed business date, with its recording time and revision. A past date
+remains historical evidence and may need reconfirmation; it is not evidence
+of arrival. `observed_at` records when this read completed; the underlying
+records have separate timestamps and no common receipt watermark.
+
+`outstanding_pieces: null` with `balance_status: unavailable` is the bounded
+answer, even with a confirmed date. The per-line receipt projection exists
+only in tests, and the Preview issuance model has no cancellation or closure
+record. Neither initial order quantities nor absent receipts establish
+outstanding supply. An empty `lines` array only means no matching issuance
+within that batch; `404` means no visible issued batch and `503` means the
+owner could not verify the evidence. The read uses existing grants and data;
+rollback removes the route without migration or data changes.
+
+**Next UI integration for [#126][blocker]:** Extend the explanation from the
+order and workspace input using the existing authorized Inventory reads.
+Query Procurement once per plan and SKU and reuse purchase tuples across
+assembly paths. Inventory's current leaf rows represent unrevisioned EA
+inputs: attach only purchase lines with `revision: null` and `unit: EA`.
+Show issuance and the confirmed or unknown date separately from stock; link
+the batch and line and show source timestamps. Keep denial, failed reads, empty issuance and
+aged evidence distinct. The synthetic **20 required / 14 held / 6 missing**
+does not change. Display “4 expected, not allocated” only once the owner
+can establish an open balance of four from committed partial receipts and
+verified open status (excluding canceled and closed lines). Until then,
+show that the open quantity is unavailable. A service-only order with no
+material plan needs no purchase lookup. No purchase action follows from
+this explanation.
+
 [plan]: ../../contracts/openapi/inventory-v1.yaml
 [bom]: ../../contracts/openapi/manufacturing-v1.yaml
 [purchase]: ../../contracts/openapi/procurement-v1.yaml
+[blocker]: https://github.com/erp4us-org/erp4us/issues/126

@@ -640,6 +640,32 @@ check_production_completion_contracts(manufacturing_api)
 check_production_stock_posted()
 check_dispatch_contracts(yaml.safe_load((ROOT / "openapi/sales-v1.yaml").read_text()))
 check_receipt_contracts(procurement_api, inventory_api)
+supply_path = procurement_api["paths"][
+    "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/expected-supply"
+]
+assert supply_path["get"]["operationId"] == "getPreviewExpectedPurchaseSupply"
+supply_wire = api_validator(procurement_api, "ExpectedPurchaseSupply")
+supply_line = {
+    "purchase_order_id": str(uuid4()), "purchase_line_id": str(uuid4()),
+    "sku": "NM-ENDPLATE", "revision": None, "unit": "EA", "ordered_pieces": "12",
+    "delivery": {"status": "unknown"},
+}
+supply = {
+    "plan_id": str(uuid4()), "batch_id": str(uuid4()), "sku": "NM-ENDPLATE",
+    "issued_at": "2026-12-01T10:00:00Z", "observed_at": "2026-12-05T10:00:00Z",
+    "balance_status": "unavailable", "outstanding_pieces": None, "lines": [supply_line],
+}
+supply_wire.validate(supply)
+supply_wire.validate({**supply, "lines": []})
+confirmed = {
+    "status": "confirmed", "confirmed_delivery_date": "2026-12-03",
+    "confirmation_revision": 2, "recorded_at": "2026-12-02T10:00:00Z",
+}
+supply_wire.validate({**supply, "lines": [{**supply_line, "delivery": confirmed}]})
+for invented in ("0", "4", 4):
+    assert not supply_wire.is_valid({**supply, "outstanding_pieces": invented})
+assert not supply_wire.is_valid({**supply, "lines": [{**supply_line, "delivery": {"status": "confirmed"}}]})
+
 manual_path = procurement_api["paths"]["/v1/procurement/manual-drafts/{draft_id}"]
 assert (manual_path["get"]["operationId"], manual_path["post"]["operationId"]) == (
     "getManualPurchaseDraft", "saveManualPurchaseDraft")

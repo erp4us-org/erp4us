@@ -2,7 +2,7 @@ use crate::{
     Scope,
     material_plan::canonical_id,
     purchase_batch::IssueFailure,
-    supplier_confirmation::{Command, Recorded, State, Target},
+    supplier_confirmation::{Command, DeliveryEvidence, Recorded, State, Target},
     terms_store::{
         DB_TIMEOUT, TransactionError, WriteGuard, ensure_collection, majority_collection,
         scoped_plan,
@@ -100,6 +100,29 @@ impl Store {
             .await
             .map_err(|_| IssueFailure::Unavailable)?;
         state(record)
+    }
+
+    pub(super) async fn delivery_evidence(
+        &self,
+        scope: Scope,
+        target: Target,
+        ordered_pieces: &str,
+        issued_at: DateTime,
+    ) -> Result<DeliveryEvidence, IssueFailure> {
+        let Some(record) = self
+            .latest(scope, target, None)
+            .await
+            .map_err(|_| IssueFailure::Unavailable)?
+        else {
+            return Ok(DeliveryEvidence::Unknown);
+        };
+        record.check()?;
+        if record.scope != scoped_plan(scope, target.plan_id) || record.target != target {
+            return Err(IssueFailure::Unavailable);
+        }
+        record
+            .result
+            .delivery_evidence(&record.command, ordered_pieces, issued_at)
     }
 
     // The caller has verified the evidence and exact line against immutable issuance.

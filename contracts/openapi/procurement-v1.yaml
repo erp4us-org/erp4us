@@ -410,6 +410,41 @@ paths:
         '404': { description: No matching issued line in the verified scope }
         '409': { description: 'Stale revision, supplier or quantity mismatch, or conflicting command ID reuse' }
         '503': { description: Operation capacity exhausted or persistence unavailable; retry the identical command }
+  /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/expected-supply:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/ReceiptPlan'
+      - name: sku
+        in: query
+        required: true
+        schema: { $ref: '#/components/schemas/Sku' }
+        description: Exact SKU; the only supported query parameter.
+    get:
+      operationId: getPreviewExpectedPurchaseSupply
+      description: >
+        Bounded local preview evidence for one exact SKU and one issued batch selected by
+        plan ID in the verified tenant and organization. Requires procurement.purchase-order.read.
+        No warehouse mapping exists in Procurement issuance; a warehouse filter is not supported.
+        Lines are sorted by purchase order and line IDs, with one row per issued tuple;
+        different revisions are separate. No totals are inferred. An empty set means no matching
+        issued line in this batch only. Receipt and cancellation/closure evidence are not available
+        in this runtime, so the open balance is unavailable even when there is an issued line.
+        Rows describe issuance, not an open-order list. Dates come only from recorded supplier
+        confirmations. Neither the order nor a date establishes receipt, allocation or readiness.
+      responses:
+        '200':
+          description: Scoped issuance and delivery-date evidence; outstanding quantity unavailable
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExpectedPurchaseSupply' }
+        '400': { description: 'Invalid scope selectors, plan identifier or query' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No issued batch for this plan in the authorized scope }
+        '503': { description: Owner data cannot be read or verified within the operation limit }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/receipt-source:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -1126,6 +1161,54 @@ components:
                     revision: { $ref: '#/components/schemas/OptionalRevision' }
                     unit: { const: EA }
                     ordered_pieces: { $ref: '#/components/schemas/Pieces' }
+    ExpectedPurchaseSupply:
+      type: object
+      additionalProperties: false
+      required: [plan_id, batch_id, sku, issued_at, observed_at, balance_status, outstanding_pieces, lines]
+      properties:
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        batch_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/Sku' }
+        issued_at: { type: string, format: date-time }
+        observed_at:
+          type: string
+          format: date-time
+          description: UTC time after reading the issuance and per-line dates; not a receipt watermark or a shared snapshot.
+        balance_status: { const: unavailable }
+        outstanding_pieces: { type: 'null' }
+        lines:
+          type: array
+          maxItems: 32
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/ExpectedPurchaseSupplyLine' }
+    ExpectedPurchaseSupplyLine:
+      type: object
+      additionalProperties: false
+      required: [purchase_order_id, purchase_line_id, sku, revision, unit, ordered_pieces, delivery]
+      properties:
+        purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_line_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/Sku' }
+        revision: { $ref: '#/components/schemas/OptionalRevision' }
+        unit: { const: EA }
+        ordered_pieces:
+          $ref: '#/components/schemas/Pieces'
+          description: Immutable issued pieces; never the remaining quantity.
+        delivery:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: { const: unknown }
+            - type: object
+              additionalProperties: false
+              required: [status, confirmed_delivery_date, confirmation_revision, recorded_at]
+              properties:
+                status: { const: confirmed }
+                confirmed_delivery_date: { type: string, format: date }
+                confirmation_revision: { type: integer, minimum: 1 }
+                recorded_at: { type: string, format: date-time }
     IssuedPurchaseLine:
       type: object
       additionalProperties: false

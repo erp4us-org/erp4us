@@ -27,6 +27,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod expected_supply_http;
 mod manual_draft_http;
 mod manual_preview_http;
 mod supplier_confirmation_http;
@@ -537,6 +538,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(manual_draft_http::routes())
             .merge(manual_preview_http::routes())
             .merge(supplier_confirmation_http::routes())
+            .merge(expected_supply_http::routes())
             .route(
                 "/v1/procurement/proposals/by-plan/{plan_id}/terms",
                 get(latest_terms)
@@ -588,6 +590,10 @@ pub(super) async fn serve() -> io::Result<()> {
 #[cfg(test)]
 #[path = "query/receipt_source_tests.rs"]
 mod receipt_source_tests;
+
+#[cfg(test)]
+#[path = "query/expected_supply_tests.rs"]
+mod expected_supply_tests;
 
 #[cfg(test)]
 mod tests {

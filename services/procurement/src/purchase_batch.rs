@@ -225,17 +225,17 @@ struct IssuedLine {
 #[derive(Debug, Serialize)]
 pub(super) struct ReceiptSource {
     plan_id: Uuid,
-    lines: Vec<ReceiptSourceLine>,
+    pub(super) lines: Vec<ReceiptSourceLine>,
 }
 
 #[derive(Debug, Serialize)]
-struct ReceiptSourceLine {
-    purchase_order_id: Uuid,
-    purchase_line_id: Uuid,
-    sku: String,
+pub(super) struct ReceiptSourceLine {
+    pub(super) purchase_order_id: Uuid,
+    pub(super) purchase_line_id: Uuid,
+    pub(super) sku: String,
     revision: Option<String>,
     unit: &'static str,
-    ordered_pieces: String,
+    pub(super) ordered_pieces: String,
 }
 
 #[derive(Serialize)]
@@ -330,9 +330,12 @@ impl Batch {
         self.origin
     }
 
-    #[cfg(test)]
-    fn batch_id(&self) -> Uuid {
+    pub(super) fn batch_id(&self) -> Uuid {
         self.batch_id
+    }
+
+    pub(super) fn issued_at(&self) -> DateTime {
+        self.origin.issued_at
     }
 
     pub(super) fn plan_id(&self) -> Uuid {
@@ -462,7 +465,8 @@ impl Batch {
         Ok(source)
     }
 
-    fn receipt_source(&self) -> Result<ReceiptSource, IssueFailure> {
+    // Structural validation shared by separately authorized owner reads.
+    pub(super) fn receipt_source(&self) -> Result<ReceiptSource, IssueFailure> {
         if self.plan_id.is_nil() || self.batch_id.is_nil() {
             return Err(IssueFailure::Unavailable);
         }

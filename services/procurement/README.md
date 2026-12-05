@@ -48,6 +48,8 @@ Procurement appends one revision containing the exact command, actor, recording 
 
 Startup creates scoped unique revision and command indexes on `procurement.supplier_confirmation_revisions`. Existing batches need no backfill. Retain the collection with the issued batches in Procurement backups to preserve both history and replay. Rolling back the API removes the new read and command; retain the collection for re-upgrade.
 
+For a material shortage, use `GET .../by-plan/{plan_id}/purchase-orders/expected-supply?sku=NM-ENDPLATE` with the same purchase-order read grant. The [evidence guide](../../docs/development/frozen-material-shortages.md#check-purchase-evidence-for-a-shortage) explains the issuance and confirmed dates the owner can verify and why the remaining balance is unavailable.
+
 ## Save and reopen a manual purchase draft
 
 The [manual purchase slice](https://github.com/erp4us-org/erp4us/issues/228) lets a buyer save a single line, such as a one-off calibration service, without Inventory, a material plan, a BOM or a catalog item. Use `POST /v1/procurement/manual-drafts/{draft_id}` with a client-generated UUID and `expected_revision: 0` to start. Send a new `command_id` and the current revision to replace the line. `GET` on the same path reopens the latest revision. This is an additive change to the [v1 Procurement HTTP contract](../../contracts/openapi/procurement-v1.yaml).
