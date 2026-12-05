@@ -37,6 +37,8 @@ See the [preview runbook](docs/development/first-working-erp.md) for the exact s
 
 Defer accounting, payroll, general-purpose workflow, WASM, marketplace and multi-region infrastructure until there is a concrete use case. Country-specific tax rules are extension work, not universal core logic. No regulatory compliance is claimed.
 
+[Federated customer knowledge #248](https://github.com/erp4us-org/erp4us/issues/248) is a proposed follow-up to the deterministic workspace search and optional model adapter. Review the [scoped retrieval contract draft](docs/rfc/federated-knowledge.md) before an isolated read-only pilot. Basic ERP and direct owner reads stay independent of model and retrieval providers.
+
 For business rationale, proposed M0–M7 phase gates and measurable acceptance cases, see the [requirements guide](docs/requirements/guide.md), [catalog index](docs/requirements/index.md) and [tracked backlog](docs/requirements/backlog.md). The order-to-procurement MVP remains the first cross-service outcome; a phase or capability entry is not a release promise.
 
 ## GitHub milestone map
