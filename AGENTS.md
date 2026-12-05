@@ -28,6 +28,13 @@ In the Angular UI, pair each button's visible translated action label with a rel
 
 Before finishing or pausing a task, update the PR description with the outcome, checks run and any remaining blocker or next step. If there is no PR, use the existing task issue; for local-only work, give the handoff in the final response. Link to the diff, CI run or decision record instead of copying logs. Keep one handoff per task, not a separate diary per agent.
 
+## Roadmap and milestone maintenance
+
+- Before starting a task, read the [canonical roadmap](ROADMAP.md) and its linked milestone or strategic requirement. Prioritize the current delivery sequence and independently useful vertical business outcomes; do not treat every backlog item as an active assignment.
+- At a material change to verified capability, dependency, milestone readiness or an actual blocker, update the affected roadmap entry and existing tracker with the merged PR, exact revision and test evidence. Keep candidate evidence distinct from integrated development, qualified distribution and deployed capability. Do not mark a whole RFC or milestone complete because a bounded slice passed.
+- Reconcile the remaining acceptance criteria and linked issues; close only demonstrably completed or superseded work with evidence and preserve history. Keep release, production hardening and public exposure gates explicit. For routine changes with no roadmap impact, a normal PR handoff is sufficient.
+- In independently maintained repositories, edit only the assigned repository. Record roadmap-impact evidence in the local PR/issue and link the central tracker so the roadmap maintainer can reconcile it; do not create competing roadmap copies or cross-repository writes. Synchronize public roadmap wording in both website locales through a reviewed follow-up when the canonical roadmap changes.
+
 ## Requirements engineering
 
 Check the [catalog](docs/requirements/index.md), linked issues and open PRs before proposing a capability. Use stable IDs, a business example and a counterexample; separate a requirement, a policy option and a deployment decision. Follow the [review process](docs/requirements/guide.md), preserve earlier IDs and decision history, and link contracts, PRs, tests and evidence as work lands. Never infer approval from an issue or verification from an open PR. Validate changed records and regenerate the public index.
