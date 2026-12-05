@@ -1,27 +1,43 @@
 # Architecture baseline
 
+This is the logical target; the arrows are intended interactions, not a deployment or a claim that the joined flow works today.
+
+- **V — Verified:** an implementation is exercised at the documented local, library, or preview boundary.
+- **S — Selected:** a reference technology or baseline architecture choice, without deployment acceptance.
+- **P — Proposed:** pending design or implementation review. See the [technology evidence and limits](technology.md).
+
 ```mermaid
 flowchart LR
-  UI[Angular web app] -->|HTTPS REST| G[API Gateway]
-  A[Agent client] -->|MCP| AG[Agent Gateway]
+  UI["V: Angular workspace and direct navigation"] -->|HTTPS REST| G["S: Logical API Gateway"]
+  A["Agent client"] -->|MCP| AG["S: Logical Agent Gateway"]
   AG --> G
-  G --> IDP[OIDC provider]
-  G --> ORG[Organizations]
-  G --> REG[Registry]
-  G --> MD[Master Data]
-  G --> S[Sales]
-  G --> I[Inventory]
-  G --> P[Procurement]
-  G --> D[Documents]
-  D --> OBJ[(S3-compatible storage)]
-  MD --> M[(Master Data DB)]
-  S <--> J[JetStream]
-  I <--> J
-  P <--> J
-  J --> W[Workflow and process history]
+  G -->|verify identity| IDP["S: OIDC identity provider"]
+  G --> ORG["S: Organizations"]
+  G --> R["P: Intent and solution routing"]
+  R --> REG["S: Registry and approved capabilities"]
+  G --> OWN["V: Rust owners — Master Data, Sales, Inventory, Manufacturing, Procurement"]
+  R -->|deterministic search and exact facts| OWN
+  OWN --> DB[("V: MongoDB database per owner")]
+  OWN <-->|durable events| J["V: NATS JetStream"]
+  J --> W["S: Workflow and process history"]
+  G --> D["S: Documents owner"]
+  D --> OBJ[("S: Private S3-compatible originals")]
+
+  R -.->|optional generation or embeddings| M["P: Model profiles"]
+  M -.-> MA["V: Internal model adapter — fake and loopback HTTP"]
+  MA -.-> ME["P: OpenAI-compatible remote or local models, operator-managed LiteLLM"]
+  R -.->|optional candidate lookup| K["P: Independent retrieval profiles and scope policy"]
+  K -.->|reauthorize before evidence use| OWN
+  K -.->|reauthorize before evidence use| D
+  K -.-> IDX[("P: Optional derived search or vector indexes")]
+  K -.->|approved reads and source authorization| EXT["P: External knowledge or RAG systems"]
+  D -.->|authorized revisions and ACL changes| ING["P: Customer source ingestion and connectors"]
+  OWN -.->|published APIs and events| ING
+  EXT -.->|authorized wiki, DMS, legacy exports| ING
+  ING -.->|incremental projections and tombstones| IDX
 ```
 
-This diagram is the MVP target, not a deployment diagram. The bootstrap includes only Master Data and its MongoDB database. Each service persists state in its own MongoDB database with its own credentials, indexes, validations and migration history. A physical replica set may be shared. No cross-service writes, queries against another service's collections, or shared business-domain crates. Use REST for clients, Core NATS where internal request/reply is useful, and JetStream for durable async communication. Organizational references travel as opaque IDs or explicit historical snapshots; do not model cross-database joins as a required runtime dependency.
+In the target, each service persists state in its own MongoDB database with its own credentials, indexes, validations and migration history. A physical replica set may be shared. No cross-service writes, queries against another service's collections, or shared business-domain crates. Use REST for clients, Core NATS where internal request/reply is useful, and JetStream for durable async communication. Organizational references travel as opaque IDs or explicit historical snapshots; do not model cross-database joins as a required runtime dependency.
 
 | Boundary | Ownership and integration |
 |---|---|
@@ -37,6 +53,12 @@ This diagram is the MVP target, not a deployment diagram. The bootstrap includes
 | Inventory | Warehouses, immutable stock ledger with reversal commands, availability and reservations. Owns shortage decisions and receipt posting. |
 | Procurement | Requests, proposals, approval, supplier choice and purchase orders. Receipt status is derived from Inventory events. |
 | Future domains | CRM (relationship activity/opportunities), Finance (journal and subledgers), Manufacturing/MES (execution), Production Planning (plans), Projects, Service and Maintenance, HR, Quality, Assets and Analytics. Each gets a boundary proposal when its invariants are known. |
+
+## Optional federated knowledge target
+
+The [#248 contract draft](../rfc/federated-knowledge.md) proposes routing model and retrieval profiles independently: a model generates or embeds; a retrieval profile searches configured collections and yields candidate references. Neither is required for exact owner reads or manual workflows. The existing gateway design is the integration point; placement and the source authorization contract need review before a runtime pilot.
+
+Customer manuals, policies, wiki/DMS content, legacy exports and permitted ERP projections come through source-owned APIs or events. Documents retains original file bytes in private S3-compatible storage in the target. Optional indexes are derived and rebuildable, including source revisions, ACL changes and deletions. Candidate references require current authorization at the source before evidence is used. Current stock, prices and other transactional facts come directly from the authorized business owner, with observation time and explicit gaps when the owner cannot establish them.
 
 ## Data and reliability
 
