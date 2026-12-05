@@ -68,6 +68,56 @@ Both live evidence fields on the historical endpoint remain `not_evaluated`.
 The new GET uses existing grants and records, with no writes or migration.
 Rollback removes the GET and leaves existing reads and data usable.
 
+### Synthetic planner for the combined Platform rehearsal
+
+For [Platform #35](https://github.com/erp4us-org/erp4us-platform/issues/35),
+use `material-evidence-planner` (subject and actor
+`1d227475-9d43-46db-af55-58a20d8b15ce`) in the disposable loopback realm
+`https://127.0.0.1:19443/realms/erp4us-execution`. The principal has one grant:
+`inventory.material-plan.read`, `manufacturing.plan.read` and
+`inventory.production-readiness.read` in NovaMotion tenant
+`ddcae139-c1e8-47d2-8b48-349cb6f30ce5`, organization
+`3e793fb5-75a7-45f6-8f66-45a58fcec674`. It has no write or platform permissions.
+The tested backend commit is recorded in the PR linked from [#256][planner].
+
+From that backend checkout, prepare a fresh identity directory:
+
+```sh
+proof_dir=$(mktemp -d)
+ERP4US_PREVIEW_BUDGET_APPROVALS=1 \
+ERP4US_PREVIEW_PURCHASE_ISSUANCE=1 \
+ERP4US_PREVIEW_RECEIVING=1 \
+ERP4US_PREVIEW_MATERIAL_EVIDENCE_PROOF=1 \
+  python3 scripts/preview-identity.py prepare-execution "$proof_dir/identity"
+```
+
+Mount `"$proof_dir/identity"` through `ERP4US_IDENTITY_DIR` in the
+[isolated execution overlay][execution-overlay]. After its Keycloak starts,
+run `python3 scripts/preview-identity.py configure-execution "$proof_dir/identity"`.
+Use a new Compose project and volumes every time. To remove the planner, tear
+down the disposable project and prepare a fresh realm without
+`ERP4US_PREVIEW_MATERIAL_EVIDENCE_PROOF=1`. The ordinary preview does not
+provision this account even if the option is set.
+
+Seed only synthetic NovaMotion data for warehouse
+`49e7372b-0b8d-4363-b610-99ce38348825`. Use the overlay's Inventory build args
+`ERP4US_EXECUTION_PROOF_BUILD=1` and `ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=1`
+and runtime flags `ERP4US_PREVIEW_EXECUTION=1` and `ERP4US_INVENTORY_RECEIVING_PROOF=1`.
+Identity grants have tenant and organization fields, with no warehouse field.
+Inventory enforces the exact configured warehouse on the live read. The
+historical reads are organization-scoped, so isolation for those reads relies
+on the fresh single-warehouse dataset. Do not mount this policy into a shared
+runtime or import customer data.
+
+Use the existing synthetic workflow actors to create the order, plan, and
+receipt. Give the planner the resulting IDs and open
+`/material-shortages?order=<order-id>&line=<line-id>&plan=<plan-id>` in the
+pinned UI. This path does not require Sales or reservation grants. The
+identity option only provisions the account; it does not set
+`currentLeafAllocation`. Keep that UI feature disabled outside the separate
+Platform browser proof. The backend fixture can be checked without an identity
+provider or database using `python3 tests/integration/preview_receiving_identity.py`.
+
 ## Check purchase evidence for a shortage
 
 Call [`getPreviewExpectedPurchaseSupply`][purchase] with the same exact
@@ -116,3 +166,5 @@ this explanation.
 [bom]: ../../contracts/openapi/manufacturing-v1.yaml
 [purchase]: ../../contracts/openapi/procurement-v1.yaml
 [blocker]: https://github.com/erp4us-org/erp4us/issues/126
+[planner]: https://github.com/erp4us-org/erp4us/issues/256
+[execution-overlay]: ../../tests/integration/compose.execution-proof.yaml

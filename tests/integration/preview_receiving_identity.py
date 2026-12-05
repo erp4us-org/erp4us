@@ -1,4 +1,4 @@
-"""Check the synthetic receiver policy without starting an IdP or changing any preview realm."""
+"""Check synthetic Preview identity isolation without starting an IdP."""
 
 import importlib.util
 import json
@@ -8,7 +8,7 @@ import tempfile
 from unittest.mock import patch
 
 
-def identity(budget=False, issuance=False, receiving=False):
+def identity(budget=False, issuance=False, receiving=False, material_evidence=False):
     spec = importlib.util.spec_from_file_location('preview_identity', Path('scripts/preview-identity.py'))
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -16,12 +16,13 @@ def identity(budget=False, issuance=False, receiving=False):
         'ERP4US_PREVIEW_BUDGET_APPROVALS': str(int(budget)),
         'ERP4US_PREVIEW_PURCHASE_ISSUANCE': str(int(issuance)),
         'ERP4US_PREVIEW_RECEIVING': str(int(receiving)),
+        'ERP4US_PREVIEW_MATERIAL_EVIDENCE_PROOF': str(int(material_evidence)),
     }):
         spec.loader.exec_module(module)
     return module
 
 
-def main():
+def check_receiving():
     default = identity(budget=True, issuance=True)
     assert 'purchase-receiver' not in default.USERS
     fixture = identity(budget=True, issuance=True, receiving=True)
@@ -80,5 +81,67 @@ def main():
         assert all(path.read_bytes() == before for path, before in originals)
 
 
+def check_material_evidence():
+    baseline = identity(budget=True, issuance=True, receiving=True)
+    fixture = identity(budget=True, issuance=True, receiving=True, material_evidence=True)
+    subject = '1d227475-9d43-46db-af55-58a20d8b15ce'
+    username = 'material-evidence-planner'
+    issuer = fixture.EXECUTION_ISSUER
+    expected = {
+        'actor_id': subject,
+        'grants': [{
+            'tenant_id': 'ddcae139-c1e8-47d2-8b48-349cb6f30ce5',
+            'organization_id': '3e793fb5-75a7-45f6-8f66-45a58fcec674',
+            'permissions': [
+                'inventory.material-plan.read',
+                'manufacturing.plan.read',
+                'inventory.production-readiness.read',
+            ],
+        }],
+    }
+    ordinary_policy = baseline.identity_policy()
+    assert fixture.identity_policy() == ordinary_policy
+    assert fixture.identity_policy(execution=True) == baseline.identity_policy(execution=True)
+    execution_policy = baseline.identity_policy(issuer, execution=True)
+    assert subject not in execution_policy['principals']
+    assert fixture.identity_policy(issuer, execution=True) == dict(
+        execution_policy, principals=execution_policy['principals'] | {subject: expected}
+    )
+
+    with tempfile.TemporaryDirectory() as directory:
+        for name, module, execution in (
+            ('ordinary', fixture, False),
+            ('execution-off', baseline, True),
+            ('execution-on', fixture, True),
+        ):
+            demo = Path(directory) / name
+            module.prepare(demo, execution=execution)
+            policy = json.loads((demo / 'identity-policy.json').read_text())
+            realm = module.EXECUTION_REALM if execution else 'erp4us-preview'
+            users = json.loads((demo / f'realm/{realm}-realm.json').read_text())['users']
+            assert {user['id'] for user in users} == set(policy['principals'])
+
+            if name == 'execution-on':
+                assert policy == fixture.identity_policy(issuer, execution=True)
+                [planner] = [user for user in users if user['username'] == username]
+                assert planner['id'] == subject
+                assert planner['email'] == f'{username}@example.invalid'
+            else:
+                assert policy == (execution_policy if execution else ordinary_policy)
+                assert all(user['username'] != username for user in users)
+
+        missing = Path(directory) / 'no-receiving-proof'
+        try:
+            identity(material_evidence=True).prepare(missing, execution=True)
+        except SystemExit as error:
+            assert 'requires the receiving proof' in str(error)
+        else:
+            raise AssertionError('the planner must not bypass the execution realm prerequisites')
+        assert not missing.exists()
+
+
 if __name__ == '__main__':
-    main()
+    # Inert values for serialization only; this suite never starts an identity provider.
+    with patch('secrets.token_urlsafe', return_value='unused-test-placeholder'):
+        check_receiving()
+        check_material_evidence()
