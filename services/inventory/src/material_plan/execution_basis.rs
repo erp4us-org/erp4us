@@ -1,28 +1,15 @@
 //! Test-only bridge between a stored Inventory plan and run requirements.
 //! Callers must read the plan and holds within the same authorized snapshot.
 
-use super::{Plan, PlanRow, key};
+use super::{Plan, key};
 use crate::netting::{
-    Item, positive,
-    readiness::{Destination, Requirements, Unavailable, decode_frozen, select},
+    Item, frozen, positive,
+    readiness::{Destination, Requirements, Unavailable, select},
 };
 use erp4us_identity::Scope;
 use mongodb::bson::{self, Document};
 use std::collections::BTreeMap;
 use uuid::Uuid;
-
-fn reconcile(row: &PlanRow) -> Result<(i32, i32, i32), Unavailable> {
-    let pieces = |s: &str| {
-        if s == "0" { Some(0) } else { positive(s) }
-    };
-    let requested = positive(&row.requested).ok_or(Unavailable::InvalidEvidence)?;
-    let reserved = pieces(&row.reserved).ok_or(Unavailable::InvalidEvidence)?;
-    let uncovered = pieces(&row.uncovered).ok_or(Unavailable::InvalidEvidence)?;
-    if reserved.checked_add(uncovered) != Some(requested) || !row.item.valid() {
-        return Err(Unavailable::InvalidEvidence);
-    }
-    Ok((requested, reserved, uncovered))
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Basis {
@@ -62,20 +49,24 @@ pub(crate) fn decode(
     {
         return Err(invalid);
     }
-    let tree = decode_frozen(
-        record
-            .get_array("structure")
-            .map_err(|_| Unavailable::InvalidEvidence)?,
-    )?;
     let root = Item {
         sku: plan.sku,
         revision: Some(plan.product_revision),
     };
+    let tree = frozen::decode(
+        record
+            .get_array("structure")
+            .map_err(|_| Unavailable::InvalidEvidence)?,
+        &root,
+    )
+    .map_err(|_| Unavailable::InvalidEvidence)?;
     let mut original_make = BTreeMap::new();
     let mut original_rows = BTreeMap::new();
     for (is_assembly, rows) in [(true, plan.production), (false, plan.materials)] {
         for row in &rows {
-            let (requested, reserved, uncovered) = reconcile(row)?;
+            let checked = row.checked().ok_or(Unavailable::InvalidEvidence)?;
+            let (requested, reserved, uncovered) =
+                (checked.requested, checked.reserved, checked.uncovered());
             if is_assembly != row.item.revision.is_some()
                 || original_rows
                     .insert(row.item.clone(), (requested, reserved))

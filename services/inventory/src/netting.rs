@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod frozen;
+
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod readiness;
 
@@ -160,13 +162,24 @@ pub(super) fn items(tree: &[Node]) -> BTreeSet<Item> {
 pub(super) fn allocate(
     tree: &[Node],
     pieces: i32,
-    mut available: BTreeMap<Item, i32>,
+    available: BTreeMap<Item, i32>,
 ) -> Result<BTreeMap<Item, NetRow>, NetError> {
-    fn walk(
-        tree: &[Node],
+    allocate_with_paths(tree, pieces, available, |_, _| {})
+}
+
+pub(super) fn allocate_with_paths(
+    tree: &[Node],
+    pieces: i32,
+    mut available: BTreeMap<Item, i32>,
+    mut shortage: impl FnMut(&Item, &[&Item]),
+) -> Result<BTreeMap<Item, NetRow>, NetError> {
+    fn walk<'a>(
+        tree: &'a [Node],
         parent: i32,
         available: &mut BTreeMap<Item, i32>,
         rows: &mut BTreeMap<Item, NetRow>,
+        path: &mut Vec<&'a Item>,
+        shortage: &mut impl FnMut(&Item, &[&Item]),
     ) -> Result<(), NetError> {
         for node in tree {
             let need = parent
@@ -190,13 +203,26 @@ pub(super) fn allocate(
             row.reserved += held; // Bounded by aggregated requested.
             let unmet = need - held;
             if unmet > 0 {
-                walk(&node.children, unmet, available, rows)?;
+                if node.children.is_empty() {
+                    shortage(&node.item, path);
+                } else {
+                    path.push(&node.item);
+                    walk(&node.children, unmet, available, rows, path, shortage)?;
+                    path.pop();
+                }
             }
         }
         Ok(())
     }
     let mut rows = BTreeMap::new();
-    walk(tree, pieces, &mut available, &mut rows)?;
+    walk(
+        tree,
+        pieces,
+        &mut available,
+        &mut rows,
+        &mut Vec::new(),
+        &mut shortage,
+    )?;
     Ok(rows)
 }
 
