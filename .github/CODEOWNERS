@@ -1,0 +1,4 @@
+# Default maintainer review routing for this public repository.
+# Repository-specific teams can replace this entry when responsibilities are assigned.
+# This file does not change branch protection or approval requirements.
+* @deed-ee
