@@ -1,0 +1,20 @@
+{
+  "order_id": "acf27f04-dfdf-445b-b38d-55514cc9c433",
+  "line_id": "5b83b773-f8b2-42e0-b995-64d565c0ae2d",
+  "plan_id": "bcccc5c5-f640-4142-a722-f730f1fdc9b0",
+  "sku": "NM-1000",
+  "product_revision": "A",
+  "unit": "EA",
+  "observed_at": "2026-11-28T09:00:00Z",
+  "allocation": {
+    "state": "observed",
+    "leaves": [
+      {
+        "sku": "NM-ENDPLATE",
+        "required_pieces": "20",
+        "held_pieces": "14",
+        "missing_pieces": "6"
+      }
+    ]
+  }
+}

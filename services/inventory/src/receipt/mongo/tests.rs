@@ -344,6 +344,39 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         assert_eq!(row.required, 20);
         (row.held, row.missing)
     };
+    let live = async || {
+        store
+            .observe_leaf_allocation(SCOPE, ORDER, LINE, PLAN)
+            .await
+            .unwrap()
+    };
+    let leaf = async || {
+        let snapshot = live().await;
+        assert_eq!(snapshot.sku, "NM-1000");
+        assert_eq!(snapshot.product_revision, "A");
+        assert!(snapshot.observed_at.unix_timestamp() > 0);
+        let LeafAllocation::Observed(leaves) = snapshot.allocation else {
+            panic!("expected an observation for a waiting, tracked plan");
+        };
+        assert_eq!(leaves.len(), 1);
+        let (sku, row) = &leaves[0];
+        assert_eq!(sku, "NM-ENDPLATE");
+        assert_eq!(row.required, 20);
+        (row.held, row.missing)
+    };
+    assert_eq!(leaf().await, (8, 12));
+    for (line, plan, reason) in [
+        (LINE, WAREHOUSE, Reject::PlanIneligible),
+        (WAREHOUSE, PLAN, Reject::NotFound),
+    ] {
+        assert_eq!(
+            store
+                .observe_leaf_allocation(SCOPE, ORDER, line, plan)
+                .await
+                .unwrap_err(),
+            Failure::Rejected(reason)
+        );
+    }
     assert_eq!(plates().await, (8, 12));
     assert_eq!(physical().await, 8);
     for denied in [
@@ -372,10 +405,18 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
                 .await,
             Err(Failure::Rejected(Reject::NotFound))
         );
+        assert_eq!(
+            store
+                .observe_leaf_allocation(denied, ORDER, LINE, PLAN)
+                .await
+                .unwrap_err(),
+            Failure::Rejected(Reject::NotFound)
+        );
     }
     let issued = source(command, &destination.item);
     let first = prepare_new(&store, command, None, &destination).await;
     assert_eq!(plates().await, (8, 12)); // Preparation and expected stock do not count.
+    assert_eq!(leaf().await, (8, 12));
     assert_eq!(frozen().await, explanation);
     assert_eq!(physical().await, 8);
     let Post::Created(first_result) = store
@@ -386,6 +427,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         panic!("the first distinct lot must post");
     };
     assert_eq!(plates().await, (14, 6));
+    assert_eq!(leaf().await, (14, 6));
     assert_eq!(frozen().await, explanation);
     assert_eq!(physical().await, 14);
     assert_eq!(
@@ -395,6 +437,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         Ok(Post::Replay(first_result))
     );
     assert_eq!(plates().await, (14, 6));
+    assert_eq!(leaf().await, (14, 6));
     assert_eq!(physical().await, 14);
     let second = prepare_new(&store, command, Some(first.receipt_id), &destination).await;
     assert_ne!(first.receipt_id, second.receipt_id);
@@ -406,9 +449,13 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
         Post::Created(_)
     ));
     assert_eq!(plates().await, (20, 0));
+    assert_eq!(leaf().await, (20, 0));
     assert_eq!(frozen().await, explanation);
     assert_eq!(physical().await, 20);
-    assert_eq!(plans.find_one(filter).await.unwrap(), Some(original));
+    assert_eq!(
+        plans.find_one(filter.clone()).await.unwrap(),
+        Some(original.clone())
+    );
     let ledger = store.majority_read(LEDGER);
     assert_eq!(ledger.count_documents(doc! {}).await.unwrap(), 3);
     let mut opening = doc! {"stock": &plate_key, "kind": "preview-opening"};
@@ -450,12 +497,73 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
                 .await,
             Err(Failure::Rejected(Reject::InvalidState))
         );
+        assert_eq!(
+            store
+                .observe_leaf_allocation(SCOPE, ORDER, LINE, PLAN)
+                .await
+                .unwrap_err(),
+            Failure::Rejected(Reject::InvalidState)
+        );
     }
     balances
         .update_one(doc! {"_id": &plate_key}, doc! {"$set": {"onHand": 20}})
         .await
         .unwrap();
     assert_eq!(plates().await, (20, 0));
+
+    // Simulate an owner state with the plan no longer attached to the waiting
+    // reservation. Even sufficient physical stock and an intact receipt
+    // projection cannot prove a still-eligible hold after release.
+    let reservations = db.collection::<Document>("reservations");
+    let reservation = doc! {"_id": sales_key(command.sales)};
+    reservations
+        .update_one(reservation.clone(), doc! {"$unset": {"materialPlanId": ""}})
+        .await
+        .unwrap();
+    assert!(matches!(
+        live().await.allocation,
+        LeafAllocation::Unavailable(Unresolved::NotWaiting)
+    ));
+    reservations
+        .update_one(
+            reservation,
+            doc! {"$set": {"materialPlanId": PLAN.to_string()}},
+        )
+        .await
+        .unwrap();
+
+    plans
+        .update_one(filter.clone(), doc! {"$unset": {"structure": ""}})
+        .await
+        .unwrap();
+    assert!(matches!(
+        live().await.allocation,
+        LeafAllocation::Unavailable(Unresolved::MissingStructure)
+    ));
+    // Two distinct make branches with ten plates each still have one net row
+    // and one receipt allocation. Use the same physical fixture to verify it.
+    let branches = ["NM-1100", "NM-1200"];
+    let structure = branches.map(|sku| doc! {
+        "item": {"sku": sku, "revision": "A"}, "per_parent": 1,
+        "children": [{"item": {"sku": "NM-ENDPLATE", "revision": Bson::Null}, "per_parent": 1, "children": []}],
+    });
+    let production = ["NM-1000", branches[0], branches[1]].map(|sku| {
+        doc! {
+            "sku": sku, "revision": "A", "requested": "10", "reserved": "0", "uncovered": "10",
+        }
+    });
+    plans
+        .update_one(
+            filter.clone(),
+            doc! {"$set": {
+                "structure": Vec::from(structure),
+                "plan.production": Vec::from(production),
+            }},
+        )
+        .await
+        .unwrap();
+    assert_eq!(leaf().await, (20, 0));
+    plans.replace_one(filter, original).await.unwrap();
 
     db.collection::<Document>(LINES)
         .update_one(
@@ -471,6 +579,13 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
             .observe_before_production(SCOPE, ORDER, LINE, &frame)
             .await,
         Err(Failure::Rejected(Reject::InvalidState))
+    );
+    assert_eq!(
+        store
+            .observe_leaf_allocation(SCOPE, ORDER, LINE, PLAN)
+            .await
+            .unwrap_err(),
+        Failure::Rejected(Reject::InvalidState)
     );
     if drop_database {
         db.drop().await.unwrap();

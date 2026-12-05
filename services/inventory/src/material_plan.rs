@@ -49,8 +49,8 @@ pub(super) struct Plan {
     warehouse_id: Uuid,
     #[serde(with = "uuid::serde::hyphenated")]
     source_event_id: Uuid,
-    sku: String,
-    product_revision: String,
+    pub(crate) sku: String,
+    pub(crate) product_revision: String,
     pieces: String,
     unit: String,
     created_at: String,

@@ -17,7 +17,7 @@ use axum::{
     middleware,
     routing::get,
 };
-use erp4us_identity::Auth;
+use erp4us_identity::{Auth, Scope};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -25,6 +25,8 @@ use uuid::Uuid;
 const PATH: &str = "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/execution-readiness/{sku}/{revision}";
 const PLAN_READ: &str = "inventory.material-plan.read";
 const READINESS_READ: &str = "inventory.production-readiness.read";
+
+mod leaf_allocation;
 
 #[derive(Clone)]
 struct Api {
@@ -36,6 +38,7 @@ struct Api {
 pub(in crate::receipt) fn router(store: Store, auth: Auth, allowed: Warehouse) -> Router {
     Router::new()
         .route(PATH, get(lookup))
+        .route(leaf_allocation::PATH, get(leaf_allocation::lookup))
         .layer(middleware::from_fn(private_response))
         .with_state(Api {
             store,
@@ -80,11 +83,7 @@ async fn lookup(
     headers: HeaderMap,
     path: Result<Path<ReadinessPath>, PathRejection>,
 ) -> Result<Json<ReadinessView>, StatusCode> {
-    let scope = verified_scope(&state.auth, &headers, PLAN_READ)?;
-    verified_scope(&state.auth, &headers, READINESS_READ)?;
-    if scope.tenant != state.allowed.tenant || scope.organization != state.allowed.organization {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let scope = scope(&state, &headers)?;
     let Path(path) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
     let run = path.parse()?;
     let observation = state
@@ -97,6 +96,15 @@ async fn lookup(
         observation,
         OffsetDateTime::now_utc(),
     )?))
+}
+
+fn scope(state: &Api, headers: &HeaderMap) -> Result<Scope, StatusCode> {
+    let scope = verified_scope(&state.auth, headers, PLAN_READ)?;
+    verified_scope(&state.auth, headers, READINESS_READ)?;
+    if scope.tenant != state.allowed.tenant || scope.organization != state.allowed.organization {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(scope)
 }
 
 fn status(failure: Failure) -> StatusCode {

@@ -74,6 +74,29 @@ def check_execution_readiness_api(inventory):
         assert not readiness.is_valid({**blocked, "inputs": [invalid]})
 
 
+def check_current_leaf_allocation_api(inventory):
+    path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"
+            "/{plan_id}/current-leaf-allocation")
+    assert set(inventory["paths"][path]) == {"get"}
+    operation = inventory["paths"][path]["get"]
+    assert not {"requestBody", "security"} & operation.keys()
+    assert set(operation["responses"]) == {"200", "400", "401", "403", "404", "409", "503"}
+
+    schema = api_validator(inventory, "CurrentLeafAllocation")
+    observation = load(ROOT / "examples/inventory/novamotion-current-leaf-allocation-v1.json")
+    schema.validate(observation)
+    for reason in ("missing_structure", "not_waiting", "execution_started"):
+        schema.validate({**observation, "allocation": {"state": "unavailable", "reason": reason}})
+    leaves = observation["allocation"]["leaves"]
+    for invalid in (
+        {"state": "ready", "leaves": leaves},
+        {"state": "observed"},
+        {"state": "unavailable", "reason": "execution_started", "leaves": leaves},
+        {"state": "observed", "leaves": [{**leaves[0], "held_pieces": 14}]},
+    ):
+        assert not schema.is_valid({**observation, "allocation": invalid})
+
+
 def check_production_release_api(manufacturing):
     path = ("/v1/manufacturing/orders/{order_id}/lines/{line_id}/production-runs"
             "/{sku}/{revision}/release")
@@ -610,6 +633,7 @@ assert not budget_wire.is_valid({key: value for key, value in budget_policy.item
 procurement_api = yaml.safe_load((ROOT / "openapi/procurement-v1.yaml").read_text())
 inventory_api = yaml.safe_load((ROOT / "openapi/inventory-v1.yaml").read_text())
 check_execution_readiness_api(inventory_api)
+check_current_leaf_allocation_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)

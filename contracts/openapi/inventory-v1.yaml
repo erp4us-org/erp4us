@@ -120,6 +120,41 @@ paths:
       externalDocs:
         description: Evidence sources and remaining owner contract gaps
         url: ../../docs/development/frozen-material-shortages.md
+  /v1/inventory/reservations/{order_id}/{line_id}/material-plan/{plan_id}/current-leaf-allocation:
+    get:
+      operationId: getPreviewCurrentLeafAllocation
+      x-contract-status: proposed
+      description: >
+        Requires inventory.material-plan.read and inventory.production-readiness.read in the verified execution
+        preview scope and warehouse. Selects the exact immutable Inventory plan for this Sales line. Observes
+        the plan, waiting reservation, committed receipts, production evidence and physical balances in one
+        Inventory snapshot. Reports one row per net leaf in SKU order, including fully held leaves, only while
+        the plan is still waiting and execution has not posted. No free stock, expected purchases, prepared
+        receipts or consumed holds count as current allocations. This observation does not establish build
+        readiness or authorize a write. The historical shortage read is unchanged.
+      parameters:
+        - $ref: '#/components/parameters/ReceiptTenant'
+        - $ref: '#/components/parameters/ReceiptOrganization'
+        - $ref: '#/components/parameters/ReceiptSalesOrder'
+        - $ref: '#/components/parameters/ReceiptSalesLine'
+        - { in: path, name: plan_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      responses:
+        '200':
+          description: Snapshot observation or explicit unavailability for the exact authorized plan
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CurrentLeafAllocation' }
+        '400': { description: Invalid scope or selector }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing required grant or outside the configured execution scope or warehouse }
+        '404': { description: 'No material plan for this line in the authorized scope, or execution preview disabled' }
+        '409': { description: The selected plan ID does not match the stored plan; reopen the authorized material plan }
+        '503': { description: No consistent Inventory snapshot or invalid or unverifiable evidence }
+      externalDocs:
+        description: Evidence sources and remaining owner gaps
+        url: ../../docs/development/frozen-material-shortages.md
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/execution-readiness/{sku}/{revision}:
     get:
       operationId: getPreviewRunStockReadiness
@@ -488,6 +523,49 @@ components:
                     properties:
                       sku: { $ref: '#/components/schemas/ExecutionSku' }
                       revision: { $ref: '#/components/schemas/ExecutionRevision' }
+    CurrentLeafAllocation:
+      type: object
+      required: [order_id, line_id, plan_id, sku, product_revision, unit, observed_at, allocation]
+      additionalProperties: false
+      properties:
+        order_id: { $ref: '#/components/schemas/CanonicalId' }
+        line_id: { $ref: '#/components/schemas/CanonicalId' }
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        product_revision: { $ref: '#/components/schemas/ExecutionRevision' }
+        unit: { const: EA }
+        observed_at:
+          type: string
+          format: date-time
+          description: Inventory snapshot time to second precision; does not guarantee future availability.
+        allocation:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [state, leaves]
+              properties:
+                state: { const: observed }
+                leaves:
+                  type: array
+                  maxItems: 256
+                  description: One row per distinct net leaf in ascending SKU order; an empty list is not a readiness claim.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [sku, required_pieces, held_pieces, missing_pieces]
+                    properties:
+                      sku: { $ref: '#/components/schemas/ExecutionSku' }
+                      required_pieces: { $ref: '#/components/schemas/ExecutionPieces', description: Net requirement of the frozen plan before execution. }
+                      held_pieces: { $ref: '#/components/schemas/ExecutionBalance', description: Eligible physical allocation to this waiting plan in this snapshot. }
+                      missing_pieces: { $ref: '#/components/schemas/ExecutionBalance', description: Required minus held in this snapshot. }
+            - type: object
+              additionalProperties: false
+              required: [state, reason]
+              properties:
+                state: { const: unavailable }
+                reason:
+                  enum: [missing_structure, not_waiting, execution_started]
+                  description: The pinned structure is absent, the exact waiting reservation is no longer verifiable, or production/consumption is recorded.
     CanonicalId:
       type: string
       format: uuid
