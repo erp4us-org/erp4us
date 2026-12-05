@@ -17,7 +17,9 @@ The initial extraction under [migration #190](https://github.com/erp4us-org/erp4
 | [erp4us-sdk](https://github.com/erp4us-org/erp4us-sdk) | Technical Rust crates and shared protocol compatibility |
 | [erp4us-platform](https://github.com/erp4us-org/erp4us-platform) | Public orchestration, integration and lifecycle tooling |
 
-See the [project website](https://erp4us.org) for the public entry point. The extraction is not yet a completed cutover: existing monorepo development paths below remain supported during reconciliation of open PRs and validation of replacement integration paths. The SDK consumer rehearsal uses immutable Cargo Git revisions; a crates.io distribution is deferred. No independent production distribution is claimed.
+See the [project website](https://erp4us.org) for the public entry point. **Development ownership:** implement new Angular features in the UI repository, technical crate and envelope changes in the SDK repository, and public orchestration/lifecycle changes in Platform. Keep business APIs and domain schemas with their owning services here. The legacy monorepo UI, local crates and Compose/erpctl paths remain compatibility copies while their consumers and open PRs are reconciled; do not make competing feature edits to them. The backend consumes the SDK through immutable Cargo Git revisions and a committed lockfile; crates.io is deferred.
+
+The public [Platform cutover checklist](https://github.com/erp4us-org/erp4us-platform/blob/0c671f6dc71d4f42eaf141c26f00c944b66c387e/docs/migration/cutover-checklist.md) and [runtime proof PR](https://github.com/erp4us-org/erp4us-platform/pull/11) record a tested source-build integration baseline across the four repositories. Follow the [Platform README](https://github.com/erp4us-org/erp4us-platform/blob/main/README.md) for its disposable development rehearsal, and the [UI](https://github.com/erp4us-org/erp4us-ui/blob/main/README.md) and [SDK](https://github.com/erp4us-org/erp4us-sdk/blob/main/README.md) READMEs for standalone development and tests. Full public artifact-only distribution remains tracked in [#144](https://github.com/erp4us-org/erp4us/issues/144); no production release or source-path retirement is claimed.
 
 ## Run the first slice
 
@@ -60,7 +62,9 @@ docker compose -f compose.yaml -f compose.delivery.yaml run --rm --no-deps artic
 
 Replace `SEQUENCE` with the numeric sequence. A successful command confirms publication, not receipt. Look up the original message ID in `article_receipts.receipts` to confirm processing. The successful registration response's `traceparent` correlates the HTTP request with the stored event and receipt. See [ADR 0002](docs/adr/0002-at-least-once.md) for limits.
 
-## Try the local Angular workspace
+## Try the local Angular workspace (legacy compatibility path)
+
+For new UI development use the [standalone Angular workspace](https://github.com/erp4us-org/erp4us-ui). The commands below reproduce the retained monorepo preview only; they do not include new standalone features.
 
 With the Compose slice above running, use Node 24 (pinned in `ui/.nvmrc`):
 
@@ -76,12 +80,18 @@ The Angular development server forwards `/v1/` to the loopback API. If you chang
 
 See the [UI component guide](ui/README.md), [architecture decision](docs/adr/0004-ui-foundation.md) and [UI requirements](docs/requirements/ui-foundation.md).
 
+## Function-oriented development previews
+
+- The [standalone UI Article search](https://github.com/erp4us-org/erp4us-ui/pull/11) consumes the scoped [Master Data search API](https://github.com/erp4us-org/erp4us/pull/222). It supports deterministic exact SKU/name reads with an authorized organization, not unrestricted search, writes or a general AI prompt.
+- The [Solution Designer discovery draft](contracts/proposals/solution-discovery-draft-v1.md) includes synthetic examples and offline validation. It does not configure or activate an ERP instance.
+- Follow [#189](https://github.com/erp4us-org/erp4us/issues/189), [#191](https://github.com/erp4us-org/erp4us/issues/191) and [#192](https://github.com/erp4us-org/erp4us/issues/192) for the ongoing solution design, workspace and intent-first roadmap.
+
 ## Help shape the first workflow
 
 The local demo API can register a business partner with `POST /v1/partners:register` and retrieve it from the response's `Location`. For example, send `{"code":"BP-100","name":"Example Trading","roles":["customer","supplier"]}` with a scoped access token. Both roles refer to the same partner ID. Partner codes are unique within the tenant and organization. This slice does not yet support role changes or addresses.
 
-- **Try the quickstart above.** Could you register and retrieve an article on your machine? If a step failed, [report where you got stuck](https://github.com/deed-ee/erp4us/issues/new?template=bug.md) with your OS, Docker version and the first failing step. Leave out credentials and use synthetic data.
-- **Bring an ERP example.** Suppose a customer orders ten units but only six are available. What should the salesperson see, and who decides what happens to the remaining four? Add an anonymized example and the outcome you would expect to the [order-to-procurement discussion in issue #16](https://github.com/deed-ee/erp4us/issues/16).
+- **Try the quickstart above.** Could you register and retrieve an article on your machine? If a step failed, [report where you got stuck](https://github.com/erp4us-org/erp4us/issues/new?template=bug.md) with your OS, Docker version and the first failing step. Leave out credentials and use synthetic data.
+- **Bring an ERP example.** Suppose a customer orders ten units but only six are available. What should the salesperson see, and who decides what happens to the remaining four? Add an anonymized example and the outcome you would expect to the [order-to-procurement discussion in issue #16](https://github.com/erp4us-org/erp4us/issues/16).
 
 Feedback and focused pull requests are welcome. See [Contributing](CONTRIBUTING.md) for the checks and commit sign-off.
 
@@ -90,4 +100,4 @@ Feedback and focused pull requests are welcome. See [Contributing](CONTRIBUTING.
 - [Architecture and service boundaries](docs/architecture/baseline.md) · [Threat model](docs/architecture/threat-model.md) · [Decisions](docs/adr/0001-independent-services.md)
 - [erpctl development rehearsal, command reference and update runbook](docs/development/erpctl.md)
 - [Open Business Service Protocol and semantic model](docs/specifications/business-service-protocol.md) · [Roadmap](ROADMAP.md)
-- [Contributing](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) · [Security reporting](SECURITY.md)
+- [Contributing](CONTRIBUTING.md) · [Coding agent guidance](AGENTS.md) · [Governance](GOVERNANCE.md) · [Security reporting](SECURITY.md)
