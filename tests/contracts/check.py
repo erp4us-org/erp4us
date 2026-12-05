@@ -616,6 +616,26 @@ check_production_completion_contracts(manufacturing_api)
 check_production_stock_posted()
 check_dispatch_contracts(yaml.safe_load((ROOT / "openapi/sales-v1.yaml").read_text()))
 check_receipt_contracts(procurement_api, inventory_api)
+manual_path = procurement_api["paths"]["/v1/procurement/manual-drafts/{draft_id}"]
+assert (manual_path["get"]["operationId"], manual_path["post"]["operationId"]) == (
+    "getManualPurchaseDraft", "saveManualPurchaseDraft")
+manual_command = api_validator(procurement_api, "SaveManualDraft")
+base_manual = {"command_id": str(uuid4()), "expected_revision": 0}
+manual_line = {"description": "On-site calibration",
+               "source": {"kind": "url", "value": "https://offers.example.invalid/calibration"}}
+manual_command.validate({**base_manual, "line": manual_line})
+manual_command.validate({**base_manual, "line": {**manual_line, "quantity": "0.125", "unit": "H",
+                                                 "price": {"currency": "EUR", "unit_price": "60.07"}}})
+for extra in ("plan_id", "sku", "cost_attribution", "status"):
+    assert not manual_command.is_valid({**base_manual, "line": {**manual_line, extra: "unexpected"}})
+for quantity in (0.125, "0", "01", "0.1250", "1e2", "1000000"):
+    assert not manual_command.is_valid({**base_manual, "line": {**manual_line, "quantity": quantity}})
+manual_draft = api_validator(procurement_api, "ManualDraft")
+manual_result = {"draft_id": str(uuid4()), "revision": 1, "status": "draft", "cost_attribution": "unsupported",
+                 "missing_details": ["quantity", "unit", "supplier", "price"],
+                 "line": {**manual_line, "quantity": None, "unit": None, "price": None, "supplier": None}}
+manual_draft.validate(manual_result)
+assert not manual_draft.is_valid({**manual_result, "status": "issued"})
 draft_terms = api_validator(procurement_api, "SavePurchaseTerms")
 terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
     {"sku": "NM-ENDPLATE", "revision": None, "supplier_id": str(uuid4()), "unit_price": "30.10"},
