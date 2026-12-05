@@ -6,7 +6,8 @@ direction in [#235](https://github.com/erp4us-org/erp4us/issues/235). Registry a
 Agent Gateway are logical capabilities in the
 [architecture baseline](../../docs/architecture/baseline.md). There is no
 Registry or Agent Gateway runtime in the baseline checkout. The library has no
-runtime caller, deployment, network access, configuration file, or SDK surface.
+runtime caller, deployment, configuration file, or SDK surface. AI is off by
+default; tests select the fake or explicitly enable the HTTP adapter.
 
 ## Internal v1 contract
 
@@ -27,8 +28,8 @@ runtime caller, deployment, network access, configuration file, or SDK surface.
 - The default is disabled. Disabled, unavailable and timed-out calls request the
   caller's existing deterministic read path or manual workflow, with a reason
   and no fabricated result. Cancellation abandons the request and does not
-  initiate fallback. Unsupported capabilities, budget violations, invalid input
-  and malformed results remain errors. No call is retried or routed to a
+  initiate fallback. Refusals, unsupported capabilities, budget violations,
+  invalid input and malformed results remain errors. No call is retried or routed to a
   second provider. Dropping a pending request releases local work; it does not
   prove a future remote provider stopped processing or billing.
 - A proposal must be a JSON object with the one operation selected by the
@@ -43,17 +44,56 @@ runtime caller, deployment, network access, configuration file, or SDK surface.
   not echo inputs.
 
 `v1` names an in-process interface, not a published wire or storage format.
-This addition requires no API, data or configuration migration; rollback
-removes the unused workspace member.
+## OpenAI-compatible text generation
+
+[#238](https://github.com/erp4us-org/erp4us/issues/238) adds an internal
+`OpenAiProvider`. It makes one HTTP/1.1 `POST /v1/chat/completions` with the
+configured model, one `user` message, `stream: false` and
+`max_completion_tokens`. It accepts a single completed `assistant` text
+choice. Structured proposals, tools, streaming and embeddings are outside this
+profile. Missing or null usage stays unknown; non-null usage must include both
+integer `prompt_tokens` and `completion_tokens`.
+
+- Trusted host code must construct the immutable profile with a literal
+  IPv4/IPv6 loopback socket address (nonzero port), local profile ID, upstream
+  model name, verified input token bound and optional bearer header. A model
+  request supplies only text and its call budget. Connections use the literal
+  address directly, with no DNS, proxy, redirects or retries. Raw transport
+  errors, credentials and provider error bodies are never exposed in adapter
+  errors or logs.
+- Before sending, the call budget must cover the endpoint's verified maximum
+  accepted input tokens, including chat templates and other endpoint-added
+  tokens. The adapter has no tokenizer or remote preflight. If that upper bound
+  cannot be verified or does not fit the call budget, do not use the profile.
+  The operator must also verify that the endpoint actually honors
+  `max_completion_tokens`, including hidden completion tokens. JSON compatibility
+  is insufficient. Reported usage above either bound is rejected, but
+  after-the-fact usage cannot enforce the upstream work limit.
+- The adapter enforces the v1 prompt and decoded text byte ceilings, separate
+  HTTP body caps of 64 KiB for the encoded request and 256 KiB for the response,
+  and a bounded HTTP header read buffer. The v1 absolute deadline and
+  cancellation cover the transport; the transport also has a 30-second ceiling.
+  Dropping the call closes the local connection.
+- HTTP 408/504 and local timeouts request the deterministic timeout path;
+  connection failures and other HTTP failures request the unavailable path.
+  Redirects and invalid success responses are malformed results, a refusal or
+  content filter is `Refused`, and a length-truncated result is `BudgetExceeded`.
+  The adapter never returns a partial answer.
+
+The HTTP proof uses only synthetic loopback fixtures. Plain HTTP is loopback-only
+and requires a trusted local host and endpoint. No service reads endpoint
+configuration or secrets. There is no public contract, migration or deployment
+change; rollback reverts the crate addition to the v1 provider set.
 
 ## Follow-up slices
 
-1. Add one OpenAI-compatible HTTP adapter with synthetic local endpoint tests.
-   Introduce opt-in server-side profiles and task routing where the platform
-   capability is hosted. Restrict destinations to operator-approved endpoints
-   and enforce verified tenant/organization policy, egress and data residency,
-   server-side secret references, redacted errors, request/response bounds and
-   token enforcement. Reject calls when budgets cannot be enforced. Reuse
+1. With explicit authorization, host opt-in server-side profiles and task routing.
+   A compatible local endpoint or operator-managed LiteLLM gateway could serve
+   the fixed loopback route only after verifying the model limits, upstream
+   routes and data handling. Bind profiles to verified tenant/organization
+   policy, egress and data residency controls and server-side secret references.
+   Non-loopback transport would need a separate approved TLS and egress design.
+   Reuse
    [#158](https://github.com/erp4us-org/erp4us/issues/158) for aggregate budget
    policy and expose known telemetry to
    [#191](https://github.com/erp4us-org/erp4us/issues/191) only through an

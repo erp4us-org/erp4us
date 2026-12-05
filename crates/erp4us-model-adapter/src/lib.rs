@@ -1,3 +1,3 @@
-//! Internal backend model boundary. There is no transport or business dispatch.
+//! Internal backend model boundary with no runtime wiring or business dispatch.
 
 pub mod v1;
