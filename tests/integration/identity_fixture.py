@@ -19,6 +19,7 @@ ORGANIZATION = "3e793fb5-75a7-45f6-8f66-45a58fcec674"
 OTHER_ORGANIZATION = "8af68084-19d6-4e31-8203-f9f4708b9bee"
 EXTERNAL_ORGANIZATION = "2886c61e-85d8-4688-813a-b59c6641f9f8"
 ACTOR = "242a290f-4bbc-438e-aefe-e3697a8bcd16"
+MANUAL_PREVIEW_BUYER = "b07a7669-54a2-4caa-a63e-8ee2efb10e90"
 PARTNER_STEWARD = "85a5f228-751d-40c5-b316-f06e537f1868"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
@@ -117,6 +118,15 @@ def initialize():
             "grants": [
                 {"tenant_id": tenant, "organization_id": organization,
                  "permissions": [MANUAL_DRAFT_READ, MANUAL_DRAFT_WRITE]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
+        "synthetic-manual-preview-buyer": {
+            "actor_id": MANUAL_PREVIEW_BUYER,
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [MANUAL_DRAFT_READ, MANUAL_DRAFT_WRITE, "master-data.article.read"]}
                 for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
                                              (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],

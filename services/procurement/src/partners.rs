@@ -1,32 +1,14 @@
 //! Verify supplier choices through the owning API, never through another service's database.
-use crate::{Scope, material_plan::canonical_id, terms::Supplier};
-use axum::http::{HeaderValue, StatusCode, header};
-use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
+use crate::{Scope, master_data, material_plan::canonical_id, terms::Supplier};
+use axum::http::HeaderValue;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{Request, body::Bytes};
-use hyper_util::rt::TokioIo;
 use serde::Deserialize;
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
-use tokio::{net::TcpStream, task::JoinSet, time::timeout};
+use std::collections::{HashMap, HashSet};
+use tokio::time::timeout;
 use uuid::Uuid;
 
-// Fixed Compose owner, as in Sales. No client-selected endpoint or redirect.
-const OWNER: (&str, u16) = ("master-data", 8080);
-const OWNER_DEADLINE: Duration = Duration::from_secs(3);
 const PARALLEL_LOOKUPS: usize = 8;
-const MAX_RESPONSE_BYTES: usize = 65_536;
-
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum Failure {
-    Invalid,
-    Unauthenticated,
-    Forbidden,
-    Unavailable,
-}
+pub(super) use master_data::Failure;
 
 #[derive(Deserialize)]
 struct Partner {
@@ -85,7 +67,7 @@ pub(super) async fn resolve(
 ) -> Result<HashMap<Uuid, Supplier>, Failure> {
     let unique: HashSet<_> = ids.collect();
     timeout(
-        OWNER_DEADLINE,
+        master_data::OWNER_DEADLINE,
         stream::iter(unique)
             .map(|id| async move {
                 let supplier = get(bearer, scope, id).await?;
@@ -99,41 +81,10 @@ pub(super) async fn resolve(
 }
 
 async fn get(bearer: &HeaderValue, scope: Scope, id: Uuid) -> Result<Supplier, Failure> {
-    let request = Request::get(format!("/v1/partners/{id}"))
-        .header(header::HOST, format!("{}:{}", OWNER.0, OWNER.1))
-        .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, bearer)
-        .header(TENANT_HEADER, scope.tenant_id.to_string())
-        .header(ORGANIZATION_HEADER, scope.organization_id.to_string())
-        .body(Empty::<Bytes>::new())
-        .map_err(|_| Failure::Unavailable)?;
-    let socket = TcpStream::connect(OWNER)
-        .await
-        .map_err(|_| Failure::Unavailable)?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
-        .await
-        .map_err(|_| Failure::Unavailable)?;
-    // Abort the connection if this lookup is cancelled or reaches its deadline.
-    let mut tasks = JoinSet::new();
-    tasks.spawn(connection);
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|_| Failure::Unavailable)?;
-    match response.status() {
-        StatusCode::OK => {
-            let bytes = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
-                .collect()
-                .await
-                .map_err(|_| Failure::Unavailable)?
-                .to_bytes();
-            decode_supplier(&bytes, id, scope)
-        }
-        StatusCode::NOT_FOUND => Err(Failure::Invalid),
-        StatusCode::UNAUTHORIZED => Err(Failure::Unauthenticated),
-        StatusCode::FORBIDDEN => Err(Failure::Forbidden),
-        _ => Err(Failure::Unavailable),
-    }
+    let bytes = master_data::get(bearer, scope, format!("/v1/partners/{id}"))
+        .await?
+        .ok_or(Failure::Invalid)?;
+    decode_supplier(&bytes, id, scope)
 }
 
 #[cfg(test)]

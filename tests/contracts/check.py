@@ -636,6 +636,56 @@ manual_result = {"draft_id": str(uuid4()), "revision": 1, "status": "draft", "co
                  "line": {**manual_line, "quantity": None, "unit": None, "price": None, "supplier": None}}
 manual_draft.validate(manual_result)
 assert not manual_draft.is_valid({**manual_result, "status": "issued"})
+preview_path = procurement_api["paths"]["/v1/procurement/manual-draft-preview"]["post"]
+assert preview_path["operationId"] == "previewManualPurchaseDraft"
+assert set(preview_path["responses"]) == {"200", "400", "401", "403", "503"}
+preview_request = api_validator(procurement_api, "PreviewManualDraft")
+preview_result = api_validator(procurement_api, "ManualDraftPreview")
+preview_ids = {"origin": "manual", "draft_id": str(uuid4()), "command_id": base_manual["command_id"]}
+preview_input = {"kind": "exact_sku", "sku": "INPUT-SOCKETS", "quantity": 20}
+for intent in (
+    {"kind": "text", "text": "Bestell mir bitte zwanzig neue Eingangsbuchsen für die Maschine"},
+    {"kind": "exact_name", "name": "Eingangsbuchsen", "quantity": 20},
+    preview_input,
+    {"kind": "free_text", "description": "On-site calibration", "quantity": 1},
+):
+    preview_request.validate({**preview_ids, "input": intent})
+assert not preview_request.is_valid({"input": preview_input, **{k: v for k, v in preview_ids.items() if k != "origin"}})
+for invalid in (
+    {**preview_ids, "input": preview_input, "actor_id": str(uuid4())},
+    {**preview_ids, "input": {**preview_input, "price": "60.07"}},
+    {**preview_ids, "input": {**preview_input, "quantity": "20"}},
+    {**preview_ids, "input": {**preview_input, "quantity": 1000000}},
+    {**preview_ids, "input": preview_input, "origin": "plan"},
+):
+    assert not preview_request.is_valid(invalid)
+preview_base = {**{field: str(uuid4()) for field in ("actor_id", "tenant_id", "organization_id")},
+                "quantity": "20", "unit": "EA"}
+preview_article = {"id": str(uuid4()), "sku": "INPUT-SOCKETS", "name": "Eingangsbuchsen", "revision": 1}
+preview_proposal = {
+    "draft_id": preview_ids["draft_id"], "missing_details": ["supplier", "price"],
+    "command": {**base_manual, "line": {"description": "Eingangsbuchsen", "quantity": "20", "unit": "EA"}},
+}
+manual_command.validate(preview_proposal["command"])
+preview_exact = {"status": "exact_article", "article": preview_article, "proposal": preview_proposal}
+preview_ambiguous = {"status": "ambiguous", "has_more": False, "candidates": [
+    {**preview_article, "id": str(uuid4()), "sku": "INPUT-SOCKET"}, preview_article,
+]}
+for resolution in (
+    preview_exact, preview_ambiguous, {"status": "no_match"},
+    {"status": "free_text", "proposal": preview_proposal},
+):
+    preview_result.validate({**preview_base, "resolution": resolution})
+for invalid in (
+    {"status": "no_match", "proposal": preview_proposal},
+    {**preview_ambiguous, "has_more": True},
+    {**preview_ambiguous, "proposal": preview_proposal},
+    {**preview_exact, "proposal": {**preview_proposal, "missing_details": []}},
+    {**preview_exact, "proposal": {**preview_proposal, "command": {
+        **preview_proposal["command"], "expected_revision": 1,
+    }}},
+):
+    assert not preview_result.is_valid({**preview_base, "resolution": invalid})
 draft_terms = api_validator(procurement_api, "SavePurchaseTerms")
 terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
     {"sku": "NM-ENDPLATE", "revision": None, "supplier_id": str(uuid4()), "unit_price": "30.10"},
