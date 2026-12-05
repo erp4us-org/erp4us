@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.3.0
+  version: 1.4.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -318,7 +318,8 @@ paths:
         the issuance snapshot, purchase order UUID and purchase line UUID. The
         text does not authenticate the supplier. Exposes issued quantity for
         comparison, with no inferred requested or prior confirmed date (the
-        issued batch has neither). Even a complete match is non-binding: this
+        issued batch has neither). Read the separate supplier-confirmation
+        resource for the current confirmed date and its revision. Even a complete match is non-binding: this
         review saves nothing, generates no command and calls no other service.
         Identical input against the same issued batch has the same result.
         JSON bodies are limited to 8192 bytes and responses are not cacheable.
@@ -347,6 +348,68 @@ paths:
         '403': { description: Missing scoped purchase order read grant }
         '404': { description: No issued batch for this plan in the verified scope }
         '503': { description: Review capacity exhausted or issued purchase evidence unavailable }
+  /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/ReceiptPlan'
+      - $ref: '#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: '#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getSupplierConfirmation
+      description: Requires procurement.purchase-order.read in the verified scope. Read the current date and revision before confirming a reviewed change.
+      responses:
+        '200':
+          description: Current supplier confirmation state
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierConfirmationState' }
+        '400': { description: Invalid scope selectors or path IDs }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No matching issued line in the verified scope }
+        '503': { description: Operation capacity exhausted or stored evidence unavailable }
+    post:
+      operationId: applySupplierConfirmation
+      description: >
+        Explicitly record one reviewed supplier-confirmed calendar date for the exact issued line.
+        Requires procurement.purchase-order.read and procurement.purchase-order.confirmation.write
+        in the verified tenant and organization. The five labeled fields of the bounded source excerpt
+        must be present exactly once and match the typed values, path IDs, and issuance snapshot;
+        extra nonblank lines are rejected. Only unchanged EA quantities can be applied.
+        The excerpt is retained as buyer-attributed evidence and does not authenticate the supplier.
+        A command ID is unique within the verified scope and plan for this operation. An exact
+        retry by the same actor returns its original result, even after newer confirmations.
+        Issuance remains immutable. No external message or receipt is generated.
+        JSON bodies are limited to 8192 bytes and responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApplySupplierConfirmation' }
+      responses:
+        '200':
+          description: Exact replay of the original committed result
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierConfirmationResult' }
+        '201':
+          description: Confirmation date recorded
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierConfirmationResult' }
+        '400': { description: 'Invalid scope selectors, IDs, JSON or incomplete, ambiguous or inconsistent evidence' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing required grant in the verified scope }
+        '404': { description: No matching issued line in the verified scope }
+        '409': { description: 'Stale revision, supplier or quantity mismatch, or conflicting command ID reuse' }
+        '503': { description: Operation capacity exhausted or persistence unavailable; retry the identical command }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/receipt-source:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -924,6 +987,42 @@ components:
         terms_revision: { $ref: '#/components/schemas/PositiveRevision' }
         policy_id: { $ref: '#/components/schemas/CanonicalId' }
         policy_revision: { $ref: '#/components/schemas/PositiveRevision' }
+    SupplierCalendarDate:
+      type: string
+      format: date
+      pattern: '^(?!0000)[0-9]{4}-[0-9]{2}-[0-9]{2}(?![\s\S])'
+    SupplierConfirmationState:
+      type: object
+      additionalProperties: false
+      required: [revision, requested_delivery_date, confirmed_delivery_date]
+      properties:
+        revision: { type: integer, minimum: 0, maximum: 2147483647 }
+        requested_delivery_date: { type: 'null', description: Unknown; the issued snapshot does not contain a requested date. }
+        confirmed_delivery_date:
+          oneOf: [{ $ref: '#/components/schemas/SupplierCalendarDate' }, { type: 'null' }]
+    ApplySupplierConfirmation:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_revision, supplier_id, supplier_code, confirmed_pieces, confirmed_delivery_date, source_excerpt]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { type: integer, minimum: 0, maximum: 2147483647, description: Revision of the reviewed line confirmation; zero means none yet. }
+        supplier_id: { $ref: '#/components/schemas/CanonicalId' }
+        supplier_code: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
+        confirmed_pieces: { $ref: '#/components/schemas/Pieces' }
+        confirmed_delivery_date: { $ref: '#/components/schemas/SupplierCalendarDate' }
+        source_excerpt: { type: string, minLength: 1, maxLength: 4096, description: Reviewed labeled excerpt; maximum 4096 UTF-8 bytes and 32 physical lines. }
+    SupplierConfirmationResult:
+      type: object
+      additionalProperties: false
+      required: [command_id, revision, previous_confirmed_delivery_date, confirmed_delivery_date, recorded_at]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        revision: { type: integer, minimum: 1, maximum: 2147483647 }
+        previous_confirmed_delivery_date:
+          oneOf: [{ $ref: '#/components/schemas/SupplierCalendarDate' }, { type: 'null' }]
+        confirmed_delivery_date: { $ref: '#/components/schemas/SupplierCalendarDate' }
+        recorded_at: { type: string, format: date-time }
     PreviewSupplierConfirmation:
       type: object
       additionalProperties: false

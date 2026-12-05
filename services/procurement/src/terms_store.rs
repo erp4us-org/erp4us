@@ -1,5 +1,5 @@
 use crate::{
-    Scope, purchase_store,
+    Scope, purchase_store, supplier_confirmation_store,
     terms::{Command, Decision, Failure, Saved, Terms},
 };
 use futures_util::future::BoxFuture;
@@ -30,6 +30,7 @@ pub(super) struct Store {
     revisions: Collection<Saved>,
     guard: WriteGuard,
     purchases: purchase_store::Store,
+    confirmations: supplier_confirmation_store::Store,
 }
 
 pub(super) fn scoped_plan(scope: Scope, plan_id: Uuid) -> Document {
@@ -285,6 +286,7 @@ impl Store {
             revisions: collection,
             guard,
             purchases: purchase_store::Store::open(db).await?,
+            confirmations: supplier_confirmation_store::Store::open(db).await?,
         })
     }
 
@@ -294,6 +296,10 @@ impl Store {
 
     pub(super) fn purchases(&self) -> &purchase_store::Store {
         &self.purchases
+    }
+
+    pub(super) fn confirmations(&self) -> &supplier_confirmation_store::Store {
+        &self.confirmations
     }
 
     pub(super) async fn latest(

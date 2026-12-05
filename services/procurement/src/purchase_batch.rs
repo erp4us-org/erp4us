@@ -242,7 +242,7 @@ struct ReceiptSourceLine {
 pub(super) struct ConfirmationLine {
     purchase_order_id: Uuid,
     purchase_line_id: Uuid,
-    supplier: Supplier,
+    pub(super) supplier: Supplier,
     sku: String,
     revision: Option<String>,
     unit: &'static str,
@@ -345,10 +345,20 @@ impl Batch {
         order_id: Uuid,
         line_id: Uuid,
     ) -> Result<Option<ConfirmationLine>, IssueFailure> {
+        Ok(self
+            .issued_line(order_id, line_id)?
+            .filter(|line| line.supplier.code == supplier_code))
+    }
+
+    pub(super) fn issued_line(
+        &self,
+        order_id: Uuid,
+        line_id: Uuid,
+    ) -> Result<Option<ConfirmationLine>, IssueFailure> {
         let mut matches = self
             .orders
             .iter()
-            .filter(|order| order.order_id == order_id && order.supplier.code == supplier_code)
+            .filter(|order| order.order_id == order_id)
             .flat_map(|order| order.lines.iter().map(move |line| (order, line)))
             .filter(|(_, line)| line.line_id == line_id);
         let Some((order, line)) = matches.next() else {

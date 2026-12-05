@@ -1,4 +1,6 @@
-"""Verify read-only supplier confirmation review against a real issued batch."""
+"""Verify supplier confirmation review and explicit apply against a real issued batch."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from uuid import uuid4
 
 from identity_fixture import EXTERNAL_ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
@@ -76,3 +78,106 @@ def exercise(call, base, batch):
 
 def extracted(value, line):
     return {"status": "extracted", "value": value, "source_lines": [line]}
+
+
+def apply_dates(call, base, batch):
+    preview = base + "/purchase-orders/confirmation-preview"
+    order = batch["purchase_orders"][0]
+    line, next_line = order["lines"][:2]
+    po_path = base + f"/purchase-orders/{order['purchase_order_id']}"
+    path = po_path + f"/lines/{line['purchase_line_id']}/supplier-confirmation"
+    neighbor = po_path + f"/lines/{next_line['purchase_line_id']}/supplier-confirmation"
+    no_date = {"revision": 0, "confirmed_delivery_date": None, "requested_delivery_date": None}
+    buyer = token(subject="synthetic-confirmation-buyer")
+    other_buyer = token(subject="synthetic-other-confirmation-buyer")
+
+    def reviewed_command(revision, date):
+        source = (f"Supplier: {order['supplier']['code']}\n"
+                  f"Purchase order: {order['purchase_order_id']}\n"
+                  f"Line: {line['purchase_line_id']}\n"
+                  f"Quantity: {line['pieces']} EA\nDelivery date: {date}")
+        status, _, review = call(preview, {"text": source}, bearer=buyer)
+        assert status == 200 and review["resolution"]["quantity_differs"] is False
+        assert call(path, bearer=buyer)[2]["revision"] == revision
+        fields = review["extracted"]
+        return {
+            "command_id": str(uuid4()), "expected_revision": revision,
+            "supplier_id": review["resolution"]["line"]["supplier"]["id"],
+            "supplier_code": fields["supplier_code"]["value"],
+            "confirmed_pieces": fields["proposed_pieces"]["value"],
+            "confirmed_delivery_date": fields["proposed_delivery_date"]["value"],
+            "source_excerpt": source,
+        }
+
+    def apply(command, bearer=buyer, **kwargs):
+        return call(path, command, bearer=bearer, **kwargs)
+
+    command = reviewed_command(0, "2027-03-17")
+    status, headers, initial = call(path)
+    assert status == 200 and initial == no_date and headers["Cache-Control"] == "no-store"
+    assert apply(command, bearer=None)[0] == 401
+    assert call(path, command)[0] == 403
+    assert apply(command, bearer=token(subject="synthetic-purchase-issuer"))[0] == 403
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        assert apply(command, scope=scope)[0] == 403
+        assert apply(command, bearer=other_buyer, scope=scope)[0] == 404
+        assert call(path, bearer=other_buyer, scope=scope)[0] == 404
+    assert call(path.replace(batch["plan_id"], str(uuid4())), command, bearer=buyer)[0] == 404
+    assert call(neighbor, command, bearer=buyer)[0] == 400
+    assert call(path.replace(line["purchase_line_id"], str(uuid4())), bearer=buyer)[0] == 404
+    source = command["source_excerpt"]
+    for invalid in (
+        {"expected_revision": -1},
+        {"actor_id": str(uuid4())},
+        {"confirmed_delivery_date": "2027-03-18"},
+        {"source_excerpt": source.rsplit("\n", 1)[0]},
+        {"source_excerpt": source + "\nDelivery date: 2027-03-17"},
+        {"source_excerpt": source + "\nRequested date: 2027-03-01"},
+        {"source_excerpt": source.replace("2027-03-17", "2027-02-29"), "confirmed_delivery_date": "2027-02-29"},
+        {"source_excerpt": "x" * 8192},
+    ):
+        assert apply({**command, **invalid})[0] == 400, invalid.keys()
+    different = "2" if line["pieces"] == "1" else "1"
+    discrepancy = source.replace(f"Quantity: {line['pieces']} EA", f"Quantity: {different} EA")
+    assert call(preview, {"text": discrepancy})[2]["resolution"]["quantity_differs"] is True
+    assert apply({**command, "source_excerpt": discrepancy, "confirmed_pieces": different})[0] == 409
+    assert apply({**command, "supplier_id": str(uuid4())})[0] == 409
+    wrong_code = source.replace(f"Supplier: {command['supplier_code']}\n", "Supplier: OTHER-SUPPLIER\n")
+    assert apply({**command, "supplier_code": "OTHER-SUPPLIER", "source_excerpt": wrong_code})[0] == 409
+    assert call(path)[2] == no_date
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(apply, (command, command)))
+    assert sorted(reply[0] for reply in replies) == [200, 201]
+    _, headers, first = replies[0]
+    assert replies[1][2] == first and headers["Cache-Control"] == "no-store"
+    assert first["revision"] == 1 and first["previous_confirmed_delivery_date"] is None
+    assert first["command_id"] == command["command_id"]
+    assert first["confirmed_delivery_date"] == "2027-03-17"
+    assert datetime.fromisoformat(first["recorded_at"]).utcoffset().total_seconds() == 0
+    assert apply(command, bearer=other_buyer)[0] == 409
+    assert apply({**command, "source_excerpt": source + "\n"})[0] == 409
+    assert apply({**command, "command_id": str(uuid4())})[0] == 409
+    next_source = source.replace(f"Line: {line['purchase_line_id']}\n", f"Line: {next_line['purchase_line_id']}\n")
+    next_source = next_source.replace(f"Quantity: {line['pieces']} EA", f"Quantity: {next_line['pieces']} EA")
+    assert call(neighbor, {**command, "source_excerpt": next_source, "confirmed_pieces": next_line["pieces"]},
+                bearer=buyer)[0] == 409
+
+    candidates = [reviewed_command(1, date) for date in ("2027-03-18", "2027-03-19")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        updates = list(pool.map(apply, candidates))
+    assert sorted(reply[0] for reply in updates) == [201, 409]
+    recorded = next(reply[2] for reply in updates if reply[0] == 201)
+    assert recorded["revision"] == 2 and recorded["previous_confirmed_delivery_date"] == "2027-03-17"
+    current = {**no_date, "revision": 2, "confirmed_delivery_date": recorded["confirmed_delivery_date"]}
+
+    def verify_after_restart():
+        assert call(path)[2] == current
+        assert call(neighbor)[2] == no_date
+        status, _, replay = apply(command)
+        assert status == 200 and replay == first
+        assert call(path)[2] == current
+        assert call(base + "/purchase-orders")[2] == batch
+        print("Supplier confirmation apply: scoped explicit action, one revision per race, stable replay and unchanged issuance")
+
+    return verify_after_restart
