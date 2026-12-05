@@ -662,8 +662,22 @@ confirmed = {
     "confirmation_revision": 2, "recorded_at": "2026-12-02T10:00:00Z",
 }
 supply_wire.validate({**supply, "lines": [{**supply_line, "delivery": confirmed}]})
-for invented in ("0", "4", 4):
-    assert not supply_wire.is_valid({**supply, "outstanding_pieces": invented})
+partial_observation = {
+    "purchase_order_id": supply_line["purchase_order_id"], "purchase_line_id": supply_line["purchase_line_id"],
+    "unit": supply_line["unit"], "ordered_pieces": supply_line["ordered_pieces"],
+    "state": "observed", "received_pieces": "8", "open_pieces": "4",
+    "through_receipt_sequence": 1, "projected_at": supply["observed_at"],
+}
+api_validator(procurement_api, "PurchaseReceiptStatus").validate(partial_observation)
+# A recent observation of the exact issued line is not a complete, lifecycle-aware balance.
+assert not supply_wire.is_valid({**supply, "outstanding_pieces": partial_observation["open_pieces"]})
+assert not supply_wire.is_valid({
+    **supply, "balance_status": "observed", "outstanding_pieces": partial_observation["open_pieces"],
+})
+assert not supply_wire.is_valid({**supply, "lines": [{**supply_line, "open_pieces": "4"}]})
+for unavailable_source_fallback in ("0", 0):
+    assert not supply_wire.is_valid({**supply, "outstanding_pieces": unavailable_source_fallback})
+assert not supply_wire.is_valid({**supply, "outstanding_pieces": 4})
 assert not supply_wire.is_valid({**supply, "lines": [{**supply_line, "delivery": {"status": "confirmed"}}]})
 
 manual_path = procurement_api["paths"]["/v1/procurement/manual-drafts/{draft_id}"]
