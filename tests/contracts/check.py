@@ -669,6 +669,20 @@ partial_observation = {
     "through_receipt_sequence": 1, "projected_at": supply["observed_at"],
 }
 api_validator(procurement_api, "PurchaseReceiptStatus").validate(partial_observation)
+lifecycle_wire = api_validator(procurement_api, "PurchaseLineLifecycleEvidence")
+lifecycle = {
+    **{key: value for key, value in supply_line.items() if key != "delivery"},
+    **{key: str(uuid4()) for key in ("tenant_id", "organization_id", "order_id", "line_id", "plan_id", "batch_id")},
+    "issued_at": supply["issued_at"], "issuance_observed_at": supply["observed_at"],
+    "lifecycle_status": "unavailable", "balance_status": "unavailable", "outstanding_pieces": None,
+}
+lifecycle_wire.validate(lifecycle)
+for status in ("issued", "open", "closed", "cancelled"):
+    assert not lifecycle_wire.is_valid({**lifecycle, "lifecycle_status": status})
+for quantity in ("0", "4", 4):
+    assert not lifecycle_wire.is_valid({**lifecycle, "outstanding_pieces": quantity})
+for field in ("received_pieces", "through_receipt_sequence", "lifecycle_revision"):
+    assert not lifecycle_wire.is_valid({**lifecycle, field: 1})
 # A recent observation of the exact issued line is not a complete, lifecycle-aware balance.
 assert not supply_wire.is_valid({**supply, "outstanding_pieces": partial_observation["open_pieces"]})
 assert not supply_wire.is_valid({

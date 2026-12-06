@@ -216,6 +216,20 @@ as consistency checks. Neither owner reads the other's database.
    There is no approved rule for these operations in #257. The absence of a
    lifecycle record on an older issued line cannot be treated as proof that
    the line is open.
+
+   [#265](https://github.com/erp4us-org/erp4us/issues/265) adds the Procurement
+   exact-line `getPreviewPurchaseLineLifecycle` read for a synthetic local proof.
+   Start Procurement's query process with `ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF=1`
+   to expose the route; it is off by default. It uses the existing scoped
+   `procurement.purchase-order.read` entitlement and binds the plan, purchase
+   order and line IDs to the immutable batch. The response includes the Sales
+   line and pinned material from issuance, with `lifecycle_status: unavailable`
+   and `outstanding_pieces: null`. `issuance_observed_at` timestamps that
+   read of issuance only; no lifecycle revision, receipt completeness or
+   combined freshness is attested. Even a complete Inventory checkpoint of
+   8 committed pieces against a 12-piece issuance does not supply that evidence.
+   Disabling the proof removes the route; neither enabling nor disabling it
+   changes grants or persisted data.
 3. **Procurement remaining-quantity read.** Once both prerequisites are
    verified at a compatible evidence point, Procurement can reconcile the
    immutable issuance, accepted receipts and lifecycle evidence. Keep the

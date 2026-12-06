@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 use tokio::{net::TcpStream, time::timeout};
 
-async fn request(
+pub(super) async fn request(
     address: SocketAddr,
     path: &str,
     method: Method,
