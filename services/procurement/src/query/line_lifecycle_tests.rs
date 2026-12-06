@@ -5,7 +5,10 @@ use super::{
 };
 use crate::purchase_store::{BATCHES, tests::receipt_fixture};
 use axum::http::Method;
-use mongodb::{Client, bson::{DateTime, Document, doc}};
+use mongodb::{
+    Client,
+    bson::{DateTime, Document, doc},
+};
 use serde_json::json;
 
 #[tokio::test]
@@ -29,12 +32,21 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
         operations: Arc::new(Semaphore::new(MAX_OPERATIONS)),
     };
     let router = Router::new()
-        .nest("/enabled", line_lifecycle_http::routes(true).with_state(api.clone()))
-        .nest("/disabled", line_lifecycle_http::routes(false).with_state(api.clone()))
-        .nest("/denied", line_lifecycle_http::routes(true).with_state(Api {
-            auth: auth(ACTOR, AUDIENCE, &[READ_RECEIPT_SOURCE_PERMISSION]),
-            ..api
-        }));
+        .nest(
+            "/enabled",
+            line_lifecycle_http::routes(true).with_state(api.clone()),
+        )
+        .nest(
+            "/disabled",
+            line_lifecycle_http::routes(false).with_state(api.clone()),
+        )
+        .nest(
+            "/denied",
+            line_lifecycle_http::routes(true).with_state(Api {
+                auth: auth(ACTOR, AUDIENCE, &[READ_RECEIPT_SOURCE_PERMISSION]),
+                ..api
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
@@ -44,11 +56,21 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
     let batch = terms.purchases().get(scope, plan).await.unwrap();
     let (sales_order, sales_line) = batch.source_sales_line().unwrap();
     let source = batch.receipt_source().unwrap();
-    let endplate = source.lines.iter().find(|line| line.sku == "NM-ENDPLATE").unwrap();
-    let other = source.lines.iter().find(|line| line.purchase_order_id != endplate.purchase_order_id).unwrap();
-    let path = |prefix, plan, order, line| format!(
-        "/{prefix}/v1/procurement/proposals/by-plan/{plan}/purchase-orders/{order}/lines/{line}/lifecycle"
-    );
+    let endplate = source
+        .lines
+        .iter()
+        .find(|line| line.sku == "NM-ENDPLATE")
+        .unwrap();
+    let other = source
+        .lines
+        .iter()
+        .find(|line| line.purchase_order_id != endplate.purchase_order_id)
+        .unwrap();
+    let path = |prefix, plan, order, line| {
+        format!(
+            "/{prefix}/v1/procurement/proposals/by-plan/{plan}/purchase-orders/{order}/lines/{line}/lifecycle"
+        )
+    };
     let order = endplate.purchase_order_id;
     let line = endplate.purchase_line_id;
     let url = path("enabled", plan, order, line);
@@ -57,7 +79,11 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
 
     let (status, mut evidence) = get(&url, local()).await;
     assert_eq!(status, StatusCode::OK);
-    let observed = evidence.as_object_mut().unwrap().remove("issuance_observed_at").unwrap();
+    let observed = evidence
+        .as_object_mut()
+        .unwrap()
+        .remove("issuance_observed_at")
+        .unwrap();
     assert!(DateTime::parse_rfc3339_str(observed.as_str().unwrap()).unwrap() >= batch.issued_at());
     assert_eq!(
         evidence,
@@ -71,7 +97,10 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
             "outstanding_pieces": null,
         })
     );
-    assert_eq!(get(&url, HeaderMap::new()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get(&url, HeaderMap::new()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         get(&path("denied", plan, order, line), local()).await.0,
         StatusCode::FORBIDDEN
@@ -88,7 +117,9 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
         assert_eq!(get(&missing, local()).await.0, StatusCode::NOT_FOUND);
     }
     assert_eq!(
-        get(&path("enabled", plan, order, Uuid::nil()), local()).await.0,
+        get(&path("enabled", plan, order, Uuid::nil()), local())
+            .await
+            .0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(

@@ -19,7 +19,9 @@ pub(super) fn enabled(setting: Result<&str, &env::VarError>) -> io::Result<bool>
     match setting {
         Err(env::VarError::NotPresent) | Ok("0") => Ok(false),
         Ok("1") => Ok(true),
-        _ => Err(io::Error::other("Invalid Procurement line lifecycle proof setting")),
+        _ => Err(io::Error::other(
+            "Invalid Procurement line lifecycle proof setting",
+        )),
     }
 }
 

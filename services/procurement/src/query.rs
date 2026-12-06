@@ -497,9 +497,9 @@ async fn issue_purchase_batch(
 }
 
 pub(super) async fn serve() -> io::Result<()> {
-    let lifecycle = line_lifecycle_http::routes(
-        line_lifecycle_http::enabled(env::var("ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref())?,
-    );
+    let lifecycle = line_lifecycle_http::routes(line_lifecycle_http::enabled(
+        env::var("ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref(),
+    )?);
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
