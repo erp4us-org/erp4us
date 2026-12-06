@@ -1,6 +1,5 @@
 //! Backend proof of scoped discovery and lifecycle intent for a reviewed observer.
 mod bundle;
-mod grant_plan;
 mod lifecycle;
 mod store;
 
@@ -13,7 +12,6 @@ use axum::{
     routing::{get, post},
 };
 use erp4us_identity::{Auth, Denial, Scope};
-use grant_plan::GrantPlan;
 use lifecycle::{Approval, Phase, Transition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -48,7 +46,7 @@ struct Registration<'a> {
     metadata: Discovery<'a>,
     observed_state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    grant_plan: Option<GrantPlan>,
+    runtime_blocker: Option<&'static str>,
 }
 
 impl<'a> Discovery<'a> {
@@ -80,18 +78,17 @@ impl Registry {
     }
 }
 
-fn registration_json(record: &Record, scope: Scope) -> Result<Json<Registration<'_>>, StatusCode> {
-    let grant_plan = (record.phase == Phase::Active)
-        .then(|| GrantPlan::article_observer(scope))
-        .transpose()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(Registration {
+fn registration_json(record: &Record) -> Json<Registration<'_>> {
+    Json(Registration {
         revision: record.revision,
         phase: record.phase,
         metadata: Discovery::from_record(record),
         observed_state: "unknown",
-        grant_plan,
-    }))
+        // Article Registered v1 routes by tenant alone. No organization-scoped
+        // runtime grant can be derived from this registration or its phase.
+        runtime_blocker: (record.phase == Phase::Active)
+            .then_some("organization_isolation_unavailable"),
+    })
 }
 
 fn store_status(failure: Failure) -> StatusCode {
@@ -140,7 +137,7 @@ async fn register(
     } else {
         StatusCode::OK
     };
-    Ok((status, registration_json(&record, scope)?).into_response())
+    Ok((status, registration_json(&record)).into_response())
 }
 
 async fn registration(
@@ -153,7 +150,7 @@ async fn registration(
         .get(scope, &registry.approval)
         .await
         .map_err(store_status)?;
-    Ok(registration_json(&record, scope)?.into_response())
+    Ok(registration_json(&record).into_response())
 }
 
 async fn discover(
@@ -195,7 +192,7 @@ async fn change(
         )
         .await
         .map_err(store_status)?;
-    Ok(registration_json(&record, scope)?.into_response())
+    Ok(registration_json(&record).into_response())
 }
 
 async fn response_headers(mut response: Response) -> Response {

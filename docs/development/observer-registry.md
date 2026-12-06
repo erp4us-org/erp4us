@@ -1,9 +1,10 @@
 # Reviewed Article observer lifecycle intent
 
 This backend-only slice extends the discovery proof in
-[#276](https://github.com/erp4us-org/erp4us/issues/276) with persisted intent
-and scoped broker permission evidence for
-[#280](https://github.com/erp4us-org/erp4us/issues/280). It covers one Python Article observer manifest bundle from
+[#276](https://github.com/erp4us-org/erp4us/issues/276) and the persisted intent
+in [#281](https://github.com/erp4us-org/erp4us/pull/281) with an
+[external access refusal](https://github.com/erp4us-org/erp4us/issues/284).
+It covers one Python Article observer manifest bundle from
 [SDK `c589ba27435a79f8684815e397ac49a0ceafb19e`](https://github.com/erp4us-org/erp4us-sdk/tree/c589ba27435a79f8684815e397ac49a0ceafb19e/contracts/examples/article-observer).
 An operator decides whether the exact reviewed bundle should be discoverable
 for one tenant and organization. A scoped discovery reader sees only active
@@ -21,10 +22,10 @@ validated offline at that revision. Uploaded inventory entries are keys, never
 filesystem paths, network destinations or execution instructions.
 
 Registration stages the record. Activation records active intent and makes the
-metadata discoverable. Deactivation hides it from subsequent discovery reads
-and removes the proposed ACL from the operator response. `phase` is the desired
-state; `observedState` is always `unknown`. A successful command does not apply
-or revoke permissions, start or stop a process, or report runtime health.
+metadata discoverable. Deactivation hides it from subsequent discovery reads.
+`phase` is the desired discovery state; `observedState` is always `unknown`.
+A successful command does not apply or revoke permissions, start or stop a
+process, or report runtime health.
 
 The Registry owns `registry.article_observer_v1` in MongoDB. Its `_id` is the
 tenant/organization pair; one document stores immutable manifest provenance
@@ -84,50 +85,63 @@ its trusted approval inputs; decide whether its recovered intent is still
 wanted before reconnecting any future controller. There are no broker writes
 or changes to existing deployment grants to migrate or roll back.
 
-## Broker permission evidence
+## External Article event access is blocked
 
-The active management response includes a plan derived from the verified scope
-and the pinned bundle policy. The plan uses the existing business stream and
-the exact Article Registered v1 subject for that tenant, one stable pull durable
-name scoped to the tenant and organization, and the SDK reply inbox prefix.
-It lists only INFO, pull, ACK and reply-inbox access. Neither the Registry nor
-the manifest can install it. A trusted operator would separately have to
-review the runtime and verify the actual consumer settings and filter before
-provisioning any access.
+Master Data authorizes Article registration in the verified tenant and
+organization, then writes the article and its outbox event in one transaction.
+The [owner's event builder](../../services/master-data/src/store.rs) routes
+Article Registered v1 to
+`v1.business.<tenant-uuid>.master-data.event.article.registered.v1`.
+[Article Delivery](../../services/article-delivery/src/main.rs) publishes to
+`ERP4US_BUSINESS_EVENTS_V1`; the organization is recorded in the envelope and
+headers. An exact tenant filter excludes another tenant, but selects events
+for every organization on that tenant subject. An organization-specific
+durable name only labels a consumer. The SDK's envelope check happens after
+delivery and cannot authorize access.
 
-The broker boundary is tenant-level. The SDK observer checks the organization
-and source in the envelope after receiving a delivery. That check does not
-keep same-tenant messages out of an untrusted process. This synthetic plan
-requires an isolated account with a dedicated reply inbox and only approved
-organization data on the assigned Article subject. It does not authorize an
-external principal on a shared tenant stream containing private data.
+The v1.2 draft management response reports
+`runtimeBlocker: "organization_isolation_unavailable"` while discovery intent
+is active. The server never returns the optional historical `grantPlan`.
+Clients must treat the active phase, discovery metadata and any cached plan
+from #281 as insufficient to start an external runtime or materialize an ACL.
+Registered and inactive phases omit the blocker because discovery intent is
+absent; neither permits access. There is no single-organization exception
+inferred from current stream contents. Existing persisted records require no
+migration: active records immediately report the blocker when read after
+upgrade. A rollback to a version that still emits the synthetic plan must
+keep external access disabled and discard that plan too.
 
-The integration test submits the unmodified SDK bundle over authenticated
-HTTP, checks scope, revisions and restart, and uses the returned active plan
-as the observer ACL on a disposable JetStream broker. It checks INFO, pull
-and ACK, and broker denial of direct business publication/subscription,
-foreign durable access, raw stream reads, administration and unrelated inbox
-subscriptions. It also checks that deactivation leaves the independently
-installed fixture ACL intact.
+The existing integration suite registers real Articles in two organizations
+of one synthetic tenant plus a second tenant, runs the normal relay and
+inspects the retained events as a trusted fixture provisioner. It checks
+that the same-tenant filter selects both organizations but excludes the
+second tenant, and that an observer with no grant is denied direct
+subscriptions, consumer access and raw reads. The legitimate scoped operator
+can activate discovery and recover that intent after restart, but receives
+no broker grant. There is no positive external event-access case on this route
+because organization isolation cannot be enforced there.
 
 ```sh
 scratch=$(mktemp -d)
 python3 -m venv "$scratch/venv"
 "$scratch/venv/bin/python" -m pip install --require-hashes -r tests/integration/requirements-observer.txt
-cargo build --locked -p registry
+cargo build --locked -p registry -p master-data -p article-delivery
 "$scratch/venv/bin/python" tests/integration/observer_registry.py
 ```
 
 The test uses disposable, loopback-only Docker MongoDB and JetStream fixtures.
-Without Docker, set `OBSERVER_TEST_MONGO_URI` to a fresh, disposable loopback
-MongoDB instance and `OBSERVER_TEST_NATS_SERVER` to a verified native NATS
-2.12.15 binary. The test owns the native broker process and its scratch store.
+Without Docker, set `OBSERVER_TEST_MONGO_URI` and
+`OBSERVER_TEST_MASTER_DATA_MONGO_URI` to fresh, disposable loopback MongoDB
+replica-set connections with database-local `readWrite` access to `registry`
+and `master_data` respectively. Set `OBSERVER_TEST_NATS_SERVER` to a verified
+native NATS 2.12.15 binary. The test owns the native broker and its scratch store.
 
 ## Platform integration still required
 
 Operational activation requires a separate Platform gate: verify the reviewed
-runtime artifact and deployment identity, prove organization data isolation,
-provision and verify the assigned durable and ACL, verify readiness with real
-scoped identity, and prove that stop/revocation prevents further consumption.
+runtime artifact and deployment identity and use an independently reviewed
+owner-side, organization-isolated event boundary before provisioning any
+external durable or ACL. Verify readiness with real scoped identity and
+prove that stop/revocation prevents further consumption.
 The existing Master Data manifest path is independent. The broader
 requirements in #20, #3, #189 and #191 remain open.

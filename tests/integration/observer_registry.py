@@ -1,4 +1,4 @@
-"""Exercise durable scoped intent from the reviewed SDK bundle to JetStream ACLs."""
+"""Exercise durable scoped discovery and the external Article access refusal."""
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
@@ -17,8 +17,8 @@ import time
 from uuid import uuid4
 
 import identity_fixture as identity
-from fixture_mongo import fixture_replica_set
-from observer_broker import broker, prove_permissions
+from fixture_mongo import fixture_replica_databases
+from observer_broker import broker, prove_delivery_boundary
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,7 +47,7 @@ def setup(directory, mongo_uri):
     # Give the operator verified grants in other scopes to exercise the separate
     # registry approval boundary. Also give another actor the management grant.
     policy["principals"]["synthetic-writer"]["grants"] = [
-        grant(tenant, org, MANAGE, DISCOVER)
+        grant(tenant, org, MANAGE, DISCOVER, "master-data.article.register")
         for tenant, org in (
             (identity.TENANT, identity.ORGANIZATION),
             (identity.OTHER_TENANT, identity.ORGANIZATION),
@@ -77,6 +77,27 @@ def setup(directory, mongo_uri):
         "ERP4US_REGISTRY_PORT": "0",
         "ERP4US_REGISTRY_MONGO_URI": mongo_uri,
     }
+
+
+@contextmanager
+def master_data(env, mongo_uri):
+    with subprocess.Popen(
+        [TARGET / "debug" / "master-data"], stdout=subprocess.PIPE, text=True,
+        env={**env, "MASTER_DATA_MONGODB_URI": mongo_uri, "ERP4US_BIND": "127.0.0.1:0"},
+    ) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=15), "Master Data did not start"
+            startup = json.loads(process.stdout.readline())
+            yield int(startup["fields"]["address"].rsplit(":", 1)[1])
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
 
 
 @contextmanager
@@ -201,7 +222,11 @@ def assert_intent(record, phase, body):
     assert record["manifest"] == json.loads(next(
         member["contents"] for member in body["files"] if member["path"] == MANIFEST
     ))
-    assert ("grantPlan" in record) == (phase == "active")
+    assert "grantPlan" not in record
+    if phase == "active":
+        assert record["runtimeBlocker"] == "organization_isolation_unavailable"
+    else:
+        assert "runtimeBlocker" not in record
 
 
 def replacement_approval(env, **changes):
@@ -211,42 +236,44 @@ def replacement_approval(env, **changes):
     return {**env, "ERP4US_OBSERVER_APPROVAL": str(replacement)}
 
 
-def exercise_broker(port, active, body, deactivate):
-    plan = active["grantPlan"]
-    assert plan["tenantId"] == identity.TENANT
-    assert plan["organizationId"] == identity.ORGANIZATION
-    assert plan["stream"] == "ERP4US_BUSINESS_EVENTS_V1"
-    durable = plan["durable"]
-    assert len(durable) <= 64 and durable.startswith("article-observer-")
-    consumer = f"{plan['stream']}.{durable}"
-    assert plan["publish"] == [
-        f"$JS.API.CONSUMER.INFO.{consumer}",
-        f"$JS.API.CONSUMER.MSG.NEXT.{consumer}",
-        f"$JS.ACK.{consumer}.>",
-    ]
-    assert plan["subscribe"] == ["_INBOX.article-observer.>"]
-    template = "v1.business.{}.master-data.event.article.registered.v1"
-    assert plan["filterSubject"] == template.format(identity.TENANT)
-    sample = FIXTURE / "examples/nats/article-registered-v1.json"
-    event = json.loads(sample.read_bytes())
-    event.update(messageType=plan["filterSubject"], tenantId=identity.TENANT,
-                 organizationId=identity.ORGANIZATION)
+def exercise_broker(env, mongo_uri):
+    scopes = (
+        (identity.TENANT, identity.ORGANIZATION),
+        (identity.TENANT, identity.OTHER_ORGANIZATION),
+        (identity.OTHER_TENANT, identity.ORGANIZATION),
+    )
+    with master_data(env, mongo_uri) as port:
+        articles = []
+        for tenant, organization in scopes:
+            _, article = call(
+                port, (201,), "/v1/articles:register", tenant=tenant, organization=organization,
+                body={"sku": "OBSERVER-SCOPE", "name": "Synthetic Article"},
+            )
+            assert (article["tenant_id"], article["organization_id"]) == (tenant, organization)
+            articles.append(article)
+    with broker() as (url, passwords):
+        variables = {
+            "MONGODB_URI": mongo_uri,
+            "NATS_URL": url,
+            "NATS_USER": "provisioner",
+            "NATS_PASSWORD": passwords["provisioner"],
+            "HEARTBEAT_SECONDS": "0",
+        }
+        relay = TARGET / "debug" / "article-delivery"
+        subprocess.run([relay, "init"], env=variables, check=True, timeout=15)
+        with subprocess.Popen([relay, "relay"], env=variables) as process:
+            try:
+                asyncio.run(prove_delivery_boundary(url, passwords, articles))
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
 
-    def remove_intent():
-        _, inactive = call(port, (200,), deactivate, body={"expectedRevision": active["revision"]})
-        assert_intent(inactive, "inactive", body)
-        call(port, (404,), subject="synthetic-reader")
-        # A conflicting retry must not roll back or advance the committed revision.
-        call(port, (409,), deactivate, body={"expectedRevision": active["revision"]})
 
-    with broker(plan) as (url, passwords):
-        asyncio.run(prove_permissions(
-            url, passwords, plan, template.format(identity.OTHER_TENANT),
-            json.dumps(event).encode(), remove_intent,
-        ))
-
-
-def exercise(env):
+def exercise(env, master_data_uri):
     reject_invalid_approval(env)
     body = submission()
     path = URL + "/registration"
@@ -267,6 +294,7 @@ def exercise(env):
         call(port, (403,), activate, body=intent, tenant=identity.OTHER_TENANT)
         call(port, (403,), activate, body=intent, organization=identity.OTHER_ORGANIZATION)
         call(port, (422,), activate, body={**intent, "organizationId": identity.OTHER_ORGANIZATION})
+        call(port, (422,), activate, body={**intent, "grantPlan": {}})
         with ThreadPoolExecutor(max_workers=2) as pool:
             requests = [pool.submit(call, port, (200, 409), activate, body=intent) for _ in range(2)]
             outcomes = sorted(request.result() for request in requests)
@@ -294,8 +322,13 @@ def exercise(env):
         call(port, (403,), deactivate, body=change, subject="synthetic-reader")
         call(port, (403,), deactivate, body=change, tenant=identity.OTHER_TENANT)
         call(port, (403,), deactivate, body=change, organization=identity.OTHER_ORGANIZATION)
-        exercise_broker(port, active, body, deactivate)
-        _, inactive = call(port, (200,), path)
+        exercise_broker(env, master_data_uri)
+        _, inactive = call(port, (200,), deactivate, body=change)
+        assert_intent(inactive, "inactive", body)
+        call(port, (404,), subject="synthetic-reader")
+        # A conflicting retry must not roll back or advance the committed revision.
+        call(port, (409,), deactivate, body=change)
+        assert call(port, (200,), path)[1] == inactive
         assert inactive["revision"] != active["revision"]
         assert call(port, (200,), path, body=body)[1] == inactive
     with registry(replacement_approval(env, publisherId="synthetic:different")) as (port, _):
@@ -312,7 +345,6 @@ def exercise(env):
         call(port, (409,), activate, body={"expectedRevision": record["revision"]})
         _, reactivated = call(port, (200,), activate, body={"expectedRevision": inactive["revision"]})
         assert_intent(reactivated, "active", body)
-        assert reactivated["grantPlan"] == active["grantPlan"]
         assert reactivated["revision"] not in (record["revision"], active["revision"], inactive["revision"])
         assert call(port, (200,), subject="synthetic-reader")[1] == discovered
     entries = audit + restart_audit + reactivation_audit
@@ -330,9 +362,16 @@ def exercise(env):
 
 
 if __name__ == "__main__":
-    uri = os.getenv("OBSERVER_TEST_MONGO_URI")
-    with (
-        nullcontext((uri, None, None)) if uri else fixture_replica_set("registry")
-    ) as (mongo_uri, _, _), TemporaryDirectory(prefix="observer-registry-") as directory:
-        exercise(setup(Path(directory), mongo_uri))
-    print("Observer registry verified: immutable provenance, durable intent and scoped JetStream ACLs.")
+    native_uris = {
+        "registry": os.getenv("OBSERVER_TEST_MONGO_URI"),
+        "master_data": os.getenv("OBSERVER_TEST_MASTER_DATA_MONGO_URI"),
+    }
+    if any(native_uris.values()) and not all(native_uris.values()):
+        raise RuntimeError("Both disposable MongoDB fixture URIs are required in native mode")
+    databases = (
+        nullcontext((native_uris, None, None)) if all(native_uris.values())
+        else fixture_replica_databases({"registry": "registry", "master_data": "master_data"})
+    )
+    with databases as (uris, _, _), TemporaryDirectory(prefix="observer-registry-") as directory:
+        exercise(setup(Path(directory), uris["registry"]), uris["master_data"])
+    print("Observer registry verified: immutable provenance, durable intent and no external grant.")

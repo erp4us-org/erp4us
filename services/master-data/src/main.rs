@@ -40,7 +40,7 @@ async fn main() -> io::Result<()> {
         .parse()
         .map_err(|_| io::Error::other("ERP4US_BIND must be a socket address"))?;
     let listener = TcpListener::bind(address).await?;
-    tracing::info!(%address, "Master Data listening");
+    tracing::info!(address = %listener.local_addr()?, "Master Data listening");
     axum::serve(listener, http::router(store, auth))
         .with_graceful_shutdown(shutdown())
         .await
