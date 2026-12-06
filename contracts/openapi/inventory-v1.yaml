@@ -30,7 +30,7 @@ paths:
           name: threshold
           required: true
           description: Exclusive threshold from 1 through 1,000,000 pieces as a canonical integer string.
-          schema: { type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$' }
+          schema: { $ref: '#/components/schemas/ExecutionPieces' }
       responses:
         '200':
           description: Verified threshold answer, possibly with no matching rows
@@ -39,12 +39,15 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StockThresholdAnswer' }
-        '400': { description: Invalid scope, warehouse ID, unit or threshold }
+              examples:
+                belowTen:
+                  externalValue: ../examples/inventory/stock-threshold-v1.json
+        '400': { description: 'Invalid scope, warehouse ID, unit or threshold' }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped grant or warehouse outside the configured scope }
         '404': { description: No persisted catalog balance evidence for the selected warehouse and unit }
         '422': { description: Candidate set exceeds the supported bound }
-        '503': { description: Inventory evidence is stale, inconsistent or unavailable }
+        '503': { description: 'Inventory evidence is stale, inconsistent or unavailable' }
   /v1/inventory/reservations/{order_id}/{line_id}:
     get:
       operationId: getOrderLineReservation
@@ -552,7 +555,7 @@ components:
       properties:
         warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
         unit: { type: string, const: EA }
-        threshold: { type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)$' }
+        threshold: { $ref: '#/components/schemas/ExecutionPieces' }
         observed_at:
           type: string
           format: date-time
@@ -568,11 +571,12 @@ components:
         physical: [held]
         held: [physical]
       properties:
-        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}$' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
         revision:
           description: Exact material revision, or null for a material tracked without a revision.
-          type: [string, 'null']
-          pattern: '^[A-Za-z0-9._-]{1,32}$'
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/ExecutionRevision' }
         available:
           description: Free pieces recorded by Inventory after allocations; expected supply is excluded.
           $ref: '#/components/schemas/StockBalancePieces'
@@ -584,7 +588,7 @@ components:
           $ref: '#/components/schemas/StockBalancePieces'
     StockBalancePieces:
       type: string
-      pattern: '^(?:0|[1-9][0-9]{0,9})$'
+      pattern: '^(?:0|[1-9][0-9]{0,9})(?![\s\S])'
       description: Exact nonnegative integer pieces, at most 2,147,483,647.
     FrozenMaterialShortages:
       type: object

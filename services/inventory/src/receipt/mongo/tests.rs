@@ -281,6 +281,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
             State(Inventory {
                 db: db.clone(),
                 auth: fixture_auth(SCOPE, None, grants),
+                stock_warehouse: None,
             }),
             fixture_headers(scope),
             Ok(Path((

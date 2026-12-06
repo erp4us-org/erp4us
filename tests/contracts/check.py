@@ -75,6 +75,28 @@ def check_execution_readiness_api(inventory):
         assert not readiness.is_valid({**blocked, "inputs": [invalid]})
 
 
+def check_stock_threshold_api(inventory):
+    path = "/v1/inventory/warehouses/{warehouse_id}/stock-threshold"
+    assert set(inventory["paths"][path]) == {"get"}
+    operation = inventory["paths"][path]["get"]
+    assert operation["x-contract-status"] == "proposed"
+    assert not {"requestBody", "security"} & operation.keys()
+    assert set(operation["responses"]) == {"200", "400", "401", "403", "404", "422", "503"}
+    schema = api_validator(inventory, "StockThresholdAnswer")
+    answer = load(ROOT / "examples/inventory/stock-threshold-v1.json")
+    schema.validate(answer)
+    schema.validate({**answer, "rows": []})
+    for row in (
+        {"sku": "NM-1000", "available": "0"},
+        {"sku": "NM-1000", "revision": None, "available": "-1"},
+        {"sku": "NM-1000", "revision": None, "available": "0", "physical": "0"},
+        {"sku": "NM-1000", "revision": None, "available": "0", "held": "0"},
+    ):
+        assert not schema.is_valid({**answer, "rows": [row]})
+    for invalid in ("0", "010", "10.0", "10\n", "1000001"):
+        assert not schema.is_valid({**answer, "threshold": invalid})
+
+
 def check_current_leaf_allocation_api(inventory):
     path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"
             "/{plan_id}/current-leaf-allocation")
@@ -638,6 +660,7 @@ procurement_api = yaml.safe_load((ROOT / "openapi/procurement-v1.yaml").read_tex
 inventory_api = yaml.safe_load((ROOT / "openapi/inventory-v1.yaml").read_text())
 check_execution_readiness_api(inventory_api)
 check_current_leaf_allocation_api(inventory_api)
+check_stock_threshold_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)

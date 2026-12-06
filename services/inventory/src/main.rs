@@ -28,6 +28,7 @@ mod query;
     feature = "preview-receiving-proof"
 ))]
 mod receipt;
+mod stock_threshold;
 
 #[derive(Deserialize)]
 #[serde(tag = "contract", deny_unknown_fields, rename_all_fields = "camelCase")]
@@ -191,6 +192,7 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
         )),
         None => run().await.map_err(io::Error::other),
         Some("serve") => query::serve(execution).await,
+        Some("provision-stock-threshold") => stock_threshold::provision().await,
         Some("seed-preview") => preview::seed(execution).await,
         Some("provision-consumer") => consumer::provision().await,
         Some("consume") => consumer::consume().await,
