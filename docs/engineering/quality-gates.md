@@ -18,7 +18,7 @@ For infrastructure use Docker Compose v2, actionlint 1.7.12 and ShellCheck 0.11.
 | Local group | Existing CI placement | What it checks |
 | --- | --- | --- |
 | `./scripts/quality/check.sh --guidance` | `contracts` | Agent Skills and engineering links (local paths), architecture/ratchet/aggregate fixtures. Not agent behavior or link fragments. |
-| `./scripts/quality/check.sh --contracts` | `contracts` | OpenAPI, JSON Schema, known semantic references and NATS fixtures, historic Article compatibility, and requirements/index/tests. |
+| `./scripts/quality/check.sh --contracts` | `contracts` | SDK NATS envelope provenance and byte equality, OpenAPI, JSON Schema, known semantic references and NATS fixtures, historic Article compatibility, and requirements/index/tests. |
 | `./scripts/quality/check.sh --rust` | `rust` | Cargo metadata ownership, manifest lint inheritance, no direct `async-nats` outside the shared crate, workspace rustfmt/Clippy/locked tests. |
 | `./scripts/quality/check.sh --ui` | `compose` | Prettier with the temporary legacy ratchet, targeted TypeScript/Angular ESLint, strict Playwright typing and strict Angular build. |
 | `./scripts/quality/check.sh --infra` | `infra` (required by `contracts`) | actionlint (including inline ShellCheck), standalone shell files and the Compose base plus delivery overlay model using inert fixture values. Does not start any service. |
@@ -26,6 +26,10 @@ For infrastructure use Docker Compose v2, actionlint 1.7.12 and ShellCheck 0.11.
 Pass multiple named groups in order or use `--all` (also the default). Use `./scripts/quality/format.sh --rust` or `./scripts/quality/format.sh --ui src/example.ts` from any directory. For a formatted or deleted legacy UI file, remove its entry from `ui/format-baseline.json`. CI rejects added or rehashed entries after initial adoption. Keep formatting-only changes separate where that reduces review or merge conflicts.
 
 When changing enforcement, also run `python3 tests/quality/prove_native.py`. It exercises both passing and intentionally invalid inputs with the installed Rust, UI, OpenAPI and workflow tools. It uses temporary files or standard input, never application sources.
+
+The contract check fetches the exact public SDK commit pinned in `Cargo.toml` and `Cargo.lock`. For offline checks, set `SDK_GIT` to a local SDK Git repository containing that commit (for example, `SDK_GIT=/path/to/sdk ./scripts/quality/check.sh --contracts`). The check reads committed SDK files and fails if the commit is unavailable or the vendored envelope is missing or differs in raw bytes. Backend schema references resolve locally.
+
+To roll back the adoption, restore the previous SDK revisions and matching `Cargo.lock`, envelope bytes and specification reference together in a reviewed backend PR. When rolling back to a revision before the bundle existed, revert the bundle gate with the adoption. Rerun the contract and locked owner checks and coordinate any later Platform pin rollback separately.
 
 ### Backend development image
 
