@@ -1,0 +1,193 @@
+openapi: 3.1.0
+info:
+  title: Reviewed Article observer discovery
+  version: 1.0.0
+  description: |
+    Backend-only proof for one SDK bundle and one host-approved tenant and
+    organization. All replies are no-store; errors have empty bodies.
+    Management requires registry.observer.manage and the approved operator
+    actor. Discovery requires registry.observer.discover. A verified grant
+    in another scope never exposes the registration.
+security:
+  - bearer: []
+paths:
+  /v1/registry/observer:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: discoverArticleObserver
+      responses:
+        '200':
+          description: Active observer metadata. Bundle references are not registry HTTP routes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [publisherId, bundleSha256, manifest]
+                properties:
+                  publisherId:
+                    type: string
+                    description: Publisher identity attested in trusted host approval.
+                  bundleSha256:
+                    $ref: '#/components/schemas/BundleSha256'
+                  manifest:
+                    $ref: '#/components/schemas/Manifest'
+        '404':
+          description: No active bundle in the authorized scope.
+        default:
+          $ref: '#/components/responses/Error'
+  /v1/registry/observer/registration:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: getArticleObserverRegistration
+      responses:
+        '200':
+          $ref: '#/components/responses/Registration'
+        '404':
+          description: No registration.
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: registerArticleObserver
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [publisherId, bundleSha256, bundleIndex, files]
+              properties:
+                publisherId:
+                  type: string
+                  description: Must match the independently vetted publisher in host approval.
+                bundleSha256:
+                  $ref: '#/components/schemas/BundleSha256'
+                bundleIndex:
+                  type: string
+                  description: Verbatim UTF-8 text of the SDK bundle-v1.json (including final newline).
+                files:
+                  type: array
+                  minItems: 6
+                  maxItems: 6
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [path, contents]
+                    properties:
+                      path:
+                        type: string
+                        description: Unique inventory key from the reviewed index.
+                      contents:
+                        type: string
+                        description: Verbatim UTF-8 text of the corresponding file.
+      responses:
+        '201':
+          $ref: '#/components/responses/Registration'
+        '200':
+          $ref: '#/components/responses/Registration'
+        '422':
+          description: Invalid body fields, unsupported digest or bytes outside the reviewed inventory.
+        default:
+          $ref: '#/components/responses/Error'
+  /v1/registry/observer/activate:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: activateArticleObserverDiscovery
+      requestBody:
+        $ref: '#/components/requestBodies/Change'
+      responses:
+        '200':
+          $ref: '#/components/responses/Registration'
+        '404':
+          description: No registration.
+        '409':
+          $ref: '#/components/responses/Conflict'
+        default:
+          $ref: '#/components/responses/Error'
+  /v1/registry/observer/deactivate:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: deactivateArticleObserverDiscovery
+      requestBody:
+        $ref: '#/components/requestBodies/Change'
+      responses:
+        '200':
+          $ref: '#/components/responses/Registration'
+        '404':
+          description: No registration.
+        '409':
+          $ref: '#/components/responses/Conflict'
+        default:
+          $ref: '#/components/responses/Error'
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+  parameters:
+    Tenant:
+      name: x-erp4us-tenant
+      in: header
+      required: true
+      schema: {type: string, format: uuid}
+    Organization:
+      name: x-erp4us-organization
+      in: header
+      required: true
+      schema: {type: string, format: uuid}
+  requestBodies:
+    Change:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [expectedRevision]
+            properties:
+              expectedRevision:
+                type: string
+                format: uuid
+                description: Opaque revision returned by registration. Changes after each transition.
+  responses:
+    Registration:
+      description: Current record. Re-registering the exact bundle returns the existing record without changing its phase.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [revision, phase, manifest]
+            properties:
+              revision: {type: string, format: uuid}
+              phase:
+                type: string
+                enum: [registered, active, inactive]
+              manifest:
+                $ref: '#/components/schemas/Manifest'
+    Conflict:
+      description: Stale revision or transition not permitted from current phase. Read registration to reconcile.
+    Error:
+      description: |
+        400 invalid scope headers or malformed JSON; 401 unverified bearer
+        identity; 403 wrong grant, approved operator, management scope or
+        publisher; 408 body timeout; 413 body exceeds 64 KiB; 415 wrong media
+        type; 422 invalid fields; 503 registry state unavailable.
+  schemas:
+    BundleSha256:
+      type: string
+      const: 2a1d0ad7b8ab85dd26e00d6f8123eedf2fedf7f39501bc9f2298a64be491e65f
+    Manifest:
+      type: object
+      description: Verified pinned SDK manifest, for display and discovery only.
+      required: [service, version]
+      properties:
+        service: {const: example.article-observer}
+        version: {const: '0.1.0'}

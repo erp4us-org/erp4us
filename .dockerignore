@@ -44,6 +44,10 @@
 !services/procurement/Cargo.toml
 !services/procurement/src/
 !services/procurement/src/**
+!services/registry/
+!services/registry/Cargo.toml
+!services/registry/src/
+!services/registry/src/**
 !crates/erp4us-identity/
 !crates/erp4us-identity/Cargo.toml
 !crates/erp4us-identity/src/
