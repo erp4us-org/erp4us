@@ -1,4 +1,4 @@
-"""Verify the registry's proposed ACL on a disposable JetStream broker."""
+"""Verify the Article delivery boundary on a disposable JetStream broker."""
 
 import asyncio
 from contextlib import contextmanager
@@ -12,7 +12,7 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 import nats
-from nats.js.api import AckPolicy, ConsumerConfig, StorageType, StreamConfig
+from nats.js.api import ConsumerConfig
 
 from fixture_nats import fixture_jetstream
 
@@ -50,10 +50,10 @@ def native_broker(server, config):
 
 
 @contextmanager
-def broker(plan):
+def broker():
     passwords = {role: "fixture-" + secrets.token_hex(24) for role in ("provisioner", "observer")}
     users = [{"user": role, "password": password} for role, password in passwords.items()]
-    users[1]["permissions"] = {key: plan[key] for key in ("publish", "subscribe")}
+    users[1]["permissions"] = {key: {"deny": [">"]} for key in ("publish", "subscribe")}
     with TemporaryDirectory(prefix="observer-broker-") as directory:
         config = Path(directory, "nats.conf")
         config.write_text("authorization {users: " + json.dumps(users) + "}\n")
@@ -63,7 +63,7 @@ def broker(plan):
             yield f"nats://127.0.0.1:{port}", passwords
 
 
-async def prove_permissions(url, passwords, plan, foreign_subject, event, deactivate):
+async def prove_delivery_boundary(url, passwords, articles):
     errors = asyncio.Queue()
 
     async def on_error(error):
@@ -72,55 +72,58 @@ async def prove_permissions(url, passwords, plan, foreign_subject, event, deacti
     async def expect_denial(action, operation, subject):
         await action
         error = await asyncio.wait_for(errors.get(), timeout=3)
-        assert f'permissions violation for {operation} to "{subject}"'.lower() in error, error
+        assert f'permissions violation for {operation} to "{subject}"'.lower() in error.lower(), error
 
-    provisioning = await nats.connect(url, user="provisioner", password=passwords["provisioner"])
-    observer = await nats.connect(
-        url, user="observer", password=passwords["observer"], inbox_prefix=b"_INBOX.article-observer",
-        error_cb=on_error, allow_reconnect=False,
-    )
-    try:
+    stream = "ERP4US_BUSINESS_EVENTS_V1"
+    template = "v1.business.{}.master-data.event.article.registered.v1"
+    approved, same_tenant_foreign, wrong_tenant = articles
+    subject = template.format(approved["tenant_id"])
+    foreign_subject = template.format(wrong_tenant["tenant_id"])
+
+    async with await nats.connect(
+        url, user="provisioner", password=passwords["provisioner"],
+    ) as provisioning:
         admin = provisioning.jetstream(timeout=3)
-        js = observer.jetstream(timeout=3)
-        stream, durable, subject = (plan[key] for key in ("stream", "durable", "filterSubject"))
-        await admin.add_stream(StreamConfig(
-            name=stream, subjects=[subject, foreign_subject, "private.fixture"],
-            storage=StorageType.MEMORY,
-        ))
-        for name, filter_subject in ((durable, subject), ("foreign-observer", foreign_subject)):
-            await admin.add_consumer(stream, ConsumerConfig(
-                durable_name=name, filter_subject=filter_subject, ack_policy=AckPolicy.EXPLICIT,
-                ack_wait=10, max_deliver=2, max_ack_pending=1,
-            ))
-        await admin.publish(foreign_subject, b"foreign fixture")
-        await admin.publish("private.fixture", b"private fixture")
-        ack = await admin.publish(subject, event)
-        info = await js.consumer_info(stream, durable)
-        assert info.config.filter_subject == subject and info.num_pending == 1
-        pull = await js.pull_subscribe_bind(stream=stream, consumer=durable)
-        message, = await pull.fetch(batch=1, timeout=3)
-        assert message.subject == subject and message.data == event
-        await message.ack_sync(timeout=3)
-        assert (await admin.consumer_info(stream, durable)).ack_floor.stream_seq == ack.seq
+        async with asyncio.timeout(15):
+            while (await admin.stream_info(stream)).state.messages < len(articles):
+                await asyncio.sleep(0.1)
+        state = (await admin.stream_info(stream)).state
+        assert state.messages == len(articles)
 
-        for denied in (
-            subject, foreign_subject, f"$JS.API.STREAM.MSG.GET.{stream}",
-            f"$JS.API.CONSUMER.DELETE.{stream}.{durable}",
-            f"$JS.API.CONSUMER.INFO.{stream}.foreign-observer",
-            f"$JS.API.CONSUMER.MSG.NEXT.{stream}.foreign-observer",
-            message.reply.replace(f".{durable}.", ".foreign-observer."),
-        ):
-            await expect_denial(observer.publish(denied, b"{}"), "Publish", denied)
-        for denied in (subject, foreign_subject, "private.fixture", "_INBOX.other.>"):
-            await expect_denial(observer.subscribe(denied), "Subscription", denied)
-        assert (await admin.consumer_info(stream, "foreign-observer")).num_pending == 1
-        assert (await admin.stream_info(stream)).state.messages == 3
+        # Inspect actual owner publications with the trusted fixture principal.
+        # The organization header and envelope distinguish the two events, but
+        # JetStream's exact subject filter counts both for the approved tenant.
+        delivered = {}
+        for sequence in range(state.first_seq, state.last_seq + 1):
+            message = await admin.get_msg(stream, seq=sequence)
+            body = json.loads(message.data)
+            headers = {name.lower(): value for name, value in (message.headers or {}).items()}
+            delivered[body["payload"]["articleId"]] = (message.subject, body, headers)
+        assert set(delivered) == {article["id"] for article in articles}
+        for article in (approved, same_tenant_foreign, wrong_tenant):
+            route, body, headers = delivered[article["id"]]
+            assert route == body["messageType"] == template.format(article["tenant_id"])
+            assert headers["erp4us-tenant-id"] == body["tenantId"] == article["tenant_id"]
+            assert headers["erp4us-organization-id"] == body["organizationId"] == article["organization_id"]
+            assert body["sourceService"] == "erp4us.master-data"
 
-        # An authorized registry deactivation removes intent/discovery only.
-        # This manually installed fixture permission still works on the same connection.
-        await asyncio.to_thread(deactivate)
-        assert (await js.consumer_info(stream, durable)).ack_floor.stream_seq == ack.seq
-        assert errors.empty()
-    finally:
-        await observer.close()
-        await provisioning.close()
+        for durable, route, pending in (("tenant-probe", subject, 2), ("foreign-probe", foreign_subject, 1)):
+            info = await admin.add_consumer(stream, ConsumerConfig(durable_name=durable, filter_subject=route))
+            assert info.config.filter_subject == route and info.num_pending == pending
+
+        # These probe durables belong to the test provisioner. Registry active
+        # intent supplies no plan to turn either into an observer permission.
+        async with await nats.connect(
+            url, user="observer", password=passwords["observer"], error_cb=on_error,
+            allow_reconnect=False,
+        ) as observer:
+            for denied in (subject, foreign_subject, "_INBOX.article-observer.>"):
+                await expect_denial(observer.subscribe(denied), "Subscription", denied)
+            for denied in (
+                f"$JS.API.CONSUMER.INFO.{stream}.tenant-probe",
+                f"$JS.API.CONSUMER.MSG.NEXT.{stream}.tenant-probe",
+                f"$JS.API.CONSUMER.MSG.NEXT.{stream}.foreign-probe",
+                f"$JS.API.STREAM.MSG.GET.{stream}",
+            ):
+                await expect_denial(observer.publish(denied, b"{}"), "Publish", denied)
+            assert errors.empty()

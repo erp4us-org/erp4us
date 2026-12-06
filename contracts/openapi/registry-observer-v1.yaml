@@ -1,13 +1,15 @@
 openapi: 3.1.0
 info:
   title: Reviewed Article observer discovery and lifecycle intent
-  version: 1.1.0
+  version: 1.2.0
   description: |
     Backend-only proof for one SDK bundle and one host-approved tenant and
     organization. All replies are no-store; errors have empty bodies.
     Management requires registry.observer.manage and the approved operator
     actor. Discovery requires registry.observer.discover. A verified grant
     in another scope never exposes the registration.
+    No response authorizes runtime activation or materializes a broker grant.
+    Do not use the historical synthetic grantPlan from a v1.1.0 response.
 security:
   - bearer: []
 paths:
@@ -172,7 +174,7 @@ components:
               phase:
                 type: string
                 enum: [registered, active, inactive]
-                description: Desired state. Registered and inactive request no observer grant; active requests the scoped grant plan and exposes discovery.
+                description: Desired discovery state. Only active exposes metadata. No phase grants runtime access.
               manifest:
                 $ref: '#/components/schemas/Manifest'
               publisherId:
@@ -184,8 +186,24 @@ components:
                 type: string
                 const: unknown
                 description: Registry does not observe process, readiness or broker grant state.
-              grantPlan:
-                $ref: '#/components/schemas/GrantPlan'
+              runtimeBlocker:
+                type: string
+                const: organization_isolation_unavailable
+                description: |
+                  Present for active intent. External runtime activation and grant
+                  materialization are refused because Article Registered v1 uses a
+                  tenant subject and cannot separate organizations at delivery.
+                  Absence of this field never authorizes runtime access.
+            not:
+              required: [grantPlan]
+            if:
+              properties:
+                phase: {const: active}
+            then:
+              required: [runtimeBlocker]
+            else:
+              not:
+                required: [runtimeBlocker]
     Conflict:
       description: Stale revision or transition not permitted from current phase. Read registration to reconcile.
     Error:
@@ -198,35 +216,6 @@ components:
     BundleSha256:
       type: string
       const: 2a1d0ad7b8ab85dd26e00d6f8123eedf2fedf7f39501bc9f2298a64be491e65f
-    GrantPlan:
-      type: object
-      description: |
-        Present only for active intent. Plan for the reviewed synthetic observer on
-        local JetStream without a domain. It installs no ACL, creates no consumer
-        and grants no access. The tenant is in the event subject; the organization
-        is an observer-side envelope check, not a broker ACL. Do not install the
-        plan on a stream carrying other organizations' private data.
-      required: [tenantId, organizationId, stream, durable, filterSubject, publish, subscribe]
-      properties:
-        tenantId: {type: string, format: uuid}
-        organizationId: {type: string, format: uuid}
-        stream: {const: ERP4US_BUSINESS_EVENTS_V1}
-        durable: {type: string, pattern: '^article-observer-[0-9a-f]{40}$'}
-        filterSubject:
-          type: string
-          description: Exact Article Registered v1 event route for tenantId. The pre-provisioned pull durable must use this sole filter.
-        publish:
-          type: array
-          minItems: 3
-          maxItems: 3
-          items: {type: string}
-          description: Only that durable's consumer INFO, pull and ACK subjects. No business publication or consumer/stream administration.
-        subscribe:
-          type: array
-          minItems: 1
-          maxItems: 1
-          items: {const: '_INBOX.article-observer.>'}
-          description: SDK reply inbox prefix; reserve it for this test principal in its account.
     Manifest:
       type: object
       description: Verified pinned SDK manifest, for display and discovery only.
