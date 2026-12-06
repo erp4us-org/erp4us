@@ -7,19 +7,21 @@ use crate::{
     partners,
     purchase_batch::{Intent as IssueIntent, IssueFailure, IssuedBatch},
     purchase_store, required,
-    terms::{Command, Decision, Failure, Terms},
+    terms::{Command, Decision, Failure, ReviewedLine, Terms},
     terms_store,
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    extract::{
+        DefaultBodyLimit, FromRequest, Path, Query, Request, State, rejection::QueryRejection,
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
 use erp4us_identity::{Auth, Denial, ORGANIZATION_HEADER, TENANT_HEADER};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{env, future::Future, io, sync::Arc, time::Duration};
 use tokio::{
     sync::Semaphore,
@@ -234,6 +236,44 @@ async fn latest_terms(
     )
     .await?;
     Ok(Json(terms))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TermsSelection {
+    expected_revision: Option<i32>,
+}
+
+async fn reviewed_terms(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(plan): Path<String>,
+    query: Result<Query<TermsSelection>, QueryRejection>,
+) -> Result<Json<Terms<ReviewedLine>>, StatusCode> {
+    let scope = authorize(&api.auth, &headers, READ_PERMISSION)?;
+    let id = canonical_uuid(&plan).ok_or(StatusCode::BAD_REQUEST)?;
+    let Query(selection) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if selection
+        .expected_revision
+        .is_some_and(|revision| revision <= 0)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let deadline = Instant::now() + LOOKUP_TIMEOUT;
+    bounded(&api.operations, deadline, async move {
+        api.terms
+            .reviewed_latest(
+                &api.store,
+                scope.into(),
+                id,
+                selection.expected_revision,
+                deadline,
+            )
+            .await?
+            .map(Json)
+            .ok_or(StatusCode::NOT_FOUND)
+    })
+    .await
 }
 
 async fn save_terms(
@@ -551,6 +591,10 @@ pub(super) async fn serve() -> io::Result<()> {
                 get(latest_terms)
                     .post(save_terms)
                     .layer(DefaultBodyLimit::max(TERMS_BODY_LIMIT)),
+            )
+            .route(
+                "/v2/procurement/proposals/by-plan/{plan_id}/terms",
+                get(reviewed_terms),
             )
             .route(
                 "/v1/procurement/proposals/by-plan/{plan_id}/approval",

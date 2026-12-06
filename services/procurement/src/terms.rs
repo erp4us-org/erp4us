@@ -5,7 +5,10 @@ use crate::{
 };
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+};
 use uuid::Uuid;
 
 const MAX_UNIT_CENTS: u64 = 999_999_999; // Same EUR unit price cap as Sales.
@@ -171,8 +174,26 @@ pub(super) struct RequestedDelivery {
 pub(super) struct StoredLine {
     #[serde(flatten)]
     pub(super) line: Line,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_requested_delivery",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(super) requested_delivery: Option<RequestedDelivery>,
+}
+
+// Legacy rows omit the snapshot. A present but empty snapshot is invalid evidence.
+fn present_requested_delivery<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<RequestedDelivery>, D::Error> {
+    RequestedDelivery::deserialize(input).map(Some)
+}
+
+#[derive(Serialize)]
+pub(super) struct ReviewedLine {
+    #[serde(flatten)]
+    line: Line,
+    requested_delivery: Option<RequestedDelivery>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -190,13 +211,17 @@ pub(super) struct Terms<L = Line> {
 
 impl Terms<StoredLine> {
     pub(super) fn into_response(self) -> Terms {
+        self.map_lines(|stored| stored.line)
+    }
+
+    fn map_lines<L>(self, map: impl FnMut(StoredLine) -> L) -> Terms<L> {
         Terms {
             proposal_id: self.proposal_id,
             plan_id: self.plan_id,
             status: self.status,
             revision: self.revision,
             currency: self.currency,
-            lines: self.lines.into_iter().map(|stored| stored.line).collect(),
+            lines: self.lines.into_iter().map(map).collect(),
             total: self.total,
         }
     }
@@ -243,6 +268,90 @@ impl Saved {
                             || request.actor_id == self.actor_id)
                 })
             })
+    }
+
+    fn matches_draft(&self, draft: &Draft) -> bool {
+        self.has_valid_revision()
+            && self.terms.plan_id == draft.plan.plan_id
+            && self.terms.proposal_id == draft.proposal_id
+            && self.terms.status == draft.status
+            && (1..=MAX_LINES).contains(&self.terms.lines.len())
+            && self.terms.lines.len() == draft.plan.buy_rows.len()
+            && self
+                .terms
+                .lines
+                .iter()
+                .zip(&draft.plan.buy_rows)
+                .all(|(stored, row)| stored.line.original == *row)
+            && self
+                .terms
+                .lines
+                .windows(2)
+                .all(|rows| rows[0].line.original.key() < rows[1].line.original.key())
+    }
+
+    pub(super) fn delivery_evidence_revisions(
+        &self,
+        draft: &Draft,
+    ) -> Result<BTreeSet<i32>, Failure> {
+        if !self.matches_draft(draft) {
+            return Err(Failure::Unavailable);
+        }
+        Ok(self
+            .terms
+            .lines
+            .iter()
+            .filter_map(|line| line.requested_delivery.as_ref().map(|r| r.terms_revision))
+            .chain(std::iter::once(self.expected_revision))
+            .filter(|&revision| (1..self.terms.revision).contains(&revision))
+            .collect())
+    }
+
+    pub(super) fn review_delivery(
+        self,
+        draft: &Draft,
+        history: HashMap<i32, Self>,
+    ) -> Result<Terms<ReviewedLine>, Failure> {
+        let revision = self.terms.revision;
+        if !history.values().all(|saved| saved.matches_draft(draft)) {
+            return Err(Failure::Unavailable);
+        }
+        let previous = if self.expected_revision == 0 {
+            None
+        } else {
+            Some(
+                history
+                    .get(&self.expected_revision)
+                    .ok_or(Failure::Unavailable)?,
+            )
+        };
+        // All snapshots contain the same sorted, immutable rows. Compare by
+        // position only after proving that alignment against the draft.
+        for (index, line) in self.terms.lines.iter().enumerate() {
+            let request = line.requested_delivery.as_ref();
+            if request.is_some_and(|request| request.terms_revision == revision) {
+                continue;
+            }
+            let preceding_request = previous
+                .and_then(|saved| saved.terms.lines.get(index))
+                .and_then(|line| line.requested_delivery.as_ref());
+            if request != preceding_request {
+                return Err(Failure::Unavailable);
+            }
+            if let Some(request) = request {
+                let source = history
+                    .get(&request.terms_revision)
+                    .and_then(|saved| saved.terms.lines.get(index))
+                    .and_then(|line| line.requested_delivery.as_ref());
+                if source != Some(request) {
+                    return Err(Failure::Unavailable);
+                }
+            }
+        }
+        Ok(self.terms.map_lines(|stored| ReviewedLine {
+            line: stored.line,
+            requested_delivery: stored.requested_delivery,
+        }))
     }
 
     pub(super) fn preserve_omitted_requests(&mut self, previous: &Self) {
@@ -671,6 +780,36 @@ pub(super) mod tests {
             )]
         );
         assert!(carried.has_valid_revision());
+        assert_eq!(
+            carried.delivery_evidence_revisions(&draft),
+            Ok(BTreeSet::from([1]))
+        );
+        let history = || HashMap::from([(1, first.clone())]);
+        let reviewed = carried.clone().review_delivery(&draft, history()).unwrap();
+        let rows = serde_json::to_value(reviewed).unwrap();
+        assert_eq!(rows["lines"][1]["sku"], "NM-SPINDLE");
+        assert_eq!(rows["lines"][1]["revision"], Value::Null);
+        assert_eq!(rows["lines"][1]["requested_delivery"], Value::Null);
+        assert_eq!(rows["lines"][2]["revision"], "B");
+        assert_eq!(
+            rows["lines"][2]["requested_delivery"],
+            json!({"date": "2028-02-29", "terms_revision": 1, "actor_id": original_buyer})
+        );
+        let mut missing_request = carried.clone();
+        missing_request.terms.lines[2].requested_delivery = None;
+        assert!(matches!(
+            missing_request.review_delivery(&draft, history()),
+            Err(Failure::Unavailable)
+        ));
+        let mut incomplete = carried.clone();
+        incomplete.terms.lines.remove(1);
+        assert_eq!(
+            incomplete.delivery_evidence_revisions(&draft),
+            Err(Failure::Unavailable)
+        );
+        let mut null_request = serde_json::to_value(&carried).unwrap();
+        null_request["terms"]["lines"][2]["requested_delivery"] = Value::Null;
+        assert!(serde_json::from_value::<Saved>(null_request).is_err());
         assert_eq!(
             retry.decide(7, Some(carried.clone())),
             Ok(Decision::Replay(carried.terms.clone().into_response()))

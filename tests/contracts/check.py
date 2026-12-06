@@ -866,7 +866,8 @@ v2_read_path = (
     "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/"
     "{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation"
 )
-assert set(procurement_v2["paths"]) == {v2_preview_path, v2_read_path}
+v2_terms_path = "/v2/procurement/proposals/by-plan/{plan_id}/terms"
+assert set(procurement_v2["paths"]) == {v2_preview_path, v2_read_path, v2_terms_path}
 for path, method, operation in (
     (v2_preview_path, "post", "previewSupplierConfirmationV2"),
     (v2_read_path, "get", "getSupplierConfirmationV2"),
@@ -877,14 +878,14 @@ for path, method, operation in (
     assert set(endpoint[method]["responses"]) == {"200", "400", "401", "403", "404", "503"}
 
 
-def confirmation_v2_validator(path, method):
+def procurement_v2_validator(path, method):
     response = procurement_v2["paths"][path][method]["responses"]["200"]
     ref = response["content"]["application/json"]["schema"]["$ref"]
     return Draft202012Validator({"$ref": procurement_v2_path.as_uri() + ref},
                                 registry=v2_registry, format_checker=FormatChecker())
 
 
-state_v2 = confirmation_v2_validator(v2_read_path, "get")
+state_v2 = procurement_v2_validator(v2_read_path, "get")
 unknown = {"revision": 0, "requested_delivery": None, "confirmed_delivery_date": None}
 state_v2.validate(unknown)
 original = {"date": "2027-03-12", "actor_id": str(uuid4()), "terms_revision": 1}
@@ -901,7 +902,7 @@ for field in original:
     }})
 assert not current_confirmation.is_valid(known)
 
-review_v2 = confirmation_v2_validator(v2_preview_path, "post")
+review_v2 = procurement_v2_validator(v2_preview_path, "post")
 review_v2.validate({"review": confirmed, "current_confirmation": known})
 review_v2.validate({"review": incomplete_confirmation, "current_confirmation": None})
 assert not review_v2.is_valid({"review": confirmed, "current_confirmation": None})
@@ -926,6 +927,35 @@ for extra in ("pieces", "currency", "line_total", "requested_delivery", "actor_i
     invalid = deepcopy(terms_command)
     invalid["lines"][0][extra] = "1"
     assert not draft_terms.is_valid(invalid)
+
+terms_endpoint = procurement_v2["paths"][v2_terms_path]
+assert set(terms_endpoint) == {"parameters", "get"}
+assert terms_endpoint["get"]["operationId"] == "getDraftPurchaseTermsByPlanV2"
+assert set(terms_endpoint["get"]["responses"]) == {"200", "400", "401", "403", "404", "409", "503"}
+terms_v2 = procurement_v2_validator(v2_terms_path, "get")
+terms_v1 = api_validator(procurement_api, "PurchaseTerms")
+terms_row = {
+    "sku": "NM-ENDPLATE", "revision": None, "unit": "EA", "pieces": "12",
+    "supplier": confirmation_line["supplier"], "unit_price": "30.10", "line_total": "361.20",
+}
+legacy_terms = {
+    "proposal_id": str(uuid4()), "plan_id": str(uuid4()), "status": "draft", "revision": 3,
+    "currency": "EUR", "total": "722.40", "lines": [terms_row, {**terms_row, "revision": "B"}],
+}
+reviewed_terms = {**legacy_terms, "lines": [
+    {**terms_row, "requested_delivery": None},
+    {**terms_row, "revision": "B", "requested_delivery": original},
+]}
+terms_v1.validate(legacy_terms)
+terms_v2.validate(reviewed_terms)
+assert not terms_v1.is_valid(reviewed_terms)
+assert not terms_v2.is_valid(legacy_terms)
+for invalid in ({}, {"date": "2027-03-12"}, {**original, "date": "2027-02-29"},
+                {**original, "terms_revision": 0}, {**original, "actor_id": str(UUID(int=0))}):
+    bad_terms = deepcopy(reviewed_terms)
+    bad_terms["lines"][1]["requested_delivery"] = invalid
+    assert not terms_v2.is_valid(bad_terms)
+
 sales_event = load(ROOT / "examples/nats/sales-order-confirmed-v1.json")
 sales_wire = validator("nats-sales-order-confirmed-v1.json")
 sales_wire.validate(sales_event)

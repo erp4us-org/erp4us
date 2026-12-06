@@ -1,10 +1,43 @@
 openapi: 3.1.0
 info:
-  title: erp4us Procurement supplier confirmation review API
+  title: erp4us Procurement review API
   version: 2.0.0
 security:
   - AccessToken: []
 paths:
+  /v2/procurement/proposals/by-plan/{plan_id}/terms:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+    get:
+      operationId: getDraftPurchaseTermsByPlanV2
+      description: >
+        Requires procurement.proposal.read in the verified tenant and organization.
+        Returns the latest saved terms and the buyer's request state for every exact
+        SKU and material revision, from one coherent snapshot. Use the returned terms
+        revision as expected_revision for a separate, explicit v1 save. A conflict
+        requires reading and reviewing again. No approval or issuance is performed.
+        This read uses stored supplier and price snapshots and does not consult Master Data.
+      parameters:
+        - in: query
+          name: expected_revision
+          description: If supplied, require this revision to still be the latest saved terms revision.
+          schema: { $ref: './procurement-v1.yaml#/components/schemas/PositiveRevision' }
+      responses:
+        '200':
+          description: Latest saved terms with verified buyer request evidence for each line
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DraftPurchaseTerms' }
+        '400': { description: 'Invalid scope selectors, plan ID or query parameters' }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped proposal read grant }
+        '404': { description: No saved terms for this plan in the verified scope }
+        '409': { description: Latest saved terms revision differs from expected_revision }
+        '503': { description: Operation capacity exhausted or stored evidence invalid or unavailable }
   /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview:
     parameters:
       - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
@@ -73,6 +106,44 @@ components:
   securitySchemes:
     AccessToken: { $ref: './procurement-v1.yaml#/components/securitySchemes/AccessToken' }
   schemas:
+    DraftPurchaseTerms:
+      type: object
+      additionalProperties: false
+      required: [proposal_id, plan_id, status, revision, currency, lines, total]
+      properties:
+        proposal_id: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/proposal_id' }
+        plan_id: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/plan_id' }
+        status: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/status' }
+        revision: { $ref: './procurement-v1.yaml#/components/schemas/PositiveRevision' }
+        currency: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/currency' }
+        total: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/total' }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 32
+          description: Sorted by SKU, then material revision (null first), covering all immutable shortage rows.
+          items:
+            type: object
+            additionalProperties: false
+            required: [sku, revision, unit, pieces, supplier, unit_price, line_total, requested_delivery]
+            properties:
+              sku: { $ref: './procurement-v1.yaml#/components/schemas/Sku' }
+              revision: { $ref: './procurement-v1.yaml#/components/schemas/OptionalRevision' }
+              unit: { type: string, const: EA }
+              pieces: { $ref: './procurement-v1.yaml#/components/schemas/Pieces' }
+              supplier: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/lines/items/properties/supplier' }
+              unit_price: { $ref: './procurement-v1.yaml#/components/schemas/UnitPrice' }
+              line_total: { $ref: './procurement-v1.yaml#/components/schemas/Amount' }
+              requested_delivery:
+                description: >
+                  Buyer request for this exact row at the returned terms revision. Null means
+                  no request was recorded. Omission on save retains any previous request and its
+                  original actor and source revision; the source revision cannot be newer than
+                  the returned terms revision. Incomplete or contradictory evidence fails the
+                  entire read rather than returning a null date or a partial set of lines.
+                oneOf:
+                  - $ref: '#/components/schemas/RequestedDelivery'
+                  - type: 'null'
     SupplierConfirmationState:
       type: object
       additionalProperties: false
@@ -112,7 +183,7 @@ components:
           description: Verified actor who recorded the original buyer request.
         terms_revision:
           $ref: './procurement-v1.yaml#/components/schemas/PositiveRevision'
-          description: Terms revision where the request was recorded; can precede the approved issuance revision.
+          description: Terms revision where the request was recorded; can precede the revision that carries it.
     SupplierConfirmationReview:
       type: object
       additionalProperties: false

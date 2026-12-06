@@ -1,6 +1,6 @@
 use crate::{
-    Scope, purchase_store, supplier_confirmation_store,
-    terms::{Command, Decision, Failure, Saved, Terms},
+    Scope, drafts, purchase_store, supplier_confirmation_store,
+    terms::{Command, Decision, Failure, ReviewedLine, Saved, Terms},
 };
 use futures_util::future::BoxFuture;
 use mongodb::{
@@ -16,7 +16,7 @@ use mongodb::{
     },
 };
 use serde::Serialize;
-use std::{io, time::Duration};
+use std::{collections::HashMap, io, time::Duration};
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
@@ -327,6 +327,64 @@ impl Store {
             .max_time(DB_TIMEOUT)
             .sort(doc! {"terms.revision": -1})
             .session(session)
+            .await
+    }
+
+    pub(super) async fn reviewed_latest(
+        &self,
+        drafts: &drafts::Store,
+        scope: Scope,
+        plan_id: Uuid,
+        expected_revision: Option<i32>,
+        deadline: Instant,
+    ) -> Result<Option<Terms<ReviewedLine>>, Failure> {
+        self.guard
+            .snapshot(
+                deadline,
+                Failure::Unavailable,
+                &(self, drafts, scope, plan_id, expected_revision),
+                |&(store, drafts, scope, plan_id, expected_revision), session| {
+                    Box::pin(async move {
+                        let Some(saved) = store.latest_in(scope, plan_id, session).await? else {
+                            return Ok(None);
+                        };
+                        let draft = drafts
+                            .get_in(scope, plan_id, session)
+                            .await?
+                            .ok_or(TransactionError::Rule(Failure::Unavailable))?;
+                        let revisions = saved
+                            .delivery_evidence_revisions(&draft)
+                            .map_err(TransactionError::Rule)?;
+                        if expected_revision
+                            .is_some_and(|expected| expected != saved.terms.revision)
+                        {
+                            return Err(TransactionError::Rule(Failure::Conflict));
+                        }
+                        let mut history = HashMap::new();
+                        if !revisions.is_empty() {
+                            let mut key = scope_key(scope, plan_id);
+                            key.insert(
+                                "terms.revision",
+                                doc! {"$in": revisions.into_iter().collect::<Vec<_>>()},
+                            );
+                            let mut cursor = store
+                                .revisions
+                                .find(key)
+                                .max_time(DB_TIMEOUT)
+                                .session(&mut *session)
+                                .await?;
+                            while cursor.advance(&mut *session).await? {
+                                let record = cursor.deserialize_current()?;
+                                history.insert(record.terms.revision, record);
+                            }
+                        }
+                        saved
+                            .review_delivery(&draft, history)
+                            .map(Some)
+                            .map_err(TransactionError::Rule)
+                    })
+                },
+            )
             .await
     }
 
