@@ -36,6 +36,13 @@ def exercise(call, base, batch):
     }
     assert call(preview, paste)[2] == review
 
+    # A requested date claimed in the paste is not evidence from the issued line.
+    status, _, with_claim = call(preview, {"text": paste["text"] + "\nRequested date: 2027-03-12"})
+    assert status == 200
+    assert with_claim == {
+        **review, "extracted": {**review["extracted"], "unrecognized_lines": [6]},
+    }
+
     other_quantity = "2" if line["pieces"] == "1" else "1"
     status, _, different = call(preview, {"text": references + f"Quantity: {other_quantity} EA"})
     assert status == 200 and different["resolution"]["quantity_differs"] is True

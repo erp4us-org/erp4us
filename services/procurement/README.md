@@ -50,6 +50,16 @@ Startup creates scoped unique revision and command indexes on `procurement.suppl
 
 For a material shortage, use `GET .../by-plan/{plan_id}/purchase-orders/expected-supply?sku=NM-ENDPLATE` with the same purchase-order read grant. The [evidence guide](../../docs/development/frozen-material-shortages.md#check-purchase-evidence-for-a-shortage) explains the issuance and confirmed dates the owner can verify and why the remaining balance is unavailable.
 
+### Original requested delivery date: proposed owner contract
+
+For the [buyer review in #139](https://github.com/erp4us-org/erp4us/issues/139), a supplier's confirmation of 17 March 2027 only means five calendar days later if the same issued line has a verified request for 12 March. Today the Inventory handoff carries item and quantity, Procurement's planned terms add supplier and price, and the immutable issued line has no requested date. The independent manual draft cannot feed issuance. A requested date claimed in a paste is unrecognized input. Do not infer the original request or a delay from supplier confirmation, order creation, expected-supply evidence or a customer's promised date.
+
+The smallest prospective change from [#269](https://github.com/erp4us-org/erp4us/issues/269) needs Procurement owner review:
+
+1. Accept an optional, validated `YYYY-MM-DD` buyer-requested calendar date on the exact planned terms line using the existing authorized revisioned terms command. Bind it to the saved terms revision and verified actor; a changed date requires approval of the new revision. Omitted input leaves new lines unknown. Decide omission semantics for existing lines before rollout so old clients cannot silently clear a recorded request and exact retries retain their original result.
+2. Under existing issuance checks, copy the approved date and its provenance (the source terms revision and actor who saved it) to that immutable issued line. Legacy terms and batches without the source deserialize as unknown; no historical backfill. The confirmation command changes only the supplier-confirmed date.
+3. Expose date and provenance on the exact scoped match in both preview and read, separately from proposed and recorded supplier dates. The v1 current-state schema accepts only `null` for `requested_delivery_date`; coordinate a versioned contract and migration with strict consumers, including the standalone UI, before returning a date. Keep the existing purchase and receipt contracts and grants. Calculate any comparison using calendar dates, and only when both dates are known for that line.
+
 ## Save and reopen a manual purchase draft
 
 The [manual purchase slice](https://github.com/erp4us-org/erp4us/issues/228) lets a buyer save a single line, such as a one-off calibration service, without Inventory, a material plan, a BOM or a catalog item. Use `POST /v1/procurement/manual-drafts/{draft_id}` with a client-generated UUID and `expected_revision: 0` to start. Send a new `command_id` and the current revision to replace the line. `GET` on the same path reopens the latest revision. This is an additive change to the [v1 Procurement HTTP contract](../../contracts/openapi/procurement-v1.yaml).
