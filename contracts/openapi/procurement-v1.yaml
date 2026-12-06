@@ -162,6 +162,11 @@ paths:
         be included exactly once with its exact SKU and revision, including explicit
         null for an unrevisioned row. Procurement uses the original quantities and units,
         snapshots scoped partners with the supplier role, and computes exact EUR totals.
+        An optional requested_delivery_date records the buyer's calendar date for that
+        exact row. Omit it to preserve the preceding revision's request and provenance,
+        or leave the request unknown on the first revision. Explicit null is invalid.
+        The date is bound to the approved revision before being copied to issuance.
+        It is not returned in existing v1 responses.
         This saves the entire set of terms as a new revision, starting at 1, without
         modifying the proposal or its draft status. No approval, supplier communication,
         order, receipt, or spend results. Command IDs are scoped to tenant, organization
@@ -187,7 +192,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/PurchaseTerms' }
         '400':
-          description: Invalid scope, plan reference, malformed or oversized JSON command, exact row set, price or supplier (missing, outside the authorized scope or not a supplier)
+          description: Invalid scope, plan reference, malformed or oversized JSON command, exact row set, price, requested delivery date or supplier (missing, outside the authorized scope or not a supplier)
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing required scoped grant in Procurement or Master Data }
         '404': { description: No proposal for that plan in the authorized scope }
@@ -1028,6 +1033,11 @@ components:
               revision: { $ref: '#/components/schemas/OptionalRevision' }
               supplier_id: { $ref: '#/components/schemas/CanonicalId' }
               unit_price: { $ref: '#/components/schemas/UnitPrice' }
+              requested_delivery_date:
+                type: string
+                format: date
+                pattern: '^(?!0000)[0-9]{4}-[0-9]{2}-[0-9]{2}(?![\s\S])'
+                description: Buyer-requested calendar date (YYYY-MM-DD). Omit to keep the preceding request, if any. Presence and value are part of command replay identity.
     PurchaseTerms:
       type: object
       additionalProperties: false
@@ -1118,7 +1128,7 @@ components:
       required: [revision, requested_delivery_date, confirmed_delivery_date]
       properties:
         revision: { type: integer, minimum: 0, maximum: 2147483647 }
-        requested_delivery_date: { type: 'null', description: Unknown; the issued snapshot does not contain a requested date. }
+        requested_delivery_date: { type: 'null', description: Unavailable in the v1 response, even if issuance has a stored buyer request. }
         confirmed_delivery_date:
           oneOf: [{ $ref: '#/components/schemas/SupplierCalendarDate' }, { type: 'null' }]
     ApplySupplierConfirmation:
