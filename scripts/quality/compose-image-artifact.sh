@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exchange exact amd64 images only between jobs of the same unprivileged CI run.
 set -euo pipefail
-catalog_names=$(python3 scripts/quality/service-catalog.py names)
+catalog_names=$(python3 scripts/quality/service_catalog.py names)
 mapfile -t services <<< "$catalog_names"
 : "${GITHUB_SHA:?Expected exact workflow checkout SHA}"
 [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]

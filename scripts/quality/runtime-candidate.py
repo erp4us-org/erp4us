@@ -1,0 +1,180 @@
+"""Record, package or verify exact Linux amd64 backend OCI candidates."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import tarfile
+from pathlib import Path
+
+from image_evidence import extract_evidence, read_blob, read_index, select_image
+from service_catalog import read_catalog
+
+
+SOURCE_FIELDS = {
+    "repository": "GITHUB_REPOSITORY",
+    "ref": "GITHUB_REF",
+    "event": "GITHUB_EVENT_NAME",
+    "commit": "GITHUB_SHA",
+    "run_id": "GITHUB_RUN_ID",
+    "run_attempt": "GITHUB_RUN_ATTEMPT",
+}
+ARCHIVE = "image.oci.tar"
+SCAN = "trivy.json"
+RECEIPT = "receipt.json"
+INDEX = "candidate.json"
+
+
+def source_context():
+    source = {key: os.environ[var] for key, var in SOURCE_FIELDS.items()}
+    if not re.fullmatch(r"[a-f0-9]{40}", source["commit"]):
+        raise ValueError("Invalid source commit")
+    for key in ("run_id", "run_attempt"):
+        if not re.fullmatch(r"[1-9][0-9]*", source[key]):
+            raise ValueError(f"Invalid {key}")
+    return source
+
+
+def require_main(source):
+    if (source["repository"] != "erp4us-org/erp4us" or source["ref"] != "refs/heads/main"
+            or source["event"] not in ("push", "workflow_dispatch")):
+        raise ValueError("Expected an erp4us-org/erp4us main push or main dispatch")
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def checksum(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def receipt(directory, role, source, prior=None):
+    files = (ARCHIVE, SCAN, "source-commit.txt", "image-digest.txt",
+             "sbom.spdx.intoto.json", "provenance.intoto.json")
+    hashes = {name: checksum(directory / name) for name in files}
+    if prior is not None and prior["sha256"] != hashes:
+        raise ValueError("Archive or evidence checksum mismatch")
+
+    with tarfile.open(directory / ARCHIVE, "r:") as archive:
+        manifests, index_ids = read_index(archive)
+        image = select_image(manifests, "amd64")
+        digest, statements = extract_evidence(archive, "amd64")
+        if any(item != image and
+               item.get("annotations", {}).get("vnd.docker.reference.type") != "attestation-manifest"
+               for item in manifests):
+            raise ValueError("Unexpected additional runnable image")
+        manifest = read_blob(archive, image)
+        config_digest = manifest["config"]["digest"]
+        config = read_blob(archive, manifest["config"])
+
+    if (config["os"], config["architecture"]) != ("linux", "amd64"):
+        raise ValueError("Unexpected platform in OCI config")
+    runtime = config["config"]
+    if runtime["Entrypoint"] != [f"/usr/local/bin/{role}"] or runtime["User"] != "10001:10001":
+        raise ValueError("Unexpected runtime role or user in OCI config")
+    if (runtime["Labels"]["org.opencontainers.image.revision"] != source["commit"]
+            or (directory / "source-commit.txt").read_text().strip() != source["commit"]):
+        raise ValueError("Unexpected source commit")
+    if (directory / "image-digest.txt").read_text().strip() != digest:
+        raise ValueError("Manifest digest evidence mismatch")
+    for name, statement in statements.items():
+        if read_json(directory / name) != statement:
+            raise ValueError(f"{name} differs from the OCI attestation")
+
+    report = read_json(directory / SCAN)
+    if (report["SchemaVersion"] != 2 or report["ArtifactType"] != "container_image"
+            or report["ArtifactName"] != f"erp4us-ci-{role}:latest"
+            or report["Metadata"]["ImageID"] not in index_ids | {digest, config_digest}
+            or report["Metadata"]["DiffIDs"] != config["rootfs"]["diff_ids"]):
+        raise ValueError("Scan does not describe the exact runtime image")
+    results = report["Results"]
+    if not any(result["Class"] == "os-pkgs" for result in results):
+        raise ValueError("Scan is missing OS package results")
+    if any(vuln.get("FixedVersion") for result in results
+           for vuln in result.get("Vulnerabilities") or ()):
+        raise ValueError("Scan failed the no-fixable-HIGH/CRITICAL policy")
+
+    return {
+        "source": source, "role": role, "platform": "linux/amd64",
+        "manifest_digest": digest, "config_digest": config_digest, "sha256": hashes,
+    }
+
+
+def verify_role(directory, role, source):
+    try:
+        prior = read_json(directory / RECEIPT)
+        if prior["source"] != source or prior["role"] != role:
+            raise ValueError("Source run attempt or role mismatch")
+        actual = receipt(directory, role, source, prior)
+        if prior != actual:
+            raise ValueError("Receipt does not match the archive and evidence")
+        if {path.name for path in directory.iterdir()} != actual["sha256"].keys() | {RECEIPT}:
+            raise ValueError("Unexpected files in the runtime input")
+        return actual
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
+        raise ValueError(f"{role}: {error}") from error
+
+
+def candidate(root, directories, source):
+    images = [verify_role(root / name, role, source) for role, name in directories.items()]
+    return {"schema_version": 1, "source": source, "images": images}
+
+
+def require_names(root, expected):
+    if {path.name for path in root.iterdir()} != expected:
+        raise ValueError(f"{root}: expected exactly {', '.join(sorted(expected))}")
+
+
+def package(inputs, output, roles, source):
+    require_main(source)
+    directories = {role: f"backend-runtime-input-{source['run_attempt']}-{role}" for role in roles}
+    require_names(inputs, set(directories.values()))
+    index = candidate(inputs, directories, source)
+    output.mkdir()
+    for role, name in directories.items():
+        (inputs / name).rename(output / role)
+    write_json(output / INDEX, index)
+
+
+def verify(bundle, roles, source):
+    require_main(source)
+    require_names(bundle, set(roles) | {INDEX})
+    if read_json(bundle / INDEX) != candidate(bundle, {role: role for role in roles}, source):
+        raise ValueError("Candidate index does not match the runtime receipts")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    record = commands.add_parser("record")
+    record.add_argument("directory", type=Path)
+    roles = sorted(entry["service"] for entry in read_catalog())
+    record.add_argument("role", choices=roles)
+    pack = commands.add_parser("package")
+    pack.add_argument("inputs", type=Path)
+    pack.add_argument("output", type=Path)
+    check = commands.add_parser("verify")
+    check.add_argument("bundle", type=Path)
+    args = parser.parse_args()
+    try:
+        source = source_context()
+        if args.command == "record":
+            write_json(args.directory / RECEIPT, receipt(args.directory, args.role, source))
+        elif args.command == "package":
+            package(args.inputs, args.output, roles, source)
+        else:
+            verify(args.bundle, roles, source)
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
+        parser.exit(1, f"Runtime candidate {args.command}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

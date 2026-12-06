@@ -15,6 +15,10 @@ inputs:
     description: Optional trusted BuildKit cache export
     required: false
     default: ''
+  candidate-input:
+    description: Optional directory for exact amd64 OCI bytes and scan evidence
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -36,10 +40,12 @@ runs:
       env:
         SERVICE: ${{ inputs.service }}
         ARCH: ${{ inputs.arch }}
+        CANDIDATE_INPUT: ${{ inputs.candidate-input }}
       run: |
         archive="$RUNNER_TEMP/$SERVICE.tar"
         image="erp4us-ci-$SERVICE:latest"
-        python3 scripts/quality/image-evidence.py "$archive" "$ARCH" "$RUNNER_TEMP/$SERVICE-evidence"
+        evidence="$RUNNER_TEMP/$SERVICE-evidence"
+        python3 scripts/quality/image_evidence.py "$archive" "$ARCH" "$evidence"
         docker image load --platform "linux/$ARCH" --input "$archive"
         test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
         test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
@@ -47,9 +53,17 @@ runs:
         test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$image")" = "[\"/usr/local/bin/$SERVICE\"]"
         docker run --rm --pull never --network none --read-only --cap-drop ALL \
           --entrypoint /usr/bin/test "$image" -x "/usr/local/bin/$SERVICE"
-        sh scripts/quality/scan-runtime-image.sh "$RUNNER_TEMP/tools/trivy" "$image"
-        printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/$SERVICE-evidence/source-commit.txt"
-        rm "$archive"
+        printf '%s\n' "$GITHUB_SHA" > "$evidence/source-commit.txt"
+        if [[ -n "$CANDIDATE_INPUT" ]]; then
+          test "$(docker image inspect --platform "linux/$ARCH" --format '{{.Id}}' "$image")" = "$(cat "$evidence/image-digest.txt")"
+          cp -r -- "$evidence" "$CANDIDATE_INPUT"
+          mv -- "$archive" "$CANDIDATE_INPUT/image.oci.tar"
+          sh scripts/quality/scan-runtime-image.sh "$RUNNER_TEMP/tools/trivy" "$image" "$CANDIDATE_INPUT/trivy.json"
+          python3 scripts/quality/runtime-candidate.py record "$CANDIDATE_INPUT" "$SERVICE"
+        else
+          sh scripts/quality/scan-runtime-image.sh "$RUNNER_TEMP/tools/trivy" "$image"
+          rm "$archive"
+        fi
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: image-evidence-${{ inputs.service }}-linux-${{ inputs.arch }}
