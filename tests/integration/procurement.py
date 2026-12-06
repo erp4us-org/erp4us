@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fixture_mongo import fixture_replica_set
@@ -57,3 +58,16 @@ with fixture_replica_set('procurement') as (uri, mongo, internal_uri):
         if (dbp.drafts.countDocuments({{}}) !== 3) throw Error("expected one persisted draft per scope");''')
 
 print('Procurement draft, traceability, no-shortage, conflicting replay and scope checks passed')
+
+lifecycle_test = 'query::line_lifecycle_tests::mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance'
+cargo = ['cargo', 'test', '--locked', '-p', 'procurement']
+ignored = subprocess.check_output([*cargo, '--', '--ignored', '--list'], text=True, timeout=120)
+if f'{lifecycle_test}: test' not in ignored.splitlines():
+    raise RuntimeError(f'expected ignored Procurement test not found: {lifecycle_test}')
+with fixture_replica_set('procurement_lifecycle_test') as (uri, _, _):
+    scoped_uri = urlsplit(uri)._replace(path='/procurement_lifecycle_test').geturl()
+    subprocess.run(
+        [*cargo, '--', '--ignored', '--exact', lifecycle_test],
+        env=dict(os.environ, PROCUREMENT_LIFECYCLE_TEST_MONGO_URI=scoped_uri),
+        check=True, timeout=120,
+    )

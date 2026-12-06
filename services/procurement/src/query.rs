@@ -28,6 +28,7 @@ use tokio::{
 use uuid::Uuid;
 
 mod expected_supply_http;
+mod line_lifecycle_http;
 mod manual_draft_http;
 mod manual_preview_http;
 mod supplier_confirmation_http;
@@ -496,6 +497,9 @@ async fn issue_purchase_batch(
 }
 
 pub(super) async fn serve() -> io::Result<()> {
+    let lifecycle = line_lifecycle_http::routes(
+        line_lifecycle_http::enabled(env::var("ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref())?,
+    );
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
@@ -539,6 +543,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(manual_preview_http::routes())
             .merge(supplier_confirmation_http::routes())
             .merge(expected_supply_http::routes())
+            .merge(lifecycle)
             .route(
                 "/v1/procurement/proposals/by-plan/{plan_id}/terms",
                 get(latest_terms)
@@ -594,6 +599,10 @@ mod receipt_source_tests;
 #[cfg(test)]
 #[path = "query/expected_supply_tests.rs"]
 mod expected_supply_tests;
+
+#[cfg(test)]
+#[path = "query/line_lifecycle_tests.rs"]
+mod line_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
