@@ -460,6 +460,7 @@ impl Batch {
                     line.row == expected.line.original
                         && line.unit_price == expected.line.unit_price.0
                         && line.line_total == expected.line.line_total
+                        && line.requested_delivery == expected.requested_delivery
                 })
             })
         {
@@ -786,8 +787,15 @@ pub(super) mod tests {
     }
 
     pub(crate) fn approval_fixture() -> (Scope, Draft, Saved, Policy, Intent, [Record; 2]) {
-        let scope = read(&serde_json::from_str(FIXTURE).unwrap()).unwrap().scope;
         let (draft, saved, _) = fixture(true);
+        approve_fixture(draft, saved)
+    }
+
+    fn approve_fixture(
+        draft: Draft,
+        saved: Saved,
+    ) -> (Scope, Draft, Saved, Policy, Intent, [Record; 2]) {
+        let scope = read(&serde_json::from_str(FIXTURE).unwrap()).unwrap().scope;
         let policy = policy();
         let review = Review::new(scope, &saved, Some(&policy)).unwrap();
         let (terms_revision, policy_id, policy_revision) = review.version();
@@ -904,6 +912,66 @@ pub(super) mod tests {
                 .unwrap_err(),
             IssueFailure::Forbidden,
         );
+    }
+
+    #[test]
+    fn receipt_source_requires_the_original_requested_delivery_snapshot() {
+        let (scope, draft, saved, policy, intent, decisions) = approval_fixture();
+        let receiver = Uuid::from_u128(11);
+        let legacy = Issuance::new(scope, &saved, Some(&policy), intent, ISSUER)
+            .unwrap()
+            .form(&draft, &decisions)
+            .unwrap();
+        let legacy: Batch =
+            mongodb::bson::from_document(mongodb::bson::to_document(&legacy).unwrap()).unwrap();
+        assert!(
+            legacy
+                .receipt_source_for(scope, &saved, &decisions, receiver)
+                .is_ok()
+        );
+
+        let mut stored = serde_json::to_value(&saved).unwrap();
+        let request = json!({
+            "date": "2027-03-12",
+            "terms_revision": saved.terms.revision,
+            "actor_id": saved.actor_id,
+        });
+        stored["terms"]["lines"][0]["requested_delivery"] = request.clone();
+        let (scope, draft, saved, policy, intent, decisions) =
+            approve_fixture(draft, serde_json::from_value(stored).unwrap());
+        let mut batch = Issuance::new(scope, &saved, Some(&policy), intent, ISSUER)
+            .unwrap()
+            .form(&draft, &decisions)
+            .unwrap();
+        let receipt_source =
+            |batch: &Batch| batch.receipt_source_for(scope, &saved, &decisions, receiver);
+        assert!(receipt_source(&batch).is_ok());
+
+        let target = saved.terms.issuance_lines()[0].line.original.key();
+        let changed_requests = [
+            ("date", json!("2027-03-13")),
+            ("terms_revision", json!(saved.terms.revision + 1)),
+            ("actor_id", json!(receiver)),
+        ]
+        .map(|(field, value)| {
+            let mut changed = request.clone();
+            changed[field] = value;
+            (field, Some(serde_json::from_value(changed).unwrap()))
+        });
+        for (case, requested_delivery) in changed_requests.into_iter().chain([("missing", None)]) {
+            batch
+                .orders
+                .iter_mut()
+                .flat_map(|order| &mut order.lines)
+                .find(|line| line.row.key() == target)
+                .unwrap()
+                .requested_delivery = requested_delivery;
+            assert_eq!(
+                receipt_source(&batch).unwrap_err(),
+                IssueFailure::Unavailable,
+                "{case}"
+            );
+        }
     }
 
     #[test]
