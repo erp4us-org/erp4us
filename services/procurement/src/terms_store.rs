@@ -312,7 +312,7 @@ impl Store {
             .max_time(DB_TIMEOUT)
             .sort(doc! {"terms.revision": -1})
             .await
-            .map(|stored| stored.map(|saved| saved.terms))
+            .map(|stored| stored.map(|saved| saved.terms.into_response()))
             .map_err(|_| Failure::Unavailable)
     }
 
@@ -370,30 +370,15 @@ impl Store {
         deadline: Instant,
     ) -> Result<Save, Failure> {
         let plan_id = saved.terms.plan_id;
-        let document = mongodb::bson::to_document(&Record {
-            tenant_id: scope.tenant_id,
-            organization_id: scope.organization_id,
-            value: &saved,
-        })
-        .map_err(|_| Failure::Unavailable)?;
         let mut key = scope_key(scope, plan_id);
         key.insert("commandId", command.command_id.to_string());
-        let replay = self
-            .guard
+        self.guard
             .write(
                 (scope, plan_id),
                 deadline,
                 Failure::Unavailable,
-                &(
-                    self,
-                    scope,
-                    plan_id,
-                    command,
-                    saved.terms.revision,
-                    key,
-                    document,
-                ),
-                |(store, scope, plan_id, command, proposed_revision, key, document), session| {
+                &(self, scope, plan_id, command, key, saved),
+                |(store, scope, plan_id, command, key, saved), session| {
                     Box::pin(async move {
                         let latest = store.latest_in(*scope, *plan_id, session).await?;
                         let receipt = store
@@ -403,11 +388,11 @@ impl Store {
                             .session(&mut *session)
                             .await?;
                         match command
-                            .decide(latest.map_or(0, |r| r.terms.revision), receipt)
+                            .decide(latest.as_ref().map_or(0, |r| r.terms.revision), receipt)
                             .map_err(TransactionError::Rule)?
                         {
-                            Decision::Replay(terms) => Ok(Some(terms)),
-                            Decision::Create(revision) if revision == *proposed_revision => {
+                            Decision::Replay(terms) => Ok(Save::Replay(terms)),
+                            Decision::Create(revision) if revision == saved.terms.revision => {
                                 if store
                                     .purchases
                                     .exists(*scope, *plan_id, Some(&mut *session))
@@ -415,24 +400,31 @@ impl Store {
                                 {
                                     return Err(TransactionError::Rule(Failure::Conflict));
                                 }
+                                // Carry only from the predecessor checked under the issuance guard.
+                                let mut saved = saved.clone();
+                                if let Some(previous) = latest {
+                                    saved.preserve_omitted_requests(&previous);
+                                }
+                                let document = mongodb::bson::to_document(&Record {
+                                    tenant_id: scope.tenant_id,
+                                    organization_id: scope.organization_id,
+                                    value: &saved,
+                                })
+                                .map_err(|_| TransactionError::Rule(Failure::Unavailable))?;
                                 store
                                     .revisions
                                     .clone_with_type::<Document>()
-                                    .insert_one(document.clone())
+                                    .insert_one(document)
                                     .session(&mut *session)
                                     .await?;
-                                Ok(None)
+                                Ok(Save::Created(saved.terms.into_response()))
                             }
                             Decision::Create(_) => Err(TransactionError::Rule(Failure::Conflict)),
                         }
                     })
                 },
             )
-            .await?;
-        Ok(match replay {
-            Some(terms) => Save::Replay(terms),
-            None => Save::Created(saved.terms),
-        })
+            .await
     }
 }
 

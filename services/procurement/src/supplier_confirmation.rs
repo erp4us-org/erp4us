@@ -69,7 +69,7 @@ impl Command {
 #[derive(Default, Serialize)]
 pub(super) struct State {
     revision: i32,
-    // The issued snapshot has no requested date.
+    // The v1 response exposes no buyer request, even when issuance has one.
     requested_delivery_date: Option<()>,
     confirmed_delivery_date: Option<String>,
 }
@@ -293,19 +293,7 @@ fn quantity(value: &str) -> Option<String> {
 }
 
 fn delivery_date(value: &str) -> Option<String> {
-    let (year, remainder) = value.split_once('-')?;
-    let (month, day) = remainder.split_once('-')?;
-    if year == "0000"
-        || [(year, 4), (month, 2), (day, 2)]
-            .iter()
-            .any(|(part, width)| part.len() != *width || !part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    // Validate the calendar with the existing date parser; retain only the date, without a timezone.
-    DateTime::parse_rfc3339_str(format!("{value}T00:00:00Z"))
-        .ok()
-        .map(|_| value.to_owned())
+    crate::delivery_date::DeliveryDate::parse(value).map(|date| date.into_string())
 }
 
 #[cfg(test)]

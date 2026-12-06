@@ -1,4 +1,5 @@
 use crate::{
+    delivery_date::DeliveryDate,
     drafts::{Draft, Status},
     material_plan::{BuyRow, canonical_id, required_revision, revision, sku},
 };
@@ -80,7 +81,7 @@ impl<'de> Deserialize<'de> for Cents {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
-pub(super) struct UnitPrice(Cents);
+pub(super) struct UnitPrice(pub(super) Cents);
 
 impl<'de> Deserialize<'de> for UnitPrice {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
@@ -109,6 +110,15 @@ struct Choice {
     #[serde(with = "canonical_id")]
     supplier_id: Uuid,
     unit_price: UnitPrice,
+    #[serde(default, deserialize_with = "present_delivery_date")]
+    requested_delivery_date: Option<DeliveryDate>,
+}
+
+// Omission is a valid legacy command; an explicit value must be a date.
+fn present_delivery_date<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<DeliveryDate>, D::Error> {
+    DeliveryDate::deserialize(input).map(Some)
 }
 
 impl Choice {
@@ -134,23 +144,39 @@ impl Supplier {
     }
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum Currency {
     #[serde(rename = "EUR")]
     Eur,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Line {
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Line {
     #[serde(flatten)]
-    original: BuyRow,
-    supplier: Supplier,
-    unit_price: UnitPrice,
-    line_total: Cents,
+    pub(super) original: BuyRow,
+    pub(super) supplier: Supplier,
+    pub(super) unit_price: UnitPrice,
+    pub(super) line_total: Cents,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct Terms {
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct RequestedDelivery {
+    date: DeliveryDate,
+    terms_revision: i32,
+    #[serde(with = "canonical_id")]
+    actor_id: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct StoredLine {
+    #[serde(flatten)]
+    pub(super) line: Line,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) requested_delivery: Option<RequestedDelivery>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Terms<L = Line> {
     #[serde(with = "canonical_id")]
     pub proposal_id: Uuid,
     #[serde(with = "canonical_id")]
@@ -158,11 +184,23 @@ pub(super) struct Terms {
     status: Status,
     pub revision: i32,
     currency: Currency,
-    lines: Vec<Line>,
+    lines: Vec<L>,
     total: Cents,
 }
 
-impl Terms {
+impl Terms<StoredLine> {
+    pub(super) fn into_response(self) -> Terms {
+        Terms {
+            proposal_id: self.proposal_id,
+            plan_id: self.plan_id,
+            status: self.status,
+            revision: self.revision,
+            currency: self.currency,
+            lines: self.lines.into_iter().map(|stored| stored.line).collect(),
+            total: self.total,
+        }
+    }
+
     pub(super) fn budget_amount(&self) -> (&'static str, u64, String) {
         let currency = match self.currency {
             Currency::Eur => "EUR",
@@ -170,17 +208,8 @@ impl Terms {
         (currency, self.total.as_u64(), self.total.to_string())
     }
 
-    pub(super) fn issuance_lines(
-        &self,
-    ) -> impl ExactSizeIterator<Item = (&BuyRow, &Supplier, Cents, Cents)> {
-        self.lines.iter().map(|line| {
-            (
-                &line.original,
-                &line.supplier,
-                line.unit_price.0,
-                line.line_total,
-            )
-        })
+    pub(super) fn issuance_lines(&self) -> &[StoredLine] {
+        &self.lines
     }
 
     pub(super) fn total(&self) -> Cents {
@@ -188,7 +217,7 @@ impl Terms {
     }
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Saved {
     #[serde(with = "canonical_id")]
@@ -198,7 +227,7 @@ pub(super) struct Saved {
     pub actor_id: Uuid,
     saved_at: DateTime,
     schema_version: i32,
-    pub terms: Terms,
+    pub terms: Terms<StoredLine>,
 }
 
 impl Saved {
@@ -206,6 +235,32 @@ impl Saved {
         self.schema_version == 1
             && self.expected_revision >= 0
             && self.expected_revision.checked_add(1) == Some(self.terms.revision)
+            && self.terms.lines.iter().all(|stored| {
+                stored.requested_delivery.as_ref().is_none_or(|request| {
+                    (1..=self.terms.revision).contains(&request.terms_revision)
+                        && !request.actor_id.is_nil()
+                        && (request.terms_revision != self.terms.revision
+                            || request.actor_id == self.actor_id)
+                })
+            })
+    }
+
+    pub(super) fn preserve_omitted_requests(&mut self, previous: &Self) {
+        let requests: HashMap<_, _> = previous
+            .terms
+            .lines
+            .iter()
+            .filter_map(|stored| {
+                let request = stored.requested_delivery.as_ref()?;
+                Some((stored.line.original.key(), request))
+            })
+            .collect();
+        for stored in &mut self.terms.lines {
+            if stored.requested_delivery.is_none() {
+                stored.requested_delivery =
+                    requests.get(&stored.line.original.key()).copied().cloned();
+            }
+        }
     }
 }
 
@@ -245,12 +300,20 @@ impl Command {
                 && saved.expected_revision == self.expected_revision
                 && saved.terms.lines.len() == self.lines.len()
                 && saved.terms.lines.iter().zip(&self.lines).all(|(old, new)| {
-                    old.original.key() == new.key()
-                        && old.supplier.id == new.supplier_id
-                        && old.unit_price == new.unit_price
+                    // Carried requests came from an earlier command and do not
+                    // turn an omitted field into an explicit value on replay.
+                    let explicit_date = old
+                        .requested_delivery
+                        .as_ref()
+                        .filter(|request| request.terms_revision == saved.terms.revision)
+                        .map(|request| &request.date);
+                    old.line.original.key() == new.key()
+                        && old.line.supplier.id == new.supplier_id
+                        && old.line.unit_price == new.unit_price
+                        && explicit_date == new.requested_delivery_date.as_ref()
                 });
             return if same {
-                Ok(Decision::Replay(saved.terms))
+                Ok(Decision::Replay(saved.terms.into_response()))
             } else {
                 Err(Failure::Conflict)
             };
@@ -315,11 +378,20 @@ impl BoundCommand<'_> {
                 .ok_or(Failure::Unavailable)?;
             let line_total = choice.unit_price.0.checked_mul(pieces)?;
             total = total.checked_add(line_total)?;
-            lines.push(Line {
-                original: row.clone(),
-                supplier: supplier.clone(),
-                unit_price: choice.unit_price,
-                line_total,
+            lines.push(StoredLine {
+                line: Line {
+                    original: row.clone(),
+                    supplier: supplier.clone(),
+                    unit_price: choice.unit_price,
+                    line_total,
+                },
+                requested_delivery: choice.requested_delivery_date.clone().map(|date| {
+                    RequestedDelivery {
+                        date,
+                        terms_revision: revision,
+                        actor_id,
+                    }
+                }),
             });
         }
         Ok(Saved {
@@ -490,7 +562,7 @@ pub(super) mod tests {
         retry["lines"].as_array_mut().unwrap().reverse();
         assert_eq!(
             command(&retry).unwrap().decide(8, Some(save())),
-            Ok(Decision::Replay(save().terms))
+            Ok(Decision::Replay(save().terms.into_response()))
         );
         for (key, change) in [
             ("revision", json!("C")),
@@ -524,5 +596,89 @@ pub(super) mod tests {
             edit["expected_revision"] = invalid;
             assert!(matches!(command(&edit), Err(Failure::Invalid)));
         }
+    }
+
+    #[test]
+    fn optional_date_rejects_null_and_non_calendar_input() {
+        let (_, draft, mut input, _) = fixture();
+        for invalid in [
+            json!(null),
+            json!(20270312),
+            json!("2027-02-29"),
+            json!("2027-3-12"),
+        ] {
+            input["lines"][0]["requested_delivery_date"] = invalid;
+            assert!(matches!(command(&input), Err(Failure::Invalid)));
+        }
+        input["lines"][0]["requested_delivery_date"] = json!("2028-02-29");
+        assert!(command(&input).unwrap().bind(&draft).is_ok());
+    }
+
+    #[test]
+    fn omitted_dates_carry_the_exact_row_and_original_provenance_without_changing_replay_intent() {
+        let (_, draft, legacy, supplier) = fixture();
+        let suppliers = HashMap::from([(supplier.id, supplier)]);
+        let original_buyer = Uuid::new_v4();
+        let later_editor = Uuid::new_v4();
+        let mut dated = legacy.clone();
+        // The other NM-SPINDLE line has no material revision.
+        dated["lines"][0]["requested_delivery_date"] = json!("2028-02-29");
+        let first = command(&dated)
+            .unwrap()
+            .bind(&draft)
+            .unwrap()
+            .snapshot(1, &suppliers, original_buyer)
+            .unwrap();
+        let first_bson = mongodb::bson::to_document(&first).unwrap();
+        assert_eq!(
+            mongodb::bson::from_document::<Saved>(first_bson).unwrap(),
+            first
+        );
+        assert_eq!(
+            command(&legacy).unwrap().decide(2, Some(first.clone())),
+            Err(Failure::Conflict)
+        );
+
+        let mut omitted = legacy;
+        omitted["expected_revision"] = json!(1);
+        omitted["command_id"] = json!(Uuid::new_v4());
+        let retry = command(&omitted).unwrap();
+        let mut carried = retry
+            .bind(&draft)
+            .unwrap()
+            .snapshot(2, &suppliers, later_editor)
+            .unwrap();
+        carried.preserve_omitted_requests(&first);
+        let requests: Vec<_> = carried
+            .terms
+            .lines
+            .iter()
+            .filter_map(|line| {
+                line.requested_delivery
+                    .as_ref()
+                    .map(|request| (line.line.original.key(), request))
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            vec![(
+                ("NM-SPINDLE", Some("B")),
+                &RequestedDelivery {
+                    date: DeliveryDate::parse("2028-02-29").unwrap(),
+                    terms_revision: 1,
+                    actor_id: original_buyer,
+                }
+            )]
+        );
+        assert!(carried.has_valid_revision());
+        assert_eq!(
+            retry.decide(7, Some(carried.clone())),
+            Ok(Decision::Replay(carried.terms.clone().into_response()))
+        );
+        omitted["lines"][0]["requested_delivery_date"] = json!("2028-02-29");
+        assert_eq!(
+            command(&omitted).unwrap().decide(7, Some(carried)),
+            Err(Failure::Conflict)
+        );
     }
 }

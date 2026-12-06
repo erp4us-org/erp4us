@@ -6,13 +6,14 @@ import json
 import os
 from uuid import uuid4
 
-from identity_fixture import EXTERNAL_ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
+from identity_fixture import ACTOR, EXTERNAL_ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
 from procurement_handoff import PROCUREMENT, manage
 from smoke import request, wait_until_ready
 
 
 PRICES = {"NM-ENDPLATE": "30.10", "NM-MOTOR": "149.95", "NM-SPINDLE": "45.20",
           "NM-RAIL": "12.00", "NM-SENSOR": "7.35"}
+REQUESTED_DATE = "2027-03-12"
 
 
 def exercise(proposal):
@@ -36,6 +37,15 @@ def exercise(proposal):
          "supplier_id": supplier["id"], "unit_price": PRICES[row["sku"]]} for row in proposal["lines"]
     ]}
     assert terms(command, bearer=observer)[0] == 403
+    requested = deepcopy(command)
+    requested["lines"][0]["requested_delivery_date"] = REQUESTED_DATE
+    assert terms(requested, bearer=observer)[0] == 403
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        assert terms(requested, scope=scope)[0] == 403
+    for invalid_date in (None, "2027-02-29", "2027-3-12", "2027-03-12T00:00:00Z"):
+        invalid = deepcopy(requested)
+        invalid["lines"][0]["requested_delivery_date"] = invalid_date
+        assert terms(invalid)[0] == 400
     invalid = deepcopy(command)
     invalid["lines"][0]["unit_price"] = "30.100"
     assert terms(invalid)[0] == 400
@@ -80,34 +90,47 @@ def exercise(proposal):
 
         approval_command = exercise_approval(proposal, created)
 
-    stale = {**command, "command_id": str(uuid4())}
+    stale = {**requested, "command_id": str(uuid4())}
     assert terms(stale)[0] == 409
-    changed = deepcopy(command)
-    changed["lines"][0]["unit_price"] = "50.00"
-    assert terms(changed)[0] == 409
-    new = {**changed, "command_id": str(uuid4()), "expected_revision": 1}
+    changed_price = deepcopy(command)
+    changed_price["lines"][0]["unit_price"] = "50.00"
+    assert terms(changed_price)[0] == 409
+    assert terms(requested)[0] == 409  # Omitted on the original command.
+    new = {**requested, "command_id": str(uuid4()), "expected_revision": 1}
     competing = deepcopy(new)
     competing["command_id"] = str(uuid4())
-    competing["lines"][0]["unit_price"] = "51.00"
     with ThreadPoolExecutor(max_workers=2) as pool:
         responses = list(pool.map(terms, (new, competing)))
     assert sorted(reply[0] for reply in responses) == [201, 409]
-    latest = next(reply[2] for reply in responses if reply[0] == 201)
-    assert latest["revision"] == 2
+    winner, dated_terms = next((body, reply[2]) for body, reply in zip((new, competing), responses, strict=True)
+                               if reply[0] == 201)
+    # This date-only edit invalidates approval even though all prices are unchanged.
+    assert dated_terms == {**created, "revision": 2}
+    if approval_command is not None:
+        from procurement_approval import check_superseded
+
+        check_superseded(proposal, dated_terms, approval_command)
+
+    omitted = {**command, "command_id": str(uuid4()), "expected_revision": 2}
+    status, _, latest = terms(omitted)
+    assert status == 201 and latest == {**created, "revision": 3}
     manage("restart", "procurement")
     wait_until_ready(PROCUREMENT)
     assert terms(bearer=observer)[2] == latest
     assert terms(scope=(OTHER_TENANT, EXTERNAL_ORGANIZATION))[0] == 404
-    if approval_command is not None:
-        from procurement_approval import check_superseded
-
-        check_superseded(proposal, latest, approval_command)
+    changed = deepcopy(winner)
+    changed["lines"][0]["requested_delivery_date"] = "2027-03-13"
+    assert terms(changed)[0] == 409
+    assert terms({**winner, "lines": command["lines"]})[0] == 409
+    assert terms({**omitted, "lines": requested["lines"]})[0] == 409
 
     try:
         manage("stop", "master-data")
-        assert terms(command)[2] == created
+        assert terms(command)[::2] == (200, created)
+        assert terms(winner)[::2] == (200, dated_terms)
+        assert terms(omitted)[::2] == (200, latest)
         assert terms()[2] == latest
-        new_intent = {**new, "command_id": str(uuid4()), "expected_revision": 2}
+        new_intent = {**new, "command_id": str(uuid4()), "expected_revision": latest["revision"]}
         assert terms(new_intent)[0] == 503
         assert terms()[2] == latest
     finally:
@@ -124,4 +147,7 @@ def exercise(proposal):
         from procurement_issuance import exercise as exercise_issuance
 
         assert approval_command is not None, "Issuance integration proof requires the budget-stage fixture"
-        exercise_issuance(proposal, created, command)
+        target = requested["lines"][0]
+        exercise_issuance(proposal, created, command, (target["sku"], target["revision"]), {
+            "date": REQUESTED_DATE, "terms_revision": dated_terms["revision"], "actor_id": ACTOR,
+        })

@@ -3,6 +3,7 @@ mod approval_store;
 mod budget_approvals;
 mod budget_policy;
 mod consumer;
+mod delivery_date;
 mod drafts;
 mod manual_drafts;
 mod master_data;

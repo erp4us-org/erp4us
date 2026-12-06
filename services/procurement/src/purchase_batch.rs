@@ -6,7 +6,7 @@ use crate::{
     budget_policy::Policy,
     drafts::Draft,
     material_plan::{BuyRow, canonical_id, revision, sku},
-    terms::{Cents, Currency, MAX_LINES, Saved, Supplier},
+    terms::{Cents, Currency, MAX_LINES, RequestedDelivery, Saved, StoredLine, Supplier},
 };
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
@@ -119,12 +119,14 @@ struct Line {
     row: BuyRow,
     unit_price: Cents,
     line_total: Cents,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_delivery: Option<RequestedDelivery>,
 }
 
 struct Group<'a> {
     supplier: &'a Supplier,
     total: Cents,
-    lines: Vec<(&'a BuyRow, Cents, Cents)>,
+    lines: Vec<&'a StoredLine>,
 }
 
 /// A new attempt bound to the latest terms and configured policy. Checking
@@ -296,12 +298,13 @@ impl Batch {
             let lines = group
                 .lines
                 .into_iter()
-                .map(|(row, unit_price, line_total)| {
+                .map(|stored| {
                     Ok(Line {
                         line_id: fresh_id()?,
-                        row: row.clone(),
-                        unit_price,
-                        line_total,
+                        row: stored.line.original.clone(),
+                        unit_price: stored.line.unit_price.0,
+                        line_total: stored.line.line_total,
+                        requested_delivery: stored.requested_delivery.clone(),
                     })
                 })
                 .collect::<Result<_, _>>()?;
@@ -454,7 +457,9 @@ impl Batch {
                 let mut lines: Vec<_> = order.lines.iter().collect();
                 lines.sort_unstable_by_key(|line| line.row.key());
                 lines.iter().zip(group.lines).all(|(line, expected)| {
-                    (&line.row, line.unit_price, line.line_total) == expected
+                    line.row == expected.line.original
+                        && line.unit_price == expected.line.unit_price.0
+                        && line.line_total == expected.line.line_total
                 })
             })
         {
@@ -534,34 +539,41 @@ fn approved_groups<'a>(
         return Err(Failure::InvalidSnapshot);
     }
     // The saved snapshot is normally sorted. Canonicalize independently of storage order.
-    let mut lines: Vec<_> = lines.collect();
-    lines.sort_unstable_by_key(|(row, ..)| row.key());
-    if !lines.iter().all(|(row, ..)| {
-        let (item, rev) = row.key();
+    let mut lines: Vec<_> = lines.iter().collect();
+    lines.sort_unstable_by_key(|stored| stored.line.original.key());
+    if !lines.iter().all(|stored| {
+        let (item, rev) = stored.line.original.key();
         sku(item) && rev.is_none_or(revision)
     }) {
         return Err(Failure::InvalidLineKey);
     }
     if lines
         .windows(2)
-        .any(|pair| pair[0].0.key() == pair[1].0.key())
+        .any(|pair| pair[0].line.original.key() == pair[1].line.original.key())
     {
         return Err(Failure::DuplicateLineKey);
     }
     if let Some(rows) = expected_rows {
         let mut planned: Vec<_> = rows.iter().collect();
         planned.sort_unstable_by_key(|row| row.key());
-        if !lines.iter().map(|(row, ..)| *row).eq(planned) {
+        if !lines.iter().map(|stored| &stored.line.original).eq(planned) {
             return Err(Failure::InvalidSnapshot);
         }
     }
     let mut groups = BTreeMap::new();
-    for (row, supplier, unit_price, line_total) in lines {
-        let pieces = row.whole_pieces().ok_or(Failure::InvalidSnapshot)?;
-        if unit_price
+    for stored in lines {
+        let line = &stored.line;
+        let supplier = &line.supplier;
+        let pieces = line
+            .original
+            .whole_pieces()
+            .ok_or(Failure::InvalidSnapshot)?;
+        if line
+            .unit_price
+            .0
             .checked_mul(pieces)
             .map_err(|_| Failure::Overflow)?
-            != line_total
+            != line.line_total
         {
             return Err(Failure::InconsistentTotal);
         }
@@ -578,9 +590,9 @@ fn approved_groups<'a>(
         }
         group.total = group
             .total
-            .checked_add(line_total)
+            .checked_add(line.line_total)
             .map_err(|_| Failure::Overflow)?;
-        group.lines.push((row, unit_price, line_total));
+        group.lines.push(stored);
     }
     let total = groups.values().try_fold(Cents::ZERO, |total, group| {
         total
@@ -713,6 +725,43 @@ pub(super) mod tests {
 
     fn ids() -> impl Iterator<Item = Uuid> {
         (100..).map(Uuid::from_u128)
+    }
+
+    #[test]
+    fn issuance_round_trips_the_request_only_on_its_line_across_supplier_groups() {
+        let (draft, saved, _) = fixture(true);
+        let mut stored = serde_json::to_value(&saved).unwrap();
+        let request = json!({
+            "date": "2027-03-12",
+            "terms_revision": 1,
+            "actor_id": saved.actor_id,
+        });
+        stored["terms"]["lines"][0]["requested_delivery"] = request.clone();
+        let dated: Saved = serde_json::from_value(stored).unwrap();
+        let issued = Batch::form(&draft, &dated, ORIGIN, APPROVED, Uuid::new_v4).unwrap();
+        let bson = mongodb::bson::to_document(&issued).unwrap();
+        let restarted: Batch = mongodb::bson::from_document(bson).unwrap();
+        assert_eq!(restarted, issued);
+        let target = draft.plan.buy_rows[0].key();
+        for line in restarted.orders.iter().flat_map(|order| &order.lines) {
+            let actual = serde_json::to_value(&line.requested_delivery).unwrap();
+            let expected = if line.row.key() == target {
+                &request
+            } else {
+                &Value::Null
+            };
+            assert_eq!(&actual, expected);
+        }
+        let original = Batch::form(&draft, &saved, ORIGIN, APPROVED, Uuid::new_v4).unwrap();
+        let legacy: Batch =
+            mongodb::bson::from_document(mongodb::bson::to_document(&original).unwrap()).unwrap();
+        assert!(
+            legacy
+                .orders
+                .iter()
+                .flat_map(|order| &order.lines)
+                .all(|line| line.requested_delivery.is_none())
+        );
     }
 
     #[test]

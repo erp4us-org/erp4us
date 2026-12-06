@@ -5,12 +5,12 @@ from decimal import Decimal
 import json
 from uuid import UUID, uuid4
 
-from identity_fixture import EXTERNAL_ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
-from procurement_handoff import PROCUREMENT, manage
+from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
+from procurement_handoff import COMPOSE, PROCUREMENT, manage
 from procurement_supplier_confirmation import apply_dates
 from procurement_supplier_confirmation import exercise as exercise_supplier_confirmation
 from sales_inventory import INVENTORY
-from smoke import request, wait_until_ready
+from smoke import mongo_eval, request, wait_until_ready
 
 
 def command_for(approval):
@@ -35,7 +35,7 @@ def check_unissued(base, approval):
         assert purchase(base, bearer=issuer)[0] == 404
 
 
-def exercise(proposal, original_terms, original_command):
+def exercise(proposal, original_terms, original_command, requested_key, requested_delivery):
     base = f"/v1/procurement/proposals/by-plan/{proposal['plan_id']}"
     inventory = f"/v1/inventory/reservations/{proposal['order_id']}/{proposal['line_id']}"
     plan_status, _, plan_before = request(inventory + "/material-plan", origin=INVENTORY)
@@ -97,8 +97,25 @@ def exercise(proposal, original_terms, original_command):
     assert not by_item and len(ids) == 2 + len(order["lines"])
     assert all(str(UUID(value)) == value and UUID(value).int for value in ids)
     assert sum(Decimal(line["line_total"]) for line in order["lines"]) == Decimal(batch["total"])
+    assert all("requested_delivery" not in line for line in order["lines"])
+
+    def stored_issuance():
+        scope = {"tenantId": TENANT, "organizationId": ORGANIZATION, "planId": proposal["plan_id"]}
+        return mongo_eval(COMPOSE, "print(JSON.stringify(db.getSiblingDB('procurement')."
+                          f"issued_purchase_batches.findOne({json.dumps({'_id': scope})})))")
+
+    def requests(lines):
+        return {(line["sku"], line["revision"]): line["requested_delivery"]
+                for line in lines if "requested_delivery" in line}
+
+    snapshot = stored_issuance()
+    assert requests(snapshot["batch"]["orders"][0]["lines"]) == {requested_key: requested_delivery}
+    assert requests(snapshot["approvedTerms"]["terms"]["lines"]) == {requested_key: requested_delivery}
+    assert snapshot["batch"]["origin"]["intent"]["terms_revision"] == terms["revision"]
+    assert terms["revision"] > requested_delivery["terms_revision"]
     exercise_supplier_confirmation(call, base, batch)
-    verify_confirmation = apply_dates(call, base, batch)
+    verify_confirmation = apply_dates(call, base, batch, requested_key)
+    assert stored_issuance() == snapshot
 
     assert purchase(base, {**issue, "command_id": str(uuid4())}, bearer=issuer)[0] == 409
     # A distinct actor cannot use the original idempotency receipt.
@@ -120,6 +137,7 @@ def exercise(proposal, original_terms, original_command):
     assert purchase(base)[2] == batch
     status, _, replay = purchase(base, issue, bearer=issuer)
     assert status == 200 and replay == batch
+    assert stored_issuance() == snapshot
     assert request(inventory, origin=INVENTORY)[2] == reservation_before
     assert request(inventory + "/material-plan", origin=INVENTORY)[2] == plan_before
     print("Explicit issuance: one exact local order, stable concurrent replay and restart, frozen terms, no stock effect")
