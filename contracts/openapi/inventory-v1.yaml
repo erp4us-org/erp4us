@@ -1,11 +1,53 @@
 openapi: 3.1.0
 info:
-  title: erp4us Inventory reservations
+  title: erp4us Inventory
   version: 1.0.0
-  description: Read the Inventory-owned outcome of a confirmed Sales line. An outstanding quantity is not a purchase commitment or authorization to ship.
+  description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
 paths:
+  /v1/inventory/warehouses/{warehouse_id}/stock-threshold:
+    get:
+      operationId: getStockBelowThreshold
+      x-contract-status: proposed
+      description: >
+        Requires inventory.stock-threshold.read in the verified tenant and organization, and the
+        exact Inventory-configured warehouse in that scope. Only whole pieces (EA) are supported.
+        Returns persisted catalog SKU/revision balances with available strictly below the threshold,
+        ordered numerically by available pieces, then bytewise by SKU, then revision (null first).
+        A zero balance is evidence; absent catalog balances are outside the answer and never count
+        as zero. A successful empty list means no matching rows among the persisted balances.
+        Fixture article IDs and other warehouses or units are outside this read. No Master Data
+        lookup, expected receipts, warehouse aggregation, or writes are performed.
+        The complete candidate set is capped at 256 balances; no partial answer is returned.
+        Evidence comes from a primary, majority-committed snapshot at most 30 seconds old.
+      parameters:
+        - $ref: '#/components/parameters/ReceiptTenant'
+        - $ref: '#/components/parameters/ReceiptOrganization'
+        - { in: path, name: warehouse_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: unit, required: true, schema: { type: string, const: EA } }
+        - in: query
+          name: threshold
+          required: true
+          description: Exclusive threshold from 1 through 1,000,000 pieces as a canonical integer string.
+          schema: { $ref: '#/components/schemas/ExecutionPieces' }
+      responses:
+        '200':
+          description: Verified threshold answer, possibly with no matching rows
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StockThresholdAnswer' }
+              examples:
+                belowTen:
+                  externalValue: ../examples/inventory/stock-threshold-v1.json
+        '400': { description: 'Invalid scope, warehouse ID, unit or threshold' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant or warehouse outside the configured scope }
+        '404': { description: No persisted catalog balance evidence for the selected warehouse and unit }
+        '422': { description: Candidate set exceeds the supported bound }
+        '503': { description: 'Inventory evidence is stale, inconsistent or unavailable' }
   /v1/inventory/reservations/{order_id}/{line_id}:
     get:
       operationId: getOrderLineReservation
@@ -507,6 +549,47 @@ components:
               event_id: { type: string, format: uuid }
               state: { enum: [pending, published] }
   schemas:
+    StockThresholdAnswer:
+      type: object
+      required: [warehouse_id, unit, threshold, observed_at, rows]
+      properties:
+        warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+        unit: { type: string, const: EA }
+        threshold: { $ref: '#/components/schemas/ExecutionPieces' }
+        observed_at:
+          type: string
+          format: date-time
+          description: Snapshot time in UTC, to second precision.
+        rows:
+          type: array
+          maxItems: 256
+          items: { $ref: '#/components/schemas/StockThresholdRow' }
+    StockThresholdRow:
+      type: object
+      required: [sku, revision, available]
+      dependentRequired:
+        physical: [held]
+        held: [physical]
+      properties:
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision:
+          description: Exact material revision, or null for a material tracked without a revision.
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/ExecutionRevision' }
+        available:
+          description: Free pieces recorded by Inventory after allocations; expected supply is excluded.
+          $ref: '#/components/schemas/StockBalancePieces'
+        physical:
+          description: Recorded physical pieces. Omitted on legacy balances without on-hand evidence.
+          $ref: '#/components/schemas/StockBalancePieces'
+        held:
+          description: Total physical pieces minus available pieces from the same balance. Omitted without physical evidence.
+          $ref: '#/components/schemas/StockBalancePieces'
+    StockBalancePieces:
+      type: string
+      pattern: '^(?:0|[1-9][0-9]{0,9})(?![\s\S])'
+      description: Exact nonnegative integer pieces, at most 2,147,483,647.
     FrozenMaterialShortages:
       type: object
       required: [basis, plan_id, order_id, line_id, sku, product_revision, created_at, source_event_id, material_plan_path, unit, current_allocation, expected_open_purchase_supply, shortages]

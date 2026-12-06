@@ -1,4 +1,4 @@
-use crate::{line_key, material_plan, preview};
+use crate::{line_key, material_plan, preview, stock_threshold};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub(super) struct Inventory {
     pub db: Database,
     pub auth: Auth,
+    pub stock_warehouse: Option<preview::Warehouse>,
 }
 
 pub(super) fn authorize(
@@ -159,6 +160,7 @@ pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<(
             "/v1/inventory/reservations/{order_id}/{line_id}",
             get(lookup),
         )
+        .route(stock_threshold::PATH, get(stock_threshold::get))
         .route(
             "/v1/inventory/reservations/{order_id}/{line_id}/material-plan",
             get(material_plan::get).post(material_plan::create),
@@ -186,7 +188,11 @@ pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<(
                 response
             },
         ))
-        .with_state(Inventory { db, auth });
+        .with_state(Inventory {
+            db,
+            auth,
+            stock_warehouse: execution.or_else(|| preview::Warehouse::load().ok()),
+        });
     #[cfg(any(
         feature = "preview-receiving-proof",
         feature = "preview-execution-proof"

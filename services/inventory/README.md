@@ -22,3 +22,36 @@ The example starts an isolated, disposable MongoDB replica set, provisions an In
 **Material plan.** The scoped [planning API](../../contracts/openapi/inventory-v1.yaml) resolves the pinned Manufacturing tree and nets it against the warehouse in the recorded reservation. The explicit seed also records component opening stock, with positive changes recorded as opening movements. The plan, verified structure snapshot and component allocations are recorded in one local transaction. Available subassemblies suppress the corresponding child needs; overlapping branches share the remaining stock. The plan supports at most 256 component nodes up to 16 assembly levels and positive whole pieces with an aggregate ceiling of 1,000,000 per row. Partial and fully covered results are both valid. A missing configured component is an error, not a zero-stock assumption. Releasing a stored plan and replanning are not implemented; the trusted cancellation fixture rejects a line with an active material plan rather than orphaning its holds.
 
 **Procurement handoff.** An explicitly authorized command captures positive leaf shortages in one [versioned event](../../contracts/schemas/nats-inventory-material-plan-netted-v1.json) on the stored plan. The separate NATS relay marks it published only after a broker acknowledgement. Procurement alone records its proposal. There is no supplier selection, purchase approval or order issuance in this handoff.
+
+## Proposed stock-threshold answer
+
+A stock reader can ask which items have fewer than ten pieces available:
+`GET /v1/inventory/warehouses/{warehouse_id}/stock-threshold?unit=EA&threshold=10`.
+The [owner contract](../../contracts/openapi/inventory-v1.yaml) and
+[synthetic answer](../../contracts/examples/inventory/stock-threshold-v1.json)
+describe the exact SKU/revision and interpreted warehouse, unit and threshold.
+The result covers only Inventory's persisted catalog balances for those
+selectors. A service-only organization without a configured warehouse
+has no authorized answer; an authorized warehouse without catalog balance
+evidence returns `404`. An eligible zero is a result, and `200` with empty
+`rows` means existing balances were checked and none matched.
+
+`available` is the recorded free stock after allocations. `physical` is the
+recorded `onHand`, and `held` is its difference from `available` in the same
+balance, across reservation types. The latter two fields are omitted together
+on legacy balances without `onHand`. No receipt forecasts or historical plan
+quantities enter the answer. Names may be resolved separately by a caller
+with Master Data read permission. A stale snapshot, bad balance or storage
+failure returns `503`; a scope with more than 256 candidates returns `422`.
+
+**Operator opt-in.** Set `INVENTORY_TENANT_ID`, `INVENTORY_ORGANIZATION_ID`
+and `INVENTORY_WAREHOUSE_ID` on the owner API for exactly one warehouse. Run
+`inventory provision-stock-threshold` once using the Inventory datastore
+configuration and an account authorized to create its scoped partial index.
+The command is idempotent and can index existing balances without rewriting
+them. Keep the index when restoring the owner datastore, or provision it
+again before enabling the answer. Grant `inventory.stock-threshold.read`
+only to approved principals in the configured scope; existing reservation
+and material-plan grants do not imply this permission. Revoke the grant to
+disable access; the additive index can be left in place during rollback.
+The request is read-only and sends `Cache-Control: no-store`.
