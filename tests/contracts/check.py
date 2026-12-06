@@ -677,6 +677,17 @@ lifecycle = {
     "lifecycle_status": "unavailable", "balance_status": "unavailable", "outstanding_pieces": None,
 }
 lifecycle_wire.validate(lifecycle)
+attestation = {
+    "state": "closed", "revision": 1, "source": "synthetic_procurement_fixture",
+    "source_id": str(uuid4()), "recorded_at": "2026-12-02T10:00:00Z",
+    "valid_until": "2026-12-02T10:01:00Z",
+}
+for state in ("closed", "cancelled"):
+    lifecycle_wire.validate({**lifecycle, "lifecycle_attestation": {**attestation, "state": state}})
+for invalid in ({"state": "open"}, {"revision": 2}, {"source": "inventory"}, {"source_id": ""},
+                {"cancelled_pieces": "4"}):
+    assert not lifecycle_wire.is_valid({**lifecycle, "lifecycle_attestation": {**attestation, **invalid}})
+assert not lifecycle_wire.is_valid({**lifecycle, "lifecycle_attestation": attestation, "outstanding_pieces": "0"})
 for status in ("issued", "open", "closed", "cancelled"):
     assert not lifecycle_wire.is_valid({**lifecycle, "lifecycle_status": status})
 for quantity in ("0", "4", 4):

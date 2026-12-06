@@ -225,11 +225,20 @@ as consistency checks. Neither owner reads the other's database.
    order and line IDs to the immutable batch. The response includes the Sales
    line and pinned material from issuance, with `lifecycle_status: unavailable`
    and `outstanding_pieces: null`. `issuance_observed_at` timestamps that
-   read of issuance only; no lifecycle revision, receipt completeness or
-   combined freshness is attested. Even a complete Inventory checkpoint of
-   8 committed pieces against a 12-piece issuance does not supply that evidence.
-   Disabling the proof removes the route; neither enabling nor disabling it
-   changes grants or persisted data.
+   read of issuance only. [#267](https://github.com/erp4us-org/erp4us/issues/267)
+   adds an optional synthetic closure or cancellation attestation bound to that
+   exact tenant, organization, plan, batch, purchase order and line. The
+   disposable MongoDB test is the only writer: it stores one immutable fact
+   with revision 1, source ID and a validity window. An identical replay
+   preserves the first fact; changed content conflicts. A missing, expired
+   or not-yet-valid fact is omitted; unreadable or invalid proof data yields
+   `503`. No fixtures are loaded at startup and no migration or grants are
+   required. Disabling the proof removes the route.
+
+   This revision and window apply only to the fixture. Even with an attestation,
+   both operational lifecycle and balance remain unavailable. An Inventory
+   checkpoint of 8 committed pieces against 12 issued cannot establish a
+   current balance without compatible owner revisions and freshness.
 3. **Procurement remaining-quantity read.** Once both prerequisites are
    verified at a compatible evidence point, Procurement can reconcile the
    immutable issuance, accepted receipts and lifecycle evidence. Keep the
