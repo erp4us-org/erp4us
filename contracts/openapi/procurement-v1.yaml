@@ -322,8 +322,8 @@ paths:
         Within the issued batch for this plan, matches an exact supplier code from
         the issuance snapshot, purchase order UUID and purchase line UUID. The
         text does not authenticate the supplier. Exposes issued quantity for
-        comparison, with no inferred requested or prior confirmed date (the
-        issued batch has neither). Read the separate supplier-confirmation
+        comparison, without exposing the original requested or prior confirmed
+        date in v1. Read the separate supplier-confirmation
         resource for the current confirmed date and its revision. Even a complete match is non-binding: this
         review saves nothing, generates no command and calls no other service.
         Identical input against the same issued batch has the same result.

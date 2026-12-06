@@ -1,6 +1,7 @@
 use crate::{
     Scope, approval_store, budget_approvals, budget_policy, drafts,
     purchase_batch::{Batch, Intent, Issuance, IssueFailure, ReceiptSource},
+    supplier_confirmation::Target,
     terms,
     terms_store::{self, DB_TIMEOUT, TransactionError, majority_collection, scoped_plan},
 };
@@ -35,7 +36,7 @@ pub(super) enum Saved {
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Record {
+pub(super) struct Record {
     schema_version: i32,
     batch: Batch,
     approved_terms: terms::Saved,
@@ -47,6 +48,25 @@ fn key(scope: Scope, plan_id: Uuid) -> Document {
 }
 
 impl Record {
+    pub(super) fn batch(&self) -> &Batch {
+        &self.batch
+    }
+
+    pub(super) fn requested_delivery(
+        &self,
+        scope: Scope,
+        target: Target,
+    ) -> Result<Option<terms::RequestedDelivery>, IssueFailure> {
+        self.check_plan(target.plan_id)?;
+        self.batch.verified_requested_delivery(
+            scope,
+            &self.approved_terms,
+            &self.approval_decisions,
+            target.purchase_order_id,
+            target.purchase_line_id,
+        )
+    }
+
     fn check_plan(&self, plan_id: Uuid) -> Result<(), IssueFailure> {
         if self.schema_version != 1 || self.batch.plan_id() != plan_id {
             return Err(IssueFailure::Unavailable);
@@ -103,6 +123,16 @@ impl Store {
 
     pub(super) async fn get(&self, scope: Scope, plan_id: Uuid) -> Result<Batch, IssueFailure> {
         self.find(scope, plan_id).await?.checked_batch(plan_id)
+    }
+
+    pub(super) async fn issued_record(
+        &self,
+        scope: Scope,
+        plan_id: Uuid,
+    ) -> Result<Record, IssueFailure> {
+        let record = self.find(scope, plan_id).await?;
+        record.check_plan(plan_id)?;
+        Ok(record)
     }
 
     pub(super) async fn receipt_source(

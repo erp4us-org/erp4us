@@ -3,7 +3,7 @@ info:
   title: erp4us Procurement supplier confirmation review API
   version: 2.0.0
 security:
-  - bearerAuth: []
+  - AccessToken: []
 paths:
   /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview:
     parameters:
@@ -20,6 +20,9 @@ paths:
         revision and date, and the original request verified against the approved
         issuance evidence. The proposed date is review.extracted.proposed_delivery_date;
         it is not saved. A missing, invalid or ambiguous proposal date stays unknown.
+        Dates contain no time or timezone. Consumers may subtract the requested date
+        from the proposed date as calendar days when both are known for this line:
+        2027-03-17 minus 2027-03-12 is five calendar days later.
         This preview saves nothing, generates no command and calls no other service.
       requestBody:
         required: true
@@ -68,7 +71,7 @@ paths:
         '503': { description: Operation capacity exhausted or stored evidence invalid or unavailable }
 components:
   securitySchemes:
-    bearerAuth: { type: http, scheme: bearer }
+    AccessToken: { $ref: './procurement-v1.yaml#/components/securitySchemes/AccessToken' }
   schemas:
     SupplierConfirmationState:
       type: object

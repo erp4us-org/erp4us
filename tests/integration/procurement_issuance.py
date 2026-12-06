@@ -99,10 +99,12 @@ def exercise(proposal, original_terms, original_command, requested_key, requeste
     assert sum(Decimal(line["line_total"]) for line in order["lines"]) == Decimal(batch["total"])
     assert all("requested_delivery" not in line for line in order["lines"])
 
+    scope = {"tenantId": TENANT, "organizationId": ORGANIZATION, "planId": proposal["plan_id"]}
+    selector = json.dumps({"_id": scope})
+    collection = "db.getSiblingDB('procurement').issued_purchase_batches"
+
     def stored_issuance():
-        scope = {"tenantId": TENANT, "organizationId": ORGANIZATION, "planId": proposal["plan_id"]}
-        return mongo_eval(COMPOSE, "print(JSON.stringify(db.getSiblingDB('procurement')."
-                          f"issued_purchase_batches.findOne({json.dumps({'_id': scope})})))")
+        return mongo_eval(COMPOSE, f"print(JSON.stringify({collection}.findOne({selector})))")
 
     def requests(lines):
         return {(line["sku"], line["revision"]): line["requested_delivery"]
@@ -113,8 +115,29 @@ def exercise(proposal, original_terms, original_command, requested_key, requeste
     assert requests(snapshot["approvedTerms"]["terms"]["lines"]) == {requested_key: requested_delivery}
     assert snapshot["batch"]["origin"]["intent"]["terms_revision"] == terms["revision"]
     assert terms["revision"] > requested_delivery["terms_revision"]
+    # Corrupt only the synthetic issued snapshot, leaving the approved evidence intact.
+    index, target = next((index, line) for index, line in enumerate(order["lines"])
+                         if (line["sku"], line["revision"]) == requested_key)
+    date_field = f"batch.orders.0.lines.{index}.requested_delivery.date"
+    v2_orders = base.replace("/v1/", "/v2/", 1) + "/purchase-orders"
+    v2_line = v2_orders + f"/{order['purchase_order_id']}/lines/{target['purchase_line_id']}/supplier-confirmation"
+    excerpt = (f"Supplier: {order['supplier']['code']}\n"
+               f"Purchase order: {order['purchase_order_id']}\nLine: {target['purchase_line_id']}\n"
+               f"Quantity: {target['pieces']} EA\nDelivery date: 2027-03-17")
+
+    def set_issued_date(value):
+        update = json.dumps({"$set": {date_field: value}})
+        assert mongo_eval(COMPOSE, f"print({collection}.updateOne({selector}, {update}).matchedCount)") == 1
+
+    try:
+        set_issued_date("2027-03-13")
+        assert call(v2_line)[0] == 503
+        assert call(v2_orders + "/confirmation-preview", {"text": excerpt})[0] == 503
+    finally:
+        set_issued_date(requested_delivery["date"])
+
     exercise_supplier_confirmation(call, base, batch)
-    verify_confirmation = apply_dates(call, base, batch, requested_key)
+    verify_confirmation = apply_dates(call, base, batch, requested_key, requested_delivery)
     assert stored_issuance() == snapshot
 
     assert purchase(base, {**issue, "command_id": str(uuid4())}, bearer=issuer)[0] == 409
