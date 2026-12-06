@@ -1,0 +1,27 @@
+{
+  "protocolVersion": "1.0-draft",
+  "service": "example.article-observer",
+  "version": "0.1.0",
+  "publisher": "Unverified SDK example",
+  "license": "Apache-2.0",
+  "platformCompatibility": ["1.0-draft"],
+  "dependencies": {},
+  "capabilities": [],
+  "openapi": "health.openapi.json",
+  "entities": [],
+  "health": {"live": "/health/live", "ready": "/health/ready"},
+  "messaging": [
+    {
+      "direction": "consume",
+      "layer": "business",
+      "subject": "v1.business.{tenantId}.master-data.event.article.registered.v1",
+      "protocolSupport": "=1.0.0",
+      "schemaSupport": "=1.0.0",
+      "contract": "../../schemas/nats-article-registered-v1.json",
+      "transport": "jetstream",
+      "delivery": "at-least-once",
+      "idempotency": "In-memory FIFO of 128 scoped message IDs; messages can be observed again after eviction or restart.",
+      "permission": "Requires separate operator approval for one tenant and organization, the assigned durable's INFO, pull and ACK subjects, and the dedicated reply inbox."
+    }
+  ]
+}

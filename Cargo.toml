@@ -6,6 +6,7 @@ members = [
     "services/article-delivery",
     "services/inventory",
     "services/procurement",
+    "services/registry",
     "services/manufacturing",
     "services/diagnostics",
     "services/sales",

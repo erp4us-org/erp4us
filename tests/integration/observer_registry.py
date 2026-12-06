@@ -1,0 +1,259 @@
+"""Exercise the local registry binary with a synthetic issuer and exact SDK bundle."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from copy import deepcopy
+from hashlib import sha256
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import selectors
+import signal
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+from uuid import uuid4
+
+import identity_fixture as identity
+
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "observer-bundle"
+TARGET = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+INDEX = "examples/article-observer/bundle-v1.json"
+MANIFEST = "examples/article-observer/manifest.json"
+DIGEST = "2a1d0ad7b8ab85dd26e00d6f8123eedf2fedf7f39501bc9f2298a64be491e65f"
+PUBLISHER = "synthetic:sdk-publisher"
+URL = "/v1/registry/observer"
+MANAGE = "registry.observer.manage"
+DISCOVER = "registry.observer.discover"
+
+
+def setup(directory):
+    identity.DIRECTORY = directory / "identity"
+    identity.KEY = identity.DIRECTORY / "issuer-test.key"
+    identity.AUDIENCE = "erp4us-observer-registry-test"
+    identity.initialize()
+    policy_path = identity.DIRECTORY / "identity-policy.json"
+    policy = json.loads(policy_path.read_bytes())
+
+    def grant(tenant, organization, *permissions):
+        return {"tenant_id": tenant, "organization_id": organization, "permissions": permissions}
+
+    # Give the operator verified grants in other scopes to exercise the separate
+    # registry approval boundary. Also give another actor the management grant.
+    policy["principals"]["synthetic-writer"]["grants"] = [
+        grant(tenant, org, MANAGE, DISCOVER)
+        for tenant, org in (
+            (identity.TENANT, identity.ORGANIZATION),
+            (identity.OTHER_TENANT, identity.ORGANIZATION),
+            (identity.TENANT, identity.OTHER_ORGANIZATION),
+        )
+    ]
+    policy["principals"]["synthetic-reader"]["grants"] = [
+        grant(identity.TENANT, identity.ORGANIZATION, DISCOVER)
+    ]
+    policy["principals"]["synthetic-editor"]["grants"] = [
+        grant(identity.TENANT, identity.ORGANIZATION, MANAGE)
+    ]
+    policy_path.write_text(json.dumps(policy))
+    approval = directory / "approval.json"
+    approval.write_text(json.dumps({
+        "publisherId": PUBLISHER,
+        "bundleSha256": DIGEST,
+        "tenantId": identity.TENANT,
+        "organizationId": identity.ORGANIZATION,
+        "operatorActorId": identity.ACTOR,
+    }))
+    return {
+        **os.environ,
+        "ERP4US_IDENTITY_POLICY": str(policy_path),
+        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "ERP4US_OBSERVER_APPROVAL": str(approval),
+        "ERP4US_REGISTRY_PORT": "0",
+    }
+
+
+@contextmanager
+def registry(env):
+    with subprocess.Popen(
+        [TARGET / "debug" / "registry"], stdout=subprocess.PIPE, text=True, env=env,
+    ) as process:
+        audit = []
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=10), "Registry did not start"
+            startup = json.loads(process.stdout.readline())
+            yield startup["fields"]["port"], audit
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            try:
+                output, _ = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            for line in output.splitlines():
+                fields = json.loads(line)["fields"]
+                if fields.get("event") == "observer_discovery_transition":
+                    audit.append(fields)
+
+
+def call(port, status, path=URL, *, body=None, subject="synthetic-writer",
+         tenant=identity.TENANT, organization=identity.ORGANIZATION, claims=None, method=None):
+    headers = {"x-erp4us-tenant": tenant, "x-erp4us-organization": organization}
+    if subject:
+        headers["Authorization"] = "Bearer " + identity.token(subject=subject, **(claims or {}))
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    connection = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request(method or ("GET" if body is None else "POST"), path,
+                           None if body is None else json.dumps(body), headers)
+        response = connection.getresponse()
+        data = response.read()
+        assert response.status in status, (path, response.status, status)
+        assert response.getheader("Cache-Control") == "no-store"
+        if response.status >= 400:
+            assert data == b"", "Error returned request or implementation details"
+        if response.status == 401:
+            assert response.getheader("WWW-Authenticate") == "Bearer"
+        return response.status, json.loads(data) if data else None
+    finally:
+        connection.close()
+
+
+def submission():
+    raw_index = (FIXTURE / INDEX).read_bytes()
+    assert sha256(raw_index).hexdigest() == DIGEST
+    return {
+        "publisherId": PUBLISHER,
+        "bundleSha256": DIGEST,
+        "bundleIndex": raw_index.decode(),
+        "files": [
+            {"path": path, "contents": (FIXTURE / path).read_bytes().decode()}
+            for path in json.loads(raw_index)["files"]
+        ],
+    }
+
+
+def reject_invalid_approval(env):
+    variables = dict(env)
+    variables.pop("ERP4US_OBSERVER_APPROVAL")
+    missing = subprocess.run(
+        [TARGET / "debug" / "registry"], env=variables, capture_output=True, timeout=10,
+    )
+    assert missing.returncode != 0 and not missing.stdout
+    approval_file = Path(env["ERP4US_OBSERVER_APPROVAL"])
+    unsupported = approval_file.with_name("unsupported.json")
+    approval = json.loads(approval_file.read_bytes())
+    unsupported.write_text(json.dumps({**approval, "bundleSha256": "0" * 64}))
+    invalid = subprocess.run(
+        [TARGET / "debug" / "registry"],
+        env={**env, "ERP4US_OBSERVER_APPROVAL": str(unsupported)},
+        capture_output=True, timeout=10,
+    )
+    assert invalid.returncode != 0 and not invalid.stdout
+
+
+def invalid_submissions(port, body, path):
+    call(port, (401,), path, body=body, subject=None)
+    call(port, (401,), path, body=body, claims={"exp": int(time.time()) - 1})
+    call(port, (401,), path, body=body, claims={"aud": "wrong-audience"})
+    call(port, (403,), path, body=body, subject="synthetic-reader")
+    call(port, (403,), path, body=body, subject="synthetic-editor")
+    call(port, (403,), path, body=body, tenant=identity.OTHER_TENANT)
+    call(port, (403,), path, body=body, organization=identity.OTHER_ORGANIZATION)
+    call(port, (403,), path, body={**body, "publisherId": "Unverified SDK example"})
+    call(port, (422,), path, body={**body, "bundleSha256": "0" * 64})
+    call(port, (422,), path, body={**body, "files": body["files"][1:]})
+    call(port, (422,), path, body={**body, "files": body["files"][:-1] + body["files"][:1]})
+    call(port, (413,), path, body={**body, "bundleIndex": " " * 65536})
+
+    for original, replacement in (
+        ("health.openapi.json", "https://invalid.example/health.json"),
+        ("health.openapi.json", "../../../health.json"),
+        ("1.0-draft", "2.0-draft"),
+    ):
+        tampered = deepcopy(body)
+        manifest = next(member for member in tampered["files"] if member["path"] == MANIFEST)
+        manifest["contents"] = manifest["contents"].replace(original, replacement)
+        call(port, (422,), path, body=tampered)
+        # A self-consistent new index is still outside the approved byte set.
+        index = json.loads(tampered["bundleIndex"])
+        index["files"][MANIFEST] = sha256(manifest["contents"].encode()).hexdigest()
+        tampered["bundleIndex"] = json.dumps(index)
+        tampered["bundleSha256"] = sha256(tampered["bundleIndex"].encode()).hexdigest()
+        call(port, (422,), path, body=tampered)
+
+
+def exercise(env):
+    reject_invalid_approval(env)
+    body = submission()
+    path = URL + "/registration"
+    activate = URL + "/activate"
+    deactivate = URL + "/deactivate"
+    with registry(env) as (port, audit):
+        invalid_submissions(port, body, path)
+        call(port, (404,), path)
+        call(port, (404,), activate, body={"expectedRevision": str(uuid4())})
+        _, record = call(port, (201,), path, body=body)
+        assert record["phase"] == "registered"
+        assert call(port, (200,), path, body=body)[1] == record
+        call(port, (404,), subject="synthetic-reader")
+        intent = {"expectedRevision": record["revision"]}
+        call(port, (409,), deactivate, body=intent)
+        call(port, (403,), activate, body=intent, subject="synthetic-reader")
+        call(port, (403,), activate, body=intent, organization=identity.OTHER_ORGANIZATION)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(call, port, (200, 409), activate, body=intent) for _ in range(2)]
+            outcomes = sorted(request.result() for request in requests)
+        assert [code for code, _ in outcomes] == [200, 409]
+        active = outcomes[0][1]
+        assert active["phase"] == "active" and active["revision"] != record["revision"]
+        assert call(port, (200,), path, body=body)[1] == active
+        _, discovered = call(port, (200,), subject="synthetic-reader")
+        assert discovered == {
+            "publisherId": PUBLISHER, "bundleSha256": DIGEST, "manifest": record["manifest"],
+        }
+        assert discovered["manifest"]["service"] == "example.article-observer"
+        call(port, (403,), subject="synthetic-editor")
+        call(port, (404,), tenant=identity.OTHER_TENANT)
+        call(port, (404,), organization=identity.OTHER_ORGANIZATION)
+        call(port, (409,), deactivate, body=intent)
+        call(port, (403,), deactivate, body={"expectedRevision": active["revision"]},
+             subject="synthetic-reader")
+        _, inactive = call(port, (200,), deactivate, body={"expectedRevision": active["revision"]})
+        assert inactive["phase"] == "inactive"
+        call(port, (404,), subject="synthetic-reader")
+        assert call(port, (200,), path, body=body)[1] == inactive
+        _, reactivated = call(port, (200,), activate, body={"expectedRevision": inactive["revision"]})
+        call(port, (200,), subject="synthetic-reader")
+    assert [(entry["previous"], entry["phase"]) for entry in audit] == [
+        ("absent", "registered"), ("registered", "active"),
+        ("active", "inactive"), ("inactive", "active"),
+    ]
+    for entry, result in zip(audit, (record, active, inactive, reactivated), strict=True):
+        assert entry["actor_id"] == identity.ACTOR
+        assert entry["tenant_id"] == identity.TENANT
+        assert entry["organization_id"] == identity.ORGANIZATION
+        assert entry["publisher_id"] == PUBLISHER
+        assert entry["bundle_sha256"] == DIGEST
+        assert entry["revision"] == result["revision"]
+    with registry(env) as (port, audit):
+        call(port, (404,), subject="synthetic-reader")
+        call(port, (404,), path)
+        call(port, (201,), path, body=body)
+        call(port, (409,), deactivate, body={"expectedRevision": reactivated["revision"]})
+        call(port, (409,), activate, body={"expectedRevision": record["revision"]})
+        call(port, (404,), subject="synthetic-reader")
+    assert [entry["phase"] for entry in audit] == ["registered"]
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="observer-registry-") as directory:
+        exercise(setup(Path(directory)))
+    print("Observer registry verified: exact SDK bundle, scoped lifecycle, audit and restart.")

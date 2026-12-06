@@ -1,0 +1,2 @@
+# The reviewed SHA-256 covers the SDK's raw JSON bytes.
+*.json -text

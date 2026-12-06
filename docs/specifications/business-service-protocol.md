@@ -8,6 +8,10 @@ The manifest identifies a service by a publisher-controlled dotted name and a nu
 
 Planned registry flow: authenticate the publisher and deployment identity, bind the reviewed bundle digest to that identity, validate dependencies and referenced schemas, require operator approval of the deployment and its permission set, then activate the version. Reject by default, fail closed on incompatibility, and expose only activated manifests to consumers. Never route a service endpoint from an unverified manifest. Deactivation and rollback require dependency and migration checks. Optional `messaging` entries describe published/consumed messages, accepted commands and offered queries: layer, subject template, reviewed version bounds, relative contract reference, transport, delivery semantics, idempotency and permission requirements. They never grant access. Manifest signatures, registration API, UI navigation, workflow actions, and a third-party conformance example are not delivered in this draft.
 
+The [reviewed observer backend proof](../development/observer-registry.md)
+exercises a separate, one-bundle discovery API with trusted host approval. It
+does not define a general registration or deployment protocol.
+
 ## Semantic entity descriptor
 
 An entity links its representation schema and translation key, and maps names of operations to a `command` or `query`, an OpenAPI `operationId`, a required permission identifier and a UI localization key. The [Article descriptor](../../contracts/entities/article-v1.json) demonstrates `register` and `get` over the [Master Data API](../../contracts/openapi/master-data-v1.yaml). SKU uniqueness is enforced by the service's scoped database index. The service enforces the two permission IDs against a trusted policy; metadata itself provides no authority. Future revisions can add relationships, domain lifecycle, declarative UI, and per-operation MCP or workflow bindings. State changes must still go through deterministic service commands.
