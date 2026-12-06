@@ -856,11 +856,17 @@ terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
     {"sku": "NM-ENDPLATE", "revision": None, "supplier_id": str(uuid4()), "unit_price": "30.10"},
 ]}
 draft_terms.validate(terms_command)
+dated_terms = deepcopy(terms_command)
+dated_terms["lines"][0]["requested_delivery_date"] = "2028-02-29"
+draft_terms.validate(dated_terms)
+for date in (None, 20270312, "0000-03-12", "2027-02-29", "2027-3-12", "2027-03-12\n", "2027-03-12T00:00:00Z"):
+    dated_terms["lines"][0]["requested_delivery_date"] = date
+    assert not draft_terms.is_valid(dated_terms)
 for price in (30.10, "030.10", "-30.10", "30.100", "10000000.00", "30.10\n"):
     invalid = deepcopy(terms_command)
     invalid["lines"][0]["unit_price"] = price
     assert not draft_terms.is_valid(invalid)
-for extra in ("pieces", "currency", "line_total"):
+for extra in ("pieces", "currency", "line_total", "requested_delivery", "actor_id"):
     invalid = deepcopy(terms_command)
     invalid["lines"][0][extra] = "1"
     assert not draft_terms.is_valid(invalid)

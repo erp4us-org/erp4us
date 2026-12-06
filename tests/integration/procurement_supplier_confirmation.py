@@ -87,10 +87,11 @@ def extracted(value, line):
     return {"status": "extracted", "value": value, "source_lines": [line]}
 
 
-def apply_dates(call, base, batch):
+def apply_dates(call, base, batch, requested_key):
     preview = base + "/purchase-orders/confirmation-preview"
     order = batch["purchase_orders"][0]
-    line, next_line = order["lines"][:2]
+    line = next(row for row in order["lines"] if (row["sku"], row["revision"]) == requested_key)
+    next_line = next(row for row in order["lines"] if row != line)
     po_path = base + f"/purchase-orders/{order['purchase_order_id']}"
     path = po_path + f"/lines/{line['purchase_line_id']}/supplier-confirmation"
     neighbor = po_path + f"/lines/{next_line['purchase_line_id']}/supplier-confirmation"
