@@ -92,8 +92,12 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
       - run: ./scripts/quality/check.sh --rust
-      - name: Exercise scoped observer registration and discovery
-        run: cargo build --locked -p registry && python3 tests/integration/observer_registry.py
+      - name: Exercise durable observer intent and scoped JetStream grants
+        run: |
+          python3 -m venv "$RUNNER_TEMP/observer-venv"
+          "$RUNNER_TEMP/observer-venv/bin/python" -m pip install --require-hashes -r tests/integration/requirements-observer.txt
+          cargo build --locked -p registry
+          "$RUNNER_TEMP/observer-venv/bin/python" tests/integration/observer_registry.py
       - name: Check the explicitly opt-in receiving proof binary
         run: cargo clippy --locked -p inventory --all-targets --features preview-receiving-proof -- -D warnings
       - name: Exercise Inventory reservation and replay on a replica set

@@ -1,6 +1,5 @@
 use erp4us_identity::Scope;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{fs::File, io, io::Read};
 use uuid::Uuid;
 
@@ -48,7 +47,7 @@ impl Approval {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Registered,
@@ -57,7 +56,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Registered => "registered",
             Self::Active => "active",
@@ -73,7 +72,7 @@ pub enum Transition {
 }
 
 impl Transition {
-    fn next(self, phase: Phase) -> Option<Phase> {
+    pub fn next(self, phase: Phase) -> Option<Phase> {
         match (self, phase) {
             (Self::Activate, Phase::Registered | Phase::Inactive) => Some(Phase::Active),
             (Self::Deactivate, Phase::Active) => Some(Phase::Inactive),
@@ -82,54 +81,17 @@ impl Transition {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Registration {
-    pub revision: Uuid,
-    pub phase: Phase,
-    pub manifest: Value,
-}
-
-impl Registration {
-    pub fn new(manifest: Value, approval: &Approval, scope: Scope) -> Self {
-        let registration = Self {
-            revision: Uuid::new_v4(),
-            phase: Phase::Registered,
-            manifest,
-        };
-        registration.audit("absent", approval, scope);
-        registration
-    }
-
-    pub fn transition(
-        &mut self,
-        transition: Transition,
-        expected: Uuid,
-        approval: &Approval,
-        scope: Scope,
-    ) -> Result<(), ()> {
-        if self.revision != expected {
-            return Err(());
-        }
-        let previous = self.phase;
-        self.phase = transition.next(previous).ok_or(())?;
-        self.revision = Uuid::new_v4();
-        self.audit(previous.label(), approval, scope);
-        Ok(())
-    }
-
-    fn audit(&self, previous: &str, approval: &Approval, scope: Scope) {
-        tracing::info!(
-            event = "observer_discovery_transition",
-            actor_id = %scope.actor,
-            tenant_id = %scope.tenant,
-            organization_id = %scope.organization,
-            publisher_id = approval.publisher_id,
-            bundle_sha256 = approval.bundle_sha256,
-            revision = %self.revision,
-            previous,
-            phase = self.phase.label(),
-            "Observer registration changed"
-        );
-    }
+pub fn audit(previous: &str, phase: Phase, revision: Uuid, approval: &Approval, scope: Scope) {
+    tracing::info!(
+        event = "observer_discovery_transition",
+        actor_id = %scope.actor,
+        tenant_id = %scope.tenant,
+        organization_id = %scope.organization,
+        publisher_id = approval.publisher_id,
+        bundle_sha256 = approval.bundle_sha256,
+        revision = %revision,
+        previous,
+        phase = phase.label(),
+        "Observer registration changed"
+    );
 }

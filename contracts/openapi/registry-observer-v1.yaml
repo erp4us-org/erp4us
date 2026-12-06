@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
-  title: Reviewed Article observer discovery
-  version: 1.0.0
+  title: Reviewed Article observer discovery and lifecycle intent
+  version: 1.1.0
   description: |
     Backend-only proof for one SDK bundle and one host-approved tenant and
     organization. All replies are no-store; errors have empty bodies.
@@ -19,7 +19,7 @@ paths:
       operationId: discoverArticleObserver
       responses:
         '200':
-          description: Active observer metadata. Bundle references are not registry HTTP routes.
+          description: Metadata for an observer with active intent. This does not indicate a running observer. Bundle references are not registry HTTP routes.
           content:
             application/json:
               schema:
@@ -89,6 +89,8 @@ paths:
           $ref: '#/components/responses/Registration'
         '200':
           $ref: '#/components/responses/Registration'
+        '409':
+          description: The scope already has a registration under different immutable provenance.
         '422':
           description: Invalid body fields, unsupported digest or bytes outside the reviewed inventory.
         default:
@@ -159,7 +161,7 @@ components:
                 description: Opaque revision returned by registration. Changes after each transition.
   responses:
     Registration:
-      description: Current record. Re-registering the exact bundle returns the existing record without changing its phase.
+      description: Persisted registration and desired lifecycle state. Re-registering the exact bundle returns the existing record without changing its phase.
       content:
         application/json:
           schema:
@@ -170,8 +172,20 @@ components:
               phase:
                 type: string
                 enum: [registered, active, inactive]
+                description: Desired state. Registered and inactive request no observer grant; active requests the scoped grant plan and exposes discovery.
               manifest:
                 $ref: '#/components/schemas/Manifest'
+              publisherId:
+                type: string
+                description: Immutable publisher identity recorded at registration from trusted host approval.
+              bundleSha256:
+                $ref: '#/components/schemas/BundleSha256'
+              observedState:
+                type: string
+                const: unknown
+                description: Registry does not observe process, readiness or broker grant state.
+              grantPlan:
+                $ref: '#/components/schemas/GrantPlan'
     Conflict:
       description: Stale revision or transition not permitted from current phase. Read registration to reconcile.
     Error:
@@ -184,6 +198,35 @@ components:
     BundleSha256:
       type: string
       const: 2a1d0ad7b8ab85dd26e00d6f8123eedf2fedf7f39501bc9f2298a64be491e65f
+    GrantPlan:
+      type: object
+      description: |
+        Present only for active intent. Plan for the reviewed synthetic observer on
+        local JetStream without a domain. It installs no ACL, creates no consumer
+        and grants no access. The tenant is in the event subject; the organization
+        is an observer-side envelope check, not a broker ACL. Do not install the
+        plan on a stream carrying other organizations' private data.
+      required: [tenantId, organizationId, stream, durable, filterSubject, publish, subscribe]
+      properties:
+        tenantId: {type: string, format: uuid}
+        organizationId: {type: string, format: uuid}
+        stream: {const: ERP4US_BUSINESS_EVENTS_V1}
+        durable: {type: string, pattern: '^article-observer-[0-9a-f]{40}$'}
+        filterSubject:
+          type: string
+          description: Exact Article Registered v1 event route for tenantId. The pre-provisioned pull durable must use this sole filter.
+        publish:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items: {type: string}
+          description: Only that durable's consumer INFO, pull and ACK subjects. No business publication or consumer/stream administration.
+        subscribe:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items: {const: '_INBOX.article-observer.>'}
+          description: SDK reply inbox prefix; reserve it for this test principal in its account.
     Manifest:
       type: object
       description: Verified pinned SDK manifest, for display and discovery only.

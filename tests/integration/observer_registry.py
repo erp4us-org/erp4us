@@ -1,7 +1,8 @@
-"""Exercise the local registry binary with a synthetic issuer and exact SDK bundle."""
+"""Exercise durable scoped intent from the reviewed SDK bundle to JetStream ACLs."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from hashlib import sha256
 from http.client import HTTPConnection
@@ -16,6 +17,8 @@ import time
 from uuid import uuid4
 
 import identity_fixture as identity
+from fixture_mongo import fixture_replica_set
+from observer_broker import broker, prove_permissions
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,7 +33,7 @@ MANAGE = "registry.observer.manage"
 DISCOVER = "registry.observer.discover"
 
 
-def setup(directory):
+def setup(directory, mongo_uri):
     identity.DIRECTORY = directory / "identity"
     identity.KEY = identity.DIRECTORY / "issuer-test.key"
     identity.AUDIENCE = "erp4us-observer-registry-test"
@@ -72,6 +75,7 @@ def setup(directory):
         "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
         "ERP4US_OBSERVER_APPROVAL": str(approval),
         "ERP4US_REGISTRY_PORT": "0",
+        "ERP4US_REGISTRY_MONGO_URI": mongo_uri,
     }
 
 
@@ -190,6 +194,58 @@ def invalid_submissions(port, body, path):
         call(port, (422,), path, body=tampered)
 
 
+def assert_intent(record, phase, body):
+    assert record["phase"] == phase
+    assert record["observedState"] == "unknown"
+    assert record["bundleSha256"] == DIGEST and record["publisherId"] == PUBLISHER
+    assert record["manifest"] == json.loads(next(
+        member["contents"] for member in body["files"] if member["path"] == MANIFEST
+    ))
+    assert ("grantPlan" in record) == (phase == "active")
+
+
+def replacement_approval(env, **changes):
+    approval_file = Path(env["ERP4US_OBSERVER_APPROVAL"])
+    replacement = approval_file.with_name("replacement.json")
+    replacement.write_text(json.dumps({**json.loads(approval_file.read_bytes()), **changes}))
+    return {**env, "ERP4US_OBSERVER_APPROVAL": str(replacement)}
+
+
+def exercise_broker(port, active, body, deactivate):
+    plan = active["grantPlan"]
+    assert plan["tenantId"] == identity.TENANT
+    assert plan["organizationId"] == identity.ORGANIZATION
+    assert plan["stream"] == "ERP4US_BUSINESS_EVENTS_V1"
+    durable = plan["durable"]
+    assert len(durable) <= 64 and durable.startswith("article-observer-")
+    consumer = f"{plan['stream']}.{durable}"
+    assert plan["publish"] == [
+        f"$JS.API.CONSUMER.INFO.{consumer}",
+        f"$JS.API.CONSUMER.MSG.NEXT.{consumer}",
+        f"$JS.ACK.{consumer}.>",
+    ]
+    assert plan["subscribe"] == ["_INBOX.article-observer.>"]
+    template = "v1.business.{}.master-data.event.article.registered.v1"
+    assert plan["filterSubject"] == template.format(identity.TENANT)
+    sample = FIXTURE / "examples/nats/article-registered-v1.json"
+    event = json.loads(sample.read_bytes())
+    event.update(messageType=plan["filterSubject"], tenantId=identity.TENANT,
+                 organizationId=identity.ORGANIZATION)
+
+    def remove_intent():
+        _, inactive = call(port, (200,), deactivate, body={"expectedRevision": active["revision"]})
+        assert_intent(inactive, "inactive", body)
+        call(port, (404,), subject="synthetic-reader")
+        # A conflicting retry must not roll back or advance the committed revision.
+        call(port, (409,), deactivate, body={"expectedRevision": active["revision"]})
+
+    with broker(plan) as (url, passwords):
+        asyncio.run(prove_permissions(
+            url, passwords, plan, template.format(identity.OTHER_TENANT),
+            json.dumps(event).encode(), remove_intent,
+        ))
+
+
 def exercise(env):
     reject_invalid_approval(env)
     body = submission()
@@ -201,19 +257,23 @@ def exercise(env):
         call(port, (404,), path)
         call(port, (404,), activate, body={"expectedRevision": str(uuid4())})
         _, record = call(port, (201,), path, body=body)
-        assert record["phase"] == "registered"
+        assert_intent(record, "registered", body)
         assert call(port, (200,), path, body=body)[1] == record
         call(port, (404,), subject="synthetic-reader")
         intent = {"expectedRevision": record["revision"]}
         call(port, (409,), deactivate, body=intent)
         call(port, (403,), activate, body=intent, subject="synthetic-reader")
+        call(port, (403,), activate, body=intent, subject="synthetic-editor")
+        call(port, (403,), activate, body=intent, tenant=identity.OTHER_TENANT)
         call(port, (403,), activate, body=intent, organization=identity.OTHER_ORGANIZATION)
+        call(port, (422,), activate, body={**intent, "organizationId": identity.OTHER_ORGANIZATION})
         with ThreadPoolExecutor(max_workers=2) as pool:
             requests = [pool.submit(call, port, (200, 409), activate, body=intent) for _ in range(2)]
             outcomes = sorted(request.result() for request in requests)
         assert [code for code, _ in outcomes] == [200, 409]
         active = outcomes[0][1]
-        assert active["phase"] == "active" and active["revision"] != record["revision"]
+        assert_intent(active, "active", body)
+        assert active["revision"] != record["revision"]
         assert call(port, (200,), path, body=body)[1] == active
         _, discovered = call(port, (200,), subject="synthetic-reader")
         assert discovered == {
@@ -221,39 +281,58 @@ def exercise(env):
         }
         assert discovered["manifest"]["service"] == "example.article-observer"
         call(port, (403,), subject="synthetic-editor")
+        call(port, (403,), path, subject="synthetic-reader")
         call(port, (404,), tenant=identity.OTHER_TENANT)
         call(port, (404,), organization=identity.OTHER_ORGANIZATION)
+        call(port, (403,), path, tenant=identity.OTHER_TENANT)
+        call(port, (403,), path, organization=identity.OTHER_ORGANIZATION)
         call(port, (409,), deactivate, body=intent)
-        call(port, (403,), deactivate, body={"expectedRevision": active["revision"]},
-             subject="synthetic-reader")
-        _, inactive = call(port, (200,), deactivate, body={"expectedRevision": active["revision"]})
-        assert inactive["phase"] == "inactive"
-        call(port, (404,), subject="synthetic-reader")
+    with registry(env) as (port, restart_audit):
+        assert call(port, (200,), path)[1] == active
+        assert call(port, (200,), subject="synthetic-reader")[1] == discovered
+        change = {"expectedRevision": active["revision"]}
+        call(port, (403,), deactivate, body=change, subject="synthetic-reader")
+        call(port, (403,), deactivate, body=change, tenant=identity.OTHER_TENANT)
+        call(port, (403,), deactivate, body=change, organization=identity.OTHER_ORGANIZATION)
+        exercise_broker(port, active, body, deactivate)
+        _, inactive = call(port, (200,), path)
+        assert inactive["revision"] != active["revision"]
         assert call(port, (200,), path, body=body)[1] == inactive
+    with registry(replacement_approval(env, publisherId="synthetic:different")) as (port, _):
+        call(port, (404,), path)
+        call(port, (409,), path, body={**body, "publisherId": "synthetic:different"})
+    with registry(replacement_approval(env, organizationId=identity.OTHER_ORGANIZATION)) as (port, _):
+        foreign = {"organization": identity.OTHER_ORGANIZATION}
+        call(port, (404,), path, **foreign)
+        call(port, (404,), activate, body={"expectedRevision": inactive["revision"]}, **foreign)
+    with registry(env) as (port, reactivation_audit):
+        call(port, (404,), subject="synthetic-reader")
+        assert call(port, (200,), path)[1] == inactive
+        call(port, (409,), deactivate, body={"expectedRevision": active["revision"]})
+        call(port, (409,), activate, body={"expectedRevision": record["revision"]})
         _, reactivated = call(port, (200,), activate, body={"expectedRevision": inactive["revision"]})
-        call(port, (200,), subject="synthetic-reader")
-    assert [(entry["previous"], entry["phase"]) for entry in audit] == [
+        assert_intent(reactivated, "active", body)
+        assert reactivated["grantPlan"] == active["grantPlan"]
+        assert reactivated["revision"] not in (record["revision"], active["revision"], inactive["revision"])
+        assert call(port, (200,), subject="synthetic-reader")[1] == discovered
+    entries = audit + restart_audit + reactivation_audit
+    assert [(entry["previous"], entry["phase"]) for entry in entries] == [
         ("absent", "registered"), ("registered", "active"),
         ("active", "inactive"), ("inactive", "active"),
     ]
-    for entry, result in zip(audit, (record, active, inactive, reactivated), strict=True):
+    for entry, result in zip(entries, (record, active, inactive, reactivated), strict=True):
         assert entry["actor_id"] == identity.ACTOR
         assert entry["tenant_id"] == identity.TENANT
         assert entry["organization_id"] == identity.ORGANIZATION
         assert entry["publisher_id"] == PUBLISHER
         assert entry["bundle_sha256"] == DIGEST
         assert entry["revision"] == result["revision"]
-    with registry(env) as (port, audit):
-        call(port, (404,), subject="synthetic-reader")
-        call(port, (404,), path)
-        call(port, (201,), path, body=body)
-        call(port, (409,), deactivate, body={"expectedRevision": reactivated["revision"]})
-        call(port, (409,), activate, body={"expectedRevision": record["revision"]})
-        call(port, (404,), subject="synthetic-reader")
-    assert [entry["phase"] for entry in audit] == ["registered"]
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="observer-registry-") as directory:
-        exercise(setup(Path(directory)))
-    print("Observer registry verified: exact SDK bundle, scoped lifecycle, audit and restart.")
+    uri = os.getenv("OBSERVER_TEST_MONGO_URI")
+    with (
+        nullcontext((uri, None, None)) if uri else fixture_replica_set("registry")
+    ) as (mongo_uri, _, _), TemporaryDirectory(prefix="observer-registry-") as directory:
+        exercise(setup(Path(directory), mongo_uri))
+    print("Observer registry verified: immutable provenance, durable intent and scoped JetStream ACLs.")

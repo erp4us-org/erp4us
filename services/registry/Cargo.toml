@@ -9,7 +9,9 @@ license.workspace = true
 [dependencies]
 axum = "=0.8.9"
 erp4us-identity.workspace = true
+erp4us-messaging.workspace = true
 hex = "=0.4.3"
+mongodb = "=3.10.2"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "=0.11.1"
