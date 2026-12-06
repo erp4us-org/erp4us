@@ -40,7 +40,10 @@ with fixture_replica_set('procurement') as (uri, mongo, internal_uri):
         **{key: shortage[key] for key in ('shortageId', 'orderId', 'lineId', 'articleId', 'unit')},
     }
 
-    run(dict(shortage, missingQuantity=8), error='shortage reference already used with different details')
+    conflicting = dict(shortage, missingQuantity=8)
+    # Each invocation exercises a fresh client and runtime shutdown on the conflict path.
+    for _ in range(100):
+        run(conflicting, error='shortage reference already used with different details')
     run(dict(shortage, unit='BOX'), error='invalid Procurement input')
     run(dict(query, tenantId=env['PROCUREMENT_TENANT_ID']), error='invalid Procurement input')
     proposal_ids = {first['proposalId']}

@@ -115,12 +115,26 @@ async fn run() -> Result<(), &'static str> {
         return Err("Procurement input too large");
     }
     let input: Input = serde_json::from_slice(&bytes).map_err(|_| "invalid Procurement input")?;
-    let database = Client::with_uri_str(uri)
+    let client = Client::with_uri_str(uri)
         .await
-        .map_err(|_| "invalid Procurement connection")?
-        .database("procurement");
-    let store = store::Store::new(&database, scope);
-    let proposal = match input {
+        .map_err(|_| "invalid Procurement connection")?;
+    let outcome = process_input(&client, scope, input).await;
+    // Dropping the last client spawns session cleanup that can race Tokio's runtime teardown.
+    client.shutdown().await;
+    println!(
+        "{}",
+        serde_json::to_string(&outcome?).map_err(|_| "cannot encode Procurement result")?
+    );
+    Ok(())
+}
+
+async fn process_input(
+    client: &Client,
+    scope: Scope,
+    input: Input,
+) -> Result<Option<Proposal>, &'static str> {
+    let store = store::Store::new(&client.database("procurement"), scope);
+    match input {
         Input::Shortage {
             shortage_id,
             order_id,
@@ -131,33 +145,26 @@ async fn run() -> Result<(), &'static str> {
         } => {
             let quantity = i32::try_from(missing_quantity).map_err(|_| "quantity out of range")?;
             if quantity == 0 {
-                None
-            } else {
-                Some(
-                    store
-                        .record(Shortage {
-                            shortage_id,
-                            order_id,
-                            line_id,
-                            article_id,
-                            unit,
-                            quantity,
-                        })
-                        .await
-                        .map_err(store::Failure::message)?,
-                )
+                return Ok(None);
             }
+            store
+                .record(Shortage {
+                    shortage_id,
+                    order_id,
+                    line_id,
+                    article_id,
+                    unit,
+                    quantity,
+                })
+                .await
+                .map(Some)
+                .map_err(store::Failure::message)
         }
         Input::Get { shortage_id } => store
             .get(shortage_id)
             .await
-            .map_err(store::Failure::message)?,
-    };
-    println!(
-        "{}",
-        serde_json::to_string(&proposal).map_err(|_| "cannot encode Procurement result")?
-    );
-    Ok(())
+            .map_err(store::Failure::message),
+    }
 }
 
 #[tokio::main]
