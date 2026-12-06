@@ -190,6 +190,21 @@ as consistency checks. Neither owner reads the other's database.
    empty history is attested. Define revision, freshness and recovery rules
    before using it. Until then, absence of receipts is not evidence of zero
    received. This work extends the [receipt observation design][observation].
+
+   [#260](https://github.com/erp4us-org/erp4us/issues/260) adds the proposed
+   `getPreviewPurchaseReceiptCheckpoint` to Inventory's opt-in receiving proof.
+   The caller needs both existing read grants: Inventory receipt read and
+   Procurement receipt-source read, for the same verified actor and scope.
+   The read verifies the exact issued line and its immutable Inventory plan row
+   before checking the head in a single majority-committed snapshot. Each
+   accepted lot advances that head atomically with the receipt, ledger and
+   outbox. An absent head attests an empty history only if the row has no
+   conflicting binding. `observed_at` records read completion; the checkpoint
+   does not exclude subsequent commits or provide a freshness or balance
+   guarantee. An outage gives no new checkpoint. Restore Inventory receipt
+   heads, receipts, ledger and outbox together before serving again.
+   This additive proof route needs no migration or SDK change; rolling it back
+   removes the read without changing stored data.
 2. **Procurement cancellation and closure.** The
    [issuance design][issuance] leaves cancellations and corrections to later
    work. Define a scoped, revisioned Procurement lifecycle record against the

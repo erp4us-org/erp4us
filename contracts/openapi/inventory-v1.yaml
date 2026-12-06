@@ -312,6 +312,37 @@ paths:
         '403': { description: Missing scoped purchase receipt read grant }
         '404': { description: No matching recorded purchase receipt allocation in the authorized scope }
         '503': { description: Inventory allocation state cannot be safely read }
+  /v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/checkpoint:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/ReceiptSalesOrder'
+      - $ref: '#/components/parameters/ReceiptSalesLine'
+      - $ref: '#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: '#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getPreviewPurchaseReceiptCheckpoint
+      x-contract-status: proposed
+      description: >
+        Opt-in receiving proof. Requires inventory.purchase-receipt.read and
+        procurement.purchase-order.receipt-source.read for the same verified actor and scope.
+        Inventory rechecks the exact immutable issued line against its plan and receipt binding.
+        A complete result covers all accepted receipts visible in one majority-committed
+        Inventory snapshot, even before outbox publication. Prepared and uncommitted lots
+        are excluded. This does not establish a fresh balance, lifecycle status or allocation.
+      responses:
+        '200':
+          description: A complete checkpoint for the verified line, including an attested empty history
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseReceiptCheckpoint' }
+        '400': { description: Invalid scope or identifiers }
+        '401': { description: Missing or invalid Inventory bearer token }
+        '403': { description: Missing scoped Inventory or Procurement read grant }
+        '404': { description: 'No matching authorized plan or issued line, or proof disabled' }
+        '503': { description: 'An owner is unavailable or the evidence is invalid or incompatible; no quantity is asserted' }
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/intent:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -687,6 +718,40 @@ components:
         pieces: { $ref: '#/components/schemas/ReceiptPieces', description: Physical pieces posted, all allocated to the linked waiting row. }
         posted_at: { type: string, format: date-time }
         allocation_after: { $ref: '#/components/schemas/PurchaseReceiptAllocation' }
+    PurchaseReceiptCheckpoint:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, organization_id, order_id, line_id, plan_id, purchase_order_id, purchase_line_id, sku, revision, unit, accepted_pieces, through_receipt_sequence, observed_at, completeness]
+      properties:
+        tenant_id: { $ref: '#/components/schemas/CanonicalId' }
+        organization_id: { $ref: '#/components/schemas/CanonicalId' }
+        order_id: { $ref: '#/components/schemas/CanonicalId' }
+        line_id: { $ref: '#/components/schemas/CanonicalId' }
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_line_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+        revision:
+          oneOf:
+            - { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
+            - { type: 'null' }
+        unit: { const: EA }
+        accepted_pieces:
+          type: string
+          pattern: '^(0|[1-9][0-9]{0,5}|1000000)(?![\s\S])'
+          description: Exact total of committed accepted EA; zero only for attested empty history.
+        through_receipt_sequence:
+          type: integer
+          minimum: 0
+          maximum: 1000000
+          description: Latest committed receipt sequence visible in the snapshot; zero means empty history.
+        observed_at:
+          type: string
+          format: date-time
+          description: Inventory UTC time at completion of the snapshot read; not a commit or freshness watermark.
+        completeness:
+          const: complete
+          description: Complete for the snapshot; a concurrent or later commit can change the next result.
     PurchaseReceiptAllocation:
       type: object
       additionalProperties: false

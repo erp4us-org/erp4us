@@ -37,6 +37,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod checkpoint;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod dispatch;
 mod fact;
@@ -54,6 +55,7 @@ mod records;
 #[cfg(test)]
 mod tests;
 
+pub(super) use checkpoint::Checkpoint;
 #[cfg(feature = "preview-execution-proof")]
 pub(super) use dispatch::outbox::Failure as DispatchRelayFailure;
 pub(super) use fact::ActorKind;
