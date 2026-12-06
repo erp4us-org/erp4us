@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 #[cfg(test)]
 pub(super) use owner::tests::{fixture_auth, fixture_headers};
-pub(super) use owner::{Receiver, verified_scope};
+pub(super) use owner::{READ_PERMISSION, Receiver, verified_scope};
 mod owner;
 
 const MAX_LINES: usize = 32;

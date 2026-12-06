@@ -74,6 +74,29 @@ def check_execution_readiness_api(inventory):
         assert not readiness.is_valid({**blocked, "inputs": [invalid]})
 
 
+def check_current_leaf_allocation_api(inventory):
+    path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"
+            "/{plan_id}/current-leaf-allocation")
+    assert set(inventory["paths"][path]) == {"get"}
+    operation = inventory["paths"][path]["get"]
+    assert not {"requestBody", "security"} & operation.keys()
+    assert set(operation["responses"]) == {"200", "400", "401", "403", "404", "409", "503"}
+
+    schema = api_validator(inventory, "CurrentLeafAllocation")
+    observation = load(ROOT / "examples/inventory/novamotion-current-leaf-allocation-v1.json")
+    schema.validate(observation)
+    for reason in ("missing_structure", "not_waiting", "execution_started"):
+        schema.validate({**observation, "allocation": {"state": "unavailable", "reason": reason}})
+    leaves = observation["allocation"]["leaves"]
+    for invalid in (
+        {"state": "ready", "leaves": leaves},
+        {"state": "observed"},
+        {"state": "unavailable", "reason": "execution_started", "leaves": leaves},
+        {"state": "observed", "leaves": [{**leaves[0], "held_pieces": 14}]},
+    ):
+        assert not schema.is_valid({**observation, "allocation": invalid})
+
+
 def check_production_release_api(manufacturing):
     path = ("/v1/manufacturing/orders/{order_id}/lines/{line_id}/production-runs"
             "/{sku}/{revision}/release")
@@ -610,12 +633,78 @@ assert not budget_wire.is_valid({key: value for key, value in budget_policy.item
 procurement_api = yaml.safe_load((ROOT / "openapi/procurement-v1.yaml").read_text())
 inventory_api = yaml.safe_load((ROOT / "openapi/inventory-v1.yaml").read_text())
 check_execution_readiness_api(inventory_api)
+check_current_leaf_allocation_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)
 check_production_stock_posted()
 check_dispatch_contracts(yaml.safe_load((ROOT / "openapi/sales-v1.yaml").read_text()))
 check_receipt_contracts(procurement_api, inventory_api)
+supply_path = procurement_api["paths"][
+    "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/expected-supply"
+]
+assert supply_path["get"]["operationId"] == "getPreviewExpectedPurchaseSupply"
+supply_wire = api_validator(procurement_api, "ExpectedPurchaseSupply")
+supply_line = {
+    "purchase_order_id": str(uuid4()), "purchase_line_id": str(uuid4()),
+    "sku": "NM-ENDPLATE", "revision": None, "unit": "EA", "ordered_pieces": "12",
+    "delivery": {"status": "unknown"},
+}
+supply = {
+    "plan_id": str(uuid4()), "batch_id": str(uuid4()), "sku": "NM-ENDPLATE",
+    "issued_at": "2026-12-01T10:00:00Z", "observed_at": "2026-12-05T10:00:00Z",
+    "balance_status": "unavailable", "outstanding_pieces": None, "lines": [supply_line],
+}
+supply_wire.validate(supply)
+supply_wire.validate({**supply, "lines": []})
+confirmed = {
+    "status": "confirmed", "confirmed_delivery_date": "2026-12-03",
+    "confirmation_revision": 2, "recorded_at": "2026-12-02T10:00:00Z",
+}
+supply_wire.validate({**supply, "lines": [{**supply_line, "delivery": confirmed}]})
+partial_observation = {
+    "purchase_order_id": supply_line["purchase_order_id"], "purchase_line_id": supply_line["purchase_line_id"],
+    "unit": supply_line["unit"], "ordered_pieces": supply_line["ordered_pieces"],
+    "state": "observed", "received_pieces": "8", "open_pieces": "4",
+    "through_receipt_sequence": 1, "projected_at": supply["observed_at"],
+}
+api_validator(procurement_api, "PurchaseReceiptStatus").validate(partial_observation)
+lifecycle_wire = api_validator(procurement_api, "PurchaseLineLifecycleEvidence")
+lifecycle = {
+    **{key: value for key, value in supply_line.items() if key != "delivery"},
+    **{key: str(uuid4()) for key in ("tenant_id", "organization_id", "order_id", "line_id", "plan_id", "batch_id")},
+    "issued_at": supply["issued_at"], "issuance_observed_at": supply["observed_at"],
+    "lifecycle_status": "unavailable", "balance_status": "unavailable", "outstanding_pieces": None,
+}
+lifecycle_wire.validate(lifecycle)
+attestation = {
+    "state": "closed", "revision": 1, "source": "synthetic_procurement_fixture",
+    "source_id": str(uuid4()), "recorded_at": "2026-12-02T10:00:00Z",
+    "valid_until": "2026-12-02T10:01:00Z",
+}
+for state in ("closed", "cancelled"):
+    lifecycle_wire.validate({**lifecycle, "lifecycle_attestation": {**attestation, "state": state}})
+for invalid in ({"state": "open"}, {"revision": 2}, {"source": "inventory"}, {"source_id": ""},
+                {"cancelled_pieces": "4"}):
+    assert not lifecycle_wire.is_valid({**lifecycle, "lifecycle_attestation": {**attestation, **invalid}})
+assert not lifecycle_wire.is_valid({**lifecycle, "lifecycle_attestation": attestation, "outstanding_pieces": "0"})
+for status in ("issued", "open", "closed", "cancelled"):
+    assert not lifecycle_wire.is_valid({**lifecycle, "lifecycle_status": status})
+for quantity in ("0", "4", 4):
+    assert not lifecycle_wire.is_valid({**lifecycle, "outstanding_pieces": quantity})
+for field in ("received_pieces", "through_receipt_sequence", "lifecycle_revision"):
+    assert not lifecycle_wire.is_valid({**lifecycle, field: 1})
+# A recent observation of the exact issued line is not a complete, lifecycle-aware balance.
+assert not supply_wire.is_valid({**supply, "outstanding_pieces": partial_observation["open_pieces"]})
+assert not supply_wire.is_valid({
+    **supply, "balance_status": "observed", "outstanding_pieces": partial_observation["open_pieces"],
+})
+assert not supply_wire.is_valid({**supply, "lines": [{**supply_line, "open_pieces": "4"}]})
+for unavailable_source_fallback in ("0", 0):
+    assert not supply_wire.is_valid({**supply, "outstanding_pieces": unavailable_source_fallback})
+assert not supply_wire.is_valid({**supply, "outstanding_pieces": 4})
+assert not supply_wire.is_valid({**supply, "lines": [{**supply_line, "delivery": {"status": "confirmed"}}]})
+
 manual_path = procurement_api["paths"]["/v1/procurement/manual-drafts/{draft_id}"]
 assert (manual_path["get"]["operationId"], manual_path["post"]["operationId"]) == (
     "getManualPurchaseDraft", "saveManualPurchaseDraft")

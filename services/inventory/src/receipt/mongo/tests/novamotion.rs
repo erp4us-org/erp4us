@@ -284,6 +284,25 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
             "parent_paths": [[{"sku": "NM-1000", "revision": "A"}, {"sku": "NM-1100", "revision": "A"}]],
         })
     );
+    let live = async || {
+        store
+            .observe_leaf_allocation(scope, sales.order, sales.line, plan)
+            .await
+            .unwrap()
+            .allocation
+    };
+    let LeafAllocation::Observed(leaves) = live().await else {
+        panic!("expected all tracked leaf materials while the plan is waiting");
+    };
+    assert_eq!(leaves.len(), 10);
+    assert!(leaves.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let (_, plates) = leaves.iter().find(|(sku, _)| sku == "NM-ENDPLATE").unwrap();
+    assert_eq!((plates.required, plates.held, plates.missing), (20, 8, 12));
+    assert!(
+        leaves
+            .iter()
+            .any(|(sku, row)| sku == "NM-SCREW" && row.held == 120 && row.missing == 0)
+    );
 
     let wire: Value = serde_json::from_str(include_str!(
         "../../../../../../contracts/examples/nats/manufacturing-production-run-completion-recorded-v1.json"
@@ -319,6 +338,10 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
     assert!(matches!(
         store.post_production_proof(deliver(&drive)).await,
         Ok(ResultOfPosting::Created(_))
+    ));
+    assert!(matches!(
+        live().await,
+        LeafAllocation::Unavailable(Unresolved::ExecutionStarted)
     ));
     assert_eq!(
         store.post_production_proof(deliver(&frame)).await,
@@ -357,6 +380,10 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
             None
         }
     };
+    assert!(matches!(
+        live().await,
+        LeafAllocation::Unavailable(Unresolved::ExecutionStarted)
+    ));
 
     let balances = store.majority_read("balances");
     let ledger = store.majority_read(LEDGER);

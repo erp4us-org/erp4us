@@ -4,7 +4,7 @@ use super::{
     Binding, Organization, PurchaseLine, Reject, SalesLine,
     application::{Failure, Line, Owner, Receiving},
     mongo::{self, Allocation, Intent, Post, Prepare, Saved, Store},
-    source::verified_scope,
+    source::{READ_PERMISSION, verified_scope},
 };
 use axum::{
     Json, Router,
@@ -19,12 +19,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+mod checkpoint;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(super) mod readiness;
 
 const RECEIPTS: &str = "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts";
 const INTENT: &str = "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/intent";
-const READ_PERMISSION: &str = "inventory.purchase-receipt.read";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 #[derive(Clone)]
@@ -38,6 +38,7 @@ pub(super) fn router(store: Store, auth: Auth, peer: Owner) -> Router {
     Router::new()
         .route(RECEIPTS, get(allocation).post(confirm))
         .route(INTENT, get(reopen).post(prepare))
+        .merge(checkpoint::routes())
         .layer(DefaultBodyLimit::max(1024))
         .layer(middleware::from_fn(private_response))
         .with_state(Api { store, auth, peer })

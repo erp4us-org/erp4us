@@ -27,6 +27,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod expected_supply_http;
+mod line_lifecycle_http;
+mod line_lifecycle_store;
 mod manual_draft_http;
 mod manual_preview_http;
 mod supplier_confirmation_http;
@@ -495,12 +498,16 @@ async fn issue_purchase_batch(
 }
 
 pub(super) async fn serve() -> io::Result<()> {
+    let lifecycle_enabled = line_lifecycle_http::enabled(
+        env::var("ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref(),
+    )?;
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
     )?;
     let budget_policy = budget_approvals::load_policy()?.map(Arc::new);
     let store = Store::open().await?;
+    let lifecycle = line_lifecycle_http::routes(lifecycle_enabled, store.database());
     let terms = store.open_terms().await?;
     let approvals = store.open_approvals().await?;
     let manual_drafts = store.open_manual_drafts().await?;
@@ -537,6 +544,8 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(manual_draft_http::routes())
             .merge(manual_preview_http::routes())
             .merge(supplier_confirmation_http::routes())
+            .merge(expected_supply_http::routes())
+            .merge(lifecycle)
             .route(
                 "/v1/procurement/proposals/by-plan/{plan_id}/terms",
                 get(latest_terms)
@@ -588,6 +597,14 @@ pub(super) async fn serve() -> io::Result<()> {
 #[cfg(test)]
 #[path = "query/receipt_source_tests.rs"]
 mod receipt_source_tests;
+
+#[cfg(test)]
+#[path = "query/expected_supply_tests.rs"]
+mod expected_supply_tests;
+
+#[cfg(test)]
+#[path = "query/line_lifecycle_tests.rs"]
+mod line_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

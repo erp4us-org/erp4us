@@ -106,46 +106,14 @@ fn explain(
     line: Uuid,
     selected_plan: Uuid,
 ) -> Result<Explanation, StatusCode> {
-    let plan: Plan = from_document(saved.get_document("plan").map_err(|_| UNAVAILABLE)?.clone())
-        .map_err(|_| UNAVAILABLE)?;
-    if saved.get_i32("schemaVersion") != Ok(1)
-        || plan.order_id != order
-        || plan.line_id != line
-        || plan.id.is_nil()
-        || plan.source_event_id.is_nil()
-        || plan.warehouse_id.is_nil()
-        || plan.unit != "EA"
-        || OffsetDateTime::parse(&plan.created_at, &Rfc3339).is_err()
-    {
-        return Err(UNAVAILABLE);
-    }
-    if plan.id != selected_plan {
-        return Err(StatusCode::CONFLICT);
-    }
-    let root = Item {
-        sku: plan.sku.clone(),
-        revision: Some(plan.product_revision.clone()),
-    };
-    let pieces = netting::positive(&plan.pieces)
-        .filter(|n| *n <= 1000)
-        .ok_or(UNAVAILABLE)?;
-    let mut rows = frozen_rows(&plan).ok_or(UNAVAILABLE)?;
-    if rows.remove(&root)
-        != Some(NetRow {
-            requested: pieces,
-            reserved: 0,
-        })
-    {
-        return Err(UNAVAILABLE);
-    }
-    let mut paths = match saved.get("structure") {
-        None => None,
-        Some(Bson::Array(raw)) => {
-            let tree = netting::frozen::decode(raw, &root).map_err(|_| UNAVAILABLE)?;
-            Some(shortage_paths(&tree, &root, pieces, &rows).ok_or(UNAVAILABLE)?)
-        }
-        Some(_) => return Err(UNAVAILABLE),
-    };
+    let Frozen {
+        plan,
+        rows,
+        mut paths,
+    } = decode(saved, order, line, selected_plan).map_err(|error| match error {
+        FrozenError::Changed => StatusCode::CONFLICT,
+        FrozenError::Invalid => UNAVAILABLE,
+    })?;
     let shortages = rows
         .into_iter()
         .filter(|(item, row)| item.revision.is_none() && row.uncovered() > 0)
@@ -178,6 +146,68 @@ fn explain(
         expected_open_purchase_supply: "not_evaluated",
         shortages,
     })
+}
+
+pub(crate) struct Frozen {
+    pub(crate) plan: Plan,
+    pub(crate) rows: BTreeMap<Item, NetRow>,
+    pub(crate) paths: Option<ParentPaths>,
+}
+
+pub(crate) enum FrozenError {
+    Changed,
+    Invalid,
+}
+
+pub(crate) fn decode(
+    saved: &Document,
+    order: Uuid,
+    line: Uuid,
+    selected_plan: Uuid,
+) -> Result<Frozen, FrozenError> {
+    use FrozenError::{Changed, Invalid};
+
+    let plan: Plan = from_document(saved.get_document("plan").map_err(|_| Invalid)?.clone())
+        .map_err(|_| Invalid)?;
+    if saved.get_i32("schemaVersion") != Ok(1)
+        || plan.order_id != order
+        || plan.line_id != line
+        || plan.id.is_nil()
+        || plan.source_event_id.is_nil()
+        || plan.warehouse_id.is_nil()
+        || plan.unit != "EA"
+        || OffsetDateTime::parse(&plan.created_at, &Rfc3339).is_err()
+    {
+        return Err(Invalid);
+    }
+    if plan.id != selected_plan {
+        return Err(Changed);
+    }
+    let root = Item {
+        sku: plan.sku.clone(),
+        revision: Some(plan.product_revision.clone()),
+    };
+    let pieces = netting::positive(&plan.pieces)
+        .filter(|n| *n <= 1000)
+        .ok_or(Invalid)?;
+    let mut rows = frozen_rows(&plan).ok_or(Invalid)?;
+    if rows.remove(&root)
+        != Some(NetRow {
+            requested: pieces,
+            reserved: 0,
+        })
+    {
+        return Err(Invalid);
+    }
+    let paths = match saved.get("structure") {
+        None => None,
+        Some(Bson::Array(raw)) => {
+            let tree = netting::frozen::decode(raw, &root).map_err(|_| Invalid)?;
+            Some(shortage_paths(&tree, &root, pieces, &rows).ok_or(Invalid)?)
+        }
+        Some(_) => return Err(Invalid),
+    };
+    Ok(Frozen { plan, rows, paths })
 }
 
 fn frozen_rows(plan: &Plan) -> Option<BTreeMap<Item, NetRow>> {

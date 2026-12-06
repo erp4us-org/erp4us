@@ -14,6 +14,8 @@
 
 Read the [canonical standards](docs/engineering/README.md). Before non-trivial work, use [erp4us-engineering](.agents/skills/erp4us-engineering/SKILL.md) and the [skills for the affected boundaries](docs/engineering/agent-workflow.md); if discovery is unavailable, open the linked `SKILL.md` files directly. Review comparable implementations, requirements and active PRs. Run the applicable `./scripts/quality/check.sh` groups from the [check matrix](docs/engineering/quality-gates.md); use `format.sh` only for explicit formatting. Finish with [erp4us-code-review](.agents/skills/erp4us-code-review/SKILL.md) and the [Definition of Done](docs/engineering/agent-workflow.md#definition-of-done), including negative authorization/scope and replay tests when applicable. Report what ran or was blocked, and never weaken a gate to pass.
 
+Prefer the [digest-pinned backend development image](docs/engineering/quality-gates.md#backend-development-image) for local Rust checks on Linux amd64. Use only the assigned checkout and synthetic data, run as its non-root owner, and keep credentials and Docker daemon access on the host. Use the documented native checks if the image or runtime is unavailable; record which path actually ran.
+
 ## Start with the user's decision
 
 - Design around what someone needs to accomplish, not around CRUD screens, tables, or service boundaries. State the actor, the question or task, the desired outcome, and what would prevent it. Keep lists and tables available for comparison, bulk work and detailed evidence; do not make users reconcile several views to get the first useful answer.

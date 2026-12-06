@@ -8,7 +8,9 @@
 
 ## Envelope and headers
 
-The [JSON envelope](../../contracts/schemas/nats-envelope-v1.json) is the source of wire metadata. `messageType` is the full subject, `timestamp` is RFC 3339, and `actor` is `{id, kind}` (`user`, `service`, or `agent`), required for tenant messages. Payload is a contract-specific JSON object. A new root starts a correlation with its message UUID; a derived message has a fresh UUID, propagates the same correlation ID and records the triggering ID as causation. Replay retains the original identities. The [Article fixture](../../contracts/examples/nats/article-registered-v1.json) is consumed by both Rust and JSON Schema contract tests.
+The [pinned SDK JSON envelope](https://github.com/erp4us-org/erp4us-sdk/blob/4a70a6cd851de3d85a718b986c188ae4adea794f/contracts/schemas/nats-envelope-v1.json) is the intended source of wire metadata once this backend adoption is reviewed and accepted. The [backend copy](../../contracts/schemas/nats-envelope-v1.json) is retained byte-for-byte for offline relative references and checked against the SDK bundle. Services still own their payload schemas and examples; the SDK's Article compatibility fixtures are copies of Master Data's contract.
+
+`messageType` is the full subject, `timestamp` is RFC 3339, and `actor` is `{id, kind}` (`user`, `service`, or `agent`), required for tenant messages. Payload is a contract-specific JSON object. A new root starts a correlation with its message UUID; a derived message has a fresh UUID, propagates the same correlation ID and records the triggering ID as causation. Replay retains the original identities. The [Article fixture](../../contracts/examples/nats/article-registered-v1.json) is consumed by both Rust and JSON Schema contract tests.
 
 | Header (case-insensitive name) | Representation and rule |
 | --- | --- |

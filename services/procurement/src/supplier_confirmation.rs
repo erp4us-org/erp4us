@@ -94,6 +94,44 @@ impl Recorded {
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum DeliveryEvidence {
+    Unknown,
+    Confirmed {
+        confirmed_delivery_date: String,
+        confirmation_revision: i32,
+        recorded_at: String,
+    },
+}
+
+impl Recorded {
+    pub(super) fn delivery_evidence(
+        self,
+        command: &Command,
+        ordered_pieces: &str,
+        issued_at: DateTime,
+    ) -> Result<DeliveryEvidence, IssueFailure> {
+        let recorded_at = DateTime::parse_rfc3339_str(&self.recorded_at)
+            .map_err(|_| IssueFailure::Unavailable)?;
+        if self.command_id != command.command_id
+            || self.revision < 1
+            || Some(self.revision) != command.expected_revision.checked_add(1)
+            || self.confirmed_delivery_date != command.confirmed_delivery_date
+            || command.confirmed_pieces != ordered_pieces
+            || delivery_date(&self.confirmed_delivery_date).is_none()
+            || !(issued_at..=DateTime::now()).contains(&recorded_at)
+        {
+            return Err(IssueFailure::Unavailable);
+        }
+        Ok(DeliveryEvidence::Confirmed {
+            confirmed_delivery_date: self.confirmed_delivery_date,
+            confirmation_revision: self.revision,
+            recorded_at: self.recorded_at,
+        })
+    }
+}
+
 impl State {
     pub(super) fn record(self, command: &Command, now: DateTime) -> Result<Recorded, IssueFailure> {
         if command.expected_revision != self.revision {
