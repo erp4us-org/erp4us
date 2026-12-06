@@ -507,6 +507,7 @@ jobs:
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: infrastructure/preview-identity
+          file: infrastructure/preview-identity-dev/Dockerfile
           tags: erp4us-preview-keycloak:26.8.2-guava33.8.0
           load: true
           cache-from: type=gha,scope=preview-identity-${{ env.CACHE_NAMESPACE }}
