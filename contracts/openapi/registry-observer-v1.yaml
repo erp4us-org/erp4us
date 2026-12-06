@@ -89,6 +89,8 @@ paths:
           $ref: '#/components/responses/Registration'
         '200':
           $ref: '#/components/responses/Registration'
+        '409':
+          description: The scope already has a registration under different immutable provenance.
         '422':
           description: Invalid body fields, unsupported digest or bytes outside the reviewed inventory.
         default:

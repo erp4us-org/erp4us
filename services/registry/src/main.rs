@@ -1,6 +1,8 @@
-//! Single-instance backend proof of scoped discovery for a reviewed observer.
+//! Backend proof of scoped discovery and lifecycle intent for a reviewed observer.
 mod bundle;
+mod grant_plan;
 mod lifecycle;
+mod store;
 
 use axum::{
     Json, Router,
@@ -11,15 +13,12 @@ use axum::{
     routing::{get, post},
 };
 use erp4us_identity::{Auth, Denial, Scope};
-use lifecycle::{Approval, Phase, Registration, Transition};
+use grant_plan::GrantPlan;
+use lifecycle::{Approval, Phase, Transition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{
-    env, io,
-    net::Ipv4Addr,
-    sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
-};
+use std::{env, io, net::Ipv4Addr, sync::Arc, time::Duration};
+use store::{Failure, Record, Store};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -29,7 +28,7 @@ const DISCOVER: &str = "registry.observer.discover";
 struct Registry {
     auth: Auth,
     approval: Approval,
-    registration: Mutex<Option<Registration>>,
+    store: Store,
 }
 
 #[derive(Serialize)]
@@ -38,6 +37,28 @@ struct Discovery<'a> {
     publisher_id: &'a str,
     bundle_sha256: &'a str,
     manifest: &'a Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Registration<'a> {
+    revision: Uuid,
+    phase: Phase,
+    #[serde(flatten)]
+    metadata: Discovery<'a>,
+    observed_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant_plan: Option<GrantPlan>,
+}
+
+impl<'a> Discovery<'a> {
+    fn from_record(record: &'a Record) -> Self {
+        Self {
+            publisher_id: &record.publisher_id,
+            bundle_sha256: &record.bundle_sha256,
+            manifest: &record.manifest,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -57,11 +78,27 @@ impl Registry {
             .then_some(scope)
             .ok_or(StatusCode::FORBIDDEN)
     }
+}
 
-    fn registration(&self) -> Result<MutexGuard<'_, Option<Registration>>, StatusCode> {
-        self.registration
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+fn registration_json(record: &Record, scope: Scope) -> Result<Json<Registration<'_>>, StatusCode> {
+    let grant_plan = (record.phase == Phase::Active)
+        .then(|| GrantPlan::article_observer(scope))
+        .transpose()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(Registration {
+        revision: record.revision,
+        phase: record.phase,
+        metadata: Discovery::from_record(record),
+        observed_state: "unknown",
+        grant_plan,
+    }))
+}
+
+fn store_status(failure: Failure) -> StatusCode {
+    match failure {
+        Failure::Missing => StatusCode::NOT_FOUND,
+        Failure::Conflict => StatusCode::CONFLICT,
+        Failure::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -93,22 +130,30 @@ async fn register(
     let manifest = submission
         .verify(&registry.approval.bundle_sha256)
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    let mut slot = registry.registration()?;
-    if let Some(record) = slot.as_ref() {
-        return Ok(Json(record).into_response());
-    }
-    let record = slot.insert(Registration::new(manifest, &registry.approval, scope));
-    Ok((StatusCode::CREATED, Json(&*record)).into_response())
+    let (record, created) = registry
+        .store
+        .register(scope, &registry.approval, manifest)
+        .await
+        .map_err(store_status)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, registration_json(&record, scope)?).into_response())
 }
 
 async fn registration(
     State(registry): State<Arc<Registry>>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    registry.operator(&headers)?;
-    let slot = registry.registration()?;
-    let record = slot.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(record).into_response())
+    let scope = registry.operator(&headers)?;
+    let record = registry
+        .store
+        .get(scope, &registry.approval)
+        .await
+        .map_err(store_status)?;
+    Ok(registration_json(&record, scope)?.into_response())
 }
 
 async fn discover(
@@ -122,17 +167,15 @@ async fn discover(
     if !registry.approval.matches_scope(scope) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let slot = registry.registration()?;
-    let record = slot
-        .as_ref()
-        .filter(|record| record.phase == Phase::Active)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(Discovery {
-        publisher_id: &registry.approval.publisher_id,
-        bundle_sha256: &registry.approval.bundle_sha256,
-        manifest: &record.manifest,
-    })
-    .into_response())
+    let record = registry
+        .store
+        .get(scope, &registry.approval)
+        .await
+        .map_err(store_status)?;
+    if record.phase != Phase::Active {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(Discovery::from_record(&record)).into_response())
 }
 
 async fn change(
@@ -142,17 +185,17 @@ async fn change(
 ) -> Result<Response, StatusCode> {
     let scope = registry.operator(request.headers())?;
     let change: Change = request_json(request).await?;
-    let mut slot = registry.registration()?;
-    let record = slot.as_mut().ok_or(StatusCode::NOT_FOUND)?;
-    record
+    let record = registry
+        .store
         .transition(
+            scope,
+            &registry.approval,
             transition,
             change.expected_revision,
-            &registry.approval,
-            scope,
         )
-        .map_err(|()| StatusCode::CONFLICT)?;
-    Ok(Json(&*record).into_response())
+        .await
+        .map_err(store_status)?;
+    Ok(registration_json(&record, scope)?.into_response())
 }
 
 async fn response_headers(mut response: Response) -> Response {
@@ -182,7 +225,9 @@ async fn main() -> io::Result<()> {
             &required("ERP4US_ISSUER_JWKS")?,
         )?,
         approval: Approval::load(&required("ERP4US_OBSERVER_APPROVAL")?)?,
-        registration: Mutex::new(None),
+        store: Store::connect(&required("ERP4US_REGISTRY_MONGO_URI")?)
+            .await
+            .map_err(|_| io::Error::other("Registry store configuration unavailable"))?,
     });
     let port = required("ERP4US_REGISTRY_PORT")?
         .parse::<u16>()

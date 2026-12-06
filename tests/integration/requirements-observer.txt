@@ -1,0 +1,4 @@
+# Same wheel as the pinned SDK Article observer proof.
+--only-binary=:all:
+nats-py==2.17.0 \
+    --hash=sha256:fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c0e
