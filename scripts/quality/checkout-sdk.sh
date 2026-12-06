@@ -36,7 +36,7 @@ git init --quiet "$1"
 if [ -n "${SDK_GIT:-}" ]; then
     source=$(git -C "$SDK_GIT" rev-parse --absolute-git-dir)
     test "$(git -C "$source" rev-parse --verify "${revision}^{commit}")" = "$revision"
-    GIT_ALLOW_PROTOCOL=file git -C "$1" fetch --quiet --depth 1 --no-tags "$source" "$revision"
+    GIT_ALLOW_PROTOCOL='file' git -C "$1" fetch --quiet --depth 1 --no-tags "$source" "$revision"
 else
     GIT_TERMINAL_PROMPT=0 git -C "$1" -c credential.helper= fetch --quiet --depth 1 --no-tags "$url" "$revision"
 fi
