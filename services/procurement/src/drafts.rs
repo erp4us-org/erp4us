@@ -157,6 +157,10 @@ impl Store {
         self.0.run_command(doc! {"ping": 1}).await.is_ok()
     }
 
+    pub(super) fn database(&self) -> &Database {
+        &self.0
+    }
+
     pub(super) async fn open_terms(&self) -> io::Result<crate::terms_store::Store> {
         crate::terms_store::Store::open(&self.0).await
     }

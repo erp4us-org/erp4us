@@ -458,10 +458,12 @@ paths:
         Local proof enabled explicitly by the Procurement operator. Requires
         procurement.purchase-order.read in the verified tenant and organization.
         Identifies exactly one immutable issued line under the selected plan.
-        Procurement does not yet record cancellation or closure, so lifecycle
-        and outstanding quantity are unavailable. Issuance observation time
-        does not establish lifecycle or receipt freshness. No receipt projection
-        or Inventory checkpoint is consulted and no transition is exposed.
+        May include an explicit synthetic Procurement fixture attestation.
+        Absent, expired or future-dated attestations are omitted. Operational
+        lifecycle and outstanding quantity remain unavailable. Issuance
+        observation time does not establish lifecycle or receipt freshness.
+        No receipt projection or Inventory checkpoint is consulted and no
+        transition is exposed.
       responses:
         '200':
           description: Exact issued line with explicit unavailable lifecycle and balance
@@ -474,7 +476,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped purchase order read grant }
         '404': { description: Proof disabled or no matching visible issued line in the selected plan and scope }
-        '503': { description: Procurement cannot read or verify issuance within the operation limit }
+        '503': { description: Procurement cannot read or verify the proof data within the operation limit }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/receipt-source:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -900,8 +902,31 @@ components:
           format: date-time
           description: UTC time after reading issuance; no lifecycle revision, receipt watermark, or shared snapshot.
         lifecycle_status: { const: unavailable }
+        lifecycle_attestation:
+          $ref: '#/components/schemas/SyntheticPurchaseLineLifecycleAttestation'
         balance_status: { const: unavailable }
         outstanding_pieces: { type: 'null' }
+    SyntheticPurchaseLineLifecycleAttestation:
+      type: object
+      additionalProperties: false
+      description: >
+        Immutable synthetic assertion bound to the enclosing tenant,
+        organization, plan, batch, purchase order and line. Revision 1 is local
+        to this fixture fact and conveys no compatibility with an Inventory
+        checkpoint. This is not operational closure or cancellation.
+      required: [state, revision, source, source_id, recorded_at, valid_until]
+      properties:
+        state: { type: string, enum: [closed, cancelled] }
+        revision: { type: integer, const: 1 }
+        source: { const: synthetic_procurement_fixture }
+        source_id:
+          $ref: '#/components/schemas/CanonicalId'
+          description: Stable fixture assertion reference scoped to the enclosing issued line.
+        recorded_at: { type: string, format: date-time }
+        valid_until:
+          type: string
+          format: date-time
+          description: Exclusive end of fixture visibility, not a balance freshness guarantee.
     PurchaseReceiptStatus:
       type: object
       additionalProperties: false

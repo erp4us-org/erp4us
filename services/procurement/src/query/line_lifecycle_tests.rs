@@ -1,3 +1,6 @@
+use super::line_lifecycle_store::{
+    Fact, IssuedLine, Source, State as LifecycleState, attest_fixture,
+};
 use super::{
     expected_supply_tests::request,
     receipt_source_tests::{ACTOR, AUDIENCE, ORG, PLAN, TENANT, auth, headers},
@@ -34,15 +37,15 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
     let router = Router::new()
         .nest(
             "/enabled",
-            line_lifecycle_http::routes(true).with_state(api.clone()),
+            line_lifecycle_http::routes(true, &db).with_state(api.clone()),
         )
         .nest(
             "/disabled",
-            line_lifecycle_http::routes(false).with_state(api.clone()),
+            line_lifecycle_http::routes(false, &db).with_state(api.clone()),
         )
         .nest(
             "/denied",
-            line_lifecycle_http::routes(true).with_state(Api {
+            line_lifecycle_http::routes(true, &db).with_state(Api {
                 auth: auth(ACTOR, AUDIENCE, &[READ_RECEIPT_SOURCE_PERMISSION]),
                 ..api
             }),
@@ -126,6 +129,90 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
         request(address, &url, Method::POST, local()).await.0,
         StatusCode::METHOD_NOT_ALLOWED
     );
+
+    let target = IssuedLine {
+        scope,
+        plan_id: plan,
+        batch_id: batch.batch_id(),
+        purchase_order_id: order,
+        purchase_line_id: line,
+        issued_at: batch.issued_at(),
+    };
+    let now = DateTime::now();
+    let fact = Fact {
+        schema_version: 1,
+        revision: 1,
+        state: LifecycleState::Closed,
+        source: Source::SyntheticProcurementFixture,
+        source_id: Uuid::new_v4(),
+        recorded_at: now,
+        valid_until: DateTime::from_millis(now.timestamp_millis() + 60_000),
+    };
+    let foreign_batch = IssuedLine {
+        batch_id: Uuid::new_v4(),
+        ..target
+    };
+    attest_fixture(&db, &foreign_batch, &fact).await.unwrap();
+    let (status, response) = get(&url, local()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(response.get("lifecycle_attestation").is_none());
+
+    attest_fixture(&db, &target, &fact).await.unwrap();
+    attest_fixture(&db, &target, &fact).await.unwrap();
+    let contradiction = Fact {
+        state: LifecycleState::Cancelled,
+        ..fact
+    };
+    assert!(matches!(
+        attest_fixture(&db, &target, &contradiction).await,
+        Err(IssueFailure::Conflict)
+    ));
+    let (status, response) = get(&url, local()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response["lifecycle_attestation"],
+        json!({
+            "state": "closed", "revision": 1, "source": "synthetic_procurement_fixture",
+            "source_id": fact.source_id, "recorded_at": now.try_to_rfc3339_string().unwrap(),
+            "valid_until": fact.valid_until.try_to_rfc3339_string().unwrap()
+        })
+    );
+    assert_eq!(response["lifecycle_status"], "unavailable");
+    assert_eq!(response["balance_status"], "unavailable");
+    assert_eq!(response["outstanding_pieces"], serde_json::Value::Null);
+    assert_eq!(get(&url, headers(PLAN, ORG)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&path("denied", plan, order, line), local()).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let stale_line = IssuedLine {
+        purchase_order_id: other.purchase_order_id,
+        purchase_line_id: other.purchase_line_id,
+        ..target
+    };
+    let stale = Fact {
+        source_id: Uuid::new_v4(),
+        state: LifecycleState::Cancelled,
+        recorded_at: batch.issued_at(),
+        valid_until: DateTime::from_millis(batch.issued_at().timestamp_millis() + 1),
+        ..fact
+    };
+    attest_fixture(&db, &stale_line, &stale).await.unwrap();
+    let (status, response) = get(
+        &path(
+            "enabled",
+            plan,
+            other.purchase_order_id,
+            other.purchase_line_id,
+        ),
+        local(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(response.get("lifecycle_attestation").is_none());
+    assert_eq!(batches.find_one(doc! {}).await.unwrap().unwrap(), issued);
+
     batches
         .update_one(doc! {}, doc! { "$set": { "schemaVersion": 2 } })
         .await

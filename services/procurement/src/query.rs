@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 mod expected_supply_http;
 mod line_lifecycle_http;
+mod line_lifecycle_store;
 mod manual_draft_http;
 mod manual_preview_http;
 mod supplier_confirmation_http;
@@ -497,15 +498,16 @@ async fn issue_purchase_batch(
 }
 
 pub(super) async fn serve() -> io::Result<()> {
-    let lifecycle = line_lifecycle_http::routes(line_lifecycle_http::enabled(
+    let lifecycle_enabled = line_lifecycle_http::enabled(
         env::var("ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref(),
-    )?);
+    )?;
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
     )?;
     let budget_policy = budget_approvals::load_policy()?.map(Arc::new);
     let store = Store::open().await?;
+    let lifecycle = line_lifecycle_http::routes(lifecycle_enabled, store.database());
     let terms = store.open_terms().await?;
     let approvals = store.open_approvals().await?;
     let manual_drafts = store.open_manual_drafts().await?;
