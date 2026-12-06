@@ -161,10 +161,10 @@ pub(super) struct Line {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct RequestedDelivery {
-    date: DeliveryDate,
-    terms_revision: i32,
+    pub(super) date: DeliveryDate,
+    pub(super) terms_revision: i32,
     #[serde(with = "canonical_id")]
-    actor_id: Uuid,
+    pub(super) actor_id: Uuid,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

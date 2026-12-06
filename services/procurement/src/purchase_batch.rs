@@ -242,8 +242,8 @@ pub(super) struct ReceiptSourceLine {
 
 #[derive(Serialize)]
 pub(super) struct ConfirmationLine {
-    purchase_order_id: Uuid,
-    purchase_line_id: Uuid,
+    pub(super) purchase_order_id: Uuid,
+    pub(super) purchase_line_id: Uuid,
     pub(super) supplier: Supplier,
     sku: String,
     revision: Option<String>,
@@ -368,18 +368,11 @@ impl Batch {
         order_id: Uuid,
         line_id: Uuid,
     ) -> Result<Option<ConfirmationLine>, IssueFailure> {
-        let mut matches = self
-            .orders
-            .iter()
-            .filter(|order| order.order_id == order_id)
-            .flat_map(|order| order.lines.iter().map(move |line| (order, line)))
-            .filter(|(_, line)| line.line_id == line_id);
-        let Some((order, line)) = matches.next() else {
+        let Some((order, line)) = self.find_line(order_id, line_id)? else {
             return Ok(None);
         };
         let (item, pin) = line.row.key();
-        if matches.next().is_some()
-            || !valid_supplier(&order.supplier)
+        if !valid_supplier(&order.supplier)
             || !sku(item)
             || pin.is_some_and(|value| !revision(value))
         {
@@ -400,6 +393,24 @@ impl Batch {
         }))
     }
 
+    fn find_line(
+        &self,
+        order_id: Uuid,
+        line_id: Uuid,
+    ) -> Result<Option<(&Order, &Line)>, IssueFailure> {
+        let mut matches = self
+            .orders
+            .iter()
+            .filter(|order| order.order_id == order_id)
+            .flat_map(|order| order.lines.iter().map(move |line| (order, line)))
+            .filter(|(_, line)| line.line_id == line_id);
+        let found = matches.next();
+        if matches.next().is_some() {
+            return Err(IssueFailure::Unavailable);
+        }
+        Ok(found)
+    }
+
     pub(super) fn replay(self, intent: Intent, actor_id: Uuid) -> Result<Self, IssueFailure> {
         if self.origin.intent != intent || self.origin.actor_id != actor_id {
             return Err(IssueFailure::Conflict);
@@ -414,6 +425,40 @@ impl Batch {
         decisions: &[Record],
         receiver: Uuid,
     ) -> Result<ReceiptSource, IssueFailure> {
+        self.check_historical_issuance(scope, saved, decisions)?;
+        let source = self.receipt_source()?;
+        if receiver.is_nil()
+            || receiver == saved.actor_id
+            || receiver == self.origin.actor_id
+            || decisions.iter().any(|record| receiver == record.actor_id())
+        {
+            return Err(IssueFailure::Forbidden);
+        }
+        Ok(source)
+    }
+
+    pub(super) fn verified_requested_delivery(
+        &self,
+        scope: Scope,
+        saved: &Saved,
+        decisions: &[Record],
+        order_id: Uuid,
+        line_id: Uuid,
+    ) -> Result<Option<RequestedDelivery>, IssueFailure> {
+        let (_, line) = self
+            .find_line(order_id, line_id)?
+            .ok_or(IssueFailure::NotFound)?;
+        self.check_historical_issuance(scope, saved, decisions)?;
+        self.receipt_source()?;
+        Ok(line.requested_delivery.clone())
+    }
+
+    fn check_historical_issuance(
+        &self,
+        scope: Scope,
+        saved: &Saved,
+        decisions: &[Record],
+    ) -> Result<(), IssueFailure> {
         if !saved.has_valid_revision()
             || saved.terms.plan_id != self.plan_id
             || saved.terms.proposal_id != self.proposal_id
@@ -467,15 +512,7 @@ impl Batch {
             return Err(IssueFailure::Unavailable);
         }
 
-        let source = self.receipt_source()?;
-        if receiver.is_nil()
-            || receiver == saved.actor_id
-            || receiver == self.origin.actor_id
-            || decisions.iter().any(|record| receiver == record.actor_id())
-        {
-            return Err(IssueFailure::Forbidden);
-        }
-        Ok(source)
+        Ok(())
     }
 
     // Structural validation shared by separately authorized owner reads.
@@ -929,6 +966,17 @@ pub(super) mod tests {
                 .receipt_source_for(scope, &saved, &decisions, receiver)
                 .is_ok()
         );
+        let legacy_order = &legacy.orders[0];
+        assert_eq!(
+            legacy.verified_requested_delivery(
+                scope,
+                &saved,
+                &decisions,
+                legacy_order.order_id,
+                legacy_order.lines[0].line_id,
+            ),
+            Ok(None)
+        );
 
         let mut stored = serde_json::to_value(&saved).unwrap();
         let request = json!({
@@ -948,6 +996,18 @@ pub(super) mod tests {
         assert!(receipt_source(&batch).is_ok());
 
         let target = saved.terms.issuance_lines()[0].line.original.key();
+        let (order, line) = batch
+            .orders
+            .iter()
+            .flat_map(|order| order.lines.iter().map(move |line| (order, line)))
+            .find(|(_, line)| line.row.key() == target)
+            .unwrap();
+        let (order_id, line_id) = (order.order_id, line.line_id);
+        let verified = |batch: &Batch| {
+            batch.verified_requested_delivery(scope, &saved, &decisions, order_id, line_id)
+        };
+        assert_eq!(json!(verified(&batch).unwrap()), request);
+
         let changed_requests = [
             ("date", json!("2027-03-13")),
             ("terms_revision", json!(saved.terms.revision + 1)),
@@ -971,6 +1031,7 @@ pub(super) mod tests {
                 IssueFailure::Unavailable,
                 "{case}"
             );
+            assert_eq!(verified(&batch), Err(IssueFailure::Unavailable), "{case}");
         }
     }
 

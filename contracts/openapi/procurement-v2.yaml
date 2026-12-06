@@ -1,0 +1,135 @@
+openapi: 3.1.0
+info:
+  title: erp4us Procurement supplier confirmation review API
+  version: 2.0.0
+security:
+  - AccessToken: []
+paths:
+  /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+    post:
+      operationId: previewSupplierConfirmationV2
+      description: >
+        Requires procurement.purchase-order.read in the verified tenant and organization.
+        Uses the v1 paste format and limits (8192-byte JSON body, 4096-byte text, 32 lines),
+        extraction, line-number evidence and exact supplier/order/line match. The text
+        does not authenticate the supplier. For a match, adds the current confirmation
+        revision and date, and the original request verified against the approved
+        issuance evidence. The proposed date is review.extracted.proposed_delivery_date;
+        it is not saved. A missing, invalid or ambiguous proposal date stays unknown.
+        Dates contain no time or timezone. Consumers may subtract the requested date
+        from the proposed date as calendar days when both are known for this line:
+        2027-03-17 minus 2027-03-12 is five calendar days later.
+        This preview saves nothing, generates no command and calls no other service.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './procurement-v1.yaml#/components/schemas/PreviewSupplierConfirmation' }
+      responses:
+        '200':
+          description: Source evidence and review gaps, with current state only for an exact match
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierConfirmationReview' }
+        '400': { description: 'Invalid scope selectors, plan ID, JSON object or paste limits' }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No issued batch for this plan in the verified scope }
+        '503': { description: Review capacity exhausted or stored evidence invalid or unavailable }
+  /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getSupplierConfirmationV2
+      description: >
+        Requires procurement.purchase-order.read in the verified tenant and organization.
+        Returns the exact issued line's verified original request and current supplier
+        confirmation. Use the returned confirmation revision as expected_revision for a
+        separately reviewed v1 apply command. A v1 conflict requires reading and reviewing again.
+      responses:
+        '200':
+          description: Current supplier confirmation state with original buyer request evidence
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierConfirmationState' }
+        '400': { description: Invalid scope selectors or path IDs }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No matching issued line in the verified scope }
+        '503': { description: Operation capacity exhausted or stored evidence invalid or unavailable }
+components:
+  securitySchemes:
+    AccessToken: { $ref: './procurement-v1.yaml#/components/securitySchemes/AccessToken' }
+  schemas:
+    SupplierConfirmationState:
+      type: object
+      additionalProperties: false
+      required: [revision, requested_delivery, confirmed_delivery_date]
+      properties:
+        revision:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+          description: Current line confirmation revision, or zero when no confirmation has been recorded.
+        requested_delivery:
+          description: >
+            Immutable buyer request from the issued line, verified against its approved terms
+            snapshot; null if no request was recorded. No date is inferred from the paste or
+            from any other line, owner or date.
+          oneOf:
+            - $ref: '#/components/schemas/RequestedDelivery'
+            - type: 'null'
+        confirmed_delivery_date:
+          description: Current supplier-confirmed calendar date, or null when no confirmation has been recorded.
+          oneOf:
+            - $ref: './procurement-v1.yaml#/components/schemas/SupplierCalendarDate'
+            - type: 'null'
+      if: { properties: { revision: { const: 0 } } }
+      then: { properties: { confirmed_delivery_date: { type: 'null' } } }
+      else: { properties: { confirmed_delivery_date: { type: string } } }
+    RequestedDelivery:
+      type: object
+      additionalProperties: false
+      required: [date, actor_id, terms_revision]
+      properties:
+        date:
+          $ref: './procurement-v1.yaml#/components/schemas/SupplierCalendarDate'
+          description: Buyer's requested calendar date, without time or timezone.
+        actor_id:
+          $ref: './procurement-v1.yaml#/components/schemas/CanonicalId'
+          description: Verified actor who recorded the original buyer request.
+        terms_revision:
+          $ref: './procurement-v1.yaml#/components/schemas/PositiveRevision'
+          description: Terms revision where the request was recorded; can precede the approved issuance revision.
+    SupplierConfirmationReview:
+      type: object
+      additionalProperties: false
+      required: [review, current_confirmation]
+      properties:
+        review: { $ref: './procurement-v1.yaml#/components/schemas/SupplierConfirmationReview' }
+        current_confirmation:
+          description: State at the time of this preview for the exact matched line; null when there is no match.
+          oneOf:
+            - $ref: '#/components/schemas/SupplierConfirmationState'
+            - type: 'null'
+      if:
+        properties:
+          review:
+            properties:
+              resolution:
+                properties:
+                  status: { const: matched }
+      then: { properties: { current_confirmation: { type: object } } }
+      else: { properties: { current_confirmation: { type: 'null' } } }

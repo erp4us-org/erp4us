@@ -1,9 +1,10 @@
 //! Pasted evidence and the explicit action that records a reviewed date.
 
 use crate::{
+    delivery_date::DeliveryDate,
     material_plan::{canonical_id, canonical_uuid, pieces},
     purchase_batch::{Batch, ConfirmationLine, IssueFailure},
-    terms::Supplier,
+    terms::{RequestedDelivery, Supplier},
 };
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,45 @@ pub(super) struct State {
     // The v1 response exposes no buyer request, even when issuance has one.
     requested_delivery_date: Option<()>,
     confirmed_delivery_date: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct StateV2 {
+    revision: i32,
+    requested_delivery: Option<RequestedDeliveryEvidence>,
+    confirmed_delivery_date: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RequestedDeliveryEvidence {
+    date: DeliveryDate,
+    actor_id: Uuid,
+    terms_revision: i32,
+}
+
+impl StateV2 {
+    pub(super) fn new(
+        requested_delivery: Option<RequestedDelivery>,
+        current: DeliveryEvidence,
+    ) -> Self {
+        let (revision, confirmed_delivery_date) = match current {
+            DeliveryEvidence::Unknown => (0, None),
+            DeliveryEvidence::Confirmed {
+                confirmation_revision,
+                confirmed_delivery_date,
+                ..
+            } => (confirmation_revision, Some(confirmed_delivery_date)),
+        };
+        Self {
+            revision,
+            requested_delivery: requested_delivery.map(|request| RequestedDeliveryEvidence {
+                date: request.date,
+                actor_id: request.actor_id,
+                terms_revision: request.terms_revision,
+            }),
+            confirmed_delivery_date,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -206,6 +246,21 @@ pub(super) struct Review {
     resolution: Resolution,
 }
 
+impl Review {
+    pub(super) fn matched_line(&self) -> Option<&ConfirmationLine> {
+        match &self.resolution {
+            Resolution::Matched { line, .. } => Some(line),
+            Resolution::IncompleteReferences | Resolution::NoMatch => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct ReviewV2 {
+    pub(super) review: Review,
+    pub(super) current_confirmation: Option<StateV2>,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Resolution {
@@ -293,7 +348,7 @@ fn quantity(value: &str) -> Option<String> {
 }
 
 fn delivery_date(value: &str) -> Option<String> {
-    crate::delivery_date::DeliveryDate::parse(value).map(|date| date.into_string())
+    DeliveryDate::parse(value).map(|date| date.into_string())
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import validate_url
 from referencing import Registry, Resource
+from referencing.jsonschema import DRAFT202012
 import yaml
 
 
@@ -620,6 +621,8 @@ validate_url((ROOT / "openapi/diagnostics-runtime-preview-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/sales-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/inventory-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/procurement-v1.yaml").as_uri())
+procurement_v2_path = ROOT / "openapi/procurement-v2.yaml"
+validate_url(procurement_v2_path.as_uri())
 budget_policy = load(ROOT / "examples/procurement/budget-policy-v1.json")
 budget_wire = validator("procurement-budget-policy-v1.json")
 budget_wire.validate(budget_policy)
@@ -850,6 +853,58 @@ confirmation_result.validate({
     "command_id": confirmation_command["command_id"], "revision": 1, "previous_confirmed_delivery_date": None,
     "confirmed_delivery_date": "2027-03-17", "recorded_at": "2026-12-05T12:15:00Z",
 })
+
+procurement_v2 = yaml.safe_load(procurement_v2_path.read_text())
+v2_registry = registry.with_resources(
+    (path.as_uri(), DRAFT202012.create_resource(api))
+    for path, api in ((procurement_v2_path, procurement_v2),
+                      (ROOT / "openapi/procurement-v1.yaml", procurement_api))
+)
+v2_preview_path = "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview"
+v2_read_path = (
+    "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/"
+    "{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation"
+)
+assert set(procurement_v2["paths"]) == {v2_preview_path, v2_read_path}
+for path, method, operation in (
+    (v2_preview_path, "post", "previewSupplierConfirmationV2"),
+    (v2_read_path, "get", "getSupplierConfirmationV2"),
+):
+    endpoint = procurement_v2["paths"][path]
+    assert set(endpoint) == {"parameters", method}
+    assert endpoint[method]["operationId"] == operation
+    assert set(endpoint[method]["responses"]) == {"200", "400", "401", "403", "404", "503"}
+
+
+def confirmation_v2_validator(path, method):
+    response = procurement_v2["paths"][path][method]["responses"]["200"]
+    ref = response["content"]["application/json"]["schema"]["$ref"]
+    return Draft202012Validator({"$ref": procurement_v2_path.as_uri() + ref},
+                                registry=v2_registry, format_checker=FormatChecker())
+
+
+state_v2 = confirmation_v2_validator(v2_read_path, "get")
+unknown = {"revision": 0, "requested_delivery": None, "confirmed_delivery_date": None}
+state_v2.validate(unknown)
+original = {"date": "2027-03-12", "actor_id": str(uuid4()), "terms_revision": 1}
+known = {"revision": 2, "requested_delivery": original, "confirmed_delivery_date": "2027-03-16"}
+state_v2.validate(known)
+state_v2.validate({**known, "requested_delivery": None})
+assert not state_v2.is_valid({**known, "revision": 0})
+assert not state_v2.is_valid({**known, "confirmed_delivery_date": None})
+for invalid in ({"date": "2027-02-29"}, {"terms_revision": 0}, {"actor_id": str(UUID(int=0))}):
+    assert not state_v2.is_valid({**known, "requested_delivery": {**original, **invalid}})
+for field in original:
+    assert not state_v2.is_valid({**known, "requested_delivery": {
+        key: value for key, value in original.items() if key != field
+    }})
+assert not current_confirmation.is_valid(known)
+
+review_v2 = confirmation_v2_validator(v2_preview_path, "post")
+review_v2.validate({"review": confirmed, "current_confirmation": known})
+review_v2.validate({"review": incomplete_confirmation, "current_confirmation": None})
+assert not review_v2.is_valid({"review": confirmed, "current_confirmation": None})
+assert not review_v2.is_valid({"review": incomplete_confirmation, "current_confirmation": known})
 
 draft_terms = api_validator(procurement_api, "SavePurchaseTerms")
 terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
