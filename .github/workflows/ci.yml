@@ -65,7 +65,7 @@ jobs:
         with: { persist-credentials: false }
       - name: Validate service catalog and generate matrices
         id: catalog
-        run: python3 scripts/quality/service-catalog.py >> "$GITHUB_OUTPUT"
+        run: python3 scripts/quality/service_catalog.py >> "$GITHUB_OUTPUT"
       - name: Validate workflows, shell and Compose
         run: |
           sh scripts/quality/install-tool.sh actionlint "$RUNNER_TEMP/quality-tools"
@@ -205,24 +205,12 @@ jobs:
           cache-binary: false
           driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
       - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
-      - name: Build native runtime with existing evidence and scan
-        if: matrix.evidence
+      - name: Build and verify the exact native runtime once
         uses: ./.github/actions/runtime-image
         with:
           service: ${{ matrix.service }}
           arch: amd64
-          cache-from: type=gha,scope=${{ matrix.service }}-${{ env.CACHE_NAMESPACE }}
-          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope={0}-{1}', matrix.service, env.CACHE_NAMESPACE) || '' }}
-      - name: Build remaining runtime
-        if: '!matrix.evidence'
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
-        with:
-          context: .
-          file: services/${{ matrix.service }}/Dockerfile
-          platforms: linux/amd64
-          tags: erp4us-ci-${{ matrix.service }}:latest
-          labels: org.opencontainers.image.revision=${{ github.sha }}
-          load: true
+          candidate-input: ${{ runner.temp }}/backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}
           cache-from: type=gha,scope=${{ matrix.service }}-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope={0}-{1}', matrix.service, env.CACHE_NAMESPACE) || '' }}
       - name: Save exact image for same-run Compose jobs
@@ -235,6 +223,15 @@ jobs:
           if-no-files-found: error
           retention-days: 2
           overwrite: true
+      - name: Stage exact OCI input for this main run attempt
+        if: github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}
+          path: ${{ runner.temp }}/backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
 
   compose:
     needs: [impact, compose-images]
@@ -637,6 +634,31 @@ jobs:
       - env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 scripts/quality/check-ci-results.py
+  backend-runtime-candidate:
+    needs: quality-gate
+    if: ${{ !cancelled() && needs.quality-gate.result == 'success' && github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Download OCI inputs from this exact attempt
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: backend-runtime-input-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/backend-runtime-inputs
+      - name: Verify and package the seven exact runtime images
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/quality/runtime-candidate.py package \
+            "$RUNNER_TEMP/backend-runtime-inputs" "$RUNNER_TEMP/backend-runtime-candidate"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-runtime-linux-amd64-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backend-runtime-candidate
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
   erpctl-candidate:
     needs: quality-gate
     if: ${{ !cancelled() && needs.quality-gate.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}

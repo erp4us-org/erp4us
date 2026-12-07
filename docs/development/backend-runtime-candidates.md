@@ -1,0 +1,121 @@
+# Backend runtime OCI candidates
+
+An operator reviewing an alpha combination can obtain all seven backend OCI
+archives from one successful CI attempt: Master Data, Manufacturing, Sales,
+Inventory, Procurement, Diagnostics and Article Delivery. This is the backend
+archive input for [#292](https://github.com/erp4us-org/erp4us/issues/292);
+distribution approval and publication remain under
+[#144](https://github.com/erp4us-org/erp4us/issues/144).
+
+## What qualifies
+
+The [CI workflow](../../.github/workflows/ci.yml) builds each Linux amd64 image
+once, with BuildKit provenance and an SPDX SBOM. The matrix loads the selected
+manifest, verifies its revision and service configuration, and scans that
+runtime with the existing Trivy policy (no fixable HIGH or CRITICAL findings).
+Compose and Compose OIDC use the existing same-run Docker transfers. The
+candidate job reuses the original OCI bytes after `quality-gate` succeeds.
+
+The producer runs only on pushes to `main` and dispatches on `main` of
+`erp4us-org/erp4us`. PRs, merge groups, schedules and other refs keep their
+existing checks. They cannot stage or upload candidate bundles. The producer
+has repository read access and uses Actions artifacts; it has no registry
+publication, OIDC signing or release permissions.
+
+| Artifact | Retention | Purpose |
+|---|---:|---|
+| `compose-image-<role>-<sha>` | 2 days | Same-run Compose transfer |
+| `image-evidence-<role>-linux-<arch>` | 7 days | Standalone unsigned BuildKit evidence |
+| `backend-runtime-input-<attempt>-<role>` | 2 days | Main-only staging; can exist even if later gates fail |
+| `backend-runtime-linux-amd64-<sha>-<attempt>` | 7 days | Complete bundle after the gate |
+
+Use the final bundle only. A partial Actions rerun may inherit successful jobs
+from an earlier attempt, but cannot package their inputs. Use **Re-run all
+jobs** for an exact new attempt at the same commit, including after staging
+expiry. The launch and scan evidence apply at qualification time; they are
+not a promise about later advisories. This producer never substitutes a prior
+artifact or independently selected digest. BuildKit cache hits are permitted
+within the current build, and the resulting images are scanned again.
+
+## Verify and consume an attempt
+
+Choose a reviewed run ID and attempt. From a checkout at its exact `head_sha`,
+verify the metadata against GitHub independently of the downloaded receipt.
+The following uses Bash, `gh`, `jq` and Python 3.11+:
+
+```bash
+set -euo pipefail
+repo=erp4us-org/erp4us
+run_id='<reviewed run ID>'
+attempt='<reviewed attempt number>'
+api="repos/$repo/actions/runs/$run_id/attempts/$attempt"
+run=$(gh api "$api")
+jq -e --arg repo "$repo" --arg attempt "$attempt" --arg run_id "$run_id" '
+  (.id | tostring) == $run_id and (.run_attempt | tostring) == $attempt
+  and .path == ".github/workflows/ci.yml"
+  and .head_repository.full_name == $repo and .head_branch == "main"
+  and (.event == "push" or .event == "workflow_dispatch")
+  and .status == "completed" and .conclusion == "success"
+' <<< "$run" >/dev/null
+gh api --paginate "$api/jobs" | jq -es '
+  [.[].jobs[] | select(.conclusion == "success") | .name] as $passed
+  | ["quality-gate", "backend-runtime-candidate"] - $passed == []
+' >/dev/null
+sha=$(jq -er .head_sha <<< "$run")
+test "$(git rev-parse HEAD)" = "$sha"
+bundle=$(mktemp -d)
+gh run download "$run_id" --repo "$repo" --dir "$bundle" \
+  --name "backend-runtime-linux-amd64-$sha-$attempt"
+GITHUB_REPOSITORY="$repo" GITHUB_REF=refs/heads/main \
+GITHUB_EVENT_NAME="$(jq -er .event <<< "$run")" GITHUB_SHA="$sha" \
+GITHUB_RUN_ID="$run_id" GITHUB_RUN_ATTEMPT="$attempt" \
+  python3 scripts/quality/runtime-candidate.py verify "$bundle"
+```
+
+`candidate.json` schema version 1 records the repository, ref, event, commit,
+run ID and attempt (`run_id` and `run_attempt` are decimal strings). Its `images`
+list is sorted by role. Each entry repeats the source identity and records
+`platform`, the OCI platform `manifest_digest`, `config_digest`, and `sha256`
+(filename to lowercase hex checksum). In `<role>/`, `receipt.json` repeats
+that entry. The checksummed files are `image.oci.tar`, `image-digest.txt`,
+`source-commit.txt`, `provenance.intoto.json`, `sbom.spdx.intoto.json` and
+`trivy.json`. Provenance and SBOM are unsigned statements about the exact
+platform manifest. The scan is bound to the archived image identity and
+uncompressed layer IDs. The source revision and role are checked in the
+digest-addressed OCI config. The platform manifest digest is distinct from
+the containing OCI index, config and tar checksums.
+
+For isolated inspection, a Docker Engine with a containerd image store can
+load `<role>/image.oci.tar` with `docker image load --platform linux/amd64
+--input <archive>`. Use a disposable daemon or one with no conflicting
+`erp4us-ci-<role>:latest` local tags. These archives can exercise a local
+candidate; Platform's pull-only intake also needs independently verified
+registry references.
+
+## Proposed registry promotion interface (separate review)
+
+The input to a future protected promotion is an explicit reviewed tuple
+`(repository, CI workflow, run ID, attempt, source SHA, bundle artifact ID,
+bundle artifact digest)` plus the expected roles and approved destination
+repositories. Reviewers verify the exact successful attempt and the entire
+bundle, and approve a current digest-specific scan before permitting a push.
+If a later candidate proposes an unchanged digest, review its resolved build
+and dependency closure (including SDK, lockfile, toolchain, Dockerfile and
+base image inputs) and independently verify the reused digest and current
+scan. Identical source paths, cache hits or matching tags alone are insufficient.
+
+The proposed output per role is an immutable `repository@sha256:…` reference,
+the exact source SHA and producer/promotion run attempts, and digest-specific
+provenance, SBOM and scan identifiers/checksums. A registry pull-back must
+match the original Linux amd64 manifest and config before these results can
+be handed to Platform. Publish only after explicit maintainer approval using
+separate narrowly scoped credentials. Preserve earlier digests; if a check
+fails, reject that intake and keep the last reviewed combination. The archive
+producer does not implement registry promotion or release signing.
+
+Coordinate intake and the development update plan through
+[Platform #68](https://github.com/erp4us-org/erp4us-platform/issues/68),
+[Platform #73](https://github.com/erp4us-org/erp4us-platform/pull/73),
+[Platform #74](https://github.com/erp4us-org/erp4us-platform/issues/74) and
+[UI #68](https://github.com/erp4us-org/erp4us-ui/pull/68). A backend archive
+does not qualify an assembled platform, official release or deployed capability.

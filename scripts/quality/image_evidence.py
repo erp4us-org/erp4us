@@ -34,20 +34,31 @@ def read_blob(archive, descriptor):
     return json.loads(raw)
 
 
-def extract_evidence(archive, arch):
-    index = json.loads(read_member(archive, "index.json"))
+def read_index(archive):
+    raw = read_member(archive, "index.json")
+    index = json.loads(raw)
+    index_digests = {f"sha256:{hashlib.sha256(raw).hexdigest()}"}
     # The OCI exporter wraps the image index in a descriptor carrying the image name.
     if len(index["manifests"]) == 1:
         named = index["manifests"][0]
         if named["mediaType"] == "application/vnd.oci.image.index.v1+json":
             index = read_blob(archive, named)
-    manifests = index["manifests"]
+            index_digests.add(named["digest"])
+    return index["manifests"], index_digests
+
+
+def select_image(manifests, arch):
     images = [item for item in manifests
               if item.get("platform", {}).get("os") == "linux"
               and item["platform"].get("architecture") == arch]
     if len(images) != 1:
         raise ValueError(f"Expected exactly one linux/{arch} image")
-    image = images[0]
+    return images[0]
+
+
+def extract_evidence(archive, arch):
+    manifests, _ = read_index(archive)
+    image = select_image(manifests, arch)
     read_blob(archive, image)
     digest = image["digest"]
     evidence = {}
