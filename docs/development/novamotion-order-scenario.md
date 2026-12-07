@@ -61,7 +61,9 @@ scenario, leave the Python command out of the next fresh start.
 There are no receipts, production postings, shipments, customer delivery promises
 or reconciled open PO balances in this seed. The isolated [execution proof](first-working-erp.md#run-the-isolated-production-and-dispatch-proof)
 exercises later stages separately. Job costing ([#129][cost]) and shared capacity
-([#127][capacity]) remain outside this scenario. The existing `SVC-COMMISSION`
+([#127][capacity]) remain outside this scenario. See the separate
+[synthetic completion forecast fixture](synthetic-job-cost-forecast.md).
+The existing `SVC-COMMISSION`
 Article is a counterexample: its presence does not imply a BOM, shortage or
 warehouse workflow.
 
