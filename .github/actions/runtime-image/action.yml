@@ -19,6 +19,10 @@ inputs:
     description: Optional directory for exact amd64 OCI bytes and scan evidence
     required: false
     default: ''
+  source-date-epoch:
+    description: Optional source timestamp for repeatable runtime manifests and layers
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -30,7 +34,8 @@ runs:
         platforms: linux/${{ inputs.arch }}
         tags: erp4us-ci-${{ inputs.service }}:latest
         labels: org.opencontainers.image.revision=${{ github.sha }}
-        outputs: type=oci,dest=${{ runner.temp }}/${{ inputs.service }}.tar
+        build-args: ${{ inputs.source-date-epoch && format('SOURCE_DATE_EPOCH={0}', inputs.source-date-epoch) || '' }}
+        outputs: type=oci,dest=${{ runner.temp }}/${{ inputs.service }}.tar${{ inputs.source-date-epoch && ',rewrite-timestamp=true' || '' }}
         provenance: mode=min
         sbom: generator=docker/buildkit-syft-scanner:1.10.0@sha256:490c3821680b55fe995766f7f22db4e6566ccef41c4cea13b370c4384d7eb3f2
         cache-from: ${{ inputs.cache-from }}
