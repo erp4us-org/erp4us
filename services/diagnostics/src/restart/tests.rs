@@ -47,36 +47,47 @@ impl TestHost {
 }
 
 impl Host for TestHost {
-    fn snapshot(&self, target: Target) -> Result<Snapshot, HostError> {
-        assert_eq!(target, TARGET);
-        let runtime = self.0.lock().unwrap();
-        runtime
-            .online
-            .then_some(runtime.snapshot)
-            .ok_or(HostError::Unavailable)
+    fn snapshot(&self, target: Target) -> BoxFuture<'_, Result<Snapshot, Reason>> {
+        async move {
+            assert_eq!(target, TARGET);
+            let runtime = self.0.lock().unwrap();
+            runtime
+                .online
+                .then_some(runtime.snapshot)
+                .ok_or(Reason::HostUnavailable)
+        }
+        .boxed()
     }
 
-    fn compare_and_restart(&self, actor: Uuid, preview: Preview) -> Result<(), HostError> {
-        assert_eq!(actor, ACTOR);
-        assert_eq!(preview.target, TARGET);
-        let mut runtime = self.0.lock().unwrap();
-        if !runtime.online {
-            return Err(HostError::Unavailable);
+    fn compare_and_restart(
+        &self,
+        actor: Uuid,
+        preview: Preview,
+    ) -> BoxFuture<'_, Result<(), Reason>> {
+        async move {
+            assert_eq!(actor, ACTOR);
+            assert_eq!(preview.target, TARGET);
+            let mut runtime = self.0.lock().unwrap();
+            if !runtime.online {
+                return Err(Reason::HostUnavailable);
+            }
+            if runtime.snapshot != preview.snapshot
+                || unix_ms().unwrap() >= preview.expires_at_unix_ms
+            {
+                return Err(Reason::StateChanged);
+            }
+            runtime.restart_count += 1;
+            runtime.snapshot.revision =
+                Uuid::from_u128(INITIAL.revision.as_u128() + runtime.restart_count);
+            if runtime.readiness_after_restart {
+                runtime.snapshot.state = RuntimeState::Running;
+                Ok(())
+            } else {
+                runtime.snapshot.state = RuntimeState::Exited;
+                Err(Reason::RecoveryRequired)
+            }
         }
-        if runtime.snapshot != preview.snapshot || unix_ms().unwrap() >= preview.expires_at_unix_ms
-        {
-            return Err(HostError::StateChanged);
-        }
-        runtime.restart_count += 1;
-        runtime.snapshot.revision =
-            Uuid::from_u128(INITIAL.revision.as_u128() + runtime.restart_count);
-        if runtime.readiness_after_restart {
-            runtime.snapshot.state = RuntimeState::Running;
-            Ok(())
-        } else {
-            runtime.snapshot.state = RuntimeState::Exited;
-            Err(HostError::RecoveryRequired)
-        }
+        .boxed()
     }
 }
 
@@ -88,62 +99,75 @@ fn confirmation(preview: Preview) -> Confirmation {
     }
 }
 
-#[test]
-fn confirmation_is_one_use_and_bound_to_actor_and_deployment() {
+#[tokio::test]
+async fn confirmation_is_one_use_and_bound_to_actor_and_deployment() {
     let host = TestHost::new();
     let boundary = host.boundary();
-    let preview = boundary.preview(ACTOR, TARGET).unwrap();
+    let preview = boundary.preview(ACTOR, TARGET).await.unwrap();
     assert_eq!(preview.snapshot, INITIAL);
     assert_eq!(host.0.lock().unwrap().restart_count, 0);
     let request = confirmation(preview);
-    assert_eq!(boundary.execute(OTHER_ACTOR, request), Reason::PreviewGone);
     assert_eq!(
-        boundary.execute(
-            ACTOR,
-            Confirmation {
-                target: Target {
-                    deployment_id: OTHER_ACTOR,
-                    ..TARGET
-                },
-                ..request
-            }
-        ),
+        boundary.execute(OTHER_ACTOR, request).await,
+        Reason::PreviewGone
+    );
+    assert_eq!(
+        boundary
+            .execute(
+                ACTOR,
+                Confirmation {
+                    target: Target {
+                        deployment_id: OTHER_ACTOR,
+                        ..TARGET
+                    },
+                    ..request
+                }
+            )
+            .await,
         Reason::TargetDenied
     );
     assert_eq!(
-        boundary.execute(
-            ACTOR,
-            Confirmation {
-                confirm_restart: false,
-                ..request
-            }
-        ),
+        boundary
+            .execute(
+                ACTOR,
+                Confirmation {
+                    confirm_restart: false,
+                    ..request
+                }
+            )
+            .await,
         Reason::ConfirmationRequired
     );
     assert_eq!(host.0.lock().unwrap().restart_count, 0);
 
-    std::thread::scope(|scope| {
-        let first = scope.spawn(|| boundary.execute(ACTOR, request));
-        let second = scope.spawn(|| boundary.execute(ACTOR, request));
-        assert_eq!(first.join().unwrap(), Reason::RestartVerified);
-        assert_eq!(second.join().unwrap(), Reason::RestartVerified);
-    });
+    let (first, second) = tokio::join!(
+        boundary.execute(ACTOR, request),
+        boundary.execute(ACTOR, request)
+    );
+    assert_eq!(first, Reason::RestartVerified);
+    assert_eq!(second, Reason::RestartVerified);
     assert_eq!(host.0.lock().unwrap().restart_count, 1);
     {
         let mut plans = boundary.plans.lock().unwrap();
         plans.get_mut(&request.preview_id).unwrap().issued -= VALIDITY;
     }
-    assert_eq!(boundary.execute(ACTOR, request), Reason::RestartVerified);
+    assert_eq!(
+        boundary.execute(ACTOR, request).await,
+        Reason::RestartVerified
+    );
     {
         let mut plans = boundary.plans.lock().unwrap();
         plans.get_mut(&request.preview_id).unwrap().issued -= RETENTION;
     }
-    assert_eq!(boundary.execute(ACTOR, request), Reason::PreviewGone);
-    assert_eq!(host.boundary().execute(ACTOR, request), Reason::PreviewGone);
+    assert_eq!(boundary.execute(ACTOR, request).await, Reason::PreviewGone);
+    assert_eq!(
+        host.boundary().execute(ACTOR, request).await,
+        Reason::PreviewGone
+    );
 }
 
-#[test]
-fn state_revision_and_expiry_are_each_checked_before_mutation() {
+#[tokio::test]
+async fn state_revision_and_expiry_are_each_checked_before_mutation() {
     let host = TestHost::new();
     let boundary = host.boundary();
     for changed in [
@@ -157,14 +181,14 @@ fn state_revision_and_expiry_are_each_checked_before_mutation() {
         },
     ] {
         host.0.lock().unwrap().snapshot = INITIAL;
-        let request = confirmation(boundary.preview(ACTOR, TARGET).unwrap());
+        let request = confirmation(boundary.preview(ACTOR, TARGET).await.unwrap());
         host.0.lock().unwrap().snapshot = changed;
-        assert_eq!(boundary.execute(ACTOR, request), Reason::StateChanged);
+        assert_eq!(boundary.execute(ACTOR, request).await, Reason::StateChanged);
         host.0.lock().unwrap().snapshot = INITIAL;
-        assert_eq!(boundary.execute(ACTOR, request), Reason::StateChanged);
+        assert_eq!(boundary.execute(ACTOR, request).await, Reason::StateChanged);
     }
 
-    let request = confirmation(boundary.preview(ACTOR, TARGET).unwrap());
+    let request = confirmation(boundary.preview(ACTOR, TARGET).await.unwrap());
     boundary
         .plans
         .lock()
@@ -172,22 +196,22 @@ fn state_revision_and_expiry_are_each_checked_before_mutation() {
         .get_mut(&request.preview_id)
         .unwrap()
         .issued -= VALIDITY;
-    assert_eq!(boundary.execute(ACTOR, request), Reason::PreviewGone);
+    assert_eq!(boundary.execute(ACTOR, request).await, Reason::PreviewGone);
     assert_eq!(host.0.lock().unwrap().restart_count, 0);
 }
 
-#[test]
-fn outage_and_failed_readiness_require_a_new_preview_after_recovery() {
+#[tokio::test]
+async fn outage_and_failed_readiness_require_a_new_preview_after_recovery() {
     let host = TestHost::new();
     let boundary = host.boundary();
-    let before_outage = confirmation(boundary.preview(ACTOR, TARGET).unwrap());
+    let before_outage = confirmation(boundary.preview(ACTOR, TARGET).await.unwrap());
     host.0.lock().unwrap().online = false;
     assert_eq!(
-        boundary.preview(ACTOR, TARGET).unwrap_err(),
+        boundary.preview(ACTOR, TARGET).await.unwrap_err(),
         Reason::HostUnavailable
     );
     assert_eq!(
-        boundary.execute(ACTOR, before_outage),
+        boundary.execute(ACTOR, before_outage).await,
         Reason::HostUnavailable
     );
     {
@@ -196,25 +220,25 @@ fn outage_and_failed_readiness_require_a_new_preview_after_recovery() {
         runtime.readiness_after_restart = false;
     }
     assert_eq!(
-        boundary.execute(ACTOR, before_outage),
+        boundary.execute(ACTOR, before_outage).await,
         Reason::HostUnavailable
     );
     assert_eq!(host.0.lock().unwrap().restart_count, 0);
 
-    let before_failure = confirmation(boundary.preview(ACTOR, TARGET).unwrap());
+    let before_failure = confirmation(boundary.preview(ACTOR, TARGET).await.unwrap());
     assert_eq!(
-        boundary.execute(ACTOR, before_failure),
+        boundary.execute(ACTOR, before_failure).await,
         Reason::RecoveryRequired
     );
     host.0.lock().unwrap().readiness_after_restart = true;
     assert_eq!(
-        boundary.execute(ACTOR, before_failure),
+        boundary.execute(ACTOR, before_failure).await,
         Reason::RecoveryRequired
     );
-    let recovery = boundary.preview(ACTOR, TARGET).unwrap();
+    let recovery = boundary.preview(ACTOR, TARGET).await.unwrap();
     assert_eq!(recovery.snapshot.state, RuntimeState::Exited);
     assert_eq!(
-        boundary.execute(ACTOR, confirmation(recovery)),
+        boundary.execute(ACTOR, confirmation(recovery)).await,
         Reason::RestartVerified
     );
     assert_eq!(host.0.lock().unwrap().restart_count, 2);
@@ -292,10 +316,14 @@ async fn call(
 const PREVIEW: &str = "/v1/admin/service-restarts:preview";
 const EXECUTE: &str = "/v1/admin/service-restarts:execute";
 
+fn disabled_router(auth: Auth, deployment: Option<Uuid>) -> Router {
+    router(auth, Boundary::new(deployment, host::LocalHost::default()))
+}
+
 #[tokio::test]
 async fn server_checks_grant_target_and_selectors_and_fails_closed_without_a_host() {
-    let operator = routes(auth(&[PERMISSION], &[]), Some(TARGET.deployment_id));
-    let observer = routes(
+    let operator = disabled_router(auth(&[PERMISSION], &[]), Some(TARGET.deployment_id));
+    let observer = disabled_router(
         auth(
             &[
                 "platform.health.read",
@@ -307,11 +335,11 @@ async fn server_checks_grant_target_and_selectors_and_fails_closed_without_a_hos
         Some(TARGET.deployment_id),
     );
     // Even the exact permission string in tenant scope confers no platform authority.
-    let company_admin = routes(
+    let company_admin = disabled_router(
         auth(&[], &["tenant.admin", PERMISSION]),
         Some(TARGET.deployment_id),
     );
-    let business = routes(
+    let business = disabled_router(
         auth(&[], &["procurement.proposal.read"]),
         Some(TARGET.deployment_id),
     );
@@ -387,6 +415,9 @@ async fn server_checks_grant_target_and_selectors_and_fails_closed_without_a_hos
         )
     );
 }
+
+#[cfg(target_os = "linux")]
+mod socket_fixture;
 
 #[tokio::test]
 async fn authorized_http_preview_and_execution_use_the_exact_test_plan() {

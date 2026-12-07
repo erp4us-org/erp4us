@@ -322,18 +322,7 @@ async fn main() -> io::Result<()> {
         Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(io::Error::other(error)),
     };
-    let restart_deployment = match env::var("ERP4US_RESTART_DEPLOYMENT_ID") {
-        Ok(value) => Some(
-            value
-                .parse::<uuid::Uuid>()
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| io::Error::other("Invalid restart deployment ID"))?,
-        ),
-        Err(env::VarError::NotPresent) => None,
-        Err(error) => return Err(io::Error::other(error)),
-    };
-    let restart = restart::routes(auth.clone(), restart_deployment);
+    let restart = restart::routes(auth.clone());
     let (broker, heartbeat) = heartbeat::Observer::connect(
         &required("NATS_URL")?,
         ConnectOptions::with_user_and_password(

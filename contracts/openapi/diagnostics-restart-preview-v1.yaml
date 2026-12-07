@@ -46,8 +46,8 @@ paths:
         The first valid confirmation consumes the preview even on failure. An
         identical retry by the same authorized actor returns the recorded outcome
         for up to five minutes from preview issuance without another attempt. The
-        current fail-closed implementation retains receipts in one process only;
-        after owner restart an old preview cannot be used. Do not automatically
+        Diagnostics owner retains plans and receipts in one process only;
+        after Diagnostics restart an old preview cannot be used. Do not automatically
         issue a new preview after an uncertain result.
       requestBody:
         required: true
