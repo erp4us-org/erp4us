@@ -1933,7 +1933,12 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "erp4us-identity",
+ "erp4us-model-adapter",
+ "form_urlencoded",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "mongodb",
  "serde",
  "serde_json",

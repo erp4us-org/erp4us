@@ -1,0 +1,204 @@
+use super::*;
+use erp4us_model_adapter::v1::{ModelDescriptor, ProviderError, ProviderOutput, ProviderResponse};
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::time::{advance, sleep};
+
+struct Fake {
+    result: Result<&'static str, ProviderError>,
+    latency: Duration,
+    text: bool,
+    calls: AtomicUsize,
+}
+
+impl ModelProvider for Fake {
+    fn descriptor(&self) -> ModelDescriptor<'_> {
+        ModelDescriptor {
+            model_id: "fixture",
+            generation: self.text,
+            structured_proposals: false,
+            embedding_dimensions: None,
+        }
+    }
+
+    async fn invoke(
+        &self,
+        _request: ModelRequest<'_>,
+        _budget: CallBudget,
+    ) -> Result<ProviderResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        sleep(self.latency).await;
+        Ok(ProviderResponse {
+            output: ProviderOutput::Generation(self.result?.into()),
+            usage: None,
+        })
+    }
+}
+
+const QUESTION: &str = "Could you pull up SKU A-123 for me?";
+const VALID: &str = r#"{"intent":"article_sku","sku":"A-123"}"#;
+const ARTICLE: Catalog = Catalog::Article;
+
+fn fixture() -> (AllowedScope, Scope) {
+    let scope = Scope {
+        actor: Uuid::from_u128(1),
+        tenant: Uuid::from_u128(2),
+        organization: Uuid::from_u128(3),
+    };
+    (
+        AllowedScope {
+            tenant: scope.tenant,
+            organization: scope.organization,
+        },
+        scope,
+    )
+}
+
+fn fake(result: Result<&'static str, ProviderError>, latency: Duration) -> Fake {
+    Fake {
+        result,
+        latency,
+        text: true,
+        calls: AtomicUsize::new(0),
+    }
+}
+
+#[test]
+fn operator_routes_validate_capability_and_never_promote_nonfast_profiles() {
+    let (_, scope) = fixture();
+    let value = json!({
+        "scope": {"tenant": scope.tenant, "organization": scope.organization},
+        "egress": "loopback_no_upstream",
+        "calls_per_minute": 12,
+        "routes": {"assistant": "larger", "reasoning": "larger", "embedding": "vectors"},
+        "profiles": {"larger": {"capability": "text"}, "vectors": {"capability": "embedding"}}
+    });
+    let parse = |value| serde_json::from_value::<Config>(value).unwrap();
+    assert!(matches!(
+        parse(value.clone()).build().unwrap().health(),
+        Health::Unrouted
+    ));
+    let mut missing = value.clone();
+    missing["routes"]["fast"] = json!("missing");
+    assert!(matches!(
+        parse(missing).build(),
+        Err(ConfigError::MissingProfile)
+    ));
+    let mut invalid = value.clone();
+    invalid["routes"]["fast"] = json!("vectors");
+    assert!(matches!(
+        parse(invalid).build(),
+        Err(ConfigError::UnsupportedCapability)
+    ));
+    let mut remote = value;
+    remote["routes"]["fast"] = json!("larger");
+    remote["profiles"]["larger"]["openai"] = json!({
+        "endpoint": "192.0.2.1:8123", "model": "fixture", "max_input_tokens": 1024
+    });
+    assert!(matches!(
+        parse(remote).build(),
+        Err(ConfigError::InvalidProvider)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn scoped_calls_charge_worst_case_even_on_failure_and_recover_next_window() {
+    let (allowed, scope) = fixture();
+    let router = Router::new(
+        allowed,
+        Some(fake(Err(ProviderError::Unavailable), Duration::ZERO)),
+        1,
+    );
+    for foreign in [
+        Scope {
+            tenant: Uuid::from_u128(7),
+            ..scope
+        },
+        Scope {
+            organization: Uuid::from_u128(7),
+            ..scope
+        },
+    ] {
+        assert_eq!(
+            router.classify(foreign, QUESTION, ARTICLE).await,
+            Err(Clarification::ModelDisabled)
+        );
+    }
+    assert_eq!(
+        router.classify(scope, QUESTION, ARTICLE).await,
+        Err(Clarification::ModelUnavailable)
+    );
+    let other_actor = Scope {
+        actor: Uuid::from_u128(8),
+        ..scope
+    };
+    assert_eq!(
+        router.classify(other_actor, QUESTION, ARTICLE).await,
+        Err(Clarification::ModelBudget)
+    );
+    advance(WINDOW).await;
+    assert_eq!(
+        router.classify(other_actor, QUESTION, ARTICLE).await,
+        Err(Clarification::ModelUnavailable)
+    );
+    let ModelAdapter::Enabled(provider) = &router.adapter else {
+        panic!("fixture disabled")
+    };
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn drop_releases_the_single_slot_without_refunding_and_timeout_does_not_retry() {
+    let (allowed, scope) = fixture();
+    let router = Router::new(allowed, Some(fake(Ok(VALID), DEADLINE * 2)), 2);
+    let mut first = Box::pin(router.classify(scope, QUESTION, ARTICLE));
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("provider should still be in flight"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(
+        router.classify(scope, QUESTION, ARTICLE).await,
+        Err(Clarification::ModelBudget)
+    );
+    drop(first);
+    assert_eq!(
+        router.classify(scope, QUESTION, ARTICLE).await,
+        Err(Clarification::ModelTimedOut)
+    );
+    assert_eq!(
+        router.classify(scope, QUESTION, ARTICLE).await,
+        Err(Clarification::ModelBudget)
+    );
+    let ModelAdapter::Enabled(provider) = &router.adapter else {
+        panic!("fixture disabled")
+    };
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn disabled_and_incompatible_profiles_never_call_a_provider() {
+    let (allowed, scope) = fixture();
+    let disabled = Router::<Fake>::new(allowed, None, 1);
+    assert_eq!(
+        disabled.classify(scope, QUESTION, ARTICLE).await,
+        Err(Clarification::ModelDisabled)
+    );
+    let (allowed, _) = fixture();
+    let incompatible = Router::new(
+        allowed,
+        Some(Fake {
+            text: false,
+            ..fake(Ok(VALID), Duration::ZERO)
+        }),
+        1,
+    );
+    assert_eq!(
+        incompatible.classify(scope, QUESTION, ARTICLE).await,
+        Err(Clarification::ModelInvalid)
+    );
+    let ModelAdapter::Enabled(provider) = &incompatible.adapter else {
+        panic!("fixture disabled")
+    };
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+}

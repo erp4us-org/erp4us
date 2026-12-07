@@ -2,6 +2,7 @@
 mod bundle;
 mod lifecycle;
 mod store;
+mod workspace;
 
 use axum::{
     Json, Router,
@@ -229,6 +230,7 @@ async fn main() -> io::Result<()> {
     let port = required("ERP4US_REGISTRY_PORT")?
         .parse::<u16>()
         .map_err(|_| io::Error::other("Invalid ERP4US_REGISTRY_PORT"))?;
+    let workspace = workspace::load(registry.auth.clone())?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     tracing::info!(
         port = listener.local_addr()?.port(),
@@ -252,8 +254,9 @@ async fn main() -> io::Result<()> {
                 post(|State(registry), request| change(registry, request, Transition::Deactivate)),
             )
             .layer(DefaultBodyLimit::max(64 * 1024))
-            .layer(middleware::map_response(response_headers))
-            .with_state(registry),
+            .with_state(registry)
+            .merge(workspace)
+            .layer(middleware::map_response(response_headers)),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;

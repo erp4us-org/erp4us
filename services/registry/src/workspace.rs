@@ -1,0 +1,263 @@
+//! Read-only Agent Gateway pilot mounted in the existing Registry process.
+mod intent;
+mod model;
+mod owner;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_model_adapter::v1::OpenAiProvider;
+use intent::{Catalog, Clarification, MAX_QUESTION_BYTES, Parse};
+use owner::{Missing, Observation, Owners};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, value::RawValue};
+use std::{env, io, io::Read, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{sync::Semaphore, time::timeout};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    master_data: SocketAddr,
+    inventory: SocketAddr,
+    model: Option<model::Config>,
+}
+
+struct Workspace {
+    auth: Auth,
+    owners: Owners,
+    model: Result<Option<model::Router<OpenAiProvider>>, model::ConfigError>,
+    requests: Semaphore,
+}
+
+impl Workspace {
+    fn model(&self) -> Option<&model::Router<OpenAiProvider>> {
+        self.model.as_ref().ok()?.as_ref()
+    }
+
+    fn model_health(&self) -> model::Health {
+        match &self.model {
+            Ok(Some(model)) => model.health(),
+            Ok(None) => model::Health::Disabled,
+            Err(_) => model::Health::Misconfigured,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Goal {
+    text: String,
+    warehouse_id: Option<String>,
+    #[serde(default)]
+    allow_model: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Source {
+    Deterministic,
+    Model,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ResultBody {
+    Answer {
+        source: Source,
+        evidence: String,
+        data: Value,
+    },
+    NoMatch {
+        source: Source,
+        evidence: String,
+    },
+    NoStockEvidence {
+        source: Source,
+        evidence: String,
+    },
+    Clarification {
+        reason: Clarification,
+    },
+}
+
+fn clarify(reason: Clarification) -> Json<ResultBody> {
+    Json(ResultBody::Clarification { reason })
+}
+
+impl Goal {
+    async fn extract(request: Request) -> Result<Self, StatusCode> {
+        let Json(raw) = timeout(
+            Duration::from_secs(5),
+            Json::<Box<RawValue>>::from_request(request, &()),
+        )
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|error| match error.status() {
+            StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE => error.status(),
+            _ => StatusCode::BAD_REQUEST,
+        })?;
+        if !raw.get().starts_with('{') {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        serde_json::from_str(raw.get()).map_err(|_| StatusCode::BAD_REQUEST)
+    }
+
+    fn warehouse(&self) -> Result<Option<Uuid>, StatusCode> {
+        self.warehouse_id
+            .as_deref()
+            .map(|value| {
+                Uuid::try_parse(value)
+                    .ok()
+                    .filter(|id| !id.is_nil() && id.to_string() == value)
+                    .ok_or(StatusCode::BAD_REQUEST)
+            })
+            .transpose()
+    }
+}
+
+struct Grants {
+    scope: Scope,
+    catalog: Vec<Catalog>,
+}
+
+impl Grants {
+    fn resolve(auth: &Auth, headers: &HeaderMap) -> Result<Self, StatusCode> {
+        let mut catalog = Vec::with_capacity(2);
+        let mut scope = None;
+        // Missing permission for one operation need not prevent another authorized read.
+        for operation in [Catalog::Article, Catalog::Stock] {
+            match auth.authorize(headers, operation.permission()) {
+                Ok(verified) => {
+                    scope = Some(verified);
+                    catalog.push(operation);
+                }
+                Err(Denial::Forbidden) => {}
+                Err(denial) => return Err(super::denial_status(denial)),
+            }
+        }
+        Ok(Self {
+            scope: scope.ok_or(StatusCode::FORBIDDEN)?,
+            catalog,
+        })
+    }
+}
+
+async fn evaluate(
+    State(workspace): State<Arc<Workspace>>,
+    request: Request,
+) -> Result<Json<ResultBody>, StatusCode> {
+    let _slot = workspace
+        .requests
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let grants = Grants::resolve(&workspace.auth, request.headers())?;
+    let mut bearer = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .clone();
+    bearer.set_sensitive(true);
+    let goal = Goal::extract(request).await?;
+    let question = goal.text.trim();
+    if question.is_empty()
+        || goal.text.len() > MAX_QUESTION_BYTES
+        || goal.text.chars().any(char::is_control)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let warehouse = goal.warehouse()?;
+    let (intent, source) = match intent::parse(question) {
+        Parse::Read(intent) => (intent, Source::Deterministic),
+        Parse::Clarify(reason) => return Ok(clarify(reason)),
+        Parse::Paraphrase(candidate) => {
+            if !grants.catalog.contains(&candidate) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            if candidate == Catalog::Stock && warehouse.is_none() {
+                return Ok(clarify(Clarification::Warehouse));
+            }
+            let Some(model) = workspace.model().filter(|_| goal.allow_model) else {
+                return Ok(clarify(Clarification::ModelDisabled));
+            };
+            match model.classify(grants.scope, question, candidate).await {
+                Ok(intent) => (intent, Source::Model),
+                Err(reason) => return Ok(clarify(reason)),
+            }
+        }
+    };
+    if !grants.catalog.contains(&intent.catalog()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Some(read) = workspace.owners.read(intent, warehouse) else {
+        return Ok(clarify(Clarification::Warehouse));
+    };
+    let observation = read.observe(grants.scope, &bearer).await?;
+    let evidence = read.evidence;
+    Ok(Json(match observation {
+        Observation::Answer(data) => ResultBody::Answer {
+            source,
+            evidence,
+            data,
+        },
+        Observation::Missing(Missing::Article) => ResultBody::NoMatch { source, evidence },
+        Observation::Missing(Missing::StockEvidence) => {
+            ResultBody::NoStockEvidence { source, evidence }
+        }
+    }))
+}
+
+async fn health(State(workspace): State<Arc<Workspace>>, headers: HeaderMap) -> Response {
+    match workspace
+        .auth
+        .authorize_platform(&headers, "platform.health.read")
+    {
+        Ok(()) => Json(serde_json::json!({
+            "fast": workspace.model_health(),
+            "last_observation": workspace.model().and_then(model::Router::last_observation),
+            "configuration_error": workspace.model.as_ref().err()
+        }))
+        .into_response(),
+        Err(denial) => super::denial_status(denial).into_response(),
+    }
+}
+
+pub(super) fn load(auth: Auth) -> io::Result<Router> {
+    let Some(path) = env::var_os("ERP4US_WORKSPACE_INTENT_CONFIG") else {
+        return Ok(Router::new());
+    };
+    let invalid = || io::Error::other("Invalid workspace intent configuration");
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| invalid())?
+        .take(16 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    if bytes.len() > 16 * 1024 {
+        return Err(invalid());
+    }
+    let config: Config = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    router(auth, config)
+}
+
+fn router(auth: Auth, config: Config) -> io::Result<Router> {
+    let owners = Owners::new(config.master_data, config.inventory)
+        .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
+    let model = config.model.map(model::Config::build).transpose();
+    let state = Workspace {
+        auth,
+        owners,
+        model,
+        requests: Semaphore::new(4),
+    };
+    Ok(Router::new()
+        .route("/v1/workspace/goals", post(evaluate))
+        .route("/v1/admin/workspace-model-health", get(health))
+        .layer(DefaultBodyLimit::max(2048))
+        .with_state(Arc::new(state)))
+}
