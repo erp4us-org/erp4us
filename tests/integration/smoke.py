@@ -332,7 +332,7 @@ def verify_rename(path, original, writer, reader):
     assert request(path, bearer=reader)[2] == winner
 
 
-def verify_supplier_catalog(original, writer, reader, foreign_article_ids):
+def verify_supplier_catalog(compose, original, writer, reader, foreign_article_ids):
     steward = token(subject="synthetic-catalog-steward")
     endpoint = "/v1/supplier-catalog"
 
@@ -346,6 +346,11 @@ def verify_supplier_catalog(original, writer, reader, foreign_article_ids):
 
     def find(supplier, value="77", scope=(TENANT, ORGANIZATION), *, bearer=steward):
         return request(f"{endpoint}?supplierId={supplier}&value={value}", bearer=bearer, scope=scope)
+
+    def preview(supplier, *lines, bearer=steward, scope=(TENANT, ORGANIZATION)):
+        csv = "\n".join(("supplier_item_id,price,currency,unit,effective_date", *lines))
+        payload = json.dumps({"supplierId": supplier, "csv": csv}).encode()
+        return request(f"{endpoint}:preview-prices", payload, bearer, scope)
 
     suffix = uuid4().hex[:12].upper()
     a, b, customer = [
@@ -380,10 +385,81 @@ def verify_supplier_catalog(original, writer, reader, foreign_article_ids):
     assert find(a, "55")[0] == 404
     assert find(a)[2] == {"articleId": original["id"]}
     assert find(b)[2] == find(a, "077")[2] == {"articleId": other}
+    external_binding = {"supplierId": foreign_supplier, "value": "77", "articleId": foreign_article_ids[0]}
+    assert import_bindings(external_binding, scope=(TENANT, OTHER_ORGANIZATION))[0] == 204
     for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
         status, _, denied = find(a, scope=scope)
         assert status == 404 and denied == find(str(uuid4()), scope=scope)[2]
         assert import_bindings(first, scope=scope)[0] == 404
+
+    line = "77,12.50,EUR,EA,2027-03-17"
+    assert preview(a, line, bearer=None)[0] == 401
+    assert preview(a, line, bearer=reader)[0] == 403
+    assert preview(a, line, bearer=writer, scope=(TENANT, OTHER_ORGANIZATION))[0] == 403
+    before = request(f"/v1/articles/{original['id']}", bearer=reader)[2]
+    collection_counts = (
+        "print(JSON.stringify(['articles', 'partners', 'supplier_catalog', 'outbox']"
+        ".map(name => db.getCollection(name).countDocuments({}))))"
+    )
+    counts_before = mongo_eval(compose, collection_counts) if "--outbox" in sys.argv else None
+    invalid = "77,=1+2,EUR,EA,2027-03-17"
+    conflict = "077,12.50,EUR,EA,2027-03-18"
+    unknown = "55,1.00,EUR,EA,2027-03-17"
+    rows = (line, line, invalid, "077,12.50,EUR,EA,2027-03-17", conflict, unknown)
+    status, headers, result = preview(a, *rows)
+    assert status == 200 and headers["Cache-Control"] == "no-store"
+    assert result["supplierId"] == a
+    assert [(row["sourceLine"], row["source"]) for row in result["rows"]] == list(enumerate(rows, 2))
+    assert result["rows"][0]["proposed"] == {
+        "supplierItemId": "77", "price": "12.50", "currency": "EUR",
+        "unit": "EA", "effectiveDate": "2027-03-17",
+    }
+    assert [row["outcome"] for row in result["rows"]] == [
+        {"status": "currentPriceUnknown", "articleId": original["id"],
+         "mappingSource": "master-data.supplier-catalog"},
+        {"status": "duplicateRow"},
+        {"status": "invalidRow", "reason": "price"},
+        {"status": "conflictingRows"}, {"status": "conflictingRows"},
+        {"status": "mappingNotFound"},
+    ]
+    assert "proposed" not in result["rows"][2]
+    assert preview(a, *rows)[2] == result
+    assert preview(b, line)[2]["rows"][0]["outcome"]["articleId"] == other
+    assert preview(foreign_supplier, line, scope=(TENANT, OTHER_ORGANIZATION))[2]["rows"][0][
+        "outcome"]["articleId"] == foreign_article_ids[0]
+    missing = [{"status": "mappingNotFound"}]
+    for supplier, scope in ((foreign_supplier, (TENANT, ORGANIZATION)),
+                            (a, (TENANT, OTHER_ORGANIZATION)),
+                            (a, (OTHER_TENANT, EXTERNAL_ORGANIZATION))):
+        assert [row["outcome"] for row in preview(supplier, line, scope=scope)[2]["rows"]] == missing
+    assert preview(a)[0] == 422
+    assert preview(a, *[line] * 21)[0] == 422
+    assert preview(a, "X" * 4096)[0] == 413
+    assert request(f"/v1/articles/{original['id']}", bearer=reader)[2] == before
+    assert find(a)[2] == {"articleId": original["id"]}
+    assert find(a, "55")[0] == 404
+
+    if "--outbox" in sys.argv:
+        assert mongo_eval(compose, collection_counts) == counts_before
+        # A storage fault must not leak its details or yield an apparently complete preview.
+        key = json.dumps({"_id": {"tenant": TENANT, "organization": ORGANIZATION,
+                                  "supplier": a, "scheme": "supplier-catalog", "value": "77"}})
+
+        def set_target(article_id):
+            update = json.dumps({"$set": {"articleId": article_id}})
+            return mongo_eval(compose, f"print(db.supplier_catalog.updateOne({key}, {update}).matchedCount)")
+
+        try:
+            assert set_target("unreadable") == 1
+            status, _, unavailable = preview(a, line, unknown, invalid)
+            assert status == 200
+            assert [row["outcome"] for row in unavailable["rows"]] == [
+                {"status": "mappingUnavailable"}, {"status": "mappingUnavailable"},
+                {"status": "invalidRow", "reason": "price"},
+            ]
+        finally:
+            assert set_target(original["id"]) == 1
+        assert preview(a, *rows)[2] == result
 
 
 def main():
@@ -468,7 +544,7 @@ def main():
     if "--restore" in sys.argv:
         verify_restore(compose, path, body, payload)
     verify_rename(path, body, writer, reader)
-    verify_supplier_catalog(body, writer, reader, foreign_article_ids)
+    verify_supplier_catalog(compose, body, writer, reader, foreign_article_ids)
     print("Master Data HTTP smoke passed" + (" (including restart)" if "--restart" in sys.argv else ""))
 
 

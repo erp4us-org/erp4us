@@ -4,6 +4,7 @@ mod http;
 mod partners;
 mod store;
 mod supplier_catalog;
+mod supplier_price_preview;
 mod units;
 
 use std::{env, io, net::SocketAddr};

@@ -2,7 +2,7 @@ use crate::{
     domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name, validate_sku},
     partners,
     store::{InsertError, Store},
-    supplier_catalog,
+    supplier_catalog, supplier_price_preview,
 };
 use axum::{
     Extension, Json, Router,
@@ -108,6 +108,13 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
         .route(
             "/v1/supplier-catalog",
             get(supplier_catalog::find).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.supplier-catalog.read"),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/supplier-catalog:preview-prices",
+            post(supplier_price_preview::preview).layer(middleware::from_fn_with_state(
                 (auth.clone(), "master-data.supplier-catalog.read"),
                 authorize,
             )),

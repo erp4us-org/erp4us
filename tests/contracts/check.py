@@ -1133,6 +1133,21 @@ for invalid in ({"value": " "}, {"value": "77\n"}, {"supplierId": str(UUID(int=0
                 {"organizationId": str(uuid4())}):
     assert not supplier_import.is_valid({"bindings": [{**binding, **invalid}]})
 assert not supplier_import.is_valid({"bindings": [binding] * 21})
+supplier_prices = validator("supplier-price-preview-v1.json")
+price_row = {
+    "sourceLine": 2, "source": "M-48,12.50,EUR,EA,2027-03-17",
+    "proposed": {"supplierItemId": "M-48", "price": "12.50", "currency": "EUR",
+                 "unit": "EA", "effectiveDate": "2027-03-17"},
+    "outcome": {"status": "currentPriceUnknown", "articleId": binding["articleId"],
+                "mappingSource": "master-data.supplier-catalog"},
+}
+supplier_prices.validate({"supplierId": binding["supplierId"], "rows": [price_row]})
+for invalid in (
+    {**price_row, "proposed": {**price_row["proposed"], "price": 12.50}},
+    {**price_row, "outcome": {"status": "mappingUnavailable", "articleId": binding["articleId"]}},
+    {**price_row, "outcome": {"status": "invalidRow", "reason": "price"}},
+):
+    assert not supplier_prices.is_valid({"supplierId": binding["supplierId"], "rows": [invalid]})
 check_article_reader(api, article_schema, previous_article)
 
 additive = deepcopy(article_schema)

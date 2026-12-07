@@ -286,6 +286,66 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/supplier-catalog:preview-prices:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: previewSupplierCatalogPrices
+      summary: Preview synthetic supplier prices against scoped Article bindings without writing.
+      description: |
+        Requires master-data.supplier-catalog.read. The JSON body is limited to 4096 bytes.
+        The CSV uses the exact header `supplier_item_id,price,currency,unit,effective_date`
+        and 1 to 20 unquoted data lines, with LF or CRLF and an optional final line ending.
+        The supplier is selected once for the file. Item IDs are case-sensitive ASCII
+        letters, digits, dot, underscore or hyphen, starting with a letter or digit
+        (1 to 64 characters). Price is a non-negative decimal with 1 to 7 integral
+        digits (no redundant leading zero) and exactly two fractional digits. Currency
+        is three uppercase ASCII letters and unit is 1 to 12 uppercase ASCII letters
+        or digits starting with a letter. These codes are syntactic; the preview does
+        not verify or convert them. Effective date is a Gregorian date (YYYY-MM-DD,
+        year 0001 to 9999). Quoted cells, whitespace around cells and formulas are unsupported.
+
+        Each data line is returned in input order. For an item with identical valid
+        proposals, only the first is looked up; later rows are marked duplicate.
+        Different proposals, including different effective dates, mark all valid rows
+        for that item conflicting. Invalid lines do not participate in duplicate detection.
+        Bindings are immutable, unique within scope and have no revision field.
+        Transaction-specific Procurement prices are not current supplier catalogue terms;
+        there is no authoritative source for old price, its revision, freshness, or
+        comparable currency and unit, so a binding match only establishes the Article.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [supplierId, csv]
+              properties:
+                supplierId: { $ref: ../schemas/import-supplier-catalog-v1.json#/$defs/nonNilUuid }
+                csv: { type: string }
+            example:
+              supplierId: "11111111-1111-4111-8111-111111111111"
+              csv: |
+                supplier_item_id,price,currency,unit,effective_date
+                M-48,12.50,EUR,EA,2027-03-17
+      responses:
+        '200':
+          description: A typed, read-only preview. An unavailable binding lookup marks all lookup candidates unavailable.
+          content:
+            application/json:
+              schema: { $ref: ../schemas/supplier-price-preview-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422':
+          description: Invalid supplier ID, CSV header or row count (no rows processed).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
   /v1/units:register:
     parameters:
       - $ref: '#/components/parameters/Tenant'
