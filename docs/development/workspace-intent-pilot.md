@@ -54,14 +54,10 @@ To opt one verified tenant/organization into model assistance, add `model`:
 
 Role names are provider-neutral. `fast`, `assistant` and `reasoning` require
 `text`; `embedding` requires `embedding`. Profiles with `structured_proposal`
-do not satisfy text routes. The pilot invokes only `fast`. The other aliases
-are optional metadata; they never connect, load a secret or provide fallback.
-Embeddings are explicitly disabled, including when an embedding alias is
-present. There is no `/v1/embeddings` transport, document forwarding or index
-integration. Under [#235](https://github.com/erp4us-org/erp4us/issues/235)
-and [#248](https://github.com/erp4us-org/erp4us/issues/248), a future embedding
-slice must prove separate egress approval, bounded input and batch sizes,
-configured dimensions checked on each result, and index compatibility/reindexing.
+do not satisfy text routes. The pilot invokes only `fast`. `assistant` and
+`reasoning` are optional metadata; they never connect, load a secret or
+provide fallback. An embedding profile may declare its own provider model
+ID and input limits for validation. No embedding profile is callable.
 
 An unrouted `fast` leaves deterministic routing available. A missing profile,
 incompatible capability or invalid active adapter disables model calls and
@@ -110,6 +106,47 @@ No gateway, model alias, CA or credential is supplied by the distribution.
   }
 }
 ```
+
+For [#325](https://github.com/erp4us-org/erp4us/issues/325), an operator can
+replace the metadata-only `retrieval-vectors` entry with this example. The
+same endpoint and secret policy applies as for chat; Registry validates
+operator files locally without opening a connection.
+
+```json
+{
+  "capability": "embedding",
+  "openai": {
+    "endpoint": {
+      "origin": "https://models.example.invalid:8443",
+      "connect_ip": "192.0.2.10",
+      "ca_file": "/run/erp4us/model-ca.der"
+    },
+    "model": "operator-vector-alias",
+    "max_input_tokens": 512,
+    "secret_file": "/run/erp4us/embedding-token"
+  },
+  "embedding": {
+    "dimensions": 768,
+    "max_batch_size": 8,
+    "index_version": "vectors-v1",
+    "index": {"model_id": "operator-vector-alias", "dimensions": 768, "index_version": "vectors-v1"}
+  }
+}
+```
+
+The embedding model ID must differ from the active chat model ID. Input
+tokens use the existing adapter bound (1–2048); dimensions must fit the
+adapter descriptor (1–65535), and batch size is 1–32 inputs. The declared index
+must match the embedding model ID, dimensions and index version exactly.
+Index versions are nonempty, case-sensitive identifiers of up to 128 ASCII
+letters, digits, dots, underscores or hyphens. This compares operator metadata
+only. Registry never connects to or creates an index, calls `/v1/embeddings`,
+or forwards customer data for embedding. Changing model space or index
+version requires a separately reviewed reindex plan before future retrieval.
+The next adapter slice under [#235](https://github.com/erp4us-org/erp4us/issues/235)
+must implement the embedding transport with separate execution policy,
+bounded batches and response shape/dimension validation; retrieval remains
+separate under [#248](https://github.com/erp4us-org/erp4us/issues/248).
 
 - `origin` is `https://` plus a DNS hostname and optional port (default 443).
   No IP literal in the origin, path (including a trailing slash), userinfo,
@@ -215,6 +252,21 @@ readiness guarantee or evidence that a proposal was valid. `configuration_error`
 is `policy`, `missing_profile`, `unsupported_capability`, `invalid_provider`,
 `invalid_secret`, `invalid_trust_anchor` or `null`. The report does not expose profile
 names, endpoints, secrets, question text or usage details.
+
+The additive `capabilities` object has `chat` (the `fast` route only) and
+`embedding`. Each entry has `configured` (a route is declared, even if its
+configuration fails validation), `usable` (Registry has a locally callable
+adapter), and `reason` (`null` when usable). No model config yields `disabled`;
+no route yields `unrouted`. Configuration failures use the categories above.
+An embedding route without metadata reports `missing_embedding_settings`;
+invalid dimensions, batch size, index version or a reused chat model ID report
+`invalid_embedding_settings`. A missing or mismatched index declaration
+reports `incompatible_index`. A valid embedding declaration reports
+`adapter_unavailable` and has `usable: false`. Embedding-specific validation
+does not disable chat. Existing shared policy and route-reference validation
+still applies to both. `last_observation` remains the indication of runtime
+chat failures, independent of local usability; the status endpoint never
+probes a provider. The original top-level fields retain their existing meanings.
 
 Disable model assistance by removing `model` and recreating Registry; remove
 `ERP4US_WORKSPACE_INTENT_CONFIG` to remove both pilot routes. No data migration.

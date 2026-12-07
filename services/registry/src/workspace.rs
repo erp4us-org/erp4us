@@ -31,20 +31,20 @@ struct Config {
 struct Workspace {
     auth: Auth,
     owners: Owners,
-    model: Result<Option<model::Router<OpenAiProvider>>, model::ConfigError>,
+    model: Option<model::Configuration>,
     requests: Semaphore,
 }
 
 impl Workspace {
     fn model(&self) -> Option<&model::Router<OpenAiProvider>> {
-        self.model.as_ref().ok()?.as_ref()
+        self.model.as_ref()?.fast.as_ref().ok()
     }
 
     fn model_health(&self) -> model::Health {
-        match &self.model {
-            Ok(Some(model)) => model.health(),
-            Ok(None) => model::Health::Disabled,
-            Err(_) => model::Health::Misconfigured,
+        match self.model.as_ref().map(|config| &config.fast) {
+            Some(Ok(model)) => model.health(),
+            None => model::Health::Disabled,
+            Some(Err(_)) => model::Health::Misconfigured,
         }
     }
 }
@@ -217,13 +217,25 @@ async fn health(State(workspace): State<Arc<Workspace>>, headers: HeaderMap) -> 
         .auth
         .authorize_platform(&headers, "platform.health.read")
     {
-        Ok(()) => Json(serde_json::json!({
-            "fast": workspace.model_health(),
-            "embedding": model::Health::Disabled,
-            "last_observation": workspace.model().and_then(model::Router::last_observation),
-            "configuration_error": workspace.model.as_ref().err()
-        }))
-        .into_response(),
+        Ok(()) => {
+            let config = workspace.model.as_ref();
+            let chat = config.map_or_else(
+                model::CapabilityStatus::disabled,
+                model::Configuration::chat_status,
+            );
+            let embedding = model::CapabilityStatus::disabled();
+            Json(serde_json::json!({
+                "fast": workspace.model_health(),
+                "embedding": model::Health::Disabled,
+                "last_observation": workspace.model().and_then(model::Router::last_observation),
+                "configuration_error": config.and_then(|config| config.fast.as_ref().err()),
+                "capabilities": {
+                    "chat": chat,
+                    "embedding": config.map_or(&embedding, |config| &config.embedding)
+                }
+            }))
+            .into_response()
+        }
         Err(denial) => super::denial_status(denial).into_response(),
     }
 }
@@ -249,7 +261,7 @@ pub(super) fn load(auth: Auth) -> io::Result<Router> {
 fn router(auth: Auth, config: Config) -> io::Result<Router> {
     let owners = Owners::new(config.master_data, config.inventory)
         .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
-    let model = config.model.map(model::Config::build).transpose();
+    let model = config.model.map(model::Config::build);
     let state = Workspace {
         auth,
         owners,
