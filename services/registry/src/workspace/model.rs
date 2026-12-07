@@ -90,6 +90,24 @@ pub(super) struct Config {
 struct Profile {
     capability: Capability,
     openai: Option<OpenAi>,
+    embedding: Option<EmbeddingSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddingSettings {
+    dimensions: u32,
+    max_batch_size: u32,
+    index_version: String,
+    index: Option<EmbeddingIndex>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddingIndex {
+    model_id: String,
+    dimensions: u32,
+    index_version: String,
 }
 
 #[derive(Deserialize)]
@@ -125,10 +143,13 @@ pub(super) enum ConfigError {
     InvalidProvider,
     InvalidSecret,
     InvalidTrustAnchor,
+    MissingEmbeddingSettings,
+    InvalidEmbeddingSettings,
+    IncompatibleIndex,
 }
 
 impl Config {
-    fn fast_profile(&self) -> Result<Option<(&str, &Profile)>, ConfigError> {
+    fn validate_routes(&self) -> Result<(), ConfigError> {
         if !(1..=60).contains(&self.calls_per_minute)
             || self.scope.tenant.is_nil()
             || self.scope.organization.is_nil()
@@ -141,25 +162,141 @@ impl Config {
                 return Err(ConfigError::UnsupportedCapability);
             }
         }
-        Ok(self
-            .routes
-            .get(&Role::Fast)
-            .and_then(|id| self.profiles.get(id).map(|profile| (id.as_str(), profile))))
+        Ok(())
     }
 
-    pub(super) fn build(self) -> Result<Router<OpenAiProvider>, ConfigError> {
-        let provider = match self.fast_profile()? {
-            None => None,
-            Some((id, profile)) => {
-                let config = profile
+    fn profile(&self, role: Role) -> Option<(&str, &Profile)> {
+        let id = self.routes.get(&role)?;
+        Some((id, self.profiles.get(id)?))
+    }
+
+    pub(super) fn build(self) -> Configuration {
+        let validation = self.validate_routes();
+        let chat = self.profile(Role::Fast);
+        let provider = validation.and_then(|()| {
+            chat.map(|(id, profile)| {
+                profile
                     .openai
                     .as_ref()
-                    .ok_or(ConfigError::InvalidProvider)?;
-                Some(config.provider(id, self.egress)?)
-            }
-        };
-        Ok(Router::new(self.scope, provider, self.calls_per_minute))
+                    .ok_or(ConfigError::InvalidProvider)?
+                    .provider(id, self.egress)
+            })
+            .transpose()
+        });
+        let embedding = validation.and_then(|()| {
+            self.validate_embedding(chat.and_then(|(_, profile)| profile.openai.as_ref()))
+        });
+        Configuration {
+            chat_configured: self.routes.contains_key(&Role::Fast),
+            fast: provider.map(|provider| Router::new(self.scope, provider, self.calls_per_minute)),
+            embedding: CapabilityStatus::new(
+                self.routes.contains_key(&Role::Embedding),
+                Some(match embedding {
+                    Ok(()) => CapabilityReason::AdapterUnavailable,
+                    Err(error) => CapabilityReason::Invalid(error),
+                }),
+            ),
+        }
     }
+
+    fn validate_embedding(&self, chat: Option<&OpenAi>) -> Result<(), ConfigError> {
+        let Some((id, profile)) = self.profile(Role::Embedding) else {
+            return Ok(());
+        };
+        let settings = profile
+            .embedding
+            .as_ref()
+            .ok_or(ConfigError::MissingEmbeddingSettings)?;
+        let provider = profile
+            .openai
+            .as_ref()
+            .ok_or(ConfigError::InvalidProvider)?;
+        if !(1..=u32::from(u16::MAX)).contains(&settings.dimensions)
+            || !(1..=32).contains(&settings.max_batch_size)
+            || settings.index_version.is_empty()
+            || settings.index_version.len() > 128
+            || !settings
+                .index_version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            || chat.is_some_and(|chat| chat.model == provider.model)
+        {
+            return Err(ConfigError::InvalidEmbeddingSettings);
+        }
+        let index = settings
+            .index
+            .as_ref()
+            .ok_or(ConfigError::IncompatibleIndex)?;
+        if index.model_id != provider.model
+            || index.dimensions != settings.dimensions
+            || index.index_version != settings.index_version
+        {
+            return Err(ConfigError::IncompatibleIndex);
+        }
+        // The chat-only adapter constructor checks the shared operator
+        // boundary offline. Do not retain it or expose an embedding call path.
+        provider.provider(id, self.egress)?;
+        Ok(())
+    }
+}
+
+pub(super) struct Configuration {
+    chat_configured: bool,
+    pub(super) fast: Result<Router<OpenAiProvider>, ConfigError>,
+    pub(super) embedding: CapabilityStatus,
+}
+
+impl Configuration {
+    pub(super) fn chat_status(&self) -> CapabilityStatus {
+        CapabilityStatus::new(
+            self.chat_configured,
+            self.fast
+                .as_ref()
+                .err()
+                .copied()
+                .map(CapabilityReason::Invalid),
+        )
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct CapabilityStatus {
+    configured: bool,
+    usable: bool,
+    reason: Option<CapabilityReason>,
+}
+
+impl CapabilityStatus {
+    fn new(configured: bool, reason: Option<CapabilityReason>) -> Self {
+        let reason = if configured {
+            reason
+        } else {
+            Some(CapabilityReason::Unrouted)
+        };
+        Self {
+            configured,
+            usable: reason.is_none(),
+            reason,
+        }
+    }
+
+    pub(super) fn disabled() -> Self {
+        Self {
+            configured: false,
+            usable: false,
+            reason: Some(CapabilityReason::Disabled),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CapabilityReason {
+    Disabled,
+    Unrouted,
+    AdapterUnavailable,
+    #[serde(untagged)]
+    Invalid(ConfigError),
 }
 
 impl OpenAi {

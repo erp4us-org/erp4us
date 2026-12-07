@@ -124,7 +124,22 @@ def clarify(port, text, reason, **options):
     assert evaluate(port, text, **options) == {"kind": "clarification", "reason": reason}
 
 
-def verify(port, article, by_name, stock_path, seen):
+def verify_health(port, fast, observation=None, error=None, *, embedding_reason=None):
+    chat_reason = {"disabled": "disabled", "unrouted": "unrouted",
+                   "configured": None, "misconfigured": error}[fast]
+    assert call(port, (200,), HEALTH)[1] == {
+        "fast": fast, "embedding": "disabled", "last_observation": observation,
+        "configuration_error": error,
+        "capabilities": {
+            "chat": {"configured": fast in ("configured", "misconfigured"),
+                     "usable": fast == "configured", "reason": chat_reason},
+            "embedding": {"configured": embedding_reason is not None, "usable": False,
+                          "reason": embedding_reason or ("disabled" if fast == "disabled" else "unrouted")},
+        },
+    }
+
+
+def verify(port, article, by_name, stock_path, seen, *, embedding_reason=None):
     # Exact parsing wins even with a provider explicitly selected by the user.
     for text in ("Find article with SKU nm-1000", "Finde Artikel mit SKU NM-1000"):
         assert evaluate(port, text) == {
@@ -167,11 +182,9 @@ def verify(port, article, by_name, stock_path, seen):
     for text in ("Read the article with SKU NM-1000", "Lookup SKU NM-1000 please", "Look up the product SKU NM-1000"):
         clarify(port, text, "model_invalid")
     assert len(seen) == 7
+    call(port, (401,), HEALTH, subject=None)
     call(port, (403,), HEALTH, subject="synthetic-reader")
-    assert call(port, (200,), HEALTH)[1] == {
-        "fast": "configured", "embedding": "disabled", "last_observation": "responded",
-        "configuration_error": None,
-    }
+    verify_health(port, "configured", "responded", embedding_reason=embedding_reason)
 
 
 def fixture_ca(directory):
@@ -207,6 +220,10 @@ def verify_https(file, config, env, article, by_name, stock_path):
     secret_file = directory / "model-token"
     secret_file.touch(mode=0o600)
     secret_file.write_text(TLS_TOKEN + "\n")
+    vector_secret = directory / "vector-token"
+    vector_secret.touch(mode=0o600)
+    vector_token = "synthetic-embedding-only-token"
+    vector_secret.write_text(vector_token + "\n")
     with model_provider(tls) as (model_port, seen, requests):
         model = config["model"]
         model["egress"] = "trusted_https"
@@ -222,7 +239,28 @@ def verify_https(file, config, env, article, by_name, stock_path):
             "origin": origin, "connect_ip": "127.0.0.1", "ca_file": str(directory / "ca.der"),
         }
         openai["secret_file"] = str(secret_file)
-        redacted = (TLS_TOKEN, str(secret_file), TLS_HOST, ENGLISH, "synthetic-intent")
+        redacted = (TLS_TOKEN, str(secret_file), TLS_HOST, ENGLISH, "synthetic-intent",
+                    vector_token, str(vector_secret), "synthetic-vector-model", "fixture-index-v1")
+
+        # A previously supported metadata-only alias stays readable and cannot
+        # activate embedding or interfere with the configured chat route.
+        file.write_text(json.dumps(config))
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            verify_health(port, "configured", embedding_reason="missing_embedding_settings")
+
+        vectors = model["profiles"]["vectors"]
+        vectors["openai"] = openai | {
+            "model": "synthetic-vector-model", "max_input_tokens": 512, "secret_file": str(vector_secret),
+        }
+        vectors["embedding"] = {
+            "dimensions": 768, "max_batch_size": 8, "index_version": "fixture-index-v1",
+            "index": {"model_id": "synthetic-vector-model", "dimensions": 768, "index_version": "fixture-index-v1"},
+        }
+        candidate = deepcopy(config)
+        candidate["model"]["profiles"]["vectors"]["openai"]["secret_file"] = None
+        file.write_text(json.dumps(candidate))
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            verify_health(port, "configured", embedding_reason="invalid_secret")
 
         def verify_configuration(changes, error, *, egress="trusted_https", reason="model_disabled"):
             candidate = deepcopy(config)
@@ -231,10 +269,9 @@ def verify_https(file, config, env, article, by_name, stock_path):
             file.write_text(json.dumps(candidate))
             with registry(env, forbidden_log_text=redacted) as (port, _):
                 clarify(port, ENGLISH, reason)
-                assert call(port, (200,), HEALTH)[1] == {
-                    "fast": "misconfigured" if error else "configured", "embedding": "disabled",
-                    "last_observation": None if error else "unavailable", "configuration_error": error,
-                }
+                verify_health(port, "misconfigured" if error else "configured",
+                              None if error else "unavailable", error,
+                              embedding_reason="policy" if egress != "trusted_https" else "adapter_unavailable")
                 assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
 
         verify_configuration({}, "policy", egress="loopback_no_upstream")
@@ -256,18 +293,17 @@ def verify_https(file, config, env, article, by_name, stock_path):
 
         file.write_text(json.dumps(config))
         with registry(env, forbidden_log_text=redacted) as (port, _):
+            verify_health(port, "configured", embedding_reason="adapter_unavailable")
+            assert not requests, "model health sent a provider request"
             call(port, (400,), GOAL, body={"text": ENGLISH, "allow_model": True, "url": origin})
-            verify(port, article, by_name, stock_path, seen)
+            verify(port, article, by_name, stock_path, seen, embedding_reason="adapter_unavailable")
             clarify(port, REDIRECT, "model_invalid")
             clarify(port, NO_USAGE, "model_invalid")
             clarify(port, EXCESS_USAGE, "model_budget")
             clarify(port, FAILURE, "model_unavailable")
             clarify(port, SLOW, "model_timed_out")
             clarify(port, ENGLISH, "model_budget")
-            assert call(port, (200,), HEALTH)[1] == {
-                "fast": "configured", "embedding": "disabled", "last_observation": "timed_out",
-                "configuration_error": None,
-            }
+            verify_health(port, "configured", "timed_out", embedding_reason="adapter_unavailable")
         assert len(seen) == 12 and requests == ["/v1/chat/completions"] * 12
 
 
@@ -313,10 +349,7 @@ def exercise(uris, mongo, internal, directory):
         file.write_text(json.dumps(config))
         workspace_env = env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(file)}
         with registry(workspace_env) as (port, _):
-            assert call(port, (200,), HEALTH)[1] == {
-                "fast": "disabled", "embedding": "disabled", "last_observation": None,
-                "configuration_error": None,
-            }
+            verify_health(port, "disabled")
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
             clarify(port, ENGLISH, "model_disabled")
         with model_provider() as (model_port, seen, _):
@@ -337,10 +370,7 @@ def exercise(uris, mongo, internal, directory):
             with registry(workspace_env) as (port, _):
                 clarify(port, ENGLISH, "model_disabled")
                 assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
-                assert call(port, (200,), HEALTH)[1] == {
-                    "fast": "misconfigured", "embedding": "disabled", "last_observation": None,
-                    "configuration_error": "missing_profile",
-                }
+                verify_health(port, "misconfigured", error="missing_profile")
             assert len(seen) == 7
             config["model"]["routes"]["fast"] = "fixture"
         with socket.socket() as offline:
@@ -352,10 +382,7 @@ def exercise(uris, mongo, internal, directory):
             with registry(workspace_env) as (port, _):
                 clarify(port, ENGLISH, "model_unavailable")
                 assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
-                assert call(port, (200,), HEALTH)[1] == {
-                    "fast": "configured", "embedding": "disabled", "last_observation": "unavailable",
-                    "configuration_error": None,
-                }
+                verify_health(port, "configured", "unavailable")
         verify_https(file, config, workspace_env, article, by_name, stock_path)
         assert call(article_port, (200,), ARTICLE)[1] == article
     assert snapshot() == before, "workspace reads changed the persisted stock balances"
