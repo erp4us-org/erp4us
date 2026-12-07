@@ -610,6 +610,51 @@ jobs:
           arch: ${{ matrix.arch }}
           cache-from: type=gha,scope=${{ matrix.service }}-${{ matrix.arch }}-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope={0}-{1}-{2}', matrix.service, matrix.arch, env.CACHE_NAMESPACE) || '' }}
+  registry-image:
+    needs: [impact, infra]
+    if: ${{ !cancelled() && needs.infra.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.rust != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+      COMPOSE_PROJECT_NAME: registry-image-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          version: v28.5.2
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+          set-host: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          version: v0.31.1
+          cache-binary: false
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
+      - name: Read the tested source timestamp
+        id: registry-source
+        run: git show -s --format='epoch=%ct' HEAD >> "$GITHUB_OUTPUT"
+      - name: Build, attest and scan the Registry runtime
+        uses: ./.github/actions/runtime-image
+        with:
+          service: registry
+          arch: amd64
+          candidate-input: ${{ runner.temp }}/registry-runtime
+          source-date-epoch: ${{ steps.registry-source.outputs.epoch }}
+          cache-from: type=gha,scope=registry-${{ env.CACHE_NAMESPACE }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope=registry-{0}', env.CACHE_NAMESPACE) || '' }}
+      - name: Exercise the exact image with isolated synthetic loopback services
+        run: TMPDIR="$RUNNER_TEMP" bash tests/integration/registry_image.sh
+      - name: Retain the optional candidate after image checks on canonical main
+        if: github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: registry-runtime-linux-amd64-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/registry-runtime
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
   audit:
     needs: impact
     if: ${{ !cancelled() && (needs.impact.result != 'success' || needs.impact.outputs.audit != 'false') }}
@@ -627,7 +672,7 @@ jobs:
           "$RUNNER_TEMP/tools/cargo-deny" --locked --workspace --all-features check licenses sources bans
   quality-gate:
     if: ${{ always() }}
-    needs: [impact, infra, contracts, coverage, rust, compose-images, compose, compose-oidc, service-images, audit]
+    needs: [impact, infra, contracts, coverage, rust, compose-images, compose, compose-oidc, service-images, registry-image, audit]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

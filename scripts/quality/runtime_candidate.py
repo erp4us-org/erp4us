@@ -166,13 +166,18 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     record = commands.add_parser("record")
     record.add_argument("directory", type=Path)
-    roles = sorted(entry["service"] for entry in read_catalog())
-    record.add_argument("role", choices=roles)
+    entries = read_catalog()
+    roles = sorted(entry["service"] for entry in entries if not entry.get("optional"))
+    optional_roles = sorted(entry["service"] for entry in entries if entry.get("optional"))
+    record.add_argument("role", choices=sorted(roles + optional_roles))
     pack = commands.add_parser("package")
     pack.add_argument("inputs", type=Path)
     pack.add_argument("output", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("bundle", type=Path)
+    check_role = commands.add_parser("verify-optional")
+    check_role.add_argument("directory", type=Path)
+    check_role.add_argument("role", choices=optional_roles)
     args = parser.parse_args()
     try:
         source = source_context()
@@ -180,6 +185,9 @@ def main():
             write_json(args.directory / RECEIPT, receipt(args.directory, args.role, source))
         elif args.command == "package":
             package(args.inputs, args.output, roles, source)
+        elif args.command == "verify-optional":
+            require_main(source)
+            verify_role(args.directory, args.role, source)
         else:
             verify(args.bundle, roles, source)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:

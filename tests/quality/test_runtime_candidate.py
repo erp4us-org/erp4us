@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/quality/runtime-candidate.py"
 ROLES = sorted(entry["service"] for entry in json.loads(
     (ROOT / "services/catalog.json").read_text()
-))
+) if not entry.get("optional"))
 SOURCE = "1" * 40
 DIFF_IDS = ["sha256:" + "2" * 64]
 
@@ -109,6 +109,17 @@ class RuntimeCandidateTest(unittest.TestCase):
                 self.invoke("package", self.inputs, self.bundle, error="main push or main dispatch",
                             **override)
                 self.assertFalse(self.bundle.exists())
+
+    def test_optional_registry_is_verified_separately_from_the_business_bundle(self):
+        registry = self.input_for("registry")
+        self.invoke("record", registry, "registry")
+        self.invoke("verify-optional", registry, "registry")
+        self.invoke("verify-optional", registry, "registry",
+                    GITHUB_RUN_ATTEMPT="4", error="Source run attempt or role mismatch")
+        self.invoke("verify-optional", registry, "registry",
+                    GITHUB_EVENT_NAME="pull_request", error="main push or main dispatch")
+        self.record_all()
+        self.invoke("package", self.inputs, self.bundle, error="expected exactly")
 
     def test_rejects_missing_extra_and_previous_attempt_inputs(self):
         self.record_all()

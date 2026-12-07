@@ -20,6 +20,8 @@ def read_catalog(root=ROOT):
         arch = entry["architectures"]
         if arch not in (["amd64"], ["amd64", "arm64"]):
             raise ValueError(f"Unsupported architectures: {name}")
+        if "optional" in entry and (entry["optional"] is not True or arch != ["amd64"]):
+            raise ValueError(f"Optional runtime must be amd64 only: {name}")
     actual = {p.parent.name for p in (root / "services").glob("*/Dockerfile")}
     if names != actual:
         raise ValueError(f"Service catalog mismatch: missing={sorted(actual - names)}, extra={sorted(names - actual)}")
@@ -29,7 +31,7 @@ def read_catalog(root=ROOT):
 
 
 def main():
-    entries = read_catalog()
+    entries = [entry for entry in read_catalog() if not entry.get("optional")]
     if sys.argv[1:] == ["names"]:
         print("\n".join(e["service"] for e in entries))
     elif not sys.argv[1:]:

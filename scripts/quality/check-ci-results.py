@@ -19,6 +19,7 @@ def check(event, needs):
     result["compose-images"] = result["compose"]
     result["compose-oidc"] = result["compose"]
     result["service-images"] = result["rust"]
+    result["registry-image"] = result["rust"]
     return [
         f"{name}: expected {expected}, got {actual}"
         for name, expected in result.items()

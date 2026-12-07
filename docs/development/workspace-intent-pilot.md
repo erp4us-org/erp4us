@@ -151,6 +151,9 @@ Coordinate optional deployment wiring and isolated proof with
 
 ## Synthetic verification
 
+See the [Registry runtime candidate](registry-runtime-candidate.md) for the
+isolated container proof and exact image evidence.
+
 On a disposable runner with the pinned Rust toolchain, Docker and OpenSSL,
 build `registry`, `master-data` and `inventory` with `cargo build --locked`.
 Install `tests/integration/requirements-observer.txt` in the observer test

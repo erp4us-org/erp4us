@@ -44,5 +44,10 @@
       "amd64",
       "arm64"
     ]
+  },
+  {
+    "service": "registry",
+    "architectures": ["amd64"],
+    "optional": true
   }
 ]
