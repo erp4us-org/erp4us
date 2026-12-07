@@ -1,3 +1,4 @@
+mod catalog_seed;
 mod domain;
 mod http;
 mod partners;
@@ -14,6 +15,15 @@ async fn main() -> io::Result<()> {
     let uri = env::var("MASTER_DATA_MONGODB_URI")
         .map_err(|_| io::Error::other("MASTER_DATA_MONGODB_URI is required"))?;
     if let Some(command) = env::args().nth(1) {
+        if command == "seed-preview-catalog-v1" {
+            if env::var("ERP4US_DISPOSABLE_CATALOG_SEED").as_deref() != Ok("1") {
+                return Err(io::Error::other(
+                    "Catalog seed requires the disposable Compose profile",
+                ));
+            }
+            let store = open_store(&uri).await?;
+            return catalog_seed::seed(&store).await;
+        }
         if command != "seed-preview-partners" {
             return Err(io::Error::other("Unknown Master Data command"));
         }
@@ -22,9 +32,7 @@ async fn main() -> io::Result<()> {
             organization: seed_scope("ERP4US_SEED_ORGANIZATION")?,
             actor: seed_scope("ERP4US_SEED_ACTOR")?,
         };
-        let store = store::Store::open(&uri)
-            .await
-            .map_err(|_| io::Error::other("Could not initialize the master-data database"))?;
+        let store = open_store(&uri).await?;
         return partners::seed_preview(scope, &store).await;
     }
     let identity_policy = env::var("ERP4US_IDENTITY_POLICY")
@@ -32,9 +40,7 @@ async fn main() -> io::Result<()> {
     let issuer_keys = env::var("ERP4US_ISSUER_JWKS")
         .map_err(|_| io::Error::other("ERP4US_ISSUER_JWKS is required"))?;
     let auth = erp4us_identity::Auth::load(&identity_policy, &issuer_keys)?;
-    let store = store::Store::open(&uri)
-        .await
-        .map_err(|_| io::Error::other("Could not initialize the master-data database"))?;
+    let store = open_store(&uri).await?;
     let address = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let address: SocketAddr = address
         .parse()
@@ -44,6 +50,12 @@ async fn main() -> io::Result<()> {
     axum::serve(listener, http::router(store, auth))
         .with_graceful_shutdown(shutdown())
         .await
+}
+
+async fn open_store(uri: &str) -> io::Result<store::Store> {
+    store::Store::open(uri)
+        .await
+        .map_err(|_| io::Error::other("Could not initialize the master-data database"))
 }
 
 fn seed_scope(key: &str) -> io::Result<uuid::Uuid> {

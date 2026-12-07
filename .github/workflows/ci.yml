@@ -358,6 +358,7 @@ jobs:
           compose run --rm master-data-seed
           python3 tests/integration/manufacturing.py
           python3 tests/integration/preview_partners.py
+          python3 tests/integration/preview_catalog.py
       - name: Exercise platform diagnostics and relay heartbeats across a stop and restart
         run: |
           docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml up --no-build -d diagnostics

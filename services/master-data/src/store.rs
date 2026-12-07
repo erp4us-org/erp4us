@@ -1,4 +1,4 @@
-use crate::domain::{Article, ArticleNameMatch, ArticleNameMatches, Scope};
+use crate::domain::{Article, ArticleNameMatches, ArticlePage, ArticleSummary, Scope};
 use crate::units::Unit;
 use mongodb::{
     Client, ClientSession, Collection, Database, IndexModel,
@@ -10,6 +10,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 const ARTICLE_NAME_INDEX: &str = "article_scope_name_sku_v1";
+const ARTICLE_SKU_INDEX: &str = "article_scope_sku_v1";
 const ARTICLE_NAME_MATCH_LIMIT: usize = 5;
 const ARTICLE_LOOKUP_MAX_TIME: Duration = Duration::from_secs(2);
 
@@ -58,7 +59,7 @@ impl Store {
                     .keys(doc! { "tenant_id": 1, "organization_id": 1, "sku": 1 })
                     .options(
                         IndexOptions::builder()
-                            .name("article_scope_sku_v1".to_owned())
+                            .name(ARTICLE_SKU_INDEX.to_owned())
                             .unique(true)
                             .build(),
                     )
@@ -209,9 +210,9 @@ impl Store {
         selector.insert("name", name);
         let mut cursor = self
             .articles
-            .clone_with_type::<ArticleNameMatch>()
+            .clone_with_type::<ArticleSummary>()
             .find(selector)
-            .projection(doc! { "_id": 1, "sku": 1, "name": 1, "revision": 1 })
+            .projection(Self::article_summary_projection())
             .sort(doc! { "sku": 1 })
             .collation(Self::binary_collation())
             .hint(Hint::Name(ARTICLE_NAME_INDEX.to_owned()))
@@ -224,6 +225,63 @@ impl Store {
         }
         let has_more = matches.len() == ARTICLE_NAME_MATCH_LIMIT && cursor.advance().await?;
         Ok(ArticleNameMatches { matches, has_more })
+    }
+
+    pub(crate) async fn list_articles(
+        &self,
+        scope: Scope,
+        prefix: Option<&str>,
+        name: Option<&str>,
+        after: Option<&str>,
+        limit: u8,
+    ) -> mongodb::error::Result<ArticlePage> {
+        let mut selector = Self::scope_selector(scope);
+        let index = match name {
+            Some(name) => {
+                selector.insert("name", name);
+                ARTICLE_NAME_INDEX
+            }
+            None => ARTICLE_SKU_INDEX,
+        };
+        let mut sku = Document::new();
+        if let Some(prefix) = prefix {
+            // Every allowed SKU byte sorts before DEL in the simple collation.
+            sku.insert("$lt", format!("{prefix}\x7f"));
+        }
+        match (after, prefix) {
+            (Some(after), _) => sku.insert("$gt", after),
+            (None, Some(prefix)) => sku.insert("$gte", prefix),
+            (None, None) => None,
+        };
+        if !sku.is_empty() {
+            selector.insert("sku", sku);
+        }
+        let mut cursor = self
+            .articles
+            .clone_with_type::<ArticleSummary>()
+            .find(selector)
+            .projection(Self::article_summary_projection())
+            .sort(doc! { "sku": 1 })
+            .collation(Self::binary_collation())
+            .hint(Hint::Name(index.to_owned()))
+            .max_time(ARTICLE_LOOKUP_MAX_TIME)
+            .limit(i64::from(limit) + 1)
+            .await?;
+        let limit = usize::from(limit);
+        let mut items = Vec::with_capacity(limit);
+        while items.len() < limit && cursor.advance().await? {
+            items.push(cursor.deserialize_current()?);
+        }
+        let next_after = if items.len() == limit && cursor.advance().await? {
+            items.last().map(|item: &ArticleSummary| item.sku.clone())
+        } else {
+            None
+        };
+        Ok(ArticlePage { items, next_after })
+    }
+
+    fn article_summary_projection() -> Document {
+        doc! { "_id": 1, "sku": 1, "name": 1, "revision": 1 }
     }
 
     fn binary_collation() -> Collation {
