@@ -94,6 +94,9 @@ registry references.
 
 ## Proposed registry promotion interface (separate review)
 
+For an offline verification of a reviewed backend and UI pair, see the
+[runtime promotion handoff](runtime-promotion.md).
+
 The input to a future protected promotion is an explicit reviewed tuple
 `(repository, CI workflow, run ID, attempt, source SHA, bundle artifact ID,
 bundle artifact digest)` plus the expected roles and approved destination

@@ -1,0 +1,10 @@
+{
+  "article-delivery": "registry.example.invalid/erp4us/article-delivery",
+  "diagnostics": "registry.example.invalid/erp4us/diagnostics",
+  "inventory": "registry.example.invalid/erp4us/inventory",
+  "manufacturing": "registry.example.invalid/erp4us/manufacturing",
+  "master-data": "registry.example.invalid/erp4us/master-data",
+  "procurement": "registry.example.invalid/erp4us/procurement",
+  "sales": "registry.example.invalid/erp4us/sales",
+  "workspace-ui": "registry.example.invalid/erp4us/workspace-ui"
+}

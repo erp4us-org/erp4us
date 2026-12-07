@@ -1,0 +1,211 @@
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zipfile import ZipFile
+
+from test_image_evidence import build_archive
+
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/quality/runtime-promotion.py"
+SPEC = importlib.util.spec_from_file_location("runtime_promotion", SCRIPT)
+promotion = importlib.util.module_from_spec(SPEC)
+sys.path.insert(0, str(SCRIPT.parent))
+try:
+    SPEC.loader.exec_module(promotion)
+finally:
+    sys.path.pop(0)
+backend = promotion.backend
+
+
+def json_file(path, data):
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+class RuntimePromotionTest(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.destinations = self.root / "destinations.json"
+        self.mapping = {role: f"registry.example.invalid/candidates/{role}" for role in promotion.ROLES}
+        json_file(self.destinations, self.mapping)
+        self.review = {"schema_version": 1, "destinations_digest": self.digest(self.destinations)}
+        self.output = self.root / "handoff.json"
+        self.build_inputs()
+
+    @staticmethod
+    def digest(path):
+        return "sha256:" + backend.checksum(path)
+
+    def time(self, seconds):
+        return (self.now + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def build_inputs(self):
+        for kind, (repo, workflow, names) in promotion.PRODUCERS.items():
+            sha = ("1" if kind == "backend" else "2") * 40
+            bundle = self.root / kind
+            bundle.mkdir()
+            source = {"repository": repo, "ref": "refs/heads/main", "event": "push",
+                      "commit": sha, "run_id": "42", "run_attempt": "3"}
+            artifact_name = f"ui-runtime-candidate-linux-amd64-{sha}"
+            if kind == "backend":
+                artifact_name = f"backend-runtime-linux-amd64-{sha}-3"
+                for role in promotion.BACKEND_ROLES:
+                    self.make_image(bundle, role, source)
+                index = backend.candidate(bundle, {role: role for role in promotion.BACKEND_ROLES}, source)
+                json_file(bundle / backend.INDEX, index)
+            else:
+                self.make_image(bundle, promotion.UI_ROLE, source)
+
+            self.review[kind] = {"run_id": 42, "run_attempt": 3, "artifact_id": 99,
+                                 "event": "push", "commit": sha}
+            successful = {"status": "completed", "conclusion": "success"}
+            origin = {"id": 13, "full_name": repo}
+            json_file(self.root / f"{kind}-run.json", successful | {
+                "id": 42, "run_attempt": 3, "path": workflow, "head_branch": "main",
+                "head_sha": sha, "event": "push", "repository": origin, "head_repository": origin,
+            })
+            json_file(self.root / f"{kind}-jobs.json", [
+                successful | {"id": i, "name": name, "run_id": 42, "run_attempt": 3, "head_sha": sha,
+                              "started_at": self.time(-300), "completed_at": self.time(-10)}
+                for i, name in enumerate(names, 1)
+            ])
+            json_file(self.root / f"{kind}-artifact.json", {
+                "id": 99, "name": artifact_name, "expired": False, "created_at": self.time(-20),
+                "expires_at": self.time(3600), "workflow_run": {
+                    "id": 42, "repository_id": 13, "head_repository_id": 13,
+                    "head_branch": "main", "head_sha": sha,
+                },
+            })
+            self.pack(kind)
+
+    def make_image(self, root, role, source):
+        ui = role == promotion.UI_ROLE
+        runtime = root / ("runtime" if ui else role)
+        runtime.mkdir()
+        scan = root / "scan" if ui else runtime
+        scan.mkdir(exist_ok=True)
+        tar = runtime / ("ui.oci.tar" if ui else backend.ARCHIVE)
+        diff_ids = ["sha256:" + "3" * 64]
+        archive, _ = build_archive(arch="amd64", config={
+            "os": "linux", "architecture": "amd64", "rootfs": {"diff_ids": diff_ids},
+            "config": {"User": "101:101" if ui else "10001:10001",
+                       "Entrypoint": ["nginx" if ui else f"/usr/local/bin/{role}"],
+                       "Labels": {"org.opencontainers.image.revision": source["commit"]}},
+        })
+        tar.write_bytes(archive.getvalue())
+        digest, config_digest, _, _, statements = backend.inspect_runtime(tar)
+        for key, value in (("image-digest.txt", digest), ("source-commit.txt", source["commit"])):
+            (runtime / key).write_text(value + "\n")
+        for name, statement in statements.items():
+            json_file(runtime / name, statement)
+        json_file(scan / "trivy.json", {
+            "SchemaVersion": 2, "ArtifactType": "container_image", "ArtifactName": f"erp4us-ci-{role}:latest",
+            "Metadata": {"ImageID": config_digest, "DiffIDs": diff_ids}, "Results": [{"Class": "os-pkgs"}],
+        })
+        if ui:
+            (runtime / "image-config-digest.txt").write_text(config_digest + "\n")
+            for name in promotion.UI_IDENTITIES:
+                (scan / name).write_bytes((runtime / name).read_bytes())
+            (runtime / "archive.sha256").write_text(f"{backend.checksum(tar)}  {tar.name}\n")
+            (root / "workflow-run.txt").write_text("https://github.com/erp4us-org/erp4us-ui/actions/runs/42/attempts/3\n")
+        else:
+            json_file(runtime / backend.RECEIPT, backend.receipt(runtime, role, source))
+
+    def pack(self, kind):
+        bundle = self.root / kind
+        zip_path = self.root / f"{kind}.zip"
+        with ZipFile(zip_path, "w") as archive:
+            for path in sorted(bundle.rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(bundle))
+        digest = self.digest(zip_path)
+        self.review[kind]["artifact_digest"] = digest
+        self.change_metadata(kind, "artifact", digest=digest)
+
+    def change_metadata(self, kind, file, **changes):
+        path = self.root / f"{kind}-{file}.json"
+        json_file(path, backend.read_json(path) | changes)
+
+    def invoke(self, error=None, *, existing_output=False):
+        policy = self.root / "review.json"
+        json_file(policy, self.review)
+        result = subprocess.run(
+            [sys.executable, "-B", SCRIPT, "--review", policy,
+             "--destinations", self.destinations, "--inputs", self.root, "--output", self.output],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1 if error else 0, result.stderr)
+        if error:
+            self.assertIn(error, result.stderr)
+            self.assertEqual(self.output.exists(), existing_output)
+
+    def test_exact_images_and_evidence_in_handoff(self):
+        self.invoke()
+        data = backend.read_json(self.output)
+        self.assertEqual(data["disposition"], "preflight-only")
+        self.assertEqual(set(data["excluded_roles"]), {"registry"})
+        self.assertEqual({image["role"] for image in data["images"]}, promotion.ROLES)
+        for image in data["images"]:
+            bundle = self.root / image["artifact"]
+            archive = bundle / image["archive"]
+            manifest, config, *_ = backend.inspect_runtime(archive)
+            self.assertEqual(image["manifest_digest"], manifest)
+            self.assertEqual(image["config_digest"], config)
+            self.assertEqual(image["expected_reference"], f"{self.mapping[image['role']]}@{manifest}")
+            self.assertEqual(image["sha256"][image["archive"]], backend.checksum(archive))
+            for path, digest in image["sha256"].items():
+                self.assertEqual(digest, backend.checksum(bundle / path))
+        original = self.output.read_bytes()
+        self.invoke("File exists", existing_output=True)
+        self.assertEqual(self.output.read_bytes(), original)
+
+    def test_rejects_bad_attempt_and_expiry(self):
+        self.change_metadata("ui", "run", conclusion="failure")
+        self.invoke("unexpected conclusion")
+        self.change_metadata("ui", "run", conclusion="success", run_attempt=2)
+        self.invoke("unexpected run_attempt")
+        self.change_metadata("ui", "run", run_attempt=3)
+        jobs_path = self.root / "ui-jobs.json"
+        jobs = backend.read_json(jobs_path)
+        json_file(jobs_path, [jobs[0] | {"run_attempt": 2}, *jobs[1:]])
+        self.invoke("runtime-image: unexpected run_attempt")
+        json_file(jobs_path, jobs)
+        self.change_metadata("ui", "artifact", created_at=self.time(-400))
+        self.invoke("not created during")
+        self.change_metadata("ui", "artifact", created_at=self.time(-20), expires_at=self.time(-1))
+        self.invoke("Artifact is expired")
+
+    def test_rejects_tampered_zip_and_missing_role(self):
+        with (self.root / "backend.zip").open("ab") as stream:
+            stream.write(b"changed")
+        self.invoke("Artifact ZIP digest mismatch")
+        (self.root / "backend/sales/receipt.json").unlink()
+        self.pack("backend")
+        self.invoke("missing or duplicate files")
+
+    def test_rejects_ui_attempt_and_scan_mismatch(self):
+        workflow = self.root / "ui/workflow-run.txt"
+        original = workflow.read_text()
+        workflow.write_text(original.replace("/attempts/3", "/attempts/2"))
+        self.pack("ui")
+        self.invoke("UI workflow run attempt mismatch")
+        workflow.write_text(original)
+        (self.root / "ui/scan/image-config-digest.txt").write_text("sha256:" + "a" * 64)
+        self.pack("ui")
+        self.invoke("UI identity mismatch: scan/image-config-digest.txt")
+
+    def test_rejects_unreviewed_destination_and_incomplete_mapping(self):
+        self.mapping["sales"] = "other.example.invalid/candidates/sales"
+        json_file(self.destinations, self.mapping)
+        self.invoke("Destination mapping differs from the reviewed digest")
+        del self.mapping["sales"]
+        json_file(self.destinations, self.mapping)
+        self.review["destinations_digest"] = self.digest(self.destinations)
+        self.invoke("Destination mapping must cover exactly")
