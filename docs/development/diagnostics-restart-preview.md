@@ -35,10 +35,10 @@ from an explicitly configured, authenticated local Platform adapter.
 
 ## Platform dependency
 
-The [local protocol and registration](https://github.com/erp4us-org/erp4us-platform/blob/06cef4f75f9fcf4389ad851c4278f63dc20885d1/docs/development/diagnostics-restart-agent.md)
-at [Platform #93](https://github.com/erp4us-org/erp4us-platform/pull/93) head
-`06cef4f75f9fcf4389ad851c4278f63dc20885d1` define the candidate counterpart.
-Revalidate the exact merged Platform contract before joint integration.
+The [local protocol and registration](https://github.com/erp4us-org/erp4us-platform/blob/4c07e9d44a9a5426033329b92a3ba1653fa13172/docs/development/diagnostics-restart-agent.md)
+at the merge of [Platform #93](https://github.com/erp4us-org/erp4us-platform/pull/93)
+define the candidate counterpart. The joint fixture below builds that merge
+and the Diagnostics HTTP owner at the merge of [#321](https://github.com/erp4us-org/erp4us/pull/321).
 
 The client is Linux-only. Enable it only with all three operator-managed settings:
 
@@ -71,6 +71,112 @@ Run `cargo test --locked -p diagnostics` for signed synthetic identity and owner
 HTTP tests, stale/changed/expired previews, one-use concurrent confirmation
 and a disposable Unix socket fixture for the pinned wire protocol. The fixture
 covers peer denial, absent adapter, invalid replies, expired state, and
-interrupted dispatch with receipt replay. This is candidate owner-transport
-evidence for #320; joint host operation remains under #146/#140, and UI
-handling of denial, expiry and uncertain receipts remains under #154.
+interrupted dispatch with receipt replay. This is owner-transport evidence
+for #320.
+
+## Run the isolated joint host fixture (#323)
+
+Run the [opt-in fixture](../../tests/integration/diagnostics_restart.py) on a
+disposable Linux amd64 host, or as a manually approved step on a fresh
+GitHub-hosted `ubuntu-24.04` VM. Use the reviewed fixture revision, a checkout
+containing Diagnostics merge `49e501b426ec3da8ec6fb10c2880eee34583045d`,
+and no checkout credentials persisted for the test. The runner archives that
+exact Backend commit and fetches Platform merge
+`4c07e9d44a9a5426033329b92a3ba1653fa13172` from the public repository, without
+writing back. Both binaries are built with their pinned Rust 1.100.0 toolchain
+and lockfiles. The published alpha source pin `ca5dd674` is independent of
+this proof.
+
+Host prerequisites:
+
+- A non-root operator (UID other than `42001`), with access to a dedicated
+  local **rootful** Docker Engine and Compose v2 or newer. The daemon must
+  share the host filesystem, allow read-only bind mounts with Unix sockets
+  and preserve host UID/GID mappings (no user namespace remapping). Use the
+  assigned unused `COMPOSE_PROJECT_NAME` exclusively for this run. No remote
+  Docker context. Keep the host Engine socket with the operator.
+- Python 3.11+, Git, tar, OpenSSL, Rustup, a C compiler/linker and CMake.
+  Build on Ubuntu 24.04 so the native Diagnostics binary is compatible with
+  the pinned Debian Trixie fixture runtime. Allow anonymous access to public
+  Git, Rust/Cargo downloads and the digest-pinned Docker Hub fixture images.
+  Use an empty Docker client config and no registry logins.
+- Set a short absolute `TMPDIR` (e.g. `$RUNNER_TEMP` on the hosted VM) for
+  scratch space and caches; the generated host Unix socket must fit Linux's
+  107-byte pathname limit. Do not share the build cache with other jobs or
+  run concurrently in the same project.
+
+From the reviewed Backend checkout (on hosted CI, provision an unused
+`COMPOSE_PROJECT_NAME` in the job environment first):
+
+```sh
+export CARGO_HOME="$TMPDIR/restart-cargo"
+export CARGO_TARGET_DIR="$TMPDIR/restart-target"
+export DOCKER_CONFIG="$(mktemp -d "$TMPDIR/restart-docker.XXXXXX")"
+export ERP4US_RUN_DIAGNOSTICS_RESTART_FIXTURE=1
+python3 -B tests/integration/diagnostics_restart.py
+```
+
+The fixture runs the real Diagnostics HTTP executable as UID `42001` and the
+real `erpctl restart-agent` under the host operator UID. Diagnostics receives
+only the public issuer policy/JWKS, executable and private adapter directory
+via a read-only mount. Its HTTP listener stays on container loopback. An
+internal broker lets Diagnostics bootstrap; no service publishes any ports.
+The signing key and Platform journal stay on the host. The Platform-owned
+Compose fixture supplies synthetic Manufacturing (a boot counter, data
+volume and Docker healthcheck) and an unrelated service. This qualifies the
+lifecycle boundary, not the Manufacturing business stack or live OIDC.
+
+A passing run checks:
+
+- A signed, explicitly granted operator versus missing credentials, a wrong
+  audience, a health-only operator and a business writer; an otherwise granted
+  second actor cannot confirm the first actor's preview. Target allowlisting,
+  disabled configuration and both Unix peer UID mismatches fail closed.
+- The journal contains the exact signed-in actor and original HTTP preview.
+  Returning that preview ID with explicit confirmation causes one restart;
+  concurrent HTTP retry shares the outcome and a durable replay after agent
+  restart causes no new boot. The same container is healthy with a newer start
+  time; the unrelated container ID/start time and synthetic data are unchanged.
+- A host incarnation change yields `409/state_changed`. After the real expiry
+  interval, HTTP and the Platform socket independently reject the original
+  preview with `preview_gone`, without dispatch.
+- The host agent is killed after Docker starts the same container but before
+  readiness is possible. HTTP receives `503/recovery_required`, the original
+  receipt and block survive agent restart, and new previews are refused.
+  Unhealthy reconciliation fails. A manual repair under the shared lock and
+  `erpctl restart-agent recover` clear the block without redispatch or
+  rewriting the uncertain receipt. After Diagnostics is recreated it no
+  longer has that preview, while Platform still retains the receipt.
+
+The runner checks that the project is empty before use and tears it down
+with `docker compose down --volumes`, then checks for leftover project
+containers, networks and volumes. Successful hosted evidence should link the
+job, fixture SHA and success line with the two source pins. The assigned
+Sortie sandbox uses rootless Docker and rejected the required bind mount
+(`mount type must be volume or tmpfs`); it cannot produce a passing joint
+result. The hosted proof remains pending.
+
+## Operator recovery and UI handoff (#154)
+
+Disable by removing the Diagnostics restart settings and stopping the agent
+once in-flight work is reconciled. Preserve the deployment root and journal.
+Reconciliation verifies that the **original** container is healthy and clears
+the recovery block; it does not undo a restart, restore data or certify
+whether an interrupted command completed. If the original container cannot
+be reconciled, investigate on the host and retire the registration rather
+than clearing the journal or dispatching against a replacement. Fixture
+volume deletion is teardown of synthetic data, not a recovery procedure.
+
+For [UI #154](https://github.com/erp4us-org/erp4us/issues/154), present the
+original target and snapshot before requiring an explicit confirmation.
+Keep controls behind the dedicated grant and honor owner denial. Report
+`state_changed` and `preview_gone` as no restart having started for that
+attempt; request a fresh preview only when appropriate. For a lost response,
+retry the identical confirmation to retrieve its result. For
+`recovery_required`, keep the original preview ID for the operator and show
+that host reconciliation is needed; do not offer a fresh restart as a retry.
+An owner restart can lose the HTTP receipt, so `preview_gone` on a retry
+after a lost response does not resolve the earlier uncertainty. Show verified
+readiness only for `restarted/restart_verified`. A passing fixture run supplies
+owner and adapter evidence for those states; UI, systemd and VPS rollout need
+separate qualification.
