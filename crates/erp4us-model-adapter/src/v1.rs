@@ -7,7 +7,7 @@ use tokio::time::{Instant, timeout_at};
 mod fake;
 mod openai;
 pub use fake::FakeProvider;
-pub use openai::{OpenAiConfigError, OpenAiProvider};
+pub use openai::{OpenAiConfigError, OpenAiProvider, TrustedHttps};
 
 /// One configured model profile; its ID is independent of the provider protocol.
 pub struct ModelDescriptor<'a> {

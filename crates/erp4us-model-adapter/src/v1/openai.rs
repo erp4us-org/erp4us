@@ -6,6 +6,7 @@ use hyper::{
     body::{Body, Bytes},
     client::conn::http1,
     header::{self, HeaderValue},
+    rt::{Read, Write},
 };
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
@@ -21,21 +22,30 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
 
+mod https;
+pub use https::TrustedHttps;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenAiConfigError {
     InvalidEndpoint,
     InvalidModel,
     InvalidCredential,
+    InvalidTrustAnchor,
 }
 
-/// One operator-approved, loopback-only Chat Completions profile.
+/// One operator-approved Chat Completions profile.
 /// Credentials and endpoint configuration are private and deliberately not Debug.
 pub struct OpenAiProvider {
-    endpoint: SocketAddr,
+    endpoint: Endpoint,
     profile_id: String,
     model: String,
     endpoint_max_input_tokens: NonZeroU32,
     authorization: Option<HeaderValue>,
+}
+
+enum Endpoint {
+    Loopback(SocketAddr),
+    Https(TrustedHttps),
 }
 
 impl OpenAiProvider {
@@ -53,6 +63,39 @@ impl OpenAiProvider {
         if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
             return Err(OpenAiConfigError::InvalidEndpoint);
         }
+        Self::profile(
+            Endpoint::Loopback(endpoint),
+            profile_id,
+            model,
+            endpoint_max_input_tokens,
+            bearer_token,
+        )
+    }
+
+    /// The same verified input and completion limits apply to the HTTPS profile.
+    pub fn new_https(
+        endpoint: TrustedHttps,
+        profile_id: String,
+        model: String,
+        endpoint_max_input_tokens: NonZeroU32,
+        bearer_token: &str,
+    ) -> Result<Self, OpenAiConfigError> {
+        Self::profile(
+            Endpoint::Https(endpoint),
+            profile_id,
+            model,
+            endpoint_max_input_tokens,
+            Some(bearer_token),
+        )
+    }
+
+    fn profile(
+        endpoint: Endpoint,
+        profile_id: String,
+        model: String,
+        endpoint_max_input_tokens: NonZeroU32,
+        bearer_token: Option<&str>,
+    ) -> Result<Self, OpenAiConfigError> {
         if [&profile_id, &model]
             .into_iter()
             .any(|value| value.trim().is_empty() || value.len() > 256)
@@ -96,8 +139,12 @@ impl OpenAiProvider {
         if body.len() > MAX_REQUEST_BYTES {
             return Err(ProviderError::BudgetExceeded);
         }
+        let host = match &self.endpoint {
+            Endpoint::Loopback(socket) => socket.to_string(),
+            Endpoint::Https(https) => https.authority().into(),
+        };
         let mut request = Request::post("/v1/chat/completions")
-            .header(header::HOST, self.endpoint.to_string())
+            .header(header::HOST, host)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONNECTION, "close")
             .body(Full::new(Bytes::from(body)))
@@ -111,54 +158,68 @@ impl OpenAiProvider {
     }
 
     async fn exchange(&self, request: Request<Full<Bytes>>) -> Result<Bytes, ProviderError> {
-        // A literal socket, with no DNS, proxy, redirect or retry logic.
-        let socket = TcpStream::connect(self.endpoint)
-            .await
-            .map_err(|_| ProviderError::Unavailable)?;
-        let (mut sender, connection) = http1::Builder::new()
-            .max_buf_size(16 * 1024)
-            .handshake(TokioIo::new(socket))
+        // Both transports use a literal socket, with no DNS, proxy, redirect or retry logic.
+        match &self.endpoint {
+            Endpoint::Loopback(endpoint) => {
+                let socket = TcpStream::connect(endpoint)
+                    .await
+                    .map_err(|_| ProviderError::Unavailable)?;
+                exchange_http(TokioIo::new(socket), request).await
+            }
+            Endpoint::Https(https) => {
+                exchange_http(TokioIo::new(https.connect().await?), request).await
+            }
+        }
+    }
+}
+
+async fn exchange_http(
+    socket: impl Read + Write + Unpin,
+    request: Request<Full<Bytes>>,
+) -> Result<Bytes, ProviderError> {
+    let (mut sender, connection) = http1::Builder::new()
+        .max_buf_size(16 * 1024)
+        .handshake(socket)
+        .await
+        .map_err(transport_error)?;
+    let exchange = async move {
+        let response = sender
+            .send_request(request)
             .await
             .map_err(transport_error)?;
-        let exchange = async move {
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(transport_error)?;
-            match response.status() {
-                StatusCode::OK => {}
-                StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
-                    return Err(ProviderError::TimedOut);
-                }
-                status if status.is_redirection() || status.is_success() => {
-                    return Err(ProviderError::MalformedResult);
-                }
-                _ => return Err(ProviderError::Unavailable),
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
+                return Err(ProviderError::TimedOut);
             }
-            let body = response.into_body();
-            if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
-                return Err(ProviderError::BudgetExceeded);
+            status if status.is_redirection() || status.is_success() => {
+                return Err(ProviderError::MalformedResult);
             }
-            Limited::new(body, MAX_RESPONSE_BYTES)
-                .collect()
-                .await
-                .map(|body| body.to_bytes())
-                .map_err(|error| {
-                    if error.is::<LengthLimitError>() {
-                        ProviderError::BudgetExceeded
-                    } else {
-                        ProviderError::MalformedResult
-                    }
-                })
-        };
-        // Drive the connection inside the call, so dropping the call also drops
-        // the socket. When the driver completes, the exchange can drain its
-        // buffered result or observe the closed channel.
-        tokio::pin!(exchange);
-        tokio::select! {
-            result = &mut exchange => result,
-            _ = connection => exchange.await,
+            _ => return Err(ProviderError::Unavailable),
         }
+        let body = response.into_body();
+        if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
+            return Err(ProviderError::BudgetExceeded);
+        }
+        Limited::new(body, MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map(|body| body.to_bytes())
+            .map_err(|error| {
+                if error.is::<LengthLimitError>() {
+                    ProviderError::BudgetExceeded
+                } else {
+                    ProviderError::MalformedResult
+                }
+            })
+    };
+    // Drive the connection inside the call, so dropping the call also drops
+    // the socket. When the driver completes, the exchange can drain its
+    // buffered result or observe the closed channel.
+    tokio::pin!(exchange);
+    tokio::select! {
+        result = &mut exchange => result,
+        _ = connection => exchange.await,
     }
 }
 
@@ -184,7 +245,11 @@ impl ModelProvider for OpenAiProvider {
         let body = timeout(TRANSPORT_TIMEOUT, self.exchange(request))
             .await
             .map_err(|_| ProviderError::TimedOut)??;
-        decode(&body, self.endpoint_max_input_tokens.get(), budget)
+        let response = decode(&body, self.endpoint_max_input_tokens.get(), budget)?;
+        if matches!(self.endpoint, Endpoint::Https(_)) && response.usage.is_none() {
+            return Err(ProviderError::MalformedResult);
+        }
+        Ok(response)
     }
 }
 

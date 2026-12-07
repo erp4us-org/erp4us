@@ -54,27 +54,100 @@ To opt one verified tenant/organization into model assistance, add `model`:
 
 Role names are provider-neutral. `fast`, `assistant` and `reasoning` require
 `text`; `embedding` requires `embedding`. Profiles with `structured_proposal`
-do not satisfy text routes. The pilot invokes only `fast`. Unrouted `fast`
-means deterministic fallback. A configured route to a missing profile, an
-incompatible capability, or an active fast profile without a valid local
-adapter leaves deterministic routing available and disables model calls.
-Invalid JSON or invalid owner sockets are startup errors. Other roles are optional metadata;
-they never connect or provide fallback. Embedding transport, dimensions and
-index compatibility/reindexing remain incremental work under #235/#85.
+do not satisfy text routes. The pilot invokes only `fast`. The other aliases
+are optional metadata; they never connect, load a secret or provide fallback.
+Embeddings are explicitly disabled, including when an embedding alias is
+present. There is no `/v1/embeddings` transport, document forwarding or index
+integration. Under [#235](https://github.com/erp4us-org/erp4us/issues/235)
+and [#248](https://github.com/erp4us-org/erp4us/issues/248), a future embedding
+slice must prove separate egress approval, bounded input and batch sizes,
+configured dimensions checked on each result, and index compatibility/reindexing.
 
-Only the selected fast adapter may load its optional `secret_file` from a
-read-only, absolute server-side mount (one bearer token, up to 4096 bytes;
-terminal newline permitted). No other application secrets, credentials,
-verified IDs, warehouse selector, owner data or record evidence go to the
-model. The JSON-quoted question can itself contain sensitive text; use
-synthetic inputs in this pilot. The operator must prevent the local model
-endpoint from forwarding, logging or retaining questions, keep it in the same
-approved data location, and verify its template-inclusive input maximum and
-enforcement of the 128 completion-token ceiling. `loopback_no_upstream` is the
-only accepted policy. The client enforces the literal loopback socket; host
-egress controls must enforce the local provider's no-forwarding policy. A
-remote endpoint, LiteLLM forwarding, TLS design, or paid model needs separate
-review and approval.
+An unrouted `fast` leaves deterministic routing available. A missing profile,
+incompatible capability or invalid active adapter disables model calls and
+sets the platform health category. A malformed config document or invalid owner
+sockets are startup errors. The model configuration and mounts are read at startup;
+recreate Registry after changing them.
+
+### Trusted HTTPS opt-in (#314)
+
+To use an operator-managed OpenAI-compatible HTTPS gateway such as LiteLLM,
+replace the `model` object with the following shape. Values below are examples;
+the reserved address/name are unusable without a corresponding fixture.
+No gateway, model alias, CA or credential is supplied by the distribution.
+
+```json
+{
+  "scope": {
+    "tenant": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+    "organization": "3e793fb5-75a7-45f6-8f66-45a58fcec674"
+  },
+  "egress": "trusted_https",
+  "calls_per_minute": 12,
+  "routes": {
+    "fast": "intent-text",
+    "assistant": "assistant-text",
+    "reasoning": "reasoning-text",
+    "embedding": "retrieval-vectors"
+  },
+  "profiles": {
+    "intent-text": {
+      "capability": "text",
+      "openai": {
+        "endpoint": {
+          "origin": "https://models.example.invalid:8443",
+          "connect_ip": "192.0.2.10",
+          "ca_file": "/run/erp4us/model-ca.der"
+        },
+        "model": "operator-intent-alias",
+        "max_input_tokens": 1024,
+        "secret_file": "/run/erp4us/model-token"
+      }
+    },
+    "assistant-text": {"capability": "text"},
+    "reasoning-text": {"capability": "text"},
+    "retrieval-vectors": {"capability": "embedding"}
+  }
+}
+```
+
+- `origin` is `https://` plus a DNS hostname and optional port (default 443).
+  No IP literal in the origin, path (including a trailing slash), userinfo,
+  query or fragment. `connect_ip` is the approved literal IPv4/IPv6 address.
+  Registry connects to that IP and origin port; the origin hostname is used
+  for SNI, certificate verification and HTTP Host. Only
+  `POST /v1/chat/completions` is available. No caller URL, redirect, proxy,
+  DNS lookup, alternate address, retry or failover.
+- `ca_file` is an absolute read-only server mount with one DER-encoded
+  CA certificate (at most 16 KiB). TLS verifies the chain, validity and DNS
+  name using that trust anchor only. Registry does not use OS CA roots or
+  fetch additional CA certificates. Supply the intermediate chain at the
+  gateway when applicable. Use a narrowly trusted CA for this gateway.
+- `secret_file` is mandatory for HTTPS, optional for the HTTP loopback
+  fixture. Use an absolute read-only server mount with one bearer token (up
+  to 4096 bytes including an optional terminal newline); restrict it to the
+  Registry identity. Use a gateway credential scoped to this alias and
+  operation; do not put the value in JSON, Compose environment, UI or logs.
+  No user bearer, verified IDs, warehouse selector, owner data or evidence is
+  sent to the model. The JSON-quoted question itself leaves Registry; use
+  synthetic inputs for this demonstrator.
+- With `loopback_no_upstream` the endpoint must still be a literal nonzero
+  loopback socket. With `trusted_https` it must be the object above. For remote
+  routing, allowlist only the reviewed IP and TCP port in Registry's network
+  policy while retaining required owner/datastore routes. Deny other model
+  destinations and any forwarding from the gateway except separately
+  approved upstreams. Verify address ownership and routing out of band;
+  update IP pins and egress rules together on gateway address rotation. Do
+  not open general DNS/Internet egress for Registry. TLS protects transport;
+  enforce data location, retention and logging policy on the gateway and
+  any separately approved upstream. No paid upstream is qualified here.
+- Verify at the gateway that the template-inclusive input maximum equals or
+  is below `max_input_tokens` (1–2048), that `max_completion_tokens: 128`
+  is enforced including hidden completion tokens, and that reported
+  `usage.prompt_tokens` and `usage.completion_tokens` are present and
+  accurate. The HTTPS adapter rejects missing, malformed or over-limit usage;
+  response checks cannot cap work already done. Bound gateway usage
+  independently of Registry.
 
 One process-wide nonqueueing model slot and a shared 1–60 calls per 60-second
 window apply to all actors in the single opted-in scope. Each admission charges
@@ -84,6 +157,9 @@ reported usage, failure or cancellation. Windows start at first admission and
 reset on expiry/restart; do not multiply replicas and call this a shared
 deployment quota. At most four gateway requests run concurrently. No retries,
 failover, probes that generate, or monetary cost estimate.
+The Registry adapter prompt and generated text caps are 4096 and 512 UTF-8
+bytes. The encoded HTTP request and HTTP response body caps are 64 and
+256 KiB; the HTTP read buffer is capped at 16 KiB.
 
 ## Draft internal HTTP interface
 
@@ -132,21 +208,27 @@ remains 422). The model deadline is 2 seconds and the owner read deadline is
 does not launch a fallback read or prove upstream work stopped.
 
 `GET /v1/admin/workspace-model-health` requires `platform.health.read`.
-It reports the fast route's configuration state (`disabled`, `unrouted`,
+It reports `embedding: "disabled"` and the fast route's configuration state (`disabled`, `unrouted`,
 `misconfigured`, `configured`) and `last_observation` (`responded`, `unavailable`, `timed_out`,
 `rejected`, or `null` before any completed attempt). An observation is not a
 readiness guarantee or evidence that a proposal was valid. `configuration_error`
-is a fixed configuration category or `null`. The report does not expose profile
+is `policy`, `missing_profile`, `unsupported_capability`, `invalid_provider`,
+`invalid_secret`, `invalid_trust_anchor` or `null`. The report does not expose profile
 names, endpoints, secrets, question text or usage details.
 
 Disable model assistance by removing `model` and recreating Registry; remove
 `ERP4US_WORKSPACE_INTENT_CONFIG` to remove both pilot routes. No data migration.
-Coordinate future client adoption with the AI-off clarification work in
-[UI #72](https://github.com/erp4us-org/erp4us-ui/issues/72) and profile
-administration in [#191](https://github.com/erp4us-org/erp4us/issues/191).
-Coordinate optional deployment wiring and isolated proof with
-[Platform #2](https://github.com/erp4us-org/erp4us-platform/issues/2) and
-[Platform #72](https://github.com/erp4us-org/erp4us-platform/issues/72).
+The UI continues to send only the goal, verified-session selectors and explicit
+`allow_model` opt-in; it never constructs operator config or sends profile names,
+secrets or URLs. Preserve the existing clarification and manual routes from
+[UI #72](https://github.com/erp4us-org/erp4us-ui/issues/72) and
+[UI #76](https://github.com/erp4us-org/erp4us-ui/issues/76). Profile
+administration and richer telemetry remain under [#191](https://github.com/erp4us-org/erp4us/issues/191).
+[Platform #88](https://github.com/erp4us-org/erp4us-platform/issues/88) owns
+demonstrator wiring and qualification against refreshed immutable runtime
+evidence. Mount config/CA/token only in the optional Registry role and keep the
+AI-off configuration available for rollback. The fixture evidence does not
+qualify a deployed gateway, provider model, or VPS network policy.
 [#158](https://github.com/erp4us-org/erp4us/issues/158) owns broader demo budgets.
 
 ## Synthetic verification
@@ -158,7 +240,11 @@ On a disposable runner with the pinned Rust toolchain, Docker and OpenSSL,
 build `registry`, `master-data` and `inventory` with `cargo build --locked`.
 Install `tests/integration/requirements-observer.txt` in the observer test
 environment and run `python tests/integration/workspace_intent.py`. It starts
-the three binaries, a disposable MongoDB replica set and a fixture model bound
-to loopback. `cargo test --locked -p registry -p erp4us-model-adapter` covers
+the three binaries, a disposable MongoDB replica set and HTTP/TLS fixture
+models bound to loopback. TLS uses a locally generated CA and nonresolving
+hostname. It exercises scoped Article and stock reads, denied egress,
+wrong hostname and trust anchor, redirect rejection, malformed proposals,
+missing/over-limit usage, deadlines, redaction and AI-off behavior.
+`cargo test --locked -p registry -p erp4us-model-adapter` covers
 typed proposal rejection, capability and quota boundaries, timeout and
 cancellation.

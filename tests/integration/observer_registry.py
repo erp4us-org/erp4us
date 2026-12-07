@@ -101,16 +101,19 @@ def master_data(env, mongo_uri):
 
 
 @contextmanager
-def registry(env):
+def registry(env, *, forbidden_log_text=()):
     with subprocess.Popen(
-        [TARGET / "debug" / "registry"], stdout=subprocess.PIPE, text=True, env=env,
+        [TARGET / "debug" / "registry"], stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if forbidden_log_text else None, text=True, env=env,
     ) as process:
         audit = []
+        startup_line = ""
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 assert selector.select(timeout=10), "Registry did not start"
-            startup = json.loads(process.stdout.readline())
+            startup_line = process.stdout.readline()
+            startup = json.loads(startup_line)
             yield startup["fields"]["port"], audit
         finally:
             if process.poll() is None:
@@ -121,6 +124,9 @@ def registry(env):
                 process.kill()
                 process.communicate()
                 raise
+            assert all(value not in startup_line + output for value in forbidden_log_text), (
+                "Registry logged private model configuration or input"
+            )
             for line in output.splitlines():
                 fields = json.loads(line)["fields"]
                 if fields.get("event") == "observer_discovery_transition":
