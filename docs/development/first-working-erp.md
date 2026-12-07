@@ -65,10 +65,11 @@ Article. `SVC-COMMISSION` is a service-only Article example with no manufacturin
 structure or stock evidence. Its presence does not imply it can be ordered in
 the physical Sales preview.
 
-For linked orders, suppliers and shortages, continue with the existing owner
-steps below: Atlas orders `NM-1000/A`, Inventory records the actual residual
-shortage, and Procurement can receive the authorized handoff. The catalog seed
-does not manufacture these facts or provide costs or resource availability.
+For linked orders, suppliers and shortages, run the opt-in
+[NovaMotion v1 order scenario](novamotion-order-scenario.md) against the disposable
+HTTP integration fixture, or continue with the browser owner steps below. Atlas
+orders `NM-1000/A`, Inventory records the actual residual shortage, and
+Procurement can receive the authorized handoff.
 Owner checks and the optional seed are exercised by
 [`preview_catalog.py`](../../tests/integration/preview_catalog.py); UI
 coordination belongs to the [workspace track](https://github.com/erp4us-org/erp4us/issues/191)
