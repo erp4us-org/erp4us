@@ -219,6 +219,7 @@ async fn health(State(workspace): State<Arc<Workspace>>, headers: HeaderMap) -> 
     {
         Ok(()) => Json(serde_json::json!({
             "fast": workspace.model_health(),
+            "embedding": model::Health::Disabled,
             "last_observation": workspace.model().and_then(model::Router::last_observation),
             "configuration_error": workspace.model.as_ref().err()
         }))

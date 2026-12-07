@@ -52,16 +52,18 @@ library has no deployment or SDK surface. AI is off by default.
 configured model, one `user` message, `stream: false` and
 `max_completion_tokens`. It accepts a single completed `assistant` text
 choice. Structured proposals, tools, streaming and embeddings are outside this
-profile. Missing or null usage stays unknown; non-null usage must include both
-integer `prompt_tokens` and `completion_tokens`.
+profile. Usage must include both integer `prompt_tokens` and
+`completion_tokens` for HTTPS. With loopback HTTP, missing or null usage
+stays unknown.
 
-- Trusted host code must construct the immutable profile with a literal
-  IPv4/IPv6 loopback socket address (nonzero port), local profile ID, upstream
-  model name, verified input token bound and optional bearer header. A model
-  request supplies only text and its call budget. Connections use the literal
-  address directly, with no DNS, proxy, redirects or retries. Raw transport
-  errors, credentials and provider error bodies are never exposed in adapter
-  errors or logs.
+- Trusted host code constructs the immutable profile with a local profile
+  ID, upstream model alias and verified input token bound. Plain HTTP uses a
+  literal loopback socket (nonzero port) and optional bearer header. HTTPS
+  requires a pinned IP, DNS origin, CA trust anchor and bearer header; TLS
+  validates the certificate chain and hostname. A model request supplies
+  only text and its call budget. Connections use the literal address directly,
+  with no DNS, proxy, redirects or retries. Raw transport errors, credentials
+  and provider error bodies are never exposed in adapter errors or logs.
 - Before sending, the call budget must cover the endpoint's verified maximum
   accepted input tokens, including chat templates and other endpoint-added
   tokens. The adapter has no tokenizer or remote preflight. If that upper bound
@@ -81,16 +83,18 @@ integer `prompt_tokens` and `completion_tokens`.
   content filter is `Refused`, and a length-truncated result is `BudgetExceeded`.
   The adapter never returns a partial answer.
 
-The HTTP proof uses only synthetic loopback fixtures. Plain HTTP is loopback-only
-and requires a trusted local host and endpoint. The adapter does not read
-endpoint configuration or secrets; its caller supplies trusted configuration.
-There is no public adapter contract or migration.
+The transport proofs use only synthetic loopback fixtures. The adapter's caller
+supplies trusted configuration and secret material; see the
+[Registry operator contract](../../docs/development/workspace-intent-pilot.md#trusted-https-opt-in-314).
+HTTPS uses the already locked `tokio-rustls` with the workspace's ring backend;
+the change adds no transitive packages or versions. There is no public adapter
+contract or migration.
 
 ## Follow-up slices
 
-1. The workspace pilot binds the fast text profile to verified scope and a
-   local no-forwarding policy. Non-loopback transport or a proxy with remote
-   upstreams requires a separate approved TLS and egress design. Reuse
+1. The workspace pilot binds the fast text profile to verified scope and
+   explicit egress policy. Actual gateway deployment and any model upstream
+   require separate qualification. Reuse
    [#158](https://github.com/erp4us-org/erp4us/issues/158) for aggregate budget
    policy and expose known telemetry to
    [#191](https://github.com/erp4us-org/erp4us/issues/191) only through an

@@ -1,12 +1,14 @@
-"""Registry gateway over real scoped owners and a synthetic loopback model."""
+"""Registry gateway over real scoped owners and synthetic HTTP and TLS models."""
 from contextlib import contextmanager
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 
 import identity_fixture as identity
 from fixture_mongo import fixture_replica_databases
@@ -24,19 +26,32 @@ GERMAN = "Bitte zeig den Lagerbestand unter 10 Stück."
 ENGLISH_STOCK = "List stock below 10 pieces for me."
 WAREHOUSE = "dd8f2211-b47b-42a4-891d-64d89631928e"
 FOREIGN_WAREHOUSE = "24963a52-fd1e-49f4-a895-a527363a6422"
+TLS_HOST = "workspace-model.invalid"
+TLS_TOKEN = "synthetic-model-only-token"
+REDIRECT = "Could you read SKU NM-1000 with a redirect?"
+SLOW = "Could you read SKU NM-1000 slowly?"
+NO_USAGE = "Could you read SKU NM-1000 with no usage?"
+EXCESS_USAGE = "Could you read SKU NM-1000 with excess usage?"
+FAILURE = "Could you read SKU NM-1000 during an outage?"
 
 
 @contextmanager
-def loopback_provider():
+def model_provider(tls=None):
     seen = []
+    requests = []
+    release = Event()
 
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_POST(self):
+            requests.append(self.path)
             assert self.path == "/v1/chat/completions"
-            assert self.headers.get("Authorization") is None
+            assert self.headers.get("Authorization") == (f"Bearer {TLS_TOKEN}" if tls else None)
+            host = TLS_HOST if tls else "127.0.0.1"
+            assert self.headers["Host"] == f"{host}:{self.server.server_port}"
+            assert not any(name.lower().startswith("x-erp4us-") for name in self.headers)
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert request["model"] == "synthetic-intent"
             assert request["max_completion_tokens"] == 128 and request["stream"] is False
@@ -45,6 +60,21 @@ def loopback_provider():
             catalog, question = prompt.split("Question (JSON string): ", 1)
             question = json.loads(question)
             seen.append((question, catalog))
+            if question == REDIRECT:
+                self.send_response(307)
+                self.send_header("Location", "/must-not-follow")
+                self.end_headers()
+                return
+            if question == SLOW:
+                release.wait(timeout=5)
+                return
+            if question == FAILURE:
+                body = f"synthetic error echo: {TLS_TOKEN}".encode()
+                self.send_response(502)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             result = {
                 ENGLISH: '{"intent":"article_sku","sku":"NM-1000"}',
                 GERMAN_ARTICLE: '{"intent":"article_sku","sku":"NM-1000"}',
@@ -53,11 +83,17 @@ def loopback_provider():
                 "Read the article with SKU NM-1000": '{"intent":"write","sku":"NM-1000"}',
                 "Lookup SKU NM-1000 please": '{"intent":"article_sku","sku":"NM-1000","tenant":"other"}',
                 "Look up the product SKU NM-1000": "not JSON",
+                NO_USAGE: '{"intent":"article_sku","sku":"NM-1000"}',
+                EXCESS_USAGE: '{"intent":"article_sku","sku":"NM-1000"}',
             }[question]
-            body = json.dumps({"choices": [{
+            payload = {"choices": [{
                 "index": 0, "finish_reason": "stop",
                 "message": {"role": "assistant", "content": result},
-            }]}).encode()
+            }]}
+            if tls and question != NO_USAGE:
+                payload["usage"] = {"prompt_tokens": 1025 if question == EXCESS_USAGE else 500,
+                                    "completion_tokens": 40}
+            body = json.dumps(payload).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -65,11 +101,14 @@ def loopback_provider():
             self.wfile.write(body)
 
     with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+        if tls:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield server.server_port, seen
+            yield server.server_port, seen, requests
         finally:
+            release.set()
             server.shutdown()
             thread.join(timeout=5)
 
@@ -127,12 +166,109 @@ def verify(port, article, by_name, stock_path, seen):
     evaluate(port, "Can you find stock below 10 pieces?", warehouse=WAREHOUSE, subject="synthetic-reader", status=403)
     for text in ("Read the article with SKU NM-1000", "Lookup SKU NM-1000 please", "Look up the product SKU NM-1000"):
         clarify(port, text, "model_invalid")
-    clarify(port, ENGLISH, "model_budget")
     assert len(seen) == 7
     call(port, (403,), HEALTH, subject="synthetic-reader")
     assert call(port, (200,), HEALTH)[1] == {
-        "fast": "configured", "last_observation": "responded", "configuration_error": None,
+        "fast": "configured", "embedding": "disabled", "last_observation": "responded",
+        "configuration_error": None,
     }
+
+
+def fixture_ca(directory):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=directory, check=True, timeout=10,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-noenc", "-subj", "/CN=Workspace fixture CA", "-keyout", "ca.key", "-out", "ca.pem",
+            "-addext", "basicConstraints=critical,CA:TRUE", "-days", "1")
+    openssl("x509", "-in", "ca.pem", "-outform", "DER", "-out", "ca.der")
+    return openssl
+
+
+def fixture_tls(directory):
+    openssl = fixture_ca(directory)
+    openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-noenc", "-subj", f"/CN={TLS_HOST}", "-keyout", "tls.key", "-out", "tls.csr")
+    (directory / "tls.ext").write_text(f"subjectAltName=DNS:{TLS_HOST}\nextendedKeyUsage=serverAuth\n")
+    openssl("x509", "-req", "-in", "tls.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-CAcreateserial", "-out", "tls.pem", "-extfile", "tls.ext", "-days", "1")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(directory / "tls.pem", directory / "tls.key")
+    return context
+
+
+def verify_https(file, config, env, article, by_name, stock_path):
+    directory = file.parent
+    tls = fixture_tls(directory)
+    other_ca = directory / "other-ca"
+    other_ca.mkdir()
+    fixture_ca(other_ca)
+    secret_file = directory / "model-token"
+    secret_file.touch(mode=0o600)
+    secret_file.write_text(TLS_TOKEN + "\n")
+    with model_provider(tls) as (model_port, seen, requests):
+        model = config["model"]
+        model["egress"] = "trusted_https"
+        model["calls_per_minute"] = 12
+        model["routes"] |= {"assistant": "chat", "reasoning": "reason", "embedding": "vectors"}
+        model["profiles"] |= {
+            "chat": {"capability": "text"}, "reason": {"capability": "text"},
+            "vectors": {"capability": "embedding"},
+        }
+        openai = model["profiles"]["fixture"]["openai"]
+        origin = f"https://{TLS_HOST}:{model_port}"
+        openai["endpoint"] = {
+            "origin": origin, "connect_ip": "127.0.0.1", "ca_file": str(directory / "ca.der"),
+        }
+        openai["secret_file"] = str(secret_file)
+        redacted = (TLS_TOKEN, str(secret_file), TLS_HOST, ENGLISH, "synthetic-intent")
+
+        def verify_configuration(changes, error, *, egress="trusted_https", reason="model_disabled"):
+            candidate = deepcopy(config)
+            candidate["model"]["egress"] = egress
+            candidate["model"]["profiles"]["fixture"]["openai"].update(changes)
+            file.write_text(json.dumps(candidate))
+            with registry(env, forbidden_log_text=redacted) as (port, _):
+                clarify(port, ENGLISH, reason)
+                assert call(port, (200,), HEALTH)[1] == {
+                    "fast": "misconfigured" if error else "configured", "embedding": "disabled",
+                    "last_observation": None if error else "unavailable", "configuration_error": error,
+                }
+                assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
+
+        verify_configuration({}, "policy", egress="loopback_no_upstream")
+        verify_configuration({"secret_file": None}, "invalid_secret")
+        verify_configuration({"endpoint": openai["endpoint"] | {"ca_file": "relative.der"}},
+                             "invalid_trust_anchor")
+        for invalid in (origin + "/v1/chat/completions", origin + "?", origin + "#",
+                        origin.replace("https://", "http://"), origin.replace("://", "://user@"),
+                        f"https://127.0.0.1:{model_port}", f"https://{TLS_HOST}:0"):
+            verify_configuration({"endpoint": openai["endpoint"] | {"origin": invalid}},
+                                 "invalid_provider")
+        verify_configuration({"endpoint": openai["endpoint"] | {
+            "origin": f"https://wrong-name.invalid:{model_port}",
+        }}, None, reason="model_unavailable")
+        verify_configuration({"endpoint": openai["endpoint"] | {
+            "ca_file": str(other_ca / "ca.der"),
+        }}, None, reason="model_unavailable")
+        assert not requests, "misconfiguration or failed TLS validation sent HTTP"
+
+        file.write_text(json.dumps(config))
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            call(port, (400,), GOAL, body={"text": ENGLISH, "allow_model": True, "url": origin})
+            verify(port, article, by_name, stock_path, seen)
+            clarify(port, REDIRECT, "model_invalid")
+            clarify(port, NO_USAGE, "model_invalid")
+            clarify(port, EXCESS_USAGE, "model_budget")
+            clarify(port, FAILURE, "model_unavailable")
+            clarify(port, SLOW, "model_timed_out")
+            clarify(port, ENGLISH, "model_budget")
+            assert call(port, (200,), HEALTH)[1] == {
+                "fast": "configured", "embedding": "disabled", "last_observation": "timed_out",
+                "configuration_error": None,
+            }
+        assert len(seen) == 12 and requests == ["/v1/chat/completions"] * 12
 
 
 def exercise(uris, mongo, internal, directory):
@@ -178,11 +314,12 @@ def exercise(uris, mongo, internal, directory):
         workspace_env = env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(file)}
         with registry(workspace_env) as (port, _):
             assert call(port, (200,), HEALTH)[1] == {
-                "fast": "disabled", "last_observation": None, "configuration_error": None,
+                "fast": "disabled", "embedding": "disabled", "last_observation": None,
+                "configuration_error": None,
             }
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
             clarify(port, ENGLISH, "model_disabled")
-        with loopback_provider() as (model_port, seen):
+        with model_provider() as (model_port, seen, _):
             config["model"] = {
                 "scope": {"tenant": identity.TENANT, "organization": identity.ORGANIZATION},
                 "egress": "loopback_no_upstream", "calls_per_minute": 7,
@@ -194,13 +331,15 @@ def exercise(uris, mongo, internal, directory):
             file.write_text(json.dumps(config))
             with registry(workspace_env) as (port, _):
                 verify(port, article, by_name, stock_path, seen)
+                clarify(port, ENGLISH, "model_budget")
             config["model"]["routes"]["fast"] = "missing"
             file.write_text(json.dumps(config))
             with registry(workspace_env) as (port, _):
                 clarify(port, ENGLISH, "model_disabled")
                 assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
                 assert call(port, (200,), HEALTH)[1] == {
-                    "fast": "misconfigured", "last_observation": None, "configuration_error": "missing_profile",
+                    "fast": "misconfigured", "embedding": "disabled", "last_observation": None,
+                    "configuration_error": "missing_profile",
                 }
             assert len(seen) == 7
             config["model"]["routes"]["fast"] = "fixture"
@@ -214,8 +353,10 @@ def exercise(uris, mongo, internal, directory):
                 clarify(port, ENGLISH, "model_unavailable")
                 assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
                 assert call(port, (200,), HEALTH)[1] == {
-                    "fast": "configured", "last_observation": "unavailable", "configuration_error": None,
+                    "fast": "configured", "embedding": "disabled", "last_observation": "unavailable",
+                    "configuration_error": None,
                 }
+        verify_https(file, config, workspace_env, article, by_name, stock_path)
         assert call(article_port, (200,), ARTICLE)[1] == article
     assert snapshot() == before, "workspace reads changed the persisted stock balances"
 
@@ -226,4 +367,4 @@ if __name__ == "__main__":
         TemporaryDirectory(prefix="workspace-intent-") as directory,
     ):
         exercise(*fixture, Path(directory))
-    print("Workspace intent: authorized owner evidence, AI-off, loopback model and scoped denials passed")
+    print("Workspace intent: real owner evidence, AI-off, loopback and pinned HTTPS fixtures, scoped denials passed")

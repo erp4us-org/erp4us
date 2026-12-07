@@ -2,14 +2,14 @@ use super::intent::{Catalog, Clarification, Intent, validate_proposal};
 use erp4us_identity::Scope;
 use erp4us_model_adapter::v1::{
     CallBudget, FallbackReason, ModelAdapter, ModelError, ModelOutcome, ModelOutput, ModelProvider,
-    ModelRequest, OpenAiProvider,
+    ModelRequest, OpenAiProvider, TrustedHttps,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     future::pending,
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -53,10 +53,11 @@ impl Role {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Egress {
     LoopbackNoUpstream,
+    TrustedHttps,
 }
 
 #[derive(Deserialize)]
@@ -94,10 +95,25 @@ struct Profile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenAi {
-    endpoint: SocketAddr,
+    endpoint: Endpoint,
     model: String,
     max_input_tokens: NonZeroU32,
     secret_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Endpoint {
+    Loopback(SocketAddr),
+    Https(HttpsEndpoint),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpsEndpoint {
+    origin: String,
+    connect_ip: IpAddr,
+    ca_file: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -108,11 +124,11 @@ pub(super) enum ConfigError {
     UnsupportedCapability,
     InvalidProvider,
     InvalidSecret,
+    InvalidTrustAnchor,
 }
 
 impl Config {
     fn fast_profile(&self) -> Result<Option<(&str, &Profile)>, ConfigError> {
-        let Egress::LoopbackNoUpstream = self.egress;
         if !(1..=60).contains(&self.calls_per_minute)
             || self.scope.tenant.is_nil()
             || self.scope.organization.is_nil()
@@ -139,7 +155,7 @@ impl Config {
                     .openai
                     .as_ref()
                     .ok_or(ConfigError::InvalidProvider)?;
-                Some(config.provider(id)?)
+                Some(config.provider(id, self.egress)?)
             }
         };
         Ok(Router::new(self.scope, provider, self.calls_per_minute))
@@ -147,41 +163,73 @@ impl Config {
 }
 
 impl OpenAi {
-    fn provider(&self, id: &str) -> Result<OpenAiProvider, ConfigError> {
-        if self.max_input_tokens.get() > BUDGET.max_input_tokens
-            || !self.endpoint.ip().is_loopback()
-            || self.endpoint.port() == 0
-        {
+    fn provider(&self, id: &str, egress: Egress) -> Result<OpenAiProvider, ConfigError> {
+        if self.max_input_tokens.get() > BUDGET.max_input_tokens {
             return Err(ConfigError::InvalidProvider);
         }
-        let token = self.secret_file.as_deref().map(load_secret).transpose()?;
-        OpenAiProvider::new(
-            self.endpoint,
-            id.into(),
-            self.model.clone(),
-            self.max_input_tokens,
-            token.as_deref(),
-        )
-        .map_err(|_| ConfigError::InvalidProvider)
+        match (&self.endpoint, egress) {
+            (Endpoint::Loopback(endpoint), Egress::LoopbackNoUpstream) => {
+                if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
+                    return Err(ConfigError::InvalidProvider);
+                }
+                let token = self.secret_file.as_deref().map(load_secret).transpose()?;
+                OpenAiProvider::new(
+                    *endpoint,
+                    id.into(),
+                    self.model.clone(),
+                    self.max_input_tokens,
+                    token.as_deref(),
+                )
+            }
+            (Endpoint::Https(endpoint), Egress::TrustedHttps) => {
+                let ca = read_operator_file(&endpoint.ca_file, 16 * 1024)
+                    .ok_or(ConfigError::InvalidTrustAnchor)?;
+                let https = TrustedHttps::new(&endpoint.origin, endpoint.connect_ip, ca)
+                    .map_err(provider_config_error)?;
+                let path = self
+                    .secret_file
+                    .as_deref()
+                    .ok_or(ConfigError::InvalidSecret)?;
+                let token = load_secret(path)?;
+                OpenAiProvider::new_https(
+                    https,
+                    id.into(),
+                    self.model.clone(),
+                    self.max_input_tokens,
+                    &token,
+                )
+            }
+            _ => return Err(ConfigError::Policy),
+        }
+        .map_err(provider_config_error)
     }
+}
+
+fn provider_config_error(error: erp4us_model_adapter::v1::OpenAiConfigError) -> ConfigError {
+    use erp4us_model_adapter::v1::OpenAiConfigError;
+    match error {
+        OpenAiConfigError::InvalidEndpoint | OpenAiConfigError::InvalidModel => {
+            ConfigError::InvalidProvider
+        }
+        OpenAiConfigError::InvalidCredential => ConfigError::InvalidSecret,
+        OpenAiConfigError::InvalidTrustAnchor => ConfigError::InvalidTrustAnchor,
+    }
+}
+
+fn read_operator_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    if !path.is_absolute() || !path.metadata().ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
 }
 
 fn load_secret(path: &Path) -> Result<String, ConfigError> {
     use ConfigError::InvalidSecret;
-    if !path.is_absolute() {
-        return Err(InvalidSecret);
-    }
-    let file = std::fs::File::open(path).map_err(|_| InvalidSecret)?;
-    if !file.metadata().map_err(|_| InvalidSecret)?.is_file() {
-        return Err(InvalidSecret);
-    }
-    let mut secret = String::new();
-    file.take(4097)
-        .read_to_string(&mut secret)
+    let mut secret = String::from_utf8(read_operator_file(path, 4096).ok_or(InvalidSecret)?)
         .map_err(|_| InvalidSecret)?;
-    if secret.len() > 4096 {
-        return Err(InvalidSecret);
-    }
     if secret.ends_with('\n') {
         secret.pop();
         if secret.ends_with('\r') {
