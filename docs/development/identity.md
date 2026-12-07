@@ -37,6 +37,23 @@ Grant `master-data.article.rename` separately to editors. `POST /v1/articles/{id
 
 Supplier catalogue stewards need `master-data.supplier-catalog.import` to submit up to 20 bindings to `POST /v1/supplier-catalog:import`. Each entry supplies `supplierId`, exact `value`, and `articleId`; both records must be in the authorized scope and the partner must have the supplier role. Identical retries return `204`, including after an uncertain response. Contradictions return `409` without applying any new bindings. A temporary persistence failure may return `503`; retry the same batch, not a modified one. Lookups use `GET /v1/supplier-catalog?supplierId=<uuid>&value=<encoded-value>` with `master-data.supplier-catalog.read`. An absent binding and a binding in another scope both return `404`. The catalogue is included in whole-database Master Data backups; do not drop it when rolling back the app.
 
+### Preview a synthetic supplier price list
+
+A buyer with `master-data.supplier-catalog.read` in the selected tenant and organization can use [`POST /v1/supplier-catalog:preview-prices`](../../contracts/openapi/master-data-v1.yaml) with the verified scope headers and a JSON body containing `supplierId` and `csv`. This is a read-only query with a body, using the existing catalogue lookup grant. The API accepts one explicitly selected supplier and one bounded, unquoted CSV format:
+
+```csv
+supplier_item_id,price,currency,unit,effective_date
+M-48,12.50,EUR,EA,2027-03-17
+```
+
+The [typed result](../../contracts/schemas/supplier-price-preview-v1.json) retains each original line and its line number. An exact `M-48` binding for supplier S1 yields the scoped Article ID and Master Data mapping source. A binding for supplier S2 cannot resolve S1's input, even if the printed code is identical. A missing binding is indistinguishable from one outside the selected scope. An unavailable lookup is explicit and the response discards all mapping results for that request. Invalid or conflicting rows remain visible. Treat echoed source as untrusted text when rendering it; there is no spreadsheet or formula processing.
+
+Master Data's binding is immutable and has no revision. Procurement holds transaction-specific draft and issued purchase terms; there is no owner contract for current, effective-dated supplier catalogue prices. The match therefore reports `currentPriceUnknown`, with no authoritative price, price revision or provenance to return. Even if a purchase line records EUR 10.00/EA, it cannot establish a change from EUR 10.00 to EUR 12.50. It also cannot establish no change, a stale current price, or a currency or unit mismatch. No database or grant migration is needed; rolling back removes only this additive query.
+
+#### Follow-up: price change command and approval
+
+A future owner contract needs authorized effective-dated terms, explicit freshness, revision and provenance, and exact comparison of like currency and units. A separate command and approval policy would need to bind the reviewed source rows and expected revisions, recheck scope and current terms at apply time, and reject stale or conflicting evidence. The preview has no write or approval path.
+
 Send `Authorization: Bearer <access-token>` with the `X-Erp4us-Tenant` and `X-Erp4us-Organization` UUIDs on business requests. Each header selects scope, never grants it. Invalid access tokens return `401`; missing or invalid scope returns `400`; a subject without the exact scope and operation grant receives `403`. For a caller allowed to read the selected scope, IDs outside that scope are indistinguishable from missing IDs (`404`).
 
 Units and partners require their own `master-data.unit.read`, `master-data.unit.register`, `master-data.partner.read`, and `master-data.partner.register` grants. Article grants do not imply access to these resources. The optional Compose Article relay selects only its broker-authorized demo tenant; it leaves other tenants' outbox entries pending. HTTP identity does not grant broker access.
