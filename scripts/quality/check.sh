@@ -37,6 +37,7 @@ check_contracts() {
     run 'Install tests/contracts/requirements.txt and fix the contract or fixture.' python3 tests/contracts/check.py
     run 'Fix the Solution Designer draft contract or fixture.' python3 -m unittest discover -s tests/contracts/solution_discovery -v
     run 'Fix the synthetic cost forecast fixture.' python3 -m unittest discover -s tests/contracts/cost_forecast -v
+    run 'Fix the synthetic capacity fixture.' python3 -m unittest discover -s tests/contracts/capacity -v
     run 'Validate the source records and regenerate the requirements index.' python3 tests/requirements/check.py
     run 'Inspect the failing catalog or impact fixture.' python3 -m unittest discover -s tests/requirements
 }
