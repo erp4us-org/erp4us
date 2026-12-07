@@ -19,6 +19,9 @@ first artifact expires on 2026-12-14 at 00:45:47 UTC. The
 repositories for the offline proof; actual package names and publication
 require separate approval.
 
+For the separately approved backend publisher, including its GHCR destination
+map and independent optional Registry candidate, see [#301](promotion-301/README.md).
+
 **Scope:** Registry, including the optional intent pilot in
 [#290](https://github.com/erp4us-org/erp4us/issues/290) /
 [#295](https://github.com/erp4us-org/erp4us/pull/295), has no qualified image

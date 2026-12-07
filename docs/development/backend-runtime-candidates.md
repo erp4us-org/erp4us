@@ -92,12 +92,13 @@ load `<role>/image.oci.tar` with `docker image load --platform linux/amd64
 candidate; Platform's pull-only intake also needs independently verified
 registry references.
 
-## Proposed registry promotion interface (separate review)
+## Reviewed development promotion
 
 For an offline verification of a reviewed backend and UI pair, see the
 [runtime promotion handoff](runtime-promotion.md).
 
-The input to a future protected promotion is an explicit reviewed tuple
+The [manual backend development promotion](promotion-301/README.md) consumes
+an explicit reviewed tuple
 `(repository, CI workflow, run ID, attempt, source SHA, bundle artifact ID,
 bundle artifact digest)` plus the expected roles and approved destination
 repositories. Reviewers verify the exact successful attempt and the entire
@@ -107,7 +108,7 @@ and dependency closure (including SDK, lockfile, toolchain, Dockerfile and
 base image inputs) and independently verify the reused digest and current
 scan. Identical source paths, cache hits or matching tags alone are insufficient.
 
-The proposed output per role is an immutable `repository@sha256:…` reference,
+The output per role is an immutable `repository@sha256:…` reference,
 the exact source SHA and producer/promotion run attempts, and digest-specific
 provenance, SBOM and scan identifiers/checksums. A registry pull-back must
 match the original Linux amd64 manifest and config before these results can

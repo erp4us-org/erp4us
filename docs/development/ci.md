@@ -16,7 +16,7 @@ For each passing build that uses the shared action, `image-evidence-<service>-li
 
 ### Main-only GHCR candidates
 
-The two approved candidate publishers run on `main` after pushes affecting their respective sources or workflow, or on manual dispatch on `main`. Their PR jobs verify builds and scans with read-only permissions. Each publisher builds and scans the exact Linux amd64 image before pushing a `source-<commit>` tag, records the resulting digest, and attaches GitHub Actions provenance to that digest.
+The builder and Preview identity publishers run on `main` after pushes affecting their respective sources or workflow, or on manual dispatch on `main`. Their PR jobs verify builds and scans with read-only permissions. Each publisher builds and scans the exact Linux amd64 image before pushing a `source-<commit>` tag, records the resulting digest, and attaches GitHub Actions provenance to that digest.
 
 | Candidate | Verification before publishing | Successful main publication |
 | --- | --- | --- |
@@ -24,6 +24,11 @@ The two approved candidate publishers run on `main` after pushes affecting their
 | [`ghcr.io/erp4us-org/preview-keycloak`](../../.github/workflows/publish-preview-identity.yml) | Verifies the pinned builder digest and its approved producer provenance before building and scanning the identity runtime. | [Run 47141478750](https://github.com/erp4us-org/erp4us/actions/runs/47141478750) at `014ce2eae7cfba52aae415027e45597f6591be14` |
 
 These are build-tool and Preview identity candidates. Publication does not release the platform, deploy an environment, or satisfy the MVP acceptance checks. Release publication, release tags and deployment require separate maintainer approval; see [#1](https://github.com/erp4us-org/erp4us/issues/1).
+
+The [backend development promotion](promotion-301/README.md) is a separate
+manual-only workflow on canonical `main`. It re-verifies and re-scans the
+reviewed archive inputs before copying existing OCI bytes to GHCR, and records
+digest-based registry readback. Its default dispatch is read-only.
 
 ### Actions approval and default-branch rules
 
