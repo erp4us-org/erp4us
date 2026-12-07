@@ -1,6 +1,6 @@
 services:
   manufacturing-db-init:
-    image: mongo:8.0.38@sha256:479e85ced54ffb8a40dade1dcde2da2a9ae858515b9415e9cc54bfb8f0575d01
+    image: mongo:9.0.8@sha256:f3ab7aaf2a3e69494655e418eb450569a0bb6a1a913c3dc624245a0000bfaf4b
     entrypoint: ["/bin/sh", "/opt/erp4us/init-manufacturing-db.sh"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: dev_mongo_admin
