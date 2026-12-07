@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 axum = "=0.8.9"
 erp4us-identity.workspace = true
-erp4us-model-adapter = { path = "../../crates/erp4us-model-adapter" }
+erp4us-model-adapter = { version = "=0.1.0", path = "../../crates/erp4us-model-adapter" }
 form_urlencoded = "=1.2.3"
 hex = "=0.4.3"
 http-body-util = "=0.1.5"
