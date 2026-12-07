@@ -74,28 +74,40 @@ covers peer denial, absent adapter, invalid replies, expired state, and
 interrupted dispatch with receipt replay. This is owner-transport evidence
 for #320.
 
-## Run the isolated joint host fixture (#323)
+## Run the isolated joint host fixture (#327)
 
-Run the [opt-in fixture](../../tests/integration/diagnostics_restart.py) on a
-disposable Linux amd64 host, or as a manually approved step on a fresh
-GitHub-hosted `ubuntu-24.04` VM. Use the reviewed fixture revision, a checkout
-containing Diagnostics merge `49e501b426ec3da8ec6fb10c2880eee34583045d`,
-and no checkout credentials persisted for the test. The runner archives that
-exact Backend commit and fetches Platform merge
-`4c07e9d44a9a5426033329b92a3ba1653fa13172` from the public repository, without
-writing back. Both binaries are built with their pinned Rust 1.100.0 toolchain
-and lockfiles. The published alpha source pin `ca5dd674` is independent of
-this proof.
+The [hosted proof lane](../../.github/workflows/diagnostics-restart-proof.yml)
+is opt-in for the same-repository `sortie/issue-327` PR into `main`. After
+reviewing the exact head (including the workflow, runner and Compose fixture),
+an ERP4us repository owner or organization member can submit a **Comment**
+review from **Files changed → Review changes** with this exact review body:
+`Run diagnostics restart proof`. This is a review comment, not PR approval.
+The job requires the review commit to match the PR head at submission and
+fetches that immutable SHA. A push or ordinary PR CI run does not opt in.
+Run the review again on the new head after any changes.
 
-Host prerequisites:
+The job uses a fresh GitHub-hosted `ubuntu-24.04` VM, the runner's non-root
+user and local Docker Engine, and one Compose project per run attempt. It
+needs no token permissions, secrets, registry login, persisted checkout
+credentials, privileged container or `sudo`. The
+[fixture](../../tests/integration/diagnostics_restart.py) fetches Diagnostics
+merge `49e501b426ec3da8ec6fb10c2880eee34583045d` and Platform merge
+`4c07e9d44a9a5426033329b92a3ba1653fa13172` anonymously from their public
+repositories and builds both binaries with their pinned Rust 1.100.0
+toolchain and lockfiles. The published alpha source pin `ca5dd674` is
+independent of this proof.
+
+For a manual run of the reviewed fixture on a disposable host, use:
 
 - A non-root operator (UID other than `42001`), with access to a dedicated
-  local **rootful** Docker Engine and Compose v2 or newer. The daemon must
-  share the host filesystem, allow read-only bind mounts with Unix sockets
-  and preserve host UID/GID mappings (no user namespace remapping). Use the
-  assigned unused `COMPOSE_PROJECT_NAME` exclusively for this run. No remote
-  Docker context. Keep the host Engine socket with the operator.
-- Python 3.11+, Git, tar, OpenSSL, Rustup, a C compiler/linker and CMake.
+  local **rootful** Docker Engine with a root-owned socket and Compose v2 or
+  newer. The daemon must share the host filesystem, allow read-only bind
+  mounts with Unix sockets and preserve host UID/GID mappings (no user
+  namespace remapping). Use the
+  assigned unused `COMPOSE_PROJECT_NAME` exclusively for this run (lowercase
+  alphanumerics and hyphens, beginning with an alphanumeric, max 63 characters).
+  No remote Docker context. Keep the host Engine socket with the operator.
+- Python 3.11+, Git, OpenSSL, Rustup, a C compiler/linker and CMake.
   Build on Ubuntu 24.04 so the native Diagnostics binary is compatible with
   the pinned Debian Trixie fixture runtime. Allow anonymous access to public
   Git, Rust/Cargo downloads and the digest-pinned Docker Hub fixture images.
@@ -105,8 +117,7 @@ Host prerequisites:
   107-byte pathname limit. Do not share the build cache with other jobs or
   run concurrently in the same project.
 
-From the reviewed Backend checkout (on hosted CI, provision an unused
-`COMPOSE_PROJECT_NAME` in the job environment first):
+From the reviewed Backend checkout:
 
 ```sh
 export CARGO_HOME="$TMPDIR/restart-cargo"
@@ -150,11 +161,13 @@ A passing run checks:
 
 The runner checks that the project is empty before use and tears it down
 with `docker compose down --volumes`, then checks for leftover project
-containers, networks and volumes. Successful hosted evidence should link the
-job, fixture SHA and success line with the two source pins. The assigned
-Sortie sandbox uses rootless Docker and rejected the required bind mount
-(`mount type must be volume or tmpfs`); it cannot produce a passing joint
-result. The hosted proof remains pending.
+containers, networks and volumes. In the PR record the hosted job link,
+attempt, reviewed fixture SHA, source pins and result from the run summary.
+Report a prerequisite refusal or a failed assertion with the exact job and
+keep the PR in draft. The assigned Sortie sandbox has rootless Docker; it
+cannot establish the required host identity and socket bind-mount evidence.
+Passing repository CI or exact-pin builds alone do not establish joint runtime
+proof, product readiness or VPS qualification.
 
 ## Operator recovery and UI handoff (#154)
 

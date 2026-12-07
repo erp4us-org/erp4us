@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -19,6 +20,7 @@ import identity_fixture
 
 
 BACKEND = "49e501b426ec3da8ec6fb10c2880eee34583045d"
+BACKEND_URL = "https://github.com/erp4us-org/erp4us.git"
 PLATFORM = "4c07e9d44a9a5426033329b92a3ba1653fa13172"
 PLATFORM_URL = "https://github.com/erp4us-org/erp4us-platform.git"
 OVERLAY = Path(__file__).with_name("compose.diagnostics-restart.yaml").resolve()
@@ -74,26 +76,31 @@ def eventually(check, detail, seconds=15):
         time.sleep(0.1)
 
 
+def checkout_pin(directory, url, revision):
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    run("git", "init", "--quiet", directory, env=env)
+    run("git", "-c", "credential.helper=", "-c", "core.askPass=", "fetch",
+        "--no-tags", "--depth", "1", url, revision, cwd=directory, env=env)
+    run("git", "checkout", "--quiet", "--detach", "FETCH_HEAD", cwd=directory, env=env)
+    assert output("git", "rev-parse", "HEAD", cwd=directory, env=env) == revision
+
+
 def build_pins(directory):
     backend = directory / "backend"
-    backend.mkdir()
-    archive = directory / "backend.tar"
-    run("git", "archive", "--output", archive, BACKEND, cwd=OVERLAY.parents[2])
-    run("tar", "-xf", archive, "-C", backend)
-
-    platform = directory / "platform"
-    run("git", "init", "--quiet", platform)
-    run("git", "-c", "credential.helper=", "-c", "core.askPass=", "fetch",
-        "--depth", "1", PLATFORM_URL, PLATFORM, cwd=platform,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-    assert output("git", "rev-parse", "FETCH_HEAD", cwd=platform) == PLATFORM
-    run("git", "checkout", "--quiet", "--detach", PLATFORM, cwd=platform)
-
+    platform_source = directory / "platform"
+    checkout_pin(backend, BACKEND_URL, BACKEND)
+    checkout_pin(platform_source, PLATFORM_URL, PLATFORM)
+    print(f"Source pins: Diagnostics {BACKEND}, Platform {PLATFORM}", flush=True)
     target = Path(os.environ["CARGO_TARGET_DIR"])
-    for source, package in ((backend, "diagnostics"), (platform, "erpctl")):
+    for source, package in ((backend, "diagnostics"), (platform_source, "erpctl")):
         run("cargo", "build", "--locked", "-p", package, "--target-dir", target,
             cwd=source, timeout=1200)
-    return platform, target / "debug"
+    return platform_source, target / "debug"
 
 
 def identity(directory, shared, actor):
@@ -168,6 +175,14 @@ class Fixture:
     def dc(self, *args, **kwargs):
         return run(*self.compose, *args, env=self.env, **kwargs)
 
+    def check_compose(self):
+        config = json.loads(self.dc("config", "--format", "json", capture_output=True).stdout)
+        assert config["networks"]["default"]["internal"], "fixture network must be internal"
+        for name, service in config["services"].items():
+            assert not service.get("ports"), f"{name} must not publish ports"
+            assert not service.get("privileged"), f"{name} must not use privileged mode"
+            assert service.get("network_mode") in (None, "none"), f"unexpected network for {name}"
+
     @contextmanager
     def agent(self, client_uid=DIAGNOSTICS_UID):
         config = self.root / "restart-agent.json"
@@ -200,7 +215,11 @@ class Fixture:
             except subprocess.CalledProcessError:
                 return False
 
-        eventually(live, "Diagnostics did not reach HTTP liveness")
+        try:
+            eventually(live, "Diagnostics did not reach HTTP liveness")
+        except AssertionError:
+            self.dc("logs", "--no-log-prefix", "diagnostics")
+            raise
         # Assert the only mount is the read-only fixture; no daemon socket is
         # available at an alternate path either.
         cid = self.container("diagnostics")[0]
@@ -328,6 +347,7 @@ def verify_confirmation(fixture):
     assert after[0] == before[0] and after[1] > before[1]
     assert fixture.healthy() and fixture.data("cat", "/data/boots") == "2"
     fixture.receipt(preview, "restart_verified")
+    assert set(fixture.journal()["receipts"]) == {preview["preview_id"]}
     assert fixture.journal()["blocked"] is None
     logs = fixture.dc("logs", "--no-log-prefix", "diagnostics", capture_output=True).stdout
     actions = [json.loads(line)["fields"].get("action") for line in logs.splitlines()]
@@ -414,7 +434,7 @@ def rehearse(fixture):
         assert fixture.data("cat", "/data/proof") == "kept"
         print("Signed HTTP authorization, single confirmation and durable replay verified", flush=True)
         verify_stale_and_expired(fixture)
-        print("Stale and expired previews refused without dispatch", flush=True)
+        print("Stale and expired previews refused without restarting Manufacturing", flush=True)
         interrupted = interrupt(fixture, agent)
     with fixture.agent():
         verify_recovery(fixture, interrupted)
@@ -426,31 +446,43 @@ def rehearse(fixture):
 
 
 def main():
-    project = os.environ["COMPOSE_PROJECT_NAME"]
-    assert re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project), "invalid Compose project"
     assert os.environ.get("ERP4US_RUN_DIAGNOSTICS_RESTART_FIXTURE") == "1", "explicit opt-in required"
+    project = os.environ.get("COMPOSE_PROJECT_NAME", "")
+    assert re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", project), "invalid Platform Compose project"
+    assert platform.system() == "Linux" and platform.machine() == "x86_64", "requires Linux amd64"
+    assert Path(os.environ["CARGO_TARGET_DIR"]).is_absolute(), "use an absolute CARGO_TARGET_DIR"
     host = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")
     engine = Path(host.removeprefix("unix://"))
-    assert host.startswith("unix://") and engine.is_absolute() and engine.is_socket()
+    assert host.startswith("unix://") and engine.is_absolute() and engine.is_socket(), (
+        "requires an accessible local Docker Unix socket"
+    )
+    engine = engine.resolve()
     assert os.geteuid() not in (0, DIAGNOSTICS_UID), "run as a distinct non-root host operator"
     assert not os.environ.get("DOCKER_CONTEXT"), "use only the assigned local Docker socket"
-    os.environ["DOCKER_HOST"] = host
+    os.environ["DOCKER_HOST"] = f"unix://{engine}"
     security = json.loads(output("docker", "info", "--format", "{{json .SecurityOptions}}"))
-    assert not any(item in security for item in ("name=rootless", "name=userns")), (
+    assert not any(item.split(",")[0] in ("name=rootless", "name=userns") for item in security), (
         "requires rootful local Docker with host UID mapping and bind mounts enabled"
     )
+    assert engine.stat().st_uid == 0, "requires a root-owned Docker socket"
+    docker_version = output("docker", "version", "--format", "{{.Server.Version}}")
+    compose_version = output("docker", "compose", "version", "--short")
+    print(f"Host prerequisites: Linux amd64, rootful Docker {docker_version}, "
+          f"Compose {compose_version}, isolated project {project}", flush=True)
     empty_project(project)
     with tempfile.TemporaryDirectory(prefix="restart-") as scratch:
         directory = Path(scratch).resolve()
-        platform, binaries = build_pins(directory)
-        fixture = Fixture(directory, project, engine, platform, binaries)
-        fixture.dc("config", "--quiet")
+        platform_source, binaries = build_pins(directory)
+        fixture = Fixture(directory, project, engine, platform_source, binaries)
+        fixture.check_compose()
         empty_project(project)
         try:
             rehearse(fixture)
         finally:
             fixture.dc("down", "--volumes")
             empty_project(project)
+            print(f"Scoped teardown verified: {project} has no containers, networks or volumes",
+                  flush=True)
     print(f"Joint restart proof passed: Diagnostics {BACKEND}, Platform {PLATFORM}")
 
 
