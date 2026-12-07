@@ -1,0 +1,145 @@
+openapi: 3.1.0
+info:
+  title: erp4us restricted demonstrator restart
+  version: 0.1.0
+  description: >
+    Internal Diagnostics owner contract for one operator-configured deployment and
+    the manufacturing service. Both operations require the dedicated
+    platform.service.restart grant on the verified platform principal. Tenant or
+    organization grants, health and observer grants do not imply this permission.
+    No query or tenant/organization selectors. Do not expose through public ingress.
+    Request bodies are limited to 1024 bytes. Both operations return Cache-Control no-store.
+    With no reviewed host adapter the owner returns host_unavailable; it cannot
+    produce restart previews from observations or report a successful restart.
+security:
+  - AccessToken: []
+paths:
+  /v1/admin/service-restarts:preview:
+    post:
+      operationId: previewServiceRestart
+      description: >
+        Read the exact current state from the lifecycle owner without changing runtime
+        state. The opaque revision must cover effective deployment and service
+        incarnation, including changes that return to the same visible state.
+        The preview is bound to the verified actor, target, revision and state.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Target' }
+      responses:
+        '200':
+          description: A restart preview valid for 60 seconds; confirmation is still required.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Preview' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Progress' }
+  /v1/admin/service-restarts:execute:
+    post:
+      operationId: executeServiceRestart
+      description: >
+        Confirm the exact preview. Before any mutation the lifecycle owner must
+        compare the expected revision and state under the shared lifecycle lock.
+        The first valid confirmation consumes the preview even on failure. An
+        identical retry by the same authorized actor returns the recorded outcome
+        for up to five minutes from preview issuance without another attempt. The
+        current fail-closed implementation retains receipts in one process only;
+        after owner restart an old preview cannot be used. Do not automatically
+        issue a new preview after an uncertain result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Confirmation' }
+      responses:
+        '200': { $ref: '#/components/responses/Progress' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Progress' }
+        '410': { $ref: '#/components/responses/Progress' }
+        '503': { $ref: '#/components/responses/Progress' }
+components:
+  securitySchemes:
+    AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
+  responses:
+    Invalid:
+      description: Invalid JSON, unsupported fields or selectors, or missing explicit confirmation.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Progress' }
+    Unauthenticated:
+      description: No verified access token.
+      headers:
+        WWW-Authenticate:
+          schema: { const: Bearer }
+    Forbidden:
+      description: >
+        Missing dedicated platform permission (empty body) or target not
+        allowlisted (target_denied progress).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Progress' }
+    Progress:
+      description: >
+        Sanitized outcome. 200 means restart and recovery were verified; 409 means
+        state changed before execution; 410 means preview unknown or no longer
+        usable; 503 means execution could not be offered or recovery is required.
+        All responses carry Cache-Control no-store.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Progress' }
+  schemas:
+    Target:
+      type: object
+      additionalProperties: false
+      required: [deployment_id, service_id]
+      properties:
+        deployment_id: { type: string, format: uuid }
+        service_id: { const: manufacturing }
+    Snapshot:
+      type: object
+      additionalProperties: false
+      required: [revision, state]
+      properties:
+        revision: { type: string, format: uuid }
+        state: { enum: [running, exited] }
+    Preview:
+      type: object
+      additionalProperties: false
+      required: [preview_id, target, snapshot, expires_at_unix_ms]
+      properties:
+        preview_id: { type: string, format: uuid }
+        target: { $ref: '#/components/schemas/Target' }
+        snapshot: { $ref: '#/components/schemas/Snapshot' }
+        expires_at_unix_ms: { type: integer, minimum: 0 }
+    Confirmation:
+      type: object
+      additionalProperties: false
+      required: [preview_id, target, confirm_restart]
+      properties:
+        preview_id: { type: string, format: uuid }
+        target: { $ref: '#/components/schemas/Target' }
+        confirm_restart: { const: true }
+    Progress:
+      type: object
+      additionalProperties: false
+      required: [state, reason]
+      oneOf:
+        - properties:
+            state: { const: restarted }
+            reason: { const: restart_verified }
+        - properties:
+            state: { const: recovery_required }
+            reason: { const: recovery_required }
+        - properties:
+            state: { const: not_started }
+            reason:
+              enum: [invalid_request, confirmation_required, target_denied, preview_gone,
+                     state_changed, host_unavailable, owner_unavailable]
+      properties:
+        state: { type: string }
+        reason: { type: string }
