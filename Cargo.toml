@@ -20,10 +20,10 @@ edition = "2024"
 rust-version = "1.100"
 
 [workspace.dependencies]
-erp4us-identity = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4a70a6cd851de3d85a718b986c188ae4adea794f", version = "0.1.0" }
-erp4us-messaging = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4a70a6cd851de3d85a718b986c188ae4adea794f", version = "0.1.0" }
+erp4us-identity = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "94c09a5b5854fc554f7fb913626e59b597c0e1f0", version = "0.1.0" }
+erp4us-messaging = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "94c09a5b5854fc554f7fb913626e59b597c0e1f0", version = "0.1.0" }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.150"
+serde_json = "=1.0.157"
 uuid = { version = "=1.29.3", features = ["serde"] }
 
 [workspace.lints.rust]
