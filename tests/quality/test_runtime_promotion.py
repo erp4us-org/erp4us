@@ -6,17 +6,23 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from test_image_evidence import build_archive
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/quality/runtime-promotion.py"
-SPEC = importlib.util.spec_from_file_location("runtime_promotion", SCRIPT)
+SPEC = importlib.util.spec_from_file_location("runtime_promotion", SCRIPT.with_name("runtime_promotion.py"))
 promotion = importlib.util.module_from_spec(SPEC)
+PUBLISH_SPEC = importlib.util.spec_from_file_location(
+    "promote_backend_runtime", SCRIPT.with_name("promote-backend-runtime.py"),
+)
+publisher = importlib.util.module_from_spec(PUBLISH_SPEC)
 sys.path.insert(0, str(SCRIPT.parent))
 try:
     SPEC.loader.exec_module(promotion)
+    PUBLISH_SPEC.loader.exec_module(publisher)
 finally:
     sys.path.pop(0)
 backend = promotion.backend
@@ -48,6 +54,8 @@ class RuntimePromotionTest(unittest.TestCase):
 
     def build_inputs(self):
         for kind, (repo, workflow, names) in promotion.PRODUCERS.items():
+            if kind == "registry":
+                continue
             sha = ("1" if kind == "backend" else "2") * 40
             bundle = self.root / kind
             bundle.mkdir()
@@ -209,3 +217,105 @@ class RuntimePromotionTest(unittest.TestCase):
         json_file(self.destinations, self.mapping)
         self.review["destinations_digest"] = self.digest(self.destinations)
         self.invoke("Destination mapping must cover exactly")
+
+    def backend_review(self, *kinds):
+        mapping = {role: publisher.DESTINATIONS[role] for role in promotion.BACKEND_ROLES}
+        if "registry" in kinds:
+            mapping["registry"] = publisher.DESTINATIONS["registry"]
+        json_file(self.destinations, mapping)
+        return {"schema_version": 1, "destinations_digest": self.digest(self.destinations)} | {
+            kind: self.review[kind] for kind in kinds
+        }
+
+    def add_registry(self):
+        source, _ = promotion.verify_metadata("backend", self.review["backend"], self.root, self.now)
+        self.make_image(self.root, "registry", source)
+        self.review["registry"] = self.review["backend"] | {"artifact_id": 100}
+        for name in ("run", "jobs", "artifact"):
+            data = backend.read_json(self.root / f"backend-{name}.json")
+            json_file(self.root / f"registry-{name}.json", data)
+        jobs = self.root / "registry-jobs.json"
+        json_file(jobs, [job | {"name": "registry-image"} if job["name"] == "backend-runtime-candidate" else job
+                         for job in backend.read_json(jobs)])
+        self.change_metadata("registry", "artifact", id=100,
+                             name=f"registry-runtime-linux-amd64-{source['commit']}-3")
+        self.pack("registry")
+
+    def prepare_backend(self, *kinds, directory="verified"):
+        work = self.root / directory
+        work.mkdir()
+        return work, publisher.prepare(self.backend_review(*kinds), self.destinations, self.root, work)
+
+    def test_backend_dry_run_and_separate_optional_registry(self):
+        _, standard = self.prepare_backend("backend")
+        self.assertEqual(len(standard["images"]), 7)
+        self.assertEqual(set(standard["excluded_roles"]), {"registry"})
+        self.add_registry()
+        work, full = self.prepare_backend("backend", "registry", directory="with-registry")
+        registry = next(image for image in full["images"] if image["optional"])
+        self.assertEqual((registry["role"], registry["artifact"]), ("registry", "registry"))
+        self.assertNotEqual(full["artifacts"]["backend"]["id"], full["artifacts"]["registry"]["id"])
+        for image in full["images"]:
+            layout = work / "oci" / image["role"]
+            manifests = backend.read_json(layout / "index.json")["manifests"]
+            self.assertEqual([manifest["digest"] for manifest in manifests], [image["manifest_digest"]])
+            for key in ("manifest_digest", "config_digest"):
+                self.assertEqual(image[key], self.digest(layout / "blobs/sha256" / image[key][7:]))
+
+    def test_rejects_unqualified_optional_registry_and_off_map_destination(self):
+        self.add_registry()
+        self.change_metadata("registry", "artifact", expires_at=self.time(-1))
+        with self.assertRaisesRegex(ValueError, "Artifact is expired"):
+            self.prepare_backend("backend", "registry")
+        review = self.backend_review("backend")
+        mapping = backend.read_json(self.destinations)
+        json_file(self.destinations, mapping | {"sales": "elsewhere.example.invalid/erp4us/sales"})
+        with self.assertRaisesRegex(ValueError, "outside the canonical"):
+            publisher.prepare(review | {"destinations_digest": self.digest(self.destinations)},
+                              self.destinations, self.root, self.root / "verified")
+
+    def test_registry_probe_fails_closed_on_collision_or_denied_lookup(self):
+        _, handoff = self.prepare_backend("backend")
+        image = handoff["images"][0]
+        for status, stdout, stderr, expected in (
+            (1, b"", b'Error: manifest unknown: manifest unknown', None),
+            (1, b"", b'Error: denied: requested access to the resource is denied', "Skopeo failed"),
+            (0, b"wrong bytes", b"", "tag collision"),
+        ):
+            result = subprocess.CompletedProcess("skopeo", status, stdout, stderr)
+            with self.subTest(expected=expected), patch.object(publisher, "skopeo", return_value=result):
+                if expected:
+                    with self.assertRaisesRegex(ValueError, expected):
+                        publisher.tag_present(image)
+                else:
+                    self.assertFalse(publisher.tag_present(image))
+
+    def test_publish_requires_matching_evidence_and_all_readbacks(self):
+        work, handoff = self.prepare_backend("backend")
+        handoff_digest = self.digest(work / "handoff.json")
+        evidence = self.root / "qualification"
+        evidence.mkdir()
+        reports = {}
+        for image in handoff["images"]:
+            report = evidence / f"{image['role']}.trivy.json"
+            json_file(report, {"fixture": True})
+            reports[report.name] = self.digest(report)
+        qualification = evidence / "qualification.json"
+        json_file(qualification, {"schema_version": 1, "handoff_digest": handoff_digest,
+                                  "workflow_run": {}, "reports": reports})
+        args = (work, handoff, handoff_digest, evidence, self.digest(qualification), self.output)
+        with patch.object(publisher, "workflow_run", return_value={}), patch.object(publisher, "skopeo") as registry:
+            report.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "Fresh scan reports"):
+                publisher.publish(*args)
+            registry.assert_not_called()
+            json_file(report, {"fixture": True})
+            with patch.object(publisher, "tag_present", side_effect=[False, ValueError("tag collision")]):
+                with self.assertRaisesRegex(ValueError, "tag collision"):
+                    publisher.publish(*args)
+            registry.assert_not_called()
+            with patch.object(publisher, "tag_present", return_value=True):
+                registry.return_value = subprocess.CompletedProcess("skopeo", 0, b"{}", b"")
+                with self.assertRaisesRegex(ValueError, "Registry readback mismatch"):
+                    publisher.publish(*args)
+            self.assertFalse(self.output.exists())
