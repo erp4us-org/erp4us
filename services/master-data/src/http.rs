@@ -17,7 +17,9 @@ use axum::{
 };
 use erp4us_identity::{Auth, Denial};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 pub(crate) fn router(store: Store, auth: Auth) -> Router {
@@ -26,6 +28,13 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
             "/v1/articles:register",
             post(register).layer(middleware::from_fn_with_state(
                 (auth.clone(), "master-data.article.register"),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/articles",
+            get(list).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.article.read"),
                 authorize,
             )),
         )
@@ -258,6 +267,54 @@ async fn find(
         return problem(StatusCode::BAD_REQUEST, "Invalid article ID");
     };
     article_response(store.get(scope, id).await, "find_article")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArticleListQuery {
+    sku_prefix: Option<String>,
+    name: Option<String>,
+    after: Option<String>,
+    limit: Option<u8>,
+}
+
+async fn list(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    query: Result<Query<ArticleListQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid Article list parameters");
+    };
+    let limit = query.limit.unwrap_or(25);
+    if !(1..=50).contains(&limit) {
+        return problem(StatusCode::BAD_REQUEST, "Limit must be between 1 and 50");
+    }
+    let prefix = query.sku_prefix.as_deref();
+    let after = query.after.as_deref();
+    if prefix.is_some_and(|sku| validate_sku(sku).is_err()) {
+        return problem(StatusCode::BAD_REQUEST, "Invalid SKU prefix");
+    }
+    if after.is_some_and(|sku| {
+        validate_sku(sku).is_err() || prefix.is_some_and(|prefix| !sku.starts_with(prefix))
+    }) {
+        return problem(StatusCode::BAD_REQUEST, "Invalid Article page position");
+    }
+    let name = query.name.as_deref();
+    if name.is_some_and(|name| validate_article_name(name).is_err()) {
+        return problem(StatusCode::BAD_REQUEST, "Invalid Article name");
+    }
+    let result = timeout(
+        Duration::from_secs(5),
+        store.list_articles(scope, prefix, name, after, limit),
+    )
+    .await
+    .map_err(mongodb::error::Error::custom)
+    .flatten();
+    match result {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => unavailable("list_articles", error),
+    }
 }
 
 #[derive(Deserialize)]

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Scoped Article catalog page v1",
+  "type": "object",
+  "required": ["items", "next_after"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "maxItems": 50,
+      "items": { "$ref": "article-name-matches-v1.json#/properties/matches/items" }
+    },
+    "next_after": {
+      "anyOf": [
+        { "type": "null" },
+        { "$ref": "register-article-v1.json#/properties/sku" }
+      ]
+    }
+  },
+  "if": { "properties": { "next_after": { "type": "string" } } },
+  "then": { "properties": { "items": { "minItems": 1 } } }
+}

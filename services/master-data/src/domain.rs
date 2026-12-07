@@ -59,10 +59,10 @@ pub(crate) struct Article {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct ArticleNameMatch {
+pub(crate) struct ArticleSummary {
     #[serde(rename(deserialize = "_id"), with = "uuid::serde::hyphenated")]
     id: Uuid,
-    sku: String,
+    pub(crate) sku: String,
     name: String,
     revision: u32,
 }
@@ -70,8 +70,14 @@ pub(crate) struct ArticleNameMatch {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ArticleNameMatches {
-    pub(crate) matches: Vec<ArticleNameMatch>,
+    pub(crate) matches: Vec<ArticleSummary>,
     pub(crate) has_more: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ArticlePage {
+    pub(crate) items: Vec<ArticleSummary>,
+    pub(crate) next_after: Option<String>,
 }
 
 impl Article {

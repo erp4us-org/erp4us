@@ -33,6 +33,45 @@ paths:
                         permissions: { type: array, items: { type: string } }
         '401': { description: Missing or invalid access token }
         '403': { description: No operator grant policy for the principal }
+  /v1/articles:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listArticles
+      description: >
+        Requires `master-data.article.read`. Lists current Article master records in ascending
+        binary SKU order. Filters are combined with AND. Query parameters may occur once each;
+        unknown parameters are rejected. Pass `next_after` as `after` with the same scope and
+        filters to continue. Pages are live reads, not a snapshot. Article `revision` is the
+        master-record edit revision; Manufacturing owns product revisions and BOM evidence.
+        No total count is provided. Responses are not cacheable.
+      parameters:
+        - in: query
+          name: sku_prefix
+          description: Case-sensitive SKU prefix.
+          schema: { $ref: '../schemas/register-article-v1.json#/properties/sku' }
+        - in: query
+          name: name
+          description: Exact name, with case-, whitespace- and normalization-sensitive equality.
+          schema: { $ref: '../schemas/register-article-v1.json#/properties/name' }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+        - in: query
+          name: after
+          description: Exclusive SKU position. If a prefix is supplied, the position must start with it.
+          schema: { $ref: '../schemas/register-article-v1.json#/properties/sku' }
+      responses:
+        '200':
+          description: Scoped page. Empty items mean no matches at this position; null next_after means no further matches.
+          content:
+            application/json:
+              schema: { $ref: ../schemas/article-page-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles:register:
     parameters:
       - $ref: '#/components/parameters/Tenant'
