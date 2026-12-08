@@ -132,6 +132,7 @@ def exercise(proposal, original_terms, original_command, requested_key, requeste
     try:
         set_issued_date("2027-03-13")
         assert call(v2_line)[0] == 503
+        assert call(v2_line.removesuffix("/supplier-confirmation") + "/delivery-reliability")[0] == 503
         assert call(v2_orders + "/confirmation-preview", {"text": excerpt})[0] == 503
     finally:
         set_issued_date(requested_delivery["date"])

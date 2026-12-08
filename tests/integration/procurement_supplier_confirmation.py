@@ -106,11 +106,31 @@ def apply_dates(call, base, batch, requested_key, requested_delivery):
     neighbor = po_path + f"/lines/{next_line['purchase_line_id']}/supplier-confirmation"
     path_v2 = path.replace("/v1/", "/v2/", 1)
     neighbor_v2 = neighbor.replace("/v1/", "/v2/", 1)
+    reliability = path_v2.removesuffix("/supplier-confirmation") + "/delivery-reliability"
     no_date = {"revision": 0, "confirmed_delivery_date": None, "requested_delivery_date": None}
     unknown_v2 = {"revision": 0, "confirmed_delivery_date": None, "requested_delivery": None}
     original_v2 = {**unknown_v2, "requested_delivery": requested_delivery}
     buyer = token(subject="synthetic-confirmation-buyer")
     other_buyer = token(subject="synthetic-other-confirmation-buyer")
+
+    def commitment(revision):
+        return {key: revision[key] for key in ("revision", "confirmed_delivery_date", "recorded_at", "command_id")}
+
+    def check_reliability(original=None, latest=None):
+        status, headers, evidence = call(reliability, bearer=buyer)
+        assert status == 200 and headers["Cache-Control"] == "no-store"
+        assert evidence == {
+            "plan_id": batch["plan_id"], "batch_id": batch["batch_id"],
+            "line": {
+                "purchase_order_id": order["purchase_order_id"], "supplier": order["supplier"],
+                "ordered_pieces": line["pieces"],
+                **{key: line[key] for key in ("purchase_line_id", "sku", "revision", "unit")},
+            },
+            "requested_delivery": requested_delivery,
+            "original_confirmation": original, "latest_confirmation": latest,
+            "assessment_version": 1, "status": "unknown",
+            "unavailable_sources": ["accepted_receipt_timeline_at_cutoff", "business_date_cutoff"],
+        }
 
     def reviewed_command(revision, date):
         source = (f"Supplier: {order['supplier']['code']}\n"
@@ -148,6 +168,13 @@ def apply_dates(call, base, batch, requested_key, requested_delivery):
     assert call(path_v2, bearer=token(subject="synthetic-procurement-observer"))[0] == 403
     assert call(path_v2.replace(line["purchase_line_id"], str(uuid4())))[0] == 404
     assert call(path_v2, command, bearer=buyer)[0] == 405
+    check_reliability()
+    assert call(reliability, bearer=None)[0] == 401
+    assert call(reliability, bearer=token(subject="synthetic-procurement-observer"))[0] == 403
+    assert call(reliability.replace(line["purchase_line_id"], str(uuid4())), bearer=buyer)[0] == 404
+    assert call(reliability, command, bearer=buyer)[0] == 405
+    for cutoff in ("2027-03-19T23:59:59Z", "2027-03-22T23:59:59Z"):
+        assert call(f"{reliability}?as_of={cutoff}", bearer=buyer)[0] == 400
     assert (date.fromisoformat(command["confirmed_delivery_date"])
             - date.fromisoformat(initial_v2["requested_delivery"]["date"])).days == 5
     assert apply(command, bearer=None)[0] == 401
@@ -159,6 +186,8 @@ def apply_dates(call, base, batch, requested_key, requested_delivery):
         assert call(path, bearer=other_buyer, scope=scope)[0] == 404
         assert call(path_v2, bearer=buyer, scope=scope)[0] == 403
         assert call(path_v2, bearer=other_buyer, scope=scope)[0] == 404
+        assert call(reliability, bearer=buyer, scope=scope)[0] == 403
+        assert call(reliability, bearer=other_buyer, scope=scope)[0] == 404
     assert call(path.replace(batch["plan_id"], str(uuid4())), command, bearer=buyer)[0] == 404
     assert call(neighbor, command, bearer=buyer)[0] == 400
     assert call(path.replace(line["purchase_line_id"], str(uuid4())), bearer=buyer)[0] == 404
@@ -196,6 +225,9 @@ def apply_dates(call, base, batch, requested_key, requested_delivery):
     assert first["command_id"] == command["command_id"]
     assert first["confirmed_delivery_date"] == "2027-03-17"
     assert datetime.fromisoformat(first["recorded_at"]).utcoffset().total_seconds() == 0
+    actor_id = "ace8ab00-15d7-435e-8ee2-c136858be102"  # synthetic-confirmation-buyer
+    first_evidence = {**commitment(first), "actor_id": actor_id}
+    check_reliability(first_evidence, first_evidence)
     assert apply(command, bearer=other_buyer)[0] == 409
     assert apply({**command, "source_excerpt": source + "\n"})[0] == 409
     assert apply({**command, "command_id": str(uuid4())})[0] == 409
@@ -213,6 +245,8 @@ def apply_dates(call, base, batch, requested_key, requested_delivery):
     assert recorded["revision"] == 2 and recorded["previous_confirmed_delivery_date"] == "2027-03-17"
     current = {**no_date, "revision": 2, "confirmed_delivery_date": recorded["confirmed_delivery_date"]}
     current_v2 = {**original_v2, "revision": 2, "confirmed_delivery_date": recorded["confirmed_delivery_date"]}
+    latest_evidence = {**commitment(recorded), "actor_id": actor_id}
+    check_reliability(first_evidence, latest_evidence)
 
     def verify_after_restart():
         assert call(path)[2] == current
@@ -224,6 +258,7 @@ def apply_dates(call, base, batch, requested_key, requested_delivery):
         assert status == 200 and replay == first
         assert call(path)[2] == current
         assert call(path_v2)[2] == current_v2
+        check_reliability(first_evidence, latest_evidence)
         assert call(base + "/purchase-orders")[2] == batch
         print("Supplier confirmation apply: scoped explicit action, one revision per race, stable replay and unchanged issuance")
 

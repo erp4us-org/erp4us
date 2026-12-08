@@ -1,7 +1,7 @@
 use crate::{
     Scope,
     material_plan::canonical_id,
-    purchase_batch::IssueFailure,
+    purchase_batch::{ConfirmationLine, IssueFailure},
     supplier_confirmation::{Command, DeliveryEvidence, Recorded, State, Target},
     terms_store::{
         DB_TIMEOUT, TransactionError, WriteGuard, ensure_collection, majority_collection,
@@ -40,12 +40,66 @@ struct Record {
     result: Recorded,
 }
 
+#[derive(Clone, Serialize)]
+pub(super) struct CommitmentEvidence {
+    revision: i32,
+    confirmed_delivery_date: String,
+    recorded_at: String,
+    actor_id: Uuid,
+    command_id: Uuid,
+}
+
 impl Record {
     fn check(&self) -> Result<(), IssueFailure> {
         if self.schema_version != 1 {
             return Err(IssueFailure::Unavailable);
         }
         Ok(())
+    }
+
+    fn commitment(
+        self,
+        scope: Scope,
+        target: Target,
+        line: &ConfirmationLine,
+        issued_at: DateTime,
+    ) -> Result<CommitmentEvidence, IssueFailure> {
+        self.check()?;
+        if self.scope != scoped_plan(scope, target.plan_id)
+            || self.target != target
+            || self.actor_id.is_nil()
+        {
+            return Err(IssueFailure::Unavailable);
+        }
+        self.command
+            .validate(target)
+            .and_then(|()| self.command.check_issued_line(line))
+            .map_err(|_| IssueFailure::Unavailable)?;
+        let DeliveryEvidence::Confirmed {
+            confirmation_revision,
+            confirmed_delivery_date,
+            recorded_at,
+        } = self
+            .result
+            .delivery_evidence(&self.command, &line.ordered_pieces, issued_at)?
+        else {
+            return Err(IssueFailure::Unavailable);
+        };
+        Ok(CommitmentEvidence {
+            revision: confirmation_revision,
+            confirmed_delivery_date,
+            recorded_at,
+            actor_id: self.actor_id,
+            command_id: self.command.command_id,
+        })
+    }
+}
+
+fn line_selector(scope: Scope, target: Target) -> Document {
+    doc! {
+        "scope": scoped_plan(scope, target.plan_id),
+        "target.purchase_order_id": target.purchase_order_id.to_string(),
+        "target.purchase_line_id": target.purchase_line_id.to_string(),
     }
 }
 
@@ -81,11 +135,7 @@ impl Store {
     ) -> Result<Option<Record>, MongoError> {
         let find = self
             .0
-            .find_one(doc! {
-                "scope": scoped_plan(scope, target.plan_id),
-                "target.purchase_order_id": target.purchase_order_id.to_string(),
-                "target.purchase_line_id": target.purchase_line_id.to_string(),
-            })
+            .find_one(line_selector(scope, target))
             .sort(doc! {"result.revision": -1})
             .max_time(DB_TIMEOUT);
         match session {
@@ -100,6 +150,42 @@ impl Store {
             .await
             .map_err(|_| IssueFailure::Unavailable)?;
         state(record)
+    }
+
+    pub(super) async fn original_and_latest(
+        &self,
+        scope: Scope,
+        target: Target,
+        line: &ConfirmationLine,
+        issued_at: DateTime,
+    ) -> Result<Option<(CommitmentEvidence, CommitmentEvidence)>, IssueFailure> {
+        let Some(record) = self
+            .latest(scope, target, None)
+            .await
+            .map_err(|_| IssueFailure::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        let latest = record.commitment(scope, target, line, issued_at)?;
+        if latest.revision == 1 {
+            return Ok(Some((latest.clone(), latest)));
+        }
+        // Read the head first. Revision 1 is immutable; later appends cannot
+        // change the original evidence relative to the head just observed.
+        let mut selector = line_selector(scope, target);
+        selector.insert("result.revision", 1);
+        let first = self
+            .0
+            .find_one(selector)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| IssueFailure::Unavailable)?
+            .ok_or(IssueFailure::Unavailable)?
+            .commitment(scope, target, line, issued_at)?;
+        if first.revision != 1 {
+            return Err(IssueFailure::Unavailable);
+        }
+        Ok(Some((first, latest)))
     }
 
     pub(super) async fn delivery_evidence(

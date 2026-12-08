@@ -60,7 +60,7 @@ Existing records without this optional data remain unknown. No migration or back
 
 ### UI handoff: supplier confirmation review v2
 
-The [v2 contract](../../contracts/openapi/procurement-v2.yaml) offers two read-only operations under `/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders`, both with `procurement.purchase-order.read` in the verified scope:
+The [v2 contract](../../contracts/openapi/procurement-v2.yaml) offers these confirmation review operations under `/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders`, both with `procurement.purchase-order.read` in the verified scope:
 
 - The direct form can `GET /{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation`. It returns `revision`, `confirmed_delivery_date` and `requested_delivery`. A known request is `{"date":"2027-03-12","actor_id":"…","terms_revision":1}`. The actor and revision identify where the buyer recorded the date; omission on later edits can carry it into a newer approved revision. `requested_delivery: null` means unknown. A stored mismatch with the approved issuance evidence returns `503` rather than a date or an unknown value.
 - The paste review can `POST /confirmation-preview` with the same `{"text":"…"}` input as v1. The response wraps the unchanged extraction and resolution in `review`, including numbered source lines and `review.extracted.proposed_delivery_date`. `current_confirmation` is the GET representation for an exact supplier/order/line match, or `null` when references do not match or are incomplete. Repeated previews can see newer confirmation revisions. The paste and its result are not saved.
@@ -68,6 +68,45 @@ The [v2 contract](../../contracts/openapi/procurement-v2.yaml) offers two read-o
 Show the requested, current and proposed dates separately. Compare the proposed date with the requested date only when both are known for the exact line. Subtract the requested date from the proposed date as calendar dates, without parsing either into a local time or UTC instant: 12 March to 17 March 2027 is five calendar days later. Positive means later, zero the same date, negative earlier. Keep the buyer's terms provenance separate from the paste evidence; keep quantity discrepancies and invalid or ambiguous input in review.
 
 After explicit confirmation, the existing v1 apply operation still takes the reviewed `revision` as `expected_revision`. On `409` for a stale revision, refresh and review again. There is no v2 apply or grant change. V1 clients retain their original responses and exact replay behavior. If v2 is unavailable or rolled back, clients can use v1 with the requested date shown as unknown. Keep the existing issuance and confirmation records; rolling back this read-only slice requires no data changes. UI adoption remains a separate follow-up under [#269](https://github.com/erp4us-org/erp4us/issues/269).
+
+### Delivery reliability evidence for one issued line
+
+For [#333](https://github.com/erp4us-org/erp4us/issues/333), a buyer can open
+[`GET /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability`](../../contracts/openapi/procurement-v2.yaml)
+with the existing scoped `procurement.purchase-order.read` grant. The response
+shows the immutable issued line and its approved buyer request, separately from
+the original (revision 1) and latest buyer-reviewed supplier confirmations.
+Confirmation applies to the whole ordered line in EA. The actor, command ID and
+recording time identify the saved revision. The recording time is neither the
+supplier's promise time nor a goods-receipt time. A later date or correction
+does not replace the first recorded baseline. Before any confirmation both
+confirmation fields are null; if a later record exists but revision 1 is missing
+or invalid, the read fails with `503`.
+
+Assessment version 1 reports `unknown` with two missing sources:
+
+- `accepted_receipt_timeline_at_cutoff`: the opt-in [Inventory checkpoint](../../contracts/openapi/inventory-v1.yaml)
+  proves accepted EA through a sequence in one committed snapshot. It publishes
+  neither the accepted facts per lot nor a completeness watermark for a past
+  cutoff. Inventory's per-intent `posted_at` records ERP posting, not the
+  effective date of physical acceptance, and the checkpoint has no authoritative
+  reversal or correction history. A duplicate posting retry does not establish
+  another lot. Allocation, stock holds and closure or cancellation attestations
+  are separate facts and cannot supply the receipt timeline.
+- `business_date_cutoff`: the recorded supplier commitment is a calendar date;
+  neither contract supplies an applicable business timezone or the rule turning
+  that date into an acceptance deadline. Inventory's observation time is when
+  the read completed, not an as-of watermark.
+
+For example, against 10 EA promised for Friday, 6 EA accepted Friday and 4 EA
+Monday would mean 6 EA on time and a line **not** delivered in full on time if
+those dates and quantities were authoritative. A snapshot of 10 EA cannot
+distinguish that case from 10 EA accepted Friday. Before the deadline a line
+could be not yet due; after it, overdue-open requires complete evidence at
+the cutoff and an authoritative open lifecycle state (see [#257](https://github.com/erp4us-org/erp4us/issues/257)).
+This read keeps all these cases unknown and rejects a caller-supplied cutoff.
+It reads only Procurement, adds no grants and requires no data migration;
+rolling it back only removes the route.
 
 ## Save and reopen a manual purchase draft
 

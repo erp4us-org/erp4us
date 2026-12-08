@@ -891,10 +891,12 @@ v2_read_path = (
     "{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation"
 )
 v2_terms_path = "/v2/procurement/proposals/by-plan/{plan_id}/terms"
-assert set(procurement_v2["paths"]) == {v2_preview_path, v2_read_path, v2_terms_path}
+v2_reliability_path = v2_read_path.removesuffix("/supplier-confirmation") + "/delivery-reliability"
+assert set(procurement_v2["paths"]) == {v2_preview_path, v2_read_path, v2_terms_path, v2_reliability_path}
 for path, method, operation in (
     (v2_preview_path, "post", "previewSupplierConfirmationV2"),
     (v2_read_path, "get", "getSupplierConfirmationV2"),
+    (v2_reliability_path, "get", "getPurchaseLineDeliveryReliabilityV2"),
 ):
     endpoint = procurement_v2["paths"][path]
     assert set(endpoint) == {"parameters", method}
@@ -925,6 +927,33 @@ for field in original:
         key: value for key, value in original.items() if key != field
     }})
 assert not current_confirmation.is_valid(known)
+
+reliability_v2 = procurement_v2_validator(v2_reliability_path, "get")
+friday_commitment = {
+    "revision": 1, "confirmed_delivery_date": "2027-03-19", "recorded_at": "2027-03-17T12:15:00Z",
+    "actor_id": str(uuid4()), "command_id": str(uuid4()),
+}
+monday_amendment = {
+    **friday_commitment, "revision": 2, "confirmed_delivery_date": "2027-03-22",
+    "command_id": str(uuid4()),
+}
+unknown_reliability = {
+    "plan_id": confirmed["plan_id"], "batch_id": str(uuid4()),
+    "line": {**confirmation_line, "ordered_pieces": "10"},
+    "requested_delivery": original, "original_confirmation": friday_commitment,
+    "latest_confirmation": monday_amendment, "assessment_version": 1, "status": "unknown",
+    "unavailable_sources": ["accepted_receipt_timeline_at_cutoff", "business_date_cutoff"],
+}
+reliability_v2.validate(unknown_reliability)
+reliability_v2.validate({**unknown_reliability, "requested_delivery": None,
+                         "original_confirmation": None, "latest_confirmation": None})
+for invalid in (
+    {"original_confirmation": monday_amendment}, {"latest_confirmation": None},
+    {"original_confirmation": None}, {"on_time_pieces": "6"}, {"full_on_time": False},
+    {"as_of": "2027-03-22T23:59:59Z"}, {"unavailable_sources": []},
+    *({"status": status} for status in ("on_time", "not_yet_due", "overdue_open")),
+):
+    assert not reliability_v2.is_valid({**unknown_reliability, **invalid})
 
 review_v2 = procurement_v2_validator(v2_preview_path, "post")
 review_v2.validate({"review": confirmed, "current_confirmation": known})
