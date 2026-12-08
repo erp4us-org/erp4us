@@ -698,7 +698,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "erp4us-identity"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c50adda337a677e90b5cada1507b8fad12b88895#c50adda337a677e90b5cada1507b8fad12b88895"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=b726c8774d8e596ab289e45ea41fd1f0a001bdbb#b726c8774d8e596ab289e45ea41fd1f0a001bdbb"
 dependencies = [
  "axum",
  "jsonwebtoken",
@@ -710,7 +710,7 @@ dependencies = [
 [[package]]
 name = "erp4us-messaging"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c50adda337a677e90b5cada1507b8fad12b88895#c50adda337a677e90b5cada1507b8fad12b88895"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=b726c8774d8e596ab289e45ea41fd1f0a001bdbb#b726c8774d8e596ab289e45ea41fd1f0a001bdbb"
 dependencies = [
  "async-nats",
  "semver",
@@ -1688,10 +1688,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "num-integer"
+version = "0.1.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7969661fd2958a5cb096e56c8e1ad0444ac2bbcd0061bd28660485a44879858f"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "num-traits"
@@ -1866,6 +1885,8 @@ dependencies = [
  "hyper-util",
  "jiff",
  "mongodb",
+ "num-bigint",
+ "num-integer",
  "serde",
  "serde_json",
  "tokio",

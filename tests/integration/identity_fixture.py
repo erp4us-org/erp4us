@@ -26,6 +26,10 @@ PURCHASE_ISSUE = "procurement.purchase-order.issue"
 CONFIRMATION_WRITE = "procurement.purchase-order.confirmation.write"
 MANUAL_DRAFT_READ = "procurement.manual-draft.read"
 MANUAL_DRAFT_WRITE = "procurement.manual-draft.write"
+PACK_READ = "master-data.article-pack-rule.read"
+PACK_WRITE = "master-data.article-pack-rule.write"
+QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
+                     PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
 
 
@@ -74,6 +78,8 @@ def initialize():
                     "inventory.material-plan.read", "inventory.material-plan.create",
                     "inventory.material-plan.send", "procurement.proposal.read",
                     "procurement.proposal.terms.write", PURCHASE_READ, MANUAL_DRAFT_READ, MANUAL_DRAFT_WRITE,
+                    "procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
+                    PACK_READ, PACK_WRITE,
                 ],
             },
             grant(TENANT, OTHER_ORGANIZATION, "read"),
@@ -137,6 +143,14 @@ def initialize():
             "grants": [
                 {"tenant_id": tenant, "organization_id": organization,
                  "permissions": [MANUAL_DRAFT_READ, MANUAL_DRAFT_WRITE, "master-data.article.read"]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
+        "synthetic-quote-buyer": {
+            "actor_id": "d24c1d9a-f386-41c5-aeea-624e0b2404ea",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization, "permissions": QUOTE_PERMISSIONS}
                 for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
                                              (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],

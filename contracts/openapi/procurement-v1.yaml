@@ -1,11 +1,82 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.4.0
+  version: 1.5.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
 paths:
+  /v1/procurement/supplier-quote-draft-preview:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: previewSupplierQuoteDraft
+      description: >
+        Read-only calculation using the current scoped Article pack rule and supplier.
+        Requires procurement.supplier-quote-draft.write, master-data.article-pack-rule.read
+        and master-data.partner.read in the selected scope at both owners. Does not reserve
+        a rule revision or create a draft. Review the quote and use the returned rule ID
+        and revision in a separate explicit save. Responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+      responses:
+        '200':
+          description: Owner-calculated evidence for review.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierQuoteCalculation' }
+        '400': { description: 'Invalid request shape, unsupported currency, scope selectors or IDs.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '404': { description: No Article pack rule in this scope. }
+        '422': { description: 'Invalid quantity, unit, quote reference, price or supplier, or unrepresentable result.' }
+        '503': { description: 'Owner unavailable, capacity exhausted or invalid owner response.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getSupplierQuoteDraft
+      description: Requires procurement.supplier-quote-draft.read. Returns the frozen snapshot without a Master Data lookup. Responses are not cacheable.
+      responses:
+        '200': { $ref: '#/components/responses/SupplierQuoteDraft' }
+        '400': { description: Invalid scope selectors or draft ID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant. }
+        '404': { description: Draft not found in the verified scope. }
+        '503': { description: Persistence unavailable or capacity exhausted. }
+    post:
+      operationId: saveSupplierQuoteDraft
+      description: >
+        Explicitly saves one non-binding quote with the same grants as preview. The
+        client-generated draft ID is also the retry key within the verified scope.
+        The first successful insert fixes the terms, rule, exact result and rounding
+        evidence. Repeat the same ID and body as the same actor for the original
+        result, even if the rule changes. A different actor or body conflicts.
+        For a new draft the reviewed rule ID and revision must match the current
+        snapshot read from Master Data during this operation. No purchase issuance
+        or stock posting. This draft cannot be used with the existing issuance API.
+        Responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SaveSupplierQuoteDraft' }
+      responses:
+        '200': { $ref: '#/components/responses/SupplierQuoteDraft' }
+        '201': { $ref: '#/components/responses/SupplierQuoteDraft' }
+        '400': { description: 'Invalid request shape, unsupported currency, scope selectors or IDs.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '404': { description: No Article pack rule in this scope. }
+        '409': { description: Stale reviewed rule or draft ID already bound to different terms or actor. }
+        '422': { description: 'Invalid quantity, unit, quote reference, price or supplier, or unrepresentable result.' }
+        '503': { description: 'Owner or persistence unavailable, capacity exhausted or uncertain write; retry the identical command.' }
   /v1/procurement/manual-draft-preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -580,6 +651,11 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    SupplierQuoteDraft:
+      description: The original saved non-binding draft and its frozen calculation.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SupplierQuoteDraft' }
     ManualDraft:
       description: Non-binding manual draft snapshot; 201 is a new revision and 200 is a read or replay.
       headers:
@@ -609,6 +685,75 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/IssuedPurchaseBatch' }
   schemas:
+    SupplierQuoteTerms:
+      type: object
+      additionalProperties: false
+      required: [article_id, supplier_id, quote_reference, quantity, unit_price]
+      properties:
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        supplier_id: { $ref: '#/components/schemas/CanonicalId' }
+        quote_reference: { type: string, minLength: 1, maxLength: 240, description: Nonblank supplier quote reference, preserved as entered. }
+        quantity:
+          $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+          description: Positive purchase quantity at the rule's purchase scale, exactly representable at stock scale after conversion.
+          properties:
+            value: { pattern: '^[0-9]', not: { const: '0' } }
+        unit_price:
+          $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice'
+          description: Nonnegative price with a positive basis in the stock or purchase unit at the matching configured scale.
+          properties:
+            amount: { pattern: '^[0-9]' }
+            currency: { enum: [EUR, USD, CHF, GBP, CNY] }
+    SaveSupplierQuoteDraft:
+      type: object
+      additionalProperties: false
+      required: [terms, rule_id, rule_revision]
+      properties:
+        terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+        rule_id: { $ref: '#/components/schemas/CanonicalId' }
+        rule_revision: { $ref: 'master-data-v1.yaml#/components/schemas/PackRevision' }
+    SupplierQuoteCalculation:
+      type: object
+      required: [terms, supplier, pack_rule, stock_quantity, unrounded_net, rounded_net, rounding]
+      properties:
+        terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+        supplier:
+          type: object
+          required: [id, code, name]
+          properties:
+            id: { $ref: '#/components/schemas/CanonicalId' }
+            code: { type: string }
+            name: { type: string }
+        pack_rule: { $ref: 'master-data-v1.yaml#/components/schemas/ArticlePackRule' }
+        stock_quantity: { $ref: '../schemas/business-values-v1.json#/$defs/Quantity' }
+        unrounded_net:
+          type: object
+          required: [numerator, denominator, decimal]
+          description: Reduced exact ratio in the quoted currency, with decimal text when it terminates. Intermediate precision may exceed the input scale.
+          properties:
+            numerator: { type: string, pattern: '^(0|[1-9][0-9]*)(?![\s\S])' }
+            denominator: { type: string, pattern: '^[1-9][0-9]*(?![\s\S])' }
+            decimal:
+              type: [string, 'null']
+              pattern: '^(0|[1-9][0-9]*)(\.[0-9]*[1-9])?(?![\s\S])'
+        rounded_net:
+          $ref: '../schemas/business-values-v1.json#/$defs/Money'
+          description: Net line amount rounded once to the quoted currency's minor unit.
+        rounding:
+          type: object
+          required: [policy, revision, mode, scale]
+          properties:
+            policy: { const: supplier-quote-net-line }
+            revision: { const: 1 }
+            mode: { const: half-even }
+            scale: { const: 2 }
+    SupplierQuoteDraft:
+      type: object
+      required: [draft_id, status, calculation]
+      properties:
+        draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        status: { const: draft }
+        calculation: { $ref: '#/components/schemas/SupplierQuoteCalculation' }
     ManualDraftDescription:
       type: string
       minLength: 1

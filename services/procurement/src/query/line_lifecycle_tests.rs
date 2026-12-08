@@ -27,6 +27,9 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
     let terms = store.open_terms().await.unwrap();
     let api = Api {
         manual_drafts: store.open_manual_drafts().await.unwrap(),
+        supplier_quotes: crate::supplier_quotes::store::Store::open(store.database())
+            .await
+            .unwrap(),
         approvals: store.open_approvals().await.unwrap(),
         store,
         terms: terms.clone(),
