@@ -43,7 +43,7 @@ check_contracts() {
 }
 
 check_guidance() {
-    run 'Install tests/contracts/requirements.txt; fix the skill metadata or broken link.' python3 scripts/quality/check-guidance.py
+    run 'Check guidance links, skill metadata or the retained SDK snapshot policy.' python3 scripts/quality/check-guidance.py
     run 'Inspect the failing isolated engineering check fixture.' python3 -m unittest discover -s tests/quality
 }
 
