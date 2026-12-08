@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.5.0
+  version: 1.6.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -77,6 +77,70 @@ paths:
         '409': { description: Stale reviewed rule or draft ID already bound to different terms or actor. }
         '422': { description: 'Invalid quantity, unit, quote reference, price or supplier, or unrepresentable result.' }
         '503': { description: 'Owner or persistence unavailable, capacity exhausted or uncertain write; retry the identical command.' }
+  /v1/procurement/supplier-quote-draft-preview/policy-versioned:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: previewPolicyVersionedSupplierQuoteDraft
+      description: >
+        Read-only preview using the current scoped Article pack rule and supplier.
+        Requires procurement.supplier-quote-draft.write, master-data.article-pack-rule.read
+        and master-data.partner.read in the selected scope. The owner selects policy
+        supplier-quote-net-line revision 2 (half-up, ties away from zero), and rounds
+        the exact net once at currency scale. The client supplies only the quote terms.
+        No draft or reservation is created. This preview cannot be saved as reviewed
+        through the legacy save operation, which calculates with revision 1.
+        Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+      responses:
+        '200':
+          description: Owner-calculated revision 2 evidence for review.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyVersionedSupplierQuoteCalculation'
+                properties:
+                  rounding:
+                    properties:
+                      revision: { const: 2 }
+        '400': { description: 'Invalid request shape, unsupported currency, scope selectors or IDs.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '404': { description: No Article pack rule in this scope. }
+        '422': { description: 'Invalid quantity, unit, quote reference, price or supplier, or unrepresentable result.' }
+        '503': { description: 'Owner unavailable, capacity exhausted or invalid owner response.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getPolicyVersionedSupplierQuoteDraft
+      description: >
+        Requires procurement.supplier-quote-draft.read in the selected scope. Returns
+        the original stored draft and its frozen terms, rule, exact ratio and posted
+        amount. Accepts the known revision 1 (half-even) and revision 2 (half-up)
+        policy tuples at currency scale. Does not consult current Master Data.
+      responses:
+        '200':
+          description: The original saved non-binding draft and its frozen calculation.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyVersionedSupplierQuoteDraft' }
+        '400': { description: Invalid scope selectors or draft ID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant. }
+        '404': { description: Draft not found in the verified scope. }
+        '503': { description: Persistence unavailable, capacity exhausted or unsupported or inconsistent stored policy evidence. }
   /v1/procurement/manual-draft-preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -754,6 +818,40 @@ components:
         draft_id: { $ref: '#/components/schemas/CanonicalId' }
         status: { const: draft }
         calculation: { $ref: '#/components/schemas/SupplierQuoteCalculation' }
+    PolicyVersionedSupplierQuoteCalculation:
+      type: object
+      required: [terms, supplier, pack_rule, stock_quantity, unrounded_net, rounded_net, rounding]
+      properties:
+        terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+        supplier: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/supplier' }
+        pack_rule: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/pack_rule' }
+        stock_quantity: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/stock_quantity' }
+        unrounded_net: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/unrounded_net' }
+        rounded_net:
+          $ref: '#/components/schemas/SupplierQuoteCalculation/properties/rounded_net'
+          description: The net in the same currency as terms.unit_price, rounded once at currency scale.
+          properties:
+            currency: { enum: [EUR, USD, CHF, GBP, CNY] }
+        rounding:
+          type: object
+          required: [policy, revision, mode, scale]
+          properties:
+            policy: { const: supplier-quote-net-line }
+            scale: { const: 2, description: Minor-unit scale for EUR, USD, CHF, GBP and CNY. }
+          oneOf:
+            - properties:
+                revision: { const: 1 }
+                mode: { const: half-even }
+            - properties:
+                revision: { const: 2 }
+                mode: { const: half-up }
+    PolicyVersionedSupplierQuoteDraft:
+      type: object
+      required: [draft_id, status, calculation]
+      properties:
+        draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        status: { const: draft }
+        calculation: { $ref: '#/components/schemas/PolicyVersionedSupplierQuoteCalculation' }
     ManualDraftDescription:
       type: string
       minLength: 1
