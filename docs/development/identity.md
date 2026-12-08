@@ -62,6 +62,33 @@ Partner stewards need `master-data.partner.addresses.write` to replace billing a
 
 Sales and Procurement can read the partner's current roles and addresses through the [Master Data v1 API](../../contracts/openapi/master-data-v1.yaml) with `master-data.partner.read`. Keep the agreed details on confirmed documents independently of later Master Data changes. The address and actor fields are optional v1 additions. Existing profiles keep their original shape and supply the same addresses to both v1 representations without a backfill. During a rollback, an older binary can read the original profile fields; it does not expose standalone addresses or the new commands. Reinstalling the newer binary exposes persisted standalone addresses again.
 
+## Synthetic supplier quote proof
+
+For a fresh disposable loopback Preview, `ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF=1`
+at `python3 scripts/preview-identity.py prepare` enables the NovaMotion quote
+proof. The existing `production` buyer gains quote draft read/write and
+pack-rule read (partner read is already granted). The synthetic
+`catalog-steward` gets pack-rule read/write and unit registration to prepare
+`EA` and `CASE`, with no Procurement grants. These grants apply only to the
+NovaMotion tenant and organization in this opt-in realm. The existing
+`compose-oidc` CI job signs in through Keycloak and uses the resulting access
+tokens at both owners. Use a fresh realm both to enable and to remove the
+proof; provisioning rejects changes to an existing realm's account roster.
+
+With the same bearer and scope selectors, use the
+[Procurement v1 API](../../contracts/openapi/procurement-v1.yaml) to:
+
+1. POST exact terms to `/v1/procurement/supplier-quote-draft-preview` and
+   review the returned terms, supplier, pack rule/revision and exact and
+   rounded amounts. Preview requires the quote write and both owner-read
+   grants because it checks the same inputs as save. It does not create a draft.
+2. After explicit confirmation, POST the reviewed terms and `rule_id` and
+   `rule_revision` to `/v1/procurement/supplier-quote-drafts/{draft_id}`.
+   Keep the same ID and body for retries. A stale rule on a new save requires
+   another preview. Save creates a non-binding draft.
+3. GET the same draft path with the draft read grant to recover the
+   historical calculation, including its original pack rule.
+
 ## Rollout and limits
 
 This replaces the demo token before the first release. Existing MongoDB documents need no migration; to retain local demo article access, bind a subject to the same tenant and organization IDs. Stop the previous container before recreating it with the new config. Use short token lifetimes. To rotate keys, make the new public key available alongside the current one and recreate the service before switching signing keys; remove retired keys after outstanding access tokens expire. A membership change takes effect when the service is recreated with the updated policy. There is no automatic JWKS refresh or Organizations service yet. Do not expose the development Compose stack externally; a real deployment needs trusted TLS ingress and operational review.
