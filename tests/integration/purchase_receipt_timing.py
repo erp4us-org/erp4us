@@ -1,13 +1,16 @@
 """Reconcile both live owners on a fresh synthetic Compose stack."""
 
 from datetime import datetime
+import json
 import os
 
+from identity_fixture import ORGANIZATION, TENANT
 from novamotion_scenario import (
     FOREIGN_SCOPES, SCENARIO, call, fixture_id, partner, seed_material_plan, seed_order,
     seed_purchase,
 )
 from procurement_handoff import PROCUREMENT
+from purchase_delivery_assessment import assess
 from sales_inventory import INVENTORY, SALES
 from smoke import base as MASTER_DATA
 from smoke import wait_until_ready
@@ -35,34 +38,54 @@ def exercise():
     line_path, receipts = paths("NM-SENSOR")
     line_id = lines["NM-SENSOR"]["purchase_line_id"]
     supplier = purchase["supplier"]
-    for revision, date in enumerate((FRIDAY[:10], MONDAY[:10])):
-        excerpt = (f"Supplier: {supplier['code']}\nPurchase order: {po}\nLine: {line_id}\n"
-                   f"Quantity: 10 EA\nDelivery date: {date}")
-        call(line_path.replace("/v2/", "/v1/", 1) + "/supplier-confirmation",
+
+    def record_promise(sku, revision, date):
+        line = lines[sku]
+        path, _ = paths(sku)
+        amount = line["pieces"]
+        excerpt = (f"Supplier: {supplier['code']}\nPurchase order: {po}\nLine: {line['purchase_line_id']}\n"
+                   f"Quantity: {amount} EA\nDelivery date: {date}")
+        call(path.replace("/v2/", "/v1/", 1) + "/supplier-confirmation",
              origin=PROCUREMENT, subject="synthetic-confirmation-buyer", statuses=(201,),
-             body={"command_id": fixture_id(f"sensor-commitment-{revision}"),
+             body={"command_id": fixture_id(f"{sku}-commitment-{revision}"),
                    "expected_revision": revision, "supplier_id": supplier["id"],
-                   "supplier_code": supplier["code"], "confirmed_pieces": "10",
+                   "supplier_code": supplier["code"], "confirmed_pieces": amount,
                    "confirmed_delivery_date": date, "source_excerpt": excerpt})
+
+    for revision, date in enumerate((FRIDAY[:10], MONDAY[:10])):
+        record_promise("NM-SENSOR", revision, date)
 
     reliability = line_path + "/delivery-reliability"
     joined = reliability + "/receipt-timing"
+
+    def explain(answer, *, status=200, sku="NM-SENSOR", cutoff=None, scope=(TENANT, ORGANIZATION)):
+        timing = answer["receipt_timing"] if status == 200 else None
+        if cutoff is None and timing is not None:
+            cutoff = timing["checkpoint"]["observed_at"]
+        return assess(status, answer, scope=scope,
+                      line_key=(plan["id"], po, lines[sku]["purchase_line_id"]),
+                      business_zone="Europe/Berlin", observation_cutoff=cutoff)
+
     v21 = call(reliability, origin=PROCUREMENT, subject=READER)
     assert v21["original_confirmation"]["confirmed_delivery_date"] == FRIDAY[:10]
     assert v21["latest_confirmation"]["confirmed_delivery_date"] == MONDAY[:10]
     assert v21["line"]["ordered_pieces"] == "10" and v21["batch_id"] == batch["batch_id"]
     assert v21["status"] == "unknown" and v21["assessment_version"] == 1
     for subject in ("synthetic-writer", "synthetic-receipt-timing-no-source"):
-        assert call(joined, origin=PROCUREMENT, subject=subject) == {
-            "commitment_evidence": v21, "receipt_timing": None,
-        }
+        no_source = call(joined, origin=PROCUREMENT, subject=subject)
+        assert no_source == {"commitment_evidence": v21, "receipt_timing": None}
+        unavailable = explain(no_source)
+        assert unavailable["timing_evidence"] == "receipt_source_unavailable"
+        assert unavailable["posted_fulfillment_ratio"] is None
         call(receipts + "/timing", origin=INVENTORY, subject=subject, statuses=(403,))
     call(joined, origin=PROCUREMENT, subject=RECEIVER, statuses=(403,))
     call(joined + "?as_of=" + FRIDAY, origin=PROCUREMENT, subject=READER, statuses=(400,))
     call(joined.replace(line_id, fixture_id("other-line")), origin=PROCUREMENT,
          subject=READER, statuses=(404,))
     for scope in FOREIGN_SCOPES:
-        call(joined, origin=PROCUREMENT, subject=READER, scope=scope, statuses=(403,))
+        body = call(joined, origin=PROCUREMENT, subject=READER, scope=scope, statuses=(403,))
+        denied = explain(body, status=403, scope=scope)
+        assert denied["timing_evidence"] == "denied" and denied["commitments"] is None
         call(receipts + "/timing", origin=INVENTORY, subject=READER, scope=scope, statuses=(403,))
 
     def snapshot(endpoint=joined, owner_receipts=receipts):
@@ -96,6 +119,11 @@ def exercise():
     _, before_post = snapshot()
     assert before_post["checkpoint"]["through_receipt_sequence"] == 0
     monday_post = confirm(receipts, {"receipt_id": first, "pieces": "4", "effective_accepted_at": MONDAY})
+    partial, _ = snapshot()
+    partial_explanation = explain(partial)
+    assert partial_explanation["posting_fulfillment"] == "partial"
+    assert partial_explanation["posted_fulfillment_ratio"] == {"numerator_ea": 4, "denominator_ea": 10}
+    assert partial_explanation["overdue_open"] == "unknown"
     last = prepare(receipts, "6", first)
     friday = {"receipt_id": last, "pieces": "6", "effective_accepted_at": FRIDAY}
     friday_post = confirm(receipts, friday)
@@ -117,18 +145,36 @@ def exercise():
         assert datetime.fromisoformat(lot["posted_at"]) > datetime.fromisoformat(MONDAY)
         assert datetime.fromisoformat(timing["checkpoint"]["observed_at"]) >= datetime.fromisoformat(lot["posted_at"])
 
+    explanation = explain(answer)
+    assert explanation == explain(answer)
+    assert explanation["posted_fulfillment_ratio"] == {"numerator_ea": 10, "denominator_ea": 10}
+    assert explanation["on_time_observed_ratio"] == {"numerator_ea": 6, "denominator_ea": 10}
+    assert explanation["late_observed_ea"] == 4 and explanation["promise_window"] == "deadline_passed"
+    assert explanation["closure"] == explanation["overdue_open"] == "unknown"
+    assert explanation["historical_otif"] == "unsupported"
+    assert explain(answer, cutoff=FRIDAY)["posted_fulfillment_ratio"] is None
+
     legacy_line, legacy_receipts = paths("NM-SPINDLE")
+    record_promise("NM-SPINDLE", 0, FRIDAY[:10])
     legacy_id = prepare(legacy_receipts, "1")
     legacy = {"receipt_id": legacy_id, "pieces": "1"}
     posting = confirm(legacy_receipts, legacy)
     assert confirm(legacy_receipts, legacy, (200,)) == posting
-    _, legacy_timing = snapshot(legacy_line + "/delivery-reliability/receipt-timing", legacy_receipts)
+    legacy_answer, legacy_timing = snapshot(
+        legacy_line + "/delivery-reliability/receipt-timing", legacy_receipts,
+    )
     assert legacy_timing["effective_time_completeness"] == "incomplete"
     assert legacy_timing["receipts"] == [{
         "receipt_id": legacy_id, "sequence": 1, "pieces": "1", "posted_at": posting["posted_at"],
         "effective_accepted_at": None, "effective_time_source": "unknown",
     }]
+    legacy_explanation = explain(legacy_answer, sku="NM-SPINDLE")
+    assert legacy_explanation["posted_fulfillment_ratio"]["numerator_ea"] == 1
+    assert legacy_explanation["timing_evidence"] == "incomplete"
+    assert legacy_explanation["on_time_observed_ratio"] is None
+    assert legacy_explanation["late_observed_ea"] is None
     assert snapshot()[1]["receipts"] == timing["receipts"]
+    print(json.dumps(explanation, indent=2, sort_keys=True))
     print("Both owners reconciled Friday/Monday and legacy posting evidence; historical status remains unknown")
 
 

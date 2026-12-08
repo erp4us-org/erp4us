@@ -496,11 +496,12 @@ jobs:
             type=gha,scope=inventory-receiving-proof-${{ env.CACHE_NAMESPACE }}
             type=gha,scope=inventory-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && format('type=gha,mode=max,ignore-error=true,scope=inventory-receiving-proof-{0}', env.CACHE_NAMESPACE) || '' }}
-      - name: Reconcile scoped receipt timing across the live Procurement and Inventory owners
+      - name: Explain one purchase line using scoped receipt timing from both live owners
         env:
           COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.receiving-proof.yaml
           ERP4US_PROCUREMENT_RECEIPT_TIMING_PROOF: '1'
         run: |
+          python3 -m unittest discover -s tests/integration -p test_purchase_delivery_assessment.py -v
           trap 'docker compose down --volumes' EXIT
           docker compose up --no-build -d master-data manufacturing sales sales-relay inventory inventory-worker inventory-plan-relay procurement procurement-worker
           docker compose run --rm -T manufacturing-seed
