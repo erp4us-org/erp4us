@@ -248,10 +248,11 @@ major is needed for these values.
    mismatched pairs rather than guessing. New saves bind the reviewed
    terms, pack evidence and rounding revision under the same verified
    actor and scope. If the reviewed calculation changes before a first
-   save, require fresh review; an authorized identical retry still returns
-   the original snapshot. Keep revision `2` records out of legacy
-   responses, even when both modes happen to give the same number. If
-   adoption must replace the existing operations in place, the alternative
+   save, return a conflict and require fresh preview and confirmation.
+   An authorized identical retry on the original operation with the same
+   draft ID and command returns the original snapshot. Keep revision `2`
+   records out of legacy responses, even when both modes give the same
+   number. If adoption must replace the existing operations, the alternative
    is a separately reviewed Procurement HTTP major with versioned
    preview/save/read and parallel v1 support during migration. Do not
    broaden v1's constants or silently change its default.
@@ -281,7 +282,8 @@ charges and allowances assigned to that group. Apply the rate to that
 base and round the category VAT amount (BT-117) according to the applicable
 invoice profile and recorded policy. Sum category VAT amounts for the
 document VAT total. Freeze the category/rate, base, applicable reason,
-rounding evidence and results at issuance.
+profile version, rounding evidence and results at issuance. For example,
+Peppol [BR-CO-17][peppol-category-vat] requires two decimals for BT-117.
 
 At export, map `UnitPrice.per` to the item price base quantity (BT-149).
 Price precision of currency decimals plus two and quantity precision of
@@ -325,6 +327,7 @@ change Alpha.2 or the administrative lifecycle.
 [UI #122]: https://github.com/erp4us-org/erp4us-ui/pull/122
 [UI #130]: https://github.com/erp4us-org/erp4us-ui/pull/130
 [peppol]: https://docs.peppol.eu/poacc/billing/3.0/bis/
+[peppol-category-vat]: https://docs.peppol.eu/poacc/billing/3.0/2026-Q4/rules/ubl-tc434/BR-CO-17/
 [pinned decision brief]: https://github.com/erp4us-org/erp4us-sdk/blob/51f914f8c81d83e7eac7f96a1993a9105c1e1d11/docs/compatibility/value-vocabulary-decision-brief.md
 [sdk-tree]: https://github.com/erp4us-org/erp4us-sdk/tree/fd3dc47e7d700d1bc1678a51a3f618415b0e5521/contracts/schemas
 [UOM-001/002]: ../requirements/catalog/UOM.yaml
