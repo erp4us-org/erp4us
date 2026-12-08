@@ -1,9 +1,7 @@
-"""Validate agent guidance and retained SDK snapshots."""
+"""Validate agent guidance."""
 
-from hashlib import sha256
 from pathlib import Path
 import re
-import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
@@ -22,33 +20,9 @@ TOOL_ROOTS = (".claude/skills", ".copilot/skills", ".github/skills", ".opencode/
 AGENT_DOCS = (
     "AGENTS.md", "CLAUDE.md", "services/AGENTS.md", "ui/AGENTS.md",
     "infrastructure/AGENTS.md", "contracts/AGENTS.md", ".github/copilot-instructions.md",
-    "crates/erp4us-identity/AGENTS.md", "crates/erp4us-messaging/AGENTS.md", "crates/erpctl/AGENTS.md",
+    "crates/erpctl/AGENTS.md",
     "CONTRIBUTING.md", ".github/PULL_REQUEST_TEMPLATE.md",
 )
-SDK_SNAPSHOTS = {
-    "crates/erp4us-identity": "57dad8f45c67bd348cf8e9b806b4fb8a7946f2dfbbfc8a5fb682375883a2434a",
-    "crates/erp4us-messaging": "f6d75573af6934026afbd13033b4e31dae2b093ea888872652b9246fdc2da457",
-}
-
-
-def check_sdk_snapshots(root, snapshots):
-    errors = []
-    for path, expected in snapshots.items():
-        scope = ["--", path, f":(exclude){path}/AGENTS.md", f":(exclude){path}/README.md"]
-        entries = subprocess.check_output(["git", "ls-files", "--stage", "-z", *scope], cwd=root)
-        # CI checks the index of the tested tree. Locally, also detect pending edits.
-        pending = subprocess.check_output(
-            ["git", "ls-files", "--modified", "--deleted", "--others", "--exclude-standard", "-z", *scope],
-            cwd=root,
-        )
-        actual = sha256(entries).hexdigest()
-        if pending or actual != expected:
-            errors.append(
-                f"{path}: retained SDK snapshot changed (index SHA-256: {actual}). "
-                "Work in erp4us-sdk; for reviewed synchronization see "
-                "docs/engineering/repository-compatibility.md."
-            )
-    return errors
 
 
 def frontmatter(text):
@@ -150,7 +124,7 @@ def check(root):
         if path == standards / "agent-workflow.md":
             for skill in sorted(expected - targets):
                 errors.append(f"{path.relative_to(root)}: missing workflow pointer to {skill.parent.name}")
-    return errors + check_sdk_snapshots(root, SDK_SNAPSHOTS)
+    return errors
 
 
 if __name__ == "__main__":
@@ -158,4 +132,4 @@ if __name__ == "__main__":
     if errors:
         print("\n".join(errors), file=sys.stderr)
         sys.exit(1)
-    print(f"Validated {len(SKILLS)} skills, local guidance links and retained SDK snapshots")
+    print(f"Validated {len(SKILLS)} skills and local guidance links")
