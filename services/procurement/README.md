@@ -85,14 +85,13 @@ or invalid, the read fails with `503`.
 
 Assessment version 1 reports `unknown` with two missing sources:
 
-- `accepted_receipt_timeline_at_cutoff`: the opt-in [Inventory checkpoint](../../contracts/openapi/inventory-v1.yaml)
-  proves accepted EA through a sequence in one committed snapshot. It publishes
-  neither the accepted facts per lot nor a completeness watermark for a past
-  cutoff. Inventory's per-intent `posted_at` records ERP posting, not the
-  effective date of physical acceptance, and the checkpoint has no authoritative
-  reversal or correction history. A duplicate posting retry does not establish
-  another lot. Allocation, stock holds and closure or cancellation attestations
-  are separate facts and cannot supply the receipt timeline.
+- `accepted_receipt_timeline_at_cutoff`: the opt-in [Inventory timing read](../inventory/README.md#purchase-receipt-timing)
+  provides per-lot ERP posting times and receiver-attested physical acceptance
+  instants where available. Its completeness applies to one committed posting
+  snapshot. Late recording, legacy lots with unknown acceptance time, and the
+  lack of authoritative reversal and correction history mean it cannot attest
+  completeness at a past cutoff. Allocation, stock holds and synthetic closure
+  or cancellation attestations cannot supply the missing evidence.
 - `business_date_cutoff`: the recorded supplier commitment is a calendar date;
   neither contract supplies an applicable business timezone or the rule turning
   that date into an acceptance deadline. Inventory's observation time is when

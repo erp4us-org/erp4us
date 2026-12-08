@@ -3,11 +3,12 @@
 
 use super::{
     Command, Preparation, PurchaseLine, Reject, Selection, StockKey,
-    mongo::{self, ActorKind, Checkpoint, Intent, Post, Prepare, Store},
+    mongo::{self, ActorKind, Checkpoint, Confirmation, Intent, Post, Prepare, Store, Timing},
     source::{Receiver, Selected},
 };
 use axum::http::{HeaderMap, StatusCode};
 use erp4us_identity::Auth;
+use mongodb::bson::DateTime;
 use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,6 +73,30 @@ pub(super) async fn checkpoint(
     line: Line,
     peer: Owner,
 ) -> Result<Checkpoint, Failure> {
+    let (selection, source) = read_source(store, auth, headers, line, peer).await?;
+    Ok(store
+        .receipt_checkpoint(selection, &source.as_issued())
+        .await?)
+}
+
+pub(super) async fn timing(
+    store: &Store,
+    auth: &Auth,
+    headers: &HeaderMap,
+    line: Line,
+    peer: Owner,
+) -> Result<Timing, Failure> {
+    let (selection, source) = read_source(store, auth, headers, line, peer).await?;
+    Ok(store.receipt_timing(selection, &source.as_issued()).await?)
+}
+
+async fn read_source(
+    store: &Store,
+    auth: &Auth,
+    headers: &HeaderMap,
+    line: Line,
+    peer: Owner,
+) -> Result<(Selection, Selected), Failure> {
     let receiver = Receiver::verify_read(auth, headers).map_err(Failure::Owner)?;
     let selection = Selection::new(receiver.scope(), line.order, line.line, line.purchase)
         .map_err(Failure::Request)?;
@@ -80,10 +105,7 @@ pub(super) async fn checkpoint(
         .fetch(&receiver, plan, selection.purchase)
         .await
         .map_err(Failure::Owner)?;
-    store
-        .receipt_checkpoint(selection, &source.as_issued())
-        .await
-        .map_err(Failure::from)
+    Ok((selection, source))
 }
 
 impl<'a> Receiving<'a> {
@@ -135,6 +157,7 @@ impl<'a> Receiving<'a> {
         line: Line,
         receipt: Uuid,
         pieces: &str,
+        effective_accepted_at: Option<DateTime>,
         peer: Owner,
     ) -> Result<Post, Failure> {
         let command = Command::new(
@@ -146,12 +169,21 @@ impl<'a> Receiving<'a> {
             pieces,
         )
         .map_err(Failure::Request)?;
-        if let Some(result) = self.store.replay(command).await? {
+        let confirmation = Confirmation {
+            command,
+            effective_accepted_at,
+        };
+        if let Some(result) = self.store.replay(confirmation).await? {
             return Ok(Post::Replay(result));
         }
         let (source, destination) = self.source(command.selection(), peer).await?;
         self.store
-            .post(command, &source.as_issued(), &destination, ActorKind::User)
+            .post(
+                confirmation,
+                &source.as_issued(),
+                &destination,
+                ActorKind::User,
+            )
             .await
             .map_err(Failure::from)
     }

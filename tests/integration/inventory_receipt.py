@@ -20,6 +20,7 @@ def main():
         'mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_intent',
         'mongo_application_replays_before_contacting_the_owner',
         'checkpoint::mongo_checkpoint_attests_only_committed_exact_line_history',
+        'checkpoint::mongo_timing_reports_the_bound_without_returning_a_partial_history',
         'mongo_observes_committed_held_inputs_for_the_frozen_run',
         'mongo_posts_leaf_production_once_and_recovers_the_original_result',
         'mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales',

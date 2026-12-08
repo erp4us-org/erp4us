@@ -117,7 +117,7 @@ impl Scenario<'_> {
             let command = intent.command;
             let Post::Created(saved) = self
                 .store
-                .post(command, &issued, &destination, ActorKind::User)
+                .post(command.into(), &issued, &destination, ActorKind::User)
                 .await
                 .unwrap()
             else {
@@ -129,7 +129,7 @@ impl Scenario<'_> {
             );
             assert_eq!(
                 self.store
-                    .post(command, &issued, &destination, ActorKind::User)
+                    .post(command.into(), &issued, &destination, ActorKind::User)
                     .await,
                 Ok(Post::Replay(saved))
             );

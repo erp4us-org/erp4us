@@ -15,6 +15,7 @@ use axum::{
     routing::get,
 };
 use erp4us_identity::Auth;
+use mongodb::bson::DateTime;
 use serde::{Deserialize, Deserializer, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -104,6 +105,27 @@ fn explicit_acknowledgment<'de, D: Deserializer<'de>>(
 struct ConfirmBody {
     receipt_id: String,
     pieces: String,
+    effective_accepted_at: Option<String>,
+}
+
+fn acceptance_time(value: &str) -> Result<DateTime, StatusCode> {
+    let bad_request = StatusCode::BAD_REQUEST;
+    if value
+        .split_once('.')
+        .is_some_and(|(_, fraction)| fraction.bytes().take_while(u8::is_ascii_digit).count() > 3)
+    {
+        return Err(bad_request);
+    }
+    let instant = OffsetDateTime::parse(value, &Rfc3339).map_err(|_| bad_request)?;
+    let nanos = instant.unix_timestamp_nanos();
+    // The parser represents leap seconds with a sub-millisecond stand-in.
+    if nanos % 1_000_000 != 0 {
+        return Err(bad_request);
+    }
+    let millis = i64::try_from(nanos / 1_000_000).map_err(|_| bad_request)?;
+    let accepted = DateTime::from_millis(millis);
+    utc_timestamp(accepted).map_err(|_| bad_request)?;
+    Ok(accepted)
 }
 
 async fn body<T: serde::de::DeserializeOwned>(
@@ -167,8 +189,19 @@ async fn confirm(
     let receiving = Receiving::authorize(&state.store, &state.auth, request.headers())?;
     let line = path.parse()?;
     let input: ConfirmBody = body(request, &state).await?;
+    let effective_accepted_at = input
+        .effective_accepted_at
+        .as_deref()
+        .map(acceptance_time)
+        .transpose()?;
     let (status, receipt) = match receiving
-        .confirm(line, id(&input.receipt_id)?, &input.pieces, state.peer)
+        .confirm(
+            line,
+            id(&input.receipt_id)?,
+            &input.pieces,
+            effective_accepted_at,
+            state.peer,
+        )
         .await?
     {
         Post::Created(receipt) => (StatusCode::CREATED, receipt),
@@ -237,20 +270,24 @@ impl TryFrom<Saved> for ReceiptView {
     type Error = Rejection;
 
     fn try_from(receipt: Saved) -> Result<Self, Self::Error> {
-        let millis = i128::from(receipt.posted_at.timestamp_millis());
-        let timestamp = OffsetDateTime::from_unix_timestamp_nanos(millis * 1_000_000)
-            .map_err(|_| UNAVAILABLE)?;
         let allocation = Allocation::from_effect(&receipt.effect);
         Ok(Self {
             receipt_id: receipt.effect.command.receipt_id,
             pieces: receipt.effect.command.pieces.to_string(),
-            posted_at: timestamp.format(&Rfc3339).map_err(|_| UNAVAILABLE)?,
+            posted_at: utc_timestamp(receipt.posted_at)?,
             allocation_after: AllocationView::from_snapshot(
                 &receipt.effect.line.binding,
                 allocation,
             ),
         })
     }
+}
+
+fn utc_timestamp(timestamp: DateTime) -> Result<String, StatusCode> {
+    let millis = i128::from(timestamp.timestamp_millis());
+    let instant =
+        OffsetDateTime::from_unix_timestamp_nanos(millis * 1_000_000).map_err(|_| UNAVAILABLE)?;
+    instant.format(&Rfc3339).map_err(|_| UNAVAILABLE)
 }
 
 #[derive(Serialize)]
@@ -352,6 +389,24 @@ impl IntoResponse for Rejection {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn acceptance_time_is_normalized_without_rounding_or_inventing_an_offset() {
+        let utc = acceptance_time("2026-11-27T15:00:00.123Z").unwrap();
+        assert_eq!(
+            utc,
+            acceptance_time("2026-11-27T16:00:00.123+01:00").unwrap()
+        );
+        assert_eq!(utc_timestamp(utc).unwrap(), "2026-11-27T15:00:00.123Z");
+        for invalid in [
+            "2026-11-27",
+            "2026-11-27T15:00:00",
+            "2026-11-27T15:00:00.1234Z",
+            "2016-12-31T23:59:60Z",
+        ] {
+            assert_eq!(acceptance_time(invalid), Err(StatusCode::BAD_REQUEST));
+        }
+    }
 
     #[test]
     fn accepts_only_the_explicit_intent_and_confirm_fields() {

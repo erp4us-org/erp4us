@@ -291,11 +291,11 @@ paths:
       operationId: postPreviewPurchaseReceipt
       x-contract-status: proposed
       description: >
-        Explicit confirmation in the proposed synthetic NovaMotion preview, not implemented or
-        active. Requires current inventory.purchase-receipt.post in the verified tenant and
-        organization and the original stable actor. Only the Inventory-assigned receipt ID and exact
-        prepared whole EA quantity for the current intent at this path are accepted. Never create an
-        intent in confirmation. For a first confirmation Inventory re-verifies the exact issued
+        Explicit confirmation in the opt-in synthetic NovaMotion receiving proof. Requires current
+        inventory.purchase-receipt.post in the verified tenant and organization and the original
+        stable actor. Requires the Inventory-assigned receipt ID and exact prepared whole EA quantity
+        for the current intent at this path; the effective acceptance instant is optional.
+        Never create an intent in confirmation. For a first confirmation Inventory re-verifies the exact issued
         source for the bound plan and purchase pair under the receiver's current verified identity
         as for preparation, and resolves the destination solely from its recorded plan and
         verified component stock mapping. No client or Procurement warehouse, source snapshot,
@@ -303,8 +303,8 @@ paths:
         Recheck the current intent, balance and eligibility under the transaction guard. A closed,
         released or incompatible plan/row cannot take a new movement; over-receipt takes precedence
         for a verified line. Movement, full allocation to the waiting row, line balance, confirmed
-        intent and original command result, and receipt fact/outbox commit in one Inventory
-        transaction. No supplier transmission.
+        intent (including any effective acceptance instant), original command result, and receipt
+        fact/outbox commit in one Inventory transaction. No supplier transmission.
         After current Inventory authorization, an identical retry of the actor's current confirmed
         intent returns the original committed result before any source or plan eligibility lookup,
         even if the plan has subsequently closed. Acknowledged intents are no longer current and
@@ -324,7 +324,7 @@ paths:
         '403': { description: 'Required scoped grant missing or receiver fails separation' }
         '404': { description: 'No matching intent visible to this actor, plan or issued purchase line in the authorized scope' }
         '409':
-          description: The receipt ID is no longer current for this actor, the bound pair or quantity changed, the line would be over-received, or the plan/row is ineligible. No partial effects.
+          description: The receipt ID is no longer current for this actor, the bound pair, quantity or recorded acceptance instant changed, the line would be over-received, or the plan/row is ineligible. No partial effects.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PurchaseReceiptConflict' }
@@ -385,6 +385,37 @@ paths:
         '403': { description: Missing scoped Inventory or Procurement read grant }
         '404': { description: 'No matching authorized plan or issued line, or proof disabled' }
         '503': { description: 'An owner is unavailable or the evidence is invalid or incompatible; no quantity is asserted' }
+  /v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/timing:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/ReceiptSalesOrder'
+      - $ref: '#/components/parameters/ReceiptSalesLine'
+      - $ref: '#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: '#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getPreviewPurchaseReceiptTiming
+      x-contract-status: proposed
+      description: >
+        Opt-in receiving proof, with the same exact issuance binding and scoped grants as the
+        receipt checkpoint. Reads immutable fields of up to 50 confirmed receipt records in
+        sequence order, reconciled against the line head in one majority-committed Inventory
+        snapshot. If the bound is exceeded, returns no partial list. Prepared and uncommitted
+        lots are excluded. Query parameters are rejected. There is no historical cutoff, correction
+        or reversal support. Snapshot completeness does not rule out physical acceptances recorded later.
+      responses:
+        '200':
+          description: Scoped checkpoint and receipt timing evidence with explicit completeness
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseReceiptTiming' }
+        '400': { description: Invalid scope or identifiers or unexpected query parameters }
+        '401': { description: Missing or invalid Inventory bearer token }
+        '403': { description: Missing scoped Inventory or Procurement read grant }
+        '404': { description: 'No matching authorized plan or issued line, or proof disabled' }
+        '503': { description: 'An owner is unavailable or the scoped records cannot be reconciled' }
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/intent:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -783,7 +814,8 @@ components:
           description: >
             receipt_intent_not_current denotes a non-current intent or an acknowledgement that
             cannot advance the slot. receipt_intent_changed denotes a different bound selection
-            or quantity on a retry of the same intent.
+            or quantity on a retry of the same intent, or a different effective acceptance instant
+            (including adding or removing it) on a retry of a confirmed receipt.
           enum: [receipt_intent_not_current, receipt_intent_changed, over_receipt, plan_ineligible]
     PostPurchaseReceipt:
       type: object
@@ -792,6 +824,15 @@ components:
       properties:
         receipt_id: { $ref: '#/components/schemas/CanonicalId' }
         pieces: { $ref: '#/components/schemas/ReceiptPieces' }
+        effective_accepted_at:
+          type: [string, 'null']
+          format: date-time
+          description: >
+            Instant of physical acceptance for the entire lot, attested by the already authorized
+            receiver. Must be RFC 3339 with an offset, up to three fractional-second digits,
+            no leap seconds, and no later than Inventory posting. Late recording is allowed.
+            Omission or null records unknown. The same receipt retry must preserve the same
+            normalized instant or unknown. This field cannot amend a confirmed receipt.
     PostedPurchaseReceipt:
       type: object
       additionalProperties: false
@@ -799,8 +840,43 @@ components:
       properties:
         receipt_id: { $ref: '#/components/schemas/CanonicalId' }
         pieces: { $ref: '#/components/schemas/ReceiptPieces', description: Physical pieces posted, all allocated to the linked waiting row. }
-        posted_at: { type: string, format: date-time }
+        posted_at: { type: string, format: date-time, description: Inventory ERP posting time; does not establish physical acceptance time. }
         allocation_after: { $ref: '#/components/schemas/PurchaseReceiptAllocation' }
+    PurchaseReceiptTiming:
+      type: object
+      additionalProperties: false
+      required: [checkpoint, source, corrections, record_completeness, effective_time_completeness, receipts]
+      properties:
+        checkpoint: { $ref: '#/components/schemas/PurchaseReceiptCheckpoint' }
+        source: { const: inventory_confirmed_purchase_receipts }
+        corrections: { const: unsupported }
+        record_completeness:
+          enum: [complete, limit_exceeded]
+          description: Complete means the listed receipts reconcile to the scoped line head in this snapshot.
+        effective_time_completeness:
+          enum: [complete, incomplete, no_receipts, unavailable]
+          description: >
+            Complete means every listed lot has an attested acceptance time; incomplete means at
+            least one lot is unknown. no_receipts means verified empty posting history, not evidence
+            of no physical acceptance. unavailable means the list bound was exceeded.
+        receipts:
+          type: array
+          maxItems: 50
+          items: { $ref: '#/components/schemas/PurchaseReceiptTimingEntry' }
+    PurchaseReceiptTimingEntry:
+      type: object
+      additionalProperties: false
+      required: [receipt_id, sequence, pieces, posted_at, effective_accepted_at, effective_time_source]
+      properties:
+        receipt_id: { $ref: '#/components/schemas/CanonicalId' }
+        sequence: { type: integer, minimum: 1, maximum: 1000000, description: Inventory posting order; need not match physical acceptance order. }
+        pieces: { $ref: '#/components/schemas/ReceiptPieces' }
+        posted_at: { type: string, format: date-time, description: Inventory ERP posting time. }
+        effective_accepted_at:
+          type: [string, 'null']
+          format: date-time
+          description: Receiver-attested acceptance instant in UTC; null means the owner did not record one.
+        effective_time_source: { enum: [receiver_attested, unknown] }
     PurchaseReceiptCheckpoint:
       type: object
       additionalProperties: false
