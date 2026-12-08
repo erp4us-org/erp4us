@@ -894,14 +894,16 @@ v2_read_path = (
 v2_terms_path = "/v2/procurement/proposals/by-plan/{plan_id}/terms"
 v2_reliability_path = v2_read_path.removesuffix("/supplier-confirmation") + "/delivery-reliability"
 v2_timing_path = v2_reliability_path + "/receipt-timing"
+v2_explanation_path = v2_reliability_path + "/explanation"
 assert set(procurement_v2["paths"]) == {
-    v2_preview_path, v2_read_path, v2_terms_path, v2_reliability_path, v2_timing_path,
+    v2_preview_path, v2_read_path, v2_terms_path, v2_reliability_path, v2_timing_path, v2_explanation_path,
 }
 for path, method, operation in (
     (v2_preview_path, "post", "previewSupplierConfirmationV2"),
     (v2_read_path, "get", "getSupplierConfirmationV2"),
     (v2_reliability_path, "get", "getPurchaseLineDeliveryReliabilityV2"),
     (v2_timing_path, "get", "getPurchaseLineDeliveryReliabilityReceiptTimingV2"),
+    (v2_explanation_path, "get", "explainObservedPurchaseLineDeliveryV2"),
 ):
     endpoint = procurement_v2["paths"][path]
     assert set(endpoint) == {"parameters", method}
@@ -986,6 +988,36 @@ assert not timing_v2.is_valid({**unavailable, "receipt_timing": {
     **timing, "record_completeness": "limit_exceeded", "effective_time_completeness": "unavailable", "receipts": [],
 }})
 assert not timing_v2.is_valid({**unavailable, "on_time_pieces": "6"})
+
+explanation_v2 = procurement_v2_validator(v2_explanation_path, "get")
+assessment = {
+    "definition": "observed-purchase-line-delivery/1-proposal", "business_zone": "Europe/Berlin",
+    "exclusive_deadline_utc": "2027-03-19T23:00:00Z", "business_observation_date": "2027-03-22",
+    "promise_window": "deadline_passed", "posting_fulfillment": "full", "timing_evidence": "complete",
+    "posted_fulfillment_ratio": {"numerator_ea": 10, "denominator_ea": 10},
+    "on_time_observed_ratio": {"numerator_ea": 6, "denominator_ea": 10}, "late_observed_ea": 4,
+}
+line_explanation = {
+    **{key: timing["checkpoint"][key] for key in ("tenant_id", "organization_id")},
+    "evidence": {**unavailable, "receipt_timing": timing}, "assessment": assessment,
+}
+explanation_v2.validate(line_explanation)
+assert not explanation_v2.is_valid({**line_explanation, "evidence": unavailable})
+explanation_v2.validate({
+    **line_explanation, "evidence": unavailable,
+    "assessment": {
+        **assessment, "exclusive_deadline_utc": None, "business_observation_date": None,
+        "promise_window": "unknown", "posting_fulfillment": "unknown", "posted_fulfillment_ratio": None,
+        "on_time_observed_ratio": None, "late_observed_ea": None, "timing_evidence": "receipt_source_unavailable",
+    },
+})
+for invalid in (
+    {"business_zone": ""}, {"as_of": late_posting}, {"overdue_open": True}, {"historical_otif": True},
+    {"on_time_observed_ratio": {"numerator_ea": "6", "denominator_ea": 10}},
+    {"on_time_observed_ratio": {"numerator_ea": 6, "denominator_ea": 0}},
+    {"timing_evidence": "incomplete"}, {"late_observed_ea": None},
+):
+    assert not explanation_v2.is_valid({**line_explanation, "assessment": {**assessment, **invalid}})
 
 review_v2 = procurement_v2_validator(v2_preview_path, "post")
 review_v2.validate({"review": confirmed, "current_confirmation": known})

@@ -1,7 +1,8 @@
 # Purchase delivery: explain one issued line
 
-This repo-local proof for [#341](https://github.com/erp4us-org/erp4us/issues/341)
-answers an authorized buyer's question: “Of the 10 EA we ordered, how many are
+This opt-in Procurement read for [#343](https://github.com/erp4us-org/erp4us/issues/343)
+uses the acceptance vectors from [#341](https://github.com/erp4us-org/erp4us/issues/341)
+to answer an authorized buyer's question: “Of the 10 EA we ordered, how many are
 posted as accepted, and how many of those were accepted by the original
 promised date?” The synthetic answer is **10/10 EA posted as accepted,
 6/10 EA accepted on time under the proposed date boundary, and 4 EA accepted
@@ -18,8 +19,10 @@ explain the split even though both ERP postings happened later.
 - **Proposed business boundary:** take the caller's explicit IANA zone
   (`Europe/Berlin` in this fixture). Evaluate the promised local business
   date through the start of the following local day, exclusively. A lot
-  exactly at the boundary is late. Missing, invalid, ambiguous or
-  nonexistent boundaries leave timing unknown. This is the simple local
+  exactly at the boundary is late. The read rejects missing or unrecognized
+  zones; ambiguous or nonexistent local midnights leave timing unknown.
+  The build includes lockfile-pinned IANA data; the host and browser zones
+  have no effect. This is the simple local
   end-of-day alternative in the
   [cutoff RFC](../rfc/procurement-delivery-cutoff.md); it does not select an
   approved receiving calendar or establish receiving hours.
@@ -41,13 +44,11 @@ explain the split even though both ERP postings happened later.
   is partial. A cancellation or closure asserted outside v2.2 cannot make
   the remaining quantity zero or exclude a line from a metric.
 
-The output includes the exact scoped line and batch, original/latest
-commitments, and Inventory checkpoint and lot references. The only live
-input to the explanation is
-[`getPurchaseLineDeliveryReliabilityReceiptTimingV2`](../../contracts/openapi/procurement-v2.yaml)
-from the existing opt-in rehearsal. It uses the owner's existing grants;
-the calculation itself only explains the supplied response. A purchase
-read denial yields no evidence. When the joined route redacts Inventory
+The [v2.3 response](../../contracts/openapi/procurement-v2.yaml) includes
+verified tenant and organization, the exact line and batch, original/latest
+commitments, and Inventory checkpoint and lot references. The route uses the
+same owner reads and grants as v2.2. A purchase read denial yields no
+evidence. When the scoped join returns Inventory
 evidence to `null`, the explanation cannot tell a missing grant from an
 unavailable, inconsistent or over-limit source. Duplicate lot identities
 or an unreconciled snapshot are refused; an exact posting retry in the live
@@ -61,18 +62,31 @@ the RFC and in [#257](https://github.com/erp4us-org/erp4us/issues/257).
 
 ## Run the proof
 
+Set `ERP4US_PROCUREMENT_DELIVERY_EXPLANATION_PROOF=1` on the isolated
+Procurement API. Inventory must run its existing opt-in receiving proof; the
+v2.2 Procurement route flag is independent. With the verified tenant and
+organization headers and existing scoped purchase and receipt grants, use:
+
+```text
+GET /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability/explanation?business_zone=Europe/Berlin
+```
+
+The observation cutoff is returned at
+`evidence.receipt_timing.checkpoint.observed_at`; no `as_of` parameter is
+accepted. Disable the flag to hide the route. No migration, backfill, grant,
+manifest, or frozen alpha pin change is required.
+
 Run the deterministic counterexamples without services:
 
 ```sh
-python3 -m unittest discover -s tests/integration -p test_purchase_delivery_assessment.py -v
+cargo test --locked -p procurement receipt_timing
 ```
 
 The existing [`compose-oidc` CI rehearsal](../../.github/workflows/ci.yml)
 then runs `python3 tests/integration/purchase_receipt_timing.py` on a fresh
 synthetic stack. It seeds the commitments and receipts, verifies the live
 owner joins and authorization, and prints the read-only line explanation.
-The offline cases cover cutoff boundaries, hypothetical cancellation,
-duplicate rows and the 50/51-lot input bound; the independent
+The offline cases cover cutoff boundaries, missing promises, unknown
+physical acceptance, duplicate rows and the over-limit guard; the independent
 [SDK rehearsal](https://github.com/erp4us-org/erp4us-sdk/pull/92) covers the
-real owner 50/51 posting boundary. The owner contracts, feature switches and
-deployment pins are unchanged.
+real owner 50/51 posting boundary.

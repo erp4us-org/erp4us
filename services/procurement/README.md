@@ -143,6 +143,16 @@ historical coverage. The historical assessment remains `unknown`; see the
 Disable the flag to remove the joined route. No data migration is needed
 and existing v2.1 consumers can continue to use their current route.
 
+#### Explain one observed delivery (v2.3 opt-in)
+
+Set `ERP4US_PROCUREMENT_DELIVERY_EXPLANATION_PROOF=1` on the isolated
+Procurement API to enable `GET …/delivery-reliability/explanation?business_zone=Europe/Berlin`.
+The [line explanation guide](../../docs/development/purchase-delivery-assessment.md)
+shows the existing grants, receipt and commitment provenance, and examples of
+observed quantity ratios against the original promise. The observation cutoff
+comes from the validated Inventory checkpoint. The proposed local end-of-day
+boundary applies only to this explanation. Disable the flag to remove the route.
+
 ## Save and reopen a manual purchase draft
 
 The [manual purchase slice](https://github.com/erp4us-org/erp4us/issues/228) lets a buyer save a single line, such as a one-off calibration service, without Inventory, a material plan, a BOM or a catalog item. Use `POST /v1/procurement/manual-drafts/{draft_id}` with a client-generated UUID and `expected_revision: 0` to start. Send a new `command_id` and the current revision to replace the line. `GET` on the same path reopens the latest revision. This is an additive change to the [v1 Procurement HTTP contract](../../contracts/openapi/procurement-v1.yaml).

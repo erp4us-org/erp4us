@@ -1,8 +1,10 @@
 """Reconcile both live owners on a fresh synthetic Compose stack."""
 
+import argparse
 from datetime import datetime
 import json
 import os
+from zoneinfo import ZoneInfo
 
 from identity_fixture import ORGANIZATION, TENANT
 from novamotion_scenario import (
@@ -10,10 +12,9 @@ from novamotion_scenario import (
     seed_purchase,
 )
 from procurement_handoff import PROCUREMENT
-from purchase_delivery_assessment import assess
 from sales_inventory import INVENTORY, SALES
 from smoke import base as MASTER_DATA
-from smoke import wait_until_ready
+from smoke import request, wait_until_ready
 
 
 READER = "synthetic-receipt-timing-reader"
@@ -57,14 +58,16 @@ def exercise():
 
     reliability = line_path + "/delivery-reliability"
     joined = reliability + "/receipt-timing"
+    explanation_path = reliability + "/explanation"
+    zone = "?business_zone=Europe/Berlin"
 
-    def explain(answer, *, status=200, sku="NM-SENSOR", cutoff=None, scope=(TENANT, ORGANIZATION)):
-        timing = answer["receipt_timing"] if status == 200 else None
-        if cutoff is None and timing is not None:
-            cutoff = timing["checkpoint"]["observed_at"]
-        return assess(status, answer, scope=scope,
-                      line_key=(plan["id"], po, lines[sku]["purchase_line_id"]),
-                      business_zone="Europe/Berlin", observation_cutoff=cutoff)
+    def explain(path=explanation_path, subject=READER):
+        body = call(path + zone, origin=PROCUREMENT, subject=subject)
+        assert (body["tenant_id"], body["organization_id"]) == (TENANT, ORGANIZATION)
+        assessment = body["assessment"]
+        assert assessment["definition"] == "observed-purchase-line-delivery/1-proposal"
+        assert assessment["business_zone"] == "Europe/Berlin"
+        return body
 
     v21 = call(reliability, origin=PROCUREMENT, subject=READER)
     assert v21["original_confirmation"]["confirmed_delivery_date"] == FRIDAY[:10]
@@ -74,18 +77,26 @@ def exercise():
     for subject in ("synthetic-writer", "synthetic-receipt-timing-no-source"):
         no_source = call(joined, origin=PROCUREMENT, subject=subject)
         assert no_source == {"commitment_evidence": v21, "receipt_timing": None}
-        unavailable = explain(no_source)
-        assert unavailable["timing_evidence"] == "receipt_source_unavailable"
-        assert unavailable["posted_fulfillment_ratio"] is None
+        denied_source = explain(subject=subject)
+        assert denied_source["evidence"] == no_source
+        assert denied_source["assessment"]["timing_evidence"] == "receipt_source_unavailable"
+        for field in ("posted_fulfillment_ratio", "on_time_observed_ratio", "late_observed_ea"):
+            assert denied_source["assessment"][field] is None
         call(receipts + "/timing", origin=INVENTORY, subject=subject, statuses=(403,))
     call(joined, origin=PROCUREMENT, subject=RECEIVER, statuses=(403,))
     call(joined + "?as_of=" + FRIDAY, origin=PROCUREMENT, subject=READER, statuses=(400,))
     call(joined.replace(line_id, fixture_id("other-line")), origin=PROCUREMENT,
          subject=READER, statuses=(404,))
+    call(explanation_path + zone, origin=PROCUREMENT, subject=RECEIVER, statuses=(403,))
+    for query in ("", "?business_zone=%2B01:00", "?business_zone=Etc/Unknown",
+                  zone + "&business_zone=UTC", zone + "&as_of=" + FRIDAY):
+        call(explanation_path + query, origin=PROCUREMENT, subject=READER, statuses=(400,))
+    call(explanation_path.replace(line_id, fixture_id("other-line")) + zone,
+         origin=PROCUREMENT, subject=READER, statuses=(404,))
     for scope in FOREIGN_SCOPES:
-        body = call(joined, origin=PROCUREMENT, subject=READER, scope=scope, statuses=(403,))
-        denied = explain(body, status=403, scope=scope)
-        assert denied["timing_evidence"] == "denied" and denied["commitments"] is None
+        call(joined, origin=PROCUREMENT, subject=READER, scope=scope, statuses=(403,))
+        assert call(explanation_path + zone, origin=PROCUREMENT, subject=READER,
+                    scope=scope, statuses=(403,)) is None
         call(receipts + "/timing", origin=INVENTORY, subject=READER, scope=scope, statuses=(403,))
 
     def snapshot(endpoint=joined, owner_receipts=receipts):
@@ -106,6 +117,10 @@ def exercise():
     _, empty = snapshot()
     assert empty["effective_time_completeness"] == "no_receipts"
     assert empty["receipts"] == [] and empty["checkpoint"]["accepted_pieces"] == "0"
+    empty_assessment = explain()["assessment"]
+    assert empty_assessment["posting_fulfillment"] == "no_postings"
+    assert empty_assessment["posted_fulfillment_ratio"] == {"numerator_ea": 0, "denominator_ea": 10}
+    assert empty_assessment["on_time_observed_ratio"] is None
 
     def prepare(path, amount, previous=None):
         return call(path + "/intent", origin=INVENTORY, subject=RECEIVER, statuses=(201,),
@@ -119,14 +134,13 @@ def exercise():
     _, before_post = snapshot()
     assert before_post["checkpoint"]["through_receipt_sequence"] == 0
     monday_post = confirm(receipts, {"receipt_id": first, "pieces": "4", "effective_accepted_at": MONDAY})
-    partial, _ = snapshot()
-    partial_explanation = explain(partial)
+    partial_explanation = explain()["assessment"]
     assert partial_explanation["posting_fulfillment"] == "partial"
     assert partial_explanation["posted_fulfillment_ratio"] == {"numerator_ea": 4, "denominator_ea": 10}
-    assert partial_explanation["overdue_open"] == "unknown"
     last = prepare(receipts, "6", first)
     friday = {"receipt_id": last, "pieces": "6", "effective_accepted_at": FRIDAY}
     friday_post = confirm(receipts, friday)
+    explained_before_retry = explain()
     assert confirm(receipts, friday, (200,)) == friday_post
     confirm(receipts, {**friday, "effective_accepted_at": MONDAY}, (409,))
 
@@ -145,22 +159,34 @@ def exercise():
         assert datetime.fromisoformat(lot["posted_at"]) > datetime.fromisoformat(MONDAY)
         assert datetime.fromisoformat(timing["checkpoint"]["observed_at"]) >= datetime.fromisoformat(lot["posted_at"])
 
-    explanation = explain(answer)
-    assert explanation == explain(answer)
+    explained = explain()
+    explanation = explained["assessment"]
+    observed_timing = explained["evidence"]["receipt_timing"]
+    observed_at = datetime.fromisoformat(observed_timing["checkpoint"]["observed_at"])
+    assert observed_at >= datetime.fromisoformat(timing["checkpoint"]["observed_at"])
+    # Separate owner reads have independent observation times; posting evidence is stable.
+    for other in (answer, explained_before_retry["evidence"]):
+        other["receipt_timing"]["checkpoint"]["observed_at"] = observed_timing["checkpoint"]["observed_at"]
+        assert other == explained["evidence"]
+    for key in ("posted_fulfillment_ratio", "on_time_observed_ratio", "late_observed_ea"):
+        assert explained_before_retry["assessment"][key] == explanation[key]
+    assert explanation["business_observation_date"] == observed_at.astimezone(
+        ZoneInfo("Europe/Berlin")
+    ).date().isoformat()
+    assert explanation["exclusive_deadline_utc"] == "2026-03-20T23:00:00Z"
     assert explanation["posted_fulfillment_ratio"] == {"numerator_ea": 10, "denominator_ea": 10}
     assert explanation["on_time_observed_ratio"] == {"numerator_ea": 6, "denominator_ea": 10}
     assert explanation["late_observed_ea"] == 4 and explanation["promise_window"] == "deadline_passed"
-    assert explanation["closure"] == explanation["overdue_open"] == "unknown"
-    assert explanation["historical_otif"] == "unsupported"
-    assert explain(answer, cutoff=FRIDAY)["posted_fulfillment_ratio"] is None
+    assert explanation["timing_evidence"] == "complete"
+    assert {"closure", "overdue_open", "historical_otif"}.isdisjoint(explanation)
 
     legacy_line, legacy_receipts = paths("NM-SPINDLE")
-    record_promise("NM-SPINDLE", 0, FRIDAY[:10])
+    record_promise("NM-SPINDLE", 0, "2099-03-20")
     legacy_id = prepare(legacy_receipts, "1")
     legacy = {"receipt_id": legacy_id, "pieces": "1"}
     posting = confirm(legacy_receipts, legacy)
     assert confirm(legacy_receipts, legacy, (200,)) == posting
-    legacy_answer, legacy_timing = snapshot(
+    _, legacy_timing = snapshot(
         legacy_line + "/delivery-reliability/receipt-timing", legacy_receipts,
     )
     assert legacy_timing["effective_time_completeness"] == "incomplete"
@@ -168,8 +194,10 @@ def exercise():
         "receipt_id": legacy_id, "sequence": 1, "pieces": "1", "posted_at": posting["posted_at"],
         "effective_accepted_at": None, "effective_time_source": "unknown",
     }]
-    legacy_explanation = explain(legacy_answer, sku="NM-SPINDLE")
+    legacy_explanation = explain(legacy_line + "/delivery-reliability/explanation")["assessment"]
     assert legacy_explanation["posted_fulfillment_ratio"]["numerator_ea"] == 1
+    assert legacy_explanation["posting_fulfillment"] == "partial"
+    assert legacy_explanation["promise_window"] == "not_yet_due"
     assert legacy_explanation["timing_evidence"] == "incomplete"
     assert legacy_explanation["on_time_observed_ratio"] is None
     assert legacy_explanation["late_observed_ea"] is None
@@ -178,7 +206,21 @@ def exercise():
     print("Both owners reconciled Friday/Monday and legacy posting evidence; historical status remains unknown")
 
 
+def check_explanation_disabled():
+    wait_until_ready(PROCUREMENT)
+    sample = fixture_id("disabled-explanation")
+    path = (f"/v2/procurement/proposals/by-plan/{sample}/purchase-orders/{sample}/lines/"
+            f"{sample}/delivery-reliability")
+    assert request(path + "/explanation", bearer=None, origin=PROCUREMENT)[0] == 404
+    assert request(path + "/receipt-timing", bearer=None, origin=PROCUREMENT)[0] == 401
+
+
 if __name__ == "__main__":
     if not __debug__ or os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         raise SystemExit("Use the disposable Compose test stack with assertions enabled")
-    exercise()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-explanation-disabled", action="store_true")
+    if parser.parse_args().expect_explanation_disabled:
+        check_explanation_disabled()
+    else:
+        exercise()

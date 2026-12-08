@@ -500,14 +500,16 @@ jobs:
         env:
           COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.receiving-proof.yaml
           ERP4US_PROCUREMENT_RECEIPT_TIMING_PROOF: '1'
+          ERP4US_PROCUREMENT_DELIVERY_EXPLANATION_PROOF: '1'
         run: |
-          python3 -m unittest discover -s tests/integration -p test_purchase_delivery_assessment.py -v
           trap 'docker compose down --volumes' EXIT
           docker compose up --no-build -d master-data manufacturing sales sales-relay inventory inventory-worker inventory-plan-relay procurement procurement-worker
           docker compose run --rm -T manufacturing-seed
           docker compose run --rm -T master-data-seed
           docker compose run --rm -T inventory-seed
           python3 tests/integration/purchase_receipt_timing.py
+          ERP4US_PROCUREMENT_DELIVERY_EXPLANATION_PROOF=0 docker compose up --no-deps --no-build -d procurement
+          python3 tests/integration/purchase_receipt_timing.py --expect-explanation-disabled
       - name: Select qualified identity image or changed-source build
         id: identity
         run: python3 scripts/quality/identity-image-pin.py >> "$GITHUB_OUTPUT"

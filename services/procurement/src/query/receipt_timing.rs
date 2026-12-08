@@ -11,6 +11,8 @@ use std::{collections::HashSet, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
+pub(super) mod assessment;
+
 const PREVIEW_OWNER: (&str, u16) = ("inventory", 8093);
 const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_RECEIPTS: usize = 50;
@@ -293,6 +295,51 @@ mod tests {
             serde_json::to_value(validate(fixture.clone()).unwrap()).unwrap(),
             fixture
         );
+        let explain = |timing: Option<&Timing>, promise| {
+            serde_json::to_value(assessment::Assessment::observe(
+                timing,
+                &line.ordered_pieces,
+                promise,
+                "Europe/Berlin".into(),
+                &assessment::business_zone("Europe/Berlin").unwrap(),
+            ))
+            .unwrap()
+        };
+        let complete = explain(validate(fixture.clone()).as_ref(), Some("2026-03-20"));
+        assert_eq!(complete["posted_fulfillment_ratio"]["numerator_ea"], 10);
+        assert_eq!(complete["on_time_observed_ratio"]["numerator_ea"], 6);
+        assert_eq!(
+            complete["on_time_observed_ratio"]["denominator_ea"],
+            line.ordered_pieces.parse::<u32>().unwrap()
+        );
+        assert_eq!(complete["late_observed_ea"], 4);
+        assert_eq!(complete["timing_evidence"], "complete");
+
+        // A synthetic observation at the business boundary isolates the exclusive comparison.
+        let mut partial: Timing = serde_json::from_value(fixture.clone()).unwrap();
+        partial.receipts.remove(0);
+        partial.checkpoint.accepted_pieces = "6".into();
+        partial.checkpoint.through_receipt_sequence = 1;
+        partial.checkpoint.observed_at = "2026-03-20T22:59:59.999Z".into();
+        partial.receipts[0].sequence = 1;
+        partial.receipts[0].posted_at = partial.checkpoint.observed_at.clone();
+        let before = explain(Some(&partial), Some("2026-03-20"));
+        assert_eq!(before["posting_fulfillment"], "partial");
+        assert_eq!(before["promise_window"], "not_yet_due");
+        assert_eq!(before["on_time_observed_ratio"]["numerator_ea"], 6);
+        let cutoff = "2026-03-20T23:00:00Z";
+        partial.checkpoint.observed_at = cutoff.into();
+        partial.receipts[0].posted_at = cutoff.into();
+        partial.receipts[0].effective_accepted_at = Some(cutoff.into());
+        let at = explain(Some(&partial), Some("2026-03-20"));
+        assert_eq!(at["posting_fulfillment"], "partial");
+        assert_eq!(at["promise_window"], "deadline_passed");
+        assert_eq!(at["on_time_observed_ratio"]["numerator_ea"], 0);
+        assert_eq!(at["late_observed_ea"], 6);
+        let unrecorded = explain(Some(&partial), None);
+        assert_eq!(unrecorded["timing_evidence"], "original_promise_unrecorded");
+        assert_eq!(unrecorded["posting_fulfillment"], "partial");
+        assert!(unrecorded["on_time_observed_ratio"].is_null());
         for field in [
             "tenant_id",
             "organization_id",
@@ -338,7 +385,11 @@ mod tests {
         ] {
             let mut invalid = fixture.clone();
             *invalid.pointer_mut(pointer).unwrap() = value;
-            assert!(validate(invalid).is_none(), "{pointer}");
+            let rejected = validate(invalid);
+            assert!(rejected.is_none(), "{pointer}");
+            let result = explain(rejected.as_ref(), Some("2026-03-20"));
+            assert_eq!(result["timing_evidence"], "receipt_source_unavailable");
+            assert!(result["posted_fulfillment_ratio"].is_null());
         }
         let mut excess = fixture.clone();
         excess["checkpoint"]["accepted_pieces"] = json!("13");
@@ -357,6 +408,14 @@ mod tests {
             serde_json::to_value(validate(legacy.clone()).unwrap()).unwrap(),
             legacy
         );
+        let unknown_acceptance = explain(validate(legacy.clone()).as_ref(), Some("2026-03-20"));
+        assert_eq!(unknown_acceptance["timing_evidence"], "incomplete");
+        assert_eq!(
+            unknown_acceptance["posted_fulfillment_ratio"]["numerator_ea"],
+            10
+        );
+        assert!(unknown_acceptance["on_time_observed_ratio"].is_null());
+        assert!(unknown_acceptance["late_observed_ea"].is_null());
         legacy["receipts"][0]
             .as_object_mut()
             .unwrap()

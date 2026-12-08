@@ -49,6 +49,12 @@ pub(super) struct CommitmentEvidence {
     command_id: Uuid,
 }
 
+impl CommitmentEvidence {
+    pub(super) fn confirmed_delivery_date(&self) -> &str {
+        &self.confirmed_delivery_date
+    }
+}
+
 impl Record {
     fn check(&self) -> Result<(), IssueFailure> {
         if self.schema_version != 1 {
