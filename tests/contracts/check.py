@@ -883,7 +883,8 @@ procurement_v2 = yaml.safe_load(procurement_v2_path.read_text())
 v2_registry = registry.with_resources(
     (path.as_uri(), DRAFT202012.create_resource(api))
     for path, api in ((procurement_v2_path, procurement_v2),
-                      (ROOT / "openapi/procurement-v1.yaml", procurement_api))
+                      (ROOT / "openapi/procurement-v1.yaml", procurement_api),
+                      (ROOT / "openapi/inventory-v1.yaml", inventory_api))
 )
 v2_preview_path = "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview"
 v2_read_path = (
@@ -892,11 +893,15 @@ v2_read_path = (
 )
 v2_terms_path = "/v2/procurement/proposals/by-plan/{plan_id}/terms"
 v2_reliability_path = v2_read_path.removesuffix("/supplier-confirmation") + "/delivery-reliability"
-assert set(procurement_v2["paths"]) == {v2_preview_path, v2_read_path, v2_terms_path, v2_reliability_path}
+v2_timing_path = v2_reliability_path + "/receipt-timing"
+assert set(procurement_v2["paths"]) == {
+    v2_preview_path, v2_read_path, v2_terms_path, v2_reliability_path, v2_timing_path,
+}
 for path, method, operation in (
     (v2_preview_path, "post", "previewSupplierConfirmationV2"),
     (v2_read_path, "get", "getSupplierConfirmationV2"),
     (v2_reliability_path, "get", "getPurchaseLineDeliveryReliabilityV2"),
+    (v2_timing_path, "get", "getPurchaseLineDeliveryReliabilityReceiptTimingV2"),
 ):
     endpoint = procurement_v2["paths"][path]
     assert set(endpoint) == {"parameters", method}
@@ -954,6 +959,33 @@ for invalid in (
     *({"status": status} for status in ("on_time", "not_yet_due", "overdue_open")),
 ):
     assert not reliability_v2.is_valid({**unknown_reliability, **invalid})
+
+timing_v2 = procurement_v2_validator(v2_timing_path, "get")
+unavailable = {"commitment_evidence": unknown_reliability, "receipt_timing": None}
+timing_v2.validate(unavailable)
+assert not reliability_v2.is_valid(unavailable)
+assert not timing_v2.is_valid(unknown_reliability)
+late_posting = "2027-03-22T16:30:00Z"
+timing = {
+    "checkpoint": {
+        **{field: str(uuid4()) for field in ("tenant_id", "organization_id", "order_id", "line_id")},
+        "plan_id": unknown_reliability["plan_id"], "completeness": "complete",
+        **{key: confirmation_line[key] for key in ("purchase_order_id", "purchase_line_id", "sku", "revision", "unit")},
+        "accepted_pieces": "10", "through_receipt_sequence": 2, "observed_at": "2027-03-22T16:40:00Z",
+    },
+    "source": "inventory_confirmed_purchase_receipts", "corrections": "unsupported",
+    "record_completeness": "complete", "effective_time_completeness": "complete",
+    "receipts": [
+        {"receipt_id": str(uuid4()), "sequence": sequence, "pieces": amount, "posted_at": late_posting,
+         "effective_accepted_at": effective, "effective_time_source": "receiver_attested"}
+        for sequence, amount, effective in ((1, "6", "2027-03-19T13:00:00Z"), (2, "4", "2027-03-22T09:00:00Z"))
+    ],
+}
+timing_v2.validate({**unavailable, "receipt_timing": timing})
+assert not timing_v2.is_valid({**unavailable, "receipt_timing": {
+    **timing, "record_completeness": "limit_exceeded", "effective_time_completeness": "unavailable", "receipts": [],
+}})
+assert not timing_v2.is_valid({**unavailable, "on_time_pieces": "6"})
 
 review_v2 = procurement_v2_validator(v2_preview_path, "post")
 review_v2.validate({"review": confirmed, "current_confirmation": known})

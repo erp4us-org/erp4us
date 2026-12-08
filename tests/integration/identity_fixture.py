@@ -203,6 +203,23 @@ def initialize():
                                               grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "register"),
                                               grant(OTHER_TENANT, ORGANIZATION, "register")]},
     }}
+    if os.getenv("ERP4US_TEST_RECEIPT_TIMING") == "1":
+        inventory_read = "inventory.purchase-receipt.read"
+        source_read = "procurement.purchase-order.receipt-source.read"
+        for subject, actor, permissions in (
+            ("synthetic-receipt-timing-reader", "43e9cb08-d258-419d-8a50-fb286df6c789",
+             [PURCHASE_READ, inventory_read, source_read]),
+            ("synthetic-receipt-timing-no-source", "80e2e43a-7056-4778-9d76-5c0eda5331ab",
+             [PURCHASE_READ, inventory_read]),
+            ("synthetic-receipt-timing-receiver", "348fc61f-a726-44a7-bcc7-54bd222ab97c",
+             [inventory_read, source_read, "inventory.purchase-receipt.post"]),
+        ):
+            policy["principals"][subject] = {
+                "actor_id": actor, "grants": [{
+                    "tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": permissions,
+                }],
+            }
+
     for filename, contents in (("issuer-jwks.json", jwks), ("identity-policy.json", policy)):
         path = DIRECTORY / filename
         path.write_text(json.dumps(contents, indent=2) + "\n")

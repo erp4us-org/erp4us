@@ -1,4 +1,6 @@
-use super::{Api, LOOKUP_TIMEOUT, SAVE_TIMEOUT, authorize, bounded, purchase_identity};
+use super::{
+    Api, LOOKUP_TIMEOUT, SAVE_TIMEOUT, authorize, bounded, purchase_identity, receipt_timing,
+};
 use crate::{
     Scope,
     budget_policy::JsonObject,
@@ -15,11 +17,12 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Path, RawQuery, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
+use std::sync::Arc;
+use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
 const BODY_LIMIT: usize = 8 * 1024;
@@ -47,6 +50,18 @@ pub(super) fn routes() -> Router<Api> {
             "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability",
             get(delivery_reliability),
         )
+}
+
+pub(super) fn receipt_timing_routes(enabled: bool) -> Router<Api> {
+    let router = Router::new();
+    if !enabled {
+        return router;
+    }
+    let slots = Arc::new(Semaphore::new(super::MAX_OPERATIONS));
+    router.route(
+        "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability/receipt-timing",
+        get(move |state, headers, path, query| reliability_with_timing(state, headers, path, query, slots)),
+    )
 }
 
 #[derive(Deserialize)]
@@ -185,42 +200,99 @@ async fn delivery_reliability(
         &api.operations.clone(),
         Instant::now() + LOOKUP_TIMEOUT,
         async move {
-            let issued = api
-                .terms
-                .purchases()
-                .issued_record(scope, target.plan_id)
-                .await?;
-            let batch = issued.batch();
-            let line = batch
-                .issued_line(target.purchase_order_id, target.purchase_line_id)?
-                .ok_or(StatusCode::NOT_FOUND)?;
-            let requested_delivery = issued.requested_delivery(scope, target)?;
-            let (original_confirmation, latest_confirmation) = match api
-                .terms
-                .confirmations()
-                .original_and_latest(scope, target, &line, batch.issued_at())
-                .await?
-            {
-                Some((original, latest)) => (Some(original), Some(latest)),
-                None => (None, None),
-            };
-            Ok(Json(DeliveryReliability {
-                plan_id: target.plan_id,
-                batch_id: batch.batch_id(),
-                line,
-                requested_delivery,
-                original_confirmation,
-                latest_confirmation,
-                assessment_version: 1,
-                status: "unknown",
-                unavailable_sources: [
-                    "accepted_receipt_timeline_at_cutoff",
-                    "business_date_cutoff",
-                ],
-            }))
+            let (evidence, _) = reliability_evidence(&api, scope, target).await?;
+            Ok(Json(evidence))
         },
     )
     .await
+}
+
+#[derive(Serialize)]
+struct ReliabilityWithTiming {
+    commitment_evidence: DeliveryReliability,
+    receipt_timing: Option<receipt_timing::Timing>,
+}
+
+async fn reliability_with_timing(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(path): Path<LinePath>,
+    RawQuery(query): RawQuery,
+    slots: Arc<Semaphore>,
+) -> Result<Json<ReliabilityWithTiming>, StatusCode> {
+    let scope = purchase_identity(&api.auth, &headers, false)?.into();
+    let target = path.target()?;
+    if query.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let deadline = Instant::now() + LOOKUP_TIMEOUT;
+    let (commitment_evidence, issued) = bounded(&api.operations.clone(), deadline, async move {
+        reliability_evidence(&api, scope, target).await
+    })
+    .await?;
+    // Inventory re-enters Procurement to authorize the source. Do not retain a
+    // local database operation slot while waiting on that owner round trip.
+    let receipt_timing = match slots.try_acquire() {
+        Ok(_permit) => {
+            receipt_timing::read(
+                bearer,
+                scope,
+                issued.batch(),
+                &commitment_evidence.line,
+                deadline,
+            )
+            .await
+        }
+        Err(_) => None,
+    };
+    Ok(Json(ReliabilityWithTiming {
+        commitment_evidence,
+        receipt_timing,
+    }))
+}
+
+async fn reliability_evidence(
+    api: &Api,
+    scope: Scope,
+    target: Target,
+) -> Result<(DeliveryReliability, purchase_store::Record), StatusCode> {
+    let issued = api
+        .terms
+        .purchases()
+        .issued_record(scope, target.plan_id)
+        .await?;
+    let batch = issued.batch();
+    let line = batch
+        .issued_line(target.purchase_order_id, target.purchase_line_id)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let requested_delivery = issued.requested_delivery(scope, target)?;
+    let (original_confirmation, latest_confirmation) = match api
+        .terms
+        .confirmations()
+        .original_and_latest(scope, target, &line, batch.issued_at())
+        .await?
+    {
+        Some((original, latest)) => (Some(original), Some(latest)),
+        None => (None, None),
+    };
+    let evidence = DeliveryReliability {
+        plan_id: target.plan_id,
+        batch_id: batch.batch_id(),
+        line,
+        requested_delivery,
+        original_confirmation,
+        latest_confirmation,
+        assessment_version: 1,
+        status: "unknown",
+        unavailable_sources: [
+            "accepted_receipt_timeline_at_cutoff",
+            "business_date_cutoff",
+        ],
+    };
+    Ok((evidence, issued))
 }
 
 async fn apply(

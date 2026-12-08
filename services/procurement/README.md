@@ -103,9 +103,45 @@ those dates and quantities were authoritative. A snapshot of 10 EA cannot
 distinguish that case from 10 EA accepted Friday. Before the deadline a line
 could be not yet due; after it, overdue-open requires complete evidence at
 the cutoff and an authoritative open lifecycle state (see [#257](https://github.com/erp4us-org/erp4us/issues/257)).
-This read keeps all these cases unknown and rejects a caller-supplied cutoff.
-It reads only Procurement, adds no grants and requires no data migration;
-rolling it back only removes the route.
+The v2.1 read keeps all these cases unknown, rejects a caller-supplied cutoff
+and reads only Procurement.
+
+#### Observe reconciled Inventory timing (v2.2 opt-in)
+
+Set `ERP4US_PROCUREMENT_RECEIPT_TIMING_PROOF=1` on the Procurement API in the
+isolated Preview to enable `GET …/delivery-reliability/receipt-timing`. It
+returns the unchanged v2.1 result as `commitment_evidence`, plus `receipt_timing`
+only when Procurement verifies the Inventory owner response. The buyer needs
+`procurement.purchase-order.read`; to see receipt evidence the same caller and
+scope also need `inventory.purchase-receipt.read` and
+`procurement.purchase-order.receipt-source.read`, with the existing separation
+of duties enforced when Inventory rechecks Procurement issuance. No grants are
+added to the Preview roles. Inventory must run its opt-in receiving proof at
+the fixed internal `inventory:8093` peer; credentials and scope are forwarded
+only to that peer. The endpoint accepts no query parameters.
+
+The observation must fall between the start and end of the bounded owner read
+(synchronized owner clocks required). Procurement verifies exact tenant and
+organization, Sales and purchase references, plan, SKU, revision, unit,
+complete posting history, unique receipt IDs, contiguous posting sequence and
+whole-EA quantities summing to the checkpoint without exceeding issuance.
+The owner source, correction support and completeness flags must agree with
+the facts. `receipt_timing: null` means that no validated snapshot is
+available, including for denied, stale, inconsistent, missing or over-limit
+evidence. The full result contains at most 50 lots. A legacy lot keeps its
+verified posting evidence with `effective_accepted_at: null`. An attested
+empty posting history does not prove that no goods were physically accepted.
+Each lot is attributable to its Inventory receipt ID and attestation source;
+the Inventory timing contract does not expose the receiving actor's identity.
+
+For 10 EA first promised Friday, the snapshot can show 6 EA physically
+accepted Friday and 4 EA Monday, even when both were posted after Monday or
+posted in the opposite order. The latest confirmation remains separate. The
+owner's `observed_at` and sequence describe the posting snapshot, not
+historical coverage. The historical assessment remains `unknown`; see the
+[proposed cutoff and completeness policy](../../docs/rfc/procurement-delivery-cutoff.md).
+Disable the flag to remove the joined route. No data migration is needed
+and existing v2.1 consumers can continue to use their current route.
 
 ## Save and reopen a manual purchase draft
 
