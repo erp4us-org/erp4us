@@ -4,6 +4,8 @@
 
 ## Local checks
 
+Use these groups for focused local verification according to the [development PR workflow](agent-workflow.md#development-prs). Open the draft before costly integration and use the existing hosted suites where they cover the change. The group table maps coverage; it does not require running every group locally.
+
 Use Git, Python 3.12 (CI; 3.11+ for built-in TOML), Bash/POSIX shell tooling, the [pinned Rust toolchain](../../rust-toolchain.toml) with rustfmt and Clippy, and Node from [`ui/.nvmrc`](../../ui/.nvmrc) with npm. Install pinned Python packages in an isolated environment and UI packages from the lockfile:
 
 ```sh
@@ -80,7 +82,7 @@ Use the [native setup above](#local-checks) on a disposable runner when Docker, 
 
 ## Mandatory runtime and supply-chain checks
 
-The wrapper is a static and workspace-unit entry point, not a substitute for real dependency tests or advisories. CI MUST retain the existing real MongoDB replica-set fixtures, NATS integration, Compose restart/outbox/restore and scope tests, npm audit, Playwright and axe, Rust advisories and cargo-deny, service image scan and independent infrastructure image scans. The Manufacturing Preview's separate identity advisory gate and explicit proof feature combinations are not modified by this foundation. For local equivalents see the [application quickstart](../../README.md) and [CI runbook](../development/ci.md). Use an isolated Compose project and unused loopback ports for integration work.
+The wrapper is a static and workspace-unit entry point, not a substitute for real dependency tests or advisories. CI MUST retain the existing real MongoDB replica-set fixtures, NATS integration, Compose restart/outbox/restore and scope tests, npm audit, Playwright and axe, Rust advisories and cargo-deny, service image scan and independent infrastructure image scans. The [CI runbook](../development/ci.md) describes which events and changes select these suites. The Manufacturing Preview's separate identity advisory gate and explicit proof feature combinations remain in effect. For local equivalents see the [application quickstart](../../README.md) and the CI runbook. Use an isolated Compose project and unused loopback ports for integration work.
 
 On schedule and manual dispatch, CI additionally runs `cargo-llvm-cov` 0.9.2 with the toolchain's `llvm-tools-preview`:
 
