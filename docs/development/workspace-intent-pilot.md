@@ -16,7 +16,9 @@ Without `ERP4US_WORKSPACE_INTENT_CONFIG` the router is absent. Set that variable
 to the path of a read-only operator JSON file to mount the pilot. The two
 required owner targets are literal, nonzero loopback sockets for the existing
 Master Data and Inventory APIs in the Registry network namespace. The original
-bearer is sent only to these operator-trusted owners. Do not mount this route
+bearer is sent only to operator-trusted owners. The optional `procurement`
+literal loopback socket enables the supplier quote review capability below.
+Do not mount this route
 behind an untrusted proxy or expose owner or model sockets.
 
 Minimal configuration (synthetic addresses):
@@ -244,19 +246,58 @@ remains 422). The model deadline is 2 seconds and the owner read deadline is
 6 seconds. Dropped requests release local model and owner work; cancellation
 does not launch a fallback read or prove upstream work stopped.
 
-### Supplier quote review and save (#365)
+### Supplier quote review handoff (#368)
 
-The pilot cannot dispatch the Procurement quote preview. Its owner client
-issues GETs only, its targets are Master Data and Inventory, and model
-proposals are limited to Article SKU and stock threshold. Procurement's
-deterministic preview is a POST with structured quote terms. There is also no
-gateway command or approval record binding a confirmed actor and scope to the
-exact terms, draft ID and reviewed pack-rule ID/revision. A model classification
-or a successful owner preview is not confirmation.
+A buyer can submit `Review supplier quote: 2 cases of 12, EUR .45 per 100`
+with `allow_model: true`. This bounded pilot accepts explicit English `Review
+supplier quote:` or German `Lieferantenangebot prüfen:` entry phrases, followed
+by at most one quantity clause and one price clause, comma-separated. Use
+`case`/`cases` (the pilot spelling for `CASE`), `piece`/`pieces` (`EA`), or an
+explicit uppercase unit code, and `of` for a reported pack size. Prices use an
+explicit supported currency, decimal point and `per` basis. A bare `per 100`
+leaves the price basis unit unknown; `per 100 pieces` supplies it. Other or
+competing interpretations require clarification (`quote_terms`). Decimal values
+are strings. The reported pack size is quote evidence, never a conversion rule.
 
-Use the [direct owner review and save flow](identity.md#synthetic-supplier-quote-proof)
-for the synthetic buyer. [UI #128](https://github.com/erp4us-org/erp4us-ui/issues/128)
-tracks the owner-backed form and explicit confirmation.
+The optional `quote_selection` object carries human-selected `article_id` and
+`supplier_id` (canonical non-nil UUIDs) and an explicitly entered
+`quote_reference` (nonblank, up to 240 characters, no controls). Each field
+is optional; the object is valid only for a quote review. The model receives
+the question only, returns bounded commercial fields, and cannot choose IDs,
+scope, URLs, policy or a rule. The gateway checks the proposal against the
+literal terms. Registry requires the existing Procurement draft-write, Master
+Data article-pack-rule-read and partner-read grants in the verified scope
+before calling the model. There is no new grant.
+
+`kind: "supplier_quote_review"` has `source: "model"`, `terms` (the shape of
+[Procurement `SupplierQuoteTerms`](../../contracts/openapi/procurement-v1.yaml),
+with nullable fields), `reported_pack_size` (decimal string or null),
+`missing` (field names) and `preview` (owner evidence or null). `missing` can
+name `article_id`, `supplier_id`, `quote_reference`, `quantity`, `price_amount`,
+`currency`, `price_basis_value` and `price_basis_unit`. `quantity` is null
+unless both quantity fields are available; `unit_price.per` carries nullable
+`value` and `unit` independently. No owner call is made with missing terms.
+Model-disabled and model failure results stay in the existing clarification
+flow. The classic quote form continues to call Procurement directly.
+
+With complete terms Registry sends only the terms to
+`POST /v1/procurement/supplier-quote-draft-preview/policy-versioned`, forwarding
+the verified selectors and original bearer. Procurement resolves the selected
+Article's current scoped pack rule and the selected supplier, validates the
+units and calculates using its current policy. Registry returns the unbound
+revision 2 calculation as `preview`. No scoped match returns 404, invalid
+terms 422, and a mismatch between the reported pack size and the owner's rule
+returns 409. This is a read-only observation and can be evaluated again.
+
+Transfer the terms to the [existing explicit review and save
+flow](supplier-quote-policies.md#review-save-and-retry), allocating the draft
+ID in the UI. The UI must request the draft-specific preview, show the current
+owner calculation (including any changed rule or policy), and wait for buyer
+confirmation. The owner rejects stale bound reviews and replays unchanged
+authorized saves using the same draft ID, terms and token. Registry never
+requests a bound token, returns a save command, or dispatches a save or purchase.
+Removing `procurement` disables the quote capability. No migration or
+deployment default changes.
 
 `GET /v1/admin/workspace-model-health` requires `platform.health.read`.
 It reports `embedding: "disabled"` and the fast route's configuration state (`disabled`, `unrouted`,
