@@ -446,7 +446,7 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           sh scripts/init-dev.sh
-          python3 tests/integration/identity_fixture.py
+          ERP4US_TEST_RECEIPT_TIMING=1 python3 tests/integration/identity_fixture.py
           while IFS='=' read -r _name value; do
             printf '::add-mask::%s\n' "$value"
           done < .env
@@ -494,6 +494,17 @@ jobs:
             type=gha,scope=inventory-receiving-proof-${{ env.CACHE_NAMESPACE }}
             type=gha,scope=inventory-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && format('type=gha,mode=max,ignore-error=true,scope=inventory-receiving-proof-{0}', env.CACHE_NAMESPACE) || '' }}
+      - name: Reconcile scoped receipt timing across the live Procurement and Inventory owners
+        env:
+          COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.receiving-proof.yaml
+          ERP4US_PROCUREMENT_RECEIPT_TIMING_PROOF: '1'
+        run: |
+          trap 'docker compose down --volumes' EXIT
+          docker compose up --no-build -d master-data manufacturing sales sales-relay inventory inventory-worker inventory-plan-relay procurement procurement-worker
+          docker compose run --rm -T manufacturing-seed
+          docker compose run --rm -T master-data-seed
+          docker compose run --rm -T inventory-seed
+          python3 tests/integration/purchase_receipt_timing.py
       - name: Select qualified identity image or changed-source build
         id: identity
         run: python3 scripts/quality/identity-image-pin.py >> "$GITHUB_OUTPUT"

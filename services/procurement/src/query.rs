@@ -34,6 +34,7 @@ mod line_lifecycle_http;
 mod line_lifecycle_store;
 mod manual_draft_http;
 mod manual_preview_http;
+mod receipt_timing;
 mod supplier_confirmation_http;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -541,6 +542,16 @@ pub(super) async fn serve() -> io::Result<()> {
     let lifecycle_enabled = line_lifecycle_http::enabled(
         env::var("ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref(),
     )?;
+    let receipt_timing_enabled =
+        match env::var("ERP4US_PROCUREMENT_RECEIPT_TIMING_PROOF").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            _ => {
+                return Err(io::Error::other(
+                    "Invalid Procurement receipt timing proof setting",
+                ));
+            }
+        };
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
@@ -584,6 +595,9 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(manual_draft_http::routes())
             .merge(manual_preview_http::routes())
             .merge(supplier_confirmation_http::routes())
+            .merge(supplier_confirmation_http::receipt_timing_routes(
+                receipt_timing_enabled,
+            ))
             .merge(expected_supply_http::routes())
             .merge(lifecycle)
             .route(

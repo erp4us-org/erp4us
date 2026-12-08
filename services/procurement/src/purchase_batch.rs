@@ -245,9 +245,9 @@ pub(super) struct ConfirmationLine {
     pub(super) purchase_order_id: Uuid,
     pub(super) purchase_line_id: Uuid,
     pub(super) supplier: Supplier,
-    sku: String,
-    revision: Option<String>,
-    unit: &'static str,
+    pub(super) sku: String,
+    pub(super) revision: Option<String>,
+    pub(super) unit: &'static str,
     pub(super) ordered_pieces: String,
 }
 

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement review API
-  version: 2.1.0
+  version: 2.2.0
 security:
   - AccessToken: []
 paths:
@@ -132,10 +132,61 @@ paths:
         '403': { description: Missing scoped purchase order read grant }
         '404': { description: No matching issued line in the verified scope }
         '503': { description: Operation capacity exhausted or stored evidence invalid or unavailable }
+  /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability/receipt-timing:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getPurchaseLineDeliveryReliabilityReceiptTimingV2
+      x-contract-status: proposed
+      description: >
+        Opt-in read of verified commitments and Inventory posting evidence for one exact
+        issued line. Requires scoped procurement.purchase-order.read. Receipt evidence
+        additionally requires inventory.purchase-receipt.read and
+        procurement.purchase-order.receipt-source.read for the same caller and scope,
+        including existing issuance separation rules. The Inventory observation must
+        fall within this owner HTTP round trip. No query parameters or historical
+        cutoff. No on-time, in-full, due/open or historical completeness assertion.
+      responses:
+        '200':
+          description: The v2.1 commitment evidence plus a validated Inventory timing snapshot or null
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseLineReliabilityWithReceiptTiming' }
+        '400': { description: 'Invalid scope selectors, path IDs or unexpected query parameters' }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: 'Proof disabled or no matching issued line in the verified scope' }
+        '503': { description: Operation capacity exhausted or Procurement evidence invalid or unavailable }
 components:
   securitySchemes:
     AccessToken: { $ref: './procurement-v1.yaml#/components/securitySchemes/AccessToken' }
   schemas:
+    PurchaseLineReliabilityWithReceiptTiming:
+      type: object
+      additionalProperties: false
+      required: [commitment_evidence, receipt_timing]
+      properties:
+        commitment_evidence: { $ref: '#/components/schemas/PurchaseLineDeliveryReliability' }
+        receipt_timing:
+          description: >
+            Reconciled Inventory posting snapshot for this exact scoped line, with the
+            owner observation time and posting sequence. Null if unavailable, unauthorized,
+            out of the round-trip window, incompatible, inconsistent or over 50 lots.
+            A complete posting snapshot can contain legacy lots whose physical acceptance
+            is unknown; their effective_accepted_at is null and never inferred from posted_at.
+            An empty list attests no recorded postings in this snapshot only.
+          oneOf:
+            - $ref: './inventory-v1.yaml#/components/schemas/PurchaseReceiptTiming'
+              properties:
+                record_completeness: { const: complete }
+                effective_time_completeness: { enum: [complete, incomplete, no_receipts] }
+            - type: 'null'
     PurchaseLineDeliveryReliability:
       type: object
       additionalProperties: false
