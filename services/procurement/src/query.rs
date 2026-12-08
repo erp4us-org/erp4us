@@ -36,6 +36,7 @@ mod manual_draft_http;
 mod manual_preview_http;
 mod receipt_timing;
 mod supplier_confirmation_http;
+mod supplier_quote_http;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -55,6 +56,7 @@ const READ_RECEIPT_SOURCE_PERMISSION: &str = "procurement.purchase-order.receipt
 struct Api {
     store: Store,
     manual_drafts: crate::manual_drafts::store::Store,
+    supplier_quotes: crate::supplier_quotes::store::Store,
     terms: terms_store::Store,
     approvals: approval_store::Store,
     budget_policy: Option<Arc<Policy>>,
@@ -572,6 +574,7 @@ pub(super) async fn serve() -> io::Result<()> {
     let terms = store.open_terms().await?;
     let approvals = store.open_approvals().await?;
     let manual_drafts = store.open_manual_drafts().await?;
+    let supplier_quotes = crate::supplier_quotes::store::Store::open(store.database()).await?;
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
     let ready_operations = operations.clone();
@@ -604,6 +607,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .route("/v1/procurement/proposals/by-plan/{plan_id}", get(lookup))
             .merge(manual_draft_http::routes())
             .merge(manual_preview_http::routes())
+            .merge(supplier_quote_http::routes())
             .merge(supplier_confirmation_http::routes())
             .merge(supplier_confirmation_http::observed_delivery_routes(
                 receipt_timing_enabled,
@@ -653,6 +657,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .with_state(Api {
                 store,
                 manual_drafts,
+                supplier_quotes,
                 terms,
                 approvals,
                 budget_policy,

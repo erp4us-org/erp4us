@@ -37,12 +37,7 @@ pub(crate) struct Unit {
 impl Unit {
     fn register(scope: Scope, command: RegisterUnit) -> Result<Self, &'static str> {
         let code = command.code;
-        if !(1..=16).contains(&code.len())
-            || !code.as_bytes()[0].is_ascii_uppercase()
-            || !code
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
-        {
+        if !valid_code(&code) {
             return Err(
                 "Unit code must start with an uppercase ASCII letter and contain 1-16 uppercase letters, digits or hyphens",
             );
@@ -69,6 +64,14 @@ impl Unit {
             code: self.code,
         }
     }
+}
+
+pub(crate) fn valid_code(code: &str) -> bool {
+    (1..=16).contains(&code.len())
+        && code.as_bytes()[0].is_ascii_uppercase()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[derive(Serialize)]

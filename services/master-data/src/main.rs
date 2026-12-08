@@ -1,3 +1,4 @@
+mod article_pack_rules;
 mod catalog_seed;
 mod domain;
 mod http;

@@ -205,7 +205,9 @@ def exercise(plan, expected):
         from procurement_terms import exercise as exercise_terms
         from procurement_manual_drafts import exercise as exercise_manual_drafts
         from procurement_manual_preview import exercise as exercise_manual_preview
+        from procurement_supplier_quotes import exercise as exercise_supplier_quotes
 
         exercise_manual_drafts(PROCUREMENT, manage)
         exercise_manual_preview(PROCUREMENT, manage)
+        exercise_supplier_quotes(PROCUREMENT, manage)
         exercise_terms(proposal)

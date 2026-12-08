@@ -1,12 +1,62 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.2.0
+  version: 0.3.0
 servers:
   - url: http://127.0.0.1:8080
 security:
   - AccessToken: []
 paths:
+  /v1/articles/{id}/purchase-pack-rule:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getArticlePurchasePackRule
+      description: Requires master-data.article-pack-rule.read. Returns the current fixed rule in the verified scope; an absent or foreign Article or rule returns 404.
+      responses:
+        '200':
+          description: Current non-cacheable rule snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticlePackRule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: reviseArticlePurchasePackRule
+      description: >
+        Requires master-data.article-pack-rule.write. Creates revision 1 with expected_revision 0,
+        or appends the next revision of the same rule ID against the expected current revision.
+        Both unit codes must be registered in the verified scope. The ratio states stock quantity
+        per one purchase unit. An identity rule requires ratio 1 and equal scales. No rounding
+        or inter-Article conversion is implied. Other Article operations ignore these rules.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReviseArticlePackRule' }
+      responses:
+        '201':
+          description: Created immutable rule revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticlePackRule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { description: The expected rule revision is stale. }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { description: 'Invalid fields, unknown unit in this scope or nonrepresentable ratio.' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/session:
     get:
       operationId: getVerifiedSession
@@ -592,6 +642,37 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
   schemas:
+    PackUnitCode: { type: string, pattern: '^[A-Z][A-Z0-9-]{0,15}(?![\s\S])' }
+    PackScale: { type: integer, minimum: 0, maximum: 6 }
+    PackRevision: { type: integer, minimum: 1, maximum: 2147483647 }
+    StockPerPurchase:
+      $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+      properties:
+        value: { pattern: '^[0-9]', not: { const: '0' } }
+        unit: { $ref: '#/components/schemas/PackUnitCode' }
+    ReviseArticlePackRule:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, purchase_unit, purchase_scale, stock_per_purchase, stock_scale]
+      properties:
+        expected_revision: { type: integer, minimum: 0, maximum: 2147483647 }
+        purchase_unit: { $ref: '#/components/schemas/PackUnitCode' }
+        purchase_scale: { $ref: '#/components/schemas/PackScale' }
+        stock_per_purchase: { $ref: '#/components/schemas/StockPerPurchase' }
+        stock_scale: { $ref: '#/components/schemas/PackScale' }
+    ArticlePackRule:
+      type: object
+      required: [rule_id, revision, article_id, tenant_id, organization_id, purchase_unit, purchase_scale, stock_per_purchase, stock_scale]
+      properties:
+        rule_id: { type: string, format: uuid }
+        revision: { $ref: '#/components/schemas/PackRevision' }
+        article_id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        purchase_unit: { $ref: '#/components/schemas/PackUnitCode' }
+        purchase_scale: { $ref: '#/components/schemas/PackScale' }
+        stock_per_purchase: { $ref: '#/components/schemas/StockPerPurchase' }
+        stock_scale: { $ref: '#/components/schemas/PackScale' }
     Problem:
       type: object
       required: [status, detail]

@@ -61,6 +61,9 @@ async fn mongo_serves_scoped_issuance_and_latest_delivery_without_an_open_balanc
         .merge(supplier_confirmation_http::routes())
         .with_state(Api {
             manual_drafts: store.open_manual_drafts().await.unwrap(),
+            supplier_quotes: crate::supplier_quotes::store::Store::open(store.database())
+                .await
+                .unwrap(),
             approvals: store.open_approvals().await.unwrap(),
             store,
             terms: terms.clone(),

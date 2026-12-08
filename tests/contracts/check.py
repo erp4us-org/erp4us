@@ -886,6 +886,33 @@ v2_registry = registry.with_resources(
                       (ROOT / "openapi/procurement-v1.yaml", procurement_api),
                       (ROOT / "openapi/inventory-v1.yaml", inventory_api))
 )
+
+# Resolve the additive owner operations and the pinned vocabulary locally.
+quote_fixture = load(ROOT / "examples/procurement/supplier-quote-draft-v1.json")
+master_data_api = yaml.safe_load(OPENAPI.read_text())
+quote_registry = v2_registry.with_resource(OPENAPI.as_uri(), DRAFT202012.create_resource(master_data_api))
+for api_path, component, fixture in (
+    (OPENAPI, "ReviseArticlePackRule", quote_fixture["revise_pack_rule"]),
+    (OPENAPI, "ArticlePackRule", quote_fixture["saved_draft"]["calculation"]["pack_rule"]),
+    (ROOT / "openapi/procurement-v1.yaml", "SaveSupplierQuoteDraft", quote_fixture["save_draft"]),
+    (ROOT / "openapi/procurement-v1.yaml", "SupplierQuoteDraft", quote_fixture["saved_draft"]),
+):
+    schema = Draft202012Validator(
+        {"$ref": f"{api_path.as_uri()}#/components/schemas/{component}"},
+        registry=quote_registry, format_checker=FormatChecker(),
+    )
+    schema.validate(fixture)
+quote_terms = Draft202012Validator(
+    {"$ref": f"{(ROOT / 'openapi/procurement-v1.yaml').as_uri()}#/components/schemas/SupplierQuoteTerms"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+terms = quote_fixture["save_draft"]["terms"]
+for invalid in (0, "0", "1.0", "1e2", "1000000000000000000", "0.0000001"):
+    assert not quote_terms.is_valid({**terms, "quantity": {"value": invalid, "unit": "CASE"}})
+    assert not quote_terms.is_valid({**terms, "unit_price": {
+        **terms["unit_price"], "per": {"value": invalid, "unit": "EA"},
+    }})
+
 v2_preview_path = "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview"
 v2_read_path = (
     "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/"

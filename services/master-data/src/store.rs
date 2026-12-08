@@ -34,6 +34,7 @@ impl Store {
     pub(crate) async fn open(uri: &str) -> mongodb::error::Result<Self> {
         let database = Client::with_uri_str(uri).await?.database("master_data");
         crate::partners::ensure_index(&database).await?;
+        crate::article_pack_rules::ensure_index(&database).await?;
         let articles = database.collection("articles");
         let outbox = database.collection("outbox");
         database
@@ -326,14 +327,14 @@ impl Store {
         selector
     }
 
-    fn scope_selector(scope: Scope) -> Document {
+    pub(crate) fn scope_selector(scope: Scope) -> Document {
         doc! {
             "tenant_id": scope.tenant.to_string(),
             "organization_id": scope.organization.to_string(),
         }
     }
 
-    fn classify_insert(error: Error) -> InsertError {
+    pub(crate) fn classify_insert(error: Error) -> InsertError {
         match error.kind.as_ref() {
             ErrorKind::Write(WriteFailure::WriteError(e)) if e.code == 11000 => {
                 InsertError::Conflict
