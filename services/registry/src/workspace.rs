@@ -2,6 +2,7 @@
 mod intent;
 mod model;
 mod owner;
+mod quote;
 
 use axum::{
     Json, Router,
@@ -12,7 +13,7 @@ use axum::{
 };
 use erp4us_identity::{Auth, Denial, Scope};
 use erp4us_model_adapter::v1::OpenAiProvider;
-use intent::{Catalog, Clarification, MAX_QUESTION_BYTES, Parse};
+use intent::{Catalog, Clarification, Intent, MAX_QUESTION_BYTES, Parse};
 use owner::{Missing, Observation, Owners};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -25,6 +26,7 @@ use uuid::Uuid;
 struct Config {
     master_data: SocketAddr,
     inventory: SocketAddr,
+    procurement: Option<SocketAddr>,
     model: Option<model::Config>,
 }
 
@@ -56,6 +58,7 @@ struct Goal {
     warehouse_id: Option<String>,
     #[serde(default)]
     allow_model: bool,
+    quote_selection: Option<quote::Selection>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -83,6 +86,11 @@ enum ResultBody {
     },
     Clarification {
         reason: Clarification,
+    },
+    SupplierQuoteReview {
+        source: Source,
+        #[serde(flatten)]
+        handoff: quote::Handoff,
     },
 }
 
@@ -127,24 +135,27 @@ struct Grants {
 }
 
 impl Grants {
-    fn resolve(auth: &Auth, headers: &HeaderMap) -> Result<Self, StatusCode> {
-        let mut catalog = Vec::with_capacity(2);
+    fn resolve(auth: &Auth, headers: &HeaderMap, quote_enabled: bool) -> Result<Self, StatusCode> {
+        let mut catalog = Vec::with_capacity(3);
         let mut scope = None;
-        // Missing permission for one operation need not prevent another authorized read.
-        for operation in [Catalog::Article, Catalog::Stock] {
-            match auth.authorize(headers, operation.permission()) {
-                Ok(verified) => {
-                    scope = Some(verified);
-                    catalog.push(operation);
-                }
-                Err(Denial::Forbidden) => {}
-                Err(denial) => return Err(super::denial_status(denial)),
+        // Missing a grant for one operation need not prevent another authorized observation.
+        'catalog: for operation in [Catalog::Article, Catalog::Stock, Catalog::Quote] {
+            if operation == Catalog::Quote && !quote_enabled {
+                continue;
             }
+            for permission in operation.permissions() {
+                match auth.authorize(headers, permission) {
+                    Ok(verified) => scope = Some(verified),
+                    Err(Denial::Forbidden) => continue 'catalog,
+                    Err(denial) => return Err(super::denial_status(denial)),
+                }
+            }
+            catalog.push(operation);
         }
-        Ok(Self {
-            scope: scope.ok_or(StatusCode::FORBIDDEN)?,
-            catalog,
-        })
+        let scope = scope
+            .filter(|_| !catalog.is_empty())
+            .ok_or(StatusCode::FORBIDDEN)?;
+        Ok(Self { scope, catalog })
     }
 }
 
@@ -156,7 +167,8 @@ async fn evaluate(
         .requests
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let grants = Grants::resolve(&workspace.auth, request.headers())?;
+    let quote_enabled = workspace.owners.quote_enabled();
+    let grants = Grants::resolve(&workspace.auth, request.headers(), quote_enabled)?;
     let mut bearer = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -172,10 +184,19 @@ async fn evaluate(
         return Err(StatusCode::BAD_REQUEST);
     }
     let warehouse = goal.warehouse()?;
-    let (intent, source) = match intent::parse(question) {
+    let parsed = intent::parse(question);
+    if let Some(selection) = &goal.quote_selection
+        && (!selection.valid() || quote::quote_text(question).is_none())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (intent, source) = match parsed {
         Parse::Read(intent) => (intent, Source::Deterministic),
         Parse::Clarify(reason) => return Ok(clarify(reason)),
         Parse::Paraphrase(candidate) => {
+            if candidate == Catalog::Quote && !quote_enabled {
+                return Ok(clarify(Clarification::QuoteUnavailable));
+            }
             if !grants.catalog.contains(&candidate) {
                 return Err(StatusCode::FORBIDDEN);
             }
@@ -193,6 +214,14 @@ async fn evaluate(
     };
     if !grants.catalog.contains(&intent.catalog()) {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if let Intent::Quote(commercial) = intent {
+        let mut handoff = quote::Handoff::new(commercial, goal.quote_selection.unwrap_or_default());
+        workspace
+            .owners
+            .preview_quote(&mut handoff, grants.scope, &bearer)
+            .await?;
+        return Ok(Json(ResultBody::SupplierQuoteReview { source, handoff }));
     }
     let Some(read) = workspace.owners.read(intent, warehouse) else {
         return Ok(clarify(Clarification::Warehouse));
@@ -259,7 +288,7 @@ pub(super) fn load(auth: Auth) -> io::Result<Router> {
 }
 
 fn router(auth: Auth, config: Config) -> io::Result<Router> {
-    let owners = Owners::new(config.master_data, config.inventory)
+    let owners = Owners::new(config.master_data, config.inventory, config.procurement)
         .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
     let model = config.model.map(model::Config::build);
     let state = Workspace {

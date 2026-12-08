@@ -1,3 +1,4 @@
+use super::quote::{self, Commercial, Quantity};
 use serde::Deserialize;
 
 pub(super) const MAX_QUESTION_BYTES: usize = 320;
@@ -7,19 +8,22 @@ pub(super) enum Intent {
     Sku(String),
     Name(String),
     Stock(u32),
+    Quote(Commercial),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Catalog {
     Article,
     Stock,
+    Quote,
 }
 
 impl Catalog {
-    pub(super) const fn permission(self) -> &'static str {
+    pub(super) const fn permissions(self) -> &'static [&'static str] {
         match self {
-            Self::Article => "master-data.article.read",
-            Self::Stock => "inventory.stock-threshold.read",
+            Self::Article => &["master-data.article.read"],
+            Self::Stock => &["inventory.stock-threshold.read"],
+            Self::Quote => quote::PERMISSIONS,
         }
     }
 
@@ -29,6 +33,7 @@ impl Catalog {
             Self::Stock => {
                 r#"Available stock strictly below whole pieces: {"intent":"stock_below","threshold":10}."#
             }
+            Self::Quote => quote::MODEL_INSTRUCTION,
         }
     }
 }
@@ -38,6 +43,7 @@ impl Intent {
         match self {
             Self::Sku(_) | Self::Name(_) => Catalog::Article,
             Self::Stock(_) => Catalog::Stock,
+            Self::Quote(_) => Catalog::Quote,
         }
     }
 }
@@ -55,6 +61,8 @@ pub(super) enum Clarification {
     ModelTimedOut,
     ModelBudget,
     ModelInvalid,
+    QuoteTerms,
+    QuoteUnavailable,
 }
 
 pub(super) enum Parse {
@@ -264,6 +272,12 @@ pub(super) fn parse(text: &str) -> Parse {
     if unsupported_action(&lower) {
         return Parse::Clarify(Clarification::Unsupported);
     }
+    if quote::quote_text(question).is_some() {
+        return match quote::grounded_question(question) {
+            Ok(_) => Parse::Paraphrase(Catalog::Quote),
+            Err(reason) => Parse::Clarify(reason),
+        };
+    }
     if words(&lower).any(|word| matches!(word, "and" | "or" | "und" | "oder")) {
         return Parse::Clarify(Clarification::Unsupported);
     }
@@ -312,8 +326,20 @@ pub(super) fn parse(text: &str) -> Parse {
 #[derive(Deserialize)]
 #[serde(tag = "intent", rename_all = "snake_case", deny_unknown_fields)]
 enum Proposal {
-    ArticleSku { sku: String },
-    StockBelow { threshold: u32 },
+    ArticleSku {
+        sku: String,
+    },
+    StockBelow {
+        threshold: u32,
+    },
+    SupplierQuote {
+        quantity: Option<Quantity>,
+        reported_pack_size: Option<String>,
+        price_amount: Option<String>,
+        currency: Option<String>,
+        price_basis_value: Option<String>,
+        price_basis_unit: Option<String>,
+    },
     Unsupported,
     Reorder,
 }
@@ -352,6 +378,25 @@ pub(super) fn validate_proposal(text: &str, question: &str) -> Result<Intent, Cl
             Ok(Intent::Stock(actual))
         }
         Proposal::ArticleSku { .. } | Proposal::StockBelow { .. } => Err(ModelInvalid),
+        Proposal::SupplierQuote {
+            quantity,
+            reported_pack_size,
+            price_amount,
+            currency,
+            price_basis_value,
+            price_basis_unit,
+        } => quote::validate(
+            Commercial {
+                quantity,
+                reported_pack_size,
+                price_amount,
+                currency,
+                price_basis_value,
+                price_basis_unit,
+            },
+            question,
+        )
+        .map(Intent::Quote),
         Proposal::Unsupported => Err(Clarification::Unsupported),
         Proposal::Reorder => Err(Clarification::Reorder),
     }

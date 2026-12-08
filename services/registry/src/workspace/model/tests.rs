@@ -39,6 +39,44 @@ const QUESTION: &str = "Could you pull up SKU A-123 for me?";
 const VALID: &str = r#"{"intent":"article_sku","sku":"A-123"}"#;
 const ARTICLE: Catalog = Catalog::Article;
 
+#[tokio::test]
+async fn provider_neutral_supplier_quote_fixture_cannot_resolve_or_authorize_terms() {
+    const QUESTION: &str = "Review supplier quote: 2 cases of 12, EUR .45 per 100";
+    const PROPOSAL: &str = r#"{"intent":"supplier_quote","quantity":{"value":"2","unit":"CASE"},"reported_pack_size":"12","price_amount":"0.45","currency":"EUR","price_basis_value":"100","price_basis_unit":null}"#;
+    for (response, expected) in [
+        (PROPOSAL, Ok(())),
+        (r#"{"intent":"reorder"}"#, Err(Clarification::Reorder)),
+        (
+            r#"{"intent":"supplier_quote","supplier_id":"72b1be8d-8070-4b28-a03e-b4067a76c063"}"#,
+            Err(Clarification::ModelInvalid),
+        ),
+        (
+            r#"{"intent":"supplier_quote","price_basis_unit":"EA"}"#,
+            Err(Clarification::ModelInvalid),
+        ),
+        (
+            r#"{"intent":"supplier_quote","quantity":{"value":"2","unit":"CASE","rule_revision":1}}"#,
+            Err(Clarification::ModelInvalid),
+        ),
+    ] {
+        let (allowed, scope) = fixture();
+        let router = Router::new(allowed, Some(fake(Ok(response), Duration::ZERO)), 1);
+        assert_eq!(
+            router
+                .classify(scope, QUESTION, Catalog::Quote)
+                .await
+                .map(|intent| {
+                    let Intent::Quote(commercial) = intent else {
+                        panic!("wrong proposal type");
+                    };
+                    assert_eq!(commercial.price_basis_unit, None);
+                    assert_eq!(commercial.reported_pack_size.as_deref(), Some("12"));
+                }),
+            expected,
+        );
+    }
+}
+
 fn fixture() -> (AllowedScope, Scope) {
     let scope = Scope {
         actor: Uuid::from_u128(1),

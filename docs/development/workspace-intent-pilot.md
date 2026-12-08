@@ -254,8 +254,9 @@ supplier quote:` or German `Lieferantenangebot prüfen:` entry phrases, followed
 by at most one quantity clause and one price clause, comma-separated. Use
 `case`/`cases` (the pilot spelling for `CASE`), `piece`/`pieces` (`EA`), or an
 explicit uppercase unit code, and `of` for a reported pack size. Prices use an
-explicit supported currency, decimal point and `per` basis. A bare `per 100`
-leaves the price basis unit unknown; `per 100 pieces` supplies it. Other or
+explicit supported currency and decimal point. An omitted `per` leaves both
+basis fields unknown; a bare `per 100` leaves the unit unknown, and `per 100
+pieces` supplies it. Other or
 competing interpretations require clarification (`quote_terms`). Decimal values
 are strings. The reported pack size is quote evidence, never a conversion rule.
 
