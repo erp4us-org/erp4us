@@ -2,6 +2,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from functools import partial
 import json
 import os
 import subprocess
@@ -209,5 +210,10 @@ def exercise(plan, expected):
 
         exercise_manual_drafts(PROCUREMENT, manage)
         exercise_manual_preview(PROCUREMENT, manage)
-        exercise_supplier_quotes(PROCUREMENT, manage)
+        quote_compose = manage
+        if os.getenv("ERP4US_BUDGET_APPROVAL_E2E") == "1":
+            # The quote proof recreates Procurement; preserve the active policy
+            # for the approval and issuance checks that follow.
+            quote_compose = partial(manage, "-f", "compose.procurement-approvals.yaml")
+        exercise_supplier_quotes(PROCUREMENT, quote_compose)
         exercise_terms(proposal)

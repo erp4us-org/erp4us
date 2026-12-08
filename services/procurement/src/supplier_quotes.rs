@@ -1,5 +1,6 @@
 //! One non-binding supplier quote with a frozen Article rule and exact net line.
 mod decimal;
+pub(super) mod review;
 pub(super) mod store;
 
 use self::decimal::{Decimal, ExactNet, net};
@@ -69,6 +70,20 @@ pub(super) struct Command {
     #[serde(with = "canonical_id")]
     pub rule_id: Uuid,
     pub rule_revision: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewedCommand {
+    #[serde(deserialize_with = "object")]
+    pub terms: Terms,
+    #[serde(deserialize_with = "review::deserialize_token")]
+    pub review_token: review::Token,
+}
+
+pub(super) enum SaveCommand {
+    Legacy(Command),
+    Reviewed(ReviewedCommand),
 }
 
 fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<T, D::Error> {

@@ -919,13 +919,17 @@ half_up = policy_fixture["half_up_reader_example"]
 quote_uri = (ROOT / "openapi/procurement-v1.yaml").as_uri()
 policy_preview_path = "/v1/procurement/supplier-quote-draft-preview/policy-versioned"
 policy_read_path = "/v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned"
-for path, method, operation in (
-    (policy_preview_path, "post", "previewPolicyVersionedSupplierQuoteDraft"),
-    (policy_read_path, "get", "getPolicyVersionedSupplierQuoteDraft"),
+review_path = policy_read_path + "/preview"
+for path, operations in (
+    (policy_preview_path, {"post": "previewPolicyVersionedSupplierQuoteDraft"}),
+    (policy_read_path, {"get": "getPolicyVersionedSupplierQuoteDraft",
+                        "post": "savePolicyVersionedSupplierQuoteDraft"}),
+    (review_path, {"post": "reviewPolicyVersionedSupplierQuoteDraft"}),
 ):
     endpoint = procurement_api["paths"][path]
-    assert set(endpoint) == {"parameters", method}
-    assert endpoint[method]["operationId"] == operation
+    assert set(endpoint) == {"parameters", *operations}
+    for method, operation in operations.items():
+        assert endpoint[method]["operationId"] == operation
 
 def quote_response(path, method):
     pointer = path.replace("~", "~0").replace("/", "~1")
@@ -954,6 +958,35 @@ for invalid_evidence in (
     assert not policy_preview.is_valid(calculation)
     assert not policy_reader.is_valid({**half_up, "calculation": calculation})
 assert not quote_terms.is_valid({**terms, "rounding": half_up["calculation"]["rounding"]})
+
+review_fixture = load(ROOT / "examples/procurement/supplier-quote-reviewed-save.json")
+review = review_fixture["review_response"]
+review_save = review_fixture["save_request"]
+review_reader = quote_response(review_path, "post")
+review_reader.validate(review)
+assert not review_reader.is_valid({**review, "calculation": historical["calculation"]})
+assert review_fixture["draft_id"] == half_up["draft_id"]
+assert review["calculation"] == half_up["calculation"]
+assert review_save == {"terms": review["calculation"]["terms"], "review_token": review["review_token"]}
+save_pointer = policy_read_path.replace("~", "~0").replace("/", "~1")
+save_body = Draft202012Validator(
+    {"$ref": f"{quote_uri}#/paths/{save_pointer}/post/requestBody/content/application~1json/schema"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+save_body.validate(review_save)
+assert not save_body.is_valid({"terms": review_save["terms"]})
+assert not save_body.is_valid({**review_save, "review_token": "X" * 64})
+assert not save_body.is_valid({**review_save, "review_token": review_save["review_token"] + "\n"})
+assert not save_body.is_valid({**review_save, "rounding": half_up["calculation"]["rounding"]})
+for status in ("200", "201"):
+    response = procurement_api["paths"][policy_read_path]["post"]["responses"][status]
+    assert response == {"$ref": "#/components/responses/SavedHalfUpSupplierQuoteDraft"}
+    saved = Draft202012Validator(
+        {"$ref": f"{quote_uri}#/components/responses/SavedHalfUpSupplierQuoteDraft/content/application~1json/schema"},
+        registry=quote_registry, format_checker=FormatChecker(),
+    )
+    saved.validate(half_up)
+    assert not saved.is_valid(historical)
 
 v2_preview_path = "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview"
 v2_read_path = (

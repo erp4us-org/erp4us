@@ -1,0 +1,41 @@
+{
+  "draft_id": "8beb5037-2ff8-44c3-9836-cecdb94c4022",
+  "review_response": {
+    "calculation": {
+      "terms": {
+        "article_id": "e3574e16-228e-4587-8eba-1cd298937bee",
+        "supplier_id": "72b1be8d-8070-4b28-a03e-b4067a76c063",
+        "quote_reference": "Q-TIE",
+        "quantity": { "value": "2", "unit": "CASE" },
+        "unit_price": { "amount": "1.005", "currency": "EUR", "per": { "value": "24", "unit": "EA" } }
+      },
+      "supplier": { "id": "72b1be8d-8070-4b28-a03e-b4067a76c063", "code": "SUP-42", "name": "Fixture Supplier" },
+      "pack_rule": {
+        "rule_id": "3960eea0-2531-46ad-be8c-cb8097a0efde",
+        "revision": 1,
+        "article_id": "e3574e16-228e-4587-8eba-1cd298937bee",
+        "tenant_id": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+        "organization_id": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
+        "purchase_unit": "CASE",
+        "purchase_scale": 0,
+        "stock_per_purchase": { "value": "12", "unit": "EA" },
+        "stock_scale": 0
+      },
+      "stock_quantity": { "value": "24", "unit": "EA" },
+      "unrounded_net": { "numerator": "201", "denominator": "200", "decimal": "1.005" },
+      "rounded_net": { "amount": "1.01", "currency": "EUR" },
+      "rounding": { "policy": "supplier-quote-net-line", "revision": 2, "mode": "half-up", "scale": 2 }
+    },
+    "review_token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "save_request": {
+    "terms": {
+      "article_id": "e3574e16-228e-4587-8eba-1cd298937bee",
+      "supplier_id": "72b1be8d-8070-4b28-a03e-b4067a76c063",
+      "quote_reference": "Q-TIE",
+      "quantity": { "value": "2", "unit": "CASE" },
+      "unit_price": { "amount": "1.005", "currency": "EUR", "per": { "value": "24", "unit": "EA" } }
+    },
+    "review_token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+}

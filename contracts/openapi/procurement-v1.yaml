@@ -160,11 +160,11 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/SavedHalfUpSupplierQuoteDraft' }
         '201': { $ref: '#/components/responses/SavedHalfUpSupplierQuoteDraft' }
-        '400': { description: Invalid body, scope selectors or draft ID. }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped grant at either owner. }
-        '409': { description: Reviewed evidence is stale or mismatched, or the scoped draft ID is already bound to another command or actor. }
-        '503': { description: First writes disabled, dependency unavailable, capacity exhausted or uncertain write; retry the identical command. }
+        '409': { description: 'Reviewed evidence is stale or mismatched, or the scoped draft ID is already bound to another command or actor.' }
+        '503': { description: 'First writes disabled, dependency unavailable, capacity exhausted or uncertain write; retry the identical command.' }
   /v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned/preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -191,12 +191,12 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SupplierQuoteReview' }
-        '400': { description: Invalid body, scope selectors or draft ID. }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped grant at either owner. }
         '404': { description: No Article pack rule in this scope. }
-        '422': { description: Invalid terms or supplier, or unrepresentable result. }
-        '503': { description: First writes disabled, owner unavailable, capacity exhausted or invalid owner response. }
+        '422': { description: 'Invalid terms or supplier, or unrepresentable result.' }
+        '503': { description: 'First writes disabled, owner unavailable, capacity exhausted or invalid owner response.' }
   /v1/procurement/manual-draft-preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -846,7 +846,7 @@ components:
       type: string
       minLength: 64
       maxLength: 64
-      pattern: '^[0-9a-f]{64}$'
+      pattern: '^[0-9a-f]{64}(?![\s\S])'
       description: Opaque owner-issued confirmation of the reviewed evidence. Preserve it exactly.
     SavePolicyVersionedSupplierQuoteDraft:
       type: object
