@@ -244,6 +244,20 @@ remains 422). The model deadline is 2 seconds and the owner read deadline is
 6 seconds. Dropped requests release local model and owner work; cancellation
 does not launch a fallback read or prove upstream work stopped.
 
+### Supplier quote review and save (#365)
+
+The pilot cannot dispatch the Procurement quote preview. Its owner client
+issues GETs only, its targets are Master Data and Inventory, and model
+proposals are limited to Article SKU and stock threshold. Procurement's
+deterministic preview is a POST with structured quote terms. There is also no
+gateway command or approval record binding a confirmed actor and scope to the
+exact terms, draft ID and reviewed pack-rule ID/revision. A model classification
+or a successful owner preview is not confirmation.
+
+Use the [direct owner review and save flow](identity.md#synthetic-supplier-quote-proof)
+for the synthetic buyer. [UI #128](https://github.com/erp4us-org/erp4us-ui/issues/128)
+tracks the owner-backed form and explicit confirmation.
+
 `GET /v1/admin/workspace-model-health` requires `platform.health.read`.
 It reports `embedding: "disabled"` and the fast route's configuration state (`disabled`, `unrouted`,
 `misconfigured`, `configured`) and `last_observation` (`responded`, `unavailable`, `timed_out`,

@@ -147,7 +147,8 @@ def prepare(demo=DEMO, *, execution=False):
     if execution:
         users.update((name, subject) for name, (subject, _) in execution_roles(issuer).items())
     elif SUPPLIER_QUOTE_PROOF:
-        users.update([CATALOG_STEWARD])
+        username, subject = CATALOG_STEWARD
+        users[username] = subject
     policy = identity_policy(issuer, execution=execution)
     if demo.exists():
         if execution:

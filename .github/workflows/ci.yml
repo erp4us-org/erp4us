@@ -549,7 +549,7 @@ jobs:
       - name: Install Chromium for real OIDC tests
         working-directory: ui
         run: npx playwright install --with-deps chromium
-      - name: Verify real preview login and receiving through the browser
+      - name: Verify real preview login, receiving and supplier quote authorization
         env:
           ERP4US_PORT: '8180'
           ERP4US_MANUFACTURING_PORT: '8190'
@@ -566,6 +566,7 @@ jobs:
           ERP4US_PURCHASE_ISSUANCE_E2E: '1'
           ERP4US_PREVIEW_RECEIVING: '1'
           ERP4US_RECEIVING_BROWSER_E2E: '1'
+          ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF: '1'
         run: |
           python3 scripts/preview-identity.py prepare
           jq -r 'to_entries[].value | "::add-mask::" + .' .erp4us-preview/credentials.json

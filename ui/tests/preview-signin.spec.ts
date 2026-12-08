@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { verifyReceiptBrowser } from './receipt-browser-walkthrough';
 import { verifyReceiptOwners } from './receipt-owner-probe';
 import { executionWalkthrough } from './execution-browser-walkthrough';
+import { verifySupplierQuoteOwners } from './supplier-quote-owner-probe';
 
 test.use({ ignoreHTTPSErrors: true }); // Only for the locally generated preview certificate.
 
@@ -27,6 +28,7 @@ async function login(
     | 'budget-approver'
     | 'purchase-issuer'
     | 'purchase-receiver'
+    | 'catalog-steward'
     | 'manufacturing-releaser'
     | 'manufacturing-completer'
     | 'sales-dispatcher',
@@ -165,6 +167,28 @@ test('real OIDC: the other tenant cannot read NovaMotion manufacturing data', as
       })
     ).status(),
   ).toBe(403);
+});
+
+test('real OIDC: buyer reviews and explicitly saves a scoped supplier quote', async ({
+  browser,
+  page,
+}) => {
+  test.skip(
+    execution ||
+      process.env.ERP4US_REAL_OIDC_E2E !== '1' ||
+      process.env.ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF !== '1',
+    'Requires the disposable Keycloak quote proof',
+  );
+  test.setTimeout(60_000);
+  const context = await browser.newContext({
+    baseURL: origin,
+    ignoreHTTPSErrors: true,
+  });
+  try {
+    await verifySupplierQuoteOwners(page, await context.newPage(), login);
+  } finally {
+    await context.close();
+  }
 });
 
 test('real OIDC: platform monitor sees actual application health', async ({
