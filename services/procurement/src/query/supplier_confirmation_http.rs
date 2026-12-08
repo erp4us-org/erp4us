@@ -16,10 +16,14 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Path, RawQuery, Request, State},
+    extract::{
+        DefaultBodyLimit, FromRequest, Path, Query, RawQuery, Request, State,
+        rejection::QueryRejection,
+    },
     http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
+use receipt_timing::assessment::{self, Assessment};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::{sync::Semaphore, time::Instant};
@@ -52,16 +56,23 @@ pub(super) fn routes() -> Router<Api> {
         )
 }
 
-pub(super) fn receipt_timing_routes(enabled: bool) -> Router<Api> {
-    let router = Router::new();
-    if !enabled {
-        return router;
-    }
+pub(super) fn observed_delivery_routes(timing: bool, explanation: bool) -> Router<Api> {
+    let mut router = Router::new();
     let slots = Arc::new(Semaphore::new(super::MAX_OPERATIONS));
-    router.route(
-        "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability/receipt-timing",
-        get(move |state, headers, path, query| reliability_with_timing(state, headers, path, query, slots)),
-    )
+    if timing {
+        let slots = slots.clone();
+        router = router.route(
+            "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability/receipt-timing",
+            get(move |state, headers, path, query| reliability_with_timing(state, headers, path, query, slots)),
+        );
+    }
+    if explanation {
+        router = router.route(
+            "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability/explanation",
+            get(move |state, headers, path, query| observed_delivery(state, headers, path, query, slots)),
+        );
+    }
+    router
 }
 
 #[derive(Deserialize)]
@@ -225,6 +236,63 @@ async fn reliability_with_timing(
     if query.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    Ok(Json(
+        timing_evidence(api, &headers, scope, target, slots).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryQuery {
+    business_zone: String,
+}
+
+#[derive(Serialize)]
+struct ObservedDelivery {
+    tenant_id: Uuid,
+    organization_id: Uuid,
+    evidence: ReliabilityWithTiming,
+    assessment: Assessment,
+}
+
+async fn observed_delivery(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(path): Path<LinePath>,
+    query: Result<Query<DeliveryQuery>, QueryRejection>,
+    slots: Arc<Semaphore>,
+) -> Result<Json<ObservedDelivery>, StatusCode> {
+    let scope: Scope = purchase_identity(&api.auth, &headers, false)?.into();
+    let target = path.target()?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let zone = assessment::business_zone(&query.business_zone).ok_or(StatusCode::BAD_REQUEST)?;
+    let evidence = timing_evidence(api, &headers, scope, target, slots).await?;
+    let commitment = &evidence.commitment_evidence;
+    let assessment = Assessment::observe(
+        evidence.receipt_timing.as_ref(),
+        &commitment.line.ordered_pieces,
+        commitment
+            .original_confirmation
+            .as_ref()
+            .map(CommitmentEvidence::confirmed_delivery_date),
+        query.business_zone,
+        &zone,
+    );
+    Ok(Json(ObservedDelivery {
+        tenant_id: scope.tenant_id,
+        organization_id: scope.organization_id,
+        evidence,
+        assessment,
+    }))
+}
+
+async fn timing_evidence(
+    api: Api,
+    headers: &HeaderMap,
+    scope: Scope,
+    target: Target,
+    slots: Arc<Semaphore>,
+) -> Result<ReliabilityWithTiming, StatusCode> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -248,10 +316,10 @@ async fn reliability_with_timing(
         }
         Err(_) => None,
     };
-    Ok(Json(ReliabilityWithTiming {
+    Ok(ReliabilityWithTiming {
         commitment_evidence,
         receipt_timing,
-    }))
+    })
 }
 
 async fn reliability_evidence(

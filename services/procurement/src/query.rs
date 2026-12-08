@@ -552,6 +552,16 @@ pub(super) async fn serve() -> io::Result<()> {
                 ));
             }
         };
+    let delivery_explanation_enabled =
+        match env::var("ERP4US_PROCUREMENT_DELIVERY_EXPLANATION_PROOF").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            _ => {
+                return Err(io::Error::other(
+                    "Invalid Procurement delivery explanation proof setting",
+                ));
+            }
+        };
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
@@ -595,8 +605,9 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(manual_draft_http::routes())
             .merge(manual_preview_http::routes())
             .merge(supplier_confirmation_http::routes())
-            .merge(supplier_confirmation_http::receipt_timing_routes(
+            .merge(supplier_confirmation_http::observed_delivery_routes(
                 receipt_timing_enabled,
+                delivery_explanation_enabled,
             ))
             .merge(expected_supply_http::routes())
             .merge(lifecycle)
