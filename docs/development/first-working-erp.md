@@ -20,7 +20,13 @@ docker compose -p erp4us-manufacturing -f compose.yaml -f compose.manufacturing.
 python3 tests/integration/manufacturing.py
 ```
 
-The synthetic issuer is only for automated fixture tests, not user authentication. Run `npm ci` then `npm start` from `ui/`; `ERP4US_MANUFACTURING_E2E=1 npm run test:e2e` exercises the planning view through the running API. The [manufacturing contract](../../contracts/openapi/manufacturing-v1.yaml) documents the two scoped operations. Stop the isolated project with its same Compose files and project name. No migration touches existing Master Data, Inventory or Procurement state.
+The synthetic issuer is only for automated fixture tests, not user authentication. Run `npm ci` then `npm start` from `ui/`; `ERP4US_MANUFACTURING_E2E=1 npm run test:e2e` exercises the planning view through the running API. Stop the isolated project with its same Compose files and project name.
+
+### Author a planning BOM without seed data
+
+In the [Manufacturing v1 API](../../contracts/openapi/manufacturing-v1.yaml), a planner with `manufacturing.bom-revision.create` and `master-data.article.read` in the same scope can `POST /v1/manufacturing/bom-revisions`. For example, register `FIELD-KIT` and `FIELD-CLIP` in Master Data, then send `{"sku":"FIELD-KIT","revision":"A","components":[{"sku":"FIELD-CLIP","pieces":4}]}`. With `manufacturing.plan.read`, read `/v1/manufacturing/bom-revisions/FIELD-KIT/A` and preview three kits with `{"sku":"FIELD-KIT","revision":"A","pieces":"3"}` to obtain 12 clips. Supply a component revision to pin an existing recipe in the same scope. A service-only Article needs no BOM; no definitions are created from the Article catalog automatically.
+
+The first successful write initializes an empty planning catalog if needed. Subsequent writes only append new pins; duplicate pins (including seeded recipes) return `409`. If a write response is lost, read back the exact pin. Existing catalogs need no migration. Existing previews remain compatible; authored BOMs do not enter the priced Sales product list. If the service is rolled back to before authoring, keep the catalog data intact; authored read and preview require the updated service.
 
 ## Browse the optional NovaMotion Article catalog
 

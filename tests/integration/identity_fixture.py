@@ -109,6 +109,15 @@ def initialize():
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                         "permissions": ["inventory.material-plan.create"]}],
         },
+        "synthetic-bom-planner": {
+            "actor_id": "62c1824d-40c1-499c-8550-d16c80816146",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization, "permissions": [
+                    "manufacturing.plan.read", "manufacturing.bom-revision.create", "master-data.article.read",
+                ]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
         "synthetic-procurement-observer": {
             "actor_id": "280fd531-8e7a-4dea-a555-a12636f56c0b",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,

@@ -1,7 +1,10 @@
+use mongodb::bson::{DateTime, Uuid};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize, Serialize)]
+const MAX_DEMAND: u32 = 1000;
+
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Catalog {
     pub(crate) products: Vec<Product>,
@@ -20,18 +23,31 @@ pub(crate) struct Product {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Recipe {
-    sku: String,
-    revision: String,
-    components: Vec<Component>,
+    pub(crate) sku: String,
+    pub(crate) revision: String,
+    pub(crate) components: Vec<Component>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authored: Option<Authored>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Component {
-    sku: String,
-    name: String,
-    pieces: u32,
-    revision: Option<String>,
+pub(crate) struct Authored {
+    pub(crate) article_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) created_by: Uuid,
+    pub(crate) created_at: DateTime,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Component {
+    pub(crate) sku: String,
+    pub(crate) name: String,
+    pub(crate) pieces: u32,
+    pub(crate) revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) article_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +94,31 @@ pub(crate) struct Material {
 }
 
 impl Catalog {
+    pub(crate) fn has_pin(&self, sku: &str, revision: &str) -> bool {
+        self.recipes
+            .iter()
+            .any(|r| r.sku == sku && r.revision == revision)
+            || self
+                .products
+                .iter()
+                .any(|p| p.sku == sku && p.revision == revision)
+    }
+
+    pub(crate) fn append(&mut self, recipe: Recipe) -> Result<&Recipe, PlanError> {
+        let demand = Demand {
+            sku: recipe.sku.clone(),
+            revision: recipe.revision.clone(),
+            pieces: MAX_DEMAND.to_string(),
+        };
+        self.recipes.push(recipe);
+        // Validate the same explosion used by preview, at its largest accepted demand.
+        if let Err(error) = self.plan(demand) {
+            self.recipes.pop();
+            return Err(error);
+        }
+        self.recipes.last().ok_or(PlanError::InvalidStructure)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), PlanError> {
         if self.products.is_empty() {
             return Err(PlanError::InvalidStructure);
@@ -104,13 +145,19 @@ impl Catalog {
             .pieces
             .parse()
             .map_err(|_| PlanError::InvalidQuantity)?;
-        if !(1..=1000).contains(&quantity) {
+        if !(1..=MAX_DEMAND).contains(&quantity) {
             return Err(PlanError::InvalidQuantity);
         }
-        if !self
-            .products
-            .iter()
-            .any(|product| product.sku == demand.sku && product.revision == demand.revision)
+        let authored = self.recipes.iter().any(|recipe| {
+            recipe.sku == demand.sku
+                && recipe.revision == demand.revision
+                && recipe.authored.is_some()
+        });
+        if !authored
+            && !self
+                .products
+                .iter()
+                .any(|product| product.sku == demand.sku && product.revision == demand.revision)
         {
             return Err(PlanError::UnknownProduct);
         }
@@ -128,6 +175,7 @@ impl Catalog {
             path: BTreeSet::new(),
             leaves: BTreeMap::new(),
             edges: 0,
+            authored,
         };
         let tree = explosion.expand((&demand.sku, &demand.revision), quantity)?;
         let materials = explosion
@@ -155,6 +203,7 @@ struct Explosion<'a> {
     path: BTreeSet<(&'a str, &'a str)>,
     leaves: BTreeMap<&'a str, (&'a str, u32)>,
     edges: usize,
+    authored: bool,
 }
 
 impl<'a> Explosion<'a> {
@@ -178,6 +227,9 @@ impl<'a> Explosion<'a> {
             self.edges += 1;
             if self.edges > 1024 || child.pieces == 0 {
                 return Err(PlanError::InvalidStructure);
+            }
+            if self.authored && self.path.iter().any(|(sku, _)| *sku == child.sku) {
+                return Err(PlanError::Cycle);
             }
             let total = quantity
                 .checked_mul(child.pieces)
