@@ -8,14 +8,14 @@ These are slices of tested code, not templates. Read the linked test and the sta
 | --- | --- | --- |
 | HTTP bootstrap and signal drain | [Master Data `main.rs`](../../services/master-data/src/main.rs) | [Smoke and restart](../../tests/integration/smoke.py); use the binding and shutdown shape, not its dev deployment settings. |
 | Domain validation and error mapping | [Article domain](../../services/master-data/src/domain.rs), [HTTP adapter](../../services/master-data/src/http.rs) | [Live create, duplicate and reject cases](../../tests/integration/smoke.py); keep wire errors in the adapter. |
-| Verified scope and MongoDB repository | [Authentication](../../crates/erp4us-identity/src/lib.rs), [store](../../services/master-data/src/store.rs) | [Partner scope assertions](../../tests/integration/partners.py), [owner restart and outbox](../../tests/integration/smoke.py). Local issuer/key rotation remains limited. |
+| Verified scope and MongoDB repository | [SDK authentication](https://github.com/erp4us-org/erp4us-sdk/blob/main/crates/erp4us-identity/src/lib.rs), [store](../../services/master-data/src/store.rs) | [Partner scope assertions](../../tests/integration/partners.py), [owner restart and outbox](../../tests/integration/smoke.py). Local issuer/key rotation remains limited. |
 | Small worker and scoped deduplication | [Procurement](../../services/procurement/src/main.rs), [store](../../services/procurement/src/store.rs) | [Replica-set draft and replay](../../tests/integration/procurement.py). This is the main-branch worker, not the Preview purchase API. |
-| Durable publication, consumption and bounded quarantine | [Article Delivery](../../services/article-delivery/src/main.rs), [transport library](../../crates/erp4us-messaging/src/client.rs) | [Delivery, outage and recovery tests](../../tests/integration/delivery.py). Do not copy the entire multi-role binary as boilerplate. |
+| Durable publication, consumption and bounded quarantine | [Article Delivery](../../services/article-delivery/src/main.rs), [SDK transport library](https://github.com/erp4us-org/erp4us-sdk/blob/main/crates/erp4us-messaging/src/client.rs) | [Delivery, outage and recovery tests](../../tests/integration/delivery.py). Do not copy the entire multi-role binary as boilerplate. |
 
 ## Contracts and reliability
 
 - [Article OpenAPI](../../contracts/openapi/master-data-v1.yaml), [descriptor](../../contracts/entities/article-v1.json), [manifest](../../contracts/manifests/master-data-v1.json) and [old reader](../../tests/contracts/fixtures/article-reader-v1.json): [contract validator](../../tests/contracts/check.py) checks this declared subset of compatibility.
-- [Article wire example](../../contracts/examples/nats/article-registered-v1.json), [Rust wire fixtures](../../crates/erp4us-messaging/tests/wire.rs), [real broker test](../../crates/erp4us-messaging/tests/broker.rs) and [independent Python configuration client](../../tests/integration/config.py): test syntax, cross-field behavior and actual broker restrictions separately.
+- [Article wire example](../../contracts/examples/nats/article-registered-v1.json), [SDK wire and broker tests](https://github.com/erp4us-org/erp4us-sdk/tree/main/crates/erp4us-messaging/tests) and [independent Python configuration client](../../tests/integration/config.py): test syntax, cross-field behavior and actual broker restrictions separately. Check the [backend Cargo pin](../../Cargo.toml) for the API this checkout consumes.
 
 ## Web
 

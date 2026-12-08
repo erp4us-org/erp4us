@@ -1,6 +1,6 @@
-# erp4us-messaging
+# erp4us-messaging (retained compatibility copy)
 
-Private workspace crate for the [NATS protocol](../../docs/specifications/nats-messaging.md), not a service. Depend on `erp4us-messaging.workspace = true`. Define and test the JSON schema and subject assignment first, then implement `Contract` on your own payload. See the [relay](../../services/article-delivery/src/main.rs) for runnable JetStream and heartbeat examples.
+Shared messaging is owned by [erp4us-sdk](https://github.com/erp4us-org/erp4us-sdk). `erp4us-messaging.workspace = true` resolves the SDK Git revision in the backend workspace, not this directory. See the [compatibility inventory](../../docs/engineering/repository-compatibility.md) for current consumption. The notes below describe this historical snapshot of the [NATS protocol](../../docs/specifications/nats-messaging.md); see the [relay](../../services/article-delivery/src/main.rs) for a current backend consumer.
 
 - Use `Route::subject` for an exact contract and `Route::all_scopes` only for a reviewed multi-scope subscription. Select tested `PROTOCOL_SUPPORT` and `SCHEMA_SUPPORT` requirements; do not use wildcard majors.
 - Use `Connection::connect` with `ConnectOptions` for TLS, credentials and reconnect policy; `state()` exposes connectivity and `drain()` stops accepting new work from that connection. Connection state is not business readiness.
