@@ -82,3 +82,76 @@ fn review_message(
     ))
     .map_err(|_| Failure::Unavailable)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn token_binds_the_complete_owner_calculation_to_scope_actor_and_draft() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/examples/procurement/supplier-quote-reviewed-save.json"
+        ))
+        .unwrap();
+        let snapshot = &fixture["review_response"]["calculation"];
+        let calculation = serde_json::from_value(snapshot.clone()).unwrap();
+        let key = ReviewKey(hmac::Key::new(hmac::HMAC_SHA256, &[0; KEY_BYTES]));
+        let identity = Scope {
+            tenant: Uuid::new_v4(),
+            organization: Uuid::new_v4(),
+            actor: Uuid::new_v4(),
+        };
+        let draft_id = Uuid::new_v4();
+        let mut token = [0; KEY_BYTES];
+        hex::decode_to_slice(
+            key.issue(identity, draft_id, &calculation).unwrap(),
+            &mut token,
+        )
+        .unwrap();
+        assert_eq!(key.verify(identity, draft_id, &calculation, &token), Ok(()));
+        for other_identity in [
+            Scope {
+                tenant: Uuid::new_v4(),
+                ..identity
+            },
+            Scope {
+                organization: Uuid::new_v4(),
+                ..identity
+            },
+            Scope {
+                actor: Uuid::new_v4(),
+                ..identity
+            },
+        ] {
+            assert_eq!(
+                key.verify(other_identity, draft_id, &calculation, &token),
+                Err(Failure::Conflict)
+            );
+        }
+        assert_eq!(
+            key.verify(identity, Uuid::new_v4(), &calculation, &token),
+            Err(Failure::Conflict)
+        );
+        for (field, changed) in [
+            ("/terms/quote_reference", json!("another quote")),
+            ("/supplier/name", json!("another name")),
+            ("/pack_rule/revision", json!(2)),
+            ("/unrounded_net/numerator", json!("203")),
+            ("/rounded_net/amount", json!("1.00")),
+            ("/rounding/policy", json!("another-policy")),
+            ("/rounding/revision", json!(1)),
+            ("/rounding/mode", json!("half-even")),
+            ("/rounding/scale", json!(3)),
+        ] {
+            let mut changed_snapshot = snapshot.clone();
+            *changed_snapshot.pointer_mut(field).unwrap() = changed;
+            let changed_calculation = serde_json::from_value(changed_snapshot).unwrap();
+            assert_eq!(
+                key.verify(identity, draft_id, &changed_calculation, &token),
+                Err(Failure::Conflict),
+                "{field}"
+            );
+        }
+    }
+}
