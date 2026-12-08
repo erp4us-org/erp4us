@@ -402,9 +402,11 @@ jobs:
         run: |
           npx playwright install --with-deps chromium
           npm run test:e2e
-      - name: Seed and replay NovaMotion v1 from disposable opening stock
+      - name: Seed and replay NovaMotion v1 and verify read-only cost evidence
         env:
           COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml
+          ERP4US_TEST_COST_FORECAST: '1'
+          PYTHONPATH: tests/contracts/cost_forecast
         run: |
           docker compose down --volumes
           docker compose up --no-build -d master-data manufacturing sales sales-relay inventory inventory-worker inventory-plan-relay procurement procurement-worker
