@@ -55,7 +55,7 @@ mod records;
 #[cfg(test)]
 mod tests;
 
-pub(super) use checkpoint::Checkpoint;
+pub(super) use checkpoint::{Checkpoint, ReceiptHistory, Timing};
 #[cfg(feature = "preview-execution-proof")]
 pub(super) use dispatch::outbox::Failure as DispatchRelayFailure;
 pub(super) use fact::ActorKind;
@@ -102,7 +102,33 @@ impl Allocation {
 pub(super) struct Saved {
     pub(super) effect: ReceiptEffect,
     pub(super) posted_at: DateTime,
+    pub(super) effective_accepted_at: Option<DateTime>,
     message_id: Uuid,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Confirmation {
+    pub(super) command: Command,
+    pub(super) effective_accepted_at: Option<DateTime>,
+}
+
+#[cfg(test)]
+impl From<Command> for Confirmation {
+    fn from(command: Command) -> Self {
+        Self {
+            command,
+            effective_accepted_at: None,
+        }
+    }
+}
+
+impl Confirmation {
+    fn check_retry(self, saved: &Saved) -> Result<(), Reject> {
+        if self.effective_accepted_at != saved.effective_accepted_at {
+            return Err(Reject::IntentChanged);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,7 +161,7 @@ pub(super) enum Post {
 #[derive(Clone, Copy)]
 enum Write {
     Prepare(Preparation, Uuid),
-    Confirm(Command, ActorKind),
+    Confirm(Confirmation, ActorKind),
 }
 
 enum Written {
@@ -228,6 +254,11 @@ impl Store {
                 .write_concern(majority_write())
                 .await
                 .map_err(|_| Failure::Unavailable)?;
+            db.collection::<Document>(RECEIPTS)
+                .create_index(checkpoint::timing_index())
+                .write_concern(majority_write())
+                .await
+                .map_err(|_| Failure::Unavailable)?;
             Ok(Self::from_database(db))
         })
         .await
@@ -275,13 +306,18 @@ impl Store {
     /// Check before any plan, destination or Procurement lookup. Only a
     /// current prepared receipt returns `None` and permits source verification.
     /// The caller must already have verified current receiver authorization.
-    pub(super) async fn replay(&self, command: Command) -> Result<Option<Saved>, Failure> {
+    pub(super) async fn replay(
+        &self,
+        confirmation: Confirmation,
+    ) -> Result<Option<Saved>, Failure> {
         self.read_snapshot(async |session| {
-            Ok(self
-                .confirmation_target(session, command)
-                .await?
-                .confirmed
-                .map(|saved| *saved))
+            let intent = self
+                .confirmation_target(session, confirmation.command)
+                .await?;
+            if let Some(saved) = &intent.confirmed {
+                confirmation.check_retry(saved)?;
+            }
+            Ok(intent.confirmed.map(|saved| *saved))
         })
         .await
     }
@@ -479,13 +515,17 @@ impl Store {
 
     pub(super) async fn post(
         &self,
-        command: Command,
+        confirmation: Confirmation,
         issued: &IssuedLine<'_>,
         destination: &StockKey,
         actor_kind: ActorKind,
     ) -> Result<Post, Failure> {
         match self
-            .write(Write::Confirm(command, actor_kind), issued, destination)
+            .write(
+                Write::Confirm(confirmation, actor_kind),
+                issued,
+                destination,
+            )
             .await?
         {
             Written::Receipt(value) => Ok(value),
@@ -575,8 +615,8 @@ impl Store {
                     .apply_prepare(&mut session, request, candidate, issued, destination)
                     .await
                     .map(Written::Intent),
-                Write::Confirm(command, actor_kind) => self
-                    .apply_confirm(&mut session, command, issued, destination, actor_kind)
+                Write::Confirm(confirmation, actor_kind) => self
+                    .apply_confirm(&mut session, confirmation, issued, destination, actor_kind)
                     .await
                     .map(Written::Receipt),
             };
@@ -784,13 +824,18 @@ impl Store {
     async fn apply_confirm(
         &self,
         session: &mut ClientSession,
-        command: Command,
+        confirmation: Confirmation,
         issued: &IssuedLine<'_>,
         destination: &StockKey,
         actor_kind: ActorKind,
     ) -> Result<Post, Step> {
+        let Confirmation {
+            command,
+            effective_accepted_at,
+        } = confirmation;
         let intent = self.confirmation_target(session, command).await?;
         if let Some(saved) = intent.confirmed {
+            confirmation.check_retry(&saved)?;
             return Ok(Post::Replay(*saved));
         }
         if issued.plan != intent.plan || *issued.item != intent.destination.item {
@@ -809,9 +854,14 @@ impl Store {
             .check_lot(session, command, issued, destination)
             .await?;
         let message_id = Uuid::new_v4();
+        let posted_at = DateTime::now();
+        if effective_accepted_at.is_some_and(|accepted| accepted > posted_at) {
+            return Err(Reject::InvalidCommand.into());
+        }
         let saved = Saved {
             effect,
-            posted_at: DateTime::now(),
+            posted_at,
+            effective_accepted_at,
             message_id,
         };
         let next = records::line_record(&saved.effect)?;

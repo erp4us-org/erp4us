@@ -157,9 +157,15 @@ pub(super) fn read_intent(
     }
     let confirmed = match field(document.get_str("state"))? {
         "prepared"
-            if ["lineAtPosting", "heldPieces", "postedAt", "outbox"]
-                .iter()
-                .all(|key| !document.contains_key(key)) =>
+            if [
+                "lineAtPosting",
+                "heldPieces",
+                "postedAt",
+                "effectiveAcceptedAt",
+                "outbox",
+            ]
+            .iter()
+            .all(|key| !document.contains_key(key)) =>
         {
             None
         }
@@ -420,14 +426,18 @@ pub(super) fn read_line(document: &Document) -> Result<(LineState, Allocation), 
 
 pub(super) fn receipt_record(saved: &Saved, line: &Document, envelope: String) -> Document {
     let command = saved.effect.command;
-    doc! {
+    let mut record = doc! {
         "_id": receipt_key(command), "schemaVersion": SCHEMA,
         "actorId": command.actor.to_string(), "pieces": command.pieces,
         "heldPieces": saved.effect.hold_increase(), "postedAt": saved.posted_at,
         "lineAtPosting": line, "outbox": {
             "messageId": saved.message_id.to_string(), "pending": true, "envelope": envelope,
         },
+    };
+    if let Some(accepted) = saved.effective_accepted_at {
+        record.insert("effectiveAcceptedAt", accepted);
     }
+    record
 }
 
 pub(super) fn read_saved(command: Command, document: &Document) -> Result<Saved, Reject> {
@@ -463,9 +473,16 @@ pub(super) fn read_saved(command: Command, document: &Document) -> Result<Saved,
         plan_remaining_shortage: allocation.shortage,
     };
     check_replay(command, Some(&effect))?;
+    let posted_at = *field(document.get_datetime("postedAt"))?;
+    let effective_accepted_at = match document.get("effectiveAcceptedAt") {
+        None => None,
+        Some(Bson::DateTime(accepted)) if *accepted <= posted_at => Some(*accepted),
+        Some(_) => return Err(Reject::InvalidState),
+    };
     Ok(Saved {
         effect,
-        posted_at: *field(document.get_datetime("postedAt"))?,
+        posted_at,
+        effective_accepted_at,
         message_id,
     })
 }

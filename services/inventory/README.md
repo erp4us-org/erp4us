@@ -23,6 +23,36 @@ The example starts an isolated, disposable MongoDB replica set, provisions an In
 
 **Procurement handoff.** An explicitly authorized command captures positive leaf shortages in one [versioned event](../../contracts/schemas/nats-inventory-material-plan-netted-v1.json) on the stored plan. The separate NATS relay marks it published only after a broker acknowledgement. Procurement alone records its proposal. There is no supplier selection, purchase approval or order issuance in this handoff.
 
+## Purchase receipt timing
+
+The [opt-in receiving proof](../../contracts/openapi/inventory-v1.yaml) lets an
+authorized receiver record `effective_accepted_at` when confirming a lot,
+including late entry. Record separate lots for different physical acceptance
+instants. Inventory stores the receiver's attestation with the existing actor
+attribution and ERP `posted_at` in the same transaction as the movement,
+allocation and outbox. Confirmed facts are immutable; an exact retry of the
+current intent reuses the result, while a changed instant is rejected. Legacy
+and omitted values remain unknown; `posted_at` is never substituted for them.
+
+An authorized reader can request `/receipts/timing` on the exact issued line
+with the same scoped Inventory and Procurement source grants as the receipt
+checkpoint. Inventory verifies the issuance through Procurement's existing
+owner API and reconciles the recorded lots with its own line head in one
+committed snapshot. The response distinguishes an attested empty posting
+history, unknown acceptance times, and a line exceeding the 50-lot read limit.
+Posting sequence can differ from physical acceptance order. There is no
+historical completeness watermark and no receipt reversal or correction command
+in this preview; a Sales reservation cancellation cannot reverse a purchase
+receipt. A future correction needs a separate compensating owner record.
+
+The preview creates an additive index over existing confirmed receipt records;
+there is no data rewrite or backfill. Retain the index and committed receipt
+documents on restore. To roll back, stop using the timing field and read,
+disable the receiving proof or revert its binary, and retain the data. A
+previous binary does not compare the timestamp on retry; resolve in-flight
+timestamp-bearing confirmations before reverting. Procurement delivery
+reliability still requires authoritative cutoff and lifecycle evidence.
+
 ## Proposed stock-threshold answer
 
 A stock reader can ask which items have fewer than ten pieces available:
