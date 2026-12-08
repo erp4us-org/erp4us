@@ -1,6 +1,8 @@
 //! Article-scoped unit configuration; legacy pack rules are immutable inputs.
 use crate::{
-    article_pack_rules::{PurchaseBinding, article_id, object, purchase_binding, valid_ratio},
+    article_pack_rules::{
+        PurchaseBinding, article_id, object, purchase_binding, valid_positive_decimal,
+    },
     domain::Scope,
     http::{problem, unavailable},
     store::{InsertError, Store},
@@ -24,7 +26,7 @@ use uuid::Uuid;
 const DB_TIMEOUT: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: i32 = 1;
 const SCALE: u8 = 6;
-const DECIMAL_PLACES: i128 = 1_000_000;
+const DECIMAL_FACTOR: i128 = 1_000_000;
 const MAX_QUANTITY: i128 = 10_i128.pow(24) - 1;
 
 #[derive(Deserialize, Serialize)]
@@ -117,11 +119,11 @@ struct Record {
 }
 
 fn scaled(value: &str) -> Option<i128> {
-    if !valid_ratio(value, SCALE) {
+    if !valid_positive_decimal(value, SCALE) {
         return None;
     }
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    let whole = whole.parse::<i128>().ok()? * DECIMAL_PLACES;
+    let whole = whole.parse::<i128>().ok()? * DECIMAL_FACTOR;
     if fraction.is_empty() {
         return Some(whole);
     }
@@ -134,11 +136,11 @@ fn scaled(value: &str) -> Option<i128> {
 /// division, even though arbitrary inputs can overflow the intermediate.
 fn exact_stock(quantity: &str, stock_per_unit: &str, stock_increment: &str) -> Option<i128> {
     let product = scaled(quantity)?.checked_mul(scaled(stock_per_unit)?)?;
-    let step = scaled(stock_increment)? * DECIMAL_PLACES;
-    if product > MAX_QUANTITY * DECIMAL_PLACES || product % step != 0 {
+    let step = scaled(stock_increment)? * DECIMAL_FACTOR;
+    if product > MAX_QUANTITY * DECIMAL_FACTOR || product % step != 0 {
         return None;
     }
-    Some(product / DECIMAL_PLACES)
+    Some(product / DECIMAL_FACTOR)
 }
 
 impl Revise {
@@ -150,14 +152,14 @@ impl Revise {
         binding: Option<PurchaseBinding>,
     ) -> Result<Roles, &'static str> {
         let stock = self.stock;
-        if !valid_code(&stock.unit) || !valid_ratio(&stock.increment, SCALE) {
+        if !valid_code(&stock.unit) || !valid_positive_decimal(&stock.increment, SCALE) {
             return Err("Invalid stock unit or increment");
         }
 
         let (purchase, purchase_pack_rule) = if let Some(PurchaseInput(input)) = self.purchase {
             let binding = binding.ok_or("Pack rule revision not found for this Article")?;
             if binding.stock_unit != stock.unit
-                || !valid_ratio(&input.increment, binding.purchase_scale)
+                || !valid_positive_decimal(&input.increment, binding.purchase_scale)
             {
                 return Err("Purchase override does not match the pack rule units or scale");
             }
@@ -359,6 +361,7 @@ mod tests {
     fn exact_conversions_respect_the_configured_stock_increment() {
         assert_eq!(exact_stock("2", "12", "1"), Some(24_000_000));
         assert_eq!(exact_stock("1", "0.125", "0.001"), Some(125_000));
+        assert_eq!(exact_stock("0.5", "0.25", "0.001"), Some(125_000));
         assert_eq!(exact_stock("0.5", "1", "1"), None);
         assert_eq!(exact_stock("0.125", "1", "0.005"), Some(125_000));
         assert_eq!(exact_stock("0.125", "1", "0.002"), None);

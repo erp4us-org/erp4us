@@ -177,7 +177,7 @@ pub(crate) struct PurchaseBinding {
     pub(crate) stock_per_unit: String,
 }
 
-pub(crate) fn valid_ratio(value: &str, scale: u8) -> bool {
+pub(crate) fn valid_positive_decimal(value: &str, scale: u8) -> bool {
     let (whole, fraction) = match value.split_once('.') {
         Some((whole, fraction))
             if !fraction.is_empty()
@@ -206,7 +206,7 @@ impl Revise {
             && self.stock_scale <= 6
             && valid_code(&self.purchase_unit)
             && valid_code(&stock.unit)
-            && valid_ratio(&stock.value, self.stock_scale)
+            && valid_positive_decimal(&stock.value, self.stock_scale)
             && (self.purchase_unit != stock.unit
                 || (stock.value == "1" && self.purchase_scale == self.stock_scale))
     }

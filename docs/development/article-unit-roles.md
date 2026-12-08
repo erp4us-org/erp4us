@@ -24,8 +24,8 @@ does not register units, change a pack rule or create a business document.
   scope to override the purchase role. The shared stock code must match.
   Supply a purchase increment that fits the legacy rule's purchase scale.
   For a sales override, provide its unit, increment and exact stock quantity
-  per unit directly. Neither override may assign a different ratio to the
-  stock unit, and two overrides using the same trade unit must agree.
+  per unit directly. To use the stock unit, omit the override. Two
+  overrides using the same trade unit must agree on ratio and increment.
 - The stock increment is an explicit per-Article value. For example, with
   `EA` increment `1`, one `CASE` at `12 EA` and a purchase increment of `1`
   gives `24 EA` for two cases. A trade increment of one that converts to

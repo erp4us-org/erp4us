@@ -44,10 +44,7 @@ def main():
     pack_path = f"{case_article}/purchase-pack-rule"
     for code in ("EA", "CASE", "KG", "BAG", "H"):
         assert call("/v1/units:register", {"code": code})[0] in (201, 409)
-    pack_command = {
-        "expected_revision": 0, "purchase_unit": "CASE", "purchase_scale": 0,
-        "stock_per_purchase": {"unit": "EA", "value": "12"}, "stock_scale": 0,
-    }
+    pack_command = case["pack_command"]
     status, legacy = call(pack_path, pack_command)
     assert status == 201, (status, legacy)
     assert call(case_path)[0] == 404  # A legacy pack rule is not explicit unit configuration.

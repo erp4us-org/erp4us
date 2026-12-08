@@ -1,5 +1,12 @@
 {
   "case_to_each": {
+    "pack_command": {
+      "expected_revision": 0,
+      "purchase_unit": "CASE",
+      "purchase_scale": 0,
+      "stock_per_purchase": {"unit": "EA", "value": "12"},
+      "stock_scale": 0
+    },
     "command": {
       "expected_revision": 0,
       "stock": {"unit": "EA", "increment": "1"},

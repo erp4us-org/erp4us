@@ -925,6 +925,7 @@ for invalid in (
     assert not roles_command.is_valid({**defaults, **invalid})
 
 for api_path, component, fixture in (
+    (OPENAPI, "ReviseArticlePackRule", roles_examples["case_to_each"]["pack_command"]),
     (OPENAPI, "ReviseArticlePackRule", quote_fixture["revise_pack_rule"]),
     (OPENAPI, "ArticlePackRule", quote_fixture["saved_draft"]["calculation"]["pack_rule"]),
     (ROOT / "openapi/procurement-v1.yaml", "SaveSupplierQuoteDraft", quote_fixture["save_draft"]),
