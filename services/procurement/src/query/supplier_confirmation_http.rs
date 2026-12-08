@@ -9,15 +9,16 @@ use crate::{
         Command, Confirmation, Recorded, Review, ReviewV2, State as ConfirmationState, StateV2,
         Target,
     },
-    supplier_confirmation_store::Save,
+    supplier_confirmation_store::{CommitmentEvidence, Save},
+    terms::RequestedDelivery,
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, RawQuery, Request, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -41,6 +42,10 @@ pub(super) fn routes() -> Router<Api> {
         .route(
             "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation",
             get(current_v2),
+        )
+        .route(
+            "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability",
+            get(delivery_reliability),
         )
 }
 
@@ -149,6 +154,73 @@ async fn verified_state(
         )
         .await?;
     Ok(StateV2::new(requested, current))
+}
+
+#[derive(Serialize)]
+struct DeliveryReliability {
+    plan_id: Uuid,
+    batch_id: Uuid,
+    line: ConfirmationLine,
+    requested_delivery: Option<RequestedDelivery>,
+    original_confirmation: Option<CommitmentEvidence>,
+    latest_confirmation: Option<CommitmentEvidence>,
+    assessment_version: u32,
+    status: &'static str,
+    unavailable_sources: [&'static str; 2],
+}
+
+async fn delivery_reliability(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(path): Path<LinePath>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<DeliveryReliability>, StatusCode> {
+    let identity = purchase_identity(&api.auth, &headers, false)?;
+    let target = path.target()?;
+    if query.is_some_and(|query| !query.is_empty()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let scope = identity.into();
+    bounded(
+        &api.operations.clone(),
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move {
+            let issued = api
+                .terms
+                .purchases()
+                .issued_record(scope, target.plan_id)
+                .await?;
+            let batch = issued.batch();
+            let line = batch
+                .issued_line(target.purchase_order_id, target.purchase_line_id)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            let requested_delivery = issued.requested_delivery(scope, target)?;
+            let (original_confirmation, latest_confirmation) = match api
+                .terms
+                .confirmations()
+                .original_and_latest(scope, target, &line, batch.issued_at())
+                .await?
+            {
+                Some((original, latest)) => (Some(original), Some(latest)),
+                None => (None, None),
+            };
+            Ok(Json(DeliveryReliability {
+                plan_id: target.plan_id,
+                batch_id: batch.batch_id(),
+                line,
+                requested_delivery,
+                original_confirmation,
+                latest_confirmation,
+                assessment_version: 1,
+                status: "unknown",
+                unavailable_sources: [
+                    "accepted_receipt_timeline_at_cutoff",
+                    "business_date_cutoff",
+                ],
+            }))
+        },
+    )
+    .await
 }
 
 async fn apply(

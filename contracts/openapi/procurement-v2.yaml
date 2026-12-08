@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement review API
-  version: 2.0.0
+  version: 2.1.0
 security:
   - AccessToken: []
 paths:
@@ -102,10 +102,88 @@ paths:
         '403': { description: Missing scoped purchase order read grant }
         '404': { description: No matching issued line in the verified scope }
         '503': { description: Operation capacity exhausted or stored evidence invalid or unavailable }
+  /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getPurchaseLineDeliveryReliabilityV2
+      description: >
+        Requires procurement.purchase-order.read in the verified tenant and organization.
+        Reads one exact immutable issued line, the verified buyer-requested date and the
+        first and latest buyer-reviewed supplier confirmations. Accepts no query parameters
+        or historical cutoff. The assessment is unknown: Inventory's committed checkpoint
+        has no per-receipt acceptance timeline or cutoff watermark, and the supplier date
+        has no business timezone. No on-time quantity, in-full result or due/open status
+        is asserted. This operation neither reads from Inventory nor changes any business state.
+      responses:
+        '200':
+          description: Exact issued line and its confirmation evidence, with explicit unknown reliability
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseLineDeliveryReliability' }
+        '400': { description: 'Invalid scope selectors, path IDs or unexpected query parameters' }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No matching issued line in the verified scope }
+        '503': { description: Operation capacity exhausted or stored evidence invalid or unavailable }
 components:
   securitySchemes:
     AccessToken: { $ref: './procurement-v1.yaml#/components/securitySchemes/AccessToken' }
   schemas:
+    PurchaseLineDeliveryReliability:
+      type: object
+      additionalProperties: false
+      required: [plan_id, batch_id, line, requested_delivery, original_confirmation, latest_confirmation, assessment_version, status, unavailable_sources]
+      properties:
+        plan_id: { $ref: './procurement-v1.yaml#/components/schemas/CanonicalId' }
+        batch_id: { $ref: './procurement-v1.yaml#/components/schemas/CanonicalId' }
+        line: { $ref: './procurement-v1.yaml#/components/schemas/SupplierConfirmationReview/properties/resolution/oneOf/1/properties/line' }
+        requested_delivery:
+          description: The original buyer request verified against approved issuance, or null if unrecorded.
+          oneOf:
+            - $ref: '#/components/schemas/RequestedDelivery'
+            - type: 'null'
+        original_confirmation:
+          description: Revision 1, the first recorded supplier commitment for the whole line; null if unrecorded.
+          oneOf:
+            - $ref: '#/components/schemas/RecordedSupplierCommitment'
+              properties:
+                revision: { const: 1 }
+            - type: 'null'
+        latest_confirmation:
+          description: Latest recorded confirmation, null if unrecorded. Equal to original at revision 1. A later revision may restate the same date and does not replace the original baseline.
+          oneOf:
+            - $ref: '#/components/schemas/RecordedSupplierCommitment'
+            - type: 'null'
+        assessment_version: { type: integer, const: 1 }
+        status: { type: string, const: unknown }
+        unavailable_sources:
+          description: Required sources for evaluating the confirmed date against actual accepted deliveries at a cutoff.
+          const: [accepted_receipt_timeline_at_cutoff, business_date_cutoff]
+      if: { properties: { original_confirmation: { type: 'null' } } }
+      then: { properties: { latest_confirmation: { type: 'null' } } }
+      else: { properties: { latest_confirmation: { type: object } } }
+    RecordedSupplierCommitment:
+      type: object
+      additionalProperties: false
+      required: [revision, confirmed_delivery_date, recorded_at, actor_id, command_id]
+      properties:
+        revision: { $ref: './procurement-v1.yaml#/components/schemas/PositiveRevision' }
+        confirmed_delivery_date: { $ref: './procurement-v1.yaml#/components/schemas/SupplierCalendarDate' }
+        recorded_at:
+          type: string
+          format: date-time
+          description: UTC time the buyer recorded the revision; not the time the supplier made the promise.
+        actor_id:
+          $ref: './procurement-v1.yaml#/components/schemas/CanonicalId'
+          description: Verified buyer who recorded the confirmation. The recorded evidence does not authenticate the supplier.
+        command_id: { $ref: './procurement-v1.yaml#/components/schemas/CanonicalId' }
     DraftPurchaseTerms:
       type: object
       additionalProperties: false

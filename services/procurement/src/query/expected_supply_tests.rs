@@ -57,15 +57,17 @@ async fn mongo_serves_scoped_issuance_and_latest_delivery_without_an_open_balanc
     let db = Client::with_uri_str(uri).await.unwrap().database(&name);
     let store = Store::new(db.clone());
     let terms = store.open_terms().await.unwrap();
-    let router = expected_supply_http::routes().with_state(Api {
-        manual_drafts: store.open_manual_drafts().await.unwrap(),
-        approvals: store.open_approvals().await.unwrap(),
-        store,
-        terms: terms.clone(),
-        budget_policy: None,
-        auth: auth(ACTOR, AUDIENCE, &[READ_PURCHASE_PERMISSION]),
-        operations: Arc::new(Semaphore::new(MAX_OPERATIONS)),
-    });
+    let router = expected_supply_http::routes()
+        .merge(supplier_confirmation_http::routes())
+        .with_state(Api {
+            manual_drafts: store.open_manual_drafts().await.unwrap(),
+            approvals: store.open_approvals().await.unwrap(),
+            store,
+            terms: terms.clone(),
+            budget_policy: None,
+            auth: auth(ACTOR, AUDIENCE, &[READ_PURCHASE_PERMISSION]),
+            operations: Arc::new(Semaphore::new(MAX_OPERATIONS)),
+        });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
@@ -185,7 +187,21 @@ async fn mongo_serves_scoped_issuance_and_latest_delivery_without_an_open_balanc
         };
         serde_json::to_value(record).unwrap()
     };
-    record(0, "2099-01-01").await;
+    let reliability = format!(
+        "/v2/procurement/proposals/by-plan/{plan}/purchase-orders/{}/lines/{}/delivery-reliability",
+        target.purchase_order_id, target.purchase_line_id
+    );
+    let (status, mut assessment) = get(&reliability, local()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(assessment["status"], "unknown");
+    assert_eq!(assessment["requested_delivery"], Value::Null);
+    assert_eq!(assessment["original_confirmation"], Value::Null);
+    assert_eq!(assessment["latest_confirmation"], Value::Null);
+    for outside in [headers(PLAN, ORG), headers(TENANT, PLAN)] {
+        assert_eq!(get(&reliability, outside).await.0, StatusCode::NOT_FOUND);
+    }
+
+    let first = record(0, "2099-01-01").await;
     // The later revision wins even with a historical delivery date.
     let last = record(1, "2020-01-01").await;
     let (status, mut latest) = get(&url, local()).await;
@@ -204,6 +220,37 @@ async fn mongo_serves_scoped_issuance_and_latest_delivery_without_an_open_balanc
         "confirmation_revision": 2, "recorded_at": recorded_at,
     });
     assert_eq!(latest, initial);
+
+    let commitment = |record: &Value| {
+        json!({
+            "revision": record["revision"],
+            "confirmed_delivery_date": record["confirmed_delivery_date"],
+            "recorded_at": record["recorded_at"],
+            "command_id": record["command_id"],
+            "actor_id": ACTOR,
+        })
+    };
+    assessment["original_confirmation"] = commitment(&first);
+    assessment["latest_confirmation"] = commitment(&last);
+    assert_eq!(
+        get(&reliability, local()).await,
+        (StatusCode::OK, assessment)
+    );
+
+    // Keep the latest confirmation intact but invalidate the original source.
+    // The reliability read must not silently rebase to the latest revision.
+    db.collection::<Document>("supplier_confirmation_revisions")
+        .update_one(
+            doc! {"result.command_id": first["command_id"].as_str().unwrap()},
+            doc! {"$set": {"result.confirmed_delivery_date": "2099-01-02"}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&reliability, local()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(get(&url, local()).await.0, StatusCode::OK);
 
     batches
         .update_one(doc! {}, doc! { "$set": { "schemaVersion": 2 } })
