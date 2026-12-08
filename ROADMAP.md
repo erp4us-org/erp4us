@@ -48,10 +48,12 @@ Development checkpoint: 2026-12-07. This is a dependency and priority order, not
 
 ## Demonstrator acceptance sequence
 
+The [engineering and release stages](docs/engineering/release-stages.md) define the evidence for merge, release and exposure. The sequence below tracks demonstrator work; it does not qualify a host or release.
+
 1. **Development ready (verified):** independent repository ownership and exact source/contract pins are established. Keep the last passing source baseline available while qualifying pull-only installation. Toolchain image remediation and adoption remain separate from restricted source-based rehearsal.
 2. **Useful business scenarios:** demonstrate supported Article lookup, reviewable purchase intent and supplier confirmation, and authorized build-blocker evidence. Add bounded inventory availability, document intake, discovery and contextual risk examples where implemented; explicitly label concepts and unsupported cases.
-3. **Restricted-access rehearsal:** the static product showcase precedes the VPS. Prepare the public Platform install inputs, reviewed operator runbook, synthetic seed and reproducible lifecycle. Measure actual host capacity; prove scoped access, no external supplier transmission, backup/restore and demo-only reset. The isolated reset is already demonstrated; scheduled full-stack update/reset on the actual host remains open. Coordinate #144–#158 under #140. No real data, paid provider or public exposure by default; no actual host work without separate approval.
-4. **Public preview:** only after separately approved security, abuse isolation, qualified runtime artifacts, recovery and operational acceptance. Nightly reset applies only to demo data (#153); it must never affect productive data.
+3. **Restricted-access Alpha rehearsal:** prepare the Platform install inputs, reviewed operator runbook, synthetic seed and reproducible Compose lifecycle. Measure actual host capacity; prove scoped access, no external supplier transmission, and demo-only stop and recovery. The isolated reset is already demonstrated; scheduled full-stack update/reset on the actual host remains open. Coordinate #144–#158 under #140. No real data, paid provider or public exposure by default; no actual host work without separate approval.
+4. **Public Alpha:** only after separate approval of the intended exposure, with qualified runtime artifacts and the [Alpha controls](docs/engineering/release-stages.md). Nightly reset applies only to demo data (#153); it must never affect productive data. Broader integration and coordinated backup/restore remain Beta work; production release and operational acceptance remain separate.
 
 ## Roadmap maintenance
 
@@ -90,7 +92,7 @@ See the [preview runbook](docs/development/first-working-erp.md) for the exact s
 | P1 | Procurement and saga history | Shortage creates a proposal; authorized approval produces a purchase order; Inventory posts the receipt, then reserves against the waiting order; show history and recoverable failures in Angular. Restart each participating service and replay duplicates. |
 | P2 | Document lifecycle and external service | Tenant-scoped versioned uploads/downloads with checksums, short-lived URL and orphan cleanup; independent non-Rust example registers through the protocol. |
 | P2 | Agent integration | Authorized agent discovers and uses an allowlisted MCP query and approved write using the same domain rules, with audit, dry run and no mandatory LLM. |
-| Before community preview | Production and community readiness | [License and contribution terms decided](docs/community/licensing.md); validate migrations, backup/restore, sandbox and lifecycle controls; add supply-chain CI, verified builds, screenshots, demo and known limits. Obtain approval before releasing. |
+| Before release or exposure | Community and operational readiness | [License and contribution terms decided](docs/community/licensing.md); document known limits and meet the applicable [stage evidence and approvals](docs/engineering/release-stages.md). Full migration, backup/restore and operational qualification remain prerequisites for production. |
 
 Defer accounting, payroll, general-purpose workflow, WASM, marketplace and multi-region infrastructure until there is a concrete use case. Country-specific tax rules are extension work, not universal core logic. No regulatory compliance is claimed.
 

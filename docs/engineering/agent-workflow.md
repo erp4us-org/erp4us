@@ -22,10 +22,14 @@ The same standards apply to humans and coding agents. Agents MUST load `erp4us-e
 
 Use the [Agent Skills specification](https://agentskills.io/specification). Skills MUST stay concise, link canonical standards via relative Markdown links and avoid installing tools or executing remote scripts. External skills require source, license, content, trust and version review before any proposed import. No external skills are needed here.
 
+## Development PRs
+
+When assigned implementation work, commit the first meaningful slice with DCO sign-off, push it to the task branch and open a draft PR before running costly local integration. Continue on that PR. Run focused local build, lint, type, unit and changed-function checks as applicable. Use the existing hosted CI for expensive integration it covers; verify job selection before relying on it. If CI does not cover relevant behavior, run a focused disposable local proof where feasible or report the gap. A draft can hand off with CI pending; required checks and review still gate merge.
+
 ## Definition of Done
 
 - Understand the actor, outcome, requirement, ADRs and trust boundaries. Inspect comparable code, linked issues and active PRs; resolve overlaps before editing. Read the applicable standards and skills.
 - Deliver a focused, working change without duplicating infrastructure or logic. Preserve existing behavior where promised; document contract, permission, migration, rollback, dependency and operational implications.
-- Add meaningful positive and negative evidence. Run applicable [quality checks](quality-gates.md), including formatting, lint, build and contract checks. Do not bypass a gate. Explicitly record not-run or blocked checks and why.
-- Review the final diff against the [checklist](review-checklist.md). Use an independent review context for significant or security-sensitive changes where available; it cannot replace human or maintainer approval.
-- Update relevant documentation and the PR (or existing issue when no PR exists). Link checks, the diff and outstanding decisions. Sign off your own commits according to the [DCO policy](../../CONTRIBUTING.md#sign-off-your-contributions).
+- Add meaningful positive and negative evidence using the applicable [quality checks](quality-gates.md). Preserve all required checks.
+- Review the final diff against the [checklist](review-checklist.md), then use the normal PR review. Seek additional independent review where risk warrants distinct expertise or evidence; a second agent review is not a routine gate or a substitute for human review.
+- Update relevant documentation and the PR (or existing issue when no PR exists). Record local results, pending hosted checks, and gaps neither path covers, with reasons and links. Sign off your own commits according to the [DCO policy](../../CONTRIBUTING.md#sign-off-your-contributions). Apply the [stage policy](release-stages.md) before publication or exposure.
