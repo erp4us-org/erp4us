@@ -4,6 +4,12 @@
 This records the decision; schema publication and owner adoption follow their
 own reviewed changes.
 
+**Amendment:** [#367] records the [maintainer's 2026-12-08 direction][amendment-input].
+The [amendment below](#amendment--versioned-rounding-and-invoice-tax-evidence)
+supersedes the original default for new calculations and refines unit,
+business-date and tax evidence. The original decision and its examples are
+retained for historical interpretation.
+
 ## Context
 
 A buyer, receiver or seller needs to tell what was agreed, what was measured,
@@ -187,6 +193,117 @@ repository without changing the existing draft or issuance contracts.
 These are dependencies for the remaining [#16] acceptance, not delivery
 claims or prerequisites for the current alpha.
 
+## Amendment — versioned rounding and invoice tax evidence
+
+### Exact values and new calculations
+
+- Keep up to six fractional digits for internal quantities and unit prices.
+  Keep intermediate arithmetic exact, including nonterminating ratios.
+  Use one transaction currency per document, default EUR, and retain EUR,
+  USD, CHF, GBP and CNY support. Accounting-currency reporting and FX are
+  outside this slice.
+- Validate configurable unit increments in the owner's scope (for example
+  `EA` = `1`, `KG`/`M`/`M3` = `0.001`, `H` = `0.01`). Start with
+  Article-specific, revisioned fixed ratios; purchase and sales units
+  default to the stock unit. Require an exact representable result in the
+  applicable stock increment. Catch weight is later and opt-in per
+  Article: distinguish count and valuation units, nominal weight and
+  tolerances, and measured receipt weight used for billing. Timber keeps
+  lot-specific measurement evidence; there is no global mass-to-volume
+  factor. A service line does not require a stock unit or warehouse.
+- For new calculations on an adopting contract, default to exact decimal
+  **half-up (ties away from zero)**. Round the exact simple line net once to
+  the transaction currency's minor-unit scale, then sum the posted nets
+  without further rounding. Half-even remains an explicit versioned policy.
+  Freeze the operands, exact result, applied policy ID, revision, mode and
+  scale, and posted amount. A default change never rewrites saved values;
+  reads and authorized retries return the saved snapshot. If reconstruction
+  is needed, use the frozen evidence and its original policy.
+- Derive the default `BusinessDate` in the posting site's configured IANA
+  zone, or the posting organization's zone when no site applies. Freeze
+  the date and zone with the separate UTC recording instant. Backdating
+  requires an explicit grant and a known open period; deny if either is
+  unknown. Keep finalized records immutable. Correct through a linked
+  reversal or correction, retaining the original and the audit trail.
+
+### Owner policy and compatibility rollout
+
+[Backend #364] publishes `supplier-quote-net-line` revision `1`, mode
+`half-even`, scale `2`, as constants in [Procurement v1][procurement].
+[Backend #366] proves the scoped synthetic OIDC path on that contract, and
+the [UI #130] decoder accepts only that tuple. Use the same owner policy
+ID and existing evidence fields with a distinct immutable revision `2`
+for `half-up` on the adopting path. The revision is a calculation-policy
+version, independent of the Article pack rule revision, HTTP major, and
+NATS payload and transport versions. No new shared SDK type or schema
+major is needed for these values.
+
+1. Keep the existing v1 preview, save, and read operations on revision `1`.
+   Sending revision `2` there, or changing the result while retaining the
+   old tuple, would break the published contract. Updating the UI decoder
+   alone cannot make that change compatible with other v1 consumers.
+2. Prefer additive, explicitly selected quote operations alongside the
+   current ones. The new response contract supports the known revision/mode
+   pairs for historical readback and new calculations; reject unknown or
+   mismatched pairs rather than guessing. New saves bind the reviewed
+   terms, pack evidence and rounding revision under the same verified
+   actor and scope. If the reviewed calculation changes before a first
+   save, require fresh review; an authorized identical retry still returns
+   the original snapshot. Keep revision `2` records out of legacy
+   responses, even when both modes happen to give the same number. If
+   adoption must replace the existing operations in place, the alternative
+   is a separately reviewed Procurement HTTP major with versioned
+   preview/save/read and parallel v1 support during migration. Do not
+   broaden v1's constants or silently change its default.
+3. Coordinate additive conformance examples with [SDK #113], preserving
+   its historical fixtures. Ship owner and UI readers for both revisions
+   before enabling any revision `2` writer. In the subsequent reviewed
+   owner PR, use existing CI to prove v1 isolation, both supported
+   revision/mode pairs, rejected mismatches, stale review, scoped denials
+   and immutable replay across cutover. Roll back by stopping new
+   revision `2` writes and directing new work to the legacy path; retain
+   compatible read/retry access and the stored evidence for revision `2`.
+   UI and optional model tools use the same authorized owner evidence and
+   explicit save, with no independent policy selection by clients.
+
+### Invoice tax and export evidence
+
+An applicable invoice records the EN 16931 / UNCL5305 VAT category and
+applicable rate, with exemption reason or other evidence when required by
+the category and target profile. Start with the extensible category subset
+`S`, `Z`, `E`, `AE`, `K`, `G`, `O`. Quote and order tax evidence is optional;
+unknown tax and gross remain distinct from a determined zero. A category
+or rate alone does not determine tax.
+
+Group the invoice taxable bases by **category and rate**. The category
+taxable base (BT-116) includes applicable line net amounts and document
+charges and allowances assigned to that group. Apply the rate to that
+base and round the category VAT amount (BT-117) according to the applicable
+invoice profile and recorded policy. Sum category VAT amounts for the
+document VAT total. Freeze the category/rate, base, applicable reason,
+rounding evidence and results at issuance.
+
+At export, map `UnitPrice.per` to the item price base quantity (BT-149).
+Price precision of currency decimals plus two and quantity precision of
+four decimals are export defaults only where the target profile permits.
+Validate the target profile, preserve exact values where representable and
+reject lossy export. For Peppol line calculations account for separately
+rounded line charges and allowances under the [profile rules][peppol].
+This defines invoice evidence, not a tax engine, jurisdictional rules or a
+blanket compliance claim.
+
+### Review cases (synthetic)
+
+| Case | Expected evidence |
+| --- | --- |
+| EUR ties at two places | Half-up: `+1.005 → +1.01`, `−1.005 → −1.01`, `+0.025 → +0.03`, `−0.025 → −0.03`. Half-even: `±1.005 → ±1.00` and `±0.025 → ±0.02`. |
+| Saved draft after policy and pack rule changes | A revision `1` draft saved at exact EUR `1.005` still reads and replays as EUR `1.00`, even if a fresh calculation with the same exact net on the adopting path gives EUR `1.01`. A saved `2 CASE × 12 EA/CASE` at EUR `0.45 / 100 EA` retains `24 EA`, exact EUR `0.108` and posted EUR `0.11` after the ratio changes to 10. |
+| Standard-rate invoice | Two EUR `0.03` net lines in category `S` at `19%` give a taxable base of EUR `0.06`. The exact VAT is EUR `0.0114`, rounded to EUR `0.01` for the category, rather than EUR `0.02` from adding separately rounded line VAT. |
+
+This amendment precedes implementation. Adopt it in a subsequent reviewed
+owner PR using existing CI, with no new gate. It does not complete WP1 or
+change Alpha.2 or the administrative lifecycle.
+
 [#16]: https://github.com/erp4us-org/erp4us/issues/16
 [#24]: https://github.com/erp4us-org/erp4us/issues/24
 [#27]: https://github.com/erp4us-org/erp4us/issues/27
@@ -196,11 +313,18 @@ claims or prerequisites for the current alpha.
 [#152]: https://github.com/erp4us-org/erp4us/issues/152
 [#345]: https://github.com/erp4us-org/erp4us/issues/345
 [#354]: https://github.com/erp4us-org/erp4us/issues/354
+[#367]: https://github.com/erp4us-org/erp4us/issues/367
 [approval]: https://github.com/erp4us-org/erp4us/issues/354#issuecomment-7520124079
+[amendment-input]: https://github.com/erp4us-org/erp4us/issues/345#issuecomment-7528050248
+[Backend #364]: https://github.com/erp4us-org/erp4us/pull/364
+[Backend #366]: https://github.com/erp4us-org/erp4us/pull/366
 [SDK #99]: https://github.com/erp4us-org/erp4us-sdk/issues/99
 [merged SDK PR #100]: https://github.com/erp4us-org/erp4us-sdk/pull/100
 [SDK #108]: https://github.com/erp4us-org/erp4us-sdk/pull/108
+[SDK #113]: https://github.com/erp4us-org/erp4us-sdk/issues/113
 [UI #122]: https://github.com/erp4us-org/erp4us-ui/pull/122
+[UI #130]: https://github.com/erp4us-org/erp4us-ui/pull/130
+[peppol]: https://docs.peppol.eu/poacc/billing/3.0/bis/
 [pinned decision brief]: https://github.com/erp4us-org/erp4us-sdk/blob/51f914f8c81d83e7eac7f96a1993a9105c1e1d11/docs/compatibility/value-vocabulary-decision-brief.md
 [sdk-tree]: https://github.com/erp4us-org/erp4us-sdk/tree/fd3dc47e7d700d1bc1678a51a3f618415b0e5521/contracts/schemas
 [UOM-001/002]: ../requirements/catalog/UOM.yaml
