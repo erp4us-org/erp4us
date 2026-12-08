@@ -181,7 +181,8 @@ async fn pack_rule(
     .await
     .map_err(|_| Failure::Unavailable)??
     .ok_or(Failure::NotFound)?;
-    let rule: PackRule = serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
+    let JsonObject(rule): JsonObject<PackRule> =
+        serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
     rule.validate(scope, article)?;
     Ok(rule)
 }

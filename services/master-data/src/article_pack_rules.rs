@@ -21,6 +21,7 @@ use std::{fmt, marker::PhantomData, time::Duration};
 use uuid::Uuid;
 
 const DB_TIMEOUT: Duration = Duration::from_secs(2);
+const SCHEMA_VERSION: i32 = 1;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -120,7 +121,7 @@ pub(crate) async fn ensure_index(database: &Database) -> mongodb::error::Result<
 }
 
 async fn latest(store: &Store, scope: Scope, id: Uuid) -> mongodb::error::Result<Option<Record>> {
-    collection(store.database())
+    let record = collection(store.database())
         .find_one(doc! {
             "rule.tenant_id": scope.tenant.to_string(),
             "rule.organization_id": scope.organization.to_string(),
@@ -128,7 +129,16 @@ async fn latest(store: &Store, scope: Scope, id: Uuid) -> mongodb::error::Result
         })
         .sort(doc! { "rule.revision": -1 })
         .max_time(DB_TIMEOUT)
-        .await
+        .await?;
+    if record
+        .as_ref()
+        .is_some_and(|row| row.schema_version != SCHEMA_VERSION)
+    {
+        return Err(mongodb::error::Error::custom(
+            "Unsupported Article pack rule schema",
+        ));
+    }
+    Ok(record)
 }
 
 fn valid_ratio(value: &str, scale: u8) -> bool {
@@ -253,7 +263,7 @@ pub(crate) async fn revise(
             stock_per_purchase: command.stock_per_purchase,
             stock_scale: command.stock_scale,
         },
-        schema_version: 1,
+        schema_version: SCHEMA_VERSION,
         recorded_by: scope.actor,
         recorded_at: DateTime::now(),
     };

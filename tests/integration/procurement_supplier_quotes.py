@@ -51,6 +51,10 @@ def exercise(origin, manage):
         "code": f"QUOTE-{uuid4().hex[:12].upper()}", "name": "Fixture Supplier", "roles": ["supplier"],
     })
     assert status == 201
+    status, _, foreign_supplier = master("/v1/partners:register", {
+        "code": f"QUOTE-{uuid4().hex[:12].upper()}", "name": "Foreign Supplier", "roles": ["supplier"],
+    }, bearer=token(subject="synthetic-foreign-supplier-writer"), scope=(TENANT, OTHER_ORGANIZATION))
+    assert status == 201
     command = fixture["save_draft"]
     command["terms"].update(article_id=article_id, supplier_id=supplier["id"])
     command.update(rule_id=rule["rule_id"], rule_revision=rule["revision"])
@@ -75,7 +79,7 @@ def exercise(origin, manage):
     assert call(command, bearer=denied)[0] == 403
     no_rule = article()
     reject(404, lambda terms: terms.update(article_id=no_rule))
-    reject(422, lambda terms: terms.update(supplier_id=str(uuid4())))
+    reject(422, lambda terms: terms.update(supplier_id=foreign_supplier["id"]))
     for value in ("0", "0.5", "999999999999999999"):
         reject(422, lambda terms: terms["quantity"].update(value=value))
     reject(422, lambda terms: terms["unit_price"]["per"].update(unit="KG"))
@@ -123,6 +127,22 @@ def exercise(origin, manage):
     assert status == 201
     assert new["calculation"]["stock_quantity"] == {"value": "20", "unit": "EA"}
     assert new["calculation"]["rounded_net"] == {"amount": "0.09", "currency": "EUR"}
+
+    status, _, fractional_rule = master(rule_path, {
+        **rule_input, "expected_revision": 2, "purchase_scale": 1,
+        "stock_per_purchase": {"value": "10", "unit": "EA"},
+    })
+    assert status == 201 and fractional_rule["revision"] == 3
+    fractional_terms = {
+        **command["terms"], "quantity": {"value": "0.5", "unit": "CASE"},
+        "unit_price": {"amount": "1.2", "currency": "CHF", "per": {"value": "0.5", "unit": "CASE"}},
+    }
+    status, _, fractional = call({**command, "rule_revision": 3, "terms": fractional_terms},
+                                 target=prefix + str(uuid4()))
+    assert status == 201
+    assert fractional["calculation"]["terms"] == fractional_terms
+    assert fractional["calculation"]["stock_quantity"] == {"value": "5", "unit": "EA"}
+    assert fractional["calculation"]["rounded_net"] == {"amount": "1.20", "currency": "CHF"}
 
     manage("restart", "procurement")
     wait_until_ready(origin)

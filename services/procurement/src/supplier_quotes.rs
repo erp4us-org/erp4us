@@ -88,6 +88,7 @@ pub(super) struct PackRule {
     organization_id: Uuid,
     purchase_unit: String,
     purchase_scale: u8,
+    #[serde(deserialize_with = "object")]
     stock_per_purchase: Quantity,
     stock_scale: u8,
 }
