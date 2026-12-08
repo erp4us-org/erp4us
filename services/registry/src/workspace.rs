@@ -90,7 +90,7 @@ enum ResultBody {
     SupplierQuoteReview {
         source: Source,
         #[serde(flatten)]
-        handoff: quote::Handoff,
+        handoff: Box<quote::Handoff>,
     },
 }
 
@@ -221,7 +221,10 @@ async fn evaluate(
             .owners
             .preview_quote(&mut handoff, grants.scope, &bearer)
             .await?;
-        return Ok(Json(ResultBody::SupplierQuoteReview { source, handoff }));
+        return Ok(Json(ResultBody::SupplierQuoteReview {
+            source,
+            handoff: Box::new(handoff),
+        }));
     }
     let Some(read) = workspace.owners.read(intent, warehouse) else {
         return Ok(clarify(Clarification::Warehouse));

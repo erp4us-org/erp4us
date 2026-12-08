@@ -231,9 +231,10 @@ def verify_quote(file, config, env):
 
             rule = calculation["pack_rule"]
             rule["revision"] += 1
+            assert preview()["preview"]["pack_rule"]["revision"] == rule["revision"]
             rule["stock_per_purchase"]["value"] = "10"
             preview(status=409)
-            assert len(seen) == 4
+            assert len(seen) == 5
             calculation["review_token"] = "must-not-return"
             preview(status=503)
 
