@@ -140,7 +140,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped read grant. }
         '404': { description: Draft not found in the verified scope. }
-        '503': { description: Persistence unavailable, capacity exhausted or unsupported or inconsistent stored policy evidence. }
+        '503': { description: 'Persistence unavailable, capacity exhausted, or stored policy evidence unsupported or inconsistent.' }
   /v1/procurement/manual-draft-preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }

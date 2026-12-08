@@ -118,6 +118,57 @@ struct Rounding {
     scale: u8,
 }
 
+const POLICY_ID: &str = "supplier-quote-net-line";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Policy {
+    HalfEven,
+    HalfUp,
+}
+
+impl Policy {
+    const fn version(self) -> (i32, &'static str) {
+        match self {
+            Self::HalfEven => (1, "half-even"),
+            Self::HalfUp => (2, "half-up"),
+        }
+    }
+
+    fn evidence(self, currency: Currency) -> Rounding {
+        let (revision, mode) = self.version();
+        Rounding {
+            policy: POLICY_ID.into(),
+            revision,
+            mode: mode.into(),
+            scale: currency.minor_scale(),
+        }
+    }
+}
+
+impl Calculation {
+    fn saved_policy(&self) -> Result<Policy, Failure> {
+        let evidence = &self.rounding;
+        if evidence.policy != POLICY_ID
+            || evidence.scale != self.terms.unit_price.currency.minor_scale()
+            || self.terms.unit_price.currency != self.rounded_net.currency
+        {
+            return Err(Failure::Unavailable);
+        }
+        [Policy::HalfEven, Policy::HalfUp]
+            .into_iter()
+            .find(|policy| policy.version() == (evidence.revision, evidence.mode.as_str()))
+            .ok_or(Failure::Unavailable)
+    }
+
+    fn validate_saved_rounding(&self) -> Result<(), Failure> {
+        let policy = self.saved_policy()?;
+        if self.unrounded_net.round(self.rounding.scale, policy)? != self.rounded_net.amount {
+            return Err(Failure::Unavailable);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Draft {
     #[serde(with = "canonical_id")]
@@ -167,6 +218,7 @@ impl Terms {
         self,
         rule: PackRule,
         supplier: Supplier,
+        policy: Policy,
     ) -> Result<Calculation, Failure> {
         if self.quote_reference.trim().is_empty()
             || self.quote_reference.chars().count() > 240
@@ -190,7 +242,7 @@ impl Terms {
         let amount = Decimal::parse(&price.amount, 6)?;
         let currency = price.currency;
         let scale = currency.minor_scale();
-        let (unrounded_net, rounded) = net(priced_quantity, &amount, &basis, scale)?;
+        let (unrounded_net, rounded) = net(priced_quantity, &amount, &basis, scale, policy)?;
         Ok(Calculation {
             terms: self,
             supplier,
@@ -204,12 +256,7 @@ impl Terms {
                 amount: rounded,
                 currency,
             },
-            rounding: Rounding {
-                policy: "supplier-quote-net-line".into(),
-                revision: 1,
-                mode: "half-even".into(),
-                scale,
-            },
+            rounding: policy.evidence(currency),
         })
     }
 }
