@@ -15,6 +15,9 @@ def exercise(origin, manage):
         raise RuntimeError("Supplier quote tests require an isolated, named project")
 
     fixture = json.loads(Path("contracts/examples/procurement/supplier-quote-draft-v1.json").read_text())
+    policy_fixture = json.loads(
+        Path("contracts/examples/procurement/supplier-quote-policy-versioned.json").read_text()
+    )
     buyer = token(subject="synthetic-quote-buyer")
     denied = token(subject="synthetic-reader")
 
@@ -62,6 +65,7 @@ def exercise(origin, manage):
     prefix = "/v1/procurement/supplier-quote-drafts/"
     path = prefix + draft_id
     preview_path = "/v1/procurement/supplier-quote-draft-preview"
+    policy_preview = preview_path + "/policy-versioned"
 
     def call(body=None, *, target=path, bearer=buyer, **kwargs):
         return request(target, json.dumps(body).encode() if body is not None else None,
@@ -115,11 +119,53 @@ def exercise(origin, manage):
     for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
         assert call(scope=scope)[0] == call(command, scope=scope)[0] == 404
 
+    historical = policy_fixture["historical_half_even_draft"]
+    half_up = policy_fixture["half_up_reader_example"]["calculation"]
+    for calculation in (historical["calculation"], half_up):
+        calculation["terms"].update(article_id=article_id, supplier_id=supplier["id"])
+        calculation.update(pack_rule=rule, supplier=expected["calculation"]["supplier"])
+    historical["draft_id"] = str(uuid4())
+    tie_path = prefix + historical["draft_id"]
+    policy_read = tie_path + "/policy-versioned"
+    tie_terms = historical["calculation"]["terms"]
+    tie_command = {**command, "terms": tie_terms}
+    assert call(tie_terms, target=preview_path)[0::2] == (200, historical["calculation"])
+    status, headers, preview = call(tie_terms, target=policy_preview)
+    assert (status, headers["Cache-Control"], preview) == (200, "no-store", half_up)
+    assert call(tie_command, target=policy_read)[0] == 405
+    assert call(target=tie_path)[0] == call(target=policy_read)[0] == 404
+    assert call({**tie_terms, "rounding": half_up["rounding"]}, target=policy_preview)[0] == 400
+    assert call({**tie_command, "rounding": half_up["rounding"]}, target=tie_path)[0] == 400
+    for bearer, expected_status in ((None, 401), (denied, 403)):
+        assert call(tie_terms, target=policy_preview, bearer=bearer)[0] == expected_status
+        assert call(target=policy_read, bearer=bearer)[0] == expected_status
+
+    nonterminating_terms = {
+        **tie_terms, "quantity": {"value": "1", "unit": "CASE"},
+        "unit_price": {"amount": "0.044999", "currency": "EUR", "per": {"value": "3", "unit": "CASE"}},
+    }
+    status, _, nonterminating = call(nonterminating_terms, target=policy_preview)
+    assert status == 200 and nonterminating["rounding"] == half_up["rounding"]
+    assert nonterminating["unrounded_net"] == {"numerator": "44999", "denominator": "3000000", "decimal": None}
+    assert nonterminating["rounded_net"] == {"amount": "0.01", "currency": "EUR"}
+
+    assert call(tie_command, target=tie_path)[0::2] == (201, historical)
+    status, headers, saved = call(target=policy_read)
+    assert (status, headers["Cache-Control"], saved) == (200, "no-store", historical)
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        assert call(target=policy_read, scope=scope)[0] == 404
+        assert call(tie_terms, target=policy_preview, scope=scope)[0] == 404
+    assert call({**tie_terms, "supplier_id": foreign_supplier["id"]}, target=policy_preview)[0] == 422
+
     status, _, next_rule = master(rule_path, {
         **rule_input, "expected_revision": 1, "stock_per_purchase": {"value": "10", "unit": "EA"},
     })
     assert status == 201 and next_rule["rule_id"] == rule["rule_id"] and next_rule["revision"] == 2
     assert call(command)[0::2] == (200, expected)
+    assert call(target=policy_read)[0::2] == call(tie_command, target=tie_path)[0::2] == (200, historical)
+    status, _, revised = call(tie_terms, target=policy_preview)
+    assert status == 200 and revised["pack_rule"] == next_rule
+    assert revised["stock_quantity"] == {"value": "20", "unit": "EA"}
     next_path = prefix + str(uuid4())
     assert call(command, target=next_path)[0] == 409
     assert call(target=next_path)[0] == 404
@@ -149,6 +195,8 @@ def exercise(origin, manage):
     manage("stop", "master-data")
     try:
         assert call()[0::2] == call(command)[0::2] == (200, expected)
+        assert call(target=policy_read)[0::2] == (200, historical)
+        assert call(tie_terms, target=policy_preview)[0] == 503
         unavailable = prefix + str(uuid4())
         assert call(command, target=unavailable)[0] == 503
         assert call(target=unavailable)[0] == 404

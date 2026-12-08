@@ -1,10 +1,12 @@
 //! Nonnegative ADR 0009 amounts and quantities. Only the final net is rounded.
-use super::Failure;
-use num_bigint::BigUint;
+use super::{Failure, Policy};
+use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
 use serde::{Deserialize, Serialize};
 
 const INTEGER_DIGITS: usize = 18;
+// Two operands of up to 24 digits and a scale adjustment of up to six.
+const MAX_RATIO_DIGITS: usize = 54;
 
 #[derive(Debug)]
 pub(super) struct Decimal {
@@ -12,11 +14,39 @@ pub(super) struct Decimal {
     scale: u8,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct ExactNet {
     numerator: String,
     denominator: String,
     decimal: Option<String>,
+}
+
+impl ExactNet {
+    fn from_ratio(numerator: &BigUint, denominator: &BigUint) -> Self {
+        let gcd = numerator.gcd(denominator);
+        let numerator = numerator / &gcd;
+        let denominator = denominator / gcd;
+        Self {
+            decimal: terminating_decimal(&numerator, &denominator),
+            numerator: numerator.to_string(),
+            denominator: denominator.to_string(),
+        }
+    }
+
+    pub(super) fn round(&self, scale: u8, policy: Policy) -> Result<String, Failure> {
+        let parse = |text: &str| {
+            if text.len() > MAX_RATIO_DIGITS {
+                return Err(Failure::Unavailable);
+            }
+            text.parse::<BigUint>().map_err(|_| Failure::Unavailable)
+        };
+        let numerator = parse(&self.numerator)?;
+        let denominator = parse(&self.denominator)?;
+        if denominator.bits() == 0 || *self != Self::from_ratio(&numerator, &denominator) {
+            return Err(Failure::Unavailable);
+        }
+        round_net(numerator, &denominator, scale, policy).map_err(|_| Failure::Unavailable)
+    }
 }
 
 impl Decimal {
@@ -128,35 +158,44 @@ pub(super) fn net(
     amount: &Decimal,
     basis: &Decimal,
     minor_scale: u8,
+    policy: Policy,
 ) -> Result<(ExactNet, String), Failure> {
     // All operands are bounded on entry; intermediate precision may need more
     // than 128 bits even when both the exact and rounded amounts are in range.
     let numerator = &quantity.units * &amount.units * power_of_ten(u32::from(basis.scale));
     let denominator =
         &basis.units * power_of_ten(u32::from(quantity.scale) + u32::from(amount.scale));
-    if numerator >= &denominator * amount_ceiling(0) {
+    let exact = ExactNet::from_ratio(&numerator, &denominator);
+    let rounded = round_net(numerator, &denominator, minor_scale, policy)?;
+    Ok((exact, rounded))
+}
+
+fn round_net(
+    numerator: BigUint,
+    denominator: &BigUint,
+    minor_scale: u8,
+    policy: Policy,
+) -> Result<String, Failure> {
+    if numerator >= denominator * amount_ceiling(0) {
         return Err(Failure::Invalid);
     }
-    let minor_units = &numerator * power_of_ten(u32::from(minor_scale));
-    let (mut rounded, remainder) = minor_units.div_rem(&denominator);
+    let rounded = round_ratio(&numerator.into(), denominator, minor_scale, policy);
+    if rounded.magnitude() >= &amount_ceiling(minor_scale) {
+        return Err(Failure::Invalid);
+    }
+    Ok(fixed(rounded.magnitude(), usize::from(minor_scale)))
+}
+
+fn round_ratio(numerator: &BigInt, denominator: &BigUint, scale: u8, policy: Policy) -> BigInt {
+    let minor_units = numerator.magnitude() * power_of_ten(u32::from(scale));
+    let (mut rounded, remainder) = minor_units.div_rem(denominator);
     let twice_remainder = remainder * 2u8;
-    if twice_remainder > denominator || (twice_remainder == denominator && rounded.is_odd()) {
+    if twice_remainder > *denominator
+        || (twice_remainder == *denominator && (policy == Policy::HalfUp || rounded.is_odd()))
+    {
         rounded += 1u8;
     }
-    if rounded >= amount_ceiling(minor_scale) {
-        return Err(Failure::Invalid);
-    }
-    let gcd = numerator.gcd(&denominator);
-    let numerator = numerator / &gcd;
-    let denominator = denominator / gcd;
-    Ok((
-        ExactNet {
-            decimal: terminating_decimal(&numerator, &denominator),
-            numerator: numerator.to_string(),
-            denominator: denominator.to_string(),
-        },
-        fixed(&rounded, usize::from(minor_scale)),
-    ))
+    BigInt::from_biguint(numerator.sign(), rounded)
 }
 
 #[cfg(test)]
@@ -173,7 +212,14 @@ mod tests {
             ("0", "24", "0.00", Some("0")),
             ("0.1", "72", "0.03", None),
         ] {
-            let (exact, result) = net(&parse("24"), &parse(price), &parse(basis), 2).unwrap();
+            let (exact, result) = net(
+                &parse("24"),
+                &parse(price),
+                &parse(basis),
+                2,
+                Policy::HalfEven,
+            )
+            .unwrap();
             assert_eq!(rounded, result);
             assert_eq!(exact.decimal.as_deref(), decimal);
             if decimal.is_none() {
@@ -183,16 +229,55 @@ mod tests {
     }
 
     #[test]
+    fn rounds_signed_ties_symmetrically_at_the_currency_scale() {
+        let denominator = BigUint::from(1000u32);
+        for (numerator, even, up) in [
+            (1005, 100, 101),
+            (-1005, -100, -101),
+            (25, 2, 3),
+            (-25, -2, -3),
+            (-4, 0, 0),
+        ] {
+            for (policy, expected) in [(Policy::HalfEven, even), (Policy::HalfUp, up)] {
+                assert_eq!(
+                    round_ratio(&BigInt::from(numerator), &denominator, 2, policy),
+                    BigInt::from(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rounds_the_sdk_nonterminating_ratio_without_intermediate_quantization() {
+        let (exact, rounded) = net(
+            &Decimal::positive("1", 0).unwrap(),
+            &Decimal::parse("0.044999", 6).unwrap(),
+            &Decimal::positive("3", 0).unwrap(),
+            2,
+            Policy::HalfUp,
+        )
+        .unwrap();
+        assert_eq!(
+            (&*exact.numerator, &*exact.denominator),
+            ("44999", "3000000")
+        );
+        assert_eq!(exact.decimal, None);
+        assert_eq!(rounded, "0.01");
+    }
+
+    #[test]
     fn preserves_large_valid_operands_and_rejects_exact_and_rounded_overflow() {
         let parse = |value| Decimal::parse(value, 6).unwrap();
         let quantity = parse("999999999999999999.999999");
         let amount = parse("999999999999999999.99");
         assert_eq!(
-            net(&quantity, &amount, &quantity, 2).unwrap().1,
+            net(&quantity, &amount, &quantity, 2, Policy::HalfEven)
+                .unwrap()
+                .1,
             "999999999999999999.99"
         );
-        assert!(net(&quantity, &parse("2"), &parse("1"), 2).is_err());
-        assert!(net(&quantity, &parse("1"), &parse("1"), 2).is_err());
+        assert!(net(&quantity, &parse("2"), &parse("1"), 2, Policy::HalfEven).is_err());
+        assert!(net(&quantity, &parse("1"), &parse("1"), 2, Policy::HalfEven).is_err());
         assert!(quantity.multiply(&parse("2")).at_stock_scale(6).is_err());
         assert!(parse("1.1").at_stock_scale(0).is_err());
         assert_eq!(

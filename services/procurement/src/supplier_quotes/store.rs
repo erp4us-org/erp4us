@@ -1,4 +1,4 @@
-use super::{Calculation, Command, Draft, Failure};
+use super::{Calculation, Command, Draft, Failure, Policy};
 use crate::{
     Scope,
     drafts::Status,
@@ -32,13 +32,32 @@ struct Record {
     draft: Draft,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DraftView {
+    Legacy,
+    PolicyVersioned,
+}
+
 impl Record {
+    fn into_draft(self, view: DraftView) -> Result<Draft, Failure> {
+        let saved = &self.draft.calculation;
+        match view {
+            DraftView::Legacy if saved.saved_policy()? != Policy::HalfEven => {
+                return Err(Failure::NotFound);
+            }
+            DraftView::Legacy => {}
+            DraftView::PolicyVersioned => saved.validate_saved_rounding()?,
+        }
+        Ok(self.draft)
+    }
+
     fn replay(self, actor_id: Uuid, command: &Command) -> Result<Draft, Failure> {
         let saved = &self.draft.calculation;
         if self.actor_id != actor_id
             || saved.terms != command.terms
             || (saved.pack_rule.rule_id, saved.pack_rule.revision)
                 != (command.rule_id, command.rule_revision)
+            || saved.saved_policy()? != Policy::HalfEven
         {
             return Err(Failure::Conflict);
         }
@@ -88,11 +107,16 @@ impl Store {
         Ok(record)
     }
 
-    pub(crate) async fn get(&self, scope: Scope, draft_id: Uuid) -> Result<Draft, Failure> {
+    pub(crate) async fn get(
+        &self,
+        scope: Scope,
+        draft_id: Uuid,
+        view: DraftView,
+    ) -> Result<Draft, Failure> {
         self.read(scope, draft_id)
             .await?
-            .map(|row| row.draft)
-            .ok_or(Failure::NotFound)
+            .ok_or(Failure::NotFound)?
+            .into_draft(view)
     }
 
     pub(crate) async fn replay(
@@ -139,4 +163,85 @@ impl Store {
 pub(crate) enum InsertFailure {
     Duplicate,
     Unavailable,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn examples() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../contracts/examples/procurement/supplier-quote-policy-versioned.json"
+        ))
+        .unwrap()
+    }
+
+    fn record(snapshot: &Value) -> Record {
+        let draft: Draft = serde_json::from_value(snapshot.clone()).unwrap();
+        Record {
+            tenant_id: draft.calculation.pack_rule.tenant_id,
+            organization_id: draft.calculation.pack_rule.organization_id,
+            actor_id: Uuid::nil(),
+            recorded_at: DateTime::from_millis(0),
+            schema_version: SCHEMA_VERSION,
+            draft,
+        }
+    }
+
+    #[test]
+    fn versioned_read_returns_both_frozen_snapshots_and_legacy_never_returns_revision_two() {
+        let examples = examples();
+        let historical = &examples["historical_half_even_draft"];
+        let half_up = &examples["half_up_reader_example"];
+        for snapshot in [historical, half_up] {
+            let result = record(snapshot)
+                .into_draft(DraftView::PolicyVersioned)
+                .unwrap();
+            assert_eq!(serde_json::to_value(result).unwrap(), *snapshot);
+        }
+        let legacy = record(historical).into_draft(DraftView::Legacy).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), *historical);
+        assert_eq!(
+            record(half_up).into_draft(DraftView::Legacy).unwrap_err(),
+            Failure::NotFound
+        );
+        let saved = record(half_up);
+        let rule = &saved.draft.calculation.pack_rule;
+        let command = Command {
+            terms: saved.draft.calculation.terms.clone(),
+            rule_id: rule.rule_id,
+            rule_revision: rule.revision,
+        };
+        assert_eq!(
+            saved.replay(Uuid::nil(), &command).unwrap_err(),
+            Failure::Conflict
+        );
+    }
+
+    #[test]
+    fn versioned_read_rejects_unknown_or_inconsistent_frozen_evidence() {
+        let examples = examples();
+        let half_up = &examples["half_up_reader_example"];
+        for (field, invalid) in [
+            ("/rounding/policy", json!("other")),
+            ("/rounding/revision", json!(3)),
+            ("/rounding/mode", json!("half-even")),
+            ("/rounding/scale", json!(3)),
+            ("/rounded_net/currency", json!("CHF")),
+            ("/rounded_net/amount", json!("1.00")),
+            ("/unrounded_net/decimal", json!("1.004")),
+            ("/unrounded_net/denominator", json!("0")),
+        ] {
+            let mut snapshot = half_up.clone();
+            *snapshot["calculation"].pointer_mut(field).unwrap() = invalid;
+            assert_eq!(
+                record(&snapshot)
+                    .into_draft(DraftView::PolicyVersioned)
+                    .unwrap_err(),
+                Failure::Unavailable,
+                "{field}"
+            );
+        }
+    }
 }

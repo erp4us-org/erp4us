@@ -9,7 +9,8 @@ use crate::{
     material_plan::canonical_uuid,
     partners,
     supplier_quotes::{
-        Calculation, Command, Draft, Failure, PackRule, Terms, store::InsertFailure,
+        Calculation, Command, Draft, Failure, PackRule, Policy, Terms,
+        store::{DraftView, InsertFailure},
     },
 };
 use axum::{
@@ -31,11 +32,22 @@ pub(super) fn routes() -> Router<Api> {
     Router::new()
         .route(
             "/v1/procurement/supplier-quote-draft-preview",
-            post(preview),
+            post(|State(api), request| preview(api, request, Policy::HalfEven)),
+        )
+        .route(
+            "/v1/procurement/supplier-quote-draft-preview/policy-versioned",
+            post(|State(api), request| preview(api, request, Policy::HalfUp)),
         )
         .route(
             "/v1/procurement/supplier-quote-drafts/{draft_id}",
-            get(lookup).post(save),
+            get(|State(api), headers, Path(id)| lookup(api, headers, id, DraftView::Legacy))
+                .post(save),
+        )
+        .route(
+            "/v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned",
+            get(|State(api), headers, Path(id)| {
+                lookup(api, headers, id, DraftView::PolicyVersioned)
+            }),
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
@@ -62,23 +74,29 @@ fn writer(api: &Api, headers: &HeaderMap) -> Result<(Identity, HeaderValue), Sta
 }
 
 async fn lookup(
-    State(api): State<Api>,
+    api: Api,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    id: String,
+    view: DraftView,
 ) -> Result<Json<Draft>, StatusCode> {
     let identity = canonical_identity(authorize(&api.auth, &headers, READ)?, &headers)?;
     let id = canonical_uuid(&id).ok_or(StatusCode::BAD_REQUEST)?;
     bounded(
         &api.operations,
         Instant::now() + LOOKUP_TIMEOUT,
-        async move { Ok(Json(api.supplier_quotes.get(identity.into(), id).await?)) },
+        async move {
+            Ok(Json(
+                api.supplier_quotes.get(identity.into(), id, view).await?,
+            ))
+        },
     )
     .await
 }
 
 async fn preview(
-    State(api): State<Api>,
+    api: Api,
     request: Request,
+    policy: Policy,
 ) -> Result<Json<Calculation>, StatusCode> {
     let (identity, bearer) = writer(&api, request.headers())?;
     let Json(JsonObject(terms)) = Json::<JsonObject<Terms>>::from_request(request, &api)
@@ -88,7 +106,7 @@ async fn preview(
         &api.operations,
         Instant::now() + LOOKUP_TIMEOUT,
         async move {
-            calculate(terms, None, &bearer, identity.into())
+            calculate(terms, None, &bearer, identity.into(), policy)
                 .await
                 .map(Json)
         },
@@ -123,6 +141,7 @@ async fn save(
             Some((command.rule_id, command.rule_revision)),
             &bearer,
             scope,
+            Policy::HalfEven,
         )
         .await?;
         before(deadline)?;
@@ -146,6 +165,7 @@ async fn calculate(
     expected: Option<(Uuid, i32)>,
     bearer: &HeaderValue,
     scope: Scope,
+    policy: Policy,
 ) -> Result<Calculation, StatusCode> {
     let (rule, suppliers) = tokio::join!(pack_rule(terms.article_id, bearer, scope), async {
         partners::resolve(bearer, scope, std::iter::once(terms.supplier_id))
@@ -162,7 +182,7 @@ async fn calculate(
     let supplier = suppliers?
         .remove(&terms.supplier_id)
         .ok_or(Failure::Unavailable)?;
-    terms.calculate(rule, supplier).map_err(Into::into)
+    terms.calculate(rule, supplier, policy).map_err(Into::into)
 }
 
 async fn pack_rule(

@@ -913,6 +913,48 @@ for invalid in (0, "0", "1.0", "1e2", "1000000000000000000", "0.0000001"):
         **terms["unit_price"], "per": {"value": invalid, "unit": "EA"},
     }})
 
+policy_fixture = load(ROOT / "examples/procurement/supplier-quote-policy-versioned.json")
+historical = policy_fixture["historical_half_even_draft"]
+half_up = policy_fixture["half_up_reader_example"]
+quote_uri = (ROOT / "openapi/procurement-v1.yaml").as_uri()
+policy_preview_path = "/v1/procurement/supplier-quote-draft-preview/policy-versioned"
+policy_read_path = "/v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned"
+for path, method, operation in (
+    (policy_preview_path, "post", "previewPolicyVersionedSupplierQuoteDraft"),
+    (policy_read_path, "get", "getPolicyVersionedSupplierQuoteDraft"),
+):
+    endpoint = procurement_api["paths"][path]
+    assert set(endpoint) == {"parameters", method}
+    assert endpoint[method]["operationId"] == operation
+
+def quote_response(path, method):
+    pointer = path.replace("~", "~0").replace("/", "~1")
+    return Draft202012Validator(
+        {"$ref": f"{quote_uri}#/paths/{pointer}/{method}/responses/200/content/application~1json/schema"},
+        registry=quote_registry, format_checker=FormatChecker(),
+    )
+
+policy_preview = quote_response(policy_preview_path, "post")
+policy_reader = quote_response(policy_read_path, "get")
+policy_reader.validate(historical)
+policy_reader.validate(half_up)
+policy_preview.validate(half_up["calculation"])
+assert not policy_preview.is_valid(historical["calculation"])
+legacy_reader = Draft202012Validator(
+    {"$ref": f"{quote_uri}#/components/schemas/SupplierQuoteDraft"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+legacy_reader.validate(historical)
+assert not legacy_reader.is_valid(half_up)
+for invalid_evidence in (
+    {"policy": "other"}, {"revision": 3}, {"revision": 1}, {"mode": "half-even"}, {"scale": 3},
+):
+    calculation = {**half_up["calculation"],
+                   "rounding": {**half_up["calculation"]["rounding"], **invalid_evidence}}
+    assert not policy_preview.is_valid(calculation)
+    assert not policy_reader.is_valid({**half_up, "calculation": calculation})
+assert not quote_terms.is_valid({**terms, "rounding": half_up["calculation"]["rounding"]})
+
 v2_preview_path = "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview"
 v2_read_path = (
     "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/"
