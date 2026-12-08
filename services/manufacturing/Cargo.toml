@@ -9,9 +9,6 @@ publish = false
 [features]
 preview-execution-proof = [
     "dep:erp4us-messaging",
-    "dep:http-body-util",
-    "dep:hyper",
-    "dep:hyper-util",
     "dep:time",
     "tokio/signal",
 ]
@@ -20,9 +17,9 @@ preview-execution-proof = [
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging = { workspace = true, optional = true }
-http-body-util = { version = "=0.1.5", optional = true }
-hyper = { version = "=1.12.0", features = ["client", "http1"], optional = true }
-hyper-util = { version = "=0.1.21", features = ["tokio"], optional = true }
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
 mongodb = "=3.10.2"
 serde.workspace = true
 serde_json.workspace = true
@@ -34,9 +31,6 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 erp4us-messaging.workspace = true
-http-body-util = "=0.1.5"
-hyper = { version = "=1.12.0", features = ["client", "http1"] }
-hyper-util = { version = "=0.1.21", features = ["tokio"] }
 time = { version = "=0.3.55", features = ["formatting"] }
 
 [lints]

@@ -1,3 +1,4 @@
+mod bom;
 mod domain;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod run_release;
@@ -11,7 +12,7 @@ use axum::{
     routing::{get, post},
 };
 use domain::{Catalog, Demand, PlanError};
-use erp4us_identity::{Auth, Denial};
+use erp4us_identity::{Auth, Denial, Scope};
 use mongodb::{
     Client, Collection, Database,
     bson::{self, Document, doc},
@@ -25,6 +26,8 @@ const PLAN_READ: &str = "manufacturing.plan.read";
 #[derive(Deserialize)]
 struct Record {
     catalog: Catalog,
+    #[serde(default, rename = "authoredRecipes")]
+    authored_recipes: Vec<domain::Recipe>,
 }
 
 #[derive(Clone)]
@@ -100,6 +103,7 @@ async fn serve(database: Database) -> io::Result<()> {
         )
         .route("/v1/manufacturing/products", get(products))
         .route("/v1/manufacturing/requirements:preview", post(plan))
+        .merge(bom::routes())
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
                 let mut response: Response = next.run(request).await;
@@ -177,15 +181,16 @@ fn scope_filter(tenant: Uuid, organization: Uuid) -> Document {
     doc! { "_id": { "tenant": tenant.to_string(), "organization": organization.to_string() } }
 }
 
-async fn load(app: App, headers: HeaderMap) -> Result<Catalog, StatusCode> {
-    let scope = app
-        .auth
-        .authorize(&headers, PLAN_READ)
+fn authorize(auth: &Auth, headers: &HeaderMap, permission: &str) -> Result<Scope, StatusCode> {
+    auth.authorize(headers, permission)
         .map_err(|denial| match denial {
             Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
             Denial::InvalidScope => StatusCode::BAD_REQUEST,
             Denial::Forbidden => StatusCode::FORBIDDEN,
-        })?;
+        })
+}
+
+async fn load_catalog(app: &App, scope: Scope) -> Result<Option<Catalog>, StatusCode> {
     app.catalogs
         .find_one(scope_filter(scope.tenant, scope.organization))
         .await
@@ -194,8 +199,19 @@ async fn load(app: App, headers: HeaderMap) -> Result<Catalog, StatusCode> {
                 eprintln!("erp4us-diagnostic-v1 plan_read_unavailable");
             }
             StatusCode::SERVICE_UNAVAILABLE
-        })?
-        .map(|record| record.catalog)
+        })
+        .map(|record| {
+            record.map(|mut record| {
+                record.catalog.recipes.extend(record.authored_recipes);
+                record.catalog
+            })
+        })
+}
+
+async fn load(app: App, headers: HeaderMap) -> Result<Catalog, StatusCode> {
+    let scope = authorize(&app.auth, &headers, PLAN_READ)?;
+    load_catalog(&app, scope)
+        .await?
         .ok_or(StatusCode::NOT_FOUND)
 }
 
