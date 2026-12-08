@@ -28,6 +28,8 @@ MANUAL_DRAFT_READ = "procurement.manual-draft.read"
 MANUAL_DRAFT_WRITE = "procurement.manual-draft.write"
 PACK_READ = "master-data.article-pack-rule.read"
 PACK_WRITE = "master-data.article-pack-rule.write"
+UNIT_ROLES_READ = "master-data.article-unit-roles.read"
+UNIT_ROLES_WRITE = "master-data.article-unit-roles.write"
 QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
                      PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
@@ -79,7 +81,7 @@ def initialize():
                     "inventory.material-plan.send", "procurement.proposal.read",
                     "procurement.proposal.terms.write", PURCHASE_READ, MANUAL_DRAFT_READ, MANUAL_DRAFT_WRITE,
                     "procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
-                    PACK_READ, PACK_WRITE,
+                    PACK_READ, PACK_WRITE, UNIT_ROLES_READ, UNIT_ROLES_WRITE,
                 ],
             },
             grant(TENANT, OTHER_ORGANIZATION, "read"),
@@ -90,6 +92,22 @@ def initialize():
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
+        "synthetic-unit-role-reader": {
+            "actor_id": "b73d10bc-c10b-492a-95af-65248aa4d09e",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization, "permissions": [UNIT_ROLES_READ]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
+        "synthetic-foreign-unit-steward": {
+            "actor_id": "bfb35bcd-23d2-48ba-8d0d-2eb090acabf5",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": ["master-data.unit.register", UNIT_ROLES_WRITE]}
+                for tenant, organization in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
         "synthetic-editor": {"actor_id": "e5bcb9d0-9865-4333-be75-d0a76a099af1",
                              "grants": [grant(TENANT, ORGANIZATION, "read", "rename"),
                                         grant(TENANT, OTHER_ORGANIZATION, "rename"),

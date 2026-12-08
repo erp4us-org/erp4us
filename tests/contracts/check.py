@@ -891,6 +891,39 @@ v2_registry = registry.with_resources(
 quote_fixture = load(ROOT / "examples/procurement/supplier-quote-draft-v1.json")
 master_data_api = yaml.safe_load(OPENAPI.read_text())
 quote_registry = v2_registry.with_resource(OPENAPI.as_uri(), DRAFT202012.create_resource(master_data_api))
+roles_path = master_data_api["paths"]["/v1/articles/{id}/unit-roles"]
+assert roles_path["get"]["operationId"] == "getArticleUnitRoles"
+assert roles_path["post"]["operationId"] == "reviseArticleUnitRoles"
+
+def roles_schema(pointer):
+    return Draft202012Validator(
+        {"$ref": f"{OPENAPI.as_uri()}#/paths/~1v1~1articles~1{{id}}~1unit-roles/{pointer}"},
+        registry=quote_registry, format_checker=FormatChecker(),
+    )
+
+roles_command = roles_schema("post/requestBody/content/application~1json/schema")
+roles_examples = load(ROOT / "examples/master-data/article-unit-roles-v1.json")
+for example in (roles_examples["case_to_each"], roles_examples["fractional_kg"]):
+    roles_command.validate(example["command"])
+    for method, status in (("post", "201"), ("get", "200")):
+        roles_schema(f"{method}/responses/{status}/content/application~1json/schema").validate(
+            example["roles"]
+        )
+# The owner, rather than JSON Schema, checks exact conversion against an increment.
+roles_command.validate(roles_examples["nonrepresentable_each"])
+defaults = {"expected_revision": 0, "stock": {"unit": "H", "increment": "0.01"}}
+roles_command.validate(defaults)
+roles_command.validate({**defaults, "purchase": None, "sales": None})
+for invalid in ("0", "0.0", "0.010", ".01", "-1", "1e2", "0.0000001", "1000000000000000000", 1):
+    assert not roles_command.is_valid({**defaults, "stock": {"unit": "H", "increment": invalid}})
+for invalid in (
+    {"purchase": {"pack_rule_revision": 0, "increment": "1"}},
+    {"sales": ["BAG", "1", "0.125"]},
+    {"sales": {"unit": "BAG", "increment": "1", "stock_per_unit": "0.125", "extra": True}},
+    {"tenant_id": str(uuid4())},
+):
+    assert not roles_command.is_valid({**defaults, **invalid})
+
 for api_path, component, fixture in (
     (OPENAPI, "ReviseArticlePackRule", quote_fixture["revise_pack_rule"]),
     (OPENAPI, "ArticlePackRule", quote_fixture["saved_draft"]["calculation"]["pack_rule"]),

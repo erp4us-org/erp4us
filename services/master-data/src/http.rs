@@ -1,5 +1,5 @@
 use crate::{
-    article_pack_rules,
+    article_pack_rules, article_unit_roles,
     domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name, validate_sku},
     partners,
     store::{InsertError, Store},
@@ -25,6 +25,20 @@ use uuid::Uuid;
 
 pub(crate) fn router(store: Store, auth: Auth) -> Router {
     Router::new()
+        .route(
+            "/v1/articles/{id}/unit-roles",
+            get(article_unit_roles::find)
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), "master-data.article-unit-roles.read"),
+                    authorize,
+                ))
+                .post(
+                    post(article_unit_roles::revise).layer(middleware::from_fn_with_state(
+                        (auth.clone(), "master-data.article-unit-roles.write"),
+                        authorize,
+                    )),
+                ),
+        )
         .route(
             "/v1/articles/{id}/purchase-pack-rule",
             get(article_pack_rules::find)

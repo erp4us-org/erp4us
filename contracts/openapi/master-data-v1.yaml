@@ -63,7 +63,7 @@ paths:
         '409': { description: The expected unit role revision is stale or exhausted. Recover an uncertain write with GET. }
         '413': { $ref: '#/components/responses/Problem' }
         '415': { $ref: '#/components/responses/Problem' }
-        '422': { description: Invalid fields, unknown unit or pack revision in scope, or nonrepresentable ratio. }
+        '422': { description: 'Invalid fields, unknown unit or pack revision in scope, or nonrepresentable ratio.' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/purchase-pack-rule:
     parameters:
@@ -738,8 +738,7 @@ components:
         sales:
           anyOf:
             - $ref: '#/components/schemas/ArticleTradeUnit'
-              additionalProperties: false
-              properties: { unit: {}, increment: {}, stock_per_unit: {} }
+              unevaluatedProperties: false
             - type: 'null'
     ArticleUnitRoles:
       type: object

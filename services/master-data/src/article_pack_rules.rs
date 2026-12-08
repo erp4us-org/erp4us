@@ -3,7 +3,7 @@ use crate::{
     domain::Scope,
     http::{problem, unavailable},
     store::{InsertError, Store},
-    units::{Unit, valid_code},
+    units::valid_code,
 };
 use axum::{
     Extension, Json,
@@ -42,7 +42,9 @@ pub(crate) struct Revise {
 }
 
 // serde's derived structs otherwise accept positional JSON arrays.
-fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<T, D::Error> {
+pub(crate) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<T, D::Error> {
     struct Object<T>(PhantomData<T>);
 
     impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
@@ -120,13 +122,22 @@ pub(crate) async fn ensure_index(database: &Database) -> mongodb::error::Result<
     Ok(())
 }
 
-async fn latest(store: &Store, scope: Scope, id: Uuid) -> mongodb::error::Result<Option<Record>> {
+async fn read(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    revision: Option<i32>,
+) -> mongodb::error::Result<Option<Record>> {
+    let mut selector = doc! {
+        "rule.tenant_id": scope.tenant.to_string(),
+        "rule.organization_id": scope.organization.to_string(),
+        "rule.article_id": id.to_string(),
+    };
+    if let Some(revision) = revision {
+        selector.insert("rule.revision", revision);
+    }
     let record = collection(store.database())
-        .find_one(doc! {
-            "rule.tenant_id": scope.tenant.to_string(),
-            "rule.organization_id": scope.organization.to_string(),
-            "rule.article_id": id.to_string(),
-        })
+        .find_one(selector)
         .sort(doc! { "rule.revision": -1 })
         .max_time(DB_TIMEOUT)
         .await?;
@@ -141,7 +152,32 @@ async fn latest(store: &Store, scope: Scope, id: Uuid) -> mongodb::error::Result
     Ok(record)
 }
 
-fn valid_ratio(value: &str, scale: u8) -> bool {
+pub(crate) async fn purchase_binding(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    revision: i32,
+) -> mongodb::error::Result<Option<PurchaseBinding>> {
+    Ok(read(store, scope, id, Some(revision))
+        .await?
+        .map(|record| PurchaseBinding {
+            rule_id: record.rule.rule_id,
+            purchase_unit: record.rule.purchase_unit,
+            purchase_scale: record.rule.purchase_scale,
+            stock_unit: record.rule.stock_per_purchase.unit,
+            stock_per_unit: record.rule.stock_per_purchase.value,
+        }))
+}
+
+pub(crate) struct PurchaseBinding {
+    pub(crate) rule_id: Uuid,
+    pub(crate) purchase_unit: String,
+    pub(crate) purchase_scale: u8,
+    pub(crate) stock_unit: String,
+    pub(crate) stock_per_unit: String,
+}
+
+pub(crate) fn valid_ratio(value: &str, scale: u8) -> bool {
     let (whole, fraction) = match value.split_once('.') {
         Some((whole, fraction))
             if !fraction.is_empty()
@@ -176,7 +212,7 @@ impl Revise {
     }
 }
 
-fn article_id(value: &str) -> Option<Uuid> {
+pub(crate) fn article_id(value: &str) -> Option<Uuid> {
     Uuid::try_parse(value).ok().filter(|id| !id.is_nil())
 }
 
@@ -188,7 +224,7 @@ pub(crate) async fn find(
     let Some(id) = article_id(&id) else {
         return problem(StatusCode::BAD_REQUEST, "Invalid Article ID");
     };
-    match latest(&store, scope, id).await {
+    match read(&store, scope, id, None).await {
         Ok(Some(saved)) => Json(saved.rule).into_response(),
         Ok(None) => problem(StatusCode::NOT_FOUND, "Article pack rule not found"),
         Err(error) => unavailable("find_article_pack_rule", error),
@@ -221,17 +257,9 @@ pub(crate) async fn revise(
         Err(error) => return unavailable("resolve_pack_rule_article", error),
     }
     for code in [&command.purchase_unit, &command.stock_per_purchase.unit] {
-        let mut selector = Store::scope_selector(scope);
-        selector.insert("code", code);
-        match store
-            .database()
-            .collection::<Unit>("units")
-            .find_one(selector)
-            .max_time(DB_TIMEOUT)
-            .await
-        {
-            Ok(Some(_)) => {}
-            Ok(None) => {
+        match store.unit_code_exists(scope, code).await {
+            Ok(true) => {}
+            Ok(false) => {
                 return problem(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "Unit not registered in scope",
@@ -240,7 +268,7 @@ pub(crate) async fn revise(
             Err(error) => return unavailable("resolve_pack_rule_unit", error),
         }
     }
-    let current = match latest(&store, scope, id).await {
+    let current = match read(&store, scope, id, None).await {
         Ok(current) => current,
         Err(error) => return unavailable("read_article_pack_rule", error),
     };

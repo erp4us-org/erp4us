@@ -35,6 +35,7 @@ impl Store {
         let database = Client::with_uri_str(uri).await?.database("master_data");
         crate::partners::ensure_index(&database).await?;
         crate::article_pack_rules::ensure_index(&database).await?;
+        crate::article_unit_roles::ensure_index(&database).await?;
         let articles = database.collection("articles");
         let outbox = database.collection("outbox");
         database
@@ -178,6 +179,22 @@ impl Store {
             .collection::<Unit>("units")
             .find_one(Self::scoped_id(scope, id))
             .await
+    }
+
+    pub(crate) async fn unit_code_exists(
+        &self,
+        scope: Scope,
+        code: &str,
+    ) -> mongodb::error::Result<bool> {
+        let mut selector = Self::scope_selector(scope);
+        selector.insert("code", code);
+        Ok(self
+            .database
+            .collection::<Unit>("units")
+            .find_one(selector)
+            .max_time(Duration::from_secs(2))
+            .await?
+            .is_some())
     }
 
     pub(crate) async fn get(
