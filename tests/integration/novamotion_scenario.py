@@ -231,6 +231,12 @@ def main():
     plan, plan_path, shortages = seed_material_plan(order)
     path, batch, purchase = seed_purchase(plan, supplier)
     plate_line_id = seed_delivery_evidence(path, batch, purchase)
+    if os.getenv("ERP4US_TEST_COST_FORECAST") == "1":
+        from cost_forecast_owner import verify_issued_line
+
+        plate = next(row for row in purchase["lines"] if row["purchase_line_id"] == plate_line_id)
+        evidence = verify_issued_line(batch, purchase, plate)
+        assert (evidence.pin.sku, evidence.ordered_pieces, evidence.gross_cents) == ("NM-ENDPLATE", 12, 36120)
     assert call(path, origin=PROCUREMENT) == batch
     assert call(f"{plan_path}/{plan['id']}/shortages", origin=INVENTORY) == shortages
     assert call(f"{ORDERS}/{order['id']}", origin=SALES) == order

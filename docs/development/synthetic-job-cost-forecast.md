@@ -6,6 +6,9 @@ why did the estimate change?” Run it with
 `python3 -m unittest discover -s tests/contracts/cost_forecast -v` or the
 existing `./scripts/quality/check.sh --contracts` CI group.
 
+The separate [authorized owner evidence proof](job-cost-owner-evidence.md)
+reads one issued purchase line and keeps the full forecast unresolved.
+
 ## What the proof shows
 
 | Synthetic build evidence (EUR) | Initial | After recognizing committed work | Alternate remaining estimate |
