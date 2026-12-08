@@ -31,9 +31,15 @@ APPROVERS = {
 BUDGET_PREVIEW = os.getenv("ERP4US_PREVIEW_BUDGET_APPROVALS") == "1"
 ISSUANCE_PREVIEW = os.getenv("ERP4US_PREVIEW_PURCHASE_ISSUANCE") == "1"
 RECEIVING_PREVIEW = os.getenv("ERP4US_PREVIEW_RECEIVING") == "1"
+SUPPLIER_QUOTE_PROOF = os.getenv("ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF") == "1"
 MATERIAL_EVIDENCE_PROOF = os.getenv("ERP4US_PREVIEW_MATERIAL_EVIDENCE_PROOF") == "1"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
+PACK_READ = "master-data.article-pack-rule.read"
+PACK_WRITE = "master-data.article-pack-rule.write"
+QUOTE_READ = "procurement.supplier-quote-draft.read"
+QUOTE_WRITE = "procurement.supplier-quote-draft.write"
+CATALOG_STEWARD = ("catalog-steward", "bcd39949-bac3-4fdb-ae0c-18af79e2b9d1")
 EXECUTION_ROLES = {
     "manufacturing-releaser": ("a14f4575-645d-464d-b761-e934a411ce34", [
         "sales.order.read", "inventory.material-plan.read", "inventory.production-readiness.read",
@@ -113,6 +119,14 @@ def identity_policy(issuer=ISSUER, *, execution=False):
             "procurement.purchase-order.receipt-source.read",
             "inventory.purchase-receipt.read", "inventory.purchase-receipt.post",
         ])]}
+    if issuer == ISSUER and not execution and SUPPLIER_QUOTE_PROOF:
+        principals[USERS["production"]]["grants"][0]["permissions"].extend([
+            PACK_READ, QUOTE_READ, QUOTE_WRITE,
+        ])
+        _, steward = CATALOG_STEWARD
+        principals[steward] = {"actor_id": steward, "grants": [grant(NOVA, [
+            PACK_READ, PACK_WRITE, "master-data.unit.register",
+        ])]}
     if execution:
         for subject, permissions in execution_roles(issuer).values():
             principals[subject] = {"actor_id": subject, "grants": [grant(NOVA, permissions)]}
@@ -132,6 +146,8 @@ def prepare(demo=DEMO, *, execution=False):
     users = dict(USERS)
     if execution:
         users.update((name, subject) for name, (subject, _) in execution_roles(issuer).items())
+    elif SUPPLIER_QUOTE_PROOF:
+        users.update([CATALOG_STEWARD])
     policy = identity_policy(issuer, execution=execution)
     if demo.exists():
         if execution:
