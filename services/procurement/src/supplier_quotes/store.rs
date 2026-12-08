@@ -1,4 +1,4 @@
-use super::{Calculation, Command, Draft, Failure, Policy};
+use super::{Calculation, Draft, Failure, Policy, SaveCommand, review::Token};
 use crate::{
     Scope,
     drafts::Status,
@@ -29,6 +29,8 @@ struct Record {
     actor_id: Uuid,
     recorded_at: DateTime,
     schema_version: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_token: Option<Token>,
     draft: Draft,
 }
 
@@ -51,14 +53,26 @@ impl Record {
         Ok(self.draft)
     }
 
-    fn replay(self, actor_id: Uuid, command: &Command) -> Result<Draft, Failure> {
+    fn replay(self, actor_id: Uuid, command: &SaveCommand) -> Result<Draft, Failure> {
+        if self.actor_id != actor_id {
+            return Err(Failure::Conflict);
+        }
         let saved = &self.draft.calculation;
-        if self.actor_id != actor_id
-            || saved.terms != command.terms
-            || (saved.pack_rule.rule_id, saved.pack_rule.revision)
-                != (command.rule_id, command.rule_revision)
-            || saved.saved_policy()? != Policy::HalfEven
-        {
+        let policy = saved.saved_policy()?;
+        let matches = match command {
+            SaveCommand::Legacy(command) => {
+                policy == Policy::HalfEven
+                    && saved.terms == command.terms
+                    && (saved.pack_rule.rule_id, saved.pack_rule.revision)
+                        == (command.rule_id, command.rule_revision)
+            }
+            SaveCommand::Reviewed(command) => {
+                policy == Policy::HalfUp
+                    && saved.terms == command.terms
+                    && self.review_token == Some(command.review_token)
+            }
+        };
+        if !matches {
             return Err(Failure::Conflict);
         }
         Ok(self.draft)
@@ -124,7 +138,7 @@ impl Store {
         scope: Scope,
         draft_id: Uuid,
         actor_id: Uuid,
-        command: &Command,
+        command: &SaveCommand,
     ) -> Result<Option<Draft>, Failure> {
         self.read(scope, draft_id)
             .await?
@@ -138,6 +152,7 @@ impl Store {
         draft_id: Uuid,
         actor_id: Uuid,
         calculation: Calculation,
+        review_token: Option<Token>,
     ) -> Result<Draft, InsertFailure> {
         let record = Record {
             tenant_id: scope.tenant_id,
@@ -145,6 +160,7 @@ impl Store {
             actor_id,
             recorded_at: DateTime::now(),
             schema_version: SCHEMA_VERSION,
+            review_token,
             draft: Draft {
                 draft_id,
                 status: Status::Draft,
@@ -168,6 +184,7 @@ pub(crate) enum InsertFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supplier_quotes::Command;
     use serde_json::{Value, json};
 
     fn examples() -> Value {
@@ -185,6 +202,7 @@ mod tests {
             actor_id: Uuid::nil(),
             recorded_at: DateTime::from_millis(0),
             schema_version: SCHEMA_VERSION,
+            review_token: None,
             draft,
         }
     }
@@ -214,7 +232,9 @@ mod tests {
             rule_revision: rule.revision,
         };
         assert_eq!(
-            saved.replay(Uuid::nil(), &command).unwrap_err(),
+            saved
+                .replay(Uuid::nil(), &SaveCommand::Legacy(command))
+                .unwrap_err(),
             Failure::Conflict
         );
     }

@@ -57,6 +57,7 @@ struct Api {
     store: Store,
     manual_drafts: crate::manual_drafts::store::Store,
     supplier_quotes: crate::supplier_quotes::store::Store,
+    supplier_quote_review_key: Option<Arc<crate::supplier_quotes::review::ReviewKey>>,
     terms: terms_store::Store,
     approvals: approval_store::Store,
     budget_policy: Option<Arc<Policy>>,
@@ -575,6 +576,8 @@ pub(super) async fn serve() -> io::Result<()> {
     let approvals = store.open_approvals().await?;
     let manual_drafts = store.open_manual_drafts().await?;
     let supplier_quotes = crate::supplier_quotes::store::Store::open(store.database()).await?;
+    let supplier_quote_review_key =
+        crate::supplier_quotes::review::ReviewKey::load()?.map(Arc::new);
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
     let ready_operations = operations.clone();
@@ -658,6 +661,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 store,
                 manual_drafts,
                 supplier_quotes,
+                supplier_quote_review_key,
                 terms,
                 approvals,
                 budget_policy,

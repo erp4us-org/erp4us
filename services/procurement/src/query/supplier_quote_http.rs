@@ -9,7 +9,7 @@ use crate::{
     material_plan::canonical_uuid,
     partners,
     supplier_quotes::{
-        Calculation, Command, Draft, Failure, PackRule, Policy, Terms,
+        Calculation, Draft, Failure, PackRule, Policy, SaveCommand, Terms,
         store::{DraftView, InsertFailure},
     },
 };
@@ -20,6 +20,7 @@ use axum::{
     routing::{get, post},
 };
 use erp4us_identity::Scope as Identity;
+use serde::Serialize;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
@@ -41,13 +42,18 @@ pub(super) fn routes() -> Router<Api> {
         .route(
             "/v1/procurement/supplier-quote-drafts/{draft_id}",
             get(|State(api), headers, Path(id)| lookup(api, headers, id, DraftView::Legacy))
-                .post(save),
+                .post(|State(api), Path(id), request| save(api, id, request, Policy::HalfEven)),
         )
         .route(
             "/v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned",
             get(|State(api), headers, Path(id)| {
                 lookup(api, headers, id, DraftView::PolicyVersioned)
-            }),
+            })
+            .post(|State(api), Path(id), request| save(api, id, request, Policy::HalfUp)),
+        )
+        .route(
+            "/v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned/preview",
+            post(review),
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
@@ -99,9 +105,7 @@ async fn preview(
     policy: Policy,
 ) -> Result<Json<Calculation>, StatusCode> {
     let (identity, bearer) = writer(&api, request.headers())?;
-    let Json(JsonObject(terms)) = Json::<JsonObject<Terms>>::from_request(request, &api)
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let terms = body(request, &api).await?;
     bounded(
         &api.operations,
         Instant::now() + LOOKUP_TIMEOUT,
@@ -114,17 +118,60 @@ async fn preview(
     .await
 }
 
-async fn save(
+#[derive(Serialize)]
+struct Review {
+    calculation: Calculation,
+    review_token: String,
+}
+
+async fn review(
     State(api): State<Api>,
     Path(id): Path<String>,
     request: Request,
+) -> Result<Json<Review>, StatusCode> {
+    let (identity, bearer) = writer(&api, request.headers())?;
+    let id = canonical_uuid(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let terms = body(request, &api).await?;
+    let key = api.supplier_quote_review_key.ok_or(Failure::Unavailable)?;
+    bounded(
+        &api.operations,
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move {
+            let calculation =
+                calculate(terms, None, &bearer, identity.into(), Policy::HalfUp).await?;
+            let review_token = key.issue(identity, id, &calculation)?;
+            Ok(Json(Review {
+                calculation,
+                review_token,
+            }))
+        },
+    )
+    .await
+}
+
+async fn body<T: serde::de::DeserializeOwned>(
+    request: Request,
+    api: &Api,
+) -> Result<T, StatusCode> {
+    let Json(JsonObject(value)) = Json::<JsonObject<T>>::from_request(request, api)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(value)
+}
+
+async fn save(
+    api: Api,
+    id: String,
+    request: Request,
+    policy: Policy,
 ) -> Result<(StatusCode, Json<Draft>), StatusCode> {
     let (identity, bearer) = writer(&api, request.headers())?;
     let id = canonical_uuid(&id).ok_or(StatusCode::BAD_REQUEST)?;
-    let Json(JsonObject(command)) = Json::<JsonObject<Command>>::from_request(request, &api)
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if command.rule_revision < 1 {
+    let command = match policy {
+        Policy::HalfEven => SaveCommand::Legacy(body(request, &api).await?),
+        Policy::HalfUp => SaveCommand::Reviewed(body(request, &api).await?),
+    };
+    if matches!(&command, SaveCommand::Legacy(command) if command.rule_revision < 1) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let scope = identity.into();
@@ -136,16 +183,38 @@ async fn save(
             return Ok((StatusCode::OK, Json(saved)));
         }
         before(deadline)?;
-        let calculation = calculate(
-            command.terms.clone(),
-            Some((command.rule_id, command.rule_revision)),
-            &bearer,
-            scope,
-            Policy::HalfEven,
-        )
-        .await?;
+        let (calculation, review_token) = match &command {
+            SaveCommand::Legacy(command) => (
+                calculate(
+                    command.terms.clone(),
+                    Some((command.rule_id, command.rule_revision)),
+                    &bearer,
+                    scope,
+                    Policy::HalfEven,
+                )
+                .await?,
+                None,
+            ),
+            SaveCommand::Reviewed(command) => {
+                let key = api.supplier_quote_review_key.ok_or(Failure::Unavailable)?;
+                let current =
+                    calculate(command.terms.clone(), None, &bearer, scope, Policy::HalfUp)
+                        .await
+                        .map_err(|status| match status {
+                            StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
+                                StatusCode::CONFLICT
+                            }
+                            other => other,
+                        })?;
+                key.verify(identity, id, &current, &command.review_token)?;
+                (current, Some(command.review_token))
+            }
+        };
         before(deadline)?;
-        match store.insert(scope, id, identity.actor, calculation).await {
+        match store
+            .insert(scope, id, identity.actor, calculation, review_token)
+            .await
+        {
             Ok(saved) => Ok((StatusCode::CREATED, Json(saved))),
             Err(InsertFailure::Duplicate) => {
                 let saved = store

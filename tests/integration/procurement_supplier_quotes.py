@@ -4,6 +4,8 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
 from uuid import uuid4
 
 from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
@@ -14,6 +16,27 @@ def exercise(origin, manage):
     if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         raise RuntimeError("Supplier quote tests require an isolated, named project")
 
+    # Enable first writes only in this isolated owner proof. The normal Compose
+    # model stays disabled, including when recreated at the end of the proof.
+    with TemporaryDirectory(prefix="supplier-quote-review-") as directory:
+        overlay = Path(directory) / "compose.json"
+        overlay.write_text(json.dumps({"services": {"procurement": {
+            "environment": {"ERP4US_PROCUREMENT_SUPPLIER_QUOTE_REVIEW_KEY_FILE": "/tmp/quote-review-key"},
+            "entrypoint": ["/bin/sh", "-ec",
+                           "umask 077; head -c 32 /dev/urandom > /tmp/quote-review-key; "
+                           "exec /usr/local/bin/procurement serve"],
+            "tmpfs": ["/tmp"],
+        }}}))
+        manage("-f", str(overlay), "up", "--no-deps", "--no-build", "-d", "procurement")
+        wait_until_ready(origin)
+        try:
+            exercise_quotes(origin, manage)
+        finally:
+            manage("up", "--no-deps", "--no-build", "-d", "procurement")
+            wait_until_ready(origin)
+
+
+def exercise_quotes(origin, manage):
     fixture = json.loads(Path("contracts/examples/procurement/supplier-quote-draft-v1.json").read_text())
     policy_fixture = json.loads(
         Path("contracts/examples/procurement/supplier-quote-policy-versioned.json").read_text()
@@ -132,7 +155,7 @@ def exercise(origin, manage):
     assert call(tie_terms, target=preview_path)[0::2] == (200, historical["calculation"])
     status, headers, preview = call(tie_terms, target=policy_preview)
     assert (status, headers["Cache-Control"], preview) == (200, "no-store", half_up)
-    assert call(tie_command, target=policy_read)[0] == 405
+    assert call(tie_command, target=policy_read)[0] == 400
     assert call(target=tie_path)[0] == call(target=policy_read)[0] == 404
     assert call({**tie_terms, "rounding": half_up["rounding"]}, target=policy_preview)[0] == 400
     assert call({**tie_command, "rounding": half_up["rounding"]}, target=tie_path)[0] == 400
@@ -149,7 +172,69 @@ def exercise(origin, manage):
     assert nonterminating["unrounded_net"] == {"numerator": "44999", "denominator": "3000000", "decimal": None}
     assert nonterminating["rounded_net"] == {"amount": "0.01", "currency": "EUR"}
 
+    def review(terms, *, target=None):
+        target = target or prefix + str(uuid4()) + "/policy-versioned"
+        status, headers, reviewed = call(terms, target=target + "/preview")
+        assert (status, headers["Cache-Control"]) == (200, "no-store")
+        assert reviewed["calculation"]["terms"] == terms
+        return target, {"terms": terms, "review_token": reviewed["review_token"]}, reviewed["calculation"]
+
+    def concurrent(target, commands):
+        start = Barrier(2, timeout=5)
+
+        def save(reviewed_command):
+            start.wait()
+            result = call(reviewed_command, target=target)
+            return call(reviewed_command, target=target) if result[0] == 503 else result
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return list(pool.map(save, commands))
+
+    target, reviewed, calculation = review(tie_terms)
+    assert calculation == half_up
+    frozen = {"draft_id": target.split("/")[-2], "status": "draft", "calculation": half_up}
+    stale_target, stale, _ = review(tie_terms)
+    other_actor = token()
+    assert call(reviewed, target=target, bearer=other_actor)[0] == 409
+    assert call(reviewed, target=stale_target)[0] == 409  # Preview is tied to the intended ID.
+    changed = {**reviewed, "terms": {**tie_terms, "quote_reference": "different"}}
+    assert call(changed, target=target)[0] == 409
+    tampered = {**reviewed, "review_token": "0" * 64}
+    assert call(tampered, target=target)[0] == 409
+    assert call({**reviewed, "rounding": half_up["rounding"]}, target=target)[0] == 400
+    assert call(target=target)[0] == 404
+    for bearer, expected_status in ((None, 401), (denied, 403)):
+        assert call(tie_terms, target=target + "/preview", bearer=bearer)[0] == expected_status
+        assert call(reviewed, target=target, bearer=bearer)[0] == expected_status
+        assert call(target=target, bearer=bearer)[0] == expected_status
+
+    responses = concurrent(target, (reviewed, reviewed))
+    assert sorted(response[0] for response in responses) == [200, 201]
+    assert all(response[1]["Cache-Control"] == "no-store" and response[2] == frozen for response in responses)
+    assert call(target=target)[0::2] == (200, frozen)
+    assert call(reviewed, target=target, bearer=other_actor)[0] == 409
+    assert call(changed, target=target)[0] == 409
+    assert call(tampered, target=target)[0] == 409
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        assert call(target=target, scope=scope)[0] == 404
+        assert call(reviewed, target=target, scope=scope)[0] == 409
+        assert call(reviewed, target=target, scope=scope, bearer=other_actor)[0] == 403
+
+    equal_target, first, _ = review(nonterminating_terms)
+    _, second, _ = review({**nonterminating_terms, "quote_reference": "another quote"}, target=equal_target)
+    responses = concurrent(equal_target, (first, second))
+    assert sorted(response[0] for response in responses) == [201, 409]
+    winner, receipt = next((body, response[2]) for body, response in zip((first, second), responses)
+                           if response[0] == 201)
+    assert call(winner, target=equal_target)[0::2] == (200, receipt)
+    assert call(target=equal_target)[0::2] == (200, receipt)
+    legacy_equal = {**command, "terms": winner["terms"]}
+    assert call(winner["terms"], target=preview_path)[2]["rounded_net"] == receipt["calculation"]["rounded_net"]
+    assert call(target=equal_target.removesuffix("/policy-versioned"))[0] == 404
+    assert call(legacy_equal, target=equal_target.removesuffix("/policy-versioned"))[0] == 409
+
     assert call(tie_command, target=tie_path)[0::2] == (201, historical)
+    assert call(reviewed, target=policy_read)[0] == 409
     status, headers, saved = call(target=policy_read)
     assert (status, headers["Cache-Control"], saved) == (200, "no-store", historical)
     for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
@@ -163,6 +248,14 @@ def exercise(origin, manage):
     assert status == 201 and next_rule["rule_id"] == rule["rule_id"] and next_rule["revision"] == 2
     assert call(command)[0::2] == (200, expected)
     assert call(target=policy_read)[0::2] == call(tie_command, target=tie_path)[0::2] == (200, historical)
+    assert call(target=target)[0::2] == call(reviewed, target=target)[0::2] == (200, frozen)
+    assert call(stale, target=stale_target)[0] == 409
+    assert call(target=stale_target)[0] == 404
+    _, confirmed, updated = review(tie_terms, target=stale_target)
+    assert updated["pack_rule"] == next_rule
+    assert call(confirmed, target=stale_target)[0::2] == (201, {
+        "draft_id": stale_target.split("/")[-2], "status": "draft", "calculation": updated,
+    })
     status, _, revised = call(tie_terms, target=policy_preview)
     assert status == 200 and revised["pack_rule"] == next_rule
     assert revised["stock_quantity"] == {"value": "20", "unit": "EA"}
@@ -189,6 +282,7 @@ def exercise(origin, manage):
     assert fractional["calculation"]["terms"] == fractional_terms
     assert fractional["calculation"]["stock_quantity"] == {"value": "5", "unit": "EA"}
     assert fractional["calculation"]["rounded_net"] == {"amount": "1.20", "currency": "CHF"}
+    pending_target, pending, _ = review(tie_terms)
 
     manage("restart", "procurement")
     wait_until_ready(origin)
@@ -196,13 +290,22 @@ def exercise(origin, manage):
     try:
         assert call()[0::2] == call(command)[0::2] == (200, expected)
         assert call(target=policy_read)[0::2] == (200, historical)
+        assert call(target=target)[0::2] == call(reviewed, target=target)[0::2] == (200, frozen)
+        assert call(pending, target=pending_target)[0] == 503
+        assert call(target=pending_target)[0] == 404
         assert call(tie_terms, target=policy_preview)[0] == 503
         unavailable = prefix + str(uuid4())
         assert call(command, target=unavailable)[0] == 503
         assert call(target=unavailable)[0] == 404
+        manage("up", "--no-deps", "--no-build", "--force-recreate", "-d", "procurement")
+        wait_until_ready(origin)
+        assert call(target=target)[0::2] == call(reviewed, target=target)[0::2] == (200, frozen)
+        assert call(target=policy_read)[0::2] == call(tie_command, target=tie_path)[0::2] == (200, historical)
     finally:
         manage("start", "master-data")
     wait_until_ready()
+    assert call(tie_terms, target=pending_target + "/preview")[0] == 503
+    assert call(pending, target=pending_target)[0] == 503
     assert (rule["tenant_id"], rule["organization_id"]) == (TENANT, ORGANIZATION)
     assert call(target=f"/v1/procurement/proposals/by-plan/{draft_id}", bearer=token())[0] == 404
     print("Supplier quote draft preserved exact terms, scope and replay after a pack revision, restart and outage")
