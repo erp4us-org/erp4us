@@ -39,11 +39,11 @@ schemas. The Backend still [pins SDK code][lock] at `c50adda337a677e90b5cada1507
 - **Quantity** `{value, unit}` uses a plain base-10 string and an explicit
   code resolved in the owner's verified scope. Propose at most 18 integer
   and 6 fractional digits, with stricter unit/operation limits: `EA` 0,
-  trial `KG`, `M3` and `H` up to 3. Use canonical quantity strings without
-  leading or trailing insignificant zeros or negative zero; preserve raw
-  measurement precision separately. Reject JSON numbers, exponents, locale
-  separators, excess scale and overflow. Orders, receipts and price bases
-  require positive quantities; zero can express an empty balance, and
+  trial `KG`, `M3` and `H` up to 3. Use canonical quantities (e.g. `0.125`,
+  `1`, `0`), dropping insignificant zeros and disallowing negative zero;
+  preserve raw measurement precision separately. Reject JSON numbers,
+  exponents, locale separators, excess scale and overflow. Orders, receipts
+  and price bases require positive quantities; zero can express an empty balance, and
   signed deltas are allowed only by a contract that defines them. A uniform
   scale alone cannot distinguish discrete counts from measurements.
 - **Unit roles and evidence.** For stocked Articles, Master Data owns the
@@ -54,7 +54,8 @@ schemas. The Backend still [pins SDK code][lock] at `c50adda337a677e90b5cada1507
   Inventory owns the accepted stock quantity and freezes the conversion
   evidence with the posting. A measured receipt retains ordered or nominal
   quantity as a separate fact, actual source and accepted stock quantities,
-  observation source/time and applicable method or rule revision. A single
+  observation source/time and applicable method or rule revision. It does
+  not silently change the agreed purchase quantity or price basis. A single
   Article unit would work for all-`EA` lines but lose pack or measurement
   evidence. Require exact representation at the stock scale initially;
   missing, incompatible or nonrepresentable conversions block posting.
@@ -62,12 +63,14 @@ schemas. The Backend still [pins SDK code][lock] at `c50adda337a677e90b5cada1507
 - **Money and UnitPrice.** `Money {amount, currency}` is an exact decimal
   string at the supported ISO 4217 currency's minor-unit scale. Use one
   currency per document initially; start with EUR (2 places), and exercise
-  JPY (0) and KWD (3) in conformance examples without promising their
-  operational support. Never sum unlike currencies without an explicit
-  exchange policy. `UnitPrice {amount, currency, per: Quantity}` has
+  `123` JPY (0 places) and `1.234` KWD (3) in conformance examples without
+  promising their operational support. Never sum unlike currencies without
+  an explicit exchange policy. `UnitPrice {amount, currency, per: Quantity}` has
   independent scale (propose up to 6 fractional digits), with a strictly
-  positive basis such as `1`, `100` or `1000`. An implicit per-one basis or
-  minor-unit-only prices would lose valid supplier terms.
+  positive basis such as `1`, `100` or `1000`. Propose the same 18 integer
+  digit ceiling for both monetary amounts and prices, with checked
+  calculations and tighter owner limits where needed. An implicit per-one
+  basis or minor-unit-only prices would lose valid supplier terms.
 - **Rounding.** Convert into the price unit using the frozen terms, then
   compute `quantity × price amount / basis value` exactly (use a ratio if
   division does not terminate). Round once per priced net line at currency
@@ -114,15 +117,16 @@ schemas. The Backend still [pins SDK code][lock] at `c50adda337a677e90b5cada1507
 | Confirm or revise | Reviewer |
 | --- | --- |
 | Unit-code scope, scale/bounds and whether exact-only stock posting covers the measured slice; minimum fixed/lot evidence | Purchasing, receiving, manufacturing |
-| Initial currencies, price precision, and line half-even vs. document rounding or another midpoint rule | Purchasing, sales, finance |
+| Initial currencies, price and amount limits, and line half-even vs. document rounding or another midpoint rule | Purchasing, sales, finance |
 | Business zone authority, permitted date overrides/closed periods, and minimum tax evidence (including undetermined totals) | Operations, finance |
 
 ## Ownership and rollout
 
-After approval, coordinate the schema proposal through the Backend decision
-and existing [SDK #99]/[PR #100][merged SDK PR #100] references. The SDK owns
-small versioned, language-neutral JSON Schema value definitions and
-conformance fixtures; owner OpenAPI and NATS bundles resolve reviewed
+After approval, use the Backend decision and the [pinned decision brief]
+to agree the schema proposal with SDK maintainers. The SDK owns small
+versioned, language-neutral JSON Schema definitions for Quantity, Money,
+UnitPrice and BusinessDate, with conformance fixtures. Owner OpenAPI and
+NATS bundles resolve reviewed
 references locally from an immutable SDK revision. Each service owns its
 payloads, contextual constraints, policy, document history and migrations.
 There are no shared business entities or shared business runtime
@@ -138,8 +142,10 @@ scope must leave no partial posting.
 Treat replacing a scalar, requiring a new input, or changing the meaning of
 an existing total as breaking. Keep current majors, Alpha.2 and [#152]
 unchanged. After approval, owners and consumers agree on supported versions
-and migrate readers before new writers; ambiguous or lossy down-conversion
-is rejected rather than rounded or guessed. A new NATS payload major does
+and migrate readers before new writers. Expose a legacy projection only
+where unit, precision and meaning all fit the old contract: a known `24 EA`
+can remain whole pieces, but a fractional kg receipt has no legacy `EA`
+representation. A new NATS payload major does
 not change the transport protocol major ([wire specification][wire]).
 Retain historical fixtures and original event payloads; replay uses stored
 evidence and preserves idempotency. Before cutover, prove supported
