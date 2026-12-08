@@ -33,6 +33,16 @@ SLOW = "Could you read SKU NM-1000 slowly?"
 NO_USAGE = "Could you read SKU NM-1000 with no usage?"
 EXCESS_USAGE = "Could you read SKU NM-1000 with excess usage?"
 FAILURE = "Could you read SKU NM-1000 during an outage?"
+QUOTE = "Review supplier quote: 2 cases of 12, EUR .45 per 100"
+QUOTE_COMPLETE = QUOTE + " pieces"
+QUOTE_AMBIGUOUS = "Review supplier quote: 2 cases of 12 or 24, EUR .45 per 100"
+QUOTE_REFUSAL = "Review supplier quote: 1 CASE, EUR 4 per 1 CASE"
+QUOTE_PROPOSAL = {
+    "intent": "supplier_quote", "quantity": {"value": "2", "unit": "CASE"},
+    "reported_pack_size": "12", "price_amount": "0.45", "currency": "EUR",
+    "price_basis_value": "100", "price_basis_unit": None,
+}
+QUOTE_PREVIEW = "/v1/procurement/supplier-quote-draft-preview/policy-versioned"
 
 
 @contextmanager
@@ -85,6 +95,9 @@ def model_provider(tls=None):
                 "Look up the product SKU NM-1000": "not JSON",
                 NO_USAGE: '{"intent":"article_sku","sku":"NM-1000"}',
                 EXCESS_USAGE: '{"intent":"article_sku","sku":"NM-1000"}',
+                QUOTE: json.dumps(QUOTE_PROPOSAL),
+                QUOTE_COMPLETE: json.dumps(QUOTE_PROPOSAL | {"price_basis_unit": "EA"}),
+                QUOTE_REFUSAL: '{"intent":"unsupported"}',
             }[question]
             payload = {"choices": [{
                 "index": 0, "finish_reason": "stop",
@@ -113,15 +126,117 @@ def model_provider(tls=None):
             thread.join(timeout=5)
 
 
-def evaluate(port, text, *, warehouse=None, allow_model=True, status=200, **identity_overrides):
+def evaluate(port, text, *, warehouse=None, quote_selection=None, allow_model=True, status=200,
+             **identity_overrides):
     body = {"text": text, "allow_model": allow_model}
     if warehouse is not None:
         body["warehouse_id"] = warehouse
+    if quote_selection is not None:
+        body["quote_selection"] = quote_selection
     return call(port, (status,), GOAL, body=body, **identity_overrides)[1]
 
 
 def clarify(port, text, reason, **options):
     assert evaluate(port, text, **options) == {"kind": "clarification", "reason": reason}
+
+
+@contextmanager
+def quote_owner_fixture(calculation):
+    """Observe the fixed Registry call; real owner review/save is covered in Compose."""
+    seen = []
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            assert self.path == QUOTE_PREVIEW
+            assert self.headers["Content-Type"] == "application/json"
+            assert self.headers["Authorization"].startswith("Bearer ")
+            assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
+            assert self.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+            terms = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append(terms)
+            if terms["article_id"] != calculation["terms"]["article_id"]:
+                self.send_response(404)
+                self.end_headers()
+                return
+            assert terms == calculation["terms"]
+            body = json.dumps(calculation).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server.server_port, seen
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def verify_quote(file, config, env):
+    examples = Path("contracts/examples/procurement")
+    legacy = json.loads((examples / "supplier-quote-draft-v1.json").read_text())
+    versioned = json.loads((examples / "supplier-quote-policy-versioned.json").read_text())
+    calculation = legacy["saved_draft"]["calculation"]
+    calculation["rounding"] = versioned["half_up_reader_example"]["calculation"]["rounding"]
+    terms = calculation["terms"]
+    selection = {key: terms[key] for key in ("article_id", "supplier_id", "quote_reference")}
+    config = deepcopy(config)
+    with model_provider() as (model_port, model_seen, _), quote_owner_fixture(calculation) as (owner_port, seen):
+        config["procurement"] = f"127.0.0.1:{owner_port}"
+        config["model"]["calls_per_minute"] = 20
+        config["model"]["profiles"]["fixture"]["openai"]["endpoint"] = f"127.0.0.1:{model_port}"
+        file.write_text(json.dumps(config))
+        with registry(env, forbidden_log_text=(QUOTE, terms["quote_reference"])) as (port, _):
+            buyer = {"subject": "synthetic-quote-buyer"}
+            evaluate(port, QUOTE, subject="synthetic-reader", status=403)
+            evaluate(port, QUOTE, tenant=identity.OTHER_TENANT, status=403)
+            evaluate(port, QUOTE, organization=identity.OTHER_ORGANIZATION, status=403)
+            clarify(port, QUOTE, "model_disabled", **buyer, allow_model=False)
+            clarify(port, QUOTE, "model_disabled", **buyer, organization=identity.OTHER_ORGANIZATION)
+            clarify(port, "Review supplier quote: buy 2 cases", "reorder", **buyer)
+            assert not model_seen and not seen
+
+            partial = evaluate(port, QUOTE, **buyer)
+            assert partial == {
+                "kind": "supplier_quote_review", "source": "model", "reported_pack_size": "12",
+                "terms": terms | {
+                    "article_id": None, "supplier_id": None, "quote_reference": None,
+                    "unit_price": terms["unit_price"] | {"per": {"value": "100", "unit": None}},
+                },
+                "missing": ["article_id", "supplier_id", "quote_reference", "price_basis_unit"],
+                "preview": None,
+            }
+            clarify(port, QUOTE_AMBIGUOUS, "quote_terms", **buyer, quote_selection=selection)
+            assert len(model_seen) == 1
+            clarify(port, QUOTE_REFUSAL, "unsupported", **buyer, quote_selection=selection)
+            assert not seen
+
+            def preview(**overrides):
+                return evaluate(port, QUOTE_COMPLETE, **buyer, **({"quote_selection": selection} | overrides))
+
+            expected = {
+                "kind": "supplier_quote_review", "source": "model", "terms": terms,
+                "reported_pack_size": "12", "missing": [], "preview": deepcopy(calculation),
+            }
+            assert preview() == preview() == expected
+            assert seen == [terms, terms]
+            assert all(value not in prompt for value in selection.values() for _, prompt in model_seen)
+            preview(status=404, quote_selection=selection | {"article_id": WAREHOUSE})
+
+            rule = calculation["pack_rule"]
+            rule["revision"] += 1
+            assert preview()["preview"]["pack_rule"]["revision"] == rule["revision"]
+            rule["stock_per_purchase"]["value"] = "10"
+            preview(status=409)
+            assert len(seen) == 5
+            calculation["review_token"] = "must-not-return"
+            preview(status=503)
 
 
 def verify_health(port, fast, observation=None, error=None, *, embedding_reason=None):
@@ -383,6 +498,7 @@ def exercise(uris, mongo, internal, directory):
                 clarify(port, ENGLISH, "model_unavailable")
                 assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
                 verify_health(port, "configured", "unavailable")
+        verify_quote(file, config, workspace_env)
         verify_https(file, config, workspace_env, article, by_name, stock_path)
         assert call(article_port, (200,), ARTICLE)[1] == article
     assert snapshot() == before, "workspace reads changed the persisted stock balances"
