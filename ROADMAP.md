@@ -1,21 +1,39 @@
 # Roadmap
 
-Development checkpoint: 2026-12-07. This is a dependency and priority order, not a release schedule. Workstreams may overlap. The existing GitHub milestone IDs, requirement IDs and historical evidence remain stable. A verified development slice is not a production release.
+## Current checkpoint — 2026-12-08
 
-## GitHub milestone map
+- **Development:** The four-repository split is complete for the approved scope of [#190](https://github.com/erp4us-org/erp4us/issues/190). The pinned synthetic NovaMotion flow demonstrates the technical chain through manufacturing and shipment. The first complete order-to-procurement MVP [#16](https://github.com/erp4us-org/erp4us/issues/16) remains open, including [#345](https://github.com/erp4us-org/erp4us/issues/345) WP1–WP5.
+- **Distribution:** Platform published [`v0.1.0-alpha.1`](https://github.com/erp4us-org/erp4us-platform/releases/tag/v0.1.0-alpha.1) as an isolated, AI-off development pre-release for Linux amd64. Alpha.2 has a merged candidate and published image inputs; official alpha.2 release, actual VPS acceptance and public operation remain separate outstanding decisions under [#140](https://github.com/erp4us-org/erp4us/issues/140).
+- **Next:** Continue VPS Alpha acceptance in parallel with MVP domain work; prioritize Alpha if resources conflict. Keep community preview, Beta and Production on their own acceptance gates. Use matching evidence and the smallest effective stage controls per [#352](https://github.com/erp4us-org/erp4us/issues/352) and the [stage policy](docs/engineering/release-stages.md).
 
-### Delivery sequence
+## Functional delivery sequence
 
-| Order | Workstream and existing milestone | State | Exit evidence / remaining work |
-|---|---|---|---|
-| 1 | [Platform Foundation](https://github.com/erp4us-org/erp4us/milestone/2) and [Business Foundation](https://github.com/erp4us-org/erp4us/milestone/4) | Core development baseline established; remaining acceptance open | Scoped identity, durable NATS delivery, Article and partner/unit contracts; finish remaining metadata, replay and policy evidence. |
-| 2 | [Engineering Foundation](https://github.com/erp4us-org/erp4us/milestone/7), [repository migration #190](https://github.com/erp4us-org/erp4us/issues/190) | Development split complete as of 2026-12-07; official distribution remains open | Backend, UI, SDK and Platform have independent protected CI, exact-pin source rehearsal and explicit shared NATS envelope ownership. [Development toolchain images](https://github.com/erp4us-org/erp4us-platform/issues/25) and [pull-only product qualification](https://github.com/erp4us-org/erp4us-platform/issues/68) have separate acceptance gates. |
-| 3 | [Order-to-Procurement MVP](https://github.com/erp4us-org/erp4us/milestone/3) and [Manufacturing Preview](https://github.com/erp4us-org/erp4us/milestone/5) | Integrated synthetic development proof; remaining business acceptance open | Preserve verified order, reservation, purchasing, receiving, production and shipment evidence; extend current standalone Platform rehearsal beyond its explicitly reported stages, finish process history/documents and operational acceptance. |
-| 4 | [Solution-First Workspace](https://github.com/erp4us-org/erp4us/milestone/6), [#191](https://github.com/erp4us-org/erp4us/issues/191), [#192](https://github.com/erp4us-org/erp4us/issues/192), [#235](https://github.com/erp4us-org/erp4us/issues/235) | Current product focus | One accessible global entry for supported authorized goals; build-blocker explanation, inventory availability, purchase draft, supplier confirmation, optional grounded model assistance and a first reviewable document/email intake slice. Classic operation must work without AI. |
-| 5 | [Deployment Lifecycle & Public Demo](https://github.com/erp4us-org/erp4us/milestone/8), [tracker #140](https://github.com/erp4us-org/erp4us/issues/140) | Next major delivery target | Use the last qualified pinned source combination for a restricted-access single-VPS demonstrator, with synthetic data and a reproducible lifecycle. The public product showcase precedes this rehearsal. Verify actual host access, capacity, isolation, reset, recovery and resource measurements before any public exposure. No hosting action is authorized by this roadmap. |
-| 6 | [Community Preview Readiness](https://github.com/erp4us-org/erp4us/milestone/1) | Public exposure / distribution gate, not a blanket development blocker | Qualified artifacts, access and abuse controls, restore, documented limits, security and operator approval. Public website concepts and synthetic recordings are not a live ERP release. |
-| 7 | Solution Designer and continuous adaptation [#189](https://github.com/erp4us-org/erp4us/issues/189), [#191](https://github.com/erp4us-org/erp4us/issues/191), contextual regulatory risk [#239](https://github.com/erp4us-org/erp4us/issues/239) | Initial discovery proof / further vertical slices planned | Reviewable discovery and blueprint, capability mapping, configuration diff and sandbox validation; first contextual risk evidence with explicit unknowns and qualified review. Deliver bounded examples before the demonstrator where practical; full RFC completion is not a prerequisite for restricted-access rehearsal. |
-| 8 | Broader business capabilities and extensibility | Ongoing backlog | Extend useful vertical workflows, independent service registration, documents and approved agent/API channels; prioritize evidence and customer outcomes rather than module count. |
+This is the dependency and priority order approved on 2026-12-08 in [#322](https://github.com/erp4us-org/erp4us/issues/322), consolidating Requirements Engineering research and [#345](https://github.com/erp4us-org/erp4us/issues/345). It is not a release schedule. Deliver one usable vertical function at a time; owner, SDK, UI and integration work can overlap within a slice. Reuse existing issues and stable [requirement IDs](docs/requirements/index.md); research findings remain proposals unless accepted. Resume research when targeted discovery is needed or the accepted backlog is substantially delivered.
+
+| Order | Business capability | Existing trackers in `erp4us-org/erp4us` |
+|---|---|---|
+| 01 | Exact quantities, units, conversions, prices and currencies | #42, #56, #345, #354 |
+| 02 | Master data, business partners, articles and scope | #39, #40, #41 |
+| 03 | Stock ledger, reservations, availability and inventory | #24, #126 |
+| 04 | Quotations, multi-line orders, business dates and document numbers | #27, #345 |
+| 05 | Procurement, supplier quotes, approvals, receipt and delivery KPIs | #23, #124, #125, #139 |
+| 06 | BOM revisions, manufacturing orders, planning and actuals | #46, #119 |
+| 07 | Partial fulfillment, backorders, shipment, cancellation and history; finish MVP | #51, #16, #22 |
+| 08 | Shared resources, skills, calendars and capacity | #127 |
+| 09 | Labor, costing, actuals and forecasts | #123, #128, #129 |
+| 10 | Projects, services and workforce | #48 |
+| 11 | Finance and controlling | #49 |
+| 12 | Quality and traceability | #47 |
+| 13 | Assets, rental and maintenance | #50 |
+| 14 | Documents, PLM, web shop and external/migration integrations | #17, #45, #107, #108, #109, #110, #111 |
+| 15 | Regulatory intelligence, localization and compliance | #239, #43 |
+| 16 | Solution Designer and customer/industry adaptation | #189, #53 |
+
+**Current MVP dependency:** WP1 ([Backend #354](https://github.com/erp4us-org/erp4us/issues/354), [SDK #107](https://github.com/erp4us-org/erp4us-sdk/issues/107), [UI #121](https://github.com/erp4us-org/erp4us-ui/issues/121), [Platform #112](https://github.com/erp4us-org/erp4us-platform/issues/112)) establishes the exact value vocabulary and compatibility path. WP2 (reconcilable stock movements, #24), WP3 (quotation and multi-line Sales, #27) and WP4 (scoped document numbers and business dates) depend on WP1; WP5 depends on all three. Obtain maintainer approval for material ADRs with practitioner input before consequential contract changes. The #16 exit is an accessible, recoverable quotation-to-purchase-and-receipt flow with partial shipment, backorder/cancellation, correlated history, replay and scope denials, plus a second synthetic company and a service-only counterexample. Existing ship-complete preview evidence stays valid for its tested scope.
+
+**Throughout:** AI-native and function-first delivery includes global search, accessible classic operation, authorized reporting and provider-neutral model connectivity (#85, #126, #191, #192, #235, #248, #44, #52). Model use is optional. Classic UI, API and natural-language or document channels invoke the same deterministic authorized owner functions; suggestions never perform unapproved writes. Continue useful vertical slices while deferring speculative standalone #189/#239/#248 expansions until #16 is accepted. Trace the [three website scenarios](https://github.com/erp4us-org/erp4us-org.github.io/issues/20) to accepted slices and label concepts as such.
+
+Keep capabilities, user-facing functions and deployable services distinct. Reuse shared resources and planning; extract a service only when ownership, security, lifecycle, scale or optional installation warrants it. Preserve owner-side invariants, separate data, versioned SDK/NATS contracts, idempotency, audit and tested compatible image combinations. Missing or stale optional inputs must yield explicit capability gaps or unknowns.
 
 ## Verified development baseline
 
