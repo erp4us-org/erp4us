@@ -111,9 +111,12 @@ def prepare(proposal, call, prices):
     assert (status, headers["Cache-Control"], result) == (200, "no-store", {
         "items": matches, "truncated": False,
     })
-    assert find(supplier_id=supplier, limit=1)[0::2] == (200, {
+    reader = token(subject="synthetic-saved-quote-reader")
+    assert find(bearer=reader, supplier_id=supplier, limit=1)[0::2] == (200, {
         "items": matches[:1], "truncated": True,
     })
+    assert find(bearer=reader, supplier_id=supplier)[0::2] == (200, result)
+    assert call(terms, target=stale_path + "/preview", bearer=reader)[0] == 403
     assert find()[0::2] == (200, {
         "items": sorted([*matches, summary(quotes["supplier"])], key=lambda row: row["draft_id"]),
         "truncated": False,

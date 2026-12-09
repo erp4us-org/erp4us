@@ -530,7 +530,11 @@ fn prompt(question: &str, candidate: Catalog) -> Result<String, Clarification> {
          For reorder or purchase intent return {\"intent\":\"reorder\"}. \
          For other or unclear goals return {\"intent\":\"unsupported\"}.\n",
     );
-    prompt.push_str(candidate.model_instruction());
+    prompt.push_str(
+        candidate
+            .model_instruction()
+            .ok_or(Clarification::ModelInvalid)?,
+    );
     prompt.push_str("\nQuestion (JSON string): ");
     prompt.push_str(&question);
     Ok(prompt)
