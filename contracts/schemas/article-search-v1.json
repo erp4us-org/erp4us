@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Scoped ranked Article search result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["matches", "truncated"],
+  "properties": {
+    "matches": {
+      "type": "array",
+      "maxItems": 20,
+      "items": { "$ref": "article-name-matches-v1.json#/properties/matches/items" }
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "A candidate or result bound was reached. An empty truncated result does not establish that no Article matches."
+    }
+  }
+}

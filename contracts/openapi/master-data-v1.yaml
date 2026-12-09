@@ -180,6 +180,48 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles:search:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: searchArticles
+      description: >
+        Read-only, deterministic Article SKU/name search. Requires `master-data.article.read`.
+        Binary whole-field matches rank first, followed by normalized whole-field matches,
+        token matches, prefixes and one-edit matches. Results within a rank are ordered by
+        ascending SKU. Multi-token matches require every term in the same Article field.
+        No pagination, total, model, or search across other record types or scopes.
+        An empty non-truncated result means no match; a truncated result may be incomplete.
+        The query is carried in the body and responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [query]
+              properties:
+                query:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  description: Literal Article text, with at least one alphanumeric character, no controls, and at most eight normalized tokens.
+                limit: { type: integer, minimum: 1, maximum: 20, default: 10 }
+      responses:
+        '200':
+          description: Scoped ranked Article summaries.
+          content:
+            application/json:
+              schema: { $ref: ../schemas/article-search-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles:register:
     parameters:
       - $ref: '#/components/parameters/Tenant'

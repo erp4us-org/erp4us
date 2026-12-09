@@ -17,6 +17,7 @@ time = { version = "=0.3.55", features = ["serde-well-known"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["json"] }
+unicode-normalization = "=0.1.26"
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
 
 [lints]

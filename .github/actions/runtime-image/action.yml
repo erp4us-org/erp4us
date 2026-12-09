@@ -51,7 +51,9 @@ runs:
         image="erp4us-ci-$SERVICE:latest"
         evidence="$RUNNER_TEMP/$SERVICE-evidence"
         python3 scripts/quality/image_evidence.py "$archive" "$ARCH" "$evidence"
-        docker image load --platform "linux/$ARCH" --input "$archive"
+        # Buildx exports one runtime platform. Docker 28's strict platform import
+        # can fail on its attestation manifest, already verified in the OCI archive.
+        docker image load --input "$archive"
         test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
         test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
         test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 10001:10001
