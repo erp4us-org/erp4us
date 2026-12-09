@@ -132,6 +132,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     let mut case = quote_from(&fixtures[0], 0);
     let mut kg = quote_from(&fixtures[0], 1);
     let mut second_supplier = quote_from(&fixtures[1], 0);
+    second_supplier["allocation"]["supplier_id"] = fixtures[3]["supplier_id"].clone();
     let targets: Vec<_> = buys
         .iter()
         .map(|wire| {

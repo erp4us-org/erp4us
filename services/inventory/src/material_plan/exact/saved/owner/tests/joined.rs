@@ -83,11 +83,15 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     );
     let mut saved_buys = Vec::new();
     let documents = &fixture["documents"];
-    for (document, line) in [(&documents[0], 0), (&documents[0], 1), (&documents[1], 0)] {
-        let line = &document["lines"][line];
+    let second_supplier = &fixture["mixed_sourcing"]["allocations"][2]["supplier_id"];
+    for (line, supplier) in [
+        (&documents[0]["lines"][0], &documents[0]["supplier_id"]),
+        (&documents[0]["lines"][1], &documents[0]["supplier_id"]),
+        (&documents[1]["lines"][0], second_supplier),
+    ] {
         let conversion = &line["conversion"];
         let mut sourcing = json!({
-            "kind": "buy", "supplierId": document["supplier_id"], "purchase": line["ordered_purchase"],
+            "kind": "buy", "supplierId": supplier, "purchase": line["ordered_purchase"],
             "purchaseIncrement": conversion["purchase_increment"],
         });
         if conversion["kind"] == "fixed-pack" {
