@@ -34,7 +34,7 @@ struct SeedArticle {
 pub(crate) async fn seed(store: &Store) -> io::Result<()> {
     match env::var("ERP4US_NOVAMOTION_PROFILE").as_deref() {
         Ok("v1") | Err(env::VarError::NotPresent) => seed_v1(store).await,
-        Ok("v2") => v2::seed(store, v2::configured_count()?).await,
+        Ok("v2") => v2::seed(store, v2::Totals::configured()?).await,
         _ => Err(io::Error::other(
             "ERP4US_NOVAMOTION_PROFILE must be v1 or v2",
         )),

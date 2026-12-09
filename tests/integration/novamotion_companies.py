@@ -36,7 +36,54 @@ def pages(path, bearer, scope, key, *, limit=7, **filters):
     raise AssertionError(f"Too many pages for {path}")
 
 
-def snapshot(profile, company, bearer, scope, count):
+def fixture_id(company, kind, ordinal):
+    return str(UUID(f"7d57b066-f12b-8200-9000-{company['slot']:02x}{kind:02x}{ordinal:08x}"))
+
+
+def company_count(total, companies, index):
+    base, extra = divmod(total, len(companies))
+    return base + (index < extra)
+
+
+def verify_partners(profile, company, bearer, scope, customers, suppliers):
+    path = "/v1/partners"
+    partners = list(pages(path, bearer, scope, "code"))
+    assert len(partners) == customers + suppliers
+    expected = []
+    for role, count, anchor, kind in (("customer", customers, 1, 4), ("supplier", suppliers, 2, 5)):
+        rows = list(pages(path, bearer, scope, "code", role=role))
+        assert len(rows) == count
+        prefix = f"{company['prefix']}-{role.upper()}"
+        market = company["market"]
+        for ordinal, partner in enumerate(rows, start=1):
+            assert partner["roles"] == [role] and partner["revision"] == 1
+            assert partner["created_by"] == profile["actor"]
+            assert (partner["tenant_id"], partner["organization_id"]) == scope
+            if ordinal == 1:
+                assert (partner["id"], partner["code"], partner["name"]) == (
+                    fixture_id(company, 3, anchor), prefix, company[role],
+                )
+            else:
+                assert (partner["id"], partner["code"]) == (
+                    fixture_id(company, kind, ordinal), f"{prefix}-{ordinal:03}",
+                )
+                assert partner["name"].endswith(f" {company[role + '_trade']} {market['company_suffix']}")
+                terms = partner["profile"]
+                assert terms["currency"] == market["currency"] and terms["language"] == market["language"]
+                assert terms["address"]["country"] == terms["delivery_address"]["country"] == market["country"]
+                assert partner["addresses"] == {"billing": terms["address"], "delivery": terms["delivery_address"]}
+        for row in (rows[0], rows[-1]):
+            assert get(f"{path}/{row['id']}", bearer, scope) == row
+        expected.extend(rows)
+    assert partners == expected
+    status, _, _ = request(path + ":register", json.dumps({
+        "code": f"{company['prefix']}-DENIED", "name": "Denied synthetic partner", "roles": ["customer"],
+    }).encode(), bearer=bearer, scope=scope)
+    assert status == 403
+    return partners
+
+
+def snapshot(profile, company, bearer, scope, count, customers, suppliers):
     # Unfiltered lists catch leakage even when company prefixes differ.
     prefix = company["prefix"]
     limit = 7 if count <= 20 else 50
@@ -57,21 +104,12 @@ def snapshot(profile, company, bearer, scope, count):
     assert detail["created_by"] == profile["actor"]
     assert (detail["tenant_id"], detail["organization_id"]) == scope
 
-    partners = list(pages("/v1/partners", bearer, scope, "code", limit=1))
-    assert len(partners) == 2
-    for role, partner in zip(("customer", "supplier"), partners, strict=True):
-        assert partner["roles"] == [role]
-        assert partner["name"] == company[role]
-        assert partner["code"] == f"{prefix}-{role.upper()}"
-        assert partner["revision"] == 1
-        assert (partner["tenant_id"], partner["organization_id"]) == scope
-        assert list(pages("/v1/partners", bearer, scope, "code", role=role)) == [partner]
-        assert get(f"/v1/partners/{partner['id']}", bearer, scope) == partner
+    partners = verify_partners(profile, company, bearer, scope, customers, suppliers)
 
     # Units expose a scoped get-by-ID, without a list endpoint.
-    unit_id = UUID(f"7d57b066-f12b-8200-9000-{company['slot']:02x}0200000001")
+    unit_id = fixture_id(company, 2, 1)
     unit = get(f"/v1/units/{unit_id}", bearer, scope)
-    assert unit["id"] == str(unit_id) and unit["code"] == company["unit"]
+    assert unit["id"] == unit_id and unit["code"] == company["unit"]
     assert (unit["tenant_id"], unit["organization_id"]) == scope
     roles_path = f"{article_path}/unit-roles"
     if company["catalog"] == "service":
@@ -98,36 +136,40 @@ def snapshot(profile, company, bearer, scope, count):
         "catalog_digest": hashlib.sha256(json.dumps([entities, roles], sort_keys=True).encode()).hexdigest(),
     }
     paths = (article_path, roles_path, f"/v1/partners/{partners[0]['id']}", f"/v1/units/{unit_id}")
-    return report, paths, [row["id"] for row in entities]
+    return report, paths, partners, [row["id"] for row in entities]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--articles", type=int, default=120, choices=range(6, 10_001),
                         metavar="6..10000")
+    parser.add_argument("--customers", type=int, default=24, choices=range(6, 501), metavar="6..500")
+    parser.add_argument("--suppliers", type=int, default=24, choices=range(6, 251), metavar="6..250")
     parser.add_argument("--empty", action="store_true", help="verify unseeded company scopes")
     args = parser.parse_args()
     profile = company_catalog()
     companies = profile["companies"]
-    base, extra = divmod(args.articles, len(companies))
     readers = [(token(subject=company_reader(company)),
                 (profile["tenant"], company["organization"])) for company in companies]
     wait_until_ready()
-    report, paths, ids = [], [], []
+    report, paths, ids, names = [], [], [], set()
     for index, (company, (bearer, scope)) in enumerate(zip(companies, readers, strict=True)):
         if args.empty:
             for path in ("/v1/articles", "/v1/partners"):
                 assert get(path, bearer, scope) == {"items": [], "next_after": None}
             continue
-        company_report, detail_paths, entity_ids = snapshot(
-            profile, company, bearer, scope, base + (index < extra),
+        company_report, detail_paths, partners, entity_ids = snapshot(
+            profile, company, bearer, scope, company_count(args.articles, companies, index),
+            company_count(args.customers, companies, index), company_count(args.suppliers, companies, index),
         )
         report.append(company_report)
         paths.append(detail_paths)
         ids.extend(entity_ids)
+        names.update(row["name"] for row in partners)
     if args.empty:
         return
-    assert len(set(ids)) == args.articles + 3 * len(companies)
+    assert len(set(ids)) == args.articles + args.customers + args.suppliers + len(companies)
+    assert len(names) == args.customers + args.suppliers
     for index, (bearer, own_scope) in enumerate(readers):
         neighbor = (index + 1) % len(readers)
         foreign_scope = readers[neighbor][1]
@@ -137,6 +179,7 @@ def main():
             get(path, bearer, own_scope, expected=404)
         get("/v1/articles", bearer, (OTHER_TENANT, own_scope[1]), expected=403)
     print(json.dumps({"profile": "novamotion-v2", "articles": args.articles,
+                      "customers": args.customers, "suppliers": args.suppliers,
                       "companies": report}, sort_keys=True))
 
 

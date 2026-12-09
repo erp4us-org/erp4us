@@ -40,6 +40,10 @@ def company_reader(company):
     return f"synthetic-{company['prefix'].lower()}-reader"
 
 
+def company_buyer(company):
+    return f"synthetic-{company['prefix'].lower()}-buyer"
+
+
 def company_catalog():
     # The standalone Registry driver imports this module without a source tree.
     catalog = Path(__file__).resolve().parents[2] / "services/master-data/src/novamotion-companies-v2.json"
@@ -307,6 +311,16 @@ def initialize():
                                                      "article-unit-roles")],
                 }],
             }
+            if company["catalog"] == "goods":
+                policy["principals"][company_buyer(company)] = {
+                    "actor_id": str(uuid5(UUID(organization), "synthetic-company-buyer")),
+                    "grants": [{
+                        "tenant_id": profile["tenant"], "organization_id": organization,
+                        "permissions": ["master-data.partner.read", UNIT_ROLES_READ, *CATALOG_PERMISSIONS,
+                                        "procurement.supplier-quote-draft.read",
+                                        "procurement.supplier-quote-draft.write"],
+                    }],
+                }
 
     for filename, contents in (("issuer-jwks.json", jwks), ("identity-policy.json", policy)):
         path = DIRECTORY / filename

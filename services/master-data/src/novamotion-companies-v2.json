@@ -17,7 +17,10 @@
         "Indexed pallet transfer for robot loading"
       ],
       "customer": "Copper Vale Packaging Systems",
-      "supplier": "Grey Alder Servo Works"
+      "supplier": "Grey Alder Servo Works",
+      "customer_trade": "Packaging Systems",
+      "supplier_trade": "Motion Controls",
+      "market": {"country": "DE", "currency": "EUR", "language": "de", "city": "Ulm", "postal_code": "89073", "company_suffix": "GmbH"}
     },
     {
       "name": "NovaMotion Timber",
@@ -33,7 +36,10 @@
         "Glulam beam for exposed roof framing"
       ],
       "customer": "Mossbridge Timber Frame Studio",
-      "supplier": "Silver Tarn Sawmill"
+      "supplier": "Silver Tarn Sawmill",
+      "customer_trade": "Timber Frame Design",
+      "supplier_trade": "Forest Products",
+      "market": {"country": "AT", "currency": "EUR", "language": "de", "city": "Graz", "postal_code": "8010", "company_suffix": "GmbH"}
     },
     {
       "name": "NovaMotion Trading",
@@ -49,7 +55,10 @@
         "Foldable pallet collar for mixed shipments"
       ],
       "customer": "North Quay Workshop Supply",
-      "supplier": "Saffron Gate Transit Packaging"
+      "supplier": "Saffron Gate Transit Packaging",
+      "customer_trade": "Workshop Supply",
+      "supplier_trade": "Transit Packaging",
+      "market": {"country": "GB", "currency": "GBP", "language": "en", "city": "Bristol", "postal_code": "BS1 4ST", "company_suffix": "Ltd"}
     },
     {
       "name": "NovaMotion Services",
@@ -65,7 +74,10 @@
         "Machine safety documentation review"
       ],
       "customer": "Juniper Reach Food Processing",
-      "supplier": "Lantern Hill Controls Training"
+      "supplier": "Lantern Hill Controls Training",
+      "customer_trade": "Food Processing",
+      "supplier_trade": "Controls Training",
+      "market": {"country": "IE", "currency": "EUR", "language": "en", "city": "Cork", "postal_code": "T12", "company_suffix": "Ltd"}
     },
     {
       "name": "NovaMotion Components USA",
@@ -81,7 +93,10 @@
         "Threaded insert for machine guarding"
       ],
       "customer": "Prairie Lantern Motion Assembly",
-      "supplier": "Red Mesa Precision Metals"
+      "supplier": "Red Mesa Precision Metals",
+      "customer_trade": "Machine Assembly",
+      "supplier_trade": "Precision Metals",
+      "market": {"country": "US", "currency": "USD", "language": "en", "city": "Dayton", "postal_code": "45402", "company_suffix": "LLC"}
     },
     {
       "name": "NovaMotion Manufacturing China",
@@ -97,7 +112,10 @@
         "Ground mounting plate for linear guide rails"
       ],
       "customer": "Pearl Delta Assembly Equipment",
-      "supplier": "Jade Harbor Surface Finishing"
+      "supplier": "Jade Harbor Surface Finishing",
+      "customer_trade": "Assembly Equipment",
+      "supplier_trade": "Industrial Fabrication",
+      "market": {"country": "CN", "currency": "CNY", "language": "zh", "city": "Suzhou", "postal_code": "215000", "company_suffix": "Co Ltd"}
     }
   ]
 }
