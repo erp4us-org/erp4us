@@ -16,7 +16,7 @@ pub(crate) struct Allocation {
     #[serde(with = "canonical_id")]
     pub allocation_id: Uuid,
     #[serde(with = "canonical_id")]
-    demand_id: Uuid,
+    pub(crate) demand_id: Uuid,
     #[serde(with = "canonical_id")]
     supplier_id: Uuid,
     sku: String,
@@ -37,6 +37,24 @@ impl Allocation {
         }
         self.conversion
             .check(&self.ordered_purchase, &self.ordered_stock)
+    }
+
+    pub(crate) fn matches_demand(
+        &self,
+        item: (&str, Option<&str>),
+        article_id: Uuid,
+        unit_roles_revision: i32,
+        increment: &Quantity,
+        shortage: &Quantity,
+    ) -> bool {
+        (self.sku.as_str(), self.revision.as_deref()) == item
+            && self.conversion.article_id == article_id
+            && self.conversion.unit_roles_revision == unit_roles_revision
+            && self.conversion.stock_increment == *increment
+            && positive(shortage, &self.ordered_stock.unit).is_ok_and(|shortage| {
+                positive(&self.ordered_stock, &increment.unit)
+                    .is_ok_and(|allocated| shortage.at_least(&allocated))
+            })
     }
 }
 

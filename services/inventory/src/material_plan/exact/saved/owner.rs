@@ -21,6 +21,7 @@ use mongodb::{
 };
 use uuid::Uuid;
 
+mod handoff;
 mod tests;
 
 fn duplicate(error: &Error) -> bool {

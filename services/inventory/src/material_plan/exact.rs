@@ -1,5 +1,4 @@
-//! Frozen shortage evidence. This reads the draft `netted.payload` shape
-//! without interpreting the saved plan as an event or permitting handoff.
+//! Frozen shortage evidence in the draft `netted.payload` shape.
 
 use super::{Bson, Document, Item, UNAVAILABLE, bson};
 use axum::http::StatusCode;
@@ -9,7 +8,7 @@ use uuid::Uuid;
 
 pub(in crate::material_plan) mod saved;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Plan {
     #[serde(with = "id")]
@@ -31,7 +30,7 @@ struct Bom {
     revision: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Demand {
     #[serde(with = "id")]
@@ -140,35 +139,47 @@ pub(super) fn read(record: Document, order: Uuid, line: Uuid) -> Result<Plan, St
         return Err(UNAVAILABLE);
     };
     let plan: Plan = bson::from_document(payload.clone()).map_err(|_| UNAVAILABLE)?;
-    let root = Item {
-        sku: plan.bom.sku.clone(),
-        revision: Some(plan.bom.revision.clone()),
-    };
-    if plan.order_id != order
-        || plan.line_id != line
-        || !root.valid()
-        || !(1..=32).contains(&plan.demand_rows.len())
-    {
+    if plan.order_id != order || plan.line_id != line || !plan.valid() {
         return Err(UNAVAILABLE);
     }
-    let mut previous = None;
-    let mut ids = BTreeSet::new();
-    for row in &plan.demand_rows {
-        let item = Item {
-            sku: row.sku.clone(),
-            revision: row.revision.clone(),
-        };
-        if !item.valid()
-            || previous.as_ref().is_some_and(|prior| prior >= &item)
-            || !ids.insert(row.demand_id)
-            || row.unit_roles_revision < 1
-            || !row.net_shortage_stock.uses_increment(&row.stock_increment)
-        {
-            return Err(UNAVAILABLE);
-        }
-        previous = Some(item);
-    }
     Ok(plan)
+}
+
+impl Plan {
+    fn valid(&self) -> bool {
+        let root = Item {
+            sku: self.bom.sku.clone(),
+            revision: Some(self.bom.revision.clone()),
+        };
+        if self.plan_id.is_nil()
+            || self.order_id.is_nil()
+            || self.line_id.is_nil()
+            || !root.valid()
+            || !(1..=32).contains(&self.demand_rows.len())
+        {
+            return false;
+        }
+        let mut previous = None;
+        let mut ids = BTreeSet::new();
+        for row in &self.demand_rows {
+            let item = Item {
+                sku: row.sku.clone(),
+                revision: row.revision.clone(),
+            };
+            if !item.valid()
+                || previous.as_ref().is_some_and(|prior| prior >= &item)
+                || row.demand_id.is_nil()
+                || row.article_id.is_nil()
+                || !ids.insert(row.demand_id)
+                || row.unit_roles_revision < 1
+                || !row.net_shortage_stock.uses_increment(&row.stock_increment)
+            {
+                return false;
+            }
+            previous = Some(item);
+        }
+        true
+    }
 }
 
 #[cfg(test)]

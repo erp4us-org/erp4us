@@ -1,7 +1,8 @@
+use super::handoff::InventoryBinding;
 use super::*;
 use crate::{
     drafts,
-    material_plan::tests::{read, sample},
+    material_plan::tests::{headers as event_headers, read, sample},
     query::{
         ISSUE_PURCHASE_PERMISSION, READ_PURCHASE_PERMISSION,
         exact_read::issued_order,
@@ -16,6 +17,18 @@ use serde_json::{Value, json};
 
 fn timestamp(value: &str) -> Timestamp {
     value.parse().unwrap()
+}
+
+fn joined_bytes(path: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn wire_headers(exchange: &Value) -> erp4us_messaging::HeaderMap {
+    let mut headers = erp4us_messaging::HeaderMap::new();
+    for (name, value) in exchange["headers"].as_object().unwrap() {
+        headers.insert(name.as_str(), value.as_str().unwrap());
+    }
+    headers
 }
 
 fn quote_from(document: &Value, line: usize) -> Value {
@@ -46,7 +59,7 @@ async fn save_quote(store: &Store, scope: Scope, value: &Value) -> SyntheticQuot
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable MongoDB replica set"]
+#[ignore = "requires a disposable MongoDB replica set and the Inventory fixture exchange"]
 async fn mongo_claims_and_issues_exact_allocations_once() {
     let uri = std::env::var("PROCUREMENT_LIFECYCLE_TEST_MONGO_URI").unwrap();
     let connect = || async {
@@ -64,6 +77,16 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     let scope = Scope {
         tenant_id: TENANT.parse().unwrap(),
         organization_id: ORG.parse().unwrap(),
+    };
+    let exchange = joined_bytes(&std::env::var("ERP4US_EXACT_HANDOFF_FILE").unwrap());
+    let subject = exchange["subject"].as_str().unwrap();
+    let wire = wire_headers(&exchange);
+    let original = exchange["body"].as_str().unwrap().as_bytes();
+    let event: Value = serde_json::from_slice(original).unwrap();
+    let buys = exchange["buys"].as_array().unwrap();
+    let binding = InventoryBinding {
+        scope,
+        publisher: "erp4us.inventory",
     };
     let local = headers(TENANT, ORG);
     let buyer_grants = [
@@ -106,40 +129,175 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     let policy = make_policy(Currency::Eur);
 
     let fixtures = orders();
-    let case = quote_from(&fixtures[0], 0);
-    let kg = quote_from(&fixtures[0], 1);
-    let mut second_supplier = case.clone();
-    second_supplier["quote_id"] = json!(Uuid::new_v4());
-    second_supplier["allocation"]["allocation_id"] = json!(Uuid::new_v4());
-    second_supplier["allocation"]["supplier_id"] = json!(Uuid::new_v4());
-    second_supplier["offer"]["offer_id"] = json!(Uuid::new_v4());
-    second_supplier["offer"]["tier"]["tier_id"] = json!(Uuid::new_v4());
-    second_supplier["offer"]["tier"]["unit_price"]["currency"] = json!("USD");
+    let mut case = quote_from(&fixtures[0], 0);
+    let mut kg = quote_from(&fixtures[0], 1);
+    let mut second_supplier = quote_from(&fixtures[1], 0);
+    second_supplier["allocation"]["supplier_id"] = fixtures[3]["supplier_id"].clone();
+    let targets: Vec<_> = buys
+        .iter()
+        .map(|wire| {
+            let evidence: Value = serde_json::from_str(wire.as_str().unwrap()).unwrap();
+            let plan = serde_json::from_value(evidence["allocation"]["plan_id"].clone()).unwrap();
+            let allocation =
+                serde_json::from_value(evidence["allocation"]["allocation_id"].clone()).unwrap();
+            (plan, allocation)
+        })
+        .collect();
+    assert_eq!(targets.len(), 3);
+    for (fixture, (plan, allocation)) in [&mut case, &mut kg, &mut second_supplier]
+        .into_iter()
+        .zip(&targets)
+    {
+        fixture["allocation"]["plan_id"] = json!(plan);
+        fixture["allocation"]["allocation_id"] = json!(allocation);
+    }
 
     let legacy = drafts::Store::new(store.db.clone());
     let mut legacy_sample = sample();
     legacy_sample["payload"]["planId"] = json!(Uuid::new_v4());
     let legacy_event = read(&legacy_sample).unwrap();
     legacy.record(&legacy_event).await.unwrap();
-    let mut on_legacy = case["allocation"].clone();
-    on_legacy["plan_id"] = json!(legacy_event.plan.plan_id);
+    let mut on_legacy = event.clone();
+    on_legacy["payload"]["planId"] = json!(legacy_event.plan.plan_id);
     assert_eq!(
         store
-            .admit(scope, &serde_json::from_value(on_legacy).unwrap())
+            .register(
+                binding,
+                subject,
+                &wire,
+                &serde_json::to_vec(&on_legacy).unwrap()
+            )
             .await,
         Err(CONFLICT),
     );
+    assert_eq!(
+        store
+            .register_buy(binding, targets[0], buys[0].as_str().unwrap().as_bytes())
+            .await,
+        Err(StatusCode::NOT_FOUND)
+    );
+    for (subject, headers) in [
+        (subject.replace(".netted.v2", ".netted.v1"), wire.clone()),
+        (subject.to_owned(), {
+            let mut headers = wire.clone();
+            headers.insert("Erp4us-Schema-Version", "2.0.1");
+            headers
+        }),
+    ] {
+        assert_eq!(
+            store.register(binding, &subject, &headers, original).await,
+            Err(INVALID)
+        );
+    }
+    for denied in [
+        InventoryBinding {
+            publisher: "erp4us.sales",
+            ..binding
+        },
+        InventoryBinding {
+            scope: Scope {
+                organization_id: Uuid::new_v4(),
+                ..scope
+            },
+            ..binding
+        },
+    ] {
+        assert_eq!(
+            store.register(denied, subject, &wire, original).await,
+            Err(StatusCode::FORBIDDEN),
+        );
+        assert_eq!(
+            store
+                .register_buy(denied, targets[0], buys[0].as_str().unwrap().as_bytes())
+                .await,
+            Err(StatusCode::FORBIDDEN),
+        );
+    }
+    let mut wrong_source = event.clone();
+    wrong_source["sourceService"] = json!("erp4us.sales");
+    assert_eq!(
+        store
+            .register(
+                binding,
+                subject,
+                &event_headers(&wrong_source),
+                &serde_json::to_vec(&wrong_source).unwrap(),
+            )
+            .await,
+        Err(StatusCode::FORBIDDEN),
+    );
+    let mut unsupported = event.clone();
+    unsupported["schemaVersion"] = json!("2.0.1");
+    assert_eq!(
+        store
+            .register(
+                binding,
+                subject,
+                &event_headers(&unsupported),
+                &serde_json::to_vec(&unsupported).unwrap(),
+            )
+            .await,
+        Err(INVALID),
+    );
+    let (first, duplicate) = tokio::join!(
+        store.register(binding, subject, &wire, original),
+        store.register(binding, subject, &wire, original),
+    );
+    assert_eq!((first, duplicate), (Ok(()), Ok(())));
+
+    let mut changed_plan = event.clone();
+    changed_plan["payload"]["demandRows"][0]["netShortageStock"]["value"] = json!("3");
+    assert_eq!(
+        store
+            .register(
+                binding,
+                subject,
+                &wire,
+                &serde_json::to_vec(&changed_plan).unwrap()
+            )
+            .await,
+        Err(CONFLICT)
+    );
+    let mut moved_message = event.clone();
+    moved_message["payload"]["planId"] = json!(Uuid::new_v4());
+    assert_eq!(
+        store
+            .register(
+                binding,
+                subject,
+                &wire,
+                &serde_json::to_vec(&moved_message).unwrap()
+            )
+            .await,
+        Err(CONFLICT)
+    );
+    let mut new_message = event.clone();
+    new_message["messageId"] = json!(Uuid::new_v4());
+    assert_eq!(
+        store
+            .register(
+                binding,
+                subject,
+                &event_headers(&new_message),
+                &serde_json::to_vec(&new_message).unwrap()
+            )
+            .await,
+        Err(CONFLICT)
+    );
 
     let mut results = Vec::new();
-    for (fixture, expected_amount, currency) in [
+    for (index, (fixture, expected_amount, currency)) in [
         (&case, "0.11", Currency::Eur),
         (&kg, "100.00", Currency::Eur),
-        (&second_supplier, "0.11", Currency::Usd),
-    ] {
+        (&second_supplier, "2.51", Currency::Usd),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let policy = make_policy(currency);
         let allocation: Allocation = serde_json::from_value(fixture["allocation"].clone()).unwrap();
-        store.admit(scope, &allocation).await.unwrap();
-        store.admit(scope, &allocation).await.unwrap();
+        let body = buys[index].as_str().unwrap().as_bytes();
+        let requested = targets[index];
         let quote = save_quote(&store, scope, fixture).await;
         let target = Command {
             command_id: Uuid::new_v4(),
@@ -152,6 +310,12 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             target,
             quote_id: quote.quote_id,
         };
+        assert_eq!(
+            store.claim(&buyer, &local, selection, now).await,
+            Err(StatusCode::NOT_FOUND)
+        );
+        store.register_buy(binding, requested, body).await.unwrap();
+        store.register_buy(binding, requested, body).await.unwrap();
         let command = Command {
             command_id: Uuid::new_v4(),
             ..target
@@ -178,25 +342,27 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                     .is_some()
             );
 
-            let mut changed = fixture["allocation"].clone();
-            changed["supplier_id"] = json!(Uuid::new_v4());
+            let mut changed: Value = serde_json::from_slice(body).unwrap();
+            changed["allocation"]["supplier_id"] = json!(Uuid::new_v4());
             assert_eq!(
                 store
-                    .admit(scope, &serde_json::from_value(changed).unwrap())
+                    .register_buy(binding, requested, &serde_json::to_vec(&changed).unwrap())
                     .await,
                 Err(CONFLICT)
             );
-            let mut moved = fixture["allocation"].clone();
-            moved["plan_id"] = json!(Uuid::new_v4());
-            let moved: Allocation = serde_json::from_value(moved).unwrap();
-            assert_eq!(store.admit(scope, &moved).await, Err(CONFLICT));
-            assert!(
+            let mut wrong_pin: Value = serde_json::from_slice(body).unwrap();
+            wrong_pin["allocation"]["conversion"]["unit_roles_revision"] = json!(17);
+            assert_eq!(
                 store
-                    .collection(DRAFTS)
-                    .find_one(doc! {"_id": scoped_plan(scope, moved.plan_id)})
-                    .await
-                    .unwrap()
-                    .is_none()
+                    .register_buy(binding, requested, &serde_json::to_vec(&wrong_pin).unwrap())
+                    .await,
+                Err(INVALID)
+            );
+            assert_eq!(
+                store
+                    .register_buy(binding, (requested.0, Uuid::new_v4()), body)
+                    .await,
+                Err(INVALID)
             );
 
             assert_eq!(
@@ -444,6 +610,23 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     store.collection(QUOTES).delete_many(doc! {}).await.unwrap();
     drop(store);
     let restarted = connect().await;
+    let mut replay_headers = wire;
+    replay_headers.insert(
+        "Nats-Msg-Id",
+        format!("replay-1-{}", event["messageId"].as_str().unwrap()),
+    );
+    assert_eq!(
+        restarted
+            .register(binding, subject, &replay_headers, original)
+            .await,
+        Ok(())
+    );
+    for (request, buy) in targets.into_iter().zip(buys) {
+        restarted
+            .register_buy(binding, request, buy.as_str().unwrap().as_bytes())
+            .await
+            .unwrap();
+    }
     for (selection, winner, expected) in results {
         assert_eq!(
             restarted.claim(&buyer, &local, selection, later).await,
@@ -494,6 +677,16 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                 .await
                 .unwrap(),
             3
+        );
+    }
+    for collection in [DRAFTS, INBOX] {
+        assert_eq!(
+            restarted
+                .collection(collection)
+                .count_documents(doc! {"schemaVersion": 2})
+                .await
+                .unwrap(),
+            1
         );
     }
 }

@@ -13,6 +13,8 @@ use axum::{
 use mongodb::Client;
 use serde_json::{Value, json};
 
+mod joined;
+
 const PERMISSIONS: &[&str] = &[
     CREATE,
     READ,

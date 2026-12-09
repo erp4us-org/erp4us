@@ -26,13 +26,13 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-const SEND: &str = "inventory.material-plan.send";
+pub(super) const SEND: &str = "inventory.material-plan.send";
 const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
 const SOURCE: &str = "erp4us.inventory";
 const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_ROWS: usize = 32;
 // Leave room for the shared envelope headers inside the broker's 8 KiB HPUB limit.
-const MAX_PAYLOAD: usize = 7 * 1024;
+pub(super) const MAX_PAYLOAD: usize = 7 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,11 +122,11 @@ impl NettedPlan {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Handoff {
+pub(super) struct Handoff {
     #[serde(with = "uuid::serde::hyphenated")]
-    event_id: Uuid,
-    pending: bool,
-    envelope: String,
+    pub(super) event_id: Uuid,
+    pub(super) pending: bool,
+    pub(super) envelope: String,
 }
 
 #[derive(Deserialize)]
@@ -243,7 +243,7 @@ pub(crate) async fn send(
     ))
 }
 
-async fn sales_correlation(
+pub(super) async fn sales_correlation(
     db: &Database,
     scope: IdentityScope,
     source: Uuid,
@@ -259,19 +259,20 @@ async fn sales_correlation(
     Uuid::try_parse(row.get_str("correlationId").map_err(|_| UNAVAILABLE)?).map_err(|_| UNAVAILABLE)
 }
 
-fn envelope(
+pub(super) fn envelope<T: Contract>(
     scope: IdentityScope,
-    payload: NettedPlan,
+    payload: T,
     causation: Uuid,
     correlation: Uuid,
-) -> Result<Envelope<NettedPlan>, StatusCode> {
+) -> Result<Envelope<T>, StatusCode> {
+    let schema = Version::parse(T::SCHEMA_VERSION).map_err(|_| UNAVAILABLE)?;
     let event = Envelope {
         message_id: Uuid::new_v4(),
-        message_type: NettedPlan::ROUTE
-            .subject(1, Scope::Tenant(scope.tenant), 1)
+        message_type: T::ROUTE
+            .subject(1, Scope::Tenant(scope.tenant), schema.major)
             .map_err(|_| UNAVAILABLE)?,
         protocol_version: Version::new(1, 0, 0),
-        schema_version: Version::new(1, 0, 0),
+        schema_version: schema,
         service_version: Version::parse(env!("CARGO_PKG_VERSION")).map_err(|_| UNAVAILABLE)?,
         timestamp: OffsetDateTime::now_utc()
             .format(&Rfc3339)
