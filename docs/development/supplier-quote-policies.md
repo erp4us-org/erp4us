@@ -85,12 +85,14 @@ no converted quantity. First save rechecks current evidence; identical
 authorized retries and reads use only the saved snapshot.
 
 Review complete terms through the same owner operation whether entered by
-hand or transferred from a Workspace suggestion. In an adopting client,
-complete any missing selections or price basis, compare any reported pack
-size to the frozen owner ratio before confirmation, and display the owner
-calculation. Suggestions cannot supply authoritative increments, a token
-or approval. Existing Workspace and Registry deployments still target the
-legacy policy-versioned route when they request an owner calculation;
+hand or transferred from a Workspace suggestion. An adopting client can
+request a suggestion without `quote_selection`, then complete the Article,
+supplier, reference and price basis in the buyer form. The existing Registry
+suggestion still requires its legacy preview grants. Use the configured-unit
+review to display the owner calculation and compare any reported pack size
+to the pinned ratio before confirmation. Suggestions cannot supply
+authoritative increments, a token or approval. Existing Workspace and
+Registry deployments still request policy-versioned owner previews;
 adopting the configured-unit route in the UI is separate work.
 
 Configured drafts have a separate scoped ID namespace and collection, so
