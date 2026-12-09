@@ -17,7 +17,7 @@ to the path of a read-only operator JSON file to mount the pilot. The two
 required owner targets are literal, nonzero loopback sockets for the existing
 Master Data and Inventory APIs in the Registry network namespace. The original
 bearer is sent only to operator-trusted owners. The optional `procurement`
-literal loopback socket enables the supplier quote review capability below.
+literal loopback socket enables the supplier quote capabilities below.
 Do not mount this route
 behind an untrusted proxy or expose owner or model sockets.
 
@@ -246,6 +246,49 @@ outage or unsupported/inconsistent evidence is 503 (owner candidate overflow
 remains 422). The model deadline is 2 seconds and the owner read deadline is
 6 seconds. Dropped requests release local model and owner work; cancellation
 does not launch a fallback read or prove upstream work stopped.
+
+### Saved supplier quotes for a planned purchase line (#385)
+
+Ask `Show saved supplier quotes for this planned purchase line` (German:
+`Zeige gespeicherte Lieferantenangebote für diese geplante Einkaufsposition`).
+These exact phrases are case-insensitive, with an optional final `?`. Send the
+human-selected plan and line as a separate optional request field:
+
+```json
+{
+  "text": "Show saved supplier quotes for this planned purchase line",
+  "planned_purchase_line": {
+    "plan_id": "c0a60144-7b6f-4fa2-bb25-8d9043de4f50",
+    "sku": "NM-1000",
+    "revision": "A"
+  }
+}
+```
+
+The context is accepted only for this goal. Select the exact SKU and material
+revision from the plan; send `"revision": null` explicitly for an unrevisioned
+line. Missing plan, SKU or revision selection returns clarification
+(`planned_purchase_line`). Invalid selectors return 400. An optional
+`supplier_id` (canonical non-nil UUID) narrows the lookup, and `limit` is an
+optional integer from 1 to 20, defaulting to 20.
+
+Registry requires `procurement.proposal.read`, `procurement.supplier-quote-draft.read`
+and `master-data.article.read` in the verified scope, with a verified actor.
+It forwards only the original bearer and verified scope selectors to the
+[Procurement discovery GET](../../contracts/openapi/procurement-v1.yaml),
+which also checks the grants and resolves the exact line and Article.
+The result uses the existing `answer` representation with `source:
+"deterministic"`, the relative owner path and exact filters as `evidence`,
+and the unchanged `{items, truncated}` owner result as `data`. Empty `items`
+means no saved matches. `truncated: true` means more matches exist; filter
+by supplier to narrow the results. HTTP 404 means the exact plan line is not
+visible in scope, 401/403 indicate denied access, and 503 means the owner
+is disabled, unavailable or did not return usable evidence.
+
+The goal works regardless of `allow_model` and never invokes the provider.
+Quantities, price basis and net amounts are frozen owner evidence. No
+current eligibility, selection, recalculation or write takes place. No new
+grants, migration, contract major or deployment defaults are required.
 
 ### Supplier quote review handoff (#368)
 

@@ -9,6 +9,7 @@ pub(super) enum Intent {
     Name(String),
     Stock(u32),
     Quote(Commercial),
+    SavedQuotes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub(super) enum Catalog {
     Article,
     Stock,
     Quote,
+    SavedQuotes,
 }
 
 impl Catalog {
@@ -24,17 +26,23 @@ impl Catalog {
             Self::Article => &["master-data.article.read"],
             Self::Stock => &["inventory.stock-threshold.read"],
             Self::Quote => quote::PERMISSIONS,
+            Self::SavedQuotes => &[
+                "procurement.proposal.read",
+                "procurement.supplier-quote-draft.read",
+                "master-data.article.read",
+            ],
         }
     }
 
-    pub(super) const fn model_instruction(self) -> &'static str {
-        match self {
+    pub(super) const fn model_instruction(self) -> Option<&'static str> {
+        Some(match self {
             Self::Article => r#"Exact Article SKU lookup: {"intent":"article_sku","sku":"A-123"}."#,
             Self::Stock => {
                 r#"Available stock strictly below whole pieces: {"intent":"stock_below","threshold":10}."#
             }
             Self::Quote => quote::MODEL_INSTRUCTION,
-        }
+            Self::SavedQuotes => return None,
+        })
     }
 }
 
@@ -44,6 +52,7 @@ impl Intent {
             Self::Sku(_) | Self::Name(_) => Catalog::Article,
             Self::Stock(_) => Catalog::Stock,
             Self::Quote(_) => Catalog::Quote,
+            Self::SavedQuotes => Catalog::SavedQuotes,
         }
     }
 }
@@ -63,6 +72,7 @@ pub(super) enum Clarification {
     ModelInvalid,
     QuoteTerms,
     QuoteUnavailable,
+    PlannedPurchaseLine,
 }
 
 pub(super) enum Parse {
@@ -251,6 +261,13 @@ pub(super) fn parse(text: &str) -> Parse {
         });
     }
     let lower = question.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "show saved supplier quotes for this planned purchase line"
+            | "zeige gespeicherte lieferantenangebote für diese geplante einkaufsposition"
+    ) {
+        return Parse::Read(Intent::SavedQuotes);
+    }
     if let Some(value) = exact_stock(&lower) {
         return threshold(value).map_or(Parse::Clarify(Clarification::Threshold), |value| {
             Parse::Read(Intent::Stock(value))

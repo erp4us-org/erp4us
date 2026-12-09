@@ -4,6 +4,7 @@ use erp4us_identity::{ORGANIZATION_HEADER, Scope, TENANT_HEADER};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::{net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
@@ -13,6 +14,65 @@ const OWNER_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_OWNER_BYTES: usize = 256 * 1024;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const QUOTE_PREVIEW: &str = "/v1/procurement/supplier-quote-draft-preview/policy-versioned";
+const MAX_SAVED_QUOTES: u16 = 20;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlannedPurchaseLine {
+    plan_id: Option<String>,
+    sku: Option<String>,
+    #[serde(default, deserialize_with = "selected_revision")]
+    revision: Option<Option<String>>,
+    supplier_id: Option<String>,
+    limit: Option<u16>,
+}
+
+fn selected_revision<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    // Missing context is different from an explicitly selected unrevisioned line.
+    Option::deserialize(input).map(Some)
+}
+
+impl PlannedPurchaseLine {
+    pub(super) fn discovery(self) -> Result<Option<(String, u16)>, StatusCode> {
+        let canonical_id = |value: &str| {
+            Uuid::try_parse(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
+        };
+        let limit = self.limit.unwrap_or(MAX_SAVED_QUOTES);
+        if self.plan_id.as_deref().is_some_and(|id| !canonical_id(id))
+            || self.supplier_id.as_deref().is_some_and(|id| !canonical_id(id))
+            || self.sku.as_ref().is_some_and(|sku| {
+                !(1..=64).contains(&sku.len())
+                    || !sku.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+            })
+            || self.revision.as_ref().and_then(Option::as_ref).is_some_and(|revision| {
+                !(1..=32).contains(&revision.len())
+                    || !revision.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+            || !(1..=MAX_SAVED_QUOTES).contains(&limit)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let (Some(plan), Some(sku), Some(revision)) = (self.plan_id, self.sku, self.revision) else {
+            return Ok(None);
+        };
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query.append_pair("sku", &sku);
+        if let Some(revision) = revision {
+            query.append_pair("revision", &revision);
+        }
+        if let Some(supplier) = self.supplier_id {
+            query.append_pair("supplier_id", &supplier);
+        }
+        query.append_pair("limit", &limit.to_string());
+        let query = query.finish();
+        Ok(Some((
+            format!("/v1/procurement/proposals/by-plan/{plan}/configured-quote-drafts?{query}"),
+            limit,
+        )))
+    }
+}
 
 pub(super) struct Owners {
     master_data: SocketAddr,
@@ -56,6 +116,29 @@ impl Owners {
 
     pub(super) fn quote_enabled(&self) -> bool {
         self.procurement.is_some()
+    }
+
+    pub(super) async fn saved_quotes(
+        &self,
+        evidence: &str,
+        limit: u16,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<Value, StatusCode> {
+        let data = observe(
+            self.procurement.ok_or(UNAVAILABLE)?,
+            Request::get(evidence),
+            Bytes::new(),
+            scope,
+            bearer,
+        ).await?;
+        let items = data["items"].as_array().ok_or(UNAVAILABLE)?;
+        let truncated = data["truncated"].as_bool().ok_or(UNAVAILABLE)?;
+        let limit = usize::from(limit);
+        if items.len() > limit || (truncated && items.len() != limit) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(data)
     }
 
     pub(super) async fn preview_quote(
@@ -137,7 +220,7 @@ impl Owners {
                 ),
                 Missing::StockEvidence,
             ),
-            Intent::Quote(_) => return None,
+            Intent::Quote(_) | Intent::SavedQuotes => return None,
         };
         Some(Read {
             target,

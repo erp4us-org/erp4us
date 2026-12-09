@@ -14,7 +14,7 @@ use axum::{
 use erp4us_identity::{Auth, Denial, Scope};
 use erp4us_model_adapter::v1::OpenAiProvider;
 use intent::{Catalog, Clarification, Intent, MAX_QUESTION_BYTES, Parse};
-use owner::{Missing, Observation, Owners};
+use owner::{Missing, Observation, Owners, PlannedPurchaseLine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::{env, io, io::Read, net::SocketAddr, sync::Arc, time::Duration};
@@ -59,6 +59,7 @@ struct Goal {
     #[serde(default)]
     allow_model: bool,
     quote_selection: Option<quote::Selection>,
+    planned_purchase_line: Option<PlannedPurchaseLine>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -136,10 +137,10 @@ struct Grants {
 
 impl Grants {
     fn resolve(auth: &Auth, headers: &HeaderMap, quote_enabled: bool) -> Result<Self, StatusCode> {
-        let mut catalog = Vec::with_capacity(3);
+        let mut catalog = Vec::with_capacity(4);
         let mut scope = None;
         // Missing a grant for one operation need not prevent another authorized observation.
-        'catalog: for operation in [Catalog::Article, Catalog::Stock, Catalog::Quote] {
+        'catalog: for operation in [Catalog::Article, Catalog::Stock, Catalog::Quote, Catalog::SavedQuotes] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
             }
@@ -185,6 +186,9 @@ async fn evaluate(
     }
     let warehouse = goal.warehouse()?;
     let parsed = intent::parse(question);
+    if goal.planned_purchase_line.is_some() && !matches!(&parsed, Parse::Read(Intent::SavedQuotes)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if let Some(selection) = &goal.quote_selection
         && (!selection.valid() || quote::quote_text(question).is_none())
     {
@@ -214,6 +218,24 @@ async fn evaluate(
     };
     if !grants.catalog.contains(&intent.catalog()) {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if let Intent::SavedQuotes = intent {
+        if grants.scope.actor.is_nil() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let Some((evidence, limit)) = goal
+            .planned_purchase_line
+            .map(|line| line.discovery())
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(clarify(Clarification::PlannedPurchaseLine));
+        };
+        let data = workspace
+            .owners
+            .saved_quotes(&evidence, limit, grants.scope, &bearer)
+            .await?;
+        return Ok(Json(ResultBody::Answer { source, evidence, data }));
     }
     if let Intent::Quote(commercial) = intent {
         let mut handoff = quote::Handoff::new(commercial, goal.quote_selection.unwrap_or_default());
