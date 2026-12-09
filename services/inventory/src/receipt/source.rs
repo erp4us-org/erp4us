@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, de};
 use uuid::Uuid;
 
 #[cfg(test)]
-pub(super) use owner::tests::{fixture_auth, fixture_headers};
+pub(crate) use owner::tests::{fixture_auth, fixture_headers};
 pub(super) use owner::{READ_PERMISSION, Receiver, verified_scope};
 mod owner;
 

@@ -1,5 +1,7 @@
 //! One non-binding supplier quote with a frozen Article rule and exact net line.
 mod decimal;
+#[cfg(test)]
+pub(super) mod exact_order;
 pub(super) mod review;
 pub(super) mod store;
 mod unit_roles;

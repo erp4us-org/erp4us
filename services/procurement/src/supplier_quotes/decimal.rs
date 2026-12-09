@@ -22,6 +22,11 @@ pub(super) struct ExactNet {
 }
 
 impl ExactNet {
+    #[cfg(test)]
+    pub(super) fn ratio(&self) -> (&str, &str) {
+        (&self.numerator, &self.denominator)
+    }
+
     fn from_ratio(numerator: &BigUint, denominator: &BigUint) -> Self {
         let gcd = numerator.gcd(denominator);
         let numerator = numerator / &gcd;
@@ -50,6 +55,14 @@ impl ExactNet {
 }
 
 impl Decimal {
+    #[cfg(test)]
+    pub(super) fn at_least(&self, minimum: &Self) -> bool {
+        let scale = self.scale.max(minimum.scale);
+        let at_scale =
+            |decimal: &Self| &decimal.units * power_of_ten(u32::from(scale - decimal.scale));
+        at_scale(self) >= at_scale(minimum)
+    }
+
     pub(super) fn parse(text: &str, max_scale: u8) -> Result<Self, Failure> {
         let (whole, fraction) = match text.split_once('.') {
             Some((whole, fraction)) if !fraction.is_empty() && !fraction.ends_with('0') => {

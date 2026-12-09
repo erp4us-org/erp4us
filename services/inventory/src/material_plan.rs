@@ -26,6 +26,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
+mod exact;
 pub(super) mod handoff;
 pub(super) mod shortages;
 
@@ -100,6 +101,53 @@ struct Record {
     plan: Plan,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlanPath {
+    Legacy,
+    Exact,
+}
+
+pub(crate) enum PathError {
+    OtherMajor,
+    Invalid,
+}
+
+impl From<PathError> for StatusCode {
+    fn from(error: PathError) -> Self {
+        match error {
+            PathError::OtherMajor => Self::NOT_FOUND,
+            PathError::Invalid => UNAVAILABLE,
+        }
+    }
+}
+
+fn plan_path(record: &Document) -> Result<PlanPath, PathError> {
+    let path = match record.get("planningPath") {
+        None => Ok(PlanPath::Legacy),
+        Some(Bson::String(path)) if path == "legacy-v1" => Ok(PlanPath::Legacy),
+        Some(Bson::String(path)) if path == "exact-v2" => Ok(PlanPath::Exact),
+        _ => Err(PathError::Invalid),
+    }?;
+    match (path, record.get("schemaVersion")) {
+        (PlanPath::Legacy, None | Some(Bson::Int32(1)))
+        | (PlanPath::Exact, Some(Bson::Int32(2))) => Ok(path),
+        _ => Err(PathError::Invalid),
+    }
+}
+
+pub(crate) fn require_legacy(record: &Document) -> Result<(), PathError> {
+    match plan_path(record)? {
+        PlanPath::Legacy if !record.contains_key("exactPlan") => Ok(()),
+        PlanPath::Legacy => Err(PathError::Invalid),
+        PlanPath::Exact => Err(PathError::OtherMajor),
+    }
+}
+
+fn legacy_record<T: serde::de::DeserializeOwned>(record: Document) -> Result<T, StatusCode> {
+    require_legacy(&record)?;
+    bson::from_document(record).map_err(|_| UNAVAILABLE)
+}
+
 struct Demand {
     order: Uuid,
     line: Uuid,
@@ -159,23 +207,57 @@ fn key(scope: Scope, order: Uuid, line: Uuid) -> Result<Document, StatusCode> {
     ))
 }
 
-fn plans(db: &Database) -> Collection<Record> {
+fn plans(db: &Database) -> Collection<Document> {
     db.collection("material_plans")
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum PlanView {
+    Legacy(Plan),
+    Exact(exact::Plan),
 }
 
 pub(super) async fn get(
     State(state): State<Inventory>,
     headers: HeaderMap,
     Path((order, line)): Path<(Uuid, Uuid)>,
-) -> Result<Json<Plan>, StatusCode> {
-    let scope = authorize(&state.auth, &headers, READ)?;
+) -> Result<Json<PlanView>, StatusCode> {
+    read(&state, &headers, order, line, PlanPath::Legacy)
+        .await
+        .map(Json)
+}
+
+async fn read(
+    state: &Inventory,
+    headers: &HeaderMap,
+    order: Uuid,
+    line: Uuid,
+    path: PlanPath,
+) -> Result<PlanView, StatusCode> {
+    let scope = authorize(&state.auth, headers, READ)?;
     let id = key(scope, order, line)?;
-    plans(&state.db)
+    let record = plans(&state.db)
         .find_one(doc! {"_id": id})
         .await
         .map_err(|_| UNAVAILABLE)?
-        .map(|record| Json(record.plan))
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    project(record, order, line, path)
+}
+
+fn project(
+    record: Document,
+    order: Uuid,
+    line: Uuid,
+    path: PlanPath,
+) -> Result<PlanView, StatusCode> {
+    if plan_path(&record)? != path {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    match path {
+        PlanPath::Legacy => Ok(PlanView::Legacy(legacy_record::<Record>(record)?.plan)),
+        PlanPath::Exact => exact::read(record, order, line).map(PlanView::Exact),
+    }
 }
 
 pub(super) async fn create(
@@ -195,7 +277,7 @@ pub(super) async fn create(
         .await
         .map_err(|_| UNAVAILABLE)?
     {
-        return Ok((StatusCode::OK, Json(record.plan)));
+        return Ok((StatusCode::OK, Json(legacy_record::<Record>(record)?.plan)));
     }
     let row = preview::reservations(&state.db)
         .find_one(doc! {"_id": &id, "sourceEventId": {"$exists": true}})
@@ -327,7 +409,7 @@ async fn persist(
 }
 
 struct PlanTransaction<'a> {
-    plans: Collection<Record>,
+    plans: Collection<Document>,
     reservations: Collection<Document>,
     balances: Collection<Document>,
     id: Document,
@@ -383,7 +465,8 @@ async fn commit_plan(
         .session(&mut *session)
         .await?
     {
-        return Ok((existing.plan, false));
+        let record: Record = legacy_record(existing).map_err(Error::custom)?;
+        return Ok((record.plan, false));
     }
     // The input must still be the exact open reservation used to resolve
     // the pinned BOM. Writing the same row serializes competing commands.
@@ -473,9 +556,8 @@ async fn commit_plan(
         materials,
     };
     plans
-        .clone_with_type::<Document>()
         .insert_one(doc! {
-            "_id": id, "schemaVersion": 1, "createdBy": actor.to_string(),
+            "_id": id, "schemaVersion": 1, "planningPath": "legacy-v1", "createdBy": actor.to_string(),
             "structure": bson::to_bson(tree).map_err(Error::custom)?,
             "plan": bson::to_document(&plan).map_err(Error::custom)?,
         })
@@ -501,7 +583,20 @@ mod tests {
         let plan: Plan = serde_json::from_value(view.clone()).unwrap();
         let record = doc! { "plan": bson::to_document(&plan).unwrap() };
         let wire = bson::to_vec(&record).unwrap();
-        let decoded: Record = bson::from_slice(&wire).unwrap();
+        let decoded: Record = legacy_record(bson::from_slice(&wire).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(decoded.plan).unwrap(), view);
+
+        let mut marked = record;
+        marked.insert("planningPath", "legacy-v1");
+        assert!(legacy_record::<Record>(marked.clone()).is_ok());
+        // Even a numerically compatible plan cannot be read in the wrong major.
+        marked.insert("planningPath", "exact-v2");
+        marked.insert("schemaVersion", 2);
+        assert_eq!(
+            legacy_record::<Record>(marked.clone()).err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        marked.insert("planningPath", Bson::Null);
+        assert_eq!(legacy_record::<Record>(marked).err(), Some(UNAVAILABLE));
     }
 }

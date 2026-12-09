@@ -1,6 +1,6 @@
 //! Explain the committed net plan, without querying live stock or purchases.
 
-use super::{Plan, READ, UNAVAILABLE, key};
+use super::{PathError, Plan, READ, UNAVAILABLE, key, require_legacy};
 use crate::{
     netting::{self, Item, NetRow, Node},
     query::{Inventory, authorize},
@@ -112,6 +112,7 @@ fn explain(
         mut paths,
     } = decode(saved, order, line, selected_plan).map_err(|error| match error {
         FrozenError::Changed => StatusCode::CONFLICT,
+        FrozenError::Unsupported => StatusCode::NOT_FOUND,
         FrozenError::Invalid => UNAVAILABLE,
     })?;
     let shortages = rows
@@ -156,6 +157,7 @@ pub(crate) struct Frozen {
 
 pub(crate) enum FrozenError {
     Changed,
+    Unsupported,
     Invalid,
 }
 
@@ -167,6 +169,10 @@ pub(crate) fn decode(
 ) -> Result<Frozen, FrozenError> {
     use FrozenError::{Changed, Invalid};
 
+    require_legacy(saved).map_err(|error| match error {
+        PathError::OtherMajor => FrozenError::Unsupported,
+        PathError::Invalid => Invalid,
+    })?;
     let plan: Plan = from_document(saved.get_document("plan").map_err(|_| Invalid)?.clone())
         .map_err(|_| Invalid)?;
     if saved.get_i32("schemaVersion") != Ok(1)

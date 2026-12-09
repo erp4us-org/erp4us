@@ -62,15 +62,20 @@ with fixture_replica_set('procurement') as (uri, mongo, internal_uri):
 
 print('Procurement draft, traceability, no-shortage, conflicting replay and scope checks passed')
 
-lifecycle_test = 'query::line_lifecycle_tests::mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance'
+reader_tests = (
+    'query::line_lifecycle_tests::mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance',
+    'query::exact_read::tests::scoped_owner_reads_exact_orders_and_peer_sources',
+)
 cargo = ['cargo', 'test', '--locked', '-p', 'procurement']
 ignored = subprocess.check_output([*cargo, '--', '--ignored', '--list'], text=True, timeout=120)
-if f'{lifecycle_test}: test' not in ignored.splitlines():
-    raise RuntimeError(f'expected ignored Procurement test not found: {lifecycle_test}')
+for reader_test in reader_tests:
+    if f'{reader_test}: test' not in ignored.splitlines():
+        raise RuntimeError(f'expected ignored Procurement test not found: {reader_test}')
 with fixture_replica_set('procurement_lifecycle_test') as (uri, _, _):
     scoped_uri = urlsplit(uri)._replace(path='/procurement_lifecycle_test').geturl()
-    subprocess.run(
-        [*cargo, '--', '--ignored', '--exact', lifecycle_test],
-        env=dict(os.environ, PROCUREMENT_LIFECYCLE_TEST_MONGO_URI=scoped_uri),
-        check=True, timeout=120,
-    )
+    for reader_test in reader_tests:
+        subprocess.run(
+            [*cargo, '--', '--ignored', '--exact', reader_test],
+            env=dict(os.environ, PROCUREMENT_LIFECYCLE_TEST_MONGO_URI=scoped_uri),
+            check=True, timeout=120,
+        )
