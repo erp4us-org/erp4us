@@ -53,6 +53,11 @@ def sample(company, ordinal):
     return f"{DRAFTS}/{draft_id}/configured-units", binding, terms
 
 
+def mapping_path(binding):
+    reference = {key: binding[key] for key in ("supplierId", "value")}
+    return f"{CATALOG}?{urlencode(reference)}"
+
+
 def prepare_company(profile, company, args):
     scope = (profile["tenant"], company["organization"])
     buyer = token(subject=company_buyer(company))
@@ -65,15 +70,14 @@ def prepare_company(profile, company, args):
 
     receipts = []
     for path, binding, terms in samples:
-        reference = {key: binding[key] for key in ("supplierId", "value")}
-        mapping_path = f"{CATALOG}?{urlencode(reference)}"
         if args.empty:
-            call(mapping_path, buyer, scope, (404,))
+            call(mapping_path(binding), buyer, scope, (404,))
             call(path, buyer, scope, (404,), origin=PROCUREMENT)
             continue
-        _, mapping = call(mapping_path, buyer, scope, (200,))
+        _, mapping = call(mapping_path(binding), buyer, scope, (200,))
         assert mapping == {"articleId": terms["article_id"]}
         _, supplier = call(f"/v1/partners/{terms['supplier_id']}", reader, scope, (200,))
+        assert (supplier["tenant_id"], supplier["organization_id"]) == scope
         assert supplier["roles"] == ["supplier"]
         if "profile" in supplier:
             assert supplier["profile"]["currency"] == terms["unit_price"]["currency"]
@@ -109,9 +113,10 @@ def verify_denials(profile, company, neighbor, service):
     neighbor_buyer = token(subject=company_buyer(neighbor))
     reader = token(subject=company_reader(company))
     path, binding, terms = sample(company, 1)
-    mapping = f"{CATALOG}?{urlencode({key: binding[key] for key in ('supplierId', 'value')})}"
+    mapping = mapping_path(binding)
     call(path, reader, scope, (403,), origin=PROCUREMENT)
     call(path + "/preview", reader, scope, (403,), body=terms, origin=PROCUREMENT)
+    call(path, reader, scope, (403,), body={"terms": terms, "review_token": "0" * 64}, origin=PROCUREMENT)
     call(CATALOG + ":import", reader, scope, (403,), body={"bindings": [binding]})
     for rejected_scope in (foreign, (OTHER_TENANT, scope[1]), (scope[0], service["organization"])):
         call(path, buyer, rejected_scope, (403,), origin=PROCUREMENT)
@@ -123,6 +128,11 @@ def verify_denials(profile, company, neighbor, service):
              body={**terms, "supplier_id": wrong_supplier}, origin=PROCUREMENT)
         call(CATALOG + ":import", buyer, scope, (404,),
              body={"bindings": [{**binding, "supplierId": wrong_supplier}]})
+    foreign_article = fixture_id(neighbor, 1, 1)
+    call(path + "/preview", buyer, scope, (404,),
+         body={**terms, "article_id": foreign_article}, origin=PROCUREMENT)
+    call(CATALOG + ":import", buyer, scope, (404,),
+         body={"bindings": [{**binding, "articleId": foreign_article}]})
 
 
 def main():
@@ -132,6 +142,8 @@ def main():
     mode.add_argument("--empty", action="store_true", help="check the sample keys are absent")
     parser.add_argument("--per-company", type=int, default=4, choices=range(1, 21), metavar="1..20")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("verification requires Python assertions")
     if args.seed and os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         parser.error("--seed requires an isolated, named Compose project")
     profile = company_catalog()

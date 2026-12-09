@@ -41,10 +41,11 @@ payment days. The original partners retain their original payloads without a
 profile. No supplier or customer is shared across company scopes.
 
 Article names carry the description because the owner has no separate field.
-Each company receives one registered unit. Goods Articles use existing stock/purchase/sales unit roles
-with `EA` and increment `1`. Services uses the registered `H` unit in its catalog
-scope; there is no non-stock Article unit binding in the owner. Its service
-Articles have no stock-unit roles and need no warehouse or Inventory service.
+Each company receives one registered unit. Goods Articles use existing
+stock/purchase/sales unit roles with `EA` and increment `1`. Services uses the
+registered `H` unit in its catalog scope; there is no non-stock Article unit
+binding in the owner. Its service Articles have no stock-unit roles and need
+no warehouse or Inventory service.
 
 | Organization | Catalog example | Article SKU prefix | Default | At 10,000 |
 |---|---|---|---:|---:|
@@ -61,9 +62,10 @@ Articles have no stock-unit roles and need no warehouse or Inventory service.
 The verifier walks `/v1/articles` and `/v1/partners` using `limit` and
 `next_after` in each authorized scope. It also checks direct reads (including
 the unit and a sample goods Article unit-role revision), prints observed counts
-and hashes the returned catalog data. Each reader is denied partner registration and access with a
-neighbor company's scope (`403`); looking up that company's IDs within the
-reader's own scope returns `404`. The synthetic issuer is for developer tests.
+and hashes the returned catalog data. Each reader is denied partner
+registration and access with a neighbor company's scope (`403`); looking up
+that company's IDs within the reader's own scope returns `404`. The synthetic
+issuer is for developer tests.
 
 Rerun the same command after interruption or to verify replay. Each Article
 uses the owner transaction for its record and registration event. Other records
@@ -79,8 +81,9 @@ message IDs are local to each fresh store.
 ### Supplier catalog references and quote drafts
 
 After seeding Master Data, start Procurement with the optional synthetic
-review-key overlay, then seed the sample via the two owners' HTTP APIs. Use
-local or previously built images for the selected source revision:
+review-key overlay, then seed the sample via the two owners' HTTP APIs. Reuse
+an existing Procurement image for the selected source revision, or build it
+once with `docker compose build procurement` after setting `COMPOSE_FILE`:
 
 ```sh
 export COMPOSE_FILE=compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.procurement.yaml:tests/integration/compose.novamotion-v2.yaml
@@ -100,7 +103,8 @@ snapshots. The Services company has no stock-backed quote sample.
 The driver imports stable scoped supplier references into Master Data, then
 reads, previews, and saves Procurement drafts by an ID derived from the company
 and quote reference. An interrupted run resumes at the missing draft; a rerun
-checks the existing receipt and leaves it intact. Use `--empty` after wiping
+checks the existing receipt and leaves it intact. A mismatch with the fixture
+or current owner evidence fails verification. Use `--empty` after wiping
 the disposable project and restarting both owners to verify those same keys are
 absent. The verifier checks the expected keys directly because there is no
 general draft list or bulk save on this path. The sample size is bounded for
@@ -123,7 +127,9 @@ per verified subject and organization. The smallest compatible Platform change
 is opt-in provisioning for real demo-realm subjects with scoped Master Data
 read grants and the matching scope choices, using the existing identity policy
 format. This seed does not provision identities, organization resources,
-cross-tenant grants, or intercompany relationships.
+cross-tenant grants, or intercompany relationships. Access to the saved drafts
+also needs scoped Procurement read grants and a Platform path to read those
+drafts by ID.
 
 Supplier catalog references and single-quantity quote drafts do not establish
 price lists, tiers, lead times, issued purchase documents or a customer–Article
