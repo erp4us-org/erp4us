@@ -18,7 +18,7 @@ use crate::{
     },
     terms_store::{
         DB_TIMEOUT, TransactionError, WriteGuard, duplicate_key, ensure_collection,
-        majority_collection, scoped_plan,
+        majority_collection,
     },
 };
 use jiff::Timestamp;
