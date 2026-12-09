@@ -1,5 +1,5 @@
 use super::quote::{self, Commercial, Quantity};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub(super) const MAX_QUESTION_BYTES: usize = 320;
 
@@ -7,14 +7,23 @@ pub(super) const MAX_QUESTION_BYTES: usize = 320;
 pub(super) enum Intent {
     Sku(String),
     Name(String),
+    Partner(PartnerRole, String),
     Stock(u32),
     Quote(Commercial),
     SavedQuotes,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PartnerRole {
+    Customer,
+    Supplier,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Catalog {
     Article,
+    Partner,
     Stock,
     Quote,
     SavedQuotes,
@@ -24,6 +33,7 @@ impl Catalog {
     pub(super) const fn permissions(self) -> &'static [&'static str] {
         match self {
             Self::Article => &["master-data.article.read"],
+            Self::Partner => &["master-data.partner.read"],
             Self::Stock => &["inventory.stock-threshold.read"],
             Self::Quote => quote::PERMISSIONS,
             Self::SavedQuotes => &[
@@ -43,7 +53,7 @@ impl Catalog {
                 r#"Available stock strictly below whole pieces: {"intent":"stock_below","threshold":10}."#,
             ),
             Self::Quote => Some(quote::MODEL_INSTRUCTION),
-            Self::SavedQuotes => None,
+            Self::Partner | Self::SavedQuotes => None,
         }
     }
 }
@@ -52,6 +62,7 @@ impl Intent {
     pub(super) fn catalog(&self) -> Catalog {
         match self {
             Self::Sku(_) | Self::Name(_) => Catalog::Article,
+            Self::Partner(..) => Catalog::Partner,
             Self::Stock(_) => Catalog::Stock,
             Self::Quote(_) => Catalog::Quote,
             Self::SavedQuotes => Catalog::SavedQuotes,
@@ -65,6 +76,7 @@ pub(super) enum Clarification {
     Unsupported,
     Reorder,
     ArticleFilter,
+    PartnerFilter,
     Threshold,
     Warehouse,
     ModelDisabled,
@@ -261,6 +273,22 @@ pub(super) fn parse(text: &str) -> Parse {
         return name(value).map_or(Parse::Clarify(Clarification::ArticleFilter), |value| {
             Parse::Read(Intent::Name(value))
         });
+    }
+    for (role, prefixes) in [
+        (
+            PartnerRole::Customer,
+            &["find customer", "finde kunde", "finde kunden"][..],
+        ),
+        (
+            PartnerRole::Supplier,
+            &["find supplier", "finde lieferant", "finde lieferanten"][..],
+        ),
+    ] {
+        if let Some(value) = after_prefix(question, prefixes) {
+            return name(value).map_or(Parse::Clarify(Clarification::PartnerFilter), |value| {
+                Parse::Read(Intent::Partner(role, value))
+            });
+        }
     }
     let lower = question.to_lowercase();
     if matches!(

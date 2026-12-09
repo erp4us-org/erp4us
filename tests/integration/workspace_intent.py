@@ -47,6 +47,90 @@ QUOTE_PROPOSAL = {
 QUOTE_PREVIEW = "/v1/procurement/supplier-quote-draft-preview/policy-versioned"
 SAVED_QUOTES = "Show saved supplier quotes for this planned purchase line"
 ARTICLE_SEARCH = "/v1/articles:search"
+PARTNER_SEARCH = "/v1/partners:search"
+
+
+def seed_partner_search(mongo, uri):
+    def row(code, name, roles, tenant=identity.TENANT, org=identity.ORGANIZATION):
+        return {"_id": str(uuid5(NAMESPACE_URL, f"partner/{tenant}/{org}/{code}")),
+                "code": code, "name": name, "roles": roles, "tenant_id": tenant,
+                "organization_id": org, "created_by": identity.ACTOR,
+                "schema_version": 1, "revision": 1}
+
+    # Legacy rows have no derived keys. Both foreign scopes contain otherwise better hits.
+    rows = [
+        row("NM-01", "NovaMotion Tools", ["customer"]),
+        row("NM-02", "NovaMotion Service", ["customer", "supplier"]),
+        row("NM-03", "Großes Gehäuse", ["supplier"]),
+        row("AA-NM", "NM", ["customer"]),
+        row("ZZ-EXACT", "NovaMotion", ["customer"]),
+        row("ZZ-LITERAL", "Muster.*", ["supplier"]),
+        row("AA-PRIVATE", "NovaMotion", ["customer"], org=identity.OTHER_ORGANIZATION),
+        row("AA-PRIVATE", "NovaMotion", ["customer"], tenant=identity.OTHER_TENANT),
+        row("AA-PRIVATE-ORG", "Hidden partner org", ["customer"], org=identity.OTHER_ORGANIZATION),
+        row("AA-PRIVATE-TENANT", "Hidden partner tenant", ["customer"], tenant=identity.OTHER_TENANT),
+    ]
+    mongo(f'new Mongo({json.dumps(uri)}).getDB("master_data").partners.insertMany({json.dumps(rows)});')
+
+
+def verify_partner_search_owner(port):
+    def search(query, role="customer", *, limit=10, status=200, **options):
+        return call(port, (status,), PARTNER_SEARCH, body={"query": query, "role": role, "limit": limit},
+                    problem=status >= 400, **options)[1]
+
+    exact_name = search("novamotion", limit=3)
+    assert [row["code"] for row in exact_name["matches"]] == ["ZZ-EXACT", "NM-01", "NM-02"]
+    assert exact_name["truncated"] is False
+    assert all(set(row) == {"id", "code", "name", "roles"} for row in exact_name["matches"])
+    assert search("novamotion", "supplier")["matches"] == [exact_name["matches"][2]]
+    for query, code in (("GROSSES GEHA\u0308U", "NM-03"), ("Geha\u0308u Gro", "NM-03"),
+                        (" Muster.* ", "ZZ-LITERAL")):
+        assert [row["code"] for row in search(query, "supplier")["matches"]] == [code]
+    for query in ("AA-PRIVATE", "Hidden partner", "NovaMotion unknown", ".*"):
+        assert search(query) == {"matches": [], "truncated": False}
+    assert search("nm-01", limit=1) == {"matches": [exact_name["matches"][1]], "truncated": False}
+
+    _, created = call(port, (201,), "/v1/partners:register",
+                      body={"code": "NM", "name": "NovaMotion as an exact code", "roles": ["customer"]})
+    assert [row["code"] for row in search("nm", limit=2)["matches"]] == ["NM", "AA-NM"]
+    assert search("nm", limit=2)["truncated"] is True
+    assert search("nm", "supplier")["matches"][0]["code"] == "NM-02"
+    call(port, (204,), f"/v1/partners/{created['id']}/assign-role",
+         body={"expected_revision": 1, "role": "supplier"})
+    assert search("nm", "supplier", limit=1)["matches"][0]["id"] == created["id"]
+    assert search("nm", "supplier", limit=1)["truncated"] is True
+
+    search("novamotion", status=401, subject=None)
+    search("novamotion", status=403, subject="synthetic-reader")
+    search("novamotion", status=403, organization=identity.OTHER_ORGANIZATION)
+    search("novamotion", status=403, tenant=identity.OTHER_TENANT)
+    for query in (" ", "Nova\nMotion", "x" * 121):
+        search(query, status=422)
+    for limit in (0, 21):
+        search("novamotion", limit=limit, status=422)
+    for body in ({"query": "nm"}, {"query": "nm", "role": "admin"},
+                 {"query": "nm", "role": "customer", "organization_id": identity.OTHER_ORGANIZATION},
+                 ["nm", "customer", 10]):
+        call(port, (400,), PARTNER_SEARCH, body=body, problem=True)
+
+
+def verify_partner_search_registry(port, owner):
+    for text, query, role in (
+        ("Find customer NovaMotion", "NovaMotion", "customer"),
+        ("Finde Lieferanten nm?", "nm", "supplier"),
+    ):
+        _, result = call(port, (200,), GOAL, body={"text": text, "allow_model": True})
+        _, data = call(owner, (200,), PARTNER_SEARCH, body={"query": query, "role": role})
+        assert result == {"kind": "answer", "source": "deterministic", "evidence": PARTNER_SEARCH, "data": data}
+    assert evaluate(port, "Find customer Hidden partner") == {
+        "kind": "no_match", "source": "deterministic", "evidence": PARTNER_SEARCH,
+    }
+    clarify(port, "Find supplier", "partner_filter")
+    body = {"text": "Find customer NovaMotion", "allow_model": True}
+    call(port, (403,), GOAL, body=body, subject="synthetic-reader")
+    call(port, (403,), GOAL, body=body, organization=identity.OTHER_ORGANIZATION)
+    call(port, (403,), GOAL, body=body, tenant=identity.OTHER_TENANT)
+    call(port, (400,), GOAL, body=body | {"warehouse_id": WAREHOUSE})
 
 
 def seed_article_search(mongo, uri):
@@ -610,6 +694,9 @@ def exercise(uris, mongo, internal, directory):
     for grant in writer["grants"]:
         grant["permissions"] += ["master-data.article.read", "master-data.article.rename",
                                  "inventory.stock-threshold.read"]
+    writer["grants"][0]["permissions"] += [
+        "master-data.partner.read", "master-data.partner.register", "master-data.partner.roles.assign",
+    ]
     policy["principals"]["synthetic-reader"]["grants"] = [
         identity.grant(identity.TENANT, identity.ORGANIZATION, "read")
     ]
@@ -633,8 +720,10 @@ def exercise(uris, mongo, internal, directory):
     before = snapshot()
 
     seed_article_search(mongo, internal["master_data"])
+    seed_partner_search(mongo, internal["master_data"])
     with master_data(env, uris["master_data"]) as article_port, inventory_http(inventory, env) as stock_port:
         verify_article_search_owner(article_port)
+        verify_partner_search_owner(article_port)
         assert call(article_port, (201,), "/v1/articles:register",
                     body={"sku": "NM-1000", "name": "Synthetic Article"})[0] == 201
         article = call(article_port, (200,), ARTICLE)[1]
@@ -661,7 +750,8 @@ def exercise(uris, mongo, internal, directory):
             file.write_text(json.dumps(config))
             with registry(workspace_env) as (port, _):
                 verify_article_search_registry(port)
-                assert not seen, "literal Article search invoked the model"
+                verify_partner_search_registry(port, article_port)
+                assert not seen, "deterministic Article or partner search invoked the model"
                 verify(port, article, by_name, stock_path, seen)
                 clarify(port, ENGLISH, "model_budget")
             config["model"]["routes"]["fast"] = "missing"

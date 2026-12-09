@@ -106,6 +106,19 @@ fn clarify(reason: Clarification) -> Json<ResultBody> {
     Json(ResultBody::Clarification { reason })
 }
 
+fn ranked_result((evidence, data, empty): (String, Value, bool)) -> Json<ResultBody> {
+    let source = Source::Deterministic;
+    Json(if empty {
+        ResultBody::NoMatch { source, evidence }
+    } else {
+        ResultBody::Answer {
+            source,
+            evidence,
+            data,
+        }
+    })
+}
+
 impl Goal {
     async fn extract(request: Request) -> Result<Self, StatusCode> {
         let Json(raw) = timeout(
@@ -144,11 +157,12 @@ struct Grants {
 
 impl Grants {
     fn resolve(auth: &Auth, headers: &HeaderMap, quote_enabled: bool) -> Result<Self, StatusCode> {
-        let mut catalog = Vec::with_capacity(4);
+        let mut catalog = Vec::with_capacity(5);
         let mut scope = None;
         // Missing a grant for one operation need not prevent another authorized observation.
         'catalog: for operation in [
             Catalog::Article,
+            Catalog::Partner,
             Catalog::Stock,
             Catalog::Quote,
             Catalog::SavedQuotes,
@@ -199,20 +213,11 @@ async fn evaluate(
         {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let (evidence, data, empty) = workspace
+        let result = workspace
             .owners
             .search_articles(&goal.text, grants.scope, &bearer)
             .await?;
-        let source = Source::Deterministic;
-        return Ok(Json(if empty {
-            ResultBody::NoMatch { source, evidence }
-        } else {
-            ResultBody::Answer {
-                source,
-                evidence,
-                data,
-            }
-        }));
+        return Ok(ranked_result(result));
     }
     let question = goal.text.trim();
     if question.is_empty()
@@ -256,6 +261,16 @@ async fn evaluate(
     };
     if !grants.catalog.contains(&intent.catalog()) {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if let Intent::Partner(role, text) = &intent {
+        if warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let result = workspace
+            .owners
+            .search_partners(*role, text, grants.scope, &bearer)
+            .await?;
+        return Ok(ranked_result(result));
     }
     if let Intent::SavedQuotes = intent {
         if grants.scope.actor.is_nil() {
