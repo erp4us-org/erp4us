@@ -314,7 +314,7 @@ writers and **no v1 projection of exact-path records**. Keep the
 v1-compatible #380 flow for eligible legacy plans. [#345 §8][#345]
 authorizes exact `Quantity` in the next majors.
 
-**Review decision:** accept the owner draft for implementation planning:
+**Decision requested:** approve the owner design for implementation planning:
 Inventory budgets immutable supply allocations against each net shortage;
 Procurement binds each buy allocation to one draft and issued line, with
 document-scoped approval of exact terms and manually selected volume tiers.
@@ -336,8 +336,8 @@ and quantity tiers per supplier/article; MOQ, order increment, tier
 threshold and price basis are distinct. Freeze the selected offer/tier
 revision, validity, approved terms, amount, rounding and fixed conversion.
 
-A separate receiver posts against the issued line and its allocation. Inventory receives in the
-frozen purchase unit (or the same stock unit for an inherited rule) and
+A separate receiver posts against the issued line and its allocation.
+Inventory receives in the frozen purchase unit (or the same stock unit for an inherited rule) and
 posts the exact result in the explicit stock unit, without looking up today's
 conversion. A missing, changed or nonrepresentable input blocks the new
 action. A service-only or fully covered plan needs no buy handoff. A
