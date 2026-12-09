@@ -1,4 +1,5 @@
 use super::*;
+use crate::material_plan::exact::saved::{Pack, Quantity, frozen_stock};
 use crate::{
     material_plan::{self, READ, exact::saved, handoff},
     netting::GrossPlan,
@@ -60,6 +61,61 @@ fn buy(demand: Uuid, supplier: Uuid, value: &str, unit: &str, increment: &str) -
         json!({"kind": "buy", "supplierId": supplier, "purchase": quantity(value, unit),
                "purchaseIncrement": quantity(increment, unit)}),
     )
+}
+
+#[test]
+fn converts_partial_lots_against_frozen_increments_without_rounding() {
+    let qty = |value: &str, unit: &str| Quantity {
+        value: value.into(),
+        unit: unit.into(),
+    };
+    let case = qty("1", "CASE");
+    let each = qty("1", "EA");
+    let frozen = Pack {
+        rule_id: Uuid::new_v4(),
+        rule_revision: 1,
+        stock_per_pack: qty("12", "EA"),
+    };
+    let revised = Pack {
+        rule_revision: 2,
+        stock_per_pack: qty("10", "EA"),
+        ..frozen.clone()
+    };
+    assert_eq!(
+        frozen_stock(&qty("2", "CASE"), &case, Some(&frozen), &each),
+        Some(24_000_000)
+    );
+    assert_eq!(
+        frozen_stock(&case, &case, Some(&revised), &each),
+        Some(10_000_000)
+    );
+    assert_eq!(
+        frozen_stock(&case, &case, Some(&frozen), &each),
+        Some(12_000_000)
+    );
+    for rejected in [each.clone(), qty("0", "CASE"), qty("0.5", "CASE")] {
+        assert_eq!(frozen_stock(&rejected, &case, Some(&frozen), &each), None);
+    }
+    let fractional_case = qty("0.001", "CASE");
+    assert_eq!(
+        frozen_stock(&fractional_case, &fractional_case, Some(&frozen), &each),
+        None
+    );
+    let gram = qty("0.001", "KG");
+    assert_eq!(
+        frozen_stock(&qty("0.05", "KG"), &gram, None, &gram),
+        Some(50_000)
+    );
+    assert_eq!(frozen_stock(&qty("0.0501", "KG"), &gram, None, &gram), None);
+    let weight_pack = Pack {
+        stock_per_pack: gram.clone(),
+        ..frozen
+    };
+    let millionth_case = qty("0.000001", "CASE");
+    assert_eq!(
+        frozen_stock(&millionth_case, &millionth_case, Some(&weight_pack), &gram),
+        None
+    );
 }
 
 fn line() -> Line {
@@ -162,6 +218,89 @@ fn rejects_missing_quantities_duplicate_demands_and_corrupt_allocations() {
     assert_eq!(
         saved::read(&record(&view), target.order, target.line),
         Err(UNAVAILABLE)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable MongoDB replica set"]
+async fn mongo_legacy_stock_writes_refuse_an_unsupported_balance_version() {
+    let uri = std::env::var("INVENTORY_RECEIPT_TEST_MONGO_URI").unwrap();
+    let db = Client::with_uri_str(&uri)
+        .await
+        .unwrap()
+        .default_database()
+        .unwrap();
+    let scope = Scope {
+        tenant: Uuid::new_v4(),
+        organization: Uuid::new_v4(),
+        actor: Uuid::new_v4(),
+    };
+    let warehouse = Warehouse {
+        tenant: scope.tenant,
+        organization: scope.organization,
+        id: Uuid::new_v4(),
+    };
+    let state = Inventory {
+        db: db.clone(),
+        auth: fixture_auth(scope, None, PERMISSIONS),
+        stock_warehouse: None,
+    };
+    let stock = warehouse.stock_key("COUNT", None);
+    let balances = db.collection::<Document>("balances");
+    let filter = doc! {"_id": &stock};
+    balances
+        .insert_one(doc! {"_id": &stock, "available": 8})
+        .await
+        .unwrap();
+    let held = line();
+    let held_id = key(scope, held.order, held.line).unwrap();
+    let reserve = |id| crate::reserve(db.clone(), id, stock.clone(), 5);
+    assert_eq!(reserve(held_id.clone()).await.unwrap().reserved, 5);
+
+    // Unknown major with a tempting integer value. Test the fence, without
+    // declaring an exact storage schema or writing a movement.
+    let unsupported = doc! {"_id": &stock, "schemaVersion": 2, "available": 3};
+    balances
+        .replace_one(filter.clone(), unsupported.clone())
+        .await
+        .unwrap();
+    assert_eq!(reserve(held_id.clone()).await.unwrap().reserved, 5);
+    let reservations = preview::reservations(&db);
+    let held_filter = doc! {"_id": &held_id};
+    let held_before = reservations
+        .find_one(held_filter.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(crate::cancellation::cancel(&db, held_id).await.is_err());
+    assert_eq!(
+        reservations.find_one(held_filter).await.unwrap(),
+        Some(held_before)
+    );
+
+    let next = line();
+    let next_id = key(scope, next.order, next.line).unwrap();
+    let next_filter = doc! {"_id": &next_id};
+    assert!(reserve(next_id).await.is_err());
+    assert_eq!(reservations.find_one(next_filter).await.unwrap(), None);
+
+    let waiting = line();
+    seed_reservation(&db, scope, waiting, &warehouse, Uuid::new_v4()).await;
+    let waiting_filter = doc! {"_id": key(scope, waiting.order, waiting.line).unwrap()};
+    let waiting_before = reservations.find_one(waiting_filter.clone()).await.unwrap();
+    assert_eq!(legacy(&state, scope, waiting).await, Err(UNAVAILABLE));
+    assert_eq!(
+        reservations.find_one(waiting_filter.clone()).await.unwrap(),
+        waiting_before
+    );
+    assert_eq!(plans(&db).find_one(waiting_filter).await.unwrap(), None);
+    assert_eq!(balances.find_one(filter).await.unwrap(), Some(unsupported));
+    assert_eq!(
+        db.collection::<Document>("stock_movements")
+            .count_documents(doc! {"_id.stock": &stock})
+            .await
+            .unwrap(),
+        0
     );
 }
 

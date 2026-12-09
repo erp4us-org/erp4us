@@ -16,6 +16,7 @@ mod cancellation;
 mod consumer;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod dispatch;
+mod legacy_stock;
 mod material_plan;
 mod netting;
 mod preview;
@@ -116,13 +117,10 @@ async fn allocate(
         .await?;
     let available = balance
         .as_ref()
-        .map(|b| b.get_i32("available"))
+        .map(legacy_stock::available)
         .transpose()
         .map_err(Error::custom)?
         .unwrap_or(0);
-    if available < 0 {
-        return Err(Error::custom("invalid stock balance"));
-    }
     let reserved = requested.min(available);
     let outstanding = requested - reserved;
     if reserved > 0 {
