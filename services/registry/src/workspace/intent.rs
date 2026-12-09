@@ -35,14 +35,16 @@ impl Catalog {
     }
 
     pub(super) const fn model_instruction(self) -> Option<&'static str> {
-        Some(match self {
-            Self::Article => r#"Exact Article SKU lookup: {"intent":"article_sku","sku":"A-123"}."#,
-            Self::Stock => {
-                r#"Available stock strictly below whole pieces: {"intent":"stock_below","threshold":10}."#
+        match self {
+            Self::Article => {
+                Some(r#"Exact Article SKU lookup: {"intent":"article_sku","sku":"A-123"}."#)
             }
-            Self::Quote => quote::MODEL_INSTRUCTION,
-            Self::SavedQuotes => return None,
-        })
+            Self::Stock => Some(
+                r#"Available stock strictly below whole pieces: {"intent":"stock_below","threshold":10}."#,
+            ),
+            Self::Quote => Some(quote::MODEL_INSTRUCTION),
+            Self::SavedQuotes => None,
+        }
     }
 }
 

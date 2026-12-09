@@ -41,20 +41,32 @@ impl PlannedPurchaseLine {
         };
         let limit = self.limit.unwrap_or(MAX_SAVED_QUOTES);
         if self.plan_id.as_deref().is_some_and(|id| !canonical_id(id))
-            || self.supplier_id.as_deref().is_some_and(|id| !canonical_id(id))
+            || self
+                .supplier_id
+                .as_deref()
+                .is_some_and(|id| !canonical_id(id))
             || self.sku.as_ref().is_some_and(|sku| {
                 !(1..=64).contains(&sku.len())
-                    || !sku.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+                    || !sku
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
             })
-            || self.revision.as_ref().and_then(Option::as_ref).is_some_and(|revision| {
-                !(1..=32).contains(&revision.len())
-                    || !revision.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            })
+            || self
+                .revision
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|revision| {
+                    !(1..=32).contains(&revision.len())
+                        || !revision
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
             || !(1..=MAX_SAVED_QUOTES).contains(&limit)
         {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let (Some(plan), Some(sku), Some(revision)) = (self.plan_id, self.sku, self.revision) else {
+        let (Some(plan), Some(sku), Some(revision)) = (self.plan_id, self.sku, self.revision)
+        else {
             return Ok(None);
         };
         let mut query = form_urlencoded::Serializer::new(String::new());
@@ -131,7 +143,12 @@ impl Owners {
             Bytes::new(),
             scope,
             bearer,
-        ).await?;
+        )
+        .await
+        .map_err(|status| match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => status,
+            _ => UNAVAILABLE,
+        })?;
         let items = data["items"].as_array().ok_or(UNAVAILABLE)?;
         let truncated = data["truncated"].as_bool().ok_or(UNAVAILABLE)?;
         let limit = usize::from(limit);

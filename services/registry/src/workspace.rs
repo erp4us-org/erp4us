@@ -59,7 +59,7 @@ struct Goal {
     #[serde(default)]
     allow_model: bool,
     quote_selection: Option<quote::Selection>,
-    planned_purchase_line: Option<PlannedPurchaseLine>,
+    planned_purchase_line: Option<Box<RawValue>>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -140,7 +140,12 @@ impl Grants {
         let mut catalog = Vec::with_capacity(4);
         let mut scope = None;
         // Missing a grant for one operation need not prevent another authorized observation.
-        'catalog: for operation in [Catalog::Article, Catalog::Stock, Catalog::Quote, Catalog::SavedQuotes] {
+        'catalog: for operation in [
+            Catalog::Article,
+            Catalog::Stock,
+            Catalog::Quote,
+            Catalog::SavedQuotes,
+        ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
             }
@@ -186,7 +191,8 @@ async fn evaluate(
     }
     let warehouse = goal.warehouse()?;
     let parsed = intent::parse(question);
-    if goal.planned_purchase_line.is_some() && !matches!(&parsed, Parse::Read(Intent::SavedQuotes)) {
+    if goal.planned_purchase_line.is_some() && !matches!(&parsed, Parse::Read(Intent::SavedQuotes))
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     if let Some(selection) = &goal.quote_selection
@@ -223,19 +229,26 @@ async fn evaluate(
         if grants.scope.actor.is_nil() {
             return Err(StatusCode::FORBIDDEN);
         }
-        let Some((evidence, limit)) = goal
-            .planned_purchase_line
-            .map(|line| line.discovery())
-            .transpose()?
-            .flatten()
-        else {
+        let Some(context) = goal.planned_purchase_line else {
+            return Ok(clarify(Clarification::PlannedPurchaseLine));
+        };
+        if !context.get().starts_with('{') {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let line: PlannedPurchaseLine =
+            serde_json::from_str(context.get()).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let Some((evidence, limit)) = line.discovery()? else {
             return Ok(clarify(Clarification::PlannedPurchaseLine));
         };
         let data = workspace
             .owners
             .saved_quotes(&evidence, limit, grants.scope, &bearer)
             .await?;
-        return Ok(Json(ResultBody::Answer { source, evidence, data }));
+        return Ok(Json(ResultBody::Answer {
+            source,
+            evidence,
+            data,
+        }));
     }
     if let Intent::Quote(commercial) = intent {
         let mut handoff = quote::Handoff::new(commercial, goal.quote_selection.unwrap_or_default());

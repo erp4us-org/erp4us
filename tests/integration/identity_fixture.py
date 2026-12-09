@@ -92,6 +92,12 @@ def initialize():
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
+        "synthetic-saved-quote-reader": {
+            "actor_id": "8696017a-75ff-4cd7-8fa9-ae80140099d4",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["procurement.proposal.read", "procurement.supplier-quote-draft.read",
+                                        "master-data.article.read"]}],
+        },
         "synthetic-unit-role-reader": {
             "actor_id": "b73d10bc-c10b-492a-95af-65248aa4d09e",
             "grants": [
