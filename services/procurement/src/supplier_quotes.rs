@@ -23,7 +23,7 @@ struct Quantity {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-enum Currency {
+pub(super) enum Currency {
     #[serde(rename = "EUR")]
     Eur,
     #[serde(rename = "USD")]
@@ -37,6 +37,17 @@ enum Currency {
 }
 
 impl Currency {
+    #[cfg(test)]
+    pub(super) const fn code(self) -> &'static str {
+        match self {
+            Self::Eur => "EUR",
+            Self::Usd => "USD",
+            Self::Chf => "CHF",
+            Self::Gbp => "GBP",
+            Self::Cny => "CNY",
+        }
+    }
+
     const fn minor_scale(self) -> u8 {
         match self {
             Self::Eur | Self::Usd | Self::Chf | Self::Gbp | Self::Cny => 2,
