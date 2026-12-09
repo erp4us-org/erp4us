@@ -16,13 +16,13 @@ from smoke import base, request, wait_until_ready
 PROCUREMENT = f"http://127.0.0.1:{os.getenv('ERP4US_PROCUREMENT_PORT', '8094')}"
 DRAFTS = "/v1/procurement/supplier-quote-drafts"
 CATALOG = "/v1/supplier-catalog"
-# Per-piece sample prices by company and Article family, in local currency.
+# Per-piece prices by company and Article family, in canonical decimal form.
 UNIT_PRICES = {
-    "NM2-AUT": ("248.50", "610.00", "116.75", "480.00"),
-    "NM2-TIM": ("6.80", "12.40", "53.20", "195.00"),
-    "NM2-TRD": ("11.80", "46.50", "2.90", "28.00"),
-    "NM2-USA": ("4.65", "77.25", "38.70", "0.95"),
-    "NM2-CHN": ("760.00", "184.50", "315.00", "147.25"),
+    "NM2-AUT": ("248.5", "610", "116.75", "480"),
+    "NM2-TIM": ("6.8", "12.4", "53.2", "195"),
+    "NM2-TRD": ("11.8", "46.5", "2.9", "28"),
+    "NM2-USA": ("4.65", "77.25", "38.7", "0.95"),
+    "NM2-CHN": ("760", "184.5", "315", "147.25"),
 }
 
 
