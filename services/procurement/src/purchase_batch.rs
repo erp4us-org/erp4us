@@ -121,6 +121,8 @@ struct Line {
     line_total: Cents,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_delivery: Option<RequestedDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configured_quote: Option<crate::supplier_quotes::Draft>,
 }
 
 struct Group<'a> {
@@ -305,6 +307,7 @@ impl Batch {
                         unit_price: stored.line.unit_price.0,
                         line_total: stored.line.line_total,
                         requested_delivery: stored.requested_delivery.clone(),
+                        configured_quote: stored.configured_quote.clone(),
                     })
                 })
                 .collect::<Result<_, _>>()?;
@@ -506,6 +509,7 @@ impl Batch {
                         && line.unit_price == expected.line.unit_price.0
                         && line.line_total == expected.line.line_total
                         && line.requested_delivery == expected.requested_delivery
+                        && line.configured_quote == expected.configured_quote
                 })
             })
         {
@@ -853,6 +857,152 @@ pub(super) mod tests {
             )
             .unwrap();
         (scope, draft, saved, policy, intent, [first, second])
+    }
+
+    #[test]
+    fn configured_quote_selection_freezes_only_a_compatible_projection() {
+        let (scope, draft, saved, policy, old_intent, _) = approval_fixture();
+        let original = saved.terms.issuance_lines()[0].line.clone();
+        let (sku, pin) = original.original.key();
+        let mut quote: Value = serde_json::from_str(include_str!(
+            "../../../contracts/examples/procurement/supplier-quote-configured-units.json"
+        ))
+        .unwrap();
+        let calculation = &mut quote["calculation"];
+        calculation["supplier"] = json!(original.supplier);
+        calculation["terms"]["supplier_id"] = json!(original.supplier.id);
+        calculation["unit_roles"]["tenant_id"] = json!(scope.tenant_id);
+        calculation["unit_roles"]["organization_id"] = json!(scope.organization_id);
+        calculation["unit_roles"]["purchase"]["stock_per_unit"] = json!("6");
+        calculation["stock_quantity"]["value"] = json!("12");
+        calculation["terms"]["unit_price"] = json!({
+            "amount": "30.1", "currency": "EUR", "per": {"value": "1", "unit": "EA"},
+        });
+        calculation["unrounded_net"] =
+            json!({"numerator":"1806", "denominator":"5", "decimal":"361.2"});
+        calculation["rounded_net"]["amount"] = json!("361.20");
+        let choose: crate::terms::configured_quote::Command = serde_json::from_value(json!({
+            "command_id": Uuid::new_v4(), "expected_revision": 1,
+            "sku": sku, "revision": pin, "quote_draft_id": quote["draft_id"],
+        }))
+        .unwrap();
+        let actor = saved.actor_id;
+        let choose_quote = |scope, quote| {
+            saved.clone().select_quote(
+                &draft,
+                scope,
+                actor,
+                &choose,
+                serde_json::from_value(quote).unwrap(),
+            )
+        };
+        for stock in [
+            json!({"value":"12","unit":"KG"}),
+            json!({"value":"12.5","unit":"EA"}),
+        ] {
+            let mut mismatch = quote.clone();
+            mismatch["calculation"]["stock_quantity"] = stock;
+            assert!(matches!(
+                choose_quote(scope, mismatch),
+                Err(crate::terms::Failure::Conflict)
+            ));
+        }
+        assert!(matches!(
+            choose_quote(
+                Scope {
+                    organization_id: Uuid::new_v4(),
+                    ..scope
+                },
+                quote.clone()
+            ),
+            Err(crate::terms::Failure::Unavailable)
+        ));
+        let mut per_case = quote.clone();
+        per_case["calculation"]["terms"]["unit_price"] = json!({
+            "amount": "180.6", "currency": "EUR", "per": {"value": "1", "unit": "CASE"},
+        });
+        let (review_only, evidence) = choose_quote(scope, per_case).unwrap();
+        assert_eq!(json!(evidence)["compatible_with_issuance"], false);
+        assert_eq!(
+            mongodb::bson::to_document(&review_only)
+                .unwrap()
+                .get_i32("schemaVersion"),
+            Ok(2)
+        );
+        assert!(matches!(
+            Review::new(scope, &review_only, Some(&policy)),
+            Err(budget_approvals::Failure::Conflict)
+        ));
+
+        let (selected, evidence) = choose_quote(scope, quote.clone()).unwrap();
+        assert_eq!(json!(evidence)["compatible_with_issuance"], true);
+        let selected: Saved =
+            mongodb::bson::from_document(mongodb::bson::to_document(&selected).unwrap()).unwrap();
+        assert_eq!(
+            json!(
+                selected
+                    .quote_selection_replay(&choose, actor, scope)
+                    .unwrap()
+            ),
+            json!(evidence)
+        );
+        assert!(matches!(
+            selected.quote_selection_replay(&choose, ISSUER, scope),
+            Err(crate::terms::Failure::Conflict)
+        ));
+        assert!(matches!(
+            Issuance::new(scope, &selected, Some(&policy), old_intent, ISSUER),
+            Err(IssueFailure::Conflict)
+        ));
+        let legacy = Batch::form(&draft, &saved, ORIGIN, APPROVED, {
+            let mut ids = ids();
+            move || ids.next().unwrap()
+        })
+        .unwrap();
+        let (_, draft, selected, _, intent, approved) = approve_fixture(draft, selected);
+        let batch = Batch::form(
+            &draft,
+            &selected,
+            Origin {
+                intent,
+                actor_id: ISSUER,
+                ..ORIGIN
+            },
+            APPROVED,
+            {
+                let mut ids = ids();
+                move || ids.next().unwrap()
+            },
+        )
+        .unwrap();
+        let document = mongodb::bson::to_document(&batch).unwrap();
+        let mut restored: Batch = mongodb::bson::from_document(document).unwrap();
+        let receiver = Uuid::from_u128(11);
+        assert_eq!(
+            json!(
+                restored
+                    .receipt_source_for(scope, &selected, &approved, receiver)
+                    .unwrap()
+            ),
+            json!(legacy.receipt_source().unwrap())
+        );
+        let issued_line = restored
+            .orders
+            .iter_mut()
+            .flat_map(|order| &mut order.lines)
+            .find(|line| line.row == original.original)
+            .unwrap();
+        assert_eq!(json!(issued_line.configured_quote), quote);
+        issued_line.configured_quote = None;
+        assert!(matches!(
+            restored.receipt_source_for(scope, &selected, &approved, receiver),
+            Err(IssueFailure::Unavailable)
+        ));
+        let replay = batch.replay(intent, ISSUER).unwrap();
+        assert_eq!(
+            json!(IssuedBatch::try_from(replay).unwrap())["total"],
+            "1882.40"
+        );
     }
 
     #[test]

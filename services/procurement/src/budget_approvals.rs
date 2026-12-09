@@ -183,6 +183,12 @@ impl<'a> Review<'a> {
         terms: &'a Saved,
         policy: Option<&'a Policy>,
     ) -> Result<Self, Failure> {
+        terms
+            .check_quote_evidence(scope)
+            .map_err(|_| Failure::Unavailable)?;
+        if terms.has_review_only_quote() {
+            return Err(Failure::Conflict);
+        }
         let policy = policy.ok_or(Failure::Unavailable)?;
         let (currency, cents, total) = terms.terms.budget_amount();
         let requirements = policy

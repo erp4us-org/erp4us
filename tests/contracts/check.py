@@ -1040,6 +1040,34 @@ for method, statuses in (("get", ("200",)), ("post", ("200", "201"))):
             "$ref": "#/components/responses/ConfiguredSupplierQuoteDraft",
         }
 
+selection_path = "/v1/procurement/proposals/by-plan/{plan_id}/terms/configured-quote"
+selection_pointer = selection_path.replace("/", "~1")
+selection_command = Draft202012Validator(
+    {"$ref": f"{quote_uri}#/paths/{selection_pointer}/post/requestBody/content/application~1json/schema"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+choice = {
+    "command_id": configured["draft_id"], "expected_revision": 1, "sku": "PACK-ITEM",
+    "revision": None, "quote_draft_id": configured["draft_id"],
+}
+selection_command.validate(choice)
+assert not selection_command.is_valid({key: value for key, value in choice.items() if key != "revision"})
+assert not selection_command.is_valid({**choice, "expected_revision": 0})
+assert not selection_command.is_valid({**choice, "calculation": configured["calculation"]})
+selected = {
+    "plan_id": configured["draft_id"], "terms_revision": 2, "sku": choice["sku"],
+    "revision": None, "quote_draft_id": configured["draft_id"], "compatible_with_issuance": False,
+    "calculation": configured["calculation"],
+}
+selection_reader = quote_response(selection_path, "get")
+selection_reader.validate([selected])
+selection_reader.validate([])
+assert not selection_reader.is_valid([{**selected, "calculation": half_up["calculation"]}])
+for status in ("200", "201"):
+    assert procurement_api["paths"][selection_path]["post"]["responses"][status] == {
+        "$ref": "#/components/responses/PlannedLineConfiguredQuote",
+    }
+
 v2_preview_path = "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview"
 v2_read_path = (
     "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/"

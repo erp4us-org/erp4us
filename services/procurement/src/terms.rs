@@ -11,6 +11,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) mod configured_quote;
+
 const MAX_UNIT_CENTS: u64 = 999_999_999; // Same EUR unit price cap as Sales.
 pub(super) const MAX_LINES: usize = 32;
 
@@ -60,6 +62,11 @@ impl Cents {
 
     pub(super) fn as_u64(self) -> u64 {
         self.0
+    }
+
+    pub(super) fn canonical_decimal(self) -> String {
+        let fixed = self.to_string();
+        fixed.trim_end_matches('0').trim_end_matches('.').into()
     }
 }
 
@@ -180,6 +187,8 @@ pub(super) struct StoredLine {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) requested_delivery: Option<RequestedDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) configured_quote: Option<crate::supplier_quotes::Draft>,
 }
 
 // Legacy rows omit the snapshot. A present but empty snapshot is invalid evidence.
@@ -252,12 +261,14 @@ pub(super) struct Saved {
     pub actor_id: Uuid,
     saved_at: DateTime,
     schema_version: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection_command: Option<configured_quote::Command>,
     pub terms: Terms<StoredLine>,
 }
 
 impl Saved {
     pub(super) fn has_valid_revision(&self) -> bool {
-        self.schema_version == 1
+        self.schema_version == self.quote_schema_version()
             && self.expected_revision >= 0
             && self.expected_revision.checked_add(1) == Some(self.terms.revision)
             && self.terms.lines.iter().all(|stored| {
@@ -405,7 +416,8 @@ impl Command {
         if let Some(saved) = saved {
             // The stored snapshot is already the canonical per-line intent.
             // Compare before checking the current revision or resolving suppliers.
-            let same = saved.command_id == self.command_id
+            let same = saved.selection_command.is_none()
+                && saved.command_id == self.command_id
                 && saved.expected_revision == self.expected_revision
                 && saved.terms.lines.len() == self.lines.len()
                 && saved.terms.lines.iter().zip(&self.lines).all(|(old, new)| {
@@ -501,6 +513,7 @@ impl BoundCommand<'_> {
                         actor_id,
                     }
                 }),
+                configured_quote: None,
             });
         }
         Ok(Saved {
@@ -509,6 +522,7 @@ impl BoundCommand<'_> {
             actor_id,
             saved_at: DateTime::now(),
             schema_version: 1,
+            selection_command: None,
             terms: Terms {
                 proposal_id: self.draft.proposal_id,
                 plan_id: self.draft.plan.plan_id,

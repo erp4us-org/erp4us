@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 /// Purchasing projection of Master Data's scoped ArticleUnitRoles response.
 /// The role revision itself supplies the immutable pack reference and ratio.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct UnitRoles {
     #[serde(with = "canonical_id")]
     article_id: Uuid,
@@ -22,20 +22,20 @@ pub(crate) struct UnitRoles {
     purchase_pack_rule: Option<PackReference>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Stock {
     pub(super) unit: String,
     pub(super) increment: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Purchase {
     pub(super) unit: String,
     pub(super) increment: String,
     pub(super) stock_per_unit: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct PackReference {
     #[serde(with = "canonical_id")]
     rule_id: Uuid,

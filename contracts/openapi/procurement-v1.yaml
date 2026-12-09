@@ -11,6 +11,28 @@ paths:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: plan_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: readPlannedLineConfiguredQuotes
+      description: >
+        Requires procurement.proposal.read and procurement.supplier-quote-draft.read.
+        Returns the exact selected evidence for the specified terms revision, including
+        historical revisions, without consulting mutable Article or supplier data.
+      parameters:
+        - { in: query, name: terms_revision, required: true, schema: { type: integer, minimum: 1, maximum: 2147483647 } }
+      responses:
+        '200':
+          description: The selected lines in plan order, or an empty array if none.
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 32
+                items: { $ref: '#/components/schemas/PlannedLineConfiguredQuote' }
+        '400': { description: Invalid request shape or scope selectors. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant or actor. }
+        '404': { description: Terms revision not found in the verified scope. }
+        '503': { description: Persistence unavailable or invalid stored evidence. }
     post:
       operationId: selectPlannedLineConfiguredQuote
       description: >
@@ -24,6 +46,8 @@ paths:
         Approval and issuance of the selected revision require the same exact EUR price per
         one EA and the same line total. Other price bases are retained for review only.
         A later ordinary terms edit starts a new revision without quote selections.
+        The command ID shares the regular terms namespace for the verified scope and plan.
+        Request bodies are limited to 2048 bytes.
         An identical command from the same actor returns its original result, even after
         a subsequent edit, role change or issuance. Responses are not cacheable.
       requestBody:
@@ -469,7 +493,8 @@ paths:
         exact row. Omit it to preserve the preceding revision's request and provenance,
         or leave the request unknown on the first revision. Explicit null is invalid.
         The date is bound to the approved revision before being copied to issuance.
-        It is not returned in existing v1 responses.
+        It is not returned in existing v1 responses. An ordinary edit starts a new
+        revision without configured quote selections; existing selections remain historical.
         This saves the entire set of terms as a new revision, starting at 1, without
         modifying the proposal or its draft status. No approval, supplier communication,
         order, receipt, or spend results. Command IDs are scoped to tenant, organization
@@ -527,6 +552,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped read grant }
         '404': { description: No saved proposal terms for the plan in the authorized scope }
+        '409': { description: Current terms have quote evidence that cannot be approved under the legacy price basis or total. }
         '503': { description: No applicable policy or approval storage is unavailable }
     post:
       operationId: recordBudgetApprovalStage
@@ -553,7 +579,7 @@ paths:
         '403': { description: Missing grant or actor is not permitted by the separation rule }
         '404': { description: No saved proposal terms in the authorized scope }
         '409':
-          description: 'Reviewed terms or policy changed, stage is not the next eligible stage, or command ID was used with different intent'
+          description: 'Reviewed terms or policy changed, price evidence is review-only, stage is not eligible, or command ID was reused with different intent'
         '503': { description: 'No applicable policy, storage unavailable, or write outcome uncertain' }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders:
     parameters:
@@ -587,7 +613,10 @@ paths:
         Revalidates the current exact terms and configured policy and requires every approval stage
         for the complete draft total before grouping by verified supplier. At most one immutable
         batch per scoped plan. The same authorized actor and identical command replay the original
-        batch; changed intent or another issue attempt conflicts. This does not transmit to a supplier,
+        batch; changed intent or another issue attempt conflicts. A compatible selected
+        quote is frozen on the issued line; the v1 response and receipt-source projection
+        retain their existing fields and meaning. Review-only price evidence blocks issuance.
+        This does not transmit to a supplier,
         reserve a budget balance, receive goods, or post inventory.
       requestBody:
         required: true
@@ -610,7 +639,7 @@ paths:
         '403': { description: Missing scoped issue/read grant or issuer is the terms preparer }
         '404': { description: No saved terms for the plan in the authorized scope }
         '409':
-          description: 'Incomplete approvals, stale terms or policy, changed command intent, or plan already issued'
+          description: 'Incomplete approvals, review-only price evidence, stale terms or policy, changed command intent, or plan already issued'
         '503': { description: 'No applicable policy, storage unavailable, or commit outcome uncertain' }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview:
     parameters:
@@ -952,8 +981,8 @@ components:
       properties:
         command_id: { $ref: '#/components/schemas/CanonicalId' }
         expected_revision: { type: integer, minimum: 1, maximum: 2147483647 }
-        sku: { type: string, pattern: '^[A-Z0-9][A-Z0-9-]{0,31}$' }
-        revision: { type: [string, 'null'], pattern: '^[A-Z0-9][A-Z0-9.-]{0,31}$' }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}$' }
+        revision: { type: [string, 'null'], pattern: '^[A-Za-z0-9._-]{1,32}$' }
         quote_draft_id: { $ref: '#/components/schemas/CanonicalId' }
     PlannedLineConfiguredQuote:
       type: object

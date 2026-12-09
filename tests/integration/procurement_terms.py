@@ -16,7 +16,7 @@ PRICES = {"NM-ENDPLATE": "30.10", "NM-MOTOR": "149.95", "NM-SPINDLE": "45.20",
 REQUESTED_DATE = "2027-03-12"
 
 
-def exercise(proposal):
+def exercise(proposal, planned_quotes):
     if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         raise RuntimeError("Purchase terms tests require an isolated, named Compose project")
     path = f"/v1/procurement/proposals/by-plan/{proposal['plan_id']}/terms"
@@ -210,4 +210,4 @@ def exercise(proposal):
         from procurement_issuance import exercise as exercise_issuance
 
         assert approval_command is not None, "Issuance integration proof requires the budget-stage fixture"
-        exercise_issuance(proposal, created, command, target_key, evidence)
+        exercise_issuance(proposal, created, command, target_key, evidence, planned_quotes)
