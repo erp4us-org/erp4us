@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use uuid::Uuid;
 
-const DRAFTS: &str = "material_plan_drafts";
+pub(super) const DRAFTS: &str = "material_plan_drafts";
+pub(super) const EXACT_PATH: &str = "exact-v2";
 const INBOX: &str = "material_plan_inbox";
 const QUARANTINE: &str = "material_plan_quarantine";
 const DB_TIME: Duration = Duration::from_secs(3);
@@ -109,6 +110,13 @@ fn scoped_key(scope: Scope, field: &str, id: Uuid) -> Document {
     }
 }
 
+fn legacy_key(scope: Scope, plan_id: Uuid) -> Document {
+    doc! {
+        "_id": scoped_key(scope, "planId", plan_id),
+        "planningPath": {"$ne": EXACT_PATH},
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum Apply {
     None,
@@ -179,7 +187,7 @@ impl Store {
         Ok(self
             .0
             .collection_with_options::<Draft>(DRAFTS, primary_majority())
-            .find_one(doc! {"_id": scoped_key(scope, "planId", plan_id)})
+            .find_one(legacy_key(scope, plan_id))
             .max_time(DB_TIME)
             .await?)
     }
@@ -192,7 +200,7 @@ impl Store {
     ) -> Result<Option<Draft>, mongodb::error::Error> {
         self.0
             .collection::<Draft>(DRAFTS)
-            .find_one(doc! {"_id": scoped_key(scope, "planId", plan_id)})
+            .find_one(legacy_key(scope, plan_id))
             .max_time(DB_TIME)
             .session(session)
             .await
@@ -222,7 +230,7 @@ impl Store {
         event: &AuthorizedPlan,
         session: &mut ClientSession,
     ) -> Result<(), Failure> {
-        let drafts = self.0.collection::<Draft>(DRAFTS);
+        let drafts = self.0.collection::<Document>(DRAFTS);
         let inbox = self.0.collection::<Receipt>(INBOX);
         let draft_key = scoped_key(event.scope, "planId", event.plan.plan_id);
         let receipt_key = scoped_key(event.scope, "messageId", event.message_id);
@@ -238,6 +246,16 @@ impl Store {
             .max_time(DB_TIME)
             .session(&mut *session)
             .await?;
+        if stored_draft
+            .as_ref()
+            .is_some_and(|draft| draft.get_str("planningPath") == Ok(EXACT_PATH))
+        {
+            return Err(Failure::ConflictingPlan);
+        }
+        let stored_draft = stored_draft
+            .map(mongodb::bson::from_document)
+            .transpose()
+            .map_err(|_| Failure::Unavailable)?;
         let apply = decide(
             &event.plan,
             &receipt,
@@ -245,8 +263,7 @@ impl Store {
             stored_receipt.as_ref(),
         )?;
         if apply == Apply::DraftAndReceipt {
-            self.0
-                .collection::<Document>(DRAFTS)
+            drafts
                 .insert_one(record(draft_key, &Draft::new(event))?)
                 .session(&mut *session)
                 .await?;

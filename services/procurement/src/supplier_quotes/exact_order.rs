@@ -1,5 +1,4 @@
-//! Reader proof for frozen Procurement v3 order evidence. No HTTP binding,
-//! approval policy evaluation, order creation, or dependency on current quotes.
+//! Frozen Procurement v3 order evidence for the internal owner rehearsal.
 
 use super::{
     Currency, Policy, Quantity, UnitPrice,
@@ -15,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+pub(crate) mod issue;
 mod receipt;
 
 #[cfg(test)]
@@ -61,7 +61,7 @@ struct Rounding {
 }
 
 // Exact-order subset of SDK Money: one supported currency, two minor digits.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PostedMoney {
     amount: String,
@@ -96,7 +96,7 @@ struct Line {
     line_net: PostedMoney,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Conversion {
     kind: ConversionKind,
@@ -135,14 +135,14 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(input).map(Some)
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum ConversionKind {
     Inherited,
     FixedPack,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Offer {
     #[serde(with = "canonical_id")]
@@ -157,13 +157,13 @@ struct Offer {
     tier: Tier,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Pricing {
     Volume,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Tier {
     #[serde(with = "canonical_id")]
@@ -236,6 +236,7 @@ impl Conversion {
                 purchase.unit != stock.unit
                     && self.rule_id.is_some()
                     && self.rule_revision.is_some_and(|revision| revision > 0)
+                    && factor.is_multiple_of(&stock_step)
             }
         };
         if !pin_valid
@@ -251,24 +252,23 @@ impl Conversion {
     }
 }
 
-impl Line {
-    fn on_basis(&self, basis: &Quantity) -> Result<Decimal, InvalidEvidence> {
-        match basis.unit.as_str() {
-            unit if unit == self.ordered_purchase.unit => positive(&self.ordered_purchase, unit),
-            unit if unit == self.ordered_stock.unit => positive(&self.ordered_stock, unit),
+impl Offer {
+    fn computed_net(
+        &self,
+        purchase: &Quantity,
+        stock: &Quantity,
+        issued: Timestamp,
+    ) -> Result<(super::decimal::ExactNet, String), InvalidEvidence> {
+        let on_basis = |basis: &Quantity| match basis.unit.as_str() {
+            unit if unit == purchase.unit => positive(purchase, unit),
+            unit if unit == stock.unit => positive(stock, unit),
             _ => Err(InvalidEvidence),
-        }
-    }
-
-    fn checked_net(&self, currency: Currency, issued: Timestamp) -> Result<u128, InvalidEvidence> {
-        self.conversion
-            .check(&self.ordered_purchase, &self.ordered_stock)?;
-        let offer = &self.selected_offer;
-        let tier = &offer.tier;
-        let unit = &self.ordered_purchase.unit;
-        let ordered = positive(&self.ordered_purchase, unit)?;
-        let minimum = positive(&offer.minimum_order, unit)?;
-        let increment = positive(&offer.order_increment, unit)?;
+        };
+        let tier = &self.tier;
+        let unit = &purchase.unit;
+        let ordered = positive(purchase, unit)?;
+        let minimum = positive(&self.minimum_order, unit)?;
+        let increment = positive(&self.order_increment, unit)?;
         let threshold = positive(&tier.threshold, &tier.threshold.unit)?;
         let priced = &tier.unit_price;
         let start = tier
@@ -279,38 +279,47 @@ impl Line {
             .valid_until
             .parse::<Timestamp>()
             .map_err(|_| InvalidEvidence)?;
-        if !sku(&self.sku)
-            || self
-                .revision
-                .as_deref()
-                .is_some_and(|value| !revision(value))
-            || offer.offer_revision < 1
+        if self.offer_revision < 1
             || tier.tier_revision < 1
             || !(start <= issued && issued < end)
             || !ordered.at_least(&minimum)
             || !ordered.is_multiple_of(&increment)
-            || !self.on_basis(&tier.threshold)?.at_least(&threshold)
-            || currency != priced.currency
-            || currency != self.line_net.currency
+            || !on_basis(&tier.threshold)?.at_least(&threshold)
         {
             return Err(InvalidEvidence);
         }
         let amount = Decimal::parse(&priced.amount, 6).map_err(|_| InvalidEvidence)?;
         let basis = positive(&priced.per, &priced.per.unit)?;
-        let (ratio, rounded) = net(
-            &self.on_basis(&priced.per)?,
-            &amount,
-            &basis,
-            2,
-            Policy::HalfUp,
-        )
-        .map_err(|_| InvalidEvidence)?;
+        net(&on_basis(&priced.per)?, &amount, &basis, 2, Policy::HalfUp)
+            .map_err(|_| InvalidEvidence)
+    }
+}
+
+impl Line {
+    fn checked_net(&self, currency: Currency, issued: Timestamp) -> Result<u128, InvalidEvidence> {
+        if !sku(&self.sku)
+            || self
+                .revision
+                .as_deref()
+                .is_some_and(|value| !revision(value))
+        {
+            return Err(InvalidEvidence);
+        }
+        self.conversion
+            .check(&self.ordered_purchase, &self.ordered_stock)?;
+        let (ratio, rounded) = self.selected_offer.computed_net(
+            &self.ordered_purchase,
+            &self.ordered_stock,
+            issued,
+        )?;
         if ratio.ratio()
             != (
                 self.unrounded_net.numerator.as_str(),
                 self.unrounded_net.denominator.as_str(),
             )
             || self.line_net.amount != rounded
+            || self.line_net.currency != currency
+            || self.selected_offer.tier.unit_price.currency != currency
         {
             return Err(InvalidEvidence);
         }

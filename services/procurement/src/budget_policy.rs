@@ -77,6 +77,7 @@ pub(super) struct Policy {
     organization_id: Uuid,
     id: Uuid,
     revision: i32,
+    currency: String,
     require_distinct_approvers: bool,
     stages: Vec<Stage>,
 }
@@ -127,7 +128,7 @@ impl Policy {
     pub(super) fn snapshot(&self) -> PolicySnapshot {
         PolicySnapshot {
             schema_version: 1,
-            currency: CURRENCY.to_owned(),
+            currency: self.currency.clone(),
             require_distinct_approvers: self.require_distinct_approvers,
             ordered_thresholds_in_cents: self
                 .stages
@@ -139,6 +140,18 @@ impl Policy {
 
     /// Parse only the operator's configured document. Absence never supplies a default.
     pub(super) fn parse(input: Option<&[u8]>) -> Result<Self, Failure> {
+        Self::parse_for_currency(input, CURRENCY)
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_exact(
+        input: &[u8],
+        currency: crate::supplier_quotes::Currency,
+    ) -> Result<Self, Failure> {
+        Self::parse_for_currency(Some(input), currency.code())
+    }
+
+    fn parse_for_currency(input: Option<&[u8]>, currency: &str) -> Result<Self, Failure> {
         let input = input.ok_or(Failure::MissingPolicy)?;
         let JsonObject(document): JsonObject<Document> =
             serde_json::from_slice(input).map_err(|_| Failure::InvalidPolicy)?;
@@ -156,7 +169,7 @@ impl Policy {
                 })
                 .collect::<Result<_, _>>()?,
         };
-        Self::from_snapshot(
+        Self::restore(
             Scope {
                 tenant_id: document.tenant_id,
                 organization_id: document.organization_id,
@@ -164,6 +177,7 @@ impl Policy {
             document.policy_id,
             document.revision,
             &snapshot,
+            currency,
         )
     }
 
@@ -175,9 +189,19 @@ impl Policy {
         revision: i32,
         snapshot: &PolicySnapshot,
     ) -> Result<Self, Failure> {
+        Self::restore(scope, id, revision, snapshot, CURRENCY)
+    }
+
+    fn restore(
+        scope: Scope,
+        id: Uuid,
+        revision: i32,
+        snapshot: &PolicySnapshot,
+        currency: &str,
+    ) -> Result<Self, Failure> {
         if snapshot.schema_version != 1
             || revision < 1
-            || snapshot.currency != CURRENCY
+            || snapshot.currency != currency
             || !(1..=MAX_STAGES).contains(&snapshot.ordered_thresholds_in_cents.len())
         {
             return Err(Failure::InvalidPolicy);
@@ -206,6 +230,7 @@ impl Policy {
             organization_id: scope.organization_id,
             id,
             revision,
+            currency: snapshot.currency.clone(),
             require_distinct_approvers: snapshot.require_distinct_approvers,
             stages,
         })
@@ -221,7 +246,7 @@ impl Policy {
         if scope.tenant_id != self.tenant_id || scope.organization_id != self.organization_id {
             return Err(Failure::ScopeMismatch);
         }
-        if currency != CURRENCY {
+        if currency != self.currency {
             return Err(Failure::CurrencyMismatch);
         }
         let count = self

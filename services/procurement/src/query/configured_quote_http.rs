@@ -27,7 +27,7 @@ use procurement::purchase_intent::ArticleLookup;
 use serde::Deserialize;
 use tokio::time::Instant;
 
-const ARTICLE_READ: &str = "master-data.article.read";
+pub(super) const ARTICLE_READ: &str = "master-data.article.read";
 
 pub(super) fn routes() -> Router<Api> {
     Router::new()

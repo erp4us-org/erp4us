@@ -21,7 +21,7 @@ use uuid::Uuid;
 const FIXTURES: &str = "exact_issued_order_fixtures";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
-fn key(identity: Scope, order: Uuid) -> Document {
+pub(super) fn key(identity: Scope, order: Uuid) -> Document {
     doc! {
         "tenantId": identity.tenant.to_string(),
         "organizationId": identity.organization.to_string(),
@@ -29,9 +29,14 @@ fn key(identity: Scope, order: Uuid) -> Document {
     }
 }
 
-async fn find(db: &Database, identity: Scope, order: Uuid) -> Result<Document, StatusCode> {
+async fn find(
+    db: &Database,
+    collection: &str,
+    identity: Scope,
+    order: Uuid,
+) -> Result<Document, StatusCode> {
     timeout(LOOKUP_TIMEOUT, async {
-        db.collection_with_options::<Document>(FIXTURES, majority_collection())
+        db.collection_with_options::<Document>(collection, majority_collection())
             .find_one(doc! {"_id": key(identity, order)})
             .max_time(DB_TIMEOUT)
             .await
@@ -42,7 +47,7 @@ async fn find(db: &Database, identity: Scope, order: Uuid) -> Result<Document, S
     .map_err(|_| UNAVAILABLE)?
 }
 
-fn checked_order(record: &Document, requested: Uuid) -> Result<Order, StatusCode> {
+pub(super) fn checked_order(record: &Document, requested: Uuid) -> Result<Order, StatusCode> {
     match (
         record.get_str("planningPath"),
         record.get_i32("schemaVersion"),
@@ -64,15 +69,16 @@ fn checked_order(record: &Document, requested: Uuid) -> Result<Order, StatusCode
     order.checked().map_err(|_| UNAVAILABLE)
 }
 
-async fn issued_order(
+pub(super) async fn issued_order(
     db: &Database,
+    collection: &str,
     auth: &Auth,
     headers: &HeaderMap,
     order: &str,
 ) -> Result<Order, StatusCode> {
     let identity = purchase_identity(auth, headers, false)?;
     let order = canonical_uuid(order).ok_or(StatusCode::BAD_REQUEST)?;
-    checked_order(&find(db, identity, order).await?, order)
+    checked_order(&find(db, collection, identity, order).await?, order)
 }
 
 async fn receipt_source(
@@ -82,7 +88,7 @@ async fn receipt_source(
     order: &str,
 ) -> Result<ReceiptSource, StatusCode> {
     let (identity, order) = receipt_source_request(auth, headers, order)?;
-    let record = find(db, identity, order).await?;
+    let record = find(db, FIXTURES, identity, order).await?;
     let order = checked_order(&record, order)?;
     // Fixture-only record of the excluded participants. Real adoption must
     // bind these to the immutable approval/terms/issue records in this owner.
@@ -149,7 +155,9 @@ mod tests {
                 },
             };
             collection.insert_one(original.clone()).await.unwrap();
-            let order = issued_order(&db, &buyer, &local, id).await.unwrap();
+            let order = issued_order(&db, FIXTURES, &buyer, &local, id)
+                .await
+                .unwrap();
             assert_eq!(serde_json::to_value(order).unwrap(), *value);
             let source = receipt_source(&db, &receiver, &local, id).await.unwrap();
             let source = serde_json::to_value(source).unwrap();
@@ -174,7 +182,9 @@ mod tests {
         let id = fixture_orders[0]["purchase_order_id"].as_str().unwrap();
         for outside in [headers(PLAN, ORG), headers(TENANT, PLAN)] {
             assert_eq!(
-                issued_order(&db, &buyer, &outside, id).await.unwrap_err(),
+                issued_order(&db, FIXTURES, &buyer, &outside, id)
+                    .await
+                    .unwrap_err(),
                 StatusCode::NOT_FOUND
             );
             assert_eq!(
@@ -189,7 +199,9 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            issued_order(&db, &receiver, &local, id).await.unwrap_err(),
+            issued_order(&db, FIXTURES, &receiver, &local, id)
+                .await
+                .unwrap_err(),
             StatusCode::FORBIDDEN
         );
         for participant in [22, 23, 24] {

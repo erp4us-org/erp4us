@@ -92,7 +92,7 @@ impl<F> From<MongoError> for TransactionError<F> {
 }
 
 impl WriteGuard {
-    async fn open(db: &Database) -> io::Result<Self> {
+    pub(super) async fn open(db: &Database) -> io::Result<Self> {
         // Initialize on upgrade as well as a fresh database; the guard has
         // only its built-in unique _id index.
         ensure_collection(db, GUARDS)
