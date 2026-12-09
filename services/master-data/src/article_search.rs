@@ -1,6 +1,7 @@
 use crate::domain::{ArticleSummary, validate_sku};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use unicode_normalization::UnicodeNormalization;
 
 const MAX_TERMS: usize = 8;
 const MAX_QUERY_CHARS: usize = 120;
@@ -123,7 +124,7 @@ impl Query {
 
 fn tokenize(value: &str) -> Vec<String> {
     // Lowercase before splitting so German and English use the same path.
-    let lower = value.to_lowercase().replace('ß', "ss");
+    let lower: String = value.to_lowercase().replace('ß', "ss").nfc().collect();
     lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|term| !term.is_empty())
@@ -155,15 +156,15 @@ pub(crate) fn index_keys(sku: &str, name: &str) -> Vec<String> {
     keys.into_iter().collect()
 }
 
-fn fuzzy_term(chars: &[char]) -> bool {
-    FUZZY_LENGTH.contains(&chars.len()) && chars.iter().any(|c| c.is_alphabetic())
+fn fuzzy_term(term: &str) -> bool {
+    FUZZY_LENGTH.contains(&term.chars().count()) && term.chars().any(char::is_alphabetic)
 }
 
 fn deletion_keys(term: &str) -> BTreeSet<String> {
-    let chars: Vec<_> = term.chars().collect();
-    if !fuzzy_term(&chars) {
+    if !fuzzy_term(term) {
         return BTreeSet::new();
     }
+    let chars: Vec<_> = term.chars().collect();
     // Sharing a signature is only a way to find candidates, never a match.
     let mut keys = BTreeSet::from([key('d', term)]);
     for i in 0..chars.len() {
@@ -180,10 +181,12 @@ fn term_rank(query: &str, term: &str) -> Option<Rank> {
     if term.starts_with(query) && query.chars().count() >= MIN_PREFIX {
         return Some(Rank::Prefix);
     }
+    if !fuzzy_term(query) || !fuzzy_term(term) {
+        return None;
+    }
     let query: Vec<_> = query.chars().collect();
     let term: Vec<_> = term.chars().collect();
-    (fuzzy_term(&query) && fuzzy_term(&term) && one_edit_apart(&query, &term))
-        .then_some(Rank::Fuzzy)
+    one_edit_apart(&query, &term).then_some(Rank::Fuzzy)
 }
 
 fn one_edit_apart(left: &[char], right: &[char]) -> bool {
@@ -218,7 +221,7 @@ mod tests {
     #[test]
     fn query_keys_cover_german_case_normalization_and_sku_prefixes() {
         let keys = index_keys("NM-4812", "Großes Gehäuse");
-        for query in ["GROSSES GEHÄUSE", "nm-48", "GEHÄU"] {
+        for query in ["GROSSES GEHÄUSE", "nm-48", "GEHA\u{0308}U"] {
             let query = Query::new(Request {
                 query: query.to_owned(),
                 limit: 10,

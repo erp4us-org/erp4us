@@ -273,7 +273,7 @@ The owner trims outer whitespace and ranks binary whole-field equality first,
 then normalized whole-field equality, unordered token matches, prefixes of
 at least two characters, and one-edit matches (insertion, deletion,
 substitution, or adjacent transposition). Names use Unicode lowercase,
-`ß` → `ss`, and alphanumeric tokens; diacritics are retained. The whole SKU
+`ß` → `ss`, NFC normalization, and alphanumeric tokens; diacritics are retained. The whole SKU
 also supports case-insensitive prefix/typo matching with its hyphens intact.
 Typos are limited to terms of 4–32 characters containing letters. Every query
 term must match the name to qualify there, and the weakest term determines

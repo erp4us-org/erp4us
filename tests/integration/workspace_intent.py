@@ -84,7 +84,7 @@ def verify_article_search_owner(port):
 
     assert skus(search("Motro 48V")) == ["ZZ-MOTOR"]
     assert skus(search("Holz Eiche")) == ["ZZ-TIMBER"]
-    assert skus(search("Gehäuse Holz")) == ["ZZ-TIMBER"]
+    assert skus(search("Geha\u0308use Holz")) == ["ZZ-TIMBER"]
     assert skus(search("Schnider")) == ["ZZ-EDITION"]
     assert skus(search("zz-mot")) == ["ZZ-MOTOR"]
     assert skus(search("actuator 48v", limit=1)) == ["BENCH-0000"]
@@ -126,11 +126,15 @@ def verify_article_search_registry(port):
     assert search("Geheimkatalog", subject="synthetic-reader") == {
         "kind": "no_match", "source": "deterministic", "evidence": ARTICLE_SEARCH,
     }
+    incomplete = search("actuator unknown", subject="synthetic-reader")
+    assert incomplete["kind"] == "answer"
+    assert incomplete["data"] == {"matches": [], "truncated": True}
     search("Motro 48V", 403, subject="synthetic-editor")
     search("Motro 48V", 403, subject="synthetic-reader", tenant=identity.OTHER_TENANT)
     search("Motro 48V", 403, subject="synthetic-reader", organization=identity.OTHER_ORGANIZATION)
     search("Motro 48V", 401, subject=None)
     search(" ", 422)
+    call(port, (400,), GOAL, body={"text": "Motro 48V", "mode": "partner_search"})
 
 
 @contextmanager
