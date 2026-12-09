@@ -4,10 +4,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from fixture_mongo import fixture_replica_set
+from fixture_mongo import fixture_replica_databases, fixture_replica_set
 
 
 shortage = json.loads(Path('contracts/fixtures/stock-shortage-v1.json').read_text())
@@ -65,7 +66,6 @@ print('Procurement draft, traceability, no-shortage, conflicting replay and scop
 owner_tests = (
     'query::line_lifecycle_tests::mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance',
     'query::exact_read::tests::scoped_owner_reads_exact_orders_and_peer_sources',
-    'query::exact_write::tests::mongo_claims_and_issues_exact_allocations_once',
 )
 cargo = ['cargo', 'test', '--locked', '-p', 'procurement']
 ignored = subprocess.check_output([*cargo, '--', '--ignored', '--list'], text=True, timeout=120)
@@ -79,4 +79,32 @@ with fixture_replica_set('procurement_lifecycle_test') as (uri, _, _):
             [*cargo, '--', '--ignored', '--exact', owner_test],
             env=dict(os.environ, PROCUREMENT_LIFECYCLE_TEST_MONGO_URI=scoped_uri),
             check=True, timeout=120,
+        )
+
+stages = (
+    ('inventory', 'INVENTORY_RECEIPT_TEST_MONGO_URI',
+     'material_plan::exact::saved::owner::tests::joined::exports_saved_exact_handoff_and_buy_evidence'),
+    ('procurement', 'PROCUREMENT_LIFECYCLE_TEST_MONGO_URI',
+     'query::exact_write::tests::mongo_claims_and_issues_exact_allocations_once'),
+)
+for owner, _, test in stages:
+    command = ['cargo', 'test', '--locked', '-p', owner]
+    ignored = subprocess.check_output([*command, '--', '--ignored', '--list'], text=True, timeout=120)
+    if f'{test}: test' not in ignored.splitlines():
+        raise RuntimeError(f'expected ignored exact handoff test not found: {test}')
+
+databases = {owner: f'{owner}_exact_handoff_test' for owner, _, _ in stages}
+with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
+        fixture_replica_databases(databases) as (uris, _, _):
+    for owner, uri_name, test in stages:
+        # Each owner gets only its database-local credentials. The exchange
+        # contains committed Inventory evidence and no connection information.
+        env = dict(os.environ)
+        for _, name, _ in stages:
+            env.pop(name, None)
+        env[uri_name] = urlsplit(uris[owner])._replace(path=f'/{databases[owner]}').geturl()
+        env['ERP4US_EXACT_HANDOFF_FILE'] = str(Path(exchange, 'handoff.json'))
+        subprocess.run(
+            ['cargo', 'test', '--locked', '-p', owner, '--', '--ignored', '--exact', test],
+            env=env, check=True, timeout=120,
         )

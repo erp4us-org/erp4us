@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 pub(super) const DRAFTS: &str = "material_plan_drafts";
 pub(super) const EXACT_PATH: &str = "exact-v2";
-const INBOX: &str = "material_plan_inbox";
+pub(super) const INBOX: &str = "material_plan_inbox";
 const QUARANTINE: &str = "material_plan_quarantine";
 const DB_TIME: Duration = Duration::from_secs(3);
 
@@ -102,7 +102,7 @@ impl Draft {
     }
 }
 
-fn scoped_key(scope: Scope, field: &str, id: Uuid) -> Document {
+pub(super) fn scoped_key(scope: Scope, field: &str, id: Uuid) -> Document {
     doc! {
         "tenantId": scope.tenant_id.to_string(),
         "organizationId": scope.organization_id.to_string(),

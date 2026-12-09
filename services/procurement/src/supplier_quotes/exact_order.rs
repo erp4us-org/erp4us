@@ -216,6 +216,12 @@ fn positive(quantity: &Quantity, unit: &str) -> Result<Decimal, InvalidEvidence>
     Decimal::positive(&quantity.value, 6).map_err(|_| InvalidEvidence)
 }
 
+pub(crate) fn stock_shortage_valid(shortage: &Quantity, increment: &Quantity) -> bool {
+    positive(increment, &increment.unit).is_ok_and(|step| {
+        positive(shortage, &increment.unit).is_ok_and(|stock| stock.is_multiple_of(&step))
+    })
+}
+
 impl Conversion {
     fn check(&self, purchase: &Quantity, stock: &Quantity) -> Result<(), InvalidEvidence> {
         let purchase_step = positive(&self.purchase_increment, &purchase.unit)?;

@@ -243,7 +243,7 @@ pub(super) mod tests {
         }
     }
 
-    fn headers(sample: &Value) -> HeaderMap {
+    pub(crate) fn headers(sample: &Value) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert("Content-Type", "application/json");
         for (header, key) in [

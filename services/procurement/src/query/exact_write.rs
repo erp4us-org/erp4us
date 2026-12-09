@@ -11,7 +11,7 @@ use super::{
 use crate::{
     Scope,
     budget_policy::Policy,
-    drafts::{DRAFTS, EXACT_PATH},
+    drafts::{DRAFTS, EXACT_PATH, INBOX},
     supplier_quotes::exact_order::{
         Order,
         issue::{Allocation, Command, SyntheticApproval, SyntheticQuote},
@@ -30,6 +30,8 @@ use mongodb::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
+
+mod handoff;
 
 const ALLOCATIONS: &str = "exact_buy_allocations";
 const CLAIMS: &str = "exact_allocation_claims";
@@ -90,7 +92,7 @@ struct Store {
 
 impl Store {
     async fn open(db: Database) -> Result<Self, StatusCode> {
-        for name in [DRAFTS, ALLOCATIONS, CLAIMS, TERMS, QUOTES, ORDERS] {
+        for name in [DRAFTS, INBOX, ALLOCATIONS, CLAIMS, TERMS, QUOTES, ORDERS] {
             ensure_collection(&db, name)
                 .await
                 .map_err(|_| UNAVAILABLE)?;
@@ -122,55 +124,12 @@ impl Store {
         self.db.collection(name)
     }
 
-    // Called with already scoped evidence from the synthetic Inventory owner,
-    // never with the buyer's request body or a foreign database connection.
-    async fn admit(&self, scope: Scope, allocation: &Allocation) -> Result<(), StatusCode> {
-        allocation.check().map_err(|_| INVALID)?;
-        let deadline = Instant::now() + SAVE_TIMEOUT;
-        timeout_at(
-            deadline,
-            self.guard.write(
-                (scope, allocation.plan_id),
-                deadline,
-                UNAVAILABLE,
-                &(self, scope, allocation),
-                |&(store, scope, allocation), session| {
-                    Box::pin(store.admit_in(scope, allocation, session))
-                },
-            ),
-        )
-        .await
-        .map_err(|_| UNAVAILABLE)?
-    }
-
-    async fn admit_in(
+    async fn persist_allocation(
         &self,
         scope: Scope,
         allocation: &Allocation,
         session: &mut ClientSession,
     ) -> Result<(), WriteError> {
-        let plans = self.collection(DRAFTS);
-        let plan = scoped_plan(scope, allocation.plan_id);
-        let stored = plans
-            .find_one(doc! {"_id": &plan})
-            .max_time(DB_TIMEOUT)
-            .session(&mut *session)
-            .await?;
-        match stored {
-            Some(record)
-                if record.get_str("planningPath") == Ok(EXACT_PATH)
-                    && record.get_i32("schemaVersion") == Ok(2) => {}
-            Some(_) => return Err(WriteError::Rule(CONFLICT)),
-            None => {
-                plans
-                    .insert_one(doc! {
-                        "_id": plan, "planningPath": EXACT_PATH, "schemaVersion": 2,
-                    })
-                    .session(&mut *session)
-                    .await
-                    .map_err(insert_error)?;
-            }
-        }
         let allocations = self.collection(ALLOCATIONS);
         let key = scoped(scope, allocation.allocation_id);
         if let Some(record) = allocations

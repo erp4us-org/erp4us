@@ -17,9 +17,9 @@ pub(super) use self::unit_roles::UnitRoles;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Quantity {
-    value: String,
-    unit: String,
+pub(super) struct Quantity {
+    pub(super) value: String,
+    pub(super) unit: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -102,7 +102,9 @@ pub(super) enum SaveCommand {
     Reviewed(ReviewedCommand),
 }
 
-fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<T, D::Error> {
+pub(super) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<T, D::Error> {
     JsonObject::deserialize(input).map(|JsonObject(value)| value)
 }
 
