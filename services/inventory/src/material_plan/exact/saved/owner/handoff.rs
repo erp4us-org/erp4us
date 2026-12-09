@@ -1,12 +1,13 @@
-//! The exact outbox is separate from the live v1 relay.
-
-use super::{Line, allocation_evidence};
+use super::{
+    super::relay::{checked_handoff, project},
+    Line, allocation_evidence,
+};
 use crate::{
     material_plan::{
         CONFLICT, PlanPath, UNAVAILABLE, admitted_path,
         exact::{
-            Demand, Plan, Quantity,
-            saved::{Basis, Sourcing, View, read},
+            Quantity,
+            saved::{Sourcing, read},
         },
         handoff::{Handoff, MAX_PAYLOAD, SEND, envelope, sales_correlation},
         key, plans,
@@ -14,99 +15,12 @@ use crate::{
     query::{Inventory, authorize},
 };
 use axum::http::{HeaderMap, StatusCode};
-use erp4us_identity::Scope;
-use erp4us_messaging::{Contract, Delivery, Envelope, Error, Kind, Layer, Route};
 use mongodb::{
-    bson::{self, Document, doc},
+    bson::{self, doc},
     options::{ReadConcern, WriteConcern},
 };
 use serde::Serialize;
 use uuid::Uuid;
-
-impl Contract for Plan {
-    const ROUTE: Route<'static> = Route {
-        layer: Layer::Business,
-        domain: "inventory",
-        kind: Kind::Event,
-        resource: "material-plan",
-        action: "netted",
-    };
-    const SCHEMA_VERSION: &'static str = "2.0.0";
-    const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
-    const SCHEMA_SUPPORT: &'static str = "=2.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V2");
-
-    fn validate(&self) -> Result<(), Error> {
-        self.valid()
-            .then_some(())
-            .ok_or(Error::InvalidEnvelope("exact plan shortage"))
-    }
-}
-
-fn project(saved: &View) -> Result<Plan, StatusCode> {
-    let Basis::Material { bom, .. } = &saved.evidence.basis else {
-        return Err(CONFLICT);
-    };
-    if !saved
-        .allocations
-        .iter()
-        .any(|allocation| matches!(allocation.intent.sourcing, Sourcing::Buy { .. }))
-    {
-        return Err(CONFLICT);
-    }
-    let demand_rows = saved
-        .evidence
-        .leaves
-        .iter()
-        .filter_map(|leaf| {
-            Some(Demand {
-                demand_id: leaf.demand_id?,
-                sku: leaf.sku.clone(),
-                revision: leaf.revision.clone(),
-                net_shortage_stock: leaf.net_shortage_stock.clone(),
-                stock_increment: leaf.stock_increment.clone(),
-                article_id: leaf.article_id,
-                unit_roles_revision: leaf.unit_roles_revision,
-            })
-        })
-        .collect();
-    Ok(Plan {
-        plan_id: saved.plan_id,
-        order_id: saved.order_id,
-        line_id: saved.line_id,
-        bom: bom.clone(),
-        demand_rows,
-    })
-}
-
-fn pending(
-    row: &Document,
-    scope: Scope,
-    saved: &View,
-    payload: &Plan,
-) -> Result<Handoff, StatusCode> {
-    let handoff: Handoff = bson::from_document(
-        row.get_document("exactHandoff")
-            .map_err(|_| UNAVAILABLE)?
-            .clone(),
-    )
-    .map_err(|_| UNAVAILABLE)?;
-    if !handoff.pending || handoff.envelope.len() > MAX_PAYLOAD {
-        return Err(UNAVAILABLE);
-    }
-    let event: Envelope<Plan> = serde_json::from_str(&handoff.envelope).map_err(|_| UNAVAILABLE)?;
-    event.validate().map_err(|_| UNAVAILABLE)?;
-    if event.message_id != handoff.event_id
-        || event.source_service != "erp4us.inventory"
-        || event.tenant_id != Some(scope.tenant)
-        || event.organization_id != Some(scope.organization)
-        || event.causation_id != Some(saved.evidence.source_event_id)
-        || event.payload != *payload
-    {
-        return Err(UNAVAILABLE);
-    }
-    Ok(handoff)
-}
 
 pub(super) async fn prepare(
     state: &Inventory,
@@ -127,7 +41,8 @@ pub(super) async fn prepare(
     let saved = read(&row, line.order, line.line)?;
     let payload = project(&saved)?;
     if row.contains_key("exactHandoff") {
-        return pending(&row, scope, &saved, &payload);
+        return checked_handoff(&row, scope.tenant, scope.organization, &saved, &payload)
+            .map(|(handoff, _)| handoff);
     }
     let causation = saved.evidence.source_event_id;
     let correlation = sales_correlation(&state.db, scope, causation).await?;
@@ -164,7 +79,14 @@ pub(super) async fn prepare(
         .map_err(|_| UNAVAILABLE)?
         .ok_or(UNAVAILABLE)?;
     admitted_path(&winner, PlanPath::Exact)?;
-    pending(&winner, scope, &saved, &event.payload)
+    checked_handoff(
+        &winner,
+        scope.tenant,
+        scope.organization,
+        &saved,
+        &event.payload,
+    )
+    .map(|(handoff, _)| handoff)
 }
 
 #[derive(Serialize)]

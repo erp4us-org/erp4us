@@ -1,31 +1,48 @@
-//! Owner evidence for the isolated v2 handoff; no subscription or peer route.
+//! Exact demand admission, independent of any purchasing document.
 
-use super::{CONFLICT, INVALID, Store, UNAVAILABLE, WriteError, insert_error};
+#[cfg(test)]
+use super::exact_write::Store;
 use crate::{
     Scope,
     budget_policy::JsonObject,
     drafts::{DRAFTS, EXACT_PATH, INBOX, scoped_key},
     material_plan::{canonical_id, canonical_uuid, required_revision, revision, sku},
     query::{SAVE_TIMEOUT, StatusCode},
-    receipt_wire::MAX_BODY_BYTES,
-    supplier_quotes::{
-        Quantity,
-        exact_order::{issue::Allocation, stock_shortage_valid},
-        object,
-    },
-    terms_store::{DB_TIMEOUT, scoped_plan},
+    supplier_quotes::{Quantity, object, stock_shortage_valid},
+    terms_store::{DB_TIMEOUT, TransactionError, WriteGuard, duplicate_key, scoped_plan},
 };
 use erp4us_messaging::{
     Contract, Delivery, Envelope, Error, HeaderMap as WireHeaders, Kind, Layer, Route,
     Scope as SubjectScope,
 };
-use mongodb::{ClientSession, bson::doc};
+use mongodb::{
+    ClientSession, Database,
+    bson::{Document, doc},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 const INVENTORY: &str = "erp4us.inventory";
+const MAX_BODY_BYTES: usize = 7 * 1024;
+pub(crate) const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V2";
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const INVALID: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
+const CONFLICT: StatusCode = StatusCode::CONFLICT;
+type WriteError = TransactionError<StatusCode>;
+
+pub(crate) fn subject(scope: Scope) -> Result<String, Error> {
+    Netted::ROUTE.subject(1, SubjectScope::Tenant(scope.tenant_id), 2)
+}
+
+fn insert_error(error: mongodb::error::Error) -> WriteError {
+    if duplicate_key(&error) {
+        WriteError::Rule(CONFLICT)
+    } else {
+        error.into()
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -82,7 +99,7 @@ impl Contract for Netted {
     const SCHEMA_VERSION: &'static str = "2.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=2.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V2");
+    const DELIVERY: Delivery = Delivery::JetStream(STREAM);
 
     fn validate(&self) -> Result<(), Error> {
         let invalid = || Error::InvalidEnvelope("exact plan shortage");
@@ -111,6 +128,7 @@ impl Contract for Netted {
     }
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AllocationEvidence {
@@ -120,16 +138,16 @@ struct AllocationEvidence {
     #[serde(with = "canonical_id")]
     organization_id: Uuid,
     #[serde(deserialize_with = "object")]
-    allocation: Allocation,
+    allocation: crate::supplier_quotes::exact_order::issue::Allocation,
 }
 
 /// This scope and publisher come from the trusted delivery/peer binding,
 /// independently of the payload and envelope. The joined fixture supplies
 /// them in place of a deployed v2 broker ACL and peer authorization.
 #[derive(Clone, Copy)]
-pub(super) struct InventoryBinding<'a> {
-    pub(super) scope: Scope,
-    pub(super) publisher: &'a str,
+pub(crate) struct InventoryBinding<'a> {
+    pub(crate) scope: Scope,
+    pub(crate) publisher: &'a str,
 }
 
 impl InventoryBinding<'_> {
@@ -150,13 +168,7 @@ impl InventoryBinding<'_> {
         bytes: &[u8],
     ) -> Result<Envelope<Netted>, StatusCode> {
         let scope = self.authorized()?;
-        if bytes.len() > MAX_BODY_BYTES
-            || Netted::ROUTE
-                .subject(1, SubjectScope::Tenant(scope.tenant_id), 2)
-                .as_deref()
-                .ok()
-                != Some(subject)
-        {
+        if bytes.len() > MAX_BODY_BYTES || self::subject(scope).as_deref().ok() != Some(subject) {
             return Err(INVALID);
         }
         let event = Envelope::<Netted>::decode(subject, headers, bytes).map_err(|_| INVALID)?;
@@ -179,8 +191,13 @@ impl InventoryBinding<'_> {
     }
 }
 
-impl Store {
-    pub(super) async fn register(
+pub(crate) struct Admission<'a> {
+    pub(crate) db: &'a Database,
+    pub(crate) guard: &'a WriteGuard,
+}
+
+impl Admission<'_> {
+    pub(crate) async fn register(
         &self,
         binding: InventoryBinding<'_>,
         subject: &str,
@@ -190,30 +207,27 @@ impl Store {
         let event = binding.event(subject, headers, bytes)?;
         let scope = binding.scope;
         let deadline = Instant::now() + SAVE_TIMEOUT;
-        timeout_at(
-            deadline,
-            self.guard.write(
+        self.guard
+            .write(
                 (scope, event.payload.plan_id),
                 deadline,
                 UNAVAILABLE,
-                &(self, scope, &event),
-                |&(store, scope, event), session| {
-                    Box::pin(store.register_in(scope, event, session))
+                &(self.db, scope, &event),
+                |&(db, scope, event), session| {
+                    Box::pin(Self::register_in(db, scope, event, session))
                 },
-            ),
-        )
-        .await
-        .map_err(|_| UNAVAILABLE)?
+            )
+            .await
     }
 
     async fn register_in(
-        &self,
+        db: &Database,
         scope: Scope,
         event: &Envelope<Netted>,
         session: &mut ClientSession,
     ) -> Result<(), WriteError> {
-        let plans = self.collection(DRAFTS);
-        let inbox = self.collection(INBOX);
+        let plans = db.collection::<Document>(DRAFTS);
+        let inbox = db.collection::<Document>(INBOX);
         let plan_id = event.payload.plan_id;
         let plan_key = scoped_plan(scope, plan_id);
         let message_key = scoped_key(scope, "messageId", event.message_id);
@@ -272,7 +286,10 @@ impl Store {
             .map_err(insert_error)?;
         Ok(())
     }
+}
 
+#[cfg(test)]
+impl Store {
     pub(super) async fn register_buy(
         &self,
         binding: InventoryBinding<'_>,
@@ -298,7 +315,7 @@ impl Store {
         }
         allocation.check().map_err(|_| INVALID)?;
         let deadline = Instant::now() + SAVE_TIMEOUT;
-        timeout_at(
+        tokio::time::timeout_at(
             deadline,
             self.guard.write(
                 (scope, allocation.plan_id),
@@ -317,7 +334,7 @@ impl Store {
     async fn register_buy_in(
         &self,
         scope: Scope,
-        allocation: &Allocation,
+        allocation: &crate::supplier_quotes::exact_order::issue::Allocation,
         session: &mut ClientSession,
     ) -> Result<(), WriteError> {
         let plan = self

@@ -30,6 +30,7 @@ use tokio::{
 use uuid::Uuid;
 
 mod configured_quote_http;
+pub(crate) mod exact_handoff;
 #[cfg(test)]
 mod exact_read;
 #[cfg(test)]

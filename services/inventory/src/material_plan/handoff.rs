@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 pub(super) const SEND: &str = "inventory.material-plan.send";
 const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-const SOURCE: &str = "erp4us.inventory";
-const DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const SOURCE: &str = "erp4us.inventory";
+pub(super) const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_ROWS: usize = 32;
 // Leave room for the shared envelope headers inside the broker's 8 KiB HPUB limit.
 pub(super) const MAX_PAYLOAD: usize = 7 * 1024;
@@ -317,10 +317,7 @@ pub(crate) async fn relay() -> io::Result<()> {
             .options(IndexOptions::builder().partial_filter_expression(doc! {"handoff.pending": true}).build())
             .build(),
     ).await.map_err(|_| io::Error::other("Could not initialize Inventory plan outbox index"))?;
-    let idle = Duration::from_millis(300);
-    let mut backoff = idle;
-    loop {
-        let result: Result<bool, &'static str> = async {
+    poll(async || {
             let Some(row) = rows.find_one(doc! {
                 "_id.tenantId": scope.tenant.to_string(), "_id.organizationId": scope.organization.to_string(),
                 "handoff.pending": true,
@@ -345,8 +342,16 @@ pub(crate) async fn relay() -> io::Result<()> {
             }, doc! {"$set": {"handoff.pending": false, "handoff.published_at": DateTime::now()}})
                 .await.map_err(|_| "mark")?;
             Ok(true)
-        }.await;
-        match result {
+    }).await
+}
+
+pub(super) async fn poll(
+    mut step: impl AsyncFnMut() -> Result<bool, &'static str>,
+) -> io::Result<()> {
+    let idle = Duration::from_millis(300);
+    let mut backoff = idle;
+    loop {
+        match step().await {
             Ok(true) => backoff = idle,
             Ok(false) => {
                 backoff = idle;

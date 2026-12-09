@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fixture_mongo import fixture_replica_databases, fixture_replica_set
+from fixture_stock_broker import restartable_exact_plan_broker
 
 
 shortage = json.loads(Path('contracts/fixtures/stock-shortage-v1.json').read_text())
@@ -94,16 +95,29 @@ for owner, _, test in stages:
         raise RuntimeError(f'expected ignored exact handoff test not found: {test}')
 
 databases = {owner: f'{owner}_exact_handoff_test' for owner, _, _ in stages}
+example = json.loads(Path('contracts/proposals/examples/exact-planned-purchasing.json').read_text())
+exact_tenant = example['netted']['envelope']['tenantId']
 with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
+        restartable_exact_plan_broker(exact_tenant) as (broker, restart_broker), \
         fixture_replica_databases(databases) as (uris, _, _):
     for owner, uri_name, test in stages:
-        # Each owner gets only its database-local credentials. The exchange
-        # contains committed Inventory evidence and no connection information.
+        # Each owner gets its own database and broker roles. The provisioner
+        # can inspect delivery metadata but cannot publish business facts.
+        roles = ['provisioner']
+        if owner == 'inventory':
+            roles.append('inventory_exact_plan_relay')
+        else:
+            broker['port'] = restart_broker()
+            roles.append('procurement_exact_inventory')
         env = dict(os.environ)
         for _, name, _ in stages:
             env.pop(name, None)
         env[uri_name] = urlsplit(uris[owner])._replace(path=f'/{databases[owner]}').geturl()
         env['ERP4US_EXACT_HANDOFF_FILE'] = str(Path(exchange, 'handoff.json'))
+        env['ERP4US_EXACT_BROKER_TEST_ACCESS'] = json.dumps({
+            'port': broker['port'],
+            'passwords': {role: broker['passwords'][role] for role in roles},
+        })
         subprocess.run(
             ['cargo', 'test', '--locked', '-p', owner, '--', '--ignored', '--exact', test],
             env=env, check=True, timeout=120,

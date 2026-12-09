@@ -22,6 +22,29 @@ pub(super) struct Quantity {
     pub(super) unit: String,
 }
 
+impl Quantity {
+    fn positive_in(&self, unit: &str) -> Option<Decimal> {
+        if self.unit != unit
+            || !(1..=16).contains(&unit.len())
+            || !unit.starts_with(|c: char| c.is_ascii_uppercase())
+            || !unit
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-".contains(&b))
+        {
+            return None;
+        }
+        Decimal::positive(&self.value, 6).ok()
+    }
+}
+
+pub(super) fn stock_shortage_valid(shortage: &Quantity, increment: &Quantity) -> bool {
+    increment.positive_in(&increment.unit).is_some_and(|step| {
+        shortage
+            .positive_in(&increment.unit)
+            .is_some_and(|stock| stock.is_multiple_of(&step))
+    })
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum Currency {
     #[serde(rename = "EUR")]

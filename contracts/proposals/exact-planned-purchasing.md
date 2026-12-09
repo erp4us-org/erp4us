@@ -120,10 +120,31 @@ identity in a delivery. The trusted binding is therefore the exclusive grant to
 the Inventory relay to publish to that subject, including via any imports and
 operator replay mechanism. The configured tenant and organization are the
 consumer's independent admission scope. An envelope claiming Inventory is
-insufficient on a subject with multiple writers. Platform owns the
-[runtime provisioning follow-up](https://github.com/erp4us-org/erp4us/issues/417):
-review exclusive publish and scoped pull/ACK grants and the exact durable
-before enabling the workers in any deployment.
+insufficient on a subject with multiple writers.
+
+The explicit worker commands are `inventory relay-exact-plans` and
+`procurement consume-exact-plans`. Test provisioning binds
+`inventory_exact_plan_relay` to the exact subject and
+`procurement_exact_inventory` to `procurement-material-plans-v2` on that
+stream, with dedicated reply inboxes. Procurement expects an explicit-ACK
+pull durable with one in-flight delivery and a 30-second ACK wait. The relay
+reads committed `exactHandoff` records, publishes the original envelope and
+only clears pending after JetStream ACK; broker failure leaves the row
+pending with capped backoff. Procurement admits only demand evidence and
+commits the admission and inbox together before ACK. It uses the legacy
+worker's bounded retry and metadata-only quarantine policy, with quarantine
+references identified by stream and sequence. A persistently invalid saved
+outbox row remains pending for operator investigation.
+
+Follow up in [Platform](https://github.com/erp4us-org/erp4us-platform/issues)
+before runtime adoption: review the exclusive publish, pull/ACK and replay
+grants, provision the exact durable, and exercise the pinned workers in the
+joined environment. Track that dependency in
+[#417](https://github.com/erp4us-org/erp4us/issues/417), separately from the
+[supported v1 reference flow](https://github.com/erp4us-org/erp4us-platform/issues/144).
+There is no deployment provisioning in this slice. To stop the workers,
+retain both owner stores and the durable so pending and admitted work can
+resume with the same IDs.
 
 The allocation peer prerequisite is a dedicated Procurement identity binding
 and scoped delegation of the caller's Inventory plan-read authority on the

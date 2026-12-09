@@ -1,6 +1,6 @@
 use crate::{
     Scope,
-    material_plan::{AuthorizedPlan, Origin, PlanNetted, STREAM, canonical_id},
+    material_plan::{AuthorizedPlan, Origin, PlanNetted, canonical_id},
     required,
 };
 use mongodb::{
@@ -280,11 +280,12 @@ impl Store {
 
     pub async fn quarantine(
         &self,
+        stream: &str,
         stream_sequence: u64,
         delivery_count: i64,
         reason: &'static str,
     ) -> Result<(), Failure> {
-        let key = doc! {"_id": format!("{STREAM}:{stream_sequence}")};
+        let key = doc! {"_id": format!("{stream}:{stream_sequence}")};
         let quarantine = self
             .0
             .collection_with_options::<Document>(QUARANTINE, primary_majority());
