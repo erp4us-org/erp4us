@@ -22,9 +22,12 @@ RUN case "$ERP4US_EXECUTION_PROOF_BUILD:$ERP4US_INVENTORY_RECEIVING_PROOF_BUILD"
     esac
 
 FROM debian:bookworm-20261104-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
-# Remove these pins when a reviewed base includes the PAM, zstd and zlib fixes.
+# Remove these pins when a reviewed base includes the fixes.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
+        bsdutils=1:2.38.1-5+deb12u4 libblkid1=2.38.1-5+deb12u4 \
+        libmount1=2.38.1-5+deb12u4 libuuid1=2.38.1-5+deb12u4 \
+        util-linux=2.38.1-5+deb12u4 \
         libpam-modules=1.5.2-6+deb12u3 libpam-modules-bin=1.5.2-6+deb12u3 \
         libpam-runtime=1.5.2-6+deb12u3 libpam0g=1.5.2-6+deb12u3 \
         libzstd1=1.5.4+dfsg2-5+deb12u1 \
