@@ -1,0 +1,82 @@
+//! Historical eligibility for the isolated exact stock rehearsal.
+
+use super::{Denied, guards, touch};
+use crate::stock_identity::CatalogStock;
+use mongodb::{
+    ClientSession, Database,
+    bson::{Document, doc},
+    error::{Error, Result},
+};
+use std::time::Duration;
+
+pub(crate) async fn lock(
+    db: &Database,
+    stock: &CatalogStock<'_>,
+    unit: &str,
+    session: &mut ClientSession,
+) -> Result<()> {
+    let representation = format!("exact-v2:{unit}");
+    touch(&guards(db), &stock.key(), &representation, session).await
+}
+
+/// Run under the admission write, before the first exact balance is written.
+/// Check the canonical components rather than the old ordered BSON address:
+/// a different unit or unrecognized balance shape is still historical evidence.
+pub(crate) async fn prove_empty(
+    db: &Database,
+    stock: &CatalogStock<'_>,
+    session: &mut ClientSession,
+) -> Result<()> {
+    let key = stock.key();
+    for (collection, field) in [
+        ("balances", "_id"),
+        ("reservations", "stock"),
+        ("purchase_receipt_lines", "stockKey"),
+        ("purchase_receipts", "destination"),
+        ("stock_movements", "_id.stock"),
+    ] {
+        let filter: Document = key
+            .iter()
+            .map(|(component, value)| (format!("{field}.{component}"), value.clone()))
+            .collect();
+        reject_existing(db, collection, filter, session).await?;
+    }
+
+    // Historical netting records commitments inside a plan even when the
+    // leaf has no balance or separate hold. Conservatively exclude any
+    // legacy or unclassified plan in this warehouse (or of unknown warehouse).
+    reject_existing(
+        db,
+        "material_plans",
+        doc! {
+            "_id.tenantId": stock.tenant.to_string(),
+            "_id.organizationId": stock.organization.to_string(),
+            "$or": [
+                {"plan.warehouse_id": stock.warehouse.to_string()},
+                {"plan.warehouse_id": {"$not": {"$type": "string"}},
+                 "planningPath": {"$ne": "exact-v2"}},
+            ],
+        },
+        session,
+    )
+    .await
+}
+
+async fn reject_existing(
+    db: &Database,
+    collection: &str,
+    filter: Document,
+    session: &mut ClientSession,
+) -> Result<()> {
+    let found = db
+        .collection::<Document>(collection)
+        .find_one(filter)
+        .projection(doc! {"_id": 1})
+        .max_time(Duration::from_secs(2))
+        .session(session)
+        .await?;
+    if found.is_some() {
+        return Err(Error::custom(Denied::HistoricalStock));
+    }
+    Ok(())
+}
