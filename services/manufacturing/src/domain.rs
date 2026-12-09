@@ -11,7 +11,7 @@ pub(crate) struct Catalog {
     pub(crate) recipes: Vec<Recipe>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Product {
     pub(crate) sku: String,

@@ -1,5 +1,6 @@
 mod bom;
 mod domain;
+mod priced_product_seed;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod run_release;
 
@@ -46,6 +47,9 @@ async fn main() -> io::Result<()> {
         .database("manufacturing");
     match env::args().nth(1).as_deref() {
         Some("seed-preview") => seed(database.collection("catalogs")).await,
+        Some("seed-preview-automation-product") => {
+            priced_product_seed::seed(database.collection("catalogs")).await
+        }
         #[cfg(feature = "preview-execution-proof")]
         Some("completion-relay") if execution_enabled()? => {
             run_release::runtime::completion_relay(database).await
