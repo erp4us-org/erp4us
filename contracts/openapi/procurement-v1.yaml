@@ -1,11 +1,45 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.7.0
+  version: 1.8.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
 paths:
+  /v1/procurement/proposals/by-plan/{plan_id}/terms/configured-quote:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: plan_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: selectPlannedLineConfiguredQuote
+      description: >
+        Explicitly select a saved configured-unit quote on one actual planned buy line.
+        Requires procurement.proposal.terms.write, procurement.supplier-quote-draft.read,
+        master-data.article.read, master-data.article-unit-roles.read and master-data.partner.read.
+        The stock quantity must exactly equal the planned whole EA quantity. The supplier
+        must match the terms, and the scoped Article for the SKU and its current unit roles
+        must match the frozen quote. Selection creates a new terms revision, invalidating
+        earlier approvals; it does not change legacy amounts, approve, issue or post stock.
+        Approval and issuance of the selected revision require the same exact EUR price per
+        one EA and the same line total. Other price bases are retained for review only.
+        A later ordinary terms edit starts a new revision without quote selections.
+        An identical command from the same actor returns its original result, even after
+        a subsequent edit, role change or issuance. Responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SelectPlannedLineConfiguredQuote' }
+      responses:
+        '200': { $ref: '#/components/responses/PlannedLineConfiguredQuote' }
+        '201': { $ref: '#/components/responses/PlannedLineConfiguredQuote' }
+        '400': { description: Invalid request shape or scope selectors. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant or actor. }
+        '404': { description: Terms or configured quote not found in the verified scope. }
+        '409': { description: 'Stale terms or Article evidence, issued plan, mismatched line, or command reused with different intent or actor.' }
+        '503': { description: 'Owner or persistence unavailable, capacity exhausted or uncertain write; retry the identical command.' }
   /v1/procurement/supplier-quote-draft-preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -849,6 +883,11 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    PlannedLineConfiguredQuote:
+      description: Frozen exact commercial evidence selected on the planned line.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PlannedLineConfiguredQuote' }
     ConfiguredSupplierQuoteDraft:
       description: Frozen non-binding quote with configured Article unit evidence.
       headers:
@@ -906,6 +945,30 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/IssuedPurchaseBatch' }
   schemas:
+    SelectPlannedLineConfiguredQuote:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_revision, sku, revision, quote_draft_id]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { type: integer, minimum: 1, maximum: 2147483647 }
+        sku: { type: string, pattern: '^[A-Z0-9][A-Z0-9-]{0,31}$' }
+        revision: { type: [string, 'null'], pattern: '^[A-Z0-9][A-Z0-9.-]{0,31}$' }
+        quote_draft_id: { $ref: '#/components/schemas/CanonicalId' }
+    PlannedLineConfiguredQuote:
+      type: object
+      additionalProperties: false
+      required: [plan_id, terms_revision, sku, revision, quote_draft_id, calculation, compatible_with_issuance]
+      properties:
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        terms_revision: { type: integer, minimum: 1, maximum: 2147483647 }
+        sku: { type: string }
+        revision: { type: [string, 'null'] }
+        quote_draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        calculation: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation' }
+        compatible_with_issuance:
+          type: boolean
+          description: The selected evidence is representable without changing legacy commercial or stock meaning. This does not imply approval.
     SupplierQuoteTerms:
       type: object
       additionalProperties: false
