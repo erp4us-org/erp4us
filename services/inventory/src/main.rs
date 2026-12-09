@@ -1,6 +1,7 @@
 //! Inventory runtime plus the preserved trusted, one-shot stock fixture adapter.
+use futures_util::FutureExt;
 use mongodb::{
-    Client, ClientSession, Collection, Database,
+    Client, ClientSession, Database,
     bson::{DateTime, Document, doc},
     error::Error,
 };
@@ -29,6 +30,7 @@ mod query;
     feature = "preview-receiving-proof"
 ))]
 mod receipt;
+mod stock_admission;
 mod stock_identity;
 mod stock_threshold;
 
@@ -70,33 +72,22 @@ async fn reserve(
     stock_key: Document,
     requested: i32,
 ) -> mongodb::error::Result<Allocation> {
-    let stock = db.collection::<Document>("balances");
-    let reservations = db.collection::<Document>("reservations");
-    let mut session = db.client().start_session().await?;
-    session
-        .start_transaction()
-        .and_run2(async |session| {
-            allocate(
-                session,
-                &stock,
-                &reservations,
-                &stock_key,
-                &line_key,
-                requested,
-            )
-            .await
-        })
-        .await
+    stock_admission::transaction(
+        &db,
+        (&db, stock_key, line_key),
+        |session, (db, stock, line)| allocate(session, db, stock, line, requested).boxed(),
+    )
+    .await
 }
 
 async fn allocate(
     session: &mut ClientSession,
-    stock: &Collection<Document>,
-    reservations: &Collection<Document>,
+    db: &Database,
     stock_key: &Document,
     line_key: &Document,
     requested: i32,
 ) -> mongodb::error::Result<Allocation> {
+    let reservations = db.collection::<Document>("reservations");
     let line_filter = doc! { "_id": line_key };
     if let Some(old) = reservations
         .find_one(line_filter)
@@ -111,6 +102,8 @@ async fn allocate(
             outstanding: old.get_i32("outstanding").map_err(Error::custom)?,
         });
     }
+    stock_admission::legacy(&stock_admission::guards(db), stock_key, session).await?;
+    let stock = db.collection::<Document>("balances");
     let stock_filter = doc! { "_id": stock_key };
     let balance = stock
         .find_one(stock_filter.clone())

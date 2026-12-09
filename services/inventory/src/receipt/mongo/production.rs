@@ -107,7 +107,7 @@ impl Store {
                             .map_err(|_| Failure::Unavailable)?;
                         match step {
                             Step::Rejected(reject) => return Err(Failure::Rejected(reject)),
-                            Step::Database(error) if transient(&error) => {}
+                            Step::Database(error) if retry_stock_transaction(&error) => {}
                             Step::Database(_) => return Err(Failure::Unavailable),
                         }
                     }
@@ -223,6 +223,7 @@ impl Store {
                 }
             };
             let key = execution.stock(item);
+            self.guard_legacy_stock(session, &key).await?;
             current.insert(
                 item.clone(),
                 read_stock(&balances, session, &key, hold).await?,
@@ -230,6 +231,7 @@ impl Store {
             stock_keys.insert(item.clone(), key);
         }
         let output_key = execution.stock(&run.output);
+        self.guard_legacy_stock(session, &output_key).await?;
         // This first proof does not make a partially stocked child. A later
         // slice can bind both the original child hold and produced remainder.
         current.insert(

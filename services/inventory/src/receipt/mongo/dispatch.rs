@@ -83,7 +83,7 @@ impl Store {
                             .map_err(|_| Failure::Unavailable)?;
                         match step {
                             Step::Rejected(reason) => return Err(Failure::Rejected(reason)),
-                            Step::Database(error) if transient(&error) => {}
+                            Step::Database(error) if retry_stock_transaction(&error) => {}
                             Step::Database(_) => return Err(Failure::Unavailable),
                         }
                     }
@@ -234,6 +234,7 @@ impl Store {
             outstanding,
         };
         let balances = self.db.collection::<Document>("balances");
+        self.guard_legacy_stock(session, stock).await?;
         let current = production::read_stock(&balances, session, stock, held).await?;
         // A known fresh warehouse and fully pegged root have no additional
         // stock partition in this proof. Refuse data outside that boundary.
