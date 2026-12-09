@@ -172,7 +172,7 @@ async fn mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay() {
         );
         let wrong_line = Request {
             receipt: Uuid::new_v4(),
-            ..wrong_line
+            ..wrong_line.clone()
         };
         rejected(
             receipt(verified, &wrong_line).prepare().await,
@@ -265,7 +265,7 @@ async fn mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay() {
         );
         let second = Request {
             predecessor: Some(first.receipt),
-            ..another
+            ..another.clone()
         };
         let over = Request {
             accepted: binding.source.ordered_purchase.clone(),
