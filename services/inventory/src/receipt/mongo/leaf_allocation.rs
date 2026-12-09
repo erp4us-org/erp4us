@@ -68,6 +68,7 @@ impl Store {
             let frozen =
                 shortages::decode(&saved, order, line, selected).map_err(|error| match error {
                     FrozenError::Changed => Reject::PlanIneligible,
+                    FrozenError::Unsupported => Reject::NotFound,
                     FrozenError::Invalid => Reject::InvalidState,
                 })?;
             let snapshot_time = session.snapshot_time().ok_or(Reject::InvalidState)?;

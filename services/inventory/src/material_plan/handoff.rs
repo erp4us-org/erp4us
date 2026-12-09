@@ -1,4 +1,4 @@
-use super::{CONFLICT, Plan, READ, UNAVAILABLE, key};
+use super::{CONFLICT, Plan, READ, UNAVAILABLE, key, legacy_record};
 use crate::{
     netting::{Item, positive},
     preview::{self, Warehouse},
@@ -154,7 +154,7 @@ fn view(plan_id: Uuid, handoff: Handoff) -> View {
     }
 }
 
-fn records(db: &Database) -> Collection<PreparedPlan> {
+fn records(db: &Database) -> Collection<Document> {
     db.collection("material_plans")
 }
 
@@ -165,13 +165,16 @@ pub(crate) async fn get(
 ) -> Result<Json<View>, StatusCode> {
     let scope = authorize(&state.auth, &headers, READ)?;
     let id = key(scope, order, line)?;
-    let (plan, handoff) = records(&state.db)
+    let record = records(&state.db)
         .find_one(doc! {"_id": id})
         .await
         .map_err(|_| UNAVAILABLE)?
-        .and_then(|record| record.handoff.map(|handoff| (record.plan.id, handoff)))
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(view(plan, handoff)))
+    let record: PreparedPlan = legacy_record(record)?;
+    Ok(Json(view(
+        record.plan.id,
+        record.handoff.ok_or(StatusCode::NOT_FOUND)?,
+    )))
 }
 
 pub(crate) async fn send(
@@ -186,11 +189,19 @@ pub(crate) async fn send(
     }
     let id = key(scope, order, line)?;
     let records = records(&state.db);
-    let record = records
+    let row = records
         .find_one(doc! {"_id": &id})
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    let mut guard = doc! {"_id": &id, "handoff": {"$exists": false}};
+    guard.insert(
+        "planningPath",
+        row.get("planningPath")
+            .cloned()
+            .unwrap_or_else(|| doc! {"$exists": false}.into()),
+    );
+    let record: PreparedPlan = legacy_record(row)?;
     if let Some(handoff) = record.handoff {
         return Ok((StatusCode::OK, Json(view(record.plan.id, handoff))));
     }
@@ -210,13 +221,14 @@ pub(crate) async fn send(
     let set = bson::to_document(&handoff).map_err(|_| UNAVAILABLE)?;
     if let Some(saved) = records
         .find_one_and_update(
-            doc! {"_id": &id, "handoff": {"$exists": false}},
+            guard,
             doc! {"$set": {"handoff": set}},
         )
         .return_document(ReturnDocument::After)
         .await
         .map_err(|_| UNAVAILABLE)?
     {
+        let saved: PreparedPlan = legacy_record(saved)?;
         return Ok((
             StatusCode::CREATED,
             Json(view(saved.plan.id, saved.handoff.ok_or(UNAVAILABLE)?)),
@@ -227,6 +239,7 @@ pub(crate) async fn send(
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(UNAVAILABLE)?;
+    let saved: PreparedPlan = legacy_record(saved)?;
     Ok((
         StatusCode::OK,
         Json(view(saved.plan.id, saved.handoff.ok_or(UNAVAILABLE)?)),
@@ -314,8 +327,8 @@ pub(crate) async fn relay() -> io::Result<()> {
                 "_id.tenantId": scope.tenant.to_string(), "_id.organizationId": scope.organization.to_string(),
                 "handoff.pending": true,
             }).sort(doc! {"handoff.event_id": 1}).await.map_err(|_| "read")? else { return Ok(false); };
-            let id = row.get_document("_id").map_err(|_| "identity")?;
-            let record: PreparedPlan = bson::from_document(row.clone()).map_err(|_| "decode")?;
+            let id = row.get_document("_id").map_err(|_| "identity")?.clone();
+            let record: PreparedPlan = legacy_record(row).map_err(|_| "decode")?;
             let pending = record.handoff.ok_or("handoff")?;
             let event: Envelope<NettedPlan> = serde_json::from_str(&pending.envelope).map_err(|_| "envelope")?;
             if event.tenant_id != Some(scope.tenant) || event.organization_id != Some(scope.organization)

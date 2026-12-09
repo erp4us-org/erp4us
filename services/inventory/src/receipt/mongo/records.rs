@@ -233,6 +233,7 @@ pub(super) fn plan_header(
     record: &Document,
     sales: SalesLine,
 ) -> Result<(&Document, Uuid, Uuid), Reject> {
+    crate::material_plan::require_legacy(record).map_err(|_| Reject::InvalidState)?;
     version(record)?;
     let key = sales_key(sales);
     let plan = field(record.get_document("plan"))?;

@@ -28,7 +28,8 @@ pub(crate) fn decode(
 ) -> Result<Basis, Unavailable> {
     let invalid = Unavailable::InvalidEvidence;
     let expected = key(scope, order, line).map_err(|_| Unavailable::InvalidEvidence)?;
-    if record.get_i32("schemaVersion") != Ok(1)
+    if super::require_legacy(record).is_err()
+        || record.get_i32("schemaVersion") != Ok(1)
         || record.get_document("_id") != Ok(&expected)
         || scope.tenant.is_nil()
         || scope.organization.is_nil()

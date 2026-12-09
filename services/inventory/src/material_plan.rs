@@ -100,6 +100,33 @@ struct Record {
     plan: Plan,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlanPath {
+    Legacy,
+    Exact,
+}
+
+fn plan_path(record: &Document) -> Result<PlanPath, StatusCode> {
+    match record.get("planningPath") {
+        None => Ok(PlanPath::Legacy),
+        Some(Bson::String(path)) if path == "legacy-v1" => Ok(PlanPath::Legacy),
+        Some(Bson::String(path)) if path == "exact-v2" => Ok(PlanPath::Exact),
+        _ => Err(UNAVAILABLE),
+    }
+}
+
+pub(crate) fn require_legacy(record: &Document) -> Result<(), StatusCode> {
+    match plan_path(record)? {
+        PlanPath::Legacy => Ok(()),
+        PlanPath::Exact => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+fn legacy_record<T: serde::de::DeserializeOwned>(record: Document) -> Result<T, StatusCode> {
+    require_legacy(&record)?;
+    bson::from_document(record).map_err(|_| UNAVAILABLE)
+}
+
 struct Demand {
     order: Uuid,
     line: Uuid,
@@ -159,7 +186,7 @@ fn key(scope: Scope, order: Uuid, line: Uuid) -> Result<Document, StatusCode> {
     ))
 }
 
-fn plans(db: &Database) -> Collection<Record> {
+fn plans(db: &Database) -> Collection<Document> {
     db.collection("material_plans")
 }
 
@@ -170,12 +197,12 @@ pub(super) async fn get(
 ) -> Result<Json<Plan>, StatusCode> {
     let scope = authorize(&state.auth, &headers, READ)?;
     let id = key(scope, order, line)?;
-    plans(&state.db)
+    let record = plans(&state.db)
         .find_one(doc! {"_id": id})
         .await
         .map_err(|_| UNAVAILABLE)?
-        .map(|record| Json(record.plan))
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(legacy_record::<Record>(record)?.plan))
 }
 
 pub(super) async fn create(
@@ -195,7 +222,7 @@ pub(super) async fn create(
         .await
         .map_err(|_| UNAVAILABLE)?
     {
-        return Ok((StatusCode::OK, Json(record.plan)));
+        return Ok((StatusCode::OK, Json(legacy_record::<Record>(record)?.plan)));
     }
     let row = preview::reservations(&state.db)
         .find_one(doc! {"_id": &id, "sourceEventId": {"$exists": true}})
@@ -327,7 +354,7 @@ async fn persist(
 }
 
 struct PlanTransaction<'a> {
-    plans: Collection<Record>,
+    plans: Collection<Document>,
     reservations: Collection<Document>,
     balances: Collection<Document>,
     id: Document,
@@ -383,7 +410,8 @@ async fn commit_plan(
         .session(&mut *session)
         .await?
     {
-        return Ok((existing.plan, false));
+        let record: Record = legacy_record(existing).map_err(Error::custom)?;
+        return Ok((record.plan, false));
     }
     // The input must still be the exact open reservation used to resolve
     // the pinned BOM. Writing the same row serializes competing commands.
@@ -473,9 +501,8 @@ async fn commit_plan(
         materials,
     };
     plans
-        .clone_with_type::<Document>()
         .insert_one(doc! {
-            "_id": id, "schemaVersion": 1, "createdBy": actor.to_string(),
+            "_id": id, "schemaVersion": 1, "planningPath": "legacy-v1", "createdBy": actor.to_string(),
             "structure": bson::to_bson(tree).map_err(Error::custom)?,
             "plan": bson::to_document(&plan).map_err(Error::custom)?,
         })
@@ -501,7 +528,19 @@ mod tests {
         let plan: Plan = serde_json::from_value(view.clone()).unwrap();
         let record = doc! { "plan": bson::to_document(&plan).unwrap() };
         let wire = bson::to_vec(&record).unwrap();
-        let decoded: Record = bson::from_slice(&wire).unwrap();
+        let decoded: Record = legacy_record(bson::from_slice(&wire).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(decoded.plan).unwrap(), view);
+
+        let mut marked = record;
+        marked.insert("planningPath", "legacy-v1");
+        assert!(legacy_record::<Record>(marked.clone()).is_ok());
+        // Even a numerically compatible plan cannot be read in the wrong major.
+        marked.insert("planningPath", "exact-v2");
+        assert_eq!(
+            legacy_record::<Record>(marked.clone()).err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        marked.insert("planningPath", Bson::Null);
+        assert_eq!(legacy_record::<Record>(marked).err(), Some(UNAVAILABLE));
     }
 }
