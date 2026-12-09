@@ -91,7 +91,7 @@ fn article_count(value: Option<&str>) -> io::Result<usize> {
     }
 }
 
-pub(crate) fn configured_count() -> io::Result<usize> {
+pub(super) fn configured_count() -> io::Result<usize> {
     match std::env::var("ERP4US_NOVAMOTION_ARTICLES") {
         Ok(value) => article_count(Some(&value)),
         Err(std::env::VarError::NotPresent) => article_count(None),
@@ -103,7 +103,7 @@ fn company_count(total: usize, companies: usize, index: usize) -> usize {
     total / companies + usize::from(index < total % companies)
 }
 
-pub(crate) async fn seed(store: &Store, total: usize) -> io::Result<()> {
+pub(super) async fn seed(store: &Store, total: usize) -> io::Result<()> {
     let profile = profile()?;
     for (index, company) in profile.companies.iter().enumerate() {
         let scope = Scope {

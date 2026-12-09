@@ -3,11 +3,11 @@ use crate::{
     store::{InsertError, Store},
 };
 use serde::Deserialize;
-use std::io;
+use std::{env, io};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-pub(crate) mod v2;
+mod v2;
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -32,6 +32,16 @@ struct SeedArticle {
 }
 
 pub(crate) async fn seed(store: &Store) -> io::Result<()> {
+    match env::var("ERP4US_NOVAMOTION_PROFILE").as_deref() {
+        Ok("v1") | Err(env::VarError::NotPresent) => seed_v1(store).await,
+        Ok("v2") => v2::seed(store, v2::configured_count()?).await,
+        _ => Err(io::Error::other(
+            "ERP4US_NOVAMOTION_PROFILE must be v1 or v2",
+        )),
+    }
+}
+
+async fn seed_v1(store: &Store) -> io::Result<()> {
     let fixture: Fixture = serde_json::from_str(include_str!("novamotion-articles-v1.json"))
         .map_err(|_| io::Error::other("Invalid NovaMotion Article fixture"))?;
     let scope = Scope {

@@ -14,11 +14,13 @@ export COMPOSE_FILE=compose.yaml:compose.manufacturing.yaml
 sh scripts/init-dev.sh
 ERP4US_TEST_NOVAMOTION_V2=1 python3 tests/integration/identity_fixture.py
 docker compose up --build -d master-data
-docker compose run --rm -T master-data-catalog-seed seed-preview-catalog-v2
+docker compose run --rm -T -e ERP4US_NOVAMOTION_PROFILE=v2 master-data-catalog-seed
 python3 tests/integration/novamotion_companies.py
 ```
 
-The versioned command uses the existing disposable catalog profile guard.
+The existing seed entry point still selects v1 by default. Choose v2 with
+`ERP4US_NOVAMOTION_PROFILE=v2`; both versions require the existing disposable
+catalog profile guard.
 The default is 120 new Articles. To request 10,000, pass
 `-e ERP4US_NOVAMOTION_ARTICLES=10000` before the service name and run the
 verifier with `--articles 10000`. Supported totals are 6–10,000 new v2

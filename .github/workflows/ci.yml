@@ -424,7 +424,7 @@ jobs:
           COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml
         run: |
           seed() {
-            docker compose run --rm -T --no-deps master-data-catalog-seed seed-preview-catalog-v2
+            docker compose run --rm -T --no-deps -e ERP4US_NOVAMOTION_PROFILE=v2 master-data-catalog-seed
           }
           python3 tests/integration/novamotion_companies.py --empty
           seed
