@@ -227,7 +227,7 @@ dispatch operations outside the fixed read catalog.
 Responses have `Cache-Control: no-store`. HTTP 200 has a `kind`:
 
 - `answer`: `source` (`deterministic` or `model`), `evidence` (relative owner
-  GET path and filters), and `data` (the unchanged documented owner success
+  path, including any GET filters), and `data` (the unchanged documented owner success
   representation). An empty list remains an owner answer.
 - `no_match`: `source` and `evidence` for an exact SKU lookup with no scoped
   match. `no_stock_evidence` means the Inventory owner reported no persisted
@@ -241,7 +241,7 @@ Responses have `Cache-Control: no-store`. HTTP 200 has a `kind`:
 Invalid bodies/selectors return 400 (oversize bodies 413, wrong content type
 415); a missing/invalid identity returns 401; missing grants or an unauthorized
 warehouse return 403. The owner still verifies the original bearer and both
-scope selectors on every GET. Overload is 429, body timeout is 408, and owner
+scope selectors on every request. Overload is 429, body timeout is 408, and owner
 outage or unsupported/inconsistent evidence is 503 (owner candidate overflow
 remains 422). The model deadline is 2 seconds and the owner read deadline is
 6 seconds. Dropped requests release local model and owner work; cancellation
@@ -253,7 +253,8 @@ For the global search input (UI [#124](https://github.com/erp4us-org/erp4us-ui/i
 send a literal query to the same scoped endpoint, for example
 `{"text":"Motro 48V","mode":"article_search_v1","allow_model":false}`.
 This explicit mode admits only Article SKU and name, ignores `allow_model`,
-and rejects warehouse, quote, and planned-line selections. Other mode values
+and rejects warehouse, quote, and planned-line selections. Use up to 120
+characters and eight normalized terms. Other mode values
 return 400; omitting the mode preserves existing intent parsing and clarification.
 Registry and [Master Data](../../contracts/openapi/master-data-v1.yaml) both
 require `master-data.article.read` in the selected tenant and organization.
