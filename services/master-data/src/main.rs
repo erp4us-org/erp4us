@@ -18,14 +18,17 @@ async fn main() -> io::Result<()> {
     let uri = env::var("MASTER_DATA_MONGODB_URI")
         .map_err(|_| io::Error::other("MASTER_DATA_MONGODB_URI is required"))?;
     if let Some(command) = env::args().nth(1) {
-        if command == "seed-preview-catalog-v1" {
+        if matches!(command.as_str(), "seed-preview-catalog-v1" | "seed-preview-catalog-v2") {
             if env::var("ERP4US_DISPOSABLE_CATALOG_SEED").as_deref() != Ok("1") {
                 return Err(io::Error::other(
                     "Catalog seed requires the disposable Compose profile",
                 ));
             }
-            let store = open_store(&uri).await?;
-            return catalog_seed::seed(&store).await;
+            if command == "seed-preview-catalog-v2" {
+                let count = catalog_seed::v2::configured_count()?;
+                return catalog_seed::v2::seed(&open_store(&uri).await?, count).await;
+            }
+            return catalog_seed::seed(&open_store(&uri).await?).await;
         }
         if command != "seed-preview-partners" {
             return Err(io::Error::other("Unknown Master Data command"));

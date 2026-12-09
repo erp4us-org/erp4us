@@ -232,6 +232,46 @@ pub(crate) async fn seed_preview(scope: Scope, store: &Store) -> std::io::Result
     Ok(())
 }
 
+pub(crate) async fn seed_company(
+    store: &Store,
+    scope: Scope,
+    prefix: &str,
+    customer: (Uuid, &str),
+    supplier: (Uuid, &str),
+) -> std::io::Result<()> {
+    use std::io::Error;
+    let target = collection(store.database());
+    for ((id, name), role) in [(customer, Role::Customer), (supplier, Role::Supplier)] {
+        let code = format!("{prefix}-{}", role.as_str().to_ascii_uppercase());
+        let command = RegisterPartner {
+            code: code.clone(),
+            name: name.into(),
+            roles: vec![role],
+            profile: None,
+        };
+        let partner = Partner {
+            id,
+            ..Partner::new(scope, command).map_err(Error::other)?
+        };
+        match target.insert_one(&partner).await.map_err(Store::classify_insert) {
+            Ok(_) => {}
+            Err(crate::store::InsertError::Conflict) => {
+                let existing = target
+                    .find_one(Store::scoped_id(scope, id))
+                    .await
+                    .map_err(|_| Error::other("Cannot verify NovaMotion partner replay"))?;
+                if !existing.is_some_and(|existing| existing.details.code == code) {
+                    return Err(Error::other("NovaMotion partner seed identity conflict"));
+                }
+            }
+            Err(crate::store::InsertError::Database(_)) => {
+                return Err(Error::other("Cannot persist NovaMotion partner seed"));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PartnersQuery {
