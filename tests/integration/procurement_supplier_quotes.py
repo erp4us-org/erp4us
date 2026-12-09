@@ -287,6 +287,10 @@ def exercise_quotes(origin, manage, prepare_planned_quotes):
         master, article, call, prefix, command["terms"], buyer, foreign_supplier["id"],
     )
     planned_quotes = prepare_planned_quotes(call) if prepare_planned_quotes else None
+    if planned_quotes is not None:
+        discovery_path = planned_quotes["discovery_path"]
+        discovery = call(target=discovery_path, bearer=configured_buyer)
+        assert discovery[0] == 200 and len(discovery[2]["items"]) == 5
 
     manage("restart", "procurement")
     wait_until_ready(origin)
@@ -298,6 +302,8 @@ def exercise_quotes(origin, manage, prepare_planned_quotes):
         assert call(configured_command, target=configured_target, bearer=configured_buyer)[0::2] == (
             200, configured_receipt,
         )
+        if planned_quotes is not None:
+            assert call(target=discovery_path, bearer=configured_buyer)[0] == 503
         assert call(pending, target=pending_target)[0] == 503
         assert call(target=pending_target)[0] == 404
         assert call(tie_terms, target=policy_preview)[0] == 503
@@ -314,6 +320,8 @@ def exercise_quotes(origin, manage, prepare_planned_quotes):
     finally:
         manage("start", "master-data")
     wait_until_ready()
+    if planned_quotes is not None:
+        assert call(target=discovery_path, bearer=configured_buyer)[0::2] == discovery[0::2]
     assert call(tie_terms, target=pending_target + "/preview")[0] == 503
     assert call(pending, target=pending_target)[0] == 503
     assert (rule["tenant_id"], rule["organization_id"]) == (TENANT, ORGANIZATION)
