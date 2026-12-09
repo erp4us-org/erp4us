@@ -14,6 +14,7 @@ mod owner;
 const MAX_LEAVES: usize = 32;
 const MAX_ALLOCATIONS: usize = 128;
 const MICRO: u128 = 1_000_000;
+const STOCK_LIMIT: u128 = 10_u128.pow(24);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -206,23 +207,44 @@ impl Intent {
         if supplier_id.is_nil() {
             return None;
         }
-        let ordered = purchase.on_increment(purchase_increment)?;
-        let matches_conversion = match pack {
-            None => {
-                purchase == &self.allocated_stock && purchase_increment == &leaf.stock_increment
-            }
-            Some(pack) => {
-                let per_pack = pack.stock_per_pack.on_increment(&leaf.stock_increment)?;
-                // Both products are in micro-units squared. Overflow on the
-                // purchase side cannot equal a representable stock quantity.
-                !pack.rule_id.is_nil()
-                    && pack.rule_revision > 0
-                    && purchase.unit != self.allocated_stock.unit
-                    && ordered.checked_mul(per_pack) == Some(stock * MICRO)
-            }
-        };
-        matches_conversion.then_some(stock)
+        let converted = frozen_stock(
+            purchase,
+            purchase_increment,
+            pack.as_ref(),
+            &leaf.stock_increment,
+        )?;
+        (converted == stock).then_some(stock)
     }
+}
+
+/// Convert an individual quantity using only the captured rule and increments.
+/// The caller owns the ordered and cumulative limits.
+fn frozen_stock(
+    accepted: &Quantity,
+    purchase_increment: &Quantity,
+    pack: Option<&Pack>,
+    stock_increment: &Quantity,
+) -> Option<u128> {
+    let purchase = accepted.on_increment(purchase_increment)?;
+    let increment = stock_increment.positive_microunits()?;
+    let stock = match pack {
+        None if purchase_increment == stock_increment => purchase,
+        Some(pack)
+            if !pack.rule_id.is_nil()
+                && pack.rule_revision > 0
+                && accepted.unit != stock_increment.unit =>
+        {
+            let per_pack = pack.stock_per_pack.on_increment(stock_increment)?;
+            // A representable stock result multiplied by MICRO fits in u128.
+            let scaled = purchase.checked_mul(per_pack)?;
+            if !scaled.is_multiple_of(MICRO) {
+                return None;
+            }
+            scaled / MICRO
+        }
+        _ => return None,
+    };
+    ((1..STOCK_LIMIT).contains(&stock) && stock.is_multiple_of(increment)).then_some(stock)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

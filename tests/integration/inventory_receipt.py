@@ -28,6 +28,7 @@ def main():
     )) + (
         'material_plan::exact::tests::scoped_owner_reads_exact_evidence_without_registering_a_route',
         'material_plan::exact::saved::owner::tests::mongo_admits_exact_plans_and_replays_allocations',
+        'material_plan::exact::saved::owner::tests::mongo_legacy_stock_writes_refuse_an_unsupported_balance_version',
         acl,
     )
     cargo = ['cargo', 'test', '--locked', '-p', 'inventory']

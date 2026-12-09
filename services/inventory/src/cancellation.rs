@@ -1,3 +1,4 @@
+use crate::legacy_stock;
 use mongodb::{
     Database,
     bson::{DateTime, Document, doc},
@@ -36,10 +37,22 @@ pub(super) async fn cancel(db: &Database, key: Document) -> mongodb::error::Resu
             let withdrawn = row.get_i32("outstanding").map_err(Error::custom)?;
             if released > 0 {
                 let stock = row.get_document("stock").map_err(Error::custom)?;
-                let filter =
-                    doc! {"_id": stock, "available": {"$gte": 0, "$lte": i32::MAX - released}};
+                let balance = balances
+                    .find_one(doc! {"_id": stock})
+                    .session(&mut *session)
+                    .await?
+                    .ok_or_else(|| Error::custom("missing stock balance"))?;
+                let available = legacy_stock::available(&balance).map_err(Error::custom)?;
+                let restored = available
+                    .checked_add(released)
+                    .ok_or_else(|| Error::custom("cannot restore stock balance"))?;
+                // This writes the same document read in the transaction. A
+                // concurrent replacement of the balance conflicts with it.
                 let result = balances
-                    .update_one(filter, doc! {"$inc": {"available": released}})
+                    .update_one(
+                        doc! {"_id": stock, "available": available},
+                        doc! {"$set": {"available": restored}},
+                    )
                     .session(&mut *session)
                     .await?;
                 if result.matched_count != 1 {

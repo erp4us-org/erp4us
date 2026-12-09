@@ -536,7 +536,10 @@ async fn commit_plan(
             sku: key.get_str("catalogSku").map_err(Error::custom)?.into(),
             revision,
         };
-        available.insert(item, row.get_i32("available").map_err(Error::custom)?);
+        available.insert(
+            item,
+            crate::legacy_stock::available(&row).map_err(Error::custom)?,
+        );
     }
     let rows = netting::allocate(tree, demand.pieces, available)
         .map_err(|error| Error::custom(PlanningFailure::Net(error)))?;
