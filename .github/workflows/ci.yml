@@ -318,6 +318,7 @@ jobs:
           docker compose config --quiet
           docker compose up --no-build --wait --wait-timeout 90
           python3 tests/integration/smoke.py --restart --outbox --units --restore
+      - run: python3 tests/integration/article_unit_roles.py
       - run: python3 tests/integration/partners.py
       - run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d
       - run: python3 tests/integration/delivery.py

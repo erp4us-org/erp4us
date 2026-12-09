@@ -1,12 +1,70 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.3.0
+  version: 0.4.0
 servers:
   - url: http://127.0.0.1:8080
 security:
   - AccessToken: []
 paths:
+  /v1/articles/{id}/unit-roles:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getArticleUnitRoles
+      description: >
+        Requires master-data.article-unit-roles.read. Returns the current explicit configuration
+        with effective purchase and sales defaults. Missing configuration is unknown (404),
+        even when a legacy purchase pack rule exists.
+      responses:
+        '200':
+          description: Current non-cacheable Article unit roles.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleUnitRoles' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: reviseArticleUnitRoles
+      description: >
+        Requires master-data.article-unit-roles.write. Appends a complete immutable configuration
+        in the verified scope, starting at expected_revision 0. Omitted or null trade roles inherit
+        the stock unit and increment with a factor of 1. Overrides use different units than stock.
+        The purchase override pins an existing pack revision of this same Article and scope, and its
+        increment must fit that rule's purchase scale. Sales supplies its own fixed ratio.
+        Each trade increment multiplied by its factor must produce an exact positive multiple of
+        the stock increment within the quantity bounds. If both trade roles use the same unit,
+        their increments and ratios must agree. All unit codes must be registered in scope.
+        The stock increment is explicit; it is never derived from a legacy rule scale.
+        This operation does not change legacy pack rules or any quote or posting operations.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReviseArticleUnitRoles' }
+      responses:
+        '201':
+          description: Created immutable Article unit role revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleUnitRoles' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { description: The expected unit role revision is stale or exhausted. Recover an uncertain write with GET. }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { description: 'Invalid fields, unknown unit or pack revision in scope, or nonrepresentable ratio.' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/purchase-pack-rule:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -642,6 +700,64 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
   schemas:
+    PositiveUnitDecimal:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,17})(\.[0-9]{0,5}[1-9])?(?![\s\S])'
+      not: { const: '0' }
+      description: Canonical positive exact decimal with up to 18 integer and 6 fractional digits.
+    ArticleStockUnit:
+      type: object
+      additionalProperties: false
+      required: [unit, increment]
+      properties:
+        unit: { $ref: '#/components/schemas/PackUnitCode' }
+        increment: { $ref: '#/components/schemas/PositiveUnitDecimal' }
+    ArticleTradeUnit:
+      type: object
+      required: [unit, increment, stock_per_unit]
+      properties:
+        unit: { $ref: '#/components/schemas/PackUnitCode' }
+        increment: { $ref: '#/components/schemas/PositiveUnitDecimal' }
+        stock_per_unit:
+          $ref: '#/components/schemas/PositiveUnitDecimal'
+          description: Quantity in the configured stock unit per one unit of this trade role.
+    ReviseArticleUnitRoles:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, stock]
+      properties:
+        expected_revision: { type: integer, minimum: 0, maximum: 2147483647 }
+        stock: { $ref: '#/components/schemas/ArticleStockUnit' }
+        purchase:
+          type: [object, 'null']
+          additionalProperties: false
+          required: [pack_rule_revision, increment]
+          properties:
+            pack_rule_revision: { $ref: '#/components/schemas/PackRevision' }
+            increment: { $ref: '#/components/schemas/PositiveUnitDecimal' }
+        sales:
+          anyOf:
+            - $ref: '#/components/schemas/ArticleTradeUnit'
+              unevaluatedProperties: false
+            - type: 'null'
+    ArticleUnitRoles:
+      type: object
+      required: [article_id, tenant_id, organization_id, revision, stock, purchase, sales]
+      properties:
+        article_id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        revision: { $ref: '#/components/schemas/PackRevision' }
+        stock: { $ref: '#/components/schemas/ArticleStockUnit' }
+        purchase: { $ref: '#/components/schemas/ArticleTradeUnit' }
+        sales: { $ref: '#/components/schemas/ArticleTradeUnit' }
+        purchase_pack_rule:
+          type: object
+          description: Present only for a purchase override, identifying its immutable source rule.
+          required: [rule_id, revision]
+          properties:
+            rule_id: { type: string, format: uuid }
+            revision: { $ref: '#/components/schemas/PackRevision' }
     PackUnitCode: { type: string, pattern: '^[A-Z][A-Z0-9-]{0,15}(?![\s\S])' }
     PackScale: { type: integer, minimum: 0, maximum: 6 }
     PackRevision: { type: integer, minimum: 1, maximum: 2147483647 }
