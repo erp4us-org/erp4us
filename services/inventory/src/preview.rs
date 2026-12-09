@@ -1,8 +1,11 @@
-use crate::{allocate, consumer::ConfirmedOrder, line_key};
+use crate::{
+    allocate, consumer::ConfirmedOrder, line_key, stock_admission, stock_identity::CatalogStock,
+};
 use erp4us_messaging::Envelope;
+use futures_util::FutureExt;
 use mongodb::{
     Client, Collection, Database,
-    bson::{Bson, DateTime, Document, doc},
+    bson::{DateTime, Document, doc},
     error::Error,
 };
 use std::{env, io};
@@ -93,14 +96,14 @@ impl Warehouse {
     }
 
     pub(super) fn stock_key(&self, sku: &str, revision: Option<&str>) -> Document {
-        let mut scope = scoped(self.tenant, self.organization);
-        scope.extend(doc! {
-            "warehouseId": self.id.to_string(),
-            "catalogSku": sku,
-            "productRevision": revision.map_or(Bson::Null, |value| Bson::String(value.into())),
-            "unit": "EA",
-        });
-        scope
+        CatalogStock {
+            tenant: self.tenant,
+            organization: self.organization,
+            warehouse: self.id,
+            sku,
+            revision,
+        }
+        .balance_id()
     }
 }
 
@@ -161,14 +164,13 @@ pub(super) async fn seed_balance(
     opening: i32,
     physical: bool,
 ) -> mongodb::error::Result<()> {
-    let balances = db.collection::<Document>("balances");
-    let ledger = db.collection::<Document>("stock_movements");
-    let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async |session| {
-        if balances.find_one(doc! {"_id": &key}).session(&mut *session).await?.is_some() {
+    stock_admission::transaction(db, (db, key), |session, (db, key)| async move {
+        let balances = db.collection::<Document>("balances");
+        if balances.find_one(doc! {"_id": key}).session(&mut *session).await?.is_some() {
             return Ok(());
         }
-        let mut balance = doc! {"_id": &key, "available": opening, "expected": 0, "schemaVersion": 1};
+        stock_admission::legacy(&stock_admission::guards(db), key, session).await?;
+        let mut balance = doc! {"_id": key, "available": opening, "expected": 0, "schemaVersion": 1};
         // Initialize only alongside the opening movement, never on a re-seed
         // of a legacy row. Default builds still create the existing shape.
         if physical {
@@ -176,14 +178,14 @@ pub(super) async fn seed_balance(
         }
         balances.insert_one(balance).session(&mut *session).await?;
         if opening > 0 {
-            ledger.insert_one(doc! {
-                "_id": {"stock": &key, "kind": "preview-opening"},
+            db.collection::<Document>("stock_movements").insert_one(doc! {
+                "_id": {"stock": key, "kind": "preview-opening"},
                 "quantity": opening, "actor": "inventory.preview-seed", "createdAt": DateTime::now(),
                 "schemaVersion": 1,
             }).session(session).await?;
         }
         Ok(())
-    }).await
+    }.boxed()).await
 }
 
 pub(super) async fn reserve_confirmed(
@@ -200,34 +202,31 @@ pub(super) async fn reserve_confirmed(
     let stock = warehouse.stock_key(&payload.sku, Some(&payload.product_revision));
     let mut inbox_key = scope;
     inbox_key.insert("messageId", event.message_id.to_string());
-    let intent = doc! { "line": &line, "stock": &stock, "requested": requested };
-    let balances = db.collection::<Document>("balances");
-    let reservations = db.collection::<Document>("reservations");
-    let inbox = db.collection::<Document>("sales_inbox");
-    let mut session = db.client().start_session().await?;
-
-    session.start_transaction().and_run2(async |session| {
-        if let Some(receipt) = inbox.find_one(doc! {"_id": &inbox_key}).session(&mut *session).await? {
+    let context = (db, inbox_key, stock, line, event);
+    stock_admission::transaction(db, context, |session, (db, inbox_key, stock, line, event)| async move {
+        let intent = doc! { "line": line, "stock": stock, "requested": requested };
+        let inbox = db.collection::<Document>("sales_inbox");
+        if let Some(receipt) = inbox.find_one(doc! {"_id": inbox_key}).session(&mut *session).await? {
             if receipt.get_document("intent") != Ok(&intent) {
                 return Err(Error::custom(Rule::ConflictingMessage));
             }
             return Ok(());
         }
-        if balances.find_one(doc! {"_id": &stock}).session(&mut *session).await?.is_none() {
+        if db.collection::<Document>("balances").find_one(doc! {"_id": stock}).session(&mut *session).await?.is_none() {
             return Err(Error::custom(Rule::UnconfiguredStock));
         }
-        allocate(session, &balances, &reservations, &stock, &line, requested).await?;
+        allocate(session, db, stock, line, requested).await?;
         // Preserve the first source even if the producer redelivers the same
         // commercial line under another message ID.
-        reservations.update_one(doc! {"_id": &line, "sourceEventId": {"$exists": false}}, doc! {"$set": {
+        reservations(db).update_one(doc! {"_id": line, "sourceEventId": {"$exists": false}}, doc! {"$set": {
             "sourceEventId": event.message_id.to_string(), "actor": "inventory.sales-confirmed",
         }}).session(&mut *session).await?;
         inbox.insert_one(doc! {
-            "_id": &inbox_key, "intent": &intent, "correlationId": event.correlation_id.to_string(),
+            "_id": inbox_key, "intent": &intent, "correlationId": event.correlation_id.to_string(),
             "processedAt": DateTime::now(), "schemaVersion": 1,
         }).session(session).await?;
         Ok(())
-    }).await
+    }.boxed()).await
 }
 
 pub(super) fn reservations(db: &Database) -> Collection<Document> {

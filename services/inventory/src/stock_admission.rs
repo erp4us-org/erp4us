@@ -1,0 +1,106 @@
+//! Serialize stock writers even when there is no balance document to lock.
+
+use crate::stock_identity::canonical_id;
+use futures_util::future::BoxFuture;
+use mongodb::{
+    ClientSession, Collection, Database,
+    bson::{Document, doc},
+    error::{Error, ErrorKind, Result, WriteFailure},
+    options::ReturnDocument,
+};
+use uuid::Uuid;
+
+const LEGACY: &str = "legacy-whole-ea";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Denied {
+    InvalidIdentity,
+    IncompatibleRepresentation,
+    ConcurrentFirstWrite,
+}
+
+pub(crate) fn guards(db: &Database) -> Collection<Document> {
+    db.collection("stock_admissions")
+}
+
+pub(crate) async fn legacy(
+    guards: &Collection<Document>,
+    balance_id: &Document,
+    session: &mut ClientSession,
+) -> Result<()> {
+    let key = canonical_id(balance_id).ok_or_else(|| Error::custom(Denied::InvalidIdentity))?;
+    touch(guards, &key, LEGACY, session).await
+}
+
+async fn touch(
+    guards: &Collection<Document>,
+    key: &Document,
+    representation: &str,
+    session: &mut ClientSession,
+) -> Result<()> {
+    let guard = guards
+        .find_one_and_update(
+            doc! {"_id": key},
+            doc! {
+                "$setOnInsert": {"representation": representation},
+                // Force a real write, including for a zero-allocation result.
+                "$set": {"writeToken": Uuid::new_v4().to_string()},
+            },
+        )
+        .upsert(true)
+        .return_document(ReturnDocument::After)
+        .session(session)
+        .await
+        .map_err(|error| {
+            let duplicate = match &*error.kind {
+                ErrorKind::Command(error) => error.code == 11000,
+                ErrorKind::Write(WriteFailure::WriteError(error)) => error.code == 11000,
+                _ => false,
+            };
+            if duplicate && !error.contains_label("TransientTransactionError") {
+                Error::custom(Denied::ConcurrentFirstWrite)
+            } else {
+                error
+            }
+        })?;
+    if guard
+        .as_ref()
+        .and_then(|row| row.get_str("representation").ok())
+        != Some(representation)
+    {
+        return Err(Error::custom(Denied::IncompatibleRepresentation));
+    }
+    Ok(())
+}
+
+pub(crate) fn concurrent_first_write(error: &Error) -> bool {
+    error.get_custom::<Denied>() == Some(&Denied::ConcurrentFirstWrite)
+}
+
+pub(crate) async fn transaction<T, C>(
+    db: &Database,
+    context: C,
+    operation: impl for<'a> Fn(&'a mut ClientSession, &'a C) -> BoxFuture<'a, Result<T>>,
+) -> Result<T> {
+    let mut session = db.client().start_session().await?;
+    // The driver handles transient transactions and uncertain commits.
+    // Retry an unlabelled duplicate only from the guard's first upsert,
+    // after and_run has aborted the attempt. No commit was attempted.
+    for _ in 0..2 {
+        match session
+            .start_transaction()
+            .and_run(&context, |session, ctx| operation(session, *ctx))
+            .await
+        {
+            Err(error) if concurrent_first_write(&error) => (),
+            result => return result,
+        }
+    }
+    session
+        .start_transaction()
+        .and_run(&context, |session, ctx| operation(session, *ctx))
+        .await
+}
+
+#[cfg(test)]
+mod tests;

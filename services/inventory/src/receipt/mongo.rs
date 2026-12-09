@@ -17,6 +17,7 @@ use super::{
     PlanRow, PlanRowKey, Preparation, PrepareAction, PurchaseLine, ReceiptEffect, Reject,
     SalesLine, Selection, StockKey, check_confirmation, check_replay, post_new, prepare_action,
 };
+use crate::stock_admission;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{DateTime, Document, doc},
@@ -634,7 +635,8 @@ impl Store {
                         .map_err(|_| Failure::Unavailable)?;
                     match step {
                         Step::Rejected(reject) => return Err(Failure::Rejected(reject)),
-                        Step::Database(error) if transient(&error) || duplicate(&error) => (),
+                        Step::Database(error)
+                            if retry_stock_transaction(&error) || duplicate(&error) => {}
                         Step::Database(_) => return Err(Failure::Unavailable),
                     }
                 }
@@ -778,6 +780,7 @@ impl Store {
         let stock = stock_key(&plan.key.stock);
         let mut stock_filter = doc! {"_id": &stock, "schemaVersion": SCHEMA};
         let mapped = if destination == &plan.key.stock {
+            self.guard_legacy_stock(session, &stock).await?;
             balances
                 .find_one(stock_filter.clone())
                 .session(&mut *session)
@@ -917,6 +920,24 @@ impl Store {
             .await?;
         Ok(Post::Created(saved))
     }
+
+    async fn guard_legacy_stock(
+        &self,
+        session: &mut ClientSession,
+        stock: &Document,
+    ) -> Result<(), Step> {
+        stock_admission::legacy(&stock_admission::guards(&self.db), stock, session)
+            .await
+            .map_err(
+                |error| match error.get_custom::<stock_admission::Denied>() {
+                    Some(
+                        stock_admission::Denied::InvalidIdentity
+                        | stock_admission::Denied::IncompatibleRepresentation,
+                    ) => Reject::InvalidState.into(),
+                    _ => error.into(),
+                },
+            )
+    }
 }
 
 async fn begin_snapshot(session: &mut ClientSession) -> Result<(), Failure> {
@@ -998,6 +1019,10 @@ fn physical_after_receipt(
 
 fn transient(error: &MongoError) -> bool {
     error.contains_label(TRANSIENT_TRANSACTION_ERROR)
+}
+
+fn retry_stock_transaction(error: &MongoError) -> bool {
+    transient(error) || stock_admission::concurrent_first_write(error)
 }
 
 fn duplicate(error: &MongoError) -> bool {

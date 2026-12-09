@@ -3,6 +3,7 @@ use crate::{
     netting::{self, GrossPlan, Item, NetError, NetRow, Node},
     preview::{self, Warehouse},
     query::{Inventory, authorize},
+    stock_admission,
 };
 use axum::{
     Json,
@@ -415,6 +416,7 @@ async fn persist(
         plans: plans(db),
         reservations: preview::reservations(db),
         balances: db.collection("balances"),
+        stock_admissions: stock_admission::guards(db),
         id,
         demand,
         tree,
@@ -424,17 +426,14 @@ async fn persist(
         created_at,
         actor: scope.actor,
     };
-    let mut session = db.client().start_session().await?;
-    session
-        .start_transaction()
-        .and_run(ctx, |session, ctx| commit_plan(session, ctx).boxed())
-        .await
+    stock_admission::transaction(db, ctx, |session, ctx| commit_plan(session, ctx).boxed()).await
 }
 
 struct PlanTransaction<'a> {
     plans: Collection<Document>,
     reservations: Collection<Document>,
     balances: Collection<Document>,
+    stock_admissions: Collection<Document>,
     id: Document,
     demand: &'a Demand,
     tree: &'a [Node],
@@ -500,6 +499,7 @@ async fn commit_plan(
         plans,
         reservations,
         balances,
+        stock_admissions,
         id,
         demand,
         tree,
@@ -519,6 +519,10 @@ async fn commit_plan(
         return Ok((record.plan, false));
     }
     claim_reservation(session, reservations, id, demand, *plan_id).await?;
+    stock_admission::legacy(stock_admissions, &demand.source_stock, session).await?;
+    for stock in selectors {
+        stock_admission::legacy(stock_admissions, stock, session).await?;
+    }
     let mut available = BTreeMap::new();
     let mut cursor = balances
         .find(doc! {"_id": {"$in": selectors}})
