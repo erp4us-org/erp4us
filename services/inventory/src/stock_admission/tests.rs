@@ -85,7 +85,7 @@ async fn mongo_refuses_pre_guard_stock_evidence() {
                 .is_none()
         );
         let filter = doc! {"_id": row.get("_id").unwrap()};
-        assert_eq!(rows.find_one(&filter).await.unwrap(), Some(row));
+        assert_eq!(rows.find_one(filter.clone()).await.unwrap(), Some(row));
         rows.delete_one(filter).await.unwrap();
     }
     exact(&db, warehouse, sku).await.unwrap();

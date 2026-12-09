@@ -13,7 +13,7 @@ const PERMISSION: &str = "inventory.purchase-receipt.post";
 
 fn fixture(index: usize, warehouse: Uuid) -> (View, Binding, Quantity, Quantity) {
     let example: Value = serde_json::from_str(include_str!(
-        "../../../../../../contracts/proposals/examples/exact-planned-purchasing.json"
+        "../../../../../../../contracts/proposals/examples/exact-planned-purchasing.json"
     ))
     .unwrap();
     let document = &example["documents"][0];
@@ -233,7 +233,11 @@ async fn mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay() {
         };
         let balances = db.collection::<Document>("balances");
         let balance_id = doc! {"_id": destination.balance_id()};
-        let original = balances.find_one(&balance_id).await.unwrap().unwrap();
+        let original = balances
+            .find_one(balance_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             stock::read_balance(
                 &original,
@@ -277,13 +281,10 @@ async fn mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay() {
         ledger.insert_one(&second_move).await.unwrap();
         let waiting = db.collection::<Document>(WAITING);
         let waiting_id = doc! {"_id": second_receipt.waiting_id()};
-        let before = waiting.find_one(&waiting_id).await.unwrap();
+        let before = waiting.find_one(waiting_id.clone()).await.unwrap();
         assert!(second_receipt.confirm().await.is_err());
-        assert_eq!(
-            balances.find_one(&balance_id).await.unwrap(),
-            Some(original)
-        );
-        assert_eq!(waiting.find_one(&waiting_id).await.unwrap(), before);
+        assert_eq!(balances.find_one(balance_id).await.unwrap(), Some(original));
+        assert_eq!(waiting.find_one(waiting_id).await.unwrap(), before);
         let stored = db
             .collection::<Document>(RECEIPTS)
             .find_one(doc! {"_id": second_receipt.receipt_id()})
@@ -291,7 +292,7 @@ async fn mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay() {
             .unwrap()
             .unwrap();
         assert!(!stored.contains_key("posted"));
-        let duplicate = ledger.find_one(&second_move).await.unwrap().unwrap();
+        let duplicate = ledger.find_one(second_move.clone()).await.unwrap().unwrap();
         assert!(stock::read_movement(&duplicate, &destination, &prepared).is_err());
         ledger.delete_one(second_move).await.unwrap();
 
