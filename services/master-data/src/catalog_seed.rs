@@ -79,7 +79,9 @@ async fn insert_article(store: &Store, scope: Scope, article: &Article) -> io::R
             if existing.is_some_and(|existing| existing.id == article.id) {
                 Ok(())
             } else {
-                Err(io::Error::other("NovaMotion Article seed identity conflict"))
+                Err(io::Error::other(
+                    "NovaMotion Article seed identity conflict",
+                ))
             }
         }
         Err(InsertError::Database(_)) => {

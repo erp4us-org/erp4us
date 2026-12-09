@@ -9,6 +9,7 @@
       "slot": 1,
       "prefix": "NM2-AUT",
       "unit": "EA",
+      "catalog": "goods",
       "families": [
         "Enclosed linear actuator for washdown conveyors",
         "Servo-driven lift column for assembly cells",
@@ -24,6 +25,7 @@
       "slot": 2,
       "prefix": "NM2-TIM",
       "unit": "EA",
+      "catalog": "goods",
       "families": [
         "Kiln-dried spruce stud for interior framing",
         "Larch decking board with grooved finish",
@@ -39,6 +41,7 @@
       "slot": 3,
       "prefix": "NM2-TRD",
       "unit": "EA",
+      "catalog": "goods",
       "families": [
         "Stackable Euro tote for parts distribution",
         "Reusable insulated crate for regional freight",
@@ -54,6 +57,7 @@
       "slot": 4,
       "prefix": "NM2-SVC",
       "unit": "H",
+      "catalog": "service",
       "families": [
         "Remote commissioning consultation for conveyor controls",
         "On-site operator training for automated cells",
@@ -69,6 +73,7 @@
       "slot": 5,
       "prefix": "NM2-USA",
       "unit": "EA",
+      "catalog": "goods",
       "families": [
         "Hardened locating pin for welding fixtures",
         "Sealed bearing cartridge for drive shafts",
@@ -84,6 +89,7 @@
       "slot": 6,
       "prefix": "NM2-CHN",
       "unit": "EA",
+      "catalog": "goods",
       "families": [
         "Welded steel base for modular production lines",
         "Machined aluminum carriage for pick-and-place robots",

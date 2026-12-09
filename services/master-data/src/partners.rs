@@ -253,7 +253,11 @@ pub(crate) async fn seed_company(
             id,
             ..Partner::new(scope, command).map_err(Error::other)?
         };
-        match target.insert_one(&partner).await.map_err(Store::classify_insert) {
+        match target
+            .insert_one(&partner)
+            .await
+            .map_err(Store::classify_insert)
+        {
             Ok(_) => {}
             Err(crate::store::InsertError::Conflict) => {
                 let existing = target

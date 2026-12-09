@@ -18,7 +18,10 @@ async fn main() -> io::Result<()> {
     let uri = env::var("MASTER_DATA_MONGODB_URI")
         .map_err(|_| io::Error::other("MASTER_DATA_MONGODB_URI is required"))?;
     if let Some(command) = env::args().nth(1) {
-        if matches!(command.as_str(), "seed-preview-catalog-v1" | "seed-preview-catalog-v2") {
+        if matches!(
+            command.as_str(),
+            "seed-preview-catalog-v1" | "seed-preview-catalog-v2"
+        ) {
             if env::var("ERP4US_DISPOSABLE_CATALOG_SEED").as_deref() != Ok("1") {
                 return Err(io::Error::other(
                     "Catalog seed requires the disposable Compose profile",

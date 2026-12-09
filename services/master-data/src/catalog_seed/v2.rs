@@ -1,5 +1,5 @@
 use super::{Article, RegisterArticle, Scope, Store, insert_article};
-use crate::{partners, units};
+use crate::{article_unit_roles, partners, units};
 use serde::Deserialize;
 use std::io;
 use time::OffsetDateTime;
@@ -24,9 +24,17 @@ struct Company {
     slot: u8,
     prefix: String,
     unit: String,
+    catalog: Catalog,
     families: [String; 4],
     customer: String,
     supplier: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Catalog {
+    Goods,
+    Service,
 }
 
 impl Company {
@@ -72,7 +80,7 @@ fn profile() -> io::Result<Profile> {
         .map_err(|_| io::Error::other("Invalid NovaMotion v2 company fixture"))
 }
 
-pub(super) fn article_count(value: Option<&str>) -> io::Result<usize> {
+fn article_count(value: Option<&str>) -> io::Result<usize> {
     match value {
         None => Ok(DEFAULT_ARTICLES),
         Some(value) => value
@@ -116,6 +124,16 @@ pub(crate) async fn seed(store: &Store, total: usize) -> io::Result<()> {
         .await?;
         for article in &articles {
             insert_article(store, scope, article).await?;
+            if matches!(company.catalog, Catalog::Goods) {
+                article_unit_roles::seed_initial_stock(
+                    store,
+                    scope,
+                    article.id,
+                    &company.unit,
+                    profile.created_at,
+                )
+                .await?;
+            }
         }
         tracing::info!(
             company = %company.name,
@@ -128,4 +146,64 @@ pub(crate) async fn seed(store: &Store, total: usize) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn validates_article_totals() {
+        assert_eq!(article_count(None).unwrap(), 120);
+        assert_eq!(article_count(Some("6")).unwrap(), 6);
+        assert_eq!(article_count(Some("10000")).unwrap(), 10_000);
+        for invalid in ["", "5", "10001", "-1", "six", "100000000000000000000"] {
+            assert!(article_count(Some(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn generates_ten_thousand_articles_with_scale_stable_identities() {
+        let profile = profile().unwrap();
+        let mut ids = HashSet::new();
+        let mut skus = HashSet::new();
+        let mut organizations = HashSet::new();
+        let mut distribution = Vec::new();
+        for (index, company) in profile.companies.iter().enumerate() {
+            assert!(organizations.insert(company.organization));
+            let scope = Scope {
+                tenant: profile.tenant,
+                organization: company.organization,
+                actor: profile.actor,
+            };
+            let companies = profile.companies.len();
+            let count = company_count(MAX_ARTICLES, companies, index);
+            distribution.push(count);
+            let full = company.articles(scope, count, profile.created_at).unwrap();
+            let small = company
+                .articles(
+                    scope,
+                    company_count(DEFAULT_ARTICLES, companies, index),
+                    profile.created_at,
+                )
+                .unwrap();
+            for article in &full {
+                assert!(ids.insert(article.id));
+                assert!(skus.insert(article.sku.clone()));
+                assert_eq!(article.tenant_id, profile.tenant);
+                assert_eq!(article.organization_id, company.organization);
+            }
+            for (small, full) in small.iter().zip(full.iter()) {
+                assert_eq!(small.id, full.id);
+                assert_eq!(small.sku, full.sku);
+                assert_eq!(small.name, full.name);
+            }
+            for (kind, ordinal) in [(2, 1), (3, 1), (3, 2)] {
+                assert!(ids.insert(company.id(kind, ordinal)));
+            }
+        }
+        assert_eq!(distribution, [1667, 1667, 1667, 1667, 1666, 1666]);
+        assert_eq!(skus.len(), MAX_ARTICLES);
+    }
 }

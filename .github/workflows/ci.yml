@@ -250,7 +250,7 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           sh scripts/init-dev.sh
-          python3 tests/integration/identity_fixture.py
+          ERP4US_TEST_NOVAMOTION_V2=1 python3 tests/integration/identity_fixture.py
           while IFS='=' read -r _name value; do
             printf '::add-mask::%s\n' "$value"
           done < .env
@@ -419,6 +419,26 @@ jobs:
           replay=$(python3 tests/integration/novamotion_scenario.py)
           test "$first" = "$replay"
           printf '%s\n' "$first"
+      - name: Verify NovaMotion v2 owner catalog scope, replay and disposable reset
+        env:
+          COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml
+        run: |
+          seed() {
+            docker compose run --rm -T --no-deps master-data-catalog-seed seed-preview-catalog-v2
+          }
+          python3 tests/integration/novamotion_companies.py --empty
+          seed
+          first=$(python3 tests/integration/novamotion_companies.py)
+          seed
+          replay=$(python3 tests/integration/novamotion_companies.py)
+          test "$first" = "$replay"
+          docker compose down --volumes
+          docker compose up --no-build -d master-data
+          python3 tests/integration/novamotion_companies.py --empty
+          seed
+          reset=$(python3 tests/integration/novamotion_companies.py)
+          test "$first" = "$reset"
+          printf '%s\n' "$reset"
       - name: Save trusted npm download cache
         if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
