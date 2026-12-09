@@ -1,10 +1,13 @@
-use super::{Calculation, Draft, Failure, Policy, SaveCommand, review::Token};
+use super::{
+    Calculation, Draft, Failure, Money, Policy, Quantity, SaveCommand, UnitPrice, review::Token,
+};
 use crate::{
     Scope,
     drafts::Status,
     material_plan::canonical_id,
     terms_store::{DB_TIMEOUT, duplicate_key, majority_collection},
 };
+use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database, IndexModel,
     bson::{DateTime, Document, doc},
@@ -18,6 +21,24 @@ const SCHEMA_VERSION: i32 = 1;
 
 #[derive(Clone)]
 pub(crate) struct Store(Collection<Record>);
+
+#[derive(Default, Serialize)]
+pub(crate) struct QuoteMatches {
+    items: Vec<QuoteSummary>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct QuoteSummary {
+    draft_id: Uuid,
+    article_id: Uuid,
+    supplier_id: Uuid,
+    quote_reference: String,
+    quantity: Quantity,
+    stock_quantity: Quantity,
+    unit_price: UnitPrice,
+    rounded_net: Money,
+}
 
 #[derive(Deserialize, Serialize)]
 struct Record {
@@ -105,7 +126,39 @@ impl Store {
 
     pub(crate) async fn open_configured(db: &Database) -> io::Result<Self> {
         // Even older binaries must never read a configured-unit snapshot as rev2.
-        Self::open_collection(db, "configured_supplier_quote_drafts").await
+        let store = Self::open_collection(db, "configured_supplier_quote_drafts").await?;
+        store
+            .0
+            .create_indexes([
+                IndexModel::builder()
+                    .keys(doc! {
+                        "tenant_id": 1, "organization_id": 1,
+                        "draft.calculation.terms.article_id": 1, "draft.draft_id": 1,
+                    })
+                    .options(
+                        IndexOptions::builder()
+                            .name("configured_quote_by_article".to_owned())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! {
+                        "tenant_id": 1, "organization_id": 1, "draft.calculation.terms.article_id": 1,
+                        "draft.calculation.terms.supplier_id": 1, "draft.draft_id": 1,
+                    })
+                    .options(
+                        IndexOptions::builder()
+                            .name("configured_quote_by_article_supplier".to_owned())
+                            .build(),
+                    )
+                    .build(),
+            ])
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| {
+                io::Error::other("Cannot initialize Procurement configured quote lookup indexes")
+            })?;
+        Ok(store)
     }
 
     async fn open_collection(db: &Database, name: &str) -> io::Result<Self> {
@@ -151,6 +204,63 @@ impl Store {
             .await?
             .ok_or(Failure::NotFound)?
             .into_draft(view)
+    }
+
+    pub(crate) async fn find_configured(
+        &self,
+        scope: Scope,
+        article_id: Uuid,
+        supplier_id: Option<Uuid>,
+        limit: u16,
+    ) -> Result<QuoteMatches, Failure> {
+        let mut filter = doc! {
+            "tenant_id": scope.tenant_id.to_string(),
+            "organization_id": scope.organization_id.to_string(),
+            "draft.calculation.terms.article_id": article_id.to_string(),
+        };
+        if let Some(supplier) = supplier_id {
+            filter.insert("draft.calculation.terms.supplier_id", supplier.to_string());
+        }
+        let records: Vec<Record> = self
+            .0
+            .find(filter)
+            .sort(doc! { "draft.draft_id": 1 })
+            .limit(i64::from(limit) + 1)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_collect()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+
+        let limit = usize::from(limit);
+        let truncated = records.len() > limit;
+        let items = records
+            .into_iter()
+            .take(limit)
+            .map(|row| {
+                if row.schema_version != SCHEMA_VERSION {
+                    return Err(Failure::Unavailable);
+                }
+                let Draft {
+                    draft_id,
+                    calculation,
+                    ..
+                } = row.draft;
+                calculation.validate_configured(scope)?;
+                Ok(QuoteSummary {
+                    draft_id,
+                    article_id: calculation.terms.article_id,
+                    supplier_id: calculation.terms.supplier_id,
+                    quote_reference: calculation.terms.quote_reference,
+                    quantity: calculation.terms.quantity,
+                    stock_quantity: calculation.stock_quantity,
+                    unit_price: calculation.terms.unit_price,
+                    rounded_net: calculation.rounded_net,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(QuoteMatches { items, truncated })
     }
 
     pub(crate) async fn replay(

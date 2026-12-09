@@ -9,6 +9,7 @@ import ssl
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import time
 
 import identity_fixture as identity
 from fixture_mongo import fixture_replica_databases
@@ -43,6 +44,7 @@ QUOTE_PROPOSAL = {
     "price_basis_value": "100", "price_basis_unit": None,
 }
 QUOTE_PREVIEW = "/v1/procurement/supplier-quote-draft-preview/policy-versioned"
+SAVED_QUOTES = "Show saved supplier quotes for this planned purchase line"
 
 
 @contextmanager
@@ -126,13 +128,16 @@ def model_provider(tls=None):
             thread.join(timeout=5)
 
 
-def evaluate(port, text, *, warehouse=None, quote_selection=None, allow_model=True, status=200,
+def evaluate(port, text, *, warehouse=None, quote_selection=None, planned_purchase_line=None,
+             allow_model=True, status=200,
              **identity_overrides):
     body = {"text": text, "allow_model": allow_model}
     if warehouse is not None:
         body["warehouse_id"] = warehouse
     if quote_selection is not None:
         body["quote_selection"] = quote_selection
+    if planned_purchase_line is not None:
+        body["planned_purchase_line"] = planned_purchase_line
     return call(port, (status,), GOAL, body=body, **identity_overrides)[1]
 
 
@@ -237,6 +242,90 @@ def verify_quote(file, config, env):
             assert len(seen) == 5
             calculation["review_token"] = "must-not-return"
             preview(status=503)
+
+
+def verify_saved_quotes(file, config, env):
+    legacy = json.loads(Path("contracts/examples/procurement/supplier-quote-draft-v1.json").read_text())
+    draft = legacy["saved_draft"]
+    calc = draft["calculation"]
+    frozen = {"draft_id": draft["draft_id"], **calc["terms"],
+              "stock_quantity": calc["stock_quantity"], "rounded_net": calc["rounded_net"]}
+    plan = "c0a60144-7b6f-4fa2-bb25-8d9043de4f50"
+    line = {"plan_id": plan, "sku": "NM-1000", "revision": "A.1"}
+    supplier = frozen["supplier_id"]
+    base = f"/v1/procurement/proposals/by-plan/{plan}/configured-quote-drafts"
+    filtered = f"{base}?sku=NM-1000&revision=A.1&supplier_id={supplier}&limit=1"
+    unrevisioned = f"{base}?sku=NM-1000&limit=20"
+    result = {"items": [frozen], "truncated": True}
+    empty = {"items": [], "truncated": False}
+    responses = {filtered: (200, result), unrevisioned: (200, empty)}
+    seen = []
+    now = int(time())
+    reader = {"subject": "synthetic-saved-quote-reader", "claims": {"iat": now, "exp": now + 300}}
+    bearer = "Bearer " + identity.token(subject=reader["subject"], **reader["claims"])
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            seen.append(self.path)
+            assert self.headers["Authorization"] == bearer
+            assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
+            assert self.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+            status, data = responses[self.path]
+            body = json.dumps(data).encode() if data is not None else b""
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    config = {key: config[key] for key in ("master_data", "inventory")}
+    file.write_text(json.dumps(config))
+    with registry(env) as (port, _):
+        evaluate(port, SAVED_QUOTES, **reader, planned_purchase_line=line, status=503)
+
+    with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            config["procurement"] = f"127.0.0.1:{server.server_port}"
+            file.write_text(json.dumps(config))
+            with registry(env, forbidden_log_text=(SAVED_QUOTES, frozen["quote_reference"])) as (port, _):
+                verify_health(port, "disabled")
+                for context in (None, {}, {"plan_id": plan, "sku": "NM-1000"}):
+                    clarify(port, SAVED_QUOTES, "planned_purchase_line", **reader,
+                            planned_purchase_line=context)
+                for context in (list(line.values()), line | {"sku": "NM-1000&limit=20"},
+                                line | {"limit": 21}, line | {"tenant_id": identity.OTHER_TENANT}):
+                    evaluate(port, SAVED_QUOTES, **reader, planned_purchase_line=context, status=400)
+                for principal, status in (
+                    ({"subject": None}, 401),
+                    ({"subject": "synthetic-reader"}, 403),
+                    (reader | {"tenant": identity.OTHER_TENANT}, 403),
+                    (reader | {"organization": identity.OTHER_ORGANIZATION}, 403),
+                ):
+                    evaluate(port, SAVED_QUOTES, **principal, planned_purchase_line=line, status=status)
+                assert not seen
+
+                selected = line | {"supplier_id": supplier, "limit": 1}
+                expected = {"kind": "answer", "source": "deterministic", "data": result, "evidence": filtered}
+                for allow_model in (False, True):
+                    assert evaluate(port, SAVED_QUOTES, **reader, allow_model=allow_model,
+                                    planned_purchase_line=selected) == expected
+                assert evaluate(port, "Zeige gespeicherte Lieferantenangebote für diese geplante Einkaufsposition?",
+                                **reader, planned_purchase_line=line | {"revision": None}) == {
+                    "kind": "answer", "source": "deterministic", "data": empty, "evidence": unrevisioned,
+                }
+                for owner_status in (403, 404, 503):
+                    responses[filtered] = (owner_status, None)
+                    evaluate(port, SAVED_QUOTES, **reader, planned_purchase_line=selected, status=owner_status)
+                responses[filtered] = (200, {"items": [frozen, frozen], "truncated": False})
+                evaluate(port, SAVED_QUOTES, **reader, planned_purchase_line=selected, status=503)
+                assert seen == [filtered, filtered, unrevisioned] + [filtered] * 4
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
 
 
 def verify_health(port, fast, observation=None, error=None, *, embedding_reason=None):
@@ -499,6 +588,7 @@ def exercise(uris, mongo, internal, directory):
                 assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
                 verify_health(port, "configured", "unavailable")
         verify_quote(file, config, workspace_env)
+        verify_saved_quotes(file, config, workspace_env)
         verify_https(file, config, workspace_env, article, by_name, stock_path)
         assert call(article_port, (200,), ARTICLE)[1] == article
     assert snapshot() == before, "workspace reads changed the persisted stock balances"

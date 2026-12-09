@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from decimal import Decimal
 import json
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from identity_fixture import EXTERNAL_ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
@@ -37,13 +38,15 @@ def prepare(proposal, call, prices):
     item = article(line["sku"])
     other_item = article(f"QUOTE-{uuid4().hex[:12].upper()}")
 
-    def configure(article_id):
-        path = f"/v1/articles/{article_id}"
-        status, _, _ = master(path + "/purchase-pack-rule", {
-            "expected_revision": 0, "purchase_unit": "CASE", "purchase_scale": 0,
-            "stock_per_purchase": {"value": "6", "unit": "EA"}, "stock_scale": 0,
+    def pack(article_id, revision, ratio):
+        return master(f"/v1/articles/{article_id}/purchase-pack-rule", {
+            "expected_revision": revision, "purchase_unit": "CASE", "purchase_scale": 0,
+            "stock_per_purchase": {"value": ratio, "unit": "EA"}, "stock_scale": 0,
         })
-        assert status == 201
+
+    def configure(article_id, ratio):
+        path = f"/v1/articles/{article_id}"
+        assert pack(article_id, 0, ratio)[0] == 201
         roles = {
             "expected_revision": 0, "stock": {"unit": "EA", "increment": "1"},
             "purchase": {"increment": "1", "pack_rule_revision": 1},
@@ -51,8 +54,8 @@ def prepare(proposal, call, prices):
         assert master(path + "/unit-roles", roles)[0] == 201
         return roles
 
-    roles = configure(item)
-    configure(other_item)
+    roles = configure(item, "10")
+    configure(other_item, "6")
     terms = {
         "article_id": item, "supplier_id": supplier, "quote_reference": "PLANNED-QUOTE",
         "quantity": {"value": "2", "unit": "CASE"},
@@ -69,13 +72,67 @@ def prepare(proposal, call, prices):
         assert status == 201 and saved["calculation"] == review["calculation"]
         return saved
 
-    stale = save(terms)
+    base = f"/v1/procurement/proposals/by-plan/{proposal['plan_id']}/configured-quote-drafts"
+    line_key = {"sku": line["sku"]}
+    if line["revision"] is not None:
+        line_key["revision"] = line["revision"]
+
+    def find(*, bearer=buyer, **filters):
+        return call(target=f"{base}?{urlencode({**line_key, **filters})}", bearer=bearer)
+
+    empty = {"items": [], "truncated": False}
+    assert find()[0::2] == (200, empty)
+    stale = save({**terms, "quote_reference": "FIRST-OFFER"})
+    assert stale["calculation"]["stock_quantity"] == {"value": "20", "unit": "EA"}
+    assert pack(item, 1, "6")[0] == 201
     roles_path = f"/v1/articles/{item}/unit-roles"
-    assert master(roles_path, {**roles, "expected_revision": 1})[0] == 201
-    return {
-        "line": line, "stale": stale, "compatible": save(terms),
+    assert master(roles_path, {
+        **roles, "expected_revision": 1, "purchase": {**roles["purchase"], "pack_rule_revision": 2},
+    })[0] == 201
+    stale_path = f"/v1/procurement/supplier-quote-drafts/{stale['draft_id']}/configured-units"
+    assert call(target=stale_path, bearer=buyer)[0::2] == (200, stale)
+    compatible = save(terms)
+    assert compatible["calculation"]["stock_quantity"] == {"value": "12", "unit": "EA"}
+    quotes = {
+        "line": line, "stale": stale, "compatible": compatible,
         "supplier": save({**terms, "supplier_id": other_supplier["id"]}),
         "article": save({**terms, "article_id": other_item}),
+    }
+
+    def summary(draft):
+        calc = draft["calculation"]
+        return {
+            "draft_id": draft["draft_id"], **calc["terms"],
+            "stock_quantity": calc["stock_quantity"], "rounded_net": calc["rounded_net"],
+        }
+
+    matches = sorted(map(summary, (stale, compatible)), key=lambda row: row["draft_id"])
+    status, headers, result = find(supplier_id=supplier)
+    assert (status, headers["Cache-Control"], result) == (200, "no-store", {
+        "items": matches, "truncated": False,
+    })
+    reader = token(subject="synthetic-saved-quote-reader")
+    assert find(bearer=reader, supplier_id=supplier, limit=1)[0::2] == (200, {
+        "items": matches[:1], "truncated": True,
+    })
+    assert find(bearer=reader, supplier_id=supplier)[0::2] == (200, result)
+    assert call(terms, target=stale_path + "/preview", bearer=reader)[0] == 403
+    assert find()[0::2] == (200, {
+        "items": sorted([*matches, summary(quotes["supplier"])], key=lambda row: row["draft_id"]),
+        "truncated": False,
+    })
+    assert find(supplier_id=str(uuid4()))[0::2] == (200, empty)
+    assert find(revision="WRONG")[0] == 404
+    assert find(sku="NOT-A-PLANNED-SKU")[0] == 404
+    assert find(limit=21)[0] == 400
+    assert find(bearer=None)[0] == 401
+    assert find(bearer=token(subject="synthetic-procurement-observer"))[0] == 403
+    discovery_path = f"{base}?{urlencode(line_key)}"
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        assert call(target=discovery_path, scope=scope, bearer=buyer)[0] == 404
+
+    return {
+        **quotes, "discovery_path": discovery_path,
         "quantity": save({**terms, "quantity": {"value": "1", "unit": "CASE"}}),
         "review_only": save({**terms, "unit_price": {
             "amount": "0.875", "currency": "EUR", "per": {"value": "100", "unit": "EA"},

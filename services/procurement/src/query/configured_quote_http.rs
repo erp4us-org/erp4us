@@ -7,9 +7,12 @@ use crate::{
     Scope,
     budget_policy::JsonObject,
     master_data::articles::{self, Resolution},
-    material_plan::canonical_uuid,
+    material_plan::{self, canonical_uuid},
     partners,
-    supplier_quotes::{Draft, UnitRoles, store::DraftView},
+    supplier_quotes::{
+        Draft, UnitRoles,
+        store::{DraftView, QuoteMatches},
+    },
     terms::configured_quote::{Command, Selection},
 };
 use axum::{
@@ -27,10 +30,85 @@ use tokio::time::Instant;
 const ARTICLE_READ: &str = "master-data.article.read";
 
 pub(super) fn routes() -> Router<Api> {
-    Router::new().route(
-        "/v1/procurement/proposals/by-plan/{plan_id}/terms/configured-quote",
-        get(read).post(select).layer(DefaultBodyLimit::max(2048)),
-    )
+    Router::new()
+        .route(
+            "/v1/procurement/proposals/by-plan/{plan_id}/terms/configured-quote",
+            get(read).post(select).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/v1/procurement/proposals/by-plan/{plan_id}/configured-quote-drafts",
+            get(find_saved),
+        )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindSaved {
+    sku: String,
+    revision: Option<String>,
+    supplier_id: Option<String>,
+    limit: Option<u16>,
+}
+
+async fn find_saved(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(plan): Path<String>,
+    query: Result<Query<FindSaved>, QueryRejection>,
+) -> Result<Json<QuoteMatches>, StatusCode> {
+    let identity = canonical_identity(authorize(&api.auth, &headers, READ_PERMISSION)?, &headers)?;
+    for grant in [READ, ARTICLE_READ] {
+        authorize(&api.auth, &headers, grant)?;
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .cloned()
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let plan = canonical_uuid(&plan).ok_or(StatusCode::BAD_REQUEST)?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let supplier_id = query
+        .supplier_id
+        .as_deref()
+        .map(|value| canonical_uuid(value).ok_or(StatusCode::BAD_REQUEST))
+        .transpose()?;
+    let limit = query.limit.unwrap_or(20);
+    if !material_plan::sku(&query.sku)
+        || query
+            .revision
+            .as_deref()
+            .is_some_and(|value| !material_plan::revision(value))
+        || !(1..=20).contains(&limit)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let scope = identity.into();
+    let deadline = Instant::now() + LOOKUP_TIMEOUT;
+    bounded(&api.operations, deadline, async move {
+        let draft = api
+            .store
+            .get(scope, plan)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let key = (query.sku.as_str(), query.revision.as_deref());
+        if !draft.plan.buy_rows.iter().any(|row| row.key() == key) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        before(deadline)?;
+        match articles::lookup(&bearer, scope, &ArticleLookup::ExactSku(&query.sku)).await? {
+            Resolution::Exact(article) => {
+                before(deadline)?;
+                Ok(Json(
+                    api.configured_supplier_quotes
+                        .find_configured(scope, article.id, supplier_id, limit)
+                        .await?,
+                ))
+            }
+            Resolution::NoMatch => Ok(Json(QuoteMatches::default())),
+            Resolution::Ambiguous { .. } => Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]

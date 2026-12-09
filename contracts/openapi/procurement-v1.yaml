@@ -1,11 +1,64 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.8.0
+  version: 1.9.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
 paths:
+  /v1/procurement/proposals/by-plan/{plan_id}/configured-quote-drafts:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: plan_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: findPlannedLineConfiguredQuoteDrafts
+      description: >
+        Requires procurement.proposal.read, procurement.supplier-quote-draft.read and
+        master-data.article.read in the verified tenant and organization. The exact SKU
+        and material revision must identify a buy line on the scoped plan. Procurement
+        resolves its Article via the scoped Master Data exact-SKU lookup and finds saved
+        configured quote drafts for that Article, optionally restricted to one supplier.
+        Returned commercial terms are frozen at save. The lookup does not verify current
+        unit roles, supplier status, quote validity or eligibility for selection or issuance.
+        It does not change any draft or plan. Responses are not cacheable.
+      parameters:
+        - in: query
+          name: sku
+          required: true
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,64}$' }
+        - in: query
+          name: revision
+          description: Exact planned material revision. Omit only for a line with no material revision.
+          schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' }
+        - in: query
+          name: supplier_id
+          schema: { $ref: '#/components/schemas/CanonicalId' }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 20, default: 20 }
+      responses:
+        '200':
+          description: Frozen saved quotes in ascending draft ID order. No scoped Article or no saved matches returns an empty list.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, truncated]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 20
+                    items: { $ref: '#/components/schemas/ConfiguredQuoteDraftSummary' }
+                  truncated:
+                    type: boolean
+                    description: More matches exist than the requested limit. Refine by supplier to narrow the result.
+        '400': { description: 'Invalid query, plan ID or scope selectors.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant or actor. }
+        '404': { description: No plan or exact buy line in the verified scope. }
+        '503': { description: 'Owner or persistence unavailable, capacity exhausted or stored evidence invalid.' }
   /v1/procurement/proposals/by-plan/{plan_id}/terms/configured-quote:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -974,6 +1027,19 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/IssuedPurchaseBatch' }
   schemas:
+    ConfiguredQuoteDraftSummary:
+      type: object
+      additionalProperties: false
+      required: [draft_id, article_id, supplier_id, quote_reference, quantity, stock_quantity, unit_price, rounded_net]
+      properties:
+        draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        supplier_id: { $ref: '#/components/schemas/CanonicalId' }
+        quote_reference: { $ref: '#/components/schemas/SupplierQuoteTerms/properties/quote_reference' }
+        quantity: { $ref: '#/components/schemas/SupplierQuoteTerms/properties/quantity' }
+        stock_quantity: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation/properties/stock_quantity' }
+        unit_price: { $ref: '#/components/schemas/SupplierQuoteTerms/properties/unit_price' }
+        rounded_net: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation/properties/rounded_net' }
     SelectPlannedLineConfiguredQuote:
       type: object
       additionalProperties: false
