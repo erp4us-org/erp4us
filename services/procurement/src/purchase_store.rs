@@ -55,7 +55,9 @@ fn legacy_record(document: Document) -> Result<Record, IssueFailure> {
         (Some(bson::Bson::String(path)), Ok(2)) if path == "exact-v2" => {
             Err(IssueFailure::NotFound)
         }
-        (None, Ok(1)) => bson::from_document(document).map_err(|_| IssueFailure::Unavailable),
+        (None, Ok(1)) if !document.contains_key("issuedOrder") => {
+            bson::from_document(document).map_err(|_| IssueFailure::Unavailable)
+        }
         _ => Err(IssueFailure::Unavailable),
     }
 }
@@ -299,6 +301,12 @@ pub(super) mod tests {
     fn legacy_reader_never_decodes_an_exact_marked_batch_even_with_legacy_fields() {
         let (_, _, mut document) = receipt_fixture();
         assert!(legacy_record(document.clone()).is_ok());
+        document.insert("issuedOrder", doc! {});
+        assert_eq!(
+            legacy_record(document.clone()).unwrap_err(),
+            IssueFailure::Unavailable,
+        );
+        document.remove("issuedOrder");
         document.insert("planningPath", "exact-v2");
         assert_eq!(
             legacy_record(document.clone()).unwrap_err(),
