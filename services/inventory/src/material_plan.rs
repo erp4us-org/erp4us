@@ -18,7 +18,7 @@ use hyper_util::rt::TokioIo;
 use mongodb::{
     ClientSession, Collection, Database,
     bson::{self, Bson, Document, doc},
-    error::Error,
+    error::{Error, Result as MongoResult},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
@@ -146,6 +146,13 @@ pub(crate) fn require_legacy(record: &Document) -> Result<(), PathError> {
 fn legacy_record<T: serde::de::DeserializeOwned>(record: Document) -> Result<T, StatusCode> {
     require_legacy(&record)?;
     bson::from_document(record).map_err(|_| UNAVAILABLE)
+}
+
+fn admitted_path(record: &Document, requested: PlanPath) -> Result<(), StatusCode> {
+    if plan_path(record)? != requested {
+        return Err(CONFLICT);
+    }
+    Ok(())
 }
 
 struct Demand {
@@ -277,6 +284,7 @@ pub(super) async fn create(
         .await
         .map_err(|_| UNAVAILABLE)?
     {
+        admitted_path(&record, PlanPath::Legacy)?;
         return Ok((StatusCode::OK, Json(legacy_record::<Record>(record)?.plan)));
     }
     let row = preview::reservations(&state.db)
@@ -291,13 +299,7 @@ pub(super) async fn create(
     let tree = fetch_pinned(&headers, scope, &demand).await?;
     let (plan, created) = persist(&state.db, scope, id, &demand, &tree)
         .await
-        .map_err(|error| match error.get_custom::<PlanningFailure>() {
-            Some(
-                PlanningFailure::LineChanged
-                | PlanningFailure::Net(NetError::InvalidStructure | NetError::QuantityLimit),
-            ) => CONFLICT,
-            _ => UNAVAILABLE,
-        })?;
+        .map_err(planning_status)?;
     Ok((
         if created {
             StatusCode::CREATED
@@ -306,6 +308,19 @@ pub(super) async fn create(
         },
         Json(plan),
     ))
+}
+
+fn planning_status(error: Error) -> StatusCode {
+    if let Some(status) = error.get_custom::<StatusCode>() {
+        return *status;
+    }
+    match error.get_custom::<PlanningFailure>() {
+        Some(
+            PlanningFailure::LineChanged
+            | PlanningFailure::Net(NetError::InvalidStructure | NetError::QuantityLimit),
+        ) => CONFLICT,
+        _ => UNAVAILABLE,
+    }
 }
 
 async fn fetch_pinned(
@@ -443,6 +458,32 @@ pub(crate) async fn plan_for_execution_fixture(
     plan.id
 }
 
+async fn claim_reservation(
+    session: &mut ClientSession,
+    reservations: &Collection<Document>,
+    id: &Document,
+    demand: &Demand,
+    plan_id: Uuid,
+) -> MongoResult<()> {
+    // Both planning paths serialize on the same open reservation and insert
+    // under the same material_plans _id in this transaction.
+    let claimed = reservations
+        .update_one(
+            doc! {
+                "_id": id, "sourceEventId": demand.event.to_string(), "stock": &demand.source_stock,
+                "outstanding": demand.pieces, "materialPlanId": {"$exists": false},
+                "cancellation": {"$exists": false}
+            },
+            doc! {"$set": {"materialPlanId": plan_id.to_string()}},
+        )
+        .session(&mut *session)
+        .await?;
+    if claimed.matched_count != 1 {
+        return Err(Error::custom(PlanningFailure::LineChanged));
+    }
+    Ok(())
+}
+
 async fn commit_plan(
     session: &mut ClientSession,
     ctx: &PlanTransaction<'_>,
@@ -465,25 +506,11 @@ async fn commit_plan(
         .session(&mut *session)
         .await?
     {
+        admitted_path(&existing, PlanPath::Legacy).map_err(Error::custom)?;
         let record: Record = legacy_record(existing).map_err(Error::custom)?;
         return Ok((record.plan, false));
     }
-    // The input must still be the exact open reservation used to resolve
-    // the pinned BOM. Writing the same row serializes competing commands.
-    let claimed = reservations
-        .update_one(
-            doc! {
-                "_id": id, "sourceEventId": demand.event.to_string(), "stock": &demand.source_stock,
-                "outstanding": demand.pieces, "materialPlanId": {"$exists": false},
-                "cancellation": {"$exists": false}
-            },
-            doc! {"$set": {"materialPlanId": plan_id.to_string()}},
-        )
-        .session(&mut *session)
-        .await?;
-    if claimed.matched_count != 1 {
-        return Err(Error::custom(PlanningFailure::LineChanged));
-    }
+    claim_reservation(session, reservations, id, demand, *plan_id).await?;
     let mut available = BTreeMap::new();
     let mut cursor = balances
         .find(doc! {"_id": {"$in": selectors}})
