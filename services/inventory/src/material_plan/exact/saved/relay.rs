@@ -6,7 +6,7 @@ use crate::{
         handoff::{DEADLINE, Handoff, MAX_PAYLOAD, SOURCE, poll},
         plans,
     },
-    preview::{self, Warehouse},
+    preview,
 };
 use axum::http::StatusCode;
 use erp4us_messaging::{
@@ -157,7 +157,8 @@ pub(super) async fn publish_next(
 }
 
 pub(crate) async fn run() -> io::Result<()> {
-    let scope = Warehouse::load()?;
+    let tenant = preview::uuid_env("INVENTORY_TENANT_ID")?;
+    let organization = preview::uuid_env("INVENTORY_ORGANIZATION_ID")?;
     let db = preview::open().await?;
     let broker = Connection::connect(
         &preview::required("NATS_URL")?,
@@ -187,5 +188,5 @@ pub(crate) async fn run() -> io::Result<()> {
         )
         .await
         .map_err(|_| io::Error::other("Could not initialize Inventory exact plan outbox index"))?;
-    poll(async || publish_next(&db, &jetstream, scope.tenant, scope.organization).await).await
+    poll(async || publish_next(&db, &jetstream, tenant, organization).await).await
 }

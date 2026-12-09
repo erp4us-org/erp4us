@@ -76,7 +76,7 @@ async fn save_quote(store: &Store, scope: Scope, value: &Value) -> SyntheticQuot
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable MongoDB replica set and the Inventory fixture exchange"]
+#[ignore = "requires a disposable MongoDB replica set, scoped broker and Inventory fixture exchange"]
 async fn mongo_claims_and_issues_exact_allocations_once() {
     let uri = std::env::var("PROCUREMENT_LIFECYCLE_TEST_MONGO_URI").unwrap();
     let connect = || async {
@@ -255,6 +255,12 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             )
             .await,
         Err(INVALID),
+    );
+    let mut oversized = original.to_vec();
+    oversized.resize(7 * 1024 + 1, b' ');
+    assert_eq!(
+        store.register(binding, subject, &wire, &oversized).await,
+        Err(INVALID)
     );
     crate::consumer::tests::exercise_exact_broker(&legacy, &store.guard, scope).await;
     let plan_id = Uuid::parse_str(event["payload"]["planId"].as_str().unwrap()).unwrap();

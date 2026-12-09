@@ -251,6 +251,23 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     let wire = stream.get_raw_message(1).await.unwrap();
     assert_eq!(wire.subject.as_str(), subject);
     assert_eq!(wire.payload.as_ref(), pending.envelope.as_bytes());
+    // Re-create the durable state after a process exits between broker ACK
+    // and marking the outbox. The relay retries the original deduplication ID.
+    assert_eq!(
+        plans(&restarted.db)
+            .update_one(
+                doc! {"_id": key(scope, target.order, target.line).unwrap(), "exactHandoff.pending": false},
+                doc! {"$set": {"exactHandoff.pending": true}, "$unset": {"exactHandoff.published_at": ""}},
+            )
+            .await
+            .unwrap()
+            .modified_count,
+        1
+    );
+    assert_eq!(
+        publish_next(&connect().await, &js, scope.tenant, scope.organization).await,
+        Ok(true)
+    );
     assert_eq!(js.replay::<Plan>(&wire).await.unwrap().sequence, 2);
     assert_eq!(
         stream.get_raw_message(2).await.unwrap().payload,
