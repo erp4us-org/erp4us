@@ -15,6 +15,8 @@ const MAX_OWNER_BYTES: usize = 256 * 1024;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const QUOTE_PREVIEW: &str = "/v1/procurement/supplier-quote-draft-preview/policy-versioned";
 const MAX_SAVED_QUOTES: u16 = 20;
+const ARTICLE_SEARCH: &str = "/v1/articles:search";
+const ARTICLE_SEARCH_LIMIT: usize = 10;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +130,35 @@ impl Owners {
 
     pub(super) fn quote_enabled(&self) -> bool {
         self.procurement.is_some()
+    }
+
+    pub(super) async fn search_articles(
+        &self,
+        text: &str,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<(String, Value, bool), StatusCode> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "query": text, "limit": ARTICLE_SEARCH_LIMIT
+        }))
+        .map_err(|_| UNAVAILABLE)?;
+        let request =
+            Request::post(ARTICLE_SEARCH).header(header::CONTENT_TYPE, "application/json");
+        let data = observe(self.master_data, request, body.into(), scope, bearer)
+            .await
+            .map_err(|status| match status {
+                StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::UNPROCESSABLE_ENTITY => status,
+                _ => UNAVAILABLE,
+            })?;
+        let matches = data["matches"].as_array().ok_or(UNAVAILABLE)?;
+        let truncated = data["truncated"].as_bool().ok_or(UNAVAILABLE)?;
+        if matches.len() > ARTICLE_SEARCH_LIMIT {
+            return Err(UNAVAILABLE);
+        }
+        let empty = matches.is_empty() && !truncated;
+        Ok((ARTICLE_SEARCH.to_owned(), data, empty))
     }
 
     pub(super) async fn saved_quotes(

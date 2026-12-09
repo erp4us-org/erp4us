@@ -55,11 +55,18 @@ impl Workspace {
 #[serde(deny_unknown_fields)]
 struct Goal {
     text: String,
+    mode: Option<GoalMode>,
     warehouse_id: Option<String>,
     #[serde(default)]
     allow_model: bool,
     quote_selection: Option<quote::Selection>,
     planned_purchase_line: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GoalMode {
+    ArticleSearchV1,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -182,6 +189,31 @@ async fn evaluate(
         .clone();
     bearer.set_sensitive(true);
     let goal = Goal::extract(request).await?;
+    if let Some(GoalMode::ArticleSearchV1) = goal.mode {
+        if !grants.catalog.contains(&Catalog::Article) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if goal.warehouse_id.is_some()
+            || goal.quote_selection.is_some()
+            || goal.planned_purchase_line.is_some()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let (evidence, data, empty) = workspace
+            .owners
+            .search_articles(&goal.text, grants.scope, &bearer)
+            .await?;
+        let source = Source::Deterministic;
+        return Ok(Json(if empty {
+            ResultBody::NoMatch { source, evidence }
+        } else {
+            ResultBody::Answer {
+                source,
+                evidence,
+                data,
+            }
+        }));
+    }
     let question = goal.text.trim();
     if question.is_empty()
         || goal.text.len() > MAX_QUESTION_BYTES

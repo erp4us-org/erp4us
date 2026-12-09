@@ -10,6 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import time
+from uuid import NAMESPACE_URL, uuid5
 
 import identity_fixture as identity
 from fixture_mongo import fixture_replica_databases
@@ -45,6 +46,91 @@ QUOTE_PROPOSAL = {
 }
 QUOTE_PREVIEW = "/v1/procurement/supplier-quote-draft-preview/policy-versioned"
 SAVED_QUOTES = "Show saved supplier quotes for this planned purchase line"
+ARTICLE_SEARCH = "/v1/articles:search"
+
+
+def seed_article_search(mongo, uri):
+    database = f'const dbm = new Mongo({json.dumps(uri)}).getDB("master_data");\n'
+    base = {"created_by": identity.ACTOR, "schema_version": 1, "revision": 1,
+            "created_at": "2026-01-01T00:00:00Z"}
+    rows = []
+
+    def row(sku, name, tenant=identity.TENANT, organization=identity.ORGANIZATION):
+        rows.append(base | {"_id": str(uuid5(NAMESPACE_URL, f"{tenant}/{organization}/{sku}")),
+                            "sku": sku, "name": name, "tenant_id": tenant,
+                            "organization_id": organization})
+
+    for i in range(1024):
+        row(f"BENCH-{i:04d}", "Actuator 48V" if i < 128 else "Hydraulic fitting")
+    row("ZZ-MOTOR", "Motor 48V")
+    row("ZZ-OAK", "Eiche Massivholz")
+    row("ZZ-TIMBER", "Eiche Holz für Gehäuse")
+    row("ZZ-EDITION", "Schneider Spannplatte")
+    row("AA-EXCLUDED", "Motro 48V", organization=identity.OTHER_ORGANIZATION)
+    row("AA-EXCLUDED", "Motro 48V", tenant=identity.OTHER_TENANT)
+    row("AA-PRIVATE", "Geheimkatalog", organization=identity.OTHER_ORGANIZATION)
+    # Insert legacy owner records before Master Data starts; no search keys exist yet.
+    mongo(database + f"dbm.articles.insertMany({json.dumps(rows)});")
+
+
+def verify_article_search_owner(port):
+    def search(query, status=200, **options):
+        limit = options.pop("limit", 10)
+        return call(port, (status,), ARTICLE_SEARCH,
+                    body={"query": query, "limit": limit}, problem=status >= 400, **options)[1]
+
+    def skus(result):
+        return [row["sku"] for row in result["matches"]]
+
+    assert skus(search("Motro 48V")) == ["ZZ-MOTOR"]
+    assert skus(search("Holz Eiche")) == ["ZZ-TIMBER"]
+    assert skus(search("Gehäuse Holz")) == ["ZZ-TIMBER"]
+    assert skus(search("Schnider")) == ["ZZ-EDITION"]
+    assert skus(search("zz-mot")) == ["ZZ-MOTOR"]
+    assert skus(search("actuator 48v", limit=1)) == ["BENCH-0000"]
+    assert search("48V", limit=20)["truncated"]
+    assert len(search("48V", limit=20)["matches"]) == 20
+    assert search("Geheimkatalog") == {"matches": [], "truncated": False}
+    for scope in ({"tenant": identity.OTHER_TENANT}, {"organization": identity.OTHER_ORGANIZATION}):
+        search("Motro 48V", 403, subject="synthetic-reader", **scope)
+        assert skus(search("Motro 48V", **scope)) == ["AA-EXCLUDED"]
+    search("Motro 48V", 401, subject=None)
+    search("Motro 48V", 403, subject="synthetic-editor")
+    search("Motro 48V", 422, limit=21)
+    search("   ", 422)
+    search("!--", 422)
+
+    _, article = call(port, (201,), "/v1/articles:register",
+                      body={"sku": "ZZ-EXACT", "name": "Motro 48V"})
+    assert skus(search("Motro 48V")) == ["ZZ-EXACT", "ZZ-MOTOR"]
+    assert skus(search("MOTRO  48V")) == ["ZZ-EXACT", "ZZ-MOTOR"]
+    call(port, (200,), f"/v1/articles/{article['id']}/rename",
+         body={"expectedRevision": 1, "name": "Ventilation module"})
+    call(port, (409,), f"/v1/articles/{article['id']}/rename",
+         body={"expectedRevision": 1, "name": "Motro 48V"}, problem=True)
+    assert skus(search("Motro 48V")) == ["ZZ-MOTOR"]
+    assert skus(search("ventil")) == ["ZZ-EXACT"]
+    assert skus(search("zz-exa")) == ["ZZ-EXACT"]
+
+
+def verify_article_search_registry(port):
+    def search(text, status=200, **options):
+        return call(port, (status,), GOAL, body={
+            "text": text, "mode": "article_search_v1", "allow_model": True,
+        }, **options)[1]
+
+    result = search("Motro 48V", subject="synthetic-reader")
+    assert result["kind"] == "answer" and result["source"] == "deterministic"
+    assert result["evidence"] == ARTICLE_SEARCH
+    assert [row["sku"] for row in result["data"]["matches"]] == ["ZZ-MOTOR"]
+    assert search("Geheimkatalog", subject="synthetic-reader") == {
+        "kind": "no_match", "source": "deterministic", "evidence": ARTICLE_SEARCH,
+    }
+    search("Motro 48V", 403, subject="synthetic-editor")
+    search("Motro 48V", 403, subject="synthetic-reader", tenant=identity.OTHER_TENANT)
+    search("Motro 48V", 403, subject="synthetic-reader", organization=identity.OTHER_ORGANIZATION)
+    search("Motro 48V", 401, subject=None)
+    search(" ", 422)
 
 
 @contextmanager
@@ -518,7 +604,8 @@ def exercise(uris, mongo, internal, directory):
     writer = policy["principals"]["synthetic-writer"]
     writer["platform_permissions"] = ["platform.health.read"]
     for grant in writer["grants"]:
-        grant["permissions"] += ["master-data.article.read", "inventory.stock-threshold.read"]
+        grant["permissions"] += ["master-data.article.read", "master-data.article.rename",
+                                 "inventory.stock-threshold.read"]
     policy["principals"]["synthetic-reader"]["grants"] = [
         identity.grant(identity.TENANT, identity.ORGANIZATION, "read")
     ]
@@ -541,7 +628,9 @@ def exercise(uris, mongo, internal, directory):
         return mongo(db + 'print(EJSON.stringify(dbi.balances.find().sort({_id:1}).toArray()))')
     before = snapshot()
 
+    seed_article_search(mongo, internal["master_data"])
     with master_data(env, uris["master_data"]) as article_port, inventory_http(inventory, env) as stock_port:
+        verify_article_search_owner(article_port)
         assert call(article_port, (201,), "/v1/articles:register",
                     body={"sku": "NM-1000", "name": "Synthetic Article"})[0] == 201
         article = call(article_port, (200,), ARTICLE)[1]
@@ -567,6 +656,8 @@ def exercise(uris, mongo, internal, directory):
             }
             file.write_text(json.dumps(config))
             with registry(workspace_env) as (port, _):
+                verify_article_search_registry(port)
+                assert not seen, "literal Article search invoked the model"
                 verify(port, article, by_name, stock_path, seen)
                 clarify(port, ENGLISH, "model_budget")
             config["model"]["routes"]["fast"] = "missing"

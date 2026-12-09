@@ -134,7 +134,8 @@ def registry(env, *, forbidden_log_text=()):
 
 
 def call(port, status, path=URL, *, body=None, subject="synthetic-writer",
-         tenant=identity.TENANT, organization=identity.ORGANIZATION, claims=None, method=None):
+         tenant=identity.TENANT, organization=identity.ORGANIZATION, claims=None, method=None,
+         problem=False):
     headers = {"x-erp4us-tenant": tenant, "x-erp4us-organization": organization}
     if subject:
         headers["Authorization"] = "Bearer " + identity.token(subject=subject, **(claims or {}))
@@ -149,7 +150,11 @@ def call(port, status, path=URL, *, body=None, subject="synthetic-writer",
         assert response.status in status, (path, response.status, status)
         assert response.getheader("Cache-Control") == "no-store"
         if response.status >= 400:
-            assert data == b"", "Error returned request or implementation details"
+            if problem:
+                assert response.getheader("Content-Type") == "application/problem+json"
+                assert json.loads(data)["status"] == response.status
+            else:
+                assert data == b"", "Error returned request or implementation details"
         if response.status == 401:
             assert response.getheader("WWW-Authenticate") == "Bearer"
         return response.status, json.loads(data) if data else None
