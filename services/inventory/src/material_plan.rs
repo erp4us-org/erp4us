@@ -137,7 +137,11 @@ fn plan_path(record: &Document) -> Result<PlanPath, PathError> {
 
 pub(crate) fn require_legacy(record: &Document) -> Result<(), PathError> {
     match plan_path(record)? {
-        PlanPath::Legacy if !record.contains_key("exactPlan") => Ok(()),
+        PlanPath::Legacy
+            if !record.contains_key("exactPlan") && !record.contains_key("exactSavedPlan") =>
+        {
+            Ok(())
+        }
         PlanPath::Legacy => Err(PathError::Invalid),
         PlanPath::Exact => Err(PathError::OtherMajor),
     }
@@ -223,6 +227,7 @@ fn plans(db: &Database) -> Collection<Document> {
 pub(super) enum PlanView {
     Legacy(Plan),
     Exact(exact::Plan),
+    ExactSaved(exact::saved::View),
 }
 
 pub(super) async fn get(
@@ -263,6 +268,9 @@ fn project(
     }
     match path {
         PlanPath::Legacy => Ok(PlanView::Legacy(legacy_record::<Record>(record)?.plan)),
+        PlanPath::Exact if record.contains_key("exactSavedPlan") => {
+            exact::saved::read(&record, order, line).map(PlanView::ExactSaved)
+        }
         PlanPath::Exact => exact::read(record, order, line).map(PlanView::Exact),
     }
 }
