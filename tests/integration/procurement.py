@@ -1,15 +1,19 @@
 """Run the shortage and buyer-query fixtures as separate Procurement processes."""
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fixture_mongo import fixture_replica_databases, fixture_replica_set
 from fixture_stock_broker import restartable_exact_plan_broker
+from identity_fixture import ISSUER, create_issuer, token
 
 
 shortage = json.loads(Path('contracts/fixtures/stock-shortage-v1.json').read_text())
@@ -97,28 +101,128 @@ for owner, _, test in stages:
 databases = {owner: f'{owner}_exact_handoff_test' for owner, _, _ in stages}
 example = json.loads(Path('contracts/proposals/examples/exact-planned-purchasing.json').read_text())
 exact_tenant = example['netted']['envelope']['tenantId']
+empty_org = str(uuid4())
+caller_only_org = str(uuid4())
+
+
+def peer_fixture(directory, tenant, organization):
+    key = directory / 'peer-test.key'
+    (directory / 'issuer-jwks.json').write_text(json.dumps(create_issuer(key)))
+    read = 'inventory.material-plan.read'
+    peer_read = 'inventory.material-plan.buy-allocation.peer-read'
+    principals = {
+        subject: {
+            'actor_id': str(UUID(int=actor)),
+            'grants': [{'tenant_id': tenant, 'organization_id': organization,
+                        'permissions': permissions}],
+        }
+        for subject, actor, permissions in (
+            ('caller', 11, [read]), ('procurement', 501, [peer_read]),
+            ('wrong-peer', 502, [peer_read]), ('no-read', 503, []),
+        )
+    }
+    for subject, permission in (('caller', read), ('procurement', peer_read)):
+        principals[subject]['grants'].append({
+            'tenant_id': tenant, 'organization_id': empty_org, 'permissions': [permission],
+        })
+    principals['caller']['grants'].append({
+        'tenant_id': tenant, 'organization_id': caller_only_org, 'permissions': [read],
+    })
+    audience = 'inventory-allocation-peer-test'
+    (directory / 'identity-policy.json').write_text(json.dumps({
+        'issuer': ISSUER, 'audience': audience, 'principals': principals,
+    }))
+    return {subject: f'Bearer {token(subject=subject, key=key, aud=audience)}'
+            for subject in principals}
+
+
+def check_owner_get(exchange, access, tenant, organization):
+    event = json.loads(exchange['body'])['payload']
+    order, line = event['orderId'], event['lineId']
+    buy = exchange['buys'][0]
+    headers = {'Authorization': access['caller'],
+               'x-erp4us-test-procurement': access['procurement'],
+               'x-erp4us-tenant': tenant, 'x-erp4us-organization': organization}
+
+    def get(status, order=order, line=line, allocation=buy, **changes):
+        connection = HTTPConnection('127.0.0.1', exchange['port'], timeout=5)
+        try:
+            path = f'/v2/inventory/reservations/{order}/{line}/material-plan/allocations/{allocation}'
+            connection.request('GET', path, headers={k: v for k, v in
+                               (headers | changes).items() if v is not None})
+            reply = connection.getresponse()
+            assert reply.status == status, (status, reply.status)
+            assert reply.getheader('Cache-Control') == 'no-store'
+            body = reply.read(7 * 1024 + 1)
+            if status == 200:
+                assert reply.getheader('Content-Type') == 'application/json'
+                assert len(body) <= 7 * 1024
+            else:
+                assert body == b''
+            return body
+        finally:
+            connection.close()
+
+    first = get(200)
+    evidence = json.loads(first)
+    assert evidence['allocation']['plan_id'] == exchange['plan']
+    assert evidence['allocation']['allocation_id'] == buy
+    assert first == get(200)
+    get(401, Authorization=None)
+    get(403, Authorization=access['no-read'])
+    get(403, **{'x-erp4us-test-procurement': None})
+    get(403, **{'x-erp4us-test-procurement': 'Bearer invalid'})
+    get(403, **{'x-erp4us-test-procurement': access['wrong-peer']})
+    get(403, **{'x-erp4us-tenant': str(uuid4())})
+    get(403, **{'x-erp4us-organization': str(uuid4())})
+    get(403, **{'x-erp4us-organization': caller_only_org})
+    get(404, **{'x-erp4us-organization': empty_org})
+    get(404, allocation=str(uuid4()))
+    get(404, allocation=exchange['make'])
+    get(404, *exchange['legacy'])
+    get(503, *exchange['corrupt'])
+
+
 with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
         restartable_exact_plan_broker(exact_tenant) as (broker, restart_broker), \
         fixture_replica_databases(databases) as (uris, _, _):
-    for owner, uri_name, test in stages:
-        # Each owner gets its own database and broker roles. The provisioner
-        # can inspect delivery metadata but cannot publish business facts.
-        roles = ['provisioner']
-        if owner == 'inventory':
-            roles.append('inventory_exact_plan_relay')
-        else:
-            broker['port'] = restart_broker()
-            roles.append('procurement_exact_inventory')
+    exchange_file = Path(exchange, 'handoff.json')
+    exact_org = example['netted']['envelope']['organizationId']
+    access = peer_fixture(Path(exchange), exact_tenant, exact_org)
+
+    def stage(spec, role):
+        owner, uri_name, test = spec
         env = dict(os.environ)
         for _, name, _ in stages:
             env.pop(name, None)
         env[uri_name] = urlsplit(uris[owner])._replace(path=f'/{databases[owner]}').geturl()
-        env['ERP4US_EXACT_HANDOFF_FILE'] = str(Path(exchange, 'handoff.json'))
+        env['ERP4US_EXACT_HANDOFF_FILE'] = str(exchange_file)
         env['ERP4US_EXACT_BROKER_TEST_ACCESS'] = json.dumps({
             'port': broker['port'],
-            'passwords': {role: broker['passwords'][role] for role in roles},
+            'passwords': {name: broker['passwords'][name] for name in ('provisioner', role)},
         })
-        subprocess.run(
-            ['cargo', 'test', '--locked', '-p', owner, '--', '--ignored', '--exact', test],
-            env=env, check=True, timeout=120,
-        )
+        return ['cargo', 'test', '--locked', '-p', owner, '--', '--ignored', '--exact', test], env
+
+    inventory, inventory_env = stage(stages[0], 'inventory_exact_plan_relay')
+    with subprocess.Popen(inventory, env=inventory_env, stdin=subprocess.PIPE,
+                          start_new_session=True) as owner:
+        try:
+            deadline = monotonic() + 120
+            while not exchange_file.exists():
+                if owner.poll() is not None or monotonic() >= deadline:
+                    raise RuntimeError('Inventory did not stage the exact peer proof')
+                sleep(0.1)
+            check_owner_get(json.loads(exchange_file.read_text()), access, exact_tenant, exact_org)
+            broker['port'] = restart_broker()
+            command, env = stage(stages[1], 'procurement_exact_inventory')
+            env['ERP4US_EXACT_TEST_CALLER'] = access['caller']
+            env['ERP4US_EXACT_TEST_PEER'] = access['procurement']
+            subprocess.run(command, env=env, check=True, timeout=120)
+        finally:
+            owner.stdin.close()
+            try:
+                if owner.wait(timeout=10) != 0:
+                    raise RuntimeError('Inventory exact peer proof failed')
+            except subprocess.TimeoutExpired:
+                os.killpg(owner.pid, signal.SIGKILL)
+                raise

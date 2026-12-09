@@ -155,3 +155,31 @@ evidence is `503`. The bounded response is immutable and `no-store`.
 Procurement must validate the exact response and bind it to its admitted
 scoped demand before claiming an allocation. No fallback to a legacy read is
 permitted.
+
+### Authorized buy allocation reader rehearsal (#419)
+
+The test-only Inventory GET on the proposed route reads the saved plan by
+verified tenant, organization and Sales order/line. It returns one buy
+allocation with its plan, demand, supplier, item and frozen conversion evidence
+in the existing `schema_version: 1` rehearsal wrapper. The JSON body is at most
+7 KiB and responses are `no-store`. The read uses a bounded majority lookup and
+has no allocation or stock side effects. An identical authorized read can be
+retried; it does not regenerate or change evidence. The Procurement loopback
+client validates the scope, selected plan/allocation, exact quantities and
+conversion, then checks the Sales line and frozen demand pins against its
+already admitted event before persisting evidence for the internal claim.
+
+The rehearsal verifies two independently signed bearer credentials for the
+same scope with the pinned SDK: the caller's Inventory plan-read grant and a
+test-only peer grant restricted to the configured Procurement actor. The
+fixture header is private to the disposable test. The pinned
+[SDK identity verifier](https://github.com/erp4us-org/erp4us-sdk/blob/b726c8774d8e596ab289e45ea41fd1f0a001bdbb/crates/erp4us-identity/src/lib.rs)
+supports scoped single-bearer authorization. Runtime adoption depends on a
+reviewed service principal and delegated-caller binding under
+[#39](https://github.com/erp4us-org/erp4us/issues/39): how Inventory verifies
+Procurement's identity and intended audience/operation together with the
+original actor and tenant/organization, over an authenticated owner channel.
+Platform provisioning and a joined verification of that binding belong with the
+[reference integration](https://github.com/erp4us-org/erp4us-platform/issues/144).
+There is no production HTTP registration, published peer grant, SDK pin change,
+or new exact user-facing write.

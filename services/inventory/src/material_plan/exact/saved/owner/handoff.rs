@@ -1,6 +1,6 @@
 use super::{
     super::relay::{checked_handoff, project},
-    Line, allocation_evidence,
+    Allocation, Leaf, Line,
 };
 use crate::{
     material_plan::{
@@ -15,6 +15,7 @@ use crate::{
     query::{Inventory, authorize},
 };
 use axum::http::{HeaderMap, StatusCode};
+use erp4us_identity::Scope;
 use mongodb::{
     bson::{self, doc},
     options::{ReadConcern, WriteConcern},
@@ -125,16 +126,12 @@ struct Conversion {
     rule_revision: Option<i32>,
 }
 
-pub(super) async fn buy_evidence(
-    state: &Inventory,
-    headers: &HeaderMap,
-    line: Line,
+pub(super) fn buy_evidence(
+    scope: Scope,
     plan_id: Uuid,
-    allocation_id: Uuid,
+    allocation: Allocation,
+    leaf: Leaf,
 ) -> Result<Vec<u8>, StatusCode> {
-    let scope = authorize(&state.auth, headers, crate::material_plan::READ)?;
-    let (allocation, leaf) =
-        allocation_evidence(state, headers, line, plan_id, allocation_id).await?;
     let Sourcing::Buy {
         supplier_id,
         purchase,
@@ -171,7 +168,7 @@ pub(super) async fn buy_evidence(
         organization_id: scope.organization,
         allocation: BuyAllocation {
             plan_id,
-            allocation_id,
+            allocation_id: allocation.allocation_id,
             demand_id: allocation.intent.demand_id,
             supplier_id,
             sku: leaf.sku,

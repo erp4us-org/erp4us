@@ -22,6 +22,7 @@ use mongodb::{
 use uuid::Uuid;
 
 mod handoff;
+mod peer;
 mod tests;
 
 fn duplicate(error: &Error) -> bool {
@@ -101,6 +102,10 @@ async fn allocation_evidence(
     if saved.plan_id != plan_id {
         return Err(StatusCode::NOT_FOUND);
     }
+    select_allocation(saved, allocation_id)
+}
+
+fn select_allocation(saved: View, allocation_id: Uuid) -> Result<(Allocation, Leaf), StatusCode> {
     let allocation = saved
         .allocations
         .into_iter()
