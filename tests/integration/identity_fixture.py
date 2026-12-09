@@ -34,8 +34,6 @@ UNIT_ROLES_WRITE = "master-data.article-unit-roles.write"
 QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
                      PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
-COMPANY_CATALOG = (Path(__file__).resolve().parents[2] /
-                   "services/master-data/src/novamotion-companies-v2.json")
 
 
 def company_reader(company):
@@ -43,7 +41,9 @@ def company_reader(company):
 
 
 def company_catalog():
-    return json.loads(COMPANY_CATALOG.read_text())
+    # The standalone Registry driver imports this module without a source tree.
+    catalog = Path(__file__).resolve().parents[2] / "services/master-data/src/novamotion-companies-v2.json"
+    return json.loads(catalog.read_text(encoding="utf-8"))
 
 
 def b64(data):
