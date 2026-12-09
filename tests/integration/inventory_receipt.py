@@ -31,6 +31,8 @@ def main():
         'material_plan::exact::saved::owner::tests::mongo_legacy_stock_writes_refuse_an_unsupported_balance_version',
         'stock_admission::tests::mongo_missing_balance_admission_serializes_with_legacy_zero_allocation',
         'stock_admission::tests::mongo_refuses_pre_guard_stock_evidence',
+        'material_plan::exact::saved::receiving::tests::mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay',
+        'material_plan::exact::saved::receiving::tests::mongo_exact_confirmation_competes_with_legacy_zero_allocation',
         acl,
     )
     cargo = ['cargo', 'test', '--locked', '-p', 'inventory']

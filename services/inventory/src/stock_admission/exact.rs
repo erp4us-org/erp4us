@@ -14,7 +14,7 @@ pub(crate) async fn lock(
     stock: &CatalogStock<'_>,
     unit: &str,
     session: &mut ClientSession,
-) -> Result<()> {
+) -> Result<bool> {
     let representation = format!("exact-v2:{unit}");
     touch(&guards(db), &stock.key(), &representation, session).await
 }
@@ -44,7 +44,8 @@ pub(crate) async fn prove_empty(
 
     // Historical netting records commitments inside a plan even when the
     // leaf has no balance or separate hold. Conservatively exclude any
-    // legacy or unclassified plan in this warehouse (or of unknown warehouse).
+    // plan in this warehouse. A plan without a legacy warehouse pin cannot
+    // establish absence either; this proof does not interpret it as empty.
     reject_existing(
         db,
         "material_plans",
@@ -53,8 +54,7 @@ pub(crate) async fn prove_empty(
             "_id.organizationId": stock.organization.to_string(),
             "$or": [
                 {"plan.warehouse_id": stock.warehouse.to_string()},
-                {"plan.warehouse_id": {"$not": {"$type": "string"}},
-                 "planningPath": {"$ne": "exact-v2"}},
+                {"plan.warehouse_id": {"$not": {"$type": "string"}}},
             ],
         },
         session,

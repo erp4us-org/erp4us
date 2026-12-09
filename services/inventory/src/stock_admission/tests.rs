@@ -38,22 +38,45 @@ async fn mongo_refuses_pre_guard_stock_evidence() {
     };
     let sku = "PRE-GUARD";
     let stock = warehouse.stock_key(sku, None);
+    let mut unknown_unit = stock.clone();
+    unknown_unit.insert("unit", "KG");
     let id = line(warehouse);
     for (name, row) in [
         ("balances", doc! {"_id": &stock, "available": 0}),
-        ("reservations", doc! {"_id": &id, "stock": &stock, "reserved": 0}),
-        ("material_plans", doc! {"_id": &id, "plan": {
-            "warehouse_id": warehouse.id.to_string(),
-            "materials": [{"sku": sku, "revision": null, "reserved": "0", "uncovered": "5"}],
-        }}),
-        ("purchase_receipt_lines", doc! {"_id": &id, "stockKey": &stock}),
-        ("purchase_receipts", doc! {"_id": &id, "destination": &stock, "state": "prepared"}),
-        ("stock_movements", doc! {"_id": {"stock": &stock, "kind": "purchase-receipt"}}),
+        ("balances", doc! {"_id": unknown_unit, "schemaVersion": 99}),
+        (
+            "reservations",
+            doc! {"_id": &id, "stock": &stock, "reserved": 0},
+        ),
+        (
+            "material_plans",
+            doc! {"_id": &id, "plan": {
+                "warehouse_id": warehouse.id.to_string(),
+                "materials": [{"sku": sku, "revision": null, "reserved": "0", "uncovered": "5"}],
+            }},
+        ),
+        ("material_plans", doc! {"_id": &id, "schemaVersion": 99}),
+        (
+            "purchase_receipt_lines",
+            doc! {"_id": &id, "stockKey": &stock},
+        ),
+        (
+            "purchase_receipts",
+            doc! {"_id": &id, "destination": &stock, "state": "prepared"},
+        ),
+        (
+            "stock_movements",
+            doc! {"_id": {"stock": &stock, "kind": "purchase-receipt"}},
+        ),
     ] {
         let rows = db.collection::<Document>(name);
         rows.insert_one(&row).await.unwrap();
         let error = exact(&db, warehouse, sku).await.unwrap_err();
-        assert_eq!(error.get_custom::<Denied>(), Some(&Denied::HistoricalStock), "{name}");
+        assert_eq!(
+            error.get_custom::<Denied>(),
+            Some(&Denied::HistoricalStock),
+            "{name}"
+        );
         assert!(
             guards(&db)
                 .find_one(doc! {"_id": canonical_id(&stock).unwrap()})

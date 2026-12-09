@@ -31,7 +31,7 @@ pub(crate) async fn legacy(
     session: &mut ClientSession,
 ) -> Result<()> {
     let key = canonical_id(balance_id).ok_or_else(|| Error::custom(Denied::InvalidIdentity))?;
-    touch(guards, &key, LEGACY, session).await
+    touch(guards, &key, LEGACY, session).await.map(|_| ())
 }
 
 async fn touch(
@@ -39,7 +39,7 @@ async fn touch(
     key: &Document,
     representation: &str,
     session: &mut ClientSession,
-) -> Result<()> {
+) -> Result<bool> {
     let guard = guards
         .find_one_and_update(
             doc! {"_id": key},
@@ -50,7 +50,7 @@ async fn touch(
             },
         )
         .upsert(true)
-        .return_document(ReturnDocument::After)
+        .return_document(ReturnDocument::Before)
         .session(session)
         .await
         .map_err(|error| {
@@ -65,14 +65,11 @@ async fn touch(
                 error
             }
         })?;
-    if guard
-        .as_ref()
-        .and_then(|row| row.get_str("representation").ok())
-        != Some(representation)
-    {
-        return Err(Error::custom(Denied::IncompatibleRepresentation));
+    match guard {
+        None => Ok(true),
+        Some(row) if row.get_str("representation") == Ok(representation) => Ok(false),
+        Some(_) => Err(Error::custom(Denied::IncompatibleRepresentation)),
     }
-    Ok(())
 }
 
 pub(crate) fn concurrent_first_write(error: &Error) -> bool {
