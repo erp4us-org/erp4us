@@ -159,10 +159,7 @@ impl Store {
         match stored {
             Some(record)
                 if record.get_str("planningPath") == Ok(EXACT_PATH)
-                    && record.get_i32("schemaVersion") == Ok(2) =>
-            {
-                ()
-            }
+                    && record.get_i32("schemaVersion") == Ok(2) => {}
             Some(_) => return Err(WriteError::Rule(CONFLICT)),
             None => {
                 plans

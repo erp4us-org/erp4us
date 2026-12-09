@@ -23,7 +23,7 @@ pub(crate) mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct InvalidEvidence;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Order {
     #[serde(with = "canonical_id")]
@@ -52,7 +52,7 @@ fn lines<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<Line>, D::Error> {
         .map(|lines| lines.into_iter().map(|JsonObject(line)| line).collect())
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Rounding {
     revision: i32,
@@ -68,7 +68,7 @@ struct PostedMoney {
     currency: Currency,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
     #[serde(with = "canonical_id")]
@@ -177,7 +177,7 @@ struct Tier {
     valid_until: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Ratio {
     numerator: String,
