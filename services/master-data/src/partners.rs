@@ -20,13 +20,13 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Role {
+pub(crate) enum Role {
     Customer,
     Supplier,
 }
 
 impl Role {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Customer => "customer",
             Self::Supplier => "supplier",
@@ -37,31 +37,31 @@ impl Role {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegisterPartner {
-    code: String,
-    name: String,
-    roles: Vec<Role>,
+    pub(crate) code: String,
+    pub(crate) name: String,
+    pub(crate) roles: Vec<Role>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    profile: Option<Profile>,
+    pub(crate) profile: Option<Profile>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
-    contact: String,
-    address: Address,
-    delivery_address: Address,
-    payment_days: u16,
-    currency: String,
-    language: String,
+pub(crate) struct Profile {
+    pub(crate) contact: String,
+    pub(crate) address: Address,
+    pub(crate) delivery_address: Address,
+    pub(crate) payment_days: u16,
+    pub(crate) currency: String,
+    pub(crate) language: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Address {
-    street: String,
-    postal_code: String,
-    city: String,
-    country: String,
+pub(crate) struct Address {
+    pub(crate) street: String,
+    pub(crate) postal_code: String,
+    pub(crate) city: String,
+    pub(crate) country: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -235,45 +235,36 @@ pub(crate) async fn seed_preview(scope: Scope, store: &Store) -> std::io::Result
 pub(crate) async fn seed_company(
     store: &Store,
     scope: Scope,
-    prefix: &str,
-    customer: (Uuid, &str),
-    supplier: (Uuid, &str),
+    id: Uuid,
+    command: RegisterPartner,
 ) -> std::io::Result<()> {
     use std::io::Error;
+    let partner = Partner {
+        id,
+        ..Partner::new(scope, command).map_err(Error::other)?
+    };
     let target = collection(store.database());
-    for ((id, name), role) in [(customer, Role::Customer), (supplier, Role::Supplier)] {
-        let code = format!("{prefix}-{}", role.as_str().to_ascii_uppercase());
-        let command = RegisterPartner {
-            code: code.clone(),
-            name: name.into(),
-            roles: vec![role],
-            profile: None,
-        };
-        let partner = Partner {
-            id,
-            ..Partner::new(scope, command).map_err(Error::other)?
-        };
-        match target
-            .insert_one(&partner)
-            .await
-            .map_err(Store::classify_insert)
-        {
-            Ok(_) => {}
-            Err(crate::store::InsertError::Conflict) => {
-                let existing = target
-                    .find_one(Store::scoped_id(scope, id))
-                    .await
-                    .map_err(|_| Error::other("Cannot verify NovaMotion partner replay"))?;
-                if !existing.is_some_and(|existing| existing.details.code == code) {
-                    return Err(Error::other("NovaMotion partner seed identity conflict"));
-                }
-            }
-            Err(crate::store::InsertError::Database(_)) => {
-                return Err(Error::other("Cannot persist NovaMotion partner seed"));
+    match target
+        .insert_one(&partner)
+        .await
+        .map_err(Store::classify_insert)
+    {
+        Ok(_) => Ok(()),
+        Err(crate::store::InsertError::Conflict) => {
+            let existing = target
+                .find_one(Store::scoped_id(scope, id))
+                .await
+                .map_err(|_| Error::other("Cannot verify NovaMotion partner replay"))?;
+            if existing.is_some_and(|existing| existing.details.code == partner.details.code) {
+                Ok(())
+            } else {
+                Err(Error::other("NovaMotion partner seed identity conflict"))
             }
         }
+        Err(crate::store::InsertError::Database(_)) => {
+            Err(Error::other("Cannot persist NovaMotion partner seed"))
+        }
     }
-    Ok(())
 }
 
 #[derive(Deserialize)]

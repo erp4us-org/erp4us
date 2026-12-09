@@ -1,7 +1,7 @@
 # NovaMotion v2 company catalogs
 
-The Master Data owner provides an opt-in synthetic profile for catalog readers
-and partner stewards. It seeds six separate company organizations in the
+The Master Data owner provides an opt-in synthetic profile for catalog readers,
+partner stewards, and buyers. It seeds six separate company organizations in the
 existing NovaMotion tenant. The [v1 order scenario](novamotion-order-scenario.md)
 continues to use its original organization and fixtures.
 
@@ -21,14 +21,27 @@ python3 tests/integration/novamotion_companies.py
 The existing seed entry point still selects v1 by default. Choose v2 with
 `ERP4US_NOVAMOTION_PROFILE=v2`; both versions require the existing disposable
 catalog profile guard.
-The default is 120 new Articles. To request 10,000, pass
-`-e ERP4US_NOVAMOTION_ARTICLES=10000` before the service name and run the
-verifier with `--articles 10000`. Supported totals are 6–10,000 new v2
-Articles, excluding any v1 rows. The [fixture](../../services/master-data/src/novamotion-companies-v2.json)
-is the authority for company names, scope IDs, Article families, and partner
-names. It uses descriptive Article names because the owner has no separate
-description field. Each company receives one customer, one supplier, and one
-registered unit. Goods Articles use existing stock/purchase/sales unit roles
+Totals span all six v2 organizations and exclude v1. Pass `-e KEY=value`
+before the seed service name and pass the same total to the verifier:
+
+| Entity | Seed variable | Verifier option | Default | Supported total |
+|---|---|---|---:|---:|
+| Articles | `ERP4US_NOVAMOTION_ARTICLES` | `--articles` | 120 | 6–10,000 |
+| Customers | `ERP4US_NOVAMOTION_CUSTOMERS` | `--customers` | 24 | 6–500 |
+| Suppliers | `ERP4US_NOVAMOTION_SUPPLIERS` | `--suppliers` | 24 | 6–250 |
+
+At 500 customers the first two companies get 84 each and the others 83 each;
+at 250 suppliers the first four get 42 each and the others 41 each. The
+[fixture](../../services/master-data/src/novamotion-companies-v2.json) defines
+the company scopes, markets, Article families and original partner names. Each
+company retains its original customer and supplier IDs, names and codes.
+Additional partners have deterministic names and business codes and use the
+existing partner profile for fictional addresses, local currency, language and
+payment days. The original partners retain their original payloads without a
+profile. No supplier or customer is shared across company scopes.
+
+Article names carry the description because the owner has no separate field.
+Each company receives one registered unit. Goods Articles use existing stock/purchase/sales unit roles
 with `EA` and increment `1`. Services uses the registered `H` unit in its catalog
 scope; there is no non-stock Article unit binding in the owner. Its service
 Articles have no stock-unit roles and need no warehouse or Inventory service.
@@ -48,7 +61,7 @@ Articles have no stock-unit roles and need no warehouse or Inventory service.
 The verifier walks `/v1/articles` and `/v1/partners` using `limit` and
 `next_after` in each authorized scope. It also checks direct reads (including
 the unit and a sample goods Article unit-role revision), prints observed counts
-and hashes the returned catalog data. Each reader is denied access with a
+and hashes the returned catalog data. Each reader is denied partner registration and access with a
 neighbor company's scope (`403`); looking up that company's IDs within the
 reader's own scope returns `404`. The synthetic issuer is for developer tests.
 
@@ -63,6 +76,43 @@ Master Data, verify `--empty`, seed and compare the verifier output. The same
 counts and catalog identities are expected on clean runs; generated outbox
 message IDs are local to each fresh store.
 
+### Supplier catalog references and quote drafts
+
+After seeding Master Data, start Procurement with the optional synthetic
+review-key overlay, then seed the sample via the two owners' HTTP APIs. Use
+local or previously built images for the selected source revision:
+
+```sh
+export COMPOSE_FILE=compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.procurement.yaml:tests/integration/compose.novamotion-v2.yaml
+docker compose up --no-build -d master-data procurement
+python3 tests/integration/novamotion_supplier_quotes.py --seed
+python3 tests/integration/novamotion_supplier_quotes.py
+```
+
+The sample uses one supplier catalog reference and one immutable quote draft per
+selected goods Article: 4 per goods company by default (20 total), or up to
+20 per goods company (100 total) with `--per-company 20` on both commands.
+The requested sample needs at least that many seeded Articles and suppliers
+in each goods company. Quantity and price basis use `EA`; the owner computes the
+exact line amount and stores the supplier and Article unit-role revision
+snapshots. The Services company has no stock-backed quote sample.
+
+The driver imports stable scoped supplier references into Master Data, then
+reads, previews, and saves Procurement drafts by an ID derived from the company
+and quote reference. An interrupted run resumes at the missing draft; a rerun
+checks the existing receipt and leaves it intact. Use `--empty` after wiping
+the disposable project and restarting both owners to verify those same keys are
+absent. The verifier checks the expected keys directly because there is no
+general draft list or bulk save on this path. The sample size is bounded for
+the separate owner operations; a 5,000-quote import and its runtime cost are
+unverified.
+
+Configured-unit drafts freeze a revision of the Article's unit roles; they
+have no in-place quote amendment API. The existing Procurement owner tests
+exercise role revisions and verify that drafts retain the reviewed snapshot.
+Proposal term revisions require a real material plan/proposal and are outside
+this catalog sample.
+
 ### Platform intake
 
 Use the reviewed Backend source revision for both the owner and its seed
@@ -75,7 +125,12 @@ read grants and the matching scope choices, using the existing identity policy
 format. This seed does not provision identities, organization resources,
 cross-tenant grants, or intercompany relationships.
 
-v2 contributes Catalog and Partner data only. It adds no supplier price lists,
-BOMs, inventory, receipts, purchasing, Sales orders, production, shipments,
-financials, or service transactions. Keep the v1 transaction fixture and the
-existing downstream owner proofs for those scenarios where supported.
+Supplier catalog references and single-quantity quote drafts do not establish
+price lists, tiers, lead times, issued purchase documents or a customer–Article
+transaction. The next v2 execution slice needs Sales drafts and confirmation,
+Manufacturing BOM revisions, and Inventory warehouse/stock/allocation through
+their owners for a goods company. Follow the real reference flow under
+[#152](https://github.com/erp4us-org/erp4us/issues/152) and
+[#16](https://github.com/erp4us-org/erp4us/issues/16), with the planned purchasing
+work under [#381](https://github.com/erp4us-org/erp4us/issues/381). The existing
+v1 transaction fixture remains available.
