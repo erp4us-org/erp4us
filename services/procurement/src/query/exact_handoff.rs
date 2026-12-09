@@ -35,7 +35,6 @@ const CONFLICT: StatusCode = StatusCode::CONFLICT;
 type WriteError = TransactionError<StatusCode>;
 
 #[cfg(test)]
-#[path = "exact_handoff/peer.rs"]
 pub(super) mod peer;
 
 pub(crate) fn subject(scope: Scope) -> Result<String, Error> {

@@ -157,32 +157,29 @@ mod tests {
         let wrong_scope = Bytes::from(serde_json::to_vec(&wrong_scope).unwrap());
         let caller = HeaderValue::from_static("Bearer synthetic-caller");
         let peer = HeaderValue::from_static("Bearer synthetic-peer");
+        let json = |body, expected| {
+            (
+                StatusCode::OK,
+                "application/json",
+                "no-store",
+                body,
+                expected,
+            )
+        };
+        let error = |status, expected| {
+            (
+                status,
+                "application/json",
+                "no-store",
+                Bytes::new(),
+                Some(expected),
+            )
+        };
         for (status, mime, cache, body, expected) in [
-            (
-                StatusCode::OK,
-                "application/json",
-                "no-store",
-                good.clone(),
-                None,
-            ),
-            (
-                StatusCode::OK,
-                "application/json",
-                "no-store",
-                wrong_scope,
-                Some(UNAVAILABLE),
-            ),
-            (
-                StatusCode::OK,
-                "application/json",
-                "no-store",
-                Bytes::from_static(b"{}"),
-                Some(UNAVAILABLE),
-            ),
-            (
-                StatusCode::OK,
-                "application/json",
-                "no-store",
+            json(good.clone(), None),
+            json(wrong_scope, Some(UNAVAILABLE)),
+            json(Bytes::from_static(b"{}"), Some(UNAVAILABLE)),
+            json(
                 Bytes::from(vec![b' '; MAX_REPLY_BYTES + 1]),
                 Some(UNAVAILABLE),
             ),
@@ -200,34 +197,10 @@ mod tests {
                 good,
                 Some(UNAVAILABLE),
             ),
-            (
-                StatusCode::TEMPORARY_REDIRECT,
-                "application/json",
-                "no-store",
-                Bytes::new(),
-                Some(UNAVAILABLE),
-            ),
-            (
-                StatusCode::FORBIDDEN,
-                "application/json",
-                "no-store",
-                Bytes::new(),
-                Some(StatusCode::FORBIDDEN),
-            ),
-            (
-                StatusCode::NOT_FOUND,
-                "application/json",
-                "no-store",
-                Bytes::new(),
-                Some(StatusCode::NOT_FOUND),
-            ),
-            (
-                UNAVAILABLE,
-                "application/json",
-                "no-store",
-                Bytes::new(),
-                Some(UNAVAILABLE),
-            ),
+            error(StatusCode::TEMPORARY_REDIRECT, UNAVAILABLE),
+            error(StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+            error(StatusCode::NOT_FOUND, StatusCode::NOT_FOUND),
+            error(UNAVAILABLE, UNAVAILABLE),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let client = InventoryPeer::new(listener.local_addr().unwrap().port(), peer.clone());

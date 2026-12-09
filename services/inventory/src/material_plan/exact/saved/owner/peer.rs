@@ -3,7 +3,7 @@
 
 use super::{handoff::buy_evidence, select_allocation};
 use crate::{
-    material_plan::{PlanPath, READ, UNAVAILABLE, exact::saved, key, plan_path, plans},
+    material_plan::{PlanPath, PlanView, READ, UNAVAILABLE, key, plans, project},
     query::{Inventory, authorize},
 };
 use axum::{
@@ -106,13 +106,9 @@ async fn lookup(
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    if plan_path(&row)? != PlanPath::Exact {
+    let PlanView::ExactSaved(view) = project(row, order, line, PlanPath::Exact)? else {
         return Err(StatusCode::NOT_FOUND);
-    }
-    if !row.contains_key("exactSavedPlan") && row.contains_key("exactPlan") {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let view = saved::read(&row, order, line)?;
+    };
     let plan = view.plan_id;
     let (allocation, leaf) = select_allocation(view, allocation_id)?;
     let body = buy_evidence(scope, plan, allocation, leaf)?;
