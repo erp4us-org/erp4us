@@ -308,22 +308,35 @@ change Alpha.2 or the administrative lifecycle.
 
 ## Amendment proposal — exact planned purchasing and fixed receipts
 
-**Decision requested in [#381](https://github.com/erp4us-org/erp4us/issues/381):**
-approve one exact contract path per saved plan, with separately versioned
-owner readers before writers, and **no v1 projection of exact-path
-records**. Keep the existing v1-compatible #380 flow for eligible legacy
-plans. The [#345 §8 decision][#345] authorizes using exact `Quantity` in the
-next majors; the specific boundary and rollout below are proposed.
+The [maintainer direction in #381](https://github.com/erp4us-org/erp4us/issues/381#issuecomment-7541432319)
+is one immutable contract path per admitted plan, additive readers before
+writers and **no v1 projection of exact-path records**. Keep the
+v1-compatible #380 flow for eligible legacy plans. [#345 §8][#345]
+authorizes exact `Quantity` in the next majors.
+
+**Review decision:** accept the owner draft for implementation planning:
+Inventory budgets immutable supply allocations against each net shortage;
+Procurement binds each buy allocation to one draft and issued line, with
+document-scoped approval of exact terms and manually selected volume tiers.
+Start with fixed-unit buy allocations without cancellation/reassignment.
+This amendment does not activate a runtime major.
 
 The [draft owner contracts and migration](../../contracts/proposals/exact-planned-purchasing.md)
 map the current call sites and specify exact plan and receipt facts (NATS
 payload v2), Procurement planned purchase/receipt-source HTTP v3, and
 Inventory fixed receipt HTTP v2. These are review fixtures.
 
-A buyer needs to approve and explicitly issue the reviewed purchase terms,
-and a separate receiver needs to post the agreed quantity against the
-waiting material plan. Freeze the reviewed terms revision, price basis,
-rounding and fixed conversion before issuance. Inventory receives in the
+A buyer needs to cover a net shortage without buying it twice. Keep one
+demand identity for 100 EA split into 30 EA internal make, 30 EA from a
+Chinese supplier and 40 EA from a US supplier. Allocations have independent
+identities and budgets; an allocated amount can still be unfulfilled.
+One supplier and transaction currency apply per purchase document, so one
+plan can lead to multiple drafts and orders. Preserve multiple offers
+and quantity tiers per supplier/article; MOQ, order increment, tier
+threshold and price basis are distinct. Freeze the selected offer/tier
+revision, validity, approved terms, amount, rounding and fixed conversion.
+
+A separate receiver posts against the issued line and its allocation. Inventory receives in the
 frozen purchase unit (or the same stock unit for an inherited rule) and
 posts the exact result in the explicit stock unit, without looking up today's
 conversion. A missing, changed or nonrepresentable input blocks the new
@@ -333,9 +346,11 @@ observed and accepted quantity; a nominal factor cannot substitute for it.
 
 Use the existing permission and transaction boundaries. Approval does not
 issue, issuance does not send an order, and neither posts stock. Retain one
-issued batch per scoped plan and one posting per scoped receipt across
-versions and retries. The first fixed-unit path needs exact quantity
-conservation at the waiting row, receipt and movement boundary. General
+order per scoped draft, one claim per scoped buy allocation and one posting
+per scoped receipt across versions and retries. Legacy plans retain their
+existing issuance guard. The first fixed-unit path needs exact quantity
+conservation at demand, allocation, receipt and movement boundaries. Internal
+make execution, FX comparison and automated sourcing remain separate. General
 ledger migration/reconciliation ([#24]), authoritative open balances
 ([#257](https://github.com/erp4us-org/erp4us/issues/257)), valuation, measured
 receipts, posting-date and tax expansion remain separate.

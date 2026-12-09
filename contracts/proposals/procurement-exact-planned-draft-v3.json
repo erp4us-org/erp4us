@@ -44,23 +44,76 @@
       "then": {"required": ["rule_id", "rule_revision"]},
       "else": {"not": {"anyOf": [{"required": ["rule_id"]}, {"required": ["rule_revision"]}]}}
     },
-    "commercialLine": {
-      "type": "object",
-      "required": ["sku", "revision", "quote_draft_id", "ordered_purchase", "ordered_stock", "conversion", "unit_price", "unrounded_net", "line_net"],
+    "unitPrice": {
+      "$ref": "../schemas/business-values-v1.json#/$defs/UnitPrice",
       "properties": {
+        "amount": {"pattern": "^[0-9]"},
+        "currency": {"$ref": "#/$defs/currency"}
+      }
+    },
+    "tier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tier_id", "tier_revision", "threshold", "unit_price", "valid_from", "valid_until"],
+      "properties": {
+        "tier_id": {"$ref": "#/$defs/id"},
+        "tier_revision": {"$ref": "#/$defs/revision"},
+        "threshold": {"$ref": "#/$defs/quantity"},
+        "unit_price": {"$ref": "#/$defs/unitPrice"},
+        "valid_from": {"type": "string", "format": "date-time"},
+        "valid_until": {"type": "string", "format": "date-time"}
+      }
+    },
+    "offerBinding": {
+      "type": "object",
+      "required": ["offer_id", "offer_revision", "minimum_order", "order_increment", "pricing"],
+      "properties": {
+        "offer_id": {"$ref": "#/$defs/id"},
+        "offer_revision": {"$ref": "#/$defs/revision"},
+        "minimum_order": {"$ref": "#/$defs/quantity"},
+        "order_increment": {"$ref": "#/$defs/quantity"},
+        "pricing": {"const": "volume"}
+      }
+    },
+    "offer": {
+      "$ref": "#/$defs/offerBinding",
+      "unevaluatedProperties": false,
+      "required": ["supplier_id", "article_id", "tiers"],
+      "properties": {
+        "supplier_id": {"$ref": "#/$defs/id"},
+        "article_id": {"$ref": "#/$defs/id"},
+        "tiers": {
+          "type": "array", "minItems": 1, "maxItems": 32,
+          "items": {"$ref": "#/$defs/tier"}
+        }
+      }
+    },
+    "selectedOffer": {
+      "$ref": "#/$defs/offerBinding",
+      "unevaluatedProperties": false,
+      "required": ["tier"],
+      "properties": {"tier": {"$ref": "#/$defs/tier"}}
+    },
+    "lineBinding": {
+      "type": "object",
+      "required": ["demand_id", "allocation_id", "sku", "revision", "ordered_purchase", "ordered_stock", "conversion"],
+      "properties": {
+        "demand_id": {"$ref": "#/$defs/id"},
+        "allocation_id": {"$ref": "#/$defs/id"},
         "sku": {"$ref": "#/$defs/sku"},
         "revision": {"$ref": "#/$defs/articleRevision"},
-        "quote_draft_id": {"$ref": "#/$defs/id"},
         "ordered_purchase": {"$ref": "#/$defs/quantity"},
         "ordered_stock": {"$ref": "#/$defs/quantity"},
-        "conversion": {"$ref": "#/$defs/conversion"},
-        "unit_price": {
-          "$ref": "../schemas/business-values-v1.json#/$defs/UnitPrice",
-          "properties": {
-            "amount": {"pattern": "^[0-9]"},
-            "currency": {"$ref": "#/$defs/currency"}
-          }
-        },
+        "conversion": {"$ref": "#/$defs/conversion"}
+      }
+    },
+    "commercialLine": {
+      "$ref": "#/$defs/lineBinding",
+      "type": "object",
+      "required": ["quote_draft_id", "selected_offer", "unrounded_net", "line_net"],
+      "properties": {
+        "quote_draft_id": {"$ref": "#/$defs/id"},
+        "selected_offer": {"$ref": "#/$defs/selectedOffer"},
         "unrounded_net": {
           "description": "Reduced nonnegative rational in document currency; zero is 0/1.",
           "type": "object",
@@ -77,22 +130,35 @@
     "selectionCommand": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["command_id", "expected_revision", "quote_draft_ids"],
+      "required": ["command_id", "expected_revision", "selections"],
       "properties": {
         "command_id": {"$ref": "#/$defs/id"},
         "expected_revision": {"type": "integer", "minimum": 0, "maximum": 2147483647},
-        "quote_draft_ids": {
+        "selections": {
           "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
-          "items": {"$ref": "#/$defs/id"}
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["allocation_id", "quote_draft_id", "offer_id", "offer_revision", "tier_id", "tier_revision"],
+            "properties": {
+              "allocation_id": {"$ref": "#/$defs/id"},
+              "quote_draft_id": {"$ref": "#/$defs/id"},
+              "offer_id": {"$ref": "#/$defs/id"},
+              "offer_revision": {"$ref": "#/$defs/revision"},
+              "tier_id": {"$ref": "#/$defs/id"},
+              "tier_revision": {"$ref": "#/$defs/revision"}
+            }
+          }
         }
       }
     },
     "terms": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["plan_id", "terms_revision", "supplier_id", "rounding", "document_net", "lines"],
+      "required": ["plan_id", "draft_id", "terms_revision", "supplier_id", "rounding", "document_net", "lines"],
       "properties": {
         "plan_id": {"$ref": "#/$defs/id"},
+        "draft_id": {"$ref": "#/$defs/id"},
         "terms_revision": {"$ref": "#/$defs/revision"},
         "supplier_id": {"$ref": "#/$defs/id"},
         "rounding": {"const": {"revision": 2, "mode": "half-up", "scope": "line-net"}},
@@ -123,9 +189,10 @@
     "approval": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["plan_id", "terms_revision", "policy_id", "policy_revision", "document_net", "remaining_stages"],
+      "required": ["plan_id", "draft_id", "terms_revision", "policy_id", "policy_revision", "document_net", "remaining_stages"],
       "properties": {
         "plan_id": {"$ref": "#/$defs/id"},
+        "draft_id": {"$ref": "#/$defs/id"},
         "terms_revision": {"$ref": "#/$defs/revision"},
         "policy_id": {"$ref": "#/$defs/id"},
         "policy_revision": {"$ref": "#/$defs/revision"},
@@ -136,12 +203,12 @@
         }
       }
     },
-    "issuedBatch": {
+    "issuedOrder": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["batch_id", "plan_id", "purchase_order_id", "supplier_id", "approved_terms_revision", "policy_id", "policy_revision", "issued_at", "rounding", "document_net", "lines"],
+      "required": ["draft_id", "plan_id", "purchase_order_id", "supplier_id", "approved_terms_revision", "policy_id", "policy_revision", "issued_at", "rounding", "document_net", "lines"],
       "properties": {
-        "batch_id": {"$ref": "#/$defs/id"},
+        "draft_id": {"$ref": "#/$defs/id"},
         "plan_id": {"$ref": "#/$defs/id"},
         "purchase_order_id": {"$ref": "#/$defs/id"},
         "supplier_id": {"$ref": "#/$defs/id"},
@@ -172,16 +239,11 @@
         "lines": {
           "type": "array", "minItems": 1, "maxItems": 32,
           "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["purchase_line_id", "sku", "revision", "ordered_purchase", "ordered_stock", "conversion"],
+            "$ref": "#/$defs/lineBinding",
+            "unevaluatedProperties": false,
+            "required": ["purchase_line_id"],
             "properties": {
-              "purchase_line_id": {"$ref": "#/$defs/id"},
-              "sku": {"$ref": "#/$defs/sku"},
-              "revision": {"$ref": "#/$defs/articleRevision"},
-              "ordered_purchase": {"$ref": "#/$defs/quantity"},
-              "ordered_stock": {"$ref": "#/$defs/quantity"},
-              "conversion": {"$ref": "#/$defs/conversion"}
+              "purchase_line_id": {"$ref": "#/$defs/id"}
             }
           }
         }

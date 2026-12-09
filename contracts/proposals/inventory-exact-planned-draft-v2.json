@@ -32,7 +32,7 @@
         "payload": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["planId", "orderId", "lineId", "bom", "buyRows"],
+          "required": ["planId", "orderId", "lineId", "bom", "demandRows"],
           "properties": {
             "planId": {"$ref": "#/$defs/id"},
             "orderId": {"$ref": "#/$defs/id"},
@@ -46,16 +46,17 @@
                 "revision": {"$ref": "../schemas/nats-inventory-material-plan-netted-v1.json#/$defs/revision"}
               }
             },
-            "buyRows": {
+            "demandRows": {
               "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
               "items": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["sku", "revision", "uncoveredStock", "stockIncrement", "articleId", "unitRolesRevision"],
+                "required": ["demandId", "sku", "revision", "netShortageStock", "stockIncrement", "articleId", "unitRolesRevision"],
                 "properties": {
+                  "demandId": {"$ref": "#/$defs/id"},
                   "sku": {"$ref": "#/$defs/sku"},
                   "revision": {"$ref": "#/$defs/revision"},
-                  "uncoveredStock": {"$ref": "#/$defs/positiveQuantity"},
+                  "netShortageStock": {"$ref": "#/$defs/positiveQuantity"},
                   "stockIncrement": {"$ref": "#/$defs/positiveQuantity"},
                   "articleId": {"$ref": "#/$defs/id"},
                   "unitRolesRevision": {"type": "integer", "minimum": 1, "maximum": 2147483647}
@@ -64,6 +65,28 @@
             }
           }
         }
+      }
+    },
+    "allocateBuy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command_id", "allocated_stock"],
+      "properties": {
+        "command_id": {"$ref": "#/$defs/id"},
+        "allocated_stock": {"$ref": "#/$defs/positiveQuantity"}
+      }
+    },
+    "allocation": {
+      "description": "Immutable scoped Inventory allocation; stock quantity budgets one supply line in its owning context.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plan_id", "demand_id", "allocation_id", "kind", "allocated_stock"],
+      "properties": {
+        "plan_id": {"$ref": "#/$defs/id"},
+        "demand_id": {"$ref": "#/$defs/id"},
+        "allocation_id": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["make", "buy"]},
+        "allocated_stock": {"$ref": "#/$defs/positiveQuantity"}
       }
     },
     "prepareReceipt": {
@@ -104,10 +127,12 @@
         "payload": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["receiptId", "planId", "purchaseOrderId", "purchaseLineId", "sku", "revision", "acceptedStock", "receiptSequence"],
+          "required": ["receiptId", "planId", "demandId", "allocationId", "purchaseOrderId", "purchaseLineId", "sku", "revision", "acceptedStock", "receiptSequence"],
           "properties": {
             "receiptId": {"$ref": "#/$defs/id"},
             "planId": {"$ref": "#/$defs/id"},
+            "demandId": {"$ref": "#/$defs/id"},
+            "allocationId": {"$ref": "#/$defs/id"},
             "purchaseOrderId": {"$ref": "#/$defs/id"},
             "purchaseLineId": {"$ref": "#/$defs/id"},
             "sku": {"$ref": "#/$defs/sku"},
