@@ -197,6 +197,84 @@ paths:
         '404': { description: No Article pack rule in this scope. }
         '422': { description: 'Invalid terms or supplier, or unrepresentable result.' }
         '503': { description: 'First writes disabled, owner unavailable, capacity exhausted or invalid owner response.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}/configured-units:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getConfiguredSupplierQuoteDraft
+      description: Requires procurement.supplier-quote-draft.read. Returns the frozen configured-unit draft without consulting Master Data. Only configured-unit drafts are visible here.
+      responses:
+        '200': { $ref: '#/components/responses/ConfiguredSupplierQuoteDraft' }
+        '400': { description: Invalid scope selectors or draft ID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant. }
+        '404': { description: No configured-unit draft with this ID in the verified scope. }
+        '503': { description: 'Persistence unavailable or stored evidence invalid.' }
+    post:
+      operationId: saveConfiguredSupplierQuoteDraft
+      description: >
+        Explicitly save a non-binding draft with the original terms and token from
+        configured-units/preview. Requires procurement.supplier-quote-draft.write,
+        master-data.article-unit-roles.read and master-data.partner.read.
+        The first save rechecks scoped owner evidence; a changed role revision or pinned
+        rule requires fresh review. The same verified actor, scope, ID, terms and token
+        replay the saved result before looking up current evidence. Configured-unit IDs
+        are separate from IDs on the older quote paths. Body limit 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SavePolicyVersionedSupplierQuoteDraft' }
+      responses:
+        '200': { $ref: '#/components/responses/ConfiguredSupplierQuoteDraft' }
+        '201': { $ref: '#/components/responses/ConfiguredSupplierQuoteDraft' }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '409': { description: Stale or mismatched review or draft ID reused for different intent. }
+        '503': { description: 'First writes disabled, dependency unavailable or uncertain outcome; retry the identical command.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}/configured-units/preview:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: reviewConfiguredSupplierQuoteDraft
+      description: >
+        Read-only review under the same grants as configured-unit save. Submit complete
+        terms regardless of how they were entered or extracted. The owner uses the current
+        Article role revision with its pinned purchase ratio, or 1 for an inherited
+        purchase unit. The order quantity must be an exact multiple of the purchase
+        increment; the converted stock quantity and price basis must be exact multiples
+        of their respective unit increments. Values and results are bounded and
+        conversion is never rounded. No fallback to a legacy pack rule. Body limit 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+      responses:
+        '200':
+          description: The configured-unit calculation and actor-, scope- and draft-bound review token.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [calculation, review_token]
+                properties:
+                  calculation: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation' }
+                  review_token: { $ref: '#/components/schemas/SupplierQuoteReviewToken' }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '404': { description: Article unit roles are unknown in the verified scope; there is no converted result. }
+        '422': { description: 'Invalid terms or supplier, or result outside the configured increments or numeric limits.' }
+        '503': { description: 'Review disabled, owner unavailable, capacity exhausted or invalid owner evidence.' }
   /v1/procurement/manual-draft-preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -771,6 +849,19 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    ConfiguredSupplierQuoteDraft:
+      description: Frozen non-binding quote with configured Article unit evidence.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [draft_id, status, calculation]
+            properties:
+              draft_id: { $ref: '#/components/schemas/CanonicalId' }
+              status: { const: draft }
+              calculation: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation' }
     SavedHalfUpSupplierQuoteDraft:
       description: The original saved non-binding revision 2 draft.
       headers:
@@ -937,6 +1028,32 @@ components:
             - properties:
                 revision: { const: 2 }
                 mode: { const: half-up }
+    ConfiguredSupplierQuoteCalculation:
+      type: object
+      additionalProperties: false
+      required: [terms, supplier, unit_roles, stock_quantity, unrounded_net, rounded_net, rounding]
+      properties:
+        terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+        supplier: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/supplier' }
+        unit_roles:
+          type: object
+          description: Frozen scoped stock and purchase evidence from the reviewed Article role revision. The pinned rule reference is absent for an inherited purchase unit.
+          required: [article_id, tenant_id, organization_id, revision, stock, purchase]
+          properties:
+            article_id: { $ref: '#/components/schemas/CanonicalId' }
+            tenant_id: { $ref: '#/components/schemas/CanonicalId' }
+            organization_id: { $ref: '#/components/schemas/CanonicalId' }
+            revision: { $ref: 'master-data-v1.yaml#/components/schemas/PackRevision' }
+            stock: { $ref: 'master-data-v1.yaml#/components/schemas/ArticleStockUnit' }
+            purchase: { $ref: 'master-data-v1.yaml#/components/schemas/ArticleTradeUnit' }
+            purchase_pack_rule: { $ref: 'master-data-v1.yaml#/components/schemas/ArticleUnitRoles/properties/purchase_pack_rule' }
+        stock_quantity: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/stock_quantity' }
+        unrounded_net: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/unrounded_net' }
+        rounded_net: { $ref: '#/components/schemas/PolicyVersionedSupplierQuoteCalculation/properties/rounded_net' }
+        rounding:
+          $ref: '#/components/schemas/PolicyVersionedSupplierQuoteCalculation/properties/rounding'
+          properties:
+            revision: { const: 2 }
     PolicyVersionedSupplierQuoteDraft:
       type: object
       required: [draft_id, status, calculation]

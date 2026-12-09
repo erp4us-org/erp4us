@@ -1022,6 +1022,24 @@ for status in ("200", "201"):
     saved.validate(half_up)
     assert not saved.is_valid(historical)
 
+configured_path = "/v1/procurement/supplier-quote-drafts/{draft_id}/configured-units"
+configured = load(ROOT / "examples/procurement/supplier-quote-configured-units.json")
+configured_reader = Draft202012Validator(
+    {"$ref": f"{quote_uri}#/components/responses/ConfiguredSupplierQuoteDraft/content/application~1json/schema"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+configured_reader.validate(configured)
+configured_review = quote_response(configured_path + "/preview", "post")
+configured_review.validate({**review, "calculation": configured["calculation"]})
+assert not configured_review.is_valid(review)
+assert not configured_reader.is_valid(half_up)
+assert not policy_reader.is_valid(configured)
+for method, statuses in (("get", ("200",)), ("post", ("200", "201"))):
+    for status in statuses:
+        assert procurement_api["paths"][configured_path][method]["responses"][status] == {
+            "$ref": "#/components/responses/ConfiguredSupplierQuoteDraft",
+        }
+
 v2_preview_path = "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview"
 v2_read_path = (
     "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/"

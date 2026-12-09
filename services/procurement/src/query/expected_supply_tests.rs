@@ -65,6 +65,11 @@ async fn mongo_serves_scoped_issuance_and_latest_delivery_without_an_open_balanc
             supplier_quotes: crate::supplier_quotes::store::Store::open(store.database())
                 .await
                 .unwrap(),
+            configured_supplier_quotes: crate::supplier_quotes::store::Store::open_configured(
+                store.database(),
+            )
+            .await
+            .unwrap(),
             approvals: store.open_approvals().await.unwrap(),
             store,
             terms: terms.clone(),

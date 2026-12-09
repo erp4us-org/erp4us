@@ -34,10 +34,11 @@ struct Record {
     draft: Draft,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DraftView {
     Legacy,
     PolicyVersioned,
+    ConfiguredUnits,
 }
 
 impl Record {
@@ -49,6 +50,15 @@ impl Record {
             }
             DraftView::Legacy => {}
             DraftView::PolicyVersioned => saved.validate_saved_rounding()?,
+            DraftView::ConfiguredUnits => {
+                if saved.pack_rule.is_some()
+                    || saved.unit_roles.is_none()
+                    || saved.saved_policy()? != Policy::HalfUp
+                {
+                    return Err(Failure::Unavailable);
+                }
+                saved.validate_saved_rounding()?;
+            }
         }
         Ok(self.draft)
     }
@@ -63,8 +73,9 @@ impl Record {
             SaveCommand::Legacy(command) => {
                 policy == Policy::HalfEven
                     && saved.terms == command.terms
-                    && (saved.pack_rule.rule_id, saved.pack_rule.revision)
-                        == (command.rule_id, command.rule_revision)
+                    && saved.pack_rule.as_ref().is_some_and(|rule| {
+                        (rule.rule_id, rule.revision) == (command.rule_id, command.rule_revision)
+                    })
             }
             SaveCommand::Reviewed(command) => {
                 policy == Policy::HalfUp
@@ -89,7 +100,16 @@ fn key(scope: Scope, draft_id: Uuid) -> Document {
 
 impl Store {
     pub(crate) async fn open(db: &Database) -> io::Result<Self> {
-        let drafts = db.collection_with_options("supplier_quote_drafts", majority_collection());
+        Self::open_collection(db, "supplier_quote_drafts").await
+    }
+
+    pub(crate) async fn open_configured(db: &Database) -> io::Result<Self> {
+        // Even older binaries must never read a configured-unit snapshot as rev2.
+        Self::open_collection(db, "configured_supplier_quote_drafts").await
+    }
+
+    async fn open_collection(db: &Database, name: &str) -> io::Result<Self> {
+        let drafts = db.collection_with_options(name, majority_collection());
         drafts
             .create_index(
                 IndexModel::builder()
@@ -196,9 +216,10 @@ mod tests {
 
     fn record(snapshot: &Value) -> Record {
         let draft: Draft = serde_json::from_value(snapshot.clone()).unwrap();
+        let rule = draft.calculation.pack_rule.as_ref().unwrap();
         Record {
-            tenant_id: draft.calculation.pack_rule.tenant_id,
-            organization_id: draft.calculation.pack_rule.organization_id,
+            tenant_id: rule.tenant_id,
+            organization_id: rule.organization_id,
             actor_id: Uuid::nil(),
             recorded_at: DateTime::from_millis(0),
             schema_version: SCHEMA_VERSION,
@@ -225,7 +246,7 @@ mod tests {
             Failure::NotFound
         );
         let saved = record(half_up);
-        let rule = &saved.draft.calculation.pack_rule;
+        let rule = saved.draft.calculation.pack_rule.as_ref().unwrap();
         let command = Command {
             terms: saved.draft.calculation.terms.clone(),
             rule_id: rule.rule_id,

@@ -31,6 +31,11 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
         supplier_quotes: crate::supplier_quotes::store::Store::open(store.database())
             .await
             .unwrap(),
+        configured_supplier_quotes: crate::supplier_quotes::store::Store::open_configured(
+            store.database(),
+        )
+        .await
+        .unwrap(),
         approvals: store.open_approvals().await.unwrap(),
         store,
         terms: terms.clone(),
