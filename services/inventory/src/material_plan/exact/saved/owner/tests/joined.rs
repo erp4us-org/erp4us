@@ -295,6 +295,13 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     .await
     .unwrap();
     let legacy_line = line();
+    // Legacy netting distinguishes configured zero stock from an unknown item.
+    restarted
+        .db
+        .collection::<Document>("balances")
+        .insert_one(doc! {"_id": warehouse.stock_key("COUNT", None), "available": 0})
+        .await
+        .unwrap();
     seed_reservation(
         &restarted.db,
         scope,
