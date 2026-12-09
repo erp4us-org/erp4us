@@ -128,7 +128,13 @@ def select(base, terms, pending, quotes, call):
         responses = list(pool.map(submit, [agreed, deepcopy(agreed)]))
     assert sorted(response[0] for response in responses) == [200, 201]
     evidence = responses[0][2]
-    assert responses[1][2] == evidence and evidence["compatible_with_issuance"]
+    assert responses[1][2] == evidence, "Concurrent selection and replay returned different evidence"
+    planned = next(row for row in terms["lines"] if (row["sku"], row["revision"]) == (line["sku"], line["revision"]))
+    assert evidence["compatible_with_issuance"], (
+        f"Expected an issuance-compatible quote for {line['sku']}: "
+        f"planned price {planned['unit_price']} EUR per EA, planned total {planned['line_total']} EUR, "
+        f"quote total {evidence['calculation']['rounded_net']}"
+    )
     assert evidence["calculation"] == quotes["compatible"]["calculation"]
     assert evidence["calculation"]["stock_quantity"] == {"unit": "EA", "value": "12"}
     assert submit(agreed, bearer=scoped_buyer)[0] == 409
