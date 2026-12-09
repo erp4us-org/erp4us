@@ -5,6 +5,9 @@ mod budget_policy;
 mod consumer;
 mod delivery_date;
 mod drafts;
+#[cfg(test)]
+#[path = "../../../tests/integration/exact_handoff_broker.rs"]
+mod exact_handoff_broker;
 mod manual_drafts;
 mod master_data;
 mod material_plan;
@@ -180,6 +183,7 @@ async fn main() -> ExitCode {
         Some("serve") => query::serve().await,
         Some("provision-consumer") => consumer::provision().await,
         Some("consume") => consumer::consume().await,
+        Some("consume-exact-plans") => consumer::consume_exact().await,
         Some(_) => Err(io::Error::other("Unknown Procurement role")),
     };
     match outcome {

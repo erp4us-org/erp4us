@@ -204,22 +204,7 @@ struct SourceLine {
 }
 
 fn positive(quantity: &Quantity, unit: &str) -> Result<Decimal, InvalidEvidence> {
-    if quantity.unit != unit
-        || !(1..=16).contains(&unit.len())
-        || !unit.starts_with(|c: char| c.is_ascii_uppercase())
-        || !unit
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-".contains(&b))
-    {
-        return Err(InvalidEvidence);
-    }
-    Decimal::positive(&quantity.value, 6).map_err(|_| InvalidEvidence)
-}
-
-pub(crate) fn stock_shortage_valid(shortage: &Quantity, increment: &Quantity) -> bool {
-    positive(increment, &increment.unit).is_ok_and(|step| {
-        positive(shortage, &increment.unit).is_ok_and(|stock| stock.is_multiple_of(&step))
-    })
+    quantity.positive_in(unit).ok_or(InvalidEvidence)
 }
 
 impl Conversion {

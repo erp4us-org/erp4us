@@ -23,7 +23,7 @@ pub(super) fn required(key: &str) -> io::Result<String> {
     env::var(key).map_err(|_| io::Error::other(format!("{key} is required")))
 }
 
-fn uuid_env(name: &str) -> io::Result<Uuid> {
+pub(super) fn uuid_env(name: &str) -> io::Result<Uuid> {
     Uuid::parse_str(&required(name)?)
         .ok()
         .filter(|id| !id.is_nil())

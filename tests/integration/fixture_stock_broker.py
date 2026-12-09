@@ -75,3 +75,42 @@ def restartable_stock_broker():
         config.chmod(0o444)
         with restartable_jetstream(config) as (port, restart):
             yield json.dumps({"port": port, "passwords": passwords}), restart
+
+
+@contextmanager
+def restartable_exact_plan_broker(tenant):
+    subject = f"v1.business.{tenant}.inventory.event.material-plan.netted.v2"
+    stream = "ERP4US_BUSINESS_EVENTS_V2"
+    durable = "procurement-material-plans-v2"
+    identifier = f"{stream}.{durable}"
+    grants = {
+        "provisioner": [
+            f"$JS.API.STREAM.CREATE.{stream}",
+            f"$JS.API.STREAM.INFO.{stream}",
+            f"$JS.API.STREAM.MSG.GET.{stream}",
+            f"$JS.API.CONSUMER.CREATE.{identifier}.{subject}",
+            f"$JS.API.CONSUMER.DURABLE.CREATE.{identifier}",
+            f"$JS.API.CONSUMER.INFO.{identifier}",
+        ],
+        "inventory_exact_plan_relay": [subject],
+        "procurement_exact_inventory": [
+            f"$JS.API.CONSUMER.INFO.{identifier}",
+            f"$JS.API.CONSUMER.MSG.NEXT.{identifier}",
+            f"$JS.ACK.{identifier}.>",
+        ],
+    }
+    passwords = {role: secrets.token_hex(24) for role in grants}
+    users = [
+        {"user": role, "password": passwords[role],
+         "permissions": {"publish": subjects, "subscribe": [f"_INBOX.{role}.>"]}}
+        for role, subjects in grants.items()
+    ]
+    with TemporaryDirectory(prefix="erp4us-exact-plan-broker-") as directory:
+        config = Path(directory, "nats.conf")
+        config.write_text(
+            'max_payload: 8192\njetstream { store_dir: "/tmp/erp4us-exact-jetstream" }\n'
+            "authorization {\nusers: " + json.dumps(users) + "\n}\n"
+        )
+        config.chmod(0o444)
+        with restartable_jetstream(config) as (port, restart):
+            yield {"port": port, "passwords": passwords}, restart

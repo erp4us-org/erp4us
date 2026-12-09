@@ -111,3 +111,47 @@ The fixture does not establish a live exact owner handoff, Article compatibility
 The rehearsal uses the proposed `netted` v2 body and SDK headers as written above. An exact saved plan with an admitted buy allocation can install one pending fact, preserving the original Sales correlation. The event registers only shortage evidence. Inventory separately serializes the saved buy allocation and its frozen supplier, item, Article, unit roles and conversion evidence for the selected plan and allocation IDs. This is a private rehearsal representation for the proposed owner lookup, with no registered peer contract. Procurement binds it to the registered demand and uses it to check the saved quote before claiming the allocation. Its existing single-allocation draft proof still uses synthetic quotes and approval evidence.
 
 The joined owner test transfers the two serialized representations between processes with separate owner stores. Procurement commits the exact plan admission and inbox receipt together under the same scoped keys used for legacy admission. Retransmission keeps the original event ID and contents; another event ID for that plan, changed evidence under an existing message or allocation ID, and a second draft's claim are conflicts. The exact records are created only in disposable owner databases; there is no runtime migration. Live broker publisher identity and organization policy, relay ACK handling and quarantine, and the authorized allocation peer binding require reviewed activation.
+
+### Exact broker binding (#417)
+
+The Inventory plan relay and Procurement consumer use an exact tenant filter on
+`ERP4US_BUSINESS_EVENTS_V2`. JetStream does not convey authenticated publisher
+identity in a delivery. The trusted binding is therefore the exclusive grant to
+the Inventory relay to publish to that subject, including via any imports and
+operator replay mechanism. The configured tenant and organization are the
+consumer's independent admission scope. An envelope claiming Inventory is
+insufficient on a subject with multiple writers.
+
+The explicit worker commands are `inventory relay-exact-plans` and
+`procurement consume-exact-plans`. Test provisioning binds
+`inventory_exact_plan_relay` to the exact subject and
+`procurement_exact_inventory` to `procurement-material-plans-v2` on that
+stream, with dedicated reply inboxes. Procurement expects an explicit-ACK
+pull durable with one in-flight delivery and a 30-second ACK wait. The relay
+reads committed `exactHandoff` records, publishes the original envelope and
+only clears pending after JetStream ACK; broker failure leaves the row
+pending with capped backoff. Procurement admits only demand evidence and
+commits the admission and inbox together before ACK. It uses the legacy
+worker's bounded retry and metadata-only quarantine policy, with quarantine
+references identified by stream and sequence. A persistently invalid saved
+outbox row remains pending for operator investigation.
+
+Follow up in [Platform](https://github.com/erp4us-org/erp4us-platform/issues)
+before runtime adoption: review the exclusive publish, pull/ACK and replay
+grants, provision the exact durable, and exercise the pinned workers in the
+joined environment. Track that dependency in
+[#417](https://github.com/erp4us-org/erp4us/issues/417), separately from the
+[supported v1 reference flow](https://github.com/erp4us-org/erp4us-platform/issues/144).
+There is no deployment provisioning in this slice. To stop the workers,
+retain both owner stores and the durable so pending and admitted work can
+resume with the same IDs.
+
+The allocation peer prerequisite is a dedicated Procurement identity binding
+and scoped delegation of the caller's Inventory plan-read authority on the
+proposed allocation GET. The Inventory owner must verify both before reading
+the saved exact plan and match the requested allocation to that plan. A legacy,
+absent or non-buy allocation is `404`; denied delegation is `403`; unavailable
+evidence is `503`. The bounded response is immutable and `no-store`.
+Procurement must validate the exact response and bind it to its admitted
+scoped demand before claiming an allocation. No fallback to a legacy read is
+permitted.

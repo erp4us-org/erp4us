@@ -28,6 +28,7 @@ use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
 mod exact;
+pub(crate) use exact::saved::relay::run as relay_exact;
 pub(super) mod handoff;
 pub(super) mod shortages;
 

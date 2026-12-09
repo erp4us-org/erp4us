@@ -17,6 +17,9 @@ mod cancellation;
 mod consumer;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod dispatch;
+#[cfg(test)]
+#[path = "../../../tests/integration/exact_handoff_broker.rs"]
+mod exact_handoff_broker;
 mod legacy_stock;
 mod material_plan;
 mod netting;
@@ -189,6 +192,7 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
         Some("provision-consumer") => consumer::provision().await,
         Some("consume") => consumer::consume().await,
         Some("relay-plans") => material_plan::handoff::relay().await,
+        Some("relay-exact-plans") => material_plan::relay_exact().await,
         Some(_role) => {
             #[cfg(feature = "preview-execution-proof")]
             if let Some(role) = receipt::execution::Role::from_arg(_role) {

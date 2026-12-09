@@ -1,7 +1,13 @@
 use super::{super::handoff as exact_handoff, *};
+use crate::{
+    exact_handoff_broker::connect as connect_broker,
+    material_plan::exact::{Plan, saved::relay::publish_next},
+};
+use erp4us_messaging::{Contract, Delivery, consumer, stream};
+use std::time::Duration;
 
 #[tokio::test]
-#[ignore = "requires a disposable MongoDB replica set and a fixture exchange file"]
+#[ignore = "requires a disposable MongoDB replica set, scoped broker and fixture exchange file"]
 async fn exports_saved_exact_handoff_and_buy_evidence() {
     let fixture: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -139,6 +145,22 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     assert_eq!(event["correlationId"], json!(correlation));
     assert_eq!(event["messageId"], json!(pending.event_id));
 
+    assert_eq!(
+        exact_handoff::buy_evidence(&restarted, &headers, target, plan, Uuid::new_v4()).await,
+        Err(StatusCode::NOT_FOUND)
+    );
+    let no_read = state(restarted.db.clone(), &["inventory.material-plan.send"]);
+    assert_eq!(
+        exact_handoff::buy_evidence(
+            &no_read,
+            &headers,
+            target,
+            plan,
+            saved_buys[0].2.allocation_id
+        )
+        .await,
+        Err(StatusCode::FORBIDDEN)
+    );
     let mut buys = Vec::new();
     for (command, intent, allocation) in saved_buys {
         assert_eq!(
@@ -165,21 +187,128 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
         3
     );
 
-    // The pinned SDK encodes these headers on publish. Its header builder
-    // is private; materialize the reviewed mapping for the isolated transport.
-    let headers = json!({
-        "Erp4us-Protocol-Version": event["protocolVersion"],
-        "Erp4us-Schema-Version": event["schemaVersion"],
-        "Erp4us-Service-Version": event["serviceVersion"],
-        "Erp4us-Message-Id": event["messageId"],
-        "Erp4us-Correlation-Id": event["correlationId"],
-        "Erp4us-Causation-Id": event["causationId"],
-        "Erp4us-Source": event["sourceService"],
-        "Erp4us-Tenant-Id": event["tenantId"],
-        "Erp4us-Organization-Id": event["organizationId"],
-        "Nats-Msg-Id": event["messageId"],
-        "Content-Type": "application/json",
-    });
+    let subject = event["messageType"].as_str().unwrap();
+    let provisioner = connect_broker("provisioner")
+        .await
+        .jetstream(Duration::from_secs(3));
+    let publisher = connect_broker("inventory_exact_plan_relay").await;
+    let js = publisher.jetstream(Duration::from_secs(3));
+    assert!(
+        publish_next(&restarted.db, &js, scope.tenant, scope.organization)
+            .await
+            .is_err(),
+        "no stream can ACK"
+    );
+    let after_failure = exact_handoff::prepare(&restarted, &headers, target)
+        .await
+        .unwrap();
+    assert!(after_failure.pending);
+    assert_eq!(after_failure.envelope, pending.envelope);
+    drop(publisher);
+
+    let Delivery::JetStream(name) = Plan::DELIVERY else {
+        panic!("expected JetStream")
+    };
+    let stream = provisioner
+        .operations()
+        .create_stream(stream::Config {
+            name: name.into(),
+            subjects: vec![subject.into()],
+            storage: stream::StorageType::File,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    stream
+        .create_consumer(consumer::pull::Config {
+            durable_name: Some("procurement-material-plans-v2".into()),
+            filter_subject: subject.into(),
+            deliver_policy: consumer::DeliverPolicy::All,
+            ack_policy: consumer::AckPolicy::Explicit,
+            ack_wait: Duration::from_secs(30),
+            max_ack_pending: 1,
+            max_deliver: -1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let publisher = connect_broker("inventory_exact_plan_relay").await;
+    let js = publisher.jetstream(Duration::from_secs(3));
+    assert_eq!(
+        publish_next(&connect().await, &js, scope.tenant, scope.organization).await,
+        Ok(true)
+    );
+    let published = exact_handoff::prepare(&restarted, &headers, target)
+        .await
+        .unwrap();
+    assert!(!published.pending);
+    assert_eq!(published.envelope, pending.envelope);
+    assert_eq!(
+        publish_next(&restarted.db, &js, scope.tenant, scope.organization).await,
+        Ok(false)
+    );
+    let wire = stream.get_raw_message(1).await.unwrap();
+    assert_eq!(wire.subject.as_str(), subject);
+    assert_eq!(wire.payload.as_ref(), pending.envelope.as_bytes());
+    // Re-create the durable state after a process exits between broker ACK
+    // and marking the outbox. The relay retries the original deduplication ID.
+    assert_eq!(
+        plans(&restarted.db)
+            .update_one(
+                doc! {"_id": key(scope, target.order, target.line).unwrap(), "exactHandoff.pending": false},
+                doc! {"$set": {"exactHandoff.pending": true}, "$unset": {"exactHandoff.published_at": ""}},
+            )
+            .await
+            .unwrap()
+            .modified_count,
+        1
+    );
+    assert_eq!(
+        publish_next(&connect().await, &js, scope.tenant, scope.organization).await,
+        Ok(true)
+    );
+    assert_eq!(js.replay::<Plan>(&wire).await.unwrap().sequence, 2);
+    assert_eq!(
+        stream.get_raw_message(2).await.unwrap().payload,
+        wire.payload
+    );
+    // The trusted relay can produce malformed evidence. The owner must
+    // still independently check versions, publisher metadata and scope.
+    for (field, header, value) in [
+        ("schemaVersion", "Erp4us-Schema-Version", json!("2.0.1")),
+        ("sourceService", "Erp4us-Source", json!("erp4us.sales")),
+        (
+            "organizationId",
+            "Erp4us-Organization-Id",
+            json!(Uuid::new_v4()),
+        ),
+    ] {
+        let mut invalid = event.clone();
+        let id = Uuid::new_v4().to_string();
+        invalid[field] = value.clone();
+        invalid["messageId"] = json!(id);
+        let mut headers = wire.headers.clone();
+        headers.insert(header, value.as_str().unwrap());
+        headers.insert("Erp4us-Message-Id", id.as_str());
+        headers.insert("Nats-Msg-Id", id.as_str());
+        js.operations()
+            .publish_with_headers(
+                subject.to_owned(),
+                headers,
+                serde_json::to_vec(&invalid).unwrap().into(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
+
+    let headers = wire
+        .headers
+        .iter()
+        .map(|(name, values)| (name.to_string(), json!(values.first().unwrap().as_str())))
+        .collect::<serde_json::Map<_, _>>();
     std::fs::write(
         std::env::var_os("ERP4US_EXACT_HANDOFF_FILE").unwrap(),
         serde_json::to_vec(&json!({

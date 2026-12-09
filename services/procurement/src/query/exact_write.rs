@@ -31,8 +31,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-mod handoff;
-
 const ALLOCATIONS: &str = "exact_buy_allocations";
 const CLAIMS: &str = "exact_allocation_claims";
 const TERMS: &str = "synthetic_exact_approved_terms";
@@ -85,9 +83,9 @@ fn insert_error(error: mongodb::error::Error) -> WriteError {
     }
 }
 
-struct Store {
+pub(super) struct Store {
     db: Database,
-    guard: WriteGuard,
+    pub(super) guard: WriteGuard,
 }
 
 impl Store {
@@ -120,11 +118,11 @@ impl Store {
         Ok(Self { db, guard })
     }
 
-    fn collection(&self, name: &str) -> Collection<Document> {
+    pub(super) fn collection(&self, name: &str) -> Collection<Document> {
         self.db.collection(name)
     }
 
-    async fn persist_allocation(
+    pub(super) async fn persist_allocation(
         &self,
         scope: Scope,
         allocation: &Allocation,

@@ -12,6 +12,7 @@ use uuid::Uuid;
 mod owner;
 #[cfg(test)]
 mod receiving;
+pub(crate) mod relay;
 
 const MAX_LEAVES: usize = 32;
 const MAX_ALLOCATIONS: usize = 128;

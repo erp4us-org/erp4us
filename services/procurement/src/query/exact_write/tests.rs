@@ -1,10 +1,10 @@
-use super::handoff::InventoryBinding;
 use super::*;
 use crate::{
     drafts,
     material_plan::tests::{headers as event_headers, read, sample},
     query::{
         ISSUE_PURCHASE_PERMISSION, READ_PURCHASE_PERMISSION,
+        exact_handoff::{Admission, InventoryBinding},
         exact_read::issued_order,
         receipt_source_tests::{
             ACTOR, AUDIENCE, ORG, PLAN, TENANT, auth, auth_with_foreign_permissions, headers,
@@ -14,6 +14,23 @@ use crate::{
 };
 use mongodb::Client;
 use serde_json::{Value, json};
+
+impl Store {
+    async fn register(
+        &self,
+        binding: InventoryBinding<'_>,
+        subject: &str,
+        wire: &erp4us_messaging::HeaderMap,
+        body: &[u8],
+    ) -> Result<(), StatusCode> {
+        Admission {
+            db: &self.db,
+            guard: &self.guard,
+        }
+        .register(binding, subject, wire, body)
+        .await
+    }
+}
 
 fn timestamp(value: &str) -> Timestamp {
     value.parse().unwrap()
@@ -59,7 +76,7 @@ async fn save_quote(store: &Store, scope: Scope, value: &Value) -> SyntheticQuot
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable MongoDB replica set and the Inventory fixture exchange"]
+#[ignore = "requires a disposable MongoDB replica set, scoped broker and Inventory fixture exchange"]
 async fn mongo_claims_and_issues_exact_allocations_once() {
     let uri = std::env::var("PROCUREMENT_LIFECYCLE_TEST_MONGO_URI").unwrap();
     let connect = || async {
@@ -238,6 +255,24 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             )
             .await,
         Err(INVALID),
+    );
+    let mut oversized = original.to_vec();
+    oversized.resize(7 * 1024 + 1, b' ');
+    assert_eq!(
+        store.register(binding, subject, &wire, &oversized).await,
+        Err(INVALID)
+    );
+    crate::consumer::tests::exercise_exact_broker(&legacy, &store.guard, scope).await;
+    let plan_id = Uuid::parse_str(event["payload"]["planId"].as_str().unwrap()).unwrap();
+    assert!(legacy.get(scope, plan_id).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .collection(INBOX)
+            .count_documents(doc! {"schemaVersion": 2})
+            .await
+            .unwrap(),
+        1,
+        "original and replay produced one scoped receipt"
     );
     let (first, duplicate) = tokio::join!(
         store.register(binding, subject, &wire, original),
