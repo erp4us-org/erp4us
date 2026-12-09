@@ -28,7 +28,9 @@ pub(super) async fn seed(catalogs: Collection<Record>) -> io::Result<()> {
         .find_one(recipe_filter.clone())
         .await
         .map_err(storage_failure)?
-        .ok_or_else(|| io::Error::other("Author the Automation BOM revision before seeding its price"))?;
+        .ok_or_else(|| {
+            io::Error::other("Author the Automation BOM revision before seeding its price")
+        })?;
     let authored = record
         .authored_recipes
         .iter()
@@ -45,14 +47,21 @@ pub(super) async fn seed(catalogs: Collection<Record>) -> io::Result<()> {
     recipe_filter.insert("catalog.products", doc! { "$not": { "$elemMatch": pin } });
     let payload = bson::to_document(&product).map_err(io::Error::other)?;
     let result = catalogs
-        .update_one(recipe_filter, doc! { "$push": { "catalog.products": payload } })
+        .update_one(
+            recipe_filter,
+            doc! { "$push": { "catalog.products": payload } },
+        )
         .await
         .map_err(storage_failure)?;
     if result.modified_count == 0 {
         // A replay, including concurrent seeds, succeeds only for the same owner snapshot.
         let existing = catalogs.find_one(scope).await.map_err(storage_failure)?;
         if !existing.is_some_and(|record| {
-            record.catalog.products.iter().any(|saved| saved == &product)
+            record
+                .catalog
+                .products
+                .iter()
+                .any(|saved| saved == &product)
         }) {
             return Err(io::Error::other("Automation priced product seed conflict"));
         }

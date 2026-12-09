@@ -306,6 +306,19 @@ def initialize():
         profile = company_catalog()
         for company in profile["companies"]:
             organization = company["organization"]
+            if company["prefix"] == "NM2-AUT":
+                for role, permissions in (
+                    ("planner", ["manufacturing.bom-revision.create", "master-data.article.read"]),
+                    ("seller", ["sales.order.draft.create", "sales.order.read", "master-data.partner.read"]),
+                ):
+                    subject = f"synthetic-automation-{role}"
+                    policy["principals"][subject] = {
+                        "actor_id": str(uuid5(UUID(organization), subject)),
+                        "grants": [{
+                            "tenant_id": profile["tenant"], "organization_id": organization,
+                            "permissions": ["manufacturing.plan.read", *permissions],
+                        }],
+                    }
             policy["principals"][company_reader(company)] = {
                 "actor_id": str(uuid5(UUID(organization), "synthetic-company-reader")),
                 "grants": [{

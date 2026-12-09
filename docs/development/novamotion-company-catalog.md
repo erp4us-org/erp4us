@@ -131,11 +131,50 @@ cross-tenant grants, or intercompany relationships. Access to the saved drafts
 also needs scoped Procurement read grants and a Platform path to read those
 drafts by ID.
 
-Supplier catalog references and single-quantity quote drafts do not establish
-price lists, tiers, lead times, issued purchase documents or a customer–Article
-transaction. The next v2 execution slice needs Sales drafts and confirmation,
-Manufacturing BOM revisions, and Inventory warehouse/stock/allocation through
-their owners for a goods company. Follow the real reference flow under
+### Automation Sales admission
+
+After seeding the v2 Master Data profile with at least two Articles and two
+customers in Automation, use the existing Manufacturing BOM create operation
+to author `NM2-AUT-00002/A` with two `NM2-AUT-00001` per piece, as in
+[Platform #145](https://github.com/erp4us-org/erp4us-platform/pull/145).
+The author needs `manufacturing.bom-revision.create` and
+`master-data.article.read` in Automation. The recipe supports planning and
+does not itself supply a unit price.
+
+On the disposable synthetic stack, run the Manufacturing owner command using
+the same reviewed Manufacturing image and its own database role. The existing
+compatibility Compose seed service supplies that role and the NovaMotion tenant:
+
+```sh
+docker compose -f compose.yaml -f compose.manufacturing.yaml run --rm -T \
+  -e ERP4US_SEED_ORGANIZATION=feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1 \
+  manufacturing-seed seed-preview-automation-product
+```
+
+Platform can invoke the same `manufacturing seed-preview-automation-product`
+container entry point with `ERP4US_SEED_TENANT=ddcae139-c1e8-47d2-8b48-349cb6f30ce5`
+and the Automation organization above, plus the operator-provisioned
+`MANUFACTURING_MONGODB_URI`. The command requires an existing authored
+`NM2-AUT-00002/A` in that scope and adds one priced product with the BOM's
+output name and the synthetic `price_eur` string `1290.00` per `EA`. Replaying
+the same snapshot succeeds; a conflicting priced snapshot fails without
+replacement. The seed does not run at startup. There is no schema migration;
+use the normal disposable volume reset to remove seeded data.
+
+`GET /v1/manufacturing/products` reads the existing EUR-only product shape with
+`manufacturing.plan.read`. `POST /v1/sales/orders` resolves that exact SKU and
+revision and the owner profile of `NM2-AUT-CUSTOMER-002`. Grant the seller
+`sales.order.draft.create`, `sales.order.read`, `manufacturing.plan.read` and
+`master-data.partner.read` only in Automation. Read back the saved draft through
+`GET /v1/sales/orders/{id}`. Three pieces capture `1290.00` EUR per piece and
+`3870.00` EUR total. With the BOM present but the priced product missing, the
+draft is rejected with HTTP 422. No new HTTP route or permission is needed.
+
+The Backend fixture covers admission and readback with synthetic identity.
+Joined Platform OIDC admission, v2 confirmation and Inventory
+warehouse/stock/allocation through their owners remain separate. Supplier
+catalog references and single-quantity quote drafts do not establish price
+lists, tiers, lead times or issued purchase documents. Follow the reference flow under
 [#152](https://github.com/erp4us-org/erp4us/issues/152) and
 [#16](https://github.com/erp4us-org/erp4us/issues/16), with the planned purchasing
 work under [#381](https://github.com/erp4us-org/erp4us/issues/381). The existing
