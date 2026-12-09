@@ -3,7 +3,7 @@ use crate::{line_key, preview::Warehouse};
 use futures_util::FutureExt;
 use mongodb::Client;
 
-const EXACT: &str = "synthetic-exact-kg";
+const EXACT: &str = "exact-v2:KG";
 
 async fn exact(db: &Database, warehouse: Warehouse, sku: &str) -> Result<()> {
     let stock = crate::stock_identity::CatalogStock {
@@ -13,38 +13,82 @@ async fn exact(db: &Database, warehouse: Warehouse, sku: &str) -> Result<()> {
         sku,
         revision: None,
     };
-    let guards = guards(db);
-    let balances = db.collection::<Document>("balances");
-    let reservations = db.collection::<Document>("reservations");
-    let id = stock.balance_id();
-    let key = stock.key();
-    // This is a synthetic admission contender on a fresh fixture, not an
-    // exact writer or a migration of previously admitted stock.
-    transaction(
-        db,
-        (guards, balances, reservations, id, key),
-        |session, (guards, balances, reservations, id, key)| {
-            async move {
-                touch(guards, key, EXACT, session).await?;
-                if balances
-                    .find_one(doc! {"_id": id})
-                    .session(&mut *session)
-                    .await?
-                    .is_some()
-                    || reservations
-                        .find_one(doc! {"stock": id})
-                        .session(session)
-                        .await?
-                        .is_some()
-                {
-                    return Err(Error::custom(Denied::IncompatibleRepresentation));
-                }
-                Ok(())
-            }
-            .boxed()
-        },
-    )
+    transaction(db, (db, stock), |session, (db, stock)| {
+        async move {
+            super::exact::lock(db, stock, "KG", session).await?;
+            super::exact::prove_empty(db, stock, session).await
+        }
+        .boxed()
+    })
     .await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable MongoDB replica set"]
+async fn mongo_refuses_pre_guard_stock_evidence() {
+    let db = Client::with_uri_str(std::env::var("INVENTORY_RECEIPT_TEST_MONGO_URI").unwrap())
+        .await
+        .unwrap()
+        .default_database()
+        .unwrap();
+    let warehouse = Warehouse {
+        tenant: Uuid::new_v4(),
+        organization: Uuid::new_v4(),
+        id: Uuid::new_v4(),
+    };
+    let sku = "PRE-GUARD";
+    let stock = warehouse.stock_key(sku, None);
+    let mut unknown_unit = stock.clone();
+    unknown_unit.insert("unit", "KG");
+    let id = line(warehouse);
+    for (name, row) in [
+        ("balances", doc! {"_id": &stock, "available": 0}),
+        ("balances", doc! {"_id": unknown_unit, "schemaVersion": 99}),
+        (
+            "reservations",
+            doc! {"_id": &id, "stock": &stock, "reserved": 0},
+        ),
+        (
+            "material_plans",
+            doc! {"_id": &id, "plan": {
+                "warehouse_id": warehouse.id.to_string(),
+                "materials": [{"sku": sku, "revision": null, "reserved": "0", "uncovered": "5"}],
+            }},
+        ),
+        ("material_plans", doc! {"_id": &id, "schemaVersion": 99}),
+        (
+            "purchase_receipt_lines",
+            doc! {"_id": &id, "stockKey": &stock},
+        ),
+        (
+            "purchase_receipts",
+            doc! {"_id": &id, "destination": &stock, "state": "prepared"},
+        ),
+        (
+            "stock_movements",
+            doc! {"_id": {"stock": &stock, "kind": "purchase-receipt"}},
+        ),
+    ] {
+        let rows = db.collection::<Document>(name);
+        rows.insert_one(&row).await.unwrap();
+        let error = exact(&db, warehouse, sku).await.unwrap_err();
+        assert_eq!(
+            error.get_custom::<Denied>(),
+            Some(&Denied::HistoricalStock),
+            "{name}"
+        );
+        assert!(
+            guards(&db)
+                .find_one(doc! {"_id": canonical_id(&stock).unwrap()})
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let filter = doc! {"_id": row.get("_id").unwrap()};
+        assert_eq!(rows.find_one(filter.clone()).await.unwrap(), Some(row));
+        rows.delete_one(filter).await.unwrap();
+    }
+    exact(&db, warehouse, sku).await.unwrap();
 }
 
 fn incompatible(error: &Error) -> bool {

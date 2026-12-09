@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 #[cfg(test)]
 mod owner;
+#[cfg(test)]
+mod receiving;
 
 const MAX_LEAVES: usize = 32;
 const MAX_ALLOCATIONS: usize = 128;
