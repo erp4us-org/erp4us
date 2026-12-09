@@ -1,5 +1,5 @@
 use crate::{
-    article_pack_rules, article_unit_roles,
+    article_pack_rules, article_search, article_unit_roles,
     domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name, validate_sku},
     partners,
     store::{InsertError, Store},
@@ -63,6 +63,13 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
         .route(
             "/v1/articles",
             get(list).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.article.read"),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/articles:search",
+            post(search).layer(middleware::from_fn_with_state(
                 (auth.clone(), "master-data.article.read"),
                 authorize,
             )),
@@ -350,6 +357,36 @@ async fn list(
     match result {
         Ok(page) => Json(page).into_response(),
         Err(error) => unavailable("list_articles", error),
+    }
+}
+
+async fn search(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    body: Result<Json<article_search::Request>, JsonRejection>,
+) -> Response {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(error) => {
+            let status = match error.status() {
+                StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                    error.status()
+                }
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return problem(status, "Invalid Article search request");
+        }
+    };
+    let Some(query) = article_search::Query::new(body) else {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid Article search query or limit",
+        );
+    };
+    match timeout(Duration::from_secs(5), store.search_articles(scope, query)).await {
+        Ok(Ok(results)) => Json(results).into_response(),
+        Ok(Err(error)) => unavailable("search_articles", error),
+        Err(error) => unavailable("search_articles", mongodb::error::Error::custom(error)),
     }
 }
 
