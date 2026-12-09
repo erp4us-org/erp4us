@@ -306,6 +306,35 @@ This amendment precedes implementation. Adopt it in a subsequent reviewed
 owner PR using existing CI, with no new gate. It does not complete WP1 or
 change Alpha.2 or the administrative lifecycle.
 
+## Amendment proposal — exact planned purchasing and fixed receipts
+
+**Decision requested in [#381](https://github.com/erp4us-org/erp4us/issues/381):**
+approve one exact contract path per saved plan, with separately versioned
+owner readers before writers, and **no v1 projection of exact-path
+records**. Keep the existing v1-compatible #380 flow for eligible legacy
+plans. The [#345 §8 decision][#345] authorizes using exact `Quantity` in the
+next majors; the specific boundary and rollout below are proposed.
+
+A buyer needs to approve and explicitly issue the reviewed purchase terms,
+and a separate receiver needs to post the agreed quantity against the
+waiting material plan. Freeze the reviewed terms revision, price basis,
+rounding and fixed conversion before issuance. Inventory receives in the
+frozen purchase unit (or the same stock unit for an inherited rule) and
+posts the exact result in the explicit stock unit, without looking up today's
+conversion. A missing, changed or nonrepresentable input blocks the new
+action. A service-only or fully covered plan needs no buy handoff. A
+measured timber lot or catch-weight article requires separate evidence of
+observed and accepted quantity; a nominal factor cannot substitute for it.
+
+Use the existing permission and transaction boundaries. Approval does not
+issue, issuance does not send an order, and neither posts stock. Retain one
+issued batch per scoped plan and one posting per scoped receipt across
+versions and retries. The first fixed-unit path needs exact quantity
+conservation at the waiting row, receipt and movement boundary. General
+ledger migration/reconciliation ([#24]), authoritative open balances
+([#257](https://github.com/erp4us-org/erp4us/issues/257)), valuation, measured
+receipts, posting-date and tax expansion remain separate.
+
 [#16]: https://github.com/erp4us-org/erp4us/issues/16
 [#24]: https://github.com/erp4us-org/erp4us/issues/24
 [#27]: https://github.com/erp4us-org/erp4us/issues/27
