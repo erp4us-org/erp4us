@@ -90,6 +90,13 @@ impl Decimal {
         }
     }
 
+    pub(super) fn is_multiple_of(&self, increment: &Self) -> bool {
+        let scale = self.scale.max(increment.scale);
+        let at_scale =
+            |decimal: &Self| &decimal.units * power_of_ten(u32::from(scale - decimal.scale));
+        at_scale(self).is_multiple_of(&at_scale(increment))
+    }
+
     pub(super) fn at_stock_scale(mut self, max_scale: u8) -> Result<Self, Failure> {
         if self.scale > max_scale {
             let divisor = power_of_ten(u32::from(self.scale - max_scale));

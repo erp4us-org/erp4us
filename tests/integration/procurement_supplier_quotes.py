@@ -283,6 +283,9 @@ def exercise_quotes(origin, manage):
     assert fractional["calculation"]["stock_quantity"] == {"value": "5", "unit": "EA"}
     assert fractional["calculation"]["rounded_net"] == {"amount": "1.20", "currency": "CHF"}
     pending_target, pending, _ = review(tie_terms)
+    configured_target, configured_command, configured_receipt, configured_buyer = exercise_configured(
+        master, article, call, prefix, command["terms"], buyer, foreign_supplier["id"],
+    )
 
     manage("restart", "procurement")
     wait_until_ready(origin)
@@ -291,6 +294,9 @@ def exercise_quotes(origin, manage):
         assert call()[0::2] == call(command)[0::2] == (200, expected)
         assert call(target=policy_read)[0::2] == (200, historical)
         assert call(target=target)[0::2] == call(reviewed, target=target)[0::2] == (200, frozen)
+        assert call(configured_command, target=configured_target, bearer=configured_buyer)[0::2] == (
+            200, configured_receipt,
+        )
         assert call(pending, target=pending_target)[0] == 503
         assert call(target=pending_target)[0] == 404
         assert call(tie_terms, target=policy_preview)[0] == 503
@@ -300,6 +306,9 @@ def exercise_quotes(origin, manage):
         manage("up", "--no-deps", "--no-build", "--force-recreate", "-d", "procurement")
         wait_until_ready(origin)
         assert call(target=target)[0::2] == call(reviewed, target=target)[0::2] == (200, frozen)
+        assert call(configured_command, target=configured_target, bearer=configured_buyer)[0::2] == (
+            200, configured_receipt,
+        )
         assert call(target=policy_read)[0::2] == call(tie_command, target=tie_path)[0::2] == (200, historical)
     finally:
         manage("start", "master-data")
@@ -309,3 +318,108 @@ def exercise_quotes(origin, manage):
     assert (rule["tenant_id"], rule["organization_id"]) == (TENANT, ORGANIZATION)
     assert call(target=f"/v1/procurement/proposals/by-plan/{draft_id}", bearer=token())[0] == 404
     print("Supplier quote draft preserved exact terms, scope and replay after a pack revision, restart and outage")
+
+
+def exercise_configured(master, article, call, prefix, terms, legacy_buyer, foreign_supplier):
+    fixture = json.loads(Path("contracts/examples/master-data/article-unit-roles-v1.json").read_text())
+    buyer = token(subject="synthetic-configured-quote-buyer")
+    terms = {**terms, "article_id": article()}
+    article_path = f"/v1/articles/{terms['article_id']}"
+    rule_path = article_path + "/purchase-pack-rule"
+    roles_path = article_path + "/unit-roles"
+    case = fixture["case_to_each"]
+    # The legacy pack explicitly allows fractions. The Article increment does not.
+    pack = {**case["pack_command"], "purchase_scale": 1, "stock_scale": 1}
+    status, _, first_rule = master(rule_path, pack)
+    assert status == 201
+
+    def target():
+        return prefix + str(uuid4()) + "/configured-units"
+
+    def send(path, body=None, **options):
+        return call(body, target=path, bearer=options.pop("bearer", buyer), **options)
+
+    def review(path, quote_terms):
+        status, headers, result = send(path + "/preview", quote_terms)
+        assert (status, headers["Cache-Control"]) == (200, "no-store")
+        return {"terms": quote_terms, "review_token": result["review_token"]}, result["calculation"]
+
+    path = target()
+    assert send(path + "/preview", terms)[0] == 404  # A legacy rule is not configured evidence.
+    assert send(path + "/preview", terms, bearer=legacy_buyer)[0] == 403
+    status, _, roles = master(roles_path, case["command"])
+    assert status == 201
+    command, calculation = review(path, terms)
+    assert send(path)[0] == 404
+    assert calculation["unit_roles"] == {key: value for key, value in roles.items() if key != "sales"}
+    assert calculation["unit_roles"]["purchase_pack_rule"] == {
+        "rule_id": first_rule["rule_id"], "revision": 1,
+    }
+    assert "pack_rule" not in calculation
+    assert calculation["stock_quantity"] == {"value": "24", "unit": "EA"}
+    assert calculation["unrounded_net"]["decimal"] == "0.108"
+    assert calculation["rounded_net"] == {"amount": "0.11", "currency": "EUR"}
+
+    for rejected in (
+        {**terms, "quantity": {"value": "0.5", "unit": "CASE"}},
+        {**terms, "quantity": {"value": "999999999999999999", "unit": "CASE"}},
+        {**terms, "unit_price": {**terms["unit_price"], "per": {"value": "0.5", "unit": "EA"}}},
+        {**terms, "unit_price": {**terms["unit_price"], "per": {"value": "0.5", "unit": "CASE"}}},
+        {**terms, "supplier_id": foreign_supplier},
+    ):
+        assert send(path + "/preview", rejected)[0] == 422
+    assert send(path, command, bearer=legacy_buyer)[0] == 403
+    assert send(path, command, bearer=token())[0] == 409
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        assert send(path + "/preview", terms, scope=scope)[0] == 404
+        assert send(path, command, scope=scope)[0] == 409
+        assert send(path, scope=scope)[0] == 404
+
+    status, _, frozen = send(path, command)
+    assert status == 201 and frozen["calculation"] == calculation
+    legacy_path = path.removesuffix("/configured-units")
+    assert send(legacy_path, bearer=legacy_buyer)[0] == 404
+    assert send(legacy_path + "/policy-versioned", bearer=legacy_buyer)[0] == 404
+    assert send(legacy_path + "/policy-versioned", command, bearer=legacy_buyer)[0] == 409
+
+    pending_path = target()
+    pending, _ = review(pending_path, terms)
+    assert master(rule_path, {
+        **pack, "expected_revision": 1, "stock_per_purchase": {"value": "10", "unit": "EA"},
+    })[0] == 201
+    assert review(pending_path, terms) == (pending, calculation)
+    # A role-only revision invalidates a prior review even when the ratio is unchanged.
+    assert master(roles_path, {**case["command"], "expected_revision": 1})[0] == 201
+    assert send(pending_path, pending)[0] == 409 and send(pending_path)[0] == 404
+    pending, _ = review(pending_path, terms)
+    assert master(roles_path, {
+        **case["command"], "expected_revision": 2,
+        "purchase": {**case["command"]["purchase"], "pack_rule_revision": 2},
+    })[0] == 201
+    assert send(pending_path, pending)[0] == 409 and send(pending_path)[0] == 404
+    fresh, updated = review(pending_path, terms)
+    assert updated["unit_roles"]["purchase_pack_rule"]["revision"] == 2
+    assert updated["stock_quantity"] == {"value": "20", "unit": "EA"}
+    assert send(pending_path, fresh)[0] == 201
+    assert send(path)[0::2] == send(path, command)[0::2] == (200, frozen)
+
+    kg_article = article()
+    assert master("/v1/units:register", {"code": "KG"})[0] in (201, 409)
+    assert master(f"/v1/articles/{kg_article}/unit-roles", {
+        "expected_revision": 0, "stock": {"unit": "KG", "increment": "0.005"},
+    })[0] == 201
+    kg_terms = {
+        **terms, "article_id": kg_article, "quantity": {"value": "0.125", "unit": "KG"},
+        "unit_price": {"amount": "4", "currency": "EUR", "per": {"value": "0.005", "unit": "KG"}},
+    }
+    kg_path = target()
+    kg_command, kg = review(kg_path, kg_terms)
+    assert "purchase_pack_rule" not in kg["unit_roles"]
+    assert kg["stock_quantity"] == kg_terms["quantity"]
+    assert kg["rounded_net"] == {"amount": "100.00", "currency": "EUR"}
+    assert send(kg_path, kg_command)[0] == 201
+    assert send(kg_path + "/preview", {
+        **kg_terms, "quantity": {"value": "0.127", "unit": "KG"},
+    })[0] == 422
+    print("Configured quote drafts validated exact increments and replayed frozen owner evidence")
+    return path, command, frozen, buyer

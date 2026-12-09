@@ -173,6 +173,16 @@ def initialize():
                                              (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],
         },
+        "synthetic-configured-quote-buyer": {
+            "actor_id": "d98eab4d-6a17-4d19-8f52-38d918adb335",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [permission for permission in QUOTE_PERMISSIONS if permission != PACK_READ]
+                 + [UNIT_ROLES_READ]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
         "synthetic-foreign-supplier-writer": {
             "actor_id": "9d588e80-4f8e-4e59-b10c-25fbd9feb4e7",
             "grants": [{"tenant_id": TENANT, "organization_id": OTHER_ORGANIZATION,

@@ -9,8 +9,8 @@ use crate::{
     material_plan::canonical_uuid,
     partners,
     supplier_quotes::{
-        Calculation, Draft, Failure, PackRule, Policy, SaveCommand, Terms,
-        store::{DraftView, InsertFailure},
+        Calculation, Draft, Evidence, Failure, PackRule, Policy, SaveCommand, Terms, UnitRoles,
+        store::{DraftView, InsertFailure, Store},
     },
 };
 use axum::{
@@ -27,33 +27,53 @@ use uuid::Uuid;
 const READ: &str = "procurement.supplier-quote-draft.read";
 const WRITE: &str = "procurement.supplier-quote-draft.write";
 const RULE_READ: &str = "master-data.article-pack-rule.read";
+const ROLES_READ: &str = "master-data.article-unit-roles.read";
 const BODY_LIMIT: usize = 4096;
 
 pub(super) fn routes() -> Router<Api> {
     Router::new()
         .route(
             "/v1/procurement/supplier-quote-draft-preview",
-            post(|State(api), request| preview(api, request, Policy::HalfEven)),
+            post(|State(api), request| preview(api, request, DraftView::Legacy)),
         )
         .route(
             "/v1/procurement/supplier-quote-draft-preview/policy-versioned",
-            post(|State(api), request| preview(api, request, Policy::HalfUp)),
+            post(|State(api), request| preview(api, request, DraftView::PolicyVersioned)),
         )
         .route(
             "/v1/procurement/supplier-quote-drafts/{draft_id}",
             get(|State(api), headers, Path(id)| lookup(api, headers, id, DraftView::Legacy))
-                .post(|State(api), Path(id), request| save(api, id, request, Policy::HalfEven)),
+                .post(|State(api), Path(id), request| save(api, id, request, DraftView::Legacy)),
         )
         .route(
             "/v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned",
             get(|State(api), headers, Path(id)| {
                 lookup(api, headers, id, DraftView::PolicyVersioned)
             })
-            .post(|State(api), Path(id), request| save(api, id, request, Policy::HalfUp)),
+            .post(|State(api), Path(id), request| {
+                save(api, id, request, DraftView::PolicyVersioned)
+            }),
         )
         .route(
             "/v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned/preview",
-            post(review),
+            post(|State(api), Path(id), request| {
+                review(api, id, request, DraftView::PolicyVersioned)
+            }),
+        )
+        .route(
+            "/v1/procurement/supplier-quote-drafts/{draft_id}/configured-units",
+            get(|State(api), headers, Path(id)| {
+                lookup(api, headers, id, DraftView::ConfiguredUnits)
+            })
+            .post(|State(api), Path(id), request| {
+                save(api, id, request, DraftView::ConfiguredUnits)
+            }),
+        )
+        .route(
+            "/v1/procurement/supplier-quote-drafts/{draft_id}/configured-units/preview",
+            post(|State(api), Path(id), request| {
+                review(api, id, request, DraftView::ConfiguredUnits)
+            }),
         )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
@@ -69,14 +89,30 @@ impl From<Failure> for StatusCode {
     }
 }
 
-fn writer(api: &Api, headers: &HeaderMap) -> Result<(Identity, HeaderValue), StatusCode> {
+fn writer(
+    api: &Api,
+    headers: &HeaderMap,
+    view: DraftView,
+) -> Result<(Identity, HeaderValue), StatusCode> {
     let identity = canonical_identity(authorize(&api.auth, headers, WRITE)?, headers)?;
-    authorize(&api.auth, headers, RULE_READ)?;
+    let evidence_permission = match view {
+        DraftView::Legacy | DraftView::PolicyVersioned => RULE_READ,
+        DraftView::ConfiguredUnits => ROLES_READ,
+    };
+    authorize(&api.auth, headers, evidence_permission)?;
     authorize(&api.auth, headers, READ_PARTNERS_PERMISSION)?;
     let bearer = headers
         .get(header::AUTHORIZATION)
         .ok_or(StatusCode::UNAUTHORIZED)?;
     Ok((identity, bearer.clone()))
+}
+
+fn store(api: &Api, view: DraftView) -> Store {
+    match view {
+        DraftView::Legacy | DraftView::PolicyVersioned => &api.supplier_quotes,
+        DraftView::ConfiguredUnits => &api.configured_supplier_quotes,
+    }
+    .clone()
 }
 
 async fn lookup(
@@ -87,14 +123,11 @@ async fn lookup(
 ) -> Result<Json<Draft>, StatusCode> {
     let identity = canonical_identity(authorize(&api.auth, &headers, READ)?, &headers)?;
     let id = canonical_uuid(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let store = store(&api, view);
     bounded(
         &api.operations,
         Instant::now() + LOOKUP_TIMEOUT,
-        async move {
-            Ok(Json(
-                api.supplier_quotes.get(identity.into(), id, view).await?,
-            ))
-        },
+        async move { Ok(Json(store.get(identity.into(), id, view).await?)) },
     )
     .await
 }
@@ -102,15 +135,15 @@ async fn lookup(
 async fn preview(
     api: Api,
     request: Request,
-    policy: Policy,
+    view: DraftView,
 ) -> Result<Json<Calculation>, StatusCode> {
-    let (identity, bearer) = writer(&api, request.headers())?;
+    let (identity, bearer) = writer(&api, request.headers(), view)?;
     let terms = body(request, &api).await?;
     bounded(
         &api.operations,
         Instant::now() + LOOKUP_TIMEOUT,
         async move {
-            calculate(terms, None, &bearer, identity.into(), policy)
+            calculate(terms, None, &bearer, identity.into(), view)
                 .await
                 .map(Json)
         },
@@ -125,11 +158,12 @@ struct Review {
 }
 
 async fn review(
-    State(api): State<Api>,
-    Path(id): Path<String>,
+    api: Api,
+    id: String,
     request: Request,
+    view: DraftView,
 ) -> Result<Json<Review>, StatusCode> {
-    let (identity, bearer) = writer(&api, request.headers())?;
+    let (identity, bearer) = writer(&api, request.headers(), view)?;
     let id = canonical_uuid(&id).ok_or(StatusCode::BAD_REQUEST)?;
     let terms = body(request, &api).await?;
     let key = api.supplier_quote_review_key.ok_or(Failure::Unavailable)?;
@@ -137,8 +171,7 @@ async fn review(
         &api.operations,
         Instant::now() + LOOKUP_TIMEOUT,
         async move {
-            let calculation =
-                calculate(terms, None, &bearer, identity.into(), Policy::HalfUp).await?;
+            let calculation = calculate(terms, None, &bearer, identity.into(), view).await?;
             let review_token = key.issue(identity, id, &calculation)?;
             Ok(Json(Review {
                 calculation,
@@ -163,22 +196,25 @@ async fn save(
     api: Api,
     id: String,
     request: Request,
-    policy: Policy,
+    view: DraftView,
 ) -> Result<(StatusCode, Json<Draft>), StatusCode> {
-    let (identity, bearer) = writer(&api, request.headers())?;
+    let (identity, bearer) = writer(&api, request.headers(), view)?;
     let id = canonical_uuid(&id).ok_or(StatusCode::BAD_REQUEST)?;
-    let command = match policy {
-        Policy::HalfEven => SaveCommand::Legacy(body(request, &api).await?),
-        Policy::HalfUp => SaveCommand::Reviewed(body(request, &api).await?),
+    let command = match view {
+        DraftView::Legacy => SaveCommand::Legacy(body(request, &api).await?),
+        DraftView::PolicyVersioned | DraftView::ConfiguredUnits => {
+            SaveCommand::Reviewed(body(request, &api).await?)
+        }
     };
     if matches!(&command, SaveCommand::Legacy(command) if command.rule_revision < 1) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let scope = identity.into();
     let deadline = Instant::now() + SAVE_TIMEOUT;
+    let store = store(&api, view);
+    let review_key = api.supplier_quote_review_key;
     bounded(&api.operations, deadline, async move {
         // Check the saved receipt before consulting any mutable owner evidence.
-        let store = &api.supplier_quotes;
         if let Some(saved) = store.replay(scope, id, identity.actor, &command).await? {
             return Ok((StatusCode::OK, Json(saved)));
         }
@@ -190,22 +226,21 @@ async fn save(
                     Some((command.rule_id, command.rule_revision)),
                     &bearer,
                     scope,
-                    Policy::HalfEven,
+                    view,
                 )
                 .await?,
                 None,
             ),
             SaveCommand::Reviewed(command) => {
-                let key = api.supplier_quote_review_key.ok_or(Failure::Unavailable)?;
-                let current =
-                    calculate(command.terms.clone(), None, &bearer, scope, Policy::HalfUp)
-                        .await
-                        .map_err(|status| match status {
-                            StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
-                                StatusCode::CONFLICT
-                            }
-                            other => other,
-                        })?;
+                let key = review_key.ok_or(Failure::Unavailable)?;
+                let current = calculate(command.terms.clone(), None, &bearer, scope, view)
+                    .await
+                    .map_err(|status| match status {
+                        StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
+                            StatusCode::CONFLICT
+                        }
+                        other => other,
+                    })?;
                 key.verify(identity, id, &current, &command.review_token)?;
                 (current, Some(command.review_token))
             }
@@ -234,44 +269,60 @@ async fn calculate(
     expected: Option<(Uuid, i32)>,
     bearer: &HeaderValue,
     scope: Scope,
-    policy: Policy,
+    view: DraftView,
 ) -> Result<Calculation, StatusCode> {
-    let (rule, suppliers) = tokio::join!(pack_rule(terms.article_id, bearer, scope), async {
-        partners::resolve(bearer, scope, std::iter::once(terms.supplier_id))
-            .await
-            .map_err(|error| match error {
-                partners::Failure::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
-                other => other.into(),
-            })
-    });
-    let rule = rule?;
-    if expected.is_some_and(|expected| expected != (rule.rule_id, rule.revision)) {
-        return Err(Failure::Conflict.into());
-    }
+    let (evidence, suppliers) = tokio::join!(
+        async {
+            let article = terms.article_id;
+            if view == DraftView::ConfiguredUnits {
+                let roles: UnitRoles =
+                    article_evidence(article, "unit-roles", bearer, scope).await?;
+                roles.validate(scope, article)?;
+                return Ok(Evidence::UnitRoles(roles));
+            }
+            let rule: PackRule =
+                article_evidence(article, "purchase-pack-rule", bearer, scope).await?;
+            rule.validate(scope, article)?;
+            if expected.is_some_and(|expected| expected != (rule.rule_id, rule.revision)) {
+                return Err(StatusCode::CONFLICT);
+            }
+            Ok(Evidence::PackRule(rule))
+        },
+        async {
+            partners::resolve(bearer, scope, std::iter::once(terms.supplier_id))
+                .await
+                .map_err(|error| match error {
+                    partners::Failure::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
+                    other => other.into(),
+                })
+        }
+    );
+    let evidence = evidence?;
     let supplier = suppliers?
         .remove(&terms.supplier_id)
         .ok_or(Failure::Unavailable)?;
-    terms.calculate(rule, supplier, policy).map_err(Into::into)
+    let policy = match view {
+        DraftView::Legacy => Policy::HalfEven,
+        DraftView::PolicyVersioned | DraftView::ConfiguredUnits => Policy::HalfUp,
+    };
+    terms
+        .calculate(evidence, supplier, policy)
+        .map_err(Into::into)
 }
 
-async fn pack_rule(
+async fn article_evidence<T: serde::de::DeserializeOwned>(
     article: Uuid,
+    path: &str,
     bearer: &HeaderValue,
     scope: Scope,
-) -> Result<PackRule, StatusCode> {
+) -> Result<T, StatusCode> {
     let body = timeout(
         master_data::OWNER_DEADLINE,
-        master_data::get(
-            bearer,
-            scope,
-            format!("/v1/articles/{article}/purchase-pack-rule"),
-        ),
+        master_data::get(bearer, scope, format!("/v1/articles/{article}/{path}")),
     )
     .await
     .map_err(|_| Failure::Unavailable)??
     .ok_or(Failure::NotFound)?;
-    let JsonObject(rule): JsonObject<PackRule> =
-        serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
-    rule.validate(scope, article)?;
-    Ok(rule)
+    let JsonObject(evidence) = serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
+    Ok(evidence)
 }

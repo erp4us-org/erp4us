@@ -211,7 +211,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped read grant. }
         '404': { description: No configured-unit draft with this ID in the verified scope. }
-        '503': { description: Persistence unavailable or stored evidence invalid. }
+        '503': { description: 'Persistence unavailable or stored evidence invalid.' }
     post:
       operationId: saveConfiguredSupplierQuoteDraft
       description: >
@@ -230,11 +230,11 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/ConfiguredSupplierQuoteDraft' }
         '201': { $ref: '#/components/responses/ConfiguredSupplierQuoteDraft' }
-        '400': { description: Invalid body, scope selectors or draft ID. }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped grant at either owner. }
         '409': { description: Stale or mismatched review or draft ID reused for different intent. }
-        '503': { description: First writes disabled, dependency unavailable or uncertain outcome; retry the identical command. }
+        '503': { description: 'First writes disabled, dependency unavailable or uncertain outcome; retry the identical command.' }
   /v1/procurement/supplier-quote-drafts/{draft_id}/configured-units/preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -269,12 +269,12 @@ paths:
                 properties:
                   calculation: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation' }
                   review_token: { $ref: '#/components/schemas/SupplierQuoteReviewToken' }
-        '400': { description: Invalid body, scope selectors or draft ID. }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped grant at either owner. }
         '404': { description: Article unit roles are unknown in the verified scope; there is no converted result. }
-        '422': { description: Invalid terms or supplier, or result outside the configured increments or numeric limits. }
-        '503': { description: Review disabled, owner unavailable, capacity exhausted or invalid owner evidence. }
+        '422': { description: 'Invalid terms or supplier, or result outside the configured increments or numeric limits.' }
+        '503': { description: 'Review disabled, owner unavailable, capacity exhausted or invalid owner evidence.' }
   /v1/procurement/manual-draft-preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -1030,6 +1030,7 @@ components:
                 mode: { const: half-up }
     ConfiguredSupplierQuoteCalculation:
       type: object
+      additionalProperties: false
       required: [terms, supplier, unit_roles, stock_quantity, unrounded_net, rounded_net, rounding]
       properties:
         terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }

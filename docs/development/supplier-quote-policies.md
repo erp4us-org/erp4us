@@ -60,3 +60,43 @@ New revision 2 reviews and first saves return `503`; direct new work to
 revision 1. Keep the compatible owner running to read and retry revision 2
 drafts, with their stored evidence intact. Reverting to an older owner
 without the versioned retry endpoint would remove that recovery path.
+
+## Opt in to configured Article units
+
+Use `POST /v1/procurement/supplier-quote-drafts/{draft_id}/configured-units/preview`
+for a read-only review and `POST` to the same path without `/preview` for
+explicit save. `GET` on the save path reads the frozen draft. See the
+[OpenAPI](../../contracts/openapi/procurement-v1.yaml) and
+[saved example](../../contracts/examples/procurement/supplier-quote-configured-units.json).
+Review and save require `master-data.article-unit-roles.read` in place of
+`master-data.article-pack-rule.read`, plus the existing Procurement write
+and Master Data partner read grants. Historical GET requires the existing
+Procurement read grant. The existing review-key switch also controls new
+reviews and first saves on this path.
+
+Master Data's [Article unit roles](article-unit-roles.md) are the owner
+evidence. The reviewed result freezes the role revision, the stock and
+purchase units and their increments, and the purchase ratio and pinned
+rule ID/revision if overridden. For an inherited purchase unit the ratio is
+one, with no pack rule reference. Updating the current legacy pack rule
+does not move the role's pin. A new role revision (including a re-pin)
+invalidates unsaved reviews. Missing roles return `404` on preview, with
+no converted quantity. First save rechecks current evidence; identical
+authorized retries and reads use only the saved snapshot.
+
+Review complete terms through the same owner operation whether entered by
+hand or transferred from a Workspace suggestion. In an adopting client,
+complete any missing selections or price basis, compare any reported pack
+size to the frozen owner ratio before confirmation, and display the owner
+calculation. Suggestions cannot supply authoritative increments, a token
+or approval. Existing Workspace and Registry deployments still target the
+legacy policy-versioned route when they request an owner calculation;
+adopting the configured-unit route in the UI is separate work.
+
+Configured drafts have a separate scoped ID namespace and collection, so
+even a prior service binary cannot expose them through either existing
+read endpoint. Startup creates the index without rewriting data. To stop
+new reviews and saves, use the existing key-based rollback (also disables
+first policy-versioned saves), or stop routing buyers to the opt-in path.
+Keep the compatible owner available for read and retry of saved configured
+drafts.

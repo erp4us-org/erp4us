@@ -50,13 +50,12 @@ Unit role revisions are stored append-only. A later pack-rule revision does
 not change the pinned purchase reference or values in an existing role
 revision. Conversely, authoring unit roles does not change the current legacy
 `purchase-pack-rule` result. Existing Procurement quote previews and saves
-still use that legacy rule contract; their saved snapshots and authorized
-retry behavior are unchanged. Sales, Inventory and Manufacturing also do not
-consume the new configuration in this slice. Future adoption must bind the
-role revision and any pinned pack revision to the downstream snapshot, check
-the actual quantities against the configured increments, and preserve the
-meaning of existing contracts. No measured conversion or catch weight is
-defined here.
+still use that legacy rule contract. Procurement's separate
+[configured-unit review](supplier-quote-policies.md#opt-in-to-configured-article-units)
+uses the owner revision and pinned ratio and checks actual quantities
+against the configured increments. Sales, Inventory and Manufacturing
+do not consume this configuration. No measured conversion or catch weight
+is defined here.
 
 Startup adds the scoped index for the new collection. There is no backfill
 or rewrite of Article, unit, pack or quote data. To stop adoption, remove the
