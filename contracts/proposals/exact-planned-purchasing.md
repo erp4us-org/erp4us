@@ -183,3 +183,31 @@ Platform provisioning and a joined verification of that binding belong with the
 [reference integration](https://github.com/erp4us-org/erp4us-platform/issues/144).
 There is no production HTTP registration, published peer grant, SDK pin change,
 or new exact user-facing write.
+
+### Procurement commercial binding rehearsal (#423)
+
+The test-build Procurement owner binds one explicitly selected offer and tier
+revision to an existing scoped configured-unit quote in
+`configured_supplier_quote_drafts`. The optional attachment is write-once and
+must agree with the quote's price, currency, basis and computed net. The
+disposable fixture supplies the reviewed offer metadata; the saved owner quote
+supplies the calculation. Configured quotes without an attachment retain their
+existing reads and cannot back an exact claim.
+
+A version 2 claim freezes the admitted allocation, exact quote and selected
+revisions, terms editor and applicable policy together. The existing
+Procurement approval review validates and records each explicit stage under the
+same scoped plan transaction guard. Decisions are kept with the exact draft,
+since a plan can have multiple independent exact drafts. A new issuance requires
+the entire ordered approval sequence and rechecks the current scoped allocation
+and quote against that snapshot, including the offer validity window. The
+issuer must differ from the editor and all recorded approvers. Authorized
+retries of a committed issuance return its saved order even after expiry.
+
+The bounded proof supports one allocation and the first immutable terms
+revision. It does not author or activate a supplier's offer catalog, establish
+which tier is highest across a live offer revision, or allow reselection and
+reapproval after commercial terms change. These need owner offer lifecycle and
+terms-revision operations before runtime exact issuance. No migration of
+disposable synthetic commercial records or legacy purchasing data is needed.
+Public exact activation and delegated Inventory reads remain separate.

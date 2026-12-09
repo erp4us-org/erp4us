@@ -17,6 +17,13 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use uuid::Uuid;
 
+#[cfg(test)]
+use super::exact_order::{Offer, issue::SelectedQuote};
+#[cfg(test)]
+use jiff::Timestamp;
+#[cfg(test)]
+use mongodb::{ClientSession, bson};
+
 const SCHEMA_VERSION: i32 = 1;
 
 #[derive(Clone)]
@@ -52,6 +59,9 @@ struct Record {
     schema_version: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_token: Option<Token>,
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exact_offer: Option<Offer>,
     draft: Draft,
 }
 
@@ -206,6 +216,69 @@ impl Store {
             .into_draft(view)
     }
 
+    /// Augment one immutable configured quote in the isolated owner rehearsal.
+    /// Legacy quotes without this evidence remain readable but cannot be claimed.
+    #[cfg(test)]
+    pub(crate) async fn bind_offer(
+        &self,
+        scope: Scope,
+        draft_id: Uuid,
+        offer: Offer,
+        now: Timestamp,
+    ) -> Result<(), Failure> {
+        let draft = self
+            .get(scope, draft_id, DraftView::ConfiguredUnits)
+            .await?;
+        draft.calculation.validate_configured(scope)?;
+        let selection = SelectedQuote { draft, offer };
+        if !selection.offer_matches(now) {
+            return Err(Failure::Invalid);
+        }
+        let mut filter = key(scope, draft_id);
+        filter.insert("schema_version", SCHEMA_VERSION);
+        filter.insert("exact_offer", doc! {"$exists": false});
+        let offer = bson::to_document(&selection.offer).map_err(|_| Failure::Unavailable)?;
+        let result = self
+            .0
+            .update_one(filter, doc! {"$set": {"exact_offer": offer}})
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        if result.matched_count == 1
+            || self
+                .read(scope, draft_id)
+                .await?
+                .and_then(|row| row.exact_offer)
+                == Some(selection.offer)
+        {
+            Ok(())
+        } else {
+            Err(Failure::Conflict)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn exact_in(
+        &self,
+        scope: Scope,
+        draft_id: Uuid,
+        session: &mut ClientSession,
+    ) -> Result<SelectedQuote, Failure> {
+        let row = self
+            .0
+            .find_one(key(scope, draft_id))
+            .max_time(DB_TIMEOUT)
+            .session(session)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .ok_or(Failure::NotFound)?;
+        if row.schema_version != SCHEMA_VERSION {
+            return Err(Failure::Unavailable);
+        }
+        let offer = row.exact_offer.clone().ok_or(Failure::Invalid)?;
+        let draft = row.into_draft(DraftView::ConfiguredUnits)?;
+        Ok(SelectedQuote { draft, offer })
+    }
+
     pub(crate) async fn find_configured(
         &self,
         scope: Scope,
@@ -291,6 +364,8 @@ impl Store {
             recorded_at: DateTime::now(),
             schema_version: SCHEMA_VERSION,
             review_token,
+            #[cfg(test)]
+            exact_offer: None,
             draft: Draft {
                 draft_id,
                 status: Status::Draft,
@@ -334,6 +409,7 @@ mod tests {
             recorded_at: DateTime::from_millis(0),
             schema_version: SCHEMA_VERSION,
             review_token: None,
+            exact_offer: None,
             draft,
         }
     }

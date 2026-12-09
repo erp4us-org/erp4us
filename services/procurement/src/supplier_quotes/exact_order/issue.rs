@@ -1,12 +1,7 @@
-//! Single-allocation issuance for the internal owner rehearsal. The approved
-//! terms and saved quote are synthetic owner records until their real owners
-//! can supply these bindings. A command only references those records.
+//! Single-allocation commercial binding for the internal owner rehearsal.
 
 use super::*;
-use crate::{
-    Scope,
-    budget_policy::{CompletedStage, Policy as BudgetPolicy, PolicySnapshot},
-};
+use crate::{Scope, supplier_quotes::Draft};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -60,54 +55,9 @@ impl Allocation {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SyntheticQuote {
-    #[serde(with = "canonical_id")]
-    pub quote_id: Uuid,
-    #[serde(deserialize_with = "object")]
-    allocation: Allocation,
-    #[serde(deserialize_with = "object")]
-    offer: Offer,
-}
-
-impl SyntheticQuote {
-    pub(crate) fn check(
-        &self,
-        allocation: &Allocation,
-        now: Timestamp,
-    ) -> Result<(), InvalidEvidence> {
-        if self.allocation != *allocation {
-            return Err(InvalidEvidence);
-        }
-        self.offer
-            .computed_net(&allocation.ordered_purchase, &allocation.ordered_stock, now)?;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SyntheticApproval {
-    #[serde(with = "canonical_id")]
-    pub draft_id: Uuid,
-    pub terms_revision: i32,
-    #[serde(deserialize_with = "object")]
-    pub quote: SyntheticQuote,
-    #[serde(with = "canonical_id")]
-    pub editor: Uuid,
-    #[serde(with = "canonical_id")]
-    policy_id: Uuid,
-    policy_revision: i32,
-    #[serde(deserialize_with = "object")]
-    policy_snapshot: PolicySnapshot,
-    decisions: Vec<Decision>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Decision {
-    stage: String,
-    #[serde(with = "canonical_id")]
-    actor: Uuid,
+pub(crate) struct SelectedQuote {
+    pub draft: Draft,
+    pub offer: Offer,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -124,72 +74,77 @@ pub(crate) struct Command {
     pub terms_revision: i32,
 }
 
-impl SyntheticApproval {
-    pub(crate) fn issue(
+impl SelectedQuote {
+    pub(crate) fn check(
         &self,
+        allocation: &Allocation,
+        scope: Scope,
+        now: Timestamp,
+    ) -> Result<(), InvalidEvidence> {
+        allocation.check()?;
+        let saved = self.draft.calculation();
+        saved
+            .validate_configured(scope)
+            .map_err(|_| InvalidEvidence)?;
+        let roles = saved.unit_roles.as_ref().ok_or(InvalidEvidence)?;
+        let conversion = &allocation.conversion;
+        if saved.article_id() != conversion.article_id
+            || saved.supplier_id() != allocation.supplier_id
+            || saved.terms.quantity != allocation.ordered_purchase
+            || saved.stock_quantity != allocation.ordered_stock
+            || roles.pins()
+                != (
+                    conversion.unit_roles_revision,
+                    conversion.rule_id.zip(conversion.rule_revision),
+                )
+            || roles.purchase.increment != conversion.purchase_increment.value
+            || roles.stock.increment != conversion.stock_increment.value
+            || roles.purchase.stock_per_unit != conversion.to.value
+            || !self.offer_matches(now)
+        {
+            return Err(InvalidEvidence);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn offer_matches(&self, now: Timestamp) -> bool {
+        let saved = self.draft.calculation();
+        self.offer.tier.unit_price == saved.terms.unit_price
+            && self
+                .offer
+                .computed_net(&saved.terms.quantity, &saved.stock_quantity, now)
+                .is_ok_and(|(exact, amount)| {
+                    exact == saved.unrounded_net && amount == saved.rounded_net.amount
+                })
+    }
+
+    pub(crate) fn budget_amount(&self) -> Result<(&'static str, u64, String), InvalidEvidence> {
+        let net = &self.draft.calculation().rounded_net;
+        let cents = u64::try_from(posted_minor_units(&net.amount)?).map_err(|_| InvalidEvidence)?;
+        Ok((net.currency.code(), cents, net.amount.clone()))
+    }
+
+    pub(crate) fn issue(
+        self,
         command: Command,
         allocation: Allocation,
-        quote: SyntheticQuote,
-        scope: Scope,
-        policy: &BudgetPolicy,
+        (policy_id, policy_revision): (Uuid, i32),
         now: Timestamp,
     ) -> Result<Order, InvalidEvidence> {
-        allocation.check()?;
-        if self.draft_id != command.draft_id
-            || self.terms_revision != command.terms_revision
-            || command.plan_id != allocation.plan_id
-            || command.allocation_id != allocation.allocation_id
-            || self.quote != quote
-            || quote.allocation != allocation
-            || self.policy_snapshot != policy.snapshot()
-        {
-            return Err(InvalidEvidence);
-        }
-
-        let (unrounded, amount) = quote.offer.computed_net(
-            &allocation.ordered_purchase,
-            &allocation.ordered_stock,
-            now,
-        )?;
-        let currency = quote.offer.tier.unit_price.currency;
-        let cents = posted_minor_units(&amount)?
-            .try_into()
-            .map_err(|_| InvalidEvidence)?;
-        let requirements = policy
-            .requirements(scope, currency.code(), cents)
-            .map_err(|_| InvalidEvidence)?;
-        if (self.policy_id, self.policy_revision)
-            != (requirements.policy_id(), requirements.policy_revision())
-            || self.decisions.len() != requirements.stages().len()
-        {
-            return Err(InvalidEvidence);
-        }
-        let decisions: Vec<_> = self
-            .decisions
-            .iter()
-            .map(|decision| CompletedStage {
-                key: &decision.stage,
-                actor_id: decision.actor,
-            })
-            .collect();
-        if requirements
-            .next_stage(self.editor, &decisions)
-            .map_err(|_| InvalidEvidence)?
-            .is_some()
-        {
-            return Err(InvalidEvidence);
-        }
-
-        let (numerator, denominator) = unrounded.ratio();
-        let net = PostedMoney { amount, currency };
+        let saved = self.draft.calculation();
+        let (numerator, denominator) = saved.unrounded_net.ratio();
+        let net = PostedMoney {
+            amount: saved.rounded_net.amount.clone(),
+            currency: saved.rounded_net.currency,
+        };
         let order = Order {
             draft_id: command.draft_id,
             plan_id: allocation.plan_id,
             purchase_order_id: Uuid::new_v4(),
             supplier_id: allocation.supplier_id,
             approved_terms_revision: command.terms_revision,
-            policy_id: self.policy_id,
-            policy_revision: self.policy_revision,
+            policy_id,
+            policy_revision,
             issued_at: now.to_string(),
             rounding: Rounding {
                 revision: 2,
@@ -206,8 +161,8 @@ impl SyntheticApproval {
                 ordered_purchase: allocation.ordered_purchase,
                 ordered_stock: allocation.ordered_stock,
                 conversion: allocation.conversion,
-                quote_draft_id: quote.quote_id,
-                selected_offer: quote.offer,
+                quote_draft_id: self.draft.id(),
+                selected_offer: self.offer,
                 unrounded_net: Ratio {
                     numerator: numerator.to_owned(),
                     denominator: denominator.to_owned(),

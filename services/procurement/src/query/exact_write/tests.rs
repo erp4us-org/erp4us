@@ -13,7 +13,12 @@ use crate::{
             ACTOR, AUDIENCE, ORG, PLAN, TENANT, auth, auth_with_foreign_permissions, headers,
         },
     },
-    supplier_quotes::{Currency, exact_order::tests::orders},
+    supplier_quotes::{
+        self, Currency, Evidence,
+        exact_order::{Offer, tests::orders},
+        store::DraftView,
+    },
+    terms::Supplier,
 };
 use mongodb::Client;
 use serde_json::{Value, json};
@@ -66,16 +71,46 @@ fn quote_from(document: &Value, line: usize) -> Value {
     })
 }
 
-async fn save_quote(store: &Store, scope: Scope, value: &Value) -> SyntheticQuote {
-    let quote: SyntheticQuote = serde_json::from_value(value.clone()).unwrap();
-    store
-        .collection(QUOTES)
-        .insert_one(doc! {
-            "_id": scoped(scope, quote.quote_id), "quote": bson::to_document(&quote).unwrap(),
-        })
-        .await
+async fn save_quote(store: &Store, scope: Scope, value: &Value) -> (Uuid, Offer) {
+    let allocation = &value["allocation"];
+    let conversion = &allocation["conversion"];
+    let mut roles = json!({
+        "article_id": conversion["article_id"], "tenant_id": scope.tenant_id,
+        "organization_id": scope.organization_id, "revision": conversion["unit_roles_revision"],
+        "stock": {"unit": conversion["stock_increment"]["unit"], "increment": conversion["stock_increment"]["value"]},
+        "purchase": {"unit": conversion["purchase_increment"]["unit"], "increment": conversion["purchase_increment"]["value"],
+                     "stock_per_unit": conversion["to"]["value"]},
+    });
+    if conversion["kind"] == "fixed-pack" {
+        roles["purchase_pack_rule"] =
+            json!({"rule_id": conversion["rule_id"], "revision": conversion["rule_revision"]});
+    }
+    let terms: supplier_quotes::Terms = serde_json::from_value(json!({
+        "article_id": conversion["article_id"], "supplier_id": allocation["supplier_id"],
+        "quote_reference": "OWNER-QUOTE", "quantity": allocation["ordered_purchase"],
+        "unit_price": value["offer"]["tier"]["unit_price"],
+    }))
+    .unwrap();
+    let supplier = Supplier {
+        id: serde_json::from_value(allocation["supplier_id"].clone()).unwrap(),
+        code: "SUP-1".into(),
+        name: "Supplier One".into(),
+    };
+    let calculation = terms
+        .calculate(
+            Evidence::UnitRoles(serde_json::from_value(roles).unwrap()),
+            supplier,
+            supplier_quotes::Policy::HalfUp,
+        )
         .unwrap();
-    quote
+    let id = serde_json::from_value(value["quote_id"].clone()).unwrap();
+    store
+        .quotes
+        .insert(scope, id, ACTOR, calculation, None)
+        .await
+        .ok()
+        .unwrap();
+    (id, serde_json::from_value(value["offer"].clone()).unwrap())
 }
 
 #[tokio::test]
@@ -128,7 +163,25 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         ROLES_READ,
         READ_PARTNERS_PERMISSION,
     ];
+    let review_grant = "procurement.approval.review";
+    let budget_grant = "procurement.approval.budget";
+    let review_grants = [
+        READ_PERMISSION,
+        review_grant,
+        budget_grant,
+        READ_PURCHASE_PERMISSION,
+        ISSUE_PURCHASE_PERMISSION,
+    ];
+    let reviewer = auth(Uuid::from_u128(31), AUDIENCE, &review_grants);
+    let budget = auth(Uuid::from_u128(32), AUDIENCE, &review_grants);
+    let foreign_reviewer = auth_with_foreign_permissions(
+        Uuid::from_u128(31),
+        AUDIENCE,
+        &review_grants,
+        &review_grants,
+    );
     let buyer = auth(ACTOR, AUDIENCE, &buyer_grants);
+    let editor_with_approval = auth(ACTOR, AUDIENCE, &review_grants);
     let foreign_buyer = auth_with_foreign_permissions(ACTOR, AUDIENCE, &[], &buyer_grants);
     let foreign_issuer = auth_with_foreign_permissions(
         Uuid::from_u128(22),
@@ -352,7 +405,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         let policy = make_policy(currency);
         let allocation: Allocation = serde_json::from_value(fixture["allocation"].clone()).unwrap();
         let requested = targets[index];
-        let quote = save_quote(&store, scope, fixture).await;
+        let (quote_id, offer) = save_quote(&store, scope, fixture).await;
         let target = Command {
             command_id: Uuid::new_v4(),
             plan_id: allocation.plan_id,
@@ -362,15 +415,43 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         };
         let selection = Selection {
             target,
-            quote_id: quote.quote_id,
+            quote_id,
+            offer_pin: offer.pin(),
         };
         assert_eq!(
-            store.claim(&buyer, &local, selection, now).await,
+            store.claim(&buyer, &local, selection, &policy, now).await,
             Err(StatusCode::NOT_FOUND)
         );
         peer.register_buy(&store, &caller, scope, requested)
             .await
             .unwrap();
+        let original_quote = store
+            .quotes
+            .get(scope, quote_id, DraftView::ConfiguredUnits)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.claim(&buyer, &local, selection, &policy, now).await,
+            Err(INVALID)
+        );
+        store
+            .quotes
+            .bind_offer(scope, quote_id, offer.clone(), now)
+            .await
+            .unwrap();
+        store
+            .quotes
+            .bind_offer(scope, quote_id, offer.clone(), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .quotes
+                .get(scope, quote_id, DraftView::ConfiguredUnits)
+                .await
+                .unwrap(),
+            original_quote
+        );
         peer.register_buy(&store, &caller, scope, requested)
             .await
             .unwrap();
@@ -379,6 +460,64 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             ..target
         };
         if results.is_empty() {
+            let mut changed_offer = fixture["offer"].clone();
+            changed_offer["offer_revision"] = json!(2);
+            let changed_offer: Offer = serde_json::from_value(changed_offer).unwrap();
+            assert!(matches!(
+                store
+                    .quotes
+                    .bind_offer(scope, quote_id, changed_offer.clone(), now)
+                    .await,
+                Err(supplier_quotes::Failure::Conflict)
+            ));
+            assert_eq!(
+                store
+                    .claim(
+                        &buyer,
+                        &local,
+                        Selection {
+                            offer_pin: changed_offer.pin(),
+                            ..selection
+                        },
+                        &policy,
+                        now
+                    )
+                    .await,
+                Err(INVALID)
+            );
+            assert_eq!(
+                store.claim(&buyer, &local, selection, &policy, later).await,
+                Err(INVALID)
+            );
+
+            let foreign_scope = Scope {
+                organization_id: Uuid::new_v4(),
+                ..scope
+            };
+            let mut foreign_fixture = fixture.clone();
+            foreign_fixture["quote_id"] = json!(Uuid::new_v4());
+            let (foreign_quote, foreign_offer) =
+                save_quote(&store, foreign_scope, &foreign_fixture).await;
+            store
+                .quotes
+                .bind_offer(foreign_scope, foreign_quote, foreign_offer, now)
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .claim(
+                        &buyer,
+                        &local,
+                        Selection {
+                            quote_id: foreign_quote,
+                            ..selection
+                        },
+                        &policy,
+                        now
+                    )
+                    .await,
+                Err(StatusCode::NOT_FOUND)
+            );
             legacy_sample["payload"]["planId"] = json!(allocation.plan_id);
             legacy_sample["messageId"] = json!(Uuid::new_v4());
             assert_eq!(
@@ -446,12 +585,12 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             );
 
             assert_eq!(
-                store.claim(&issuer, &local, selection, now).await,
+                store.claim(&issuer, &local, selection, &policy, now).await,
                 Err(StatusCode::FORBIDDEN)
             );
             for outside in [headers(PLAN, ORG), headers(TENANT, PLAN)] {
                 assert_eq!(
-                    store.claim(&buyer, &outside, selection, now).await,
+                    store.claim(&buyer, &outside, selection, &policy, now).await,
                     Err(StatusCode::FORBIDDEN)
                 );
                 assert_eq!(
@@ -462,7 +601,9 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                     StatusCode::FORBIDDEN
                 );
                 assert_eq!(
-                    store.claim(&foreign_buyer, &outside, selection, now).await,
+                    store
+                        .claim(&foreign_buyer, &outside, selection, &policy, now)
+                        .await,
                     Err(StatusCode::NOT_FOUND)
                 );
                 assert_eq!(
@@ -483,21 +624,27 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
 
             for (field, wrong) in [
                 ("supplier_id", json!(Uuid::new_v4())),
-                ("ordered_purchase", json!({"unit":"EA","value":"2"})),
+                ("ordered_purchase", json!({"unit":"CASE","value":"3"})),
             ] {
                 let mut quote_fixture = fixture.clone();
                 quote_fixture["quote_id"] = json!(Uuid::new_v4());
                 quote_fixture["allocation"][field] = wrong;
-                let bad_quote = save_quote(&store, scope, &quote_fixture).await;
+                let (bad_quote, offer) = save_quote(&store, scope, &quote_fixture).await;
+                store
+                    .quotes
+                    .bind_offer(scope, bad_quote, offer, now)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     store
                         .claim(
                             &buyer,
                             &local,
                             Selection {
-                                quote_id: bad_quote.quote_id,
+                                quote_id: bad_quote,
                                 ..selection
                             },
+                            &policy,
                             now
                         )
                         .await,
@@ -516,12 +663,15 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         };
         // The authorized retry can race a response loss and must get the same draft.
         let (first, retry) = tokio::join!(
-            store.claim(&buyer, &local, selection, now),
-            store.claim(&buyer, &local, selection, now),
+            store.claim(&buyer, &local, selection, &policy, now),
+            store.claim(&buyer, &local, selection, &policy, now),
         );
         assert_eq!(first, Ok(target.draft_id));
         assert_eq!(retry, first);
-        assert_eq!(store.claim(&buyer, &local, rival, now).await, Err(CONFLICT));
+        assert_eq!(
+            store.claim(&buyer, &local, rival, &policy, now).await,
+            Err(CONFLICT)
+        );
         assert_eq!(
             store
                 .claim(
@@ -534,24 +684,140 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                         },
                         ..rival
                     },
+                    &policy,
                     now
                 )
                 .await,
             Err(CONFLICT)
         );
 
-        let mut decisions = vec![json!({"stage":"review","actor":Uuid::from_u128(31)})];
-        if expected_amount == "100.00" {
-            decisions.push(json!({"stage":"budget","actor":Uuid::from_u128(32)}));
+        let stage = |key: &str| Intent {
+            command_id: Uuid::new_v4(),
+            terms_revision: 1,
+            policy_id,
+            policy_revision: 1,
+            stage_key: key.into(),
+        };
+        let first = stage("review");
+        let second = stage("budget");
+        let stale_intent = Intent {
+            terms_revision: 2,
+            ..first.clone()
+        };
+        assert_eq!(
+            store
+                .approve(&reviewer, &local, target, stale_intent, &policy, now)
+                .await,
+            Err(CONFLICT)
+        );
+        let other_allocation = Command {
+            allocation_id: Uuid::new_v4(),
+            ..target
+        };
+        assert_eq!(
+            store
+                .approve(
+                    &reviewer,
+                    &local,
+                    other_allocation,
+                    first.clone(),
+                    &policy,
+                    now
+                )
+                .await,
+            Err(CONFLICT)
+        );
+        assert_eq!(
+            store
+                .issue(&issuer, &local, command, &policy, now)
+                .await
+                .unwrap_err(),
+            CONFLICT
+        );
+        assert_eq!(
+            store
+                .approve(&reviewer, &local, target, second.clone(), &policy, now)
+                .await,
+            Err(CONFLICT)
+        );
+        assert_eq!(
+            store
+                .approve(
+                    &editor_with_approval,
+                    &local,
+                    target,
+                    first.clone(),
+                    &policy,
+                    now
+                )
+                .await,
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            store
+                .approve(&issuer, &local, target, first.clone(), &policy, now)
+                .await,
+            Err(StatusCode::FORBIDDEN)
+        );
+        for outside in [headers(PLAN, ORG), headers(TENANT, PLAN)] {
+            assert_eq!(
+                store
+                    .approve(
+                        &foreign_reviewer,
+                        &outside,
+                        target,
+                        first.clone(),
+                        &policy,
+                        now
+                    )
+                    .await,
+                Err(StatusCode::NOT_FOUND)
+            );
         }
-        let approved = json!({
-            "draft_id": target.draft_id, "terms_revision": 1, "quote": quote,
-            "editor": ACTOR, "policy_id": policy_id, "policy_revision": 1,
-            "policy_snapshot": policy.snapshot(), "decisions": decisions,
-        });
-        store.collection(TERMS).insert_one(doc! {
-            "_id": scoped(scope, target.draft_id), "approval": bson::to_document(&approved).unwrap(),
-        }).await.unwrap();
+        let first_result = store
+            .approve(&reviewer, &local, target, first.clone(), &policy, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .approve(&reviewer, &local, target, first.clone(), &policy, now)
+                .await,
+            Ok(first_result.clone())
+        );
+        assert_eq!(
+            store
+                .approve(&budget, &local, target, first.clone(), &policy, now)
+                .await,
+            Err(CONFLICT)
+        );
+        if expected_amount == "100.00" {
+            assert_eq!(
+                store
+                    .issue(&issuer, &local, command, &policy, now)
+                    .await
+                    .unwrap_err(),
+                CONFLICT
+            );
+            assert_eq!(
+                store
+                    .approve(&reviewer, &local, target, second.clone(), &policy, now)
+                    .await,
+                Err(StatusCode::FORBIDDEN)
+            );
+            store
+                .approve(&budget, &local, target, second, &policy, now)
+                .await
+                .unwrap();
+        }
+        for excluded in [&editor_with_approval, &reviewer] {
+            assert_eq!(
+                store
+                    .issue(excluded, &local, command, &policy, now)
+                    .await
+                    .unwrap_err(),
+                StatusCode::FORBIDDEN
+            );
+        }
 
         if results.is_empty() {
             assert_eq!(
@@ -568,44 +834,21 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                     .unwrap_err(),
                 INVALID
             );
-            let terms_key = doc! {"_id": scoped(scope, target.draft_id)};
-            let mut self_approval = approved.clone();
-            self_approval["decisions"][0]["actor"] = json!(ACTOR);
-            store
-                .collection(TERMS)
-                .update_one(
-                    terms_key.clone(),
-                    doc! {
-                        "$set": {"approval": bson::to_document(&self_approval).unwrap()},
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(
+            for (path, wrong) in [
+                ("exact_offer.offer_revision", bson::Bson::Int32(2)),
+                (
+                    "exact_offer.tier.unit_price.amount",
+                    bson::Bson::String("0.46".into()),
+                ),
+                (
+                    "exact_offer.tier.unit_price.currency",
+                    bson::Bson::String("USD".into()),
+                ),
+            ] {
+                let filter = doc! {"draft.draft_id": quote_id.to_string()};
                 store
-                    .issue(&issuer, &local, command, &policy, now)
-                    .await
-                    .unwrap_err(),
-                INVALID
-            );
-            store
-                .collection(TERMS)
-                .update_one(
-                    terms_key,
-                    doc! {
-                        "$set": {"approval": bson::to_document(&approved).unwrap()},
-                    },
-                )
-                .await
-                .unwrap();
-            for (field, wrong) in [("amount", "0.46"), ("currency", "USD")] {
-                let path = format!("quote.offer.tier.unit_price.{field}");
-                store
-                    .collection(QUOTES)
-                    .update_one(
-                        doc! {"_id": scoped(scope, quote.quote_id)},
-                        doc! {"$set": {path: wrong}},
-                    )
+                    .collection("configured_supplier_quote_drafts")
+                    .update_one(filter.clone(), doc! {"$set": {path: wrong}})
                     .await
                     .unwrap();
                 assert_eq!(
@@ -616,10 +859,10 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                     INVALID
                 );
                 store
-                    .collection(QUOTES)
+                    .collection("configured_supplier_quote_drafts")
                     .update_one(
-                        doc! {"_id": scoped(scope, quote.quote_id)},
-                        doc! {"$set": {"quote": bson::to_document(&quote).unwrap()}},
+                        filter,
+                        doc! {"$set": {"exact_offer": bson::to_document(&offer).unwrap()}},
                     )
                     .await
                     .unwrap();
@@ -641,7 +884,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                     .issue(&issuer, &local, command, &eur_only, now)
                     .await
                     .unwrap_err(),
-                INVALID
+                CONFLICT
             );
         }
         let different_issue = Command {
@@ -687,7 +930,11 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
 
     // Drop the reply and reopen the same database with a fresh owner/client.
     // Replays must precede any current quote or validity lookup.
-    store.collection(QUOTES).delete_many(doc! {}).await.unwrap();
+    store
+        .collection("configured_supplier_quote_drafts")
+        .delete_many(doc! {})
+        .await
+        .unwrap();
     drop(store);
     let restarted = connect().await;
     let mut replay_headers = wire;
@@ -708,7 +955,9 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     }
     for (selection, winner, expected) in results {
         assert_eq!(
-            restarted.claim(&buyer, &local, selection, later).await,
+            restarted
+                .claim(&buyer, &local, selection, &policy, later)
+                .await,
             Ok(winner.draft_id)
         );
         assert_eq!(
