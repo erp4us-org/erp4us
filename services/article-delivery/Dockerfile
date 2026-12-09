@@ -18,6 +18,7 @@ FROM debian:bookworm-20261104-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
         bsdutils=1:2.38.1-5+deb12u4 libblkid1=2.38.1-5+deb12u4 \
+        libc-bin=2.36-9+deb12u15 libc6=2.36-9+deb12u15 \
         libmount1=2.38.1-5+deb12u4 libuuid1=2.38.1-5+deb12u4 \
         util-linux=2.38.1-5+deb12u4 \
         libpam-modules=1.5.2-6+deb12u3 libpam-modules-bin=1.5.2-6+deb12u3 \
