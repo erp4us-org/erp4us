@@ -29,6 +29,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod configured_quote_http;
 mod expected_supply_http;
 mod line_lifecycle_http;
 mod line_lifecycle_store;
@@ -614,6 +615,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(manual_draft_http::routes())
             .merge(manual_preview_http::routes())
             .merge(supplier_quote_http::routes())
+            .merge(configured_quote_http::routes())
             .merge(supplier_confirmation_http::routes())
             .merge(supplier_confirmation_http::observed_delivery_routes(
                 receipt_timing_enabled,

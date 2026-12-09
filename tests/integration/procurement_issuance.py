@@ -6,6 +6,7 @@ import json
 from uuid import UUID, uuid4
 
 from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
+from procurement_configured_selection import select
 from procurement_handoff import COMPOSE, PROCUREMENT, manage
 from procurement_supplier_confirmation import apply_dates
 from procurement_supplier_confirmation import exercise as exercise_supplier_confirmation
@@ -35,7 +36,7 @@ def check_unissued(base, approval):
         assert purchase(base, bearer=issuer)[0] == 404
 
 
-def exercise(proposal, original_terms, original_command, requested_key, requested_delivery):
+def exercise(proposal, original_terms, original_command, requested_key, requested_delivery, planned_quotes):
     base = f"/v1/procurement/proposals/by-plan/{proposal['plan_id']}"
     inventory = f"/v1/inventory/reservations/{proposal['order_id']}/{proposal['line_id']}"
     plan_status, _, plan_before = request(inventory + "/material-plan", origin=INVENTORY)
@@ -46,6 +47,10 @@ def exercise(proposal, original_terms, original_command, requested_key, requeste
     assert status == 200 and terms["revision"] > original_terms["revision"]
     status, _, pending = call(base + "/approval")
     assert status == 200 and pending["state"] == "pending"
+    quote, replay_selection = select(base, terms, pending, planned_quotes, call)
+    terms = {**terms, "revision": quote["terms_revision"]}
+    status, _, pending = call(base + "/approval")
+    assert status == 200 and pending["state"] == "pending" and pending["terms_revision"] == terms["revision"]
     issuer = token(subject="synthetic-purchase-issuer")
     approver = token(subject="synthetic-department-approver")
     reviewer = token(subject="synthetic-budget-approver")
@@ -111,6 +116,24 @@ def exercise(proposal, original_terms, original_command, requested_key, requeste
                 for line in lines if "requested_delivery" in line}
 
     snapshot = stored_issuance()
+    def quoted(lines):
+        return [line["configured_quote"] for line in lines if "configured_quote" in line]
+
+    assert quoted(snapshot["batch"]["orders"][0]["lines"]) == [planned_quotes["compatible"]]
+    assert quoted(snapshot["approvedTerms"]["terms"]["lines"]) == [planned_quotes["compatible"]]
+    expected_source = {
+        "plan_id": proposal["plan_id"], "lines": sorted([
+            {"purchase_order_id": order["purchase_order_id"], "purchase_line_id": line["purchase_line_id"],
+             "sku": line["sku"], "revision": line["revision"], "unit": "EA", "ordered_pieces": line["pieces"]}
+            for line in order["lines"]
+        ], key=lambda line: line["purchase_line_id"]),
+    }
+
+    def verify_receipt_source():
+        receiver = token(subject="synthetic-planned-quote-receiver")
+        assert call(base + "/purchase-orders/receipt-source", bearer=receiver)[0::2] == (200, expected_source)
+
+    verify_receipt_source()
     assert requests(snapshot["batch"]["orders"][0]["lines"]) == {requested_key: requested_delivery}
     assert requests(snapshot["approvedTerms"]["terms"]["lines"]) == {requested_key: requested_delivery}
     assert snapshot["batch"]["origin"]["intent"]["terms_revision"] == terms["revision"]
@@ -161,6 +184,14 @@ def exercise(proposal, original_terms, original_command, requested_key, requeste
     assert purchase(base)[2] == batch
     status, _, replay = purchase(base, issue, bearer=issuer)
     assert status == 200 and replay == batch
+    verify_receipt_source()
+    try:
+        manage("stop", "master-data")
+        replay_selection()
+        verify_receipt_source()
+    finally:
+        manage("start", "master-data")
+    wait_until_ready()
     assert stored_issuance() == snapshot
     assert request(inventory, origin=INVENTORY)[2] == reservation_before
     assert request(inventory + "/material-plan", origin=INVENTORY)[2] == plan_before

@@ -178,7 +178,8 @@ def initialize():
             "grants": [
                 {"tenant_id": tenant, "organization_id": organization,
                  "permissions": [permission for permission in QUOTE_PERMISSIONS if permission != PACK_READ]
-                 + [UNIT_ROLES_READ]}
+                 + [UNIT_ROLES_READ, "master-data.article.read", "procurement.proposal.read",
+                    "procurement.proposal.terms.write"]}
                 for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
                                              (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],
@@ -233,6 +234,11 @@ def initialize():
                 for tenant, org in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
                                     (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],
+        },
+        "synthetic-planned-quote-receiver": {
+            "actor_id": "c0da636a-9c2d-4362-9fb5-310aaeb50446",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["procurement.purchase-order.receipt-source.read"]}],
         },
         "synthetic-confirmation-buyer": {
             "actor_id": "ace8ab00-15d7-435e-8ee2-c136858be102",

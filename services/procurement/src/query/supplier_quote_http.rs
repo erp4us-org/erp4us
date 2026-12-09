@@ -24,10 +24,10 @@ use serde::Serialize;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
-const READ: &str = "procurement.supplier-quote-draft.read";
+pub(super) const READ: &str = "procurement.supplier-quote-draft.read";
 const WRITE: &str = "procurement.supplier-quote-draft.write";
 const RULE_READ: &str = "master-data.article-pack-rule.read";
-const ROLES_READ: &str = "master-data.article-unit-roles.read";
+pub(super) const ROLES_READ: &str = "master-data.article-unit-roles.read";
 const BODY_LIMIT: usize = 4096;
 
 pub(super) fn routes() -> Router<Api> {
@@ -310,7 +310,7 @@ async fn calculate(
         .map_err(Into::into)
 }
 
-async fn article_evidence<T: serde::de::DeserializeOwned>(
+pub(super) async fn article_evidence<T: serde::de::DeserializeOwned>(
     article: Uuid,
     path: &str,
     bearer: &HeaderValue,

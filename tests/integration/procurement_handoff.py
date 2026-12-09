@@ -203,7 +203,7 @@ def exercise(plan, expected):
     assert draft()[2] == proposal and handoff(send=True)[2]["event_id"] == sent["event_id"]
     print("Pending handoff survived outage; one exact draft survived replay, rejected conflicts and foreign scope")
     if os.getenv("ERP4US_PURCHASE_TERMS_E2E") == "1":
-        from procurement_terms import exercise as exercise_terms
+        from procurement_terms import PRICES, exercise as exercise_terms
         from procurement_manual_drafts import exercise as exercise_manual_drafts
         from procurement_manual_preview import exercise as exercise_manual_preview
         from procurement_supplier_quotes import exercise as exercise_supplier_quotes
@@ -215,5 +215,12 @@ def exercise(plan, expected):
             # The quote proof recreates Procurement; preserve the active policy
             # for the approval and issuance checks that follow.
             quote_compose = partial(manage, "-f", "compose.procurement-approvals.yaml")
-        exercise_supplier_quotes(PROCUREMENT, quote_compose)
-        exercise_terms(proposal)
+        prepare_quotes = None
+        if os.getenv("ERP4US_PURCHASE_ISSUANCE_E2E") == "1":
+            from procurement_configured_selection import prepare
+
+            def prepare_quotes(call):
+                return prepare(proposal, call, PRICES)
+
+        planned_quotes = exercise_supplier_quotes(PROCUREMENT, quote_compose, prepare_quotes)
+        exercise_terms(proposal, planned_quotes)

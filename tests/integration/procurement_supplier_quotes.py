@@ -12,7 +12,7 @@ from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZA
 from smoke import request, wait_until_ready
 
 
-def exercise(origin, manage):
+def exercise(origin, manage, prepare_planned_quotes=None):
     if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         raise RuntimeError("Supplier quote tests require an isolated, named project")
 
@@ -30,13 +30,13 @@ def exercise(origin, manage):
         manage("-f", str(overlay), "up", "--no-deps", "--no-build", "-d", "procurement")
         wait_until_ready(origin)
         try:
-            exercise_quotes(origin, manage)
+            return exercise_quotes(origin, manage, prepare_planned_quotes)
         finally:
             manage("up", "--no-deps", "--no-build", "-d", "procurement")
             wait_until_ready(origin)
 
 
-def exercise_quotes(origin, manage):
+def exercise_quotes(origin, manage, prepare_planned_quotes):
     fixture = json.loads(Path("contracts/examples/procurement/supplier-quote-draft-v1.json").read_text())
     policy_fixture = json.loads(
         Path("contracts/examples/procurement/supplier-quote-policy-versioned.json").read_text()
@@ -286,6 +286,7 @@ def exercise_quotes(origin, manage):
     configured_target, configured_command, configured_receipt, configured_buyer = exercise_configured(
         master, article, call, prefix, command["terms"], buyer, foreign_supplier["id"],
     )
+    planned_quotes = prepare_planned_quotes(call) if prepare_planned_quotes else None
 
     manage("restart", "procurement")
     wait_until_ready(origin)
@@ -318,6 +319,7 @@ def exercise_quotes(origin, manage):
     assert (rule["tenant_id"], rule["organization_id"]) == (TENANT, ORGANIZATION)
     assert call(target=f"/v1/procurement/proposals/by-plan/{draft_id}", bearer=token())[0] == 404
     print("Supplier quote draft preserved exact terms, scope and replay after a pack revision, restart and outage")
+    return planned_quotes
 
 
 def exercise_configured(master, article, call, prefix, terms, legacy_buyer, foreign_supplier):

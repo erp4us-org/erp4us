@@ -12,7 +12,7 @@ const MATCH_LIMIT: usize = 5;
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Candidate {
     #[serde(with = "canonical_id")]
-    id: Uuid,
+    pub(crate) id: Uuid,
     sku: String,
     pub(crate) name: String,
     revision: u32,

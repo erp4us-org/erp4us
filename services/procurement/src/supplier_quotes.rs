@@ -93,7 +93,7 @@ fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<T,
     JsonObject::deserialize(input).map(|JsonObject(value)| value)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct PackRule {
     #[serde(with = "canonical_id")]
     pub rule_id: Uuid,
@@ -111,7 +111,7 @@ pub(super) struct PackRule {
     stock_scale: u8,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Calculation {
     terms: Terms,
     supplier: Supplier,
@@ -130,13 +130,13 @@ pub(super) enum Evidence {
     UnitRoles(UnitRoles),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Money {
     amount: String,
     currency: Currency,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Rounding {
     policy: String,
     revision: i32,
@@ -195,12 +195,74 @@ impl Calculation {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Draft {
     #[serde(with = "canonical_id")]
     draft_id: Uuid,
     status: Status,
     calculation: Calculation,
+}
+
+impl Draft {
+    pub(super) fn id(&self) -> Uuid {
+        self.draft_id
+    }
+
+    pub(super) fn calculation(&self) -> &Calculation {
+        &self.calculation
+    }
+}
+
+impl Calculation {
+    pub(super) fn article_id(&self) -> Uuid {
+        self.terms.article_id
+    }
+
+    pub(super) fn supplier_id(&self) -> Uuid {
+        self.terms.supplier_id
+    }
+
+    pub(super) fn matches_stock_pieces(&self, pieces: u64) -> bool {
+        self.stock_quantity.unit == "EA" && self.stock_quantity.value == pieces.to_string()
+    }
+
+    pub(super) fn matches_legacy_price(
+        &self,
+        price: crate::terms::Cents,
+        total: crate::terms::Cents,
+    ) -> bool {
+        let basis = &self.terms.unit_price;
+        basis.currency == Currency::Eur
+            && basis.per.unit == "EA"
+            && basis.per.value == "1"
+            && price.canonical_decimal() == basis.amount
+            && total.to_string() == self.rounded_net.amount
+    }
+
+    pub(super) fn validate_configured(&self, scope: Scope) -> Result<(), Failure> {
+        let roles = self.unit_roles.as_ref().ok_or(Failure::Unavailable)?;
+        roles.validate(scope, self.article_id())?;
+        if self.supplier.id != self.supplier_id() {
+            return Err(Failure::Unavailable);
+        }
+        let expected = self
+            .terms
+            .clone()
+            .calculate(
+                Evidence::UnitRoles(roles.clone()),
+                self.supplier.clone(),
+                Policy::HalfUp,
+            )
+            .map_err(|_| Failure::Unavailable)?;
+        if *self != expected {
+            return Err(Failure::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn matches_roles(&self, roles: &UnitRoles) -> bool {
+        self.unit_roles.as_ref() == Some(roles)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

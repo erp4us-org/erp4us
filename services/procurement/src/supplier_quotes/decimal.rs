@@ -14,7 +14,7 @@ pub(super) struct Decimal {
     scale: u8,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct ExactNet {
     numerator: String,
     denominator: String,
