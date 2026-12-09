@@ -142,11 +142,11 @@ impl Record {
         .map_err(|_| Failure::Unavailable)
     }
 
-    pub(super) fn replay(
+    pub(super) fn replay<T>(
         self,
         command: &Command,
         actor_id: Uuid,
-        current: &Review<'_, impl Sized>,
+        current: &Review<'_, T>,
     ) -> Result<Approval, Failure> {
         if self.schema_version != 1
             || self.original_result.proposal_id != current.target.proposal_id

@@ -202,15 +202,15 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     let now = timestamp("2026-11-28T08:00:00Z");
     let later = timestamp("2026-12-02T08:00:00Z");
     let policy_id = Uuid::new_v4();
-    let make_policy = |currency: Currency| {
+    let make_policy = |currency: Currency, budget_at: &str| {
         Policy::parse_exact(&serde_json::to_vec(&json!({
         "schema_version": 1, "tenant_id": TENANT, "organization_id": ORG,
         "policy_id": policy_id, "revision": 1, "currency": currency.code(),
         "require_distinct_approvers": true,
-        "stages": [{"key":"review","minimum_amount":"0.00"}, {"key":"budget","minimum_amount":"10.00"}],
+        "stages": [{"key":"review","minimum_amount":"0.00"}, {"key":"budget","minimum_amount":budget_at}],
     })).unwrap(), currency).unwrap()
     };
-    let policy = make_policy(Currency::Eur);
+    let policy = make_policy(Currency::Eur, "10.00");
 
     let fixtures = orders();
     let mut case = quote_from(&fixtures[0], 0);
@@ -402,7 +402,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     .into_iter()
     .enumerate()
     {
-        let policy = make_policy(currency);
+        let policy = make_policy(currency, "10.00");
         let allocation: Allocation = serde_json::from_value(fixture["allocation"].clone()).unwrap();
         let requested = targets[index];
         let (quote_id, offer) = save_quote(&store, scope, fixture).await;
@@ -778,6 +778,11 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             .approve(&reviewer, &local, target, first.clone(), &policy, now)
             .await
             .unwrap();
+        let first_view = serde_json::to_value(&first_result).unwrap();
+        assert_eq!(first_view["proposal_id"], json!(target.draft_id));
+        assert_eq!(first_view["plan_id"], json!(target.plan_id));
+        assert_eq!(first_view["total"], expected_amount);
+        assert_eq!(first_view["currency"], currency.code());
         assert_eq!(
             store
                 .approve(&reviewer, &local, target, first.clone(), &policy, now)
@@ -791,6 +796,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             Err(CONFLICT)
         );
         if expected_amount == "100.00" {
+            assert_eq!(first_view["state"], "pending");
             assert_eq!(
                 store
                     .issue(&issuer, &local, command, &policy, now)
@@ -804,10 +810,22 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                     .await,
                 Err(StatusCode::FORBIDDEN)
             );
-            store
+            let completed = store
                 .approve(&budget, &local, target, second, &policy, now)
                 .await
                 .unwrap();
+            assert_eq!(
+                serde_json::to_value(completed).unwrap()["state"],
+                "approved"
+            );
+            assert_eq!(
+                store
+                    .approve(&reviewer, &local, target, first.clone(), &policy, later)
+                    .await,
+                Ok(first_result)
+            );
+        } else {
+            assert_eq!(first_view["state"], "approved");
         }
         for excluded in [&editor_with_approval, &reviewer] {
             assert_eq!(
@@ -820,6 +838,14 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         }
 
         if results.is_empty() {
+            let changed_policy = make_policy(currency, "20.00");
+            assert_eq!(
+                store
+                    .issue(&issuer, &local, command, &changed_policy, now)
+                    .await
+                    .unwrap_err(),
+                CONFLICT
+            );
             assert_eq!(
                 store
                     .issue(&buyer, &local, command, &policy, now)
@@ -878,7 +904,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         }
 
         if currency == Currency::Usd {
-            let eur_only = make_policy(Currency::Eur);
+            let eur_only = make_policy(Currency::Eur, "10.00");
             assert_eq!(
                 store
                     .issue(&issuer, &local, command, &eur_only, now)

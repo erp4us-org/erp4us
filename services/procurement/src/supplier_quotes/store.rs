@@ -262,20 +262,21 @@ impl Store {
         scope: Scope,
         draft_id: Uuid,
         session: &mut ClientSession,
-    ) -> Result<SelectedQuote, Failure> {
-        let row = self
+    ) -> Result<SelectedQuote, crate::terms_store::TransactionError<Failure>> {
+        use crate::terms_store::TransactionError::Rule;
+
+        let mut row = self
             .0
             .find_one(key(scope, draft_id))
             .max_time(DB_TIMEOUT)
             .session(session)
-            .await
-            .map_err(|_| Failure::Unavailable)?
-            .ok_or(Failure::NotFound)?;
+            .await?
+            .ok_or(Rule(Failure::NotFound))?;
         if row.schema_version != SCHEMA_VERSION {
-            return Err(Failure::Unavailable);
+            return Err(Rule(Failure::Unavailable));
         }
-        let offer = row.exact_offer.clone().ok_or(Failure::Invalid)?;
-        let draft = row.into_draft(DraftView::ConfiguredUnits)?;
+        let offer = row.exact_offer.take().ok_or(Rule(Failure::Invalid))?;
+        let draft = row.into_draft(DraftView::ConfiguredUnits).map_err(Rule)?;
         Ok(SelectedQuote { draft, offer })
     }
 

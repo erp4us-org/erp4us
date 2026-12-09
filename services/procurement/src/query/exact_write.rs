@@ -387,30 +387,7 @@ impl Store {
             }
             return Err(WriteError::Rule(CONFLICT));
         }
-        let allocation: Allocation = self
-            .load(
-                ALLOCATIONS,
-                scope,
-                target.allocation_id,
-                "allocation",
-                session,
-            )
-            .await?;
-        let quote = self
-            .quotes
-            .exact_in(scope, selection.quote_id, session)
-            .await
-            .map_err(|error| WriteError::Rule(error.into()))?;
-        if allocation.plan_id != target.plan_id
-            || allocation.allocation_id != target.allocation_id
-            || quote.draft.id() != selection.quote_id
-            || quote.offer.pin() != selection.offer_pin
-        {
-            return Err(WriteError::Rule(INVALID));
-        }
-        quote
-            .check(&allocation, scope, now)
-            .map_err(|_| WriteError::Rule(INVALID))?;
+        let (allocation, quote) = self.load_selection(scope, selection, now, session).await?;
         let (currency, cents, _) = quote
             .budget_amount()
             .map_err(|_| WriteError::Rule(INVALID))?;
@@ -518,24 +495,39 @@ impl Store {
         now: Timestamp,
         session: &mut ClientSession,
     ) -> Result<(), WriteError> {
-        let selection = terms.selection;
-        let allocation: Allocation = self
-            .load(
-                ALLOCATIONS,
-                scope,
-                selection.target.allocation_id,
-                "allocation",
-                session,
-            )
+        let (allocation, quote) = self
+            .load_selection(scope, terms.selection, now, session)
             .await?;
+        if allocation != terms.allocation || quote != terms.quote {
+            return Err(WriteError::Rule(INVALID));
+        }
+        Ok(())
+    }
+
+    async fn load_selection(
+        &self,
+        scope: Scope,
+        selection: Selection,
+        now: Timestamp,
+        session: &mut ClientSession,
+    ) -> Result<(Allocation, SelectedQuote), WriteError> {
+        let record = self
+            .collection(ALLOCATIONS)
+            .find_one(doc! {"_id": scoped(scope, selection.target.allocation_id)})
+            .max_time(DB_TIMEOUT)
+            .session(&mut *session)
+            .await?
+            .ok_or(WriteError::Rule(StatusCode::NOT_FOUND))?;
+        let allocation: Allocation = decode(&record, "allocation")?;
         let quote = self
             .quotes
             .exact_in(scope, selection.quote_id, session)
             .await
-            .map_err(|error| WriteError::Rule(error.into()))?;
-        if allocation != terms.allocation
-            || quote != terms.quote
-            || allocation.plan_id != selection.target.plan_id
+            .map_err(|error| match error {
+                TransactionError::Rule(error) => WriteError::Rule(error.into()),
+                TransactionError::Database(error) => WriteError::Database(error),
+            })?;
+        if allocation.plan_id != selection.target.plan_id
             || allocation.allocation_id != selection.target.allocation_id
             || quote.draft.id() != selection.quote_id
             || quote.offer.pin() != selection.offer_pin
@@ -544,7 +536,8 @@ impl Store {
         }
         quote
             .check(&allocation, scope, now)
-            .map_err(|_| WriteError::Rule(INVALID))
+            .map_err(|_| WriteError::Rule(INVALID))?;
+        Ok((allocation, quote))
     }
 
     async fn claim_record(
@@ -576,24 +569,6 @@ impl Store {
         let decisions = bson::from_bson(bson::Bson::Array(decisions.clone()))
             .map_err(|_| WriteError::Rule(UNAVAILABLE))?;
         Ok((terms, decisions))
-    }
-
-    async fn load<T: DeserializeOwned>(
-        &self,
-        collection: &str,
-        scope: Scope,
-        id: Uuid,
-        field: &str,
-        session: &mut ClientSession,
-    ) -> Result<T, WriteError> {
-        let record = self
-            .collection(collection)
-            .find_one(doc! {"_id": scoped(scope, id)})
-            .max_time(DB_TIMEOUT)
-            .session(session)
-            .await?
-            .ok_or(WriteError::Rule(StatusCode::NOT_FOUND))?;
-        decode(&record, field)
     }
 }
 
