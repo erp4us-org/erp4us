@@ -1,0 +1,13 @@
+# Opt-in for the disposable NovaMotion source proof only.
+services:
+  procurement:
+    environment:
+      ERP4US_PROCUREMENT_SUPPLIER_QUOTE_REVIEW_KEY_FILE: /tmp/quote-review-key
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        head -c 32 /dev/urandom > /tmp/quote-review-key
+        exec /usr/local/bin/procurement serve
+    tmpfs: ["/tmp"]

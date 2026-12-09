@@ -227,7 +227,7 @@ dispatch operations outside the fixed read catalog.
 Responses have `Cache-Control: no-store`. HTTP 200 has a `kind`:
 
 - `answer`: `source` (`deterministic` or `model`), `evidence` (relative owner
-  GET path and filters), and `data` (the unchanged documented owner success
+  path, including any GET filters), and `data` (the unchanged documented owner success
   representation). An empty list remains an owner answer.
 - `no_match`: `source` and `evidence` for an exact SKU lookup with no scoped
   match. `no_stock_evidence` means the Inventory owner reported no persisted
@@ -241,11 +241,66 @@ Responses have `Cache-Control: no-store`. HTTP 200 has a `kind`:
 Invalid bodies/selectors return 400 (oversize bodies 413, wrong content type
 415); a missing/invalid identity returns 401; missing grants or an unauthorized
 warehouse return 403. The owner still verifies the original bearer and both
-scope selectors on every GET. Overload is 429, body timeout is 408, and owner
+scope selectors on every request. Overload is 429, body timeout is 408, and owner
 outage or unsupported/inconsistent evidence is 503 (owner candidate overflow
 remains 422). The model deadline is 2 seconds and the owner read deadline is
 6 seconds. Dropped requests release local model and owner work; cancellation
 does not launch a fallback read or prove upstream work stopped.
+
+### Literal Article search v1 (#388)
+
+For the global search input (UI [#124](https://github.com/erp4us-org/erp4us-ui/issues/124)),
+send a literal query to the same scoped endpoint, for example
+`{"text":"Motro 48V","mode":"article_search_v1","allow_model":false}`.
+This explicit mode admits only Article SKU and name, ignores `allow_model`,
+and rejects warehouse, quote, and planned-line selections. Use up to 120
+characters and eight normalized terms. Other mode values
+return 400; omitting the mode preserves existing intent parsing and clarification.
+Registry and [Master Data](../../contracts/openapi/master-data-v1.yaml) both
+require `master-data.article.read` in the selected tenant and organization.
+The owner receives the bearer and verified scope selectors via
+`POST /v1/articles:search`; the query stays out of URLs and evidence paths.
+Invalid literal queries return 422 and unavailable owner evidence returns 503.
+
+An `answer` has source `deterministic`, evidence `/v1/articles:search`, and
+the owner's `{matches, truncated}` body (up to 10 Article summaries through
+Registry; Master Data accepts limits of 1–20). Use `id` for Article detail and
+`sku`, `name`, and `revision` to present the record. A complete empty result
+becomes `no_match`; an empty `answer` with `truncated: true` means the candidate
+budget was exceeded and the user can narrow the query. No partner, stock, or
+other records are searched in this mode. Queries perform no business writes.
+
+The owner trims outer whitespace and ranks binary whole-field equality first,
+then normalized whole-field equality, unordered token matches, prefixes of
+at least two characters, and one-edit matches (insertion, deletion,
+substitution, or adjacent transposition). Names use Unicode lowercase,
+`ß` → `ss`, NFC normalization, and alphanumeric tokens; diacritics are retained. The whole SKU
+also supports case-insensitive prefix/typo matching with its hyphens intact.
+Typos are limited to terms of 4–32 characters containing letters. Every query
+term must match the name to qualify there, and the weakest term determines
+the rank. Ties use ascending binary SKU order. Candidates are rechecked
+against the actual Article; sharing a search key alone cannot produce a hit.
+
+The scoped MongoDB index supports separate binary and normalized exact lanes
+and up to nine term lanes (eight query tokens plus a whole-SKU alternative).
+Each lane reads at most 64 candidate summaries plus one overflow probe in
+SKU order. Search never falls back to scanning the catalog, and the owner
+has a five-second request deadline for database work and ranking. `truncated`
+is set if any lane overflows or additional verified results exceed the
+requested limit. A broad query in a large catalog can miss a good match
+beyond a term lane's first 64 rows; exact whole-field matches have their own
+budget. These are live reads with no total count or pagination.
+
+The owner creates the versioned derived-key index and backfills missing keys
+in batches before listening. The initial index build visits the collection;
+subsequent starts use the indexed missing-key check. Registration and rename
+update keys atomically with the record. An interrupted backfill resumes from
+missing keys without changing Article revisions or emitting events. Stop old
+Master Data writers before upgrading: older binaries can read the records,
+but their renames do not maintain the keys. After a rollback that allowed old
+writes, stop writers and have the Master Data operator unset `search_keys_v1`
+on `master_data.articles` before restarting the new binary to rebuild the
+derived keys from current records.
 
 ### Saved supplier quotes for a planned purchase line (#385)
 

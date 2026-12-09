@@ -1,0 +1,233 @@
+use crate::domain::{ArticleSummary, validate_sku};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use unicode_normalization::UnicodeNormalization;
+
+const MAX_TERMS: usize = 8;
+const MAX_QUERY_CHARS: usize = 120;
+pub(crate) const MAX_RESULT_LIMIT: u8 = 20;
+const MIN_PREFIX: usize = 2;
+const FUZZY_LENGTH: std::ops::RangeInclusive<usize> = 4..=32;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    query: String,
+    #[serde(default = "default_limit")]
+    limit: u8,
+}
+
+const fn default_limit() -> u8 {
+    10
+}
+
+#[derive(Serialize)]
+pub(crate) struct Results {
+    pub(crate) matches: Vec<ArticleSummary>,
+    pub(crate) truncated: bool,
+}
+
+pub(crate) struct Query {
+    text: String,
+    terms: Vec<String>,
+    normalized_name: String,
+    normalized_sku: Option<String>,
+    pub(crate) limit: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Rank {
+    BinaryExact,
+    NormalizedExact,
+    Token,
+    Prefix,
+    Fuzzy,
+}
+
+impl Query {
+    pub(crate) fn new(request: Request) -> Option<Self> {
+        if request.query.chars().count() > MAX_QUERY_CHARS
+            || request.query.chars().any(char::is_control)
+            || !(1..=MAX_RESULT_LIMIT).contains(&request.limit)
+        {
+            return None;
+        }
+        let text = request.query.trim().to_owned();
+        let terms = tokenize(&text);
+        if !(1..=MAX_TERMS).contains(&terms.len()) {
+            return None;
+        }
+        let sku = text.to_ascii_uppercase();
+        Some(Self {
+            normalized_name: terms.join(" "),
+            normalized_sku: validate_sku(&sku).is_ok().then(|| sku.to_ascii_lowercase()),
+            text,
+            terms,
+            limit: usize::from(request.limit),
+        })
+    }
+
+    // Keep exact lanes independent of the term budget. A common prefix or a
+    // fuzzy collision must not evict an exact hit from the candidate set.
+    pub(crate) fn lanes(&self) -> impl Iterator<Item = Vec<String>> + '_ {
+        let binary = vec![key('b', &self.text)];
+        let normalized = std::iter::once(self.normalized_name.as_str())
+            .chain(self.normalized_sku.as_deref())
+            .map(|value| key('e', value))
+            .collect();
+        let terms: BTreeSet<&str> = self
+            .terms
+            .iter()
+            .map(String::as_str)
+            .chain(self.normalized_sku.as_deref())
+            .collect();
+        [binary, normalized]
+            .into_iter()
+            .chain(terms.into_iter().map(|term| {
+                let mut keys = deletion_keys(term);
+                keys.insert(key('t', term));
+                keys.insert(key('p', term));
+                keys.into_iter().collect()
+            }))
+    }
+
+    pub(crate) fn rank(&self, article: &ArticleSummary) -> Option<Rank> {
+        let sku = &article.sku;
+        let name = &article.name;
+        if self.text == *sku || self.text == *name {
+            return Some(Rank::BinaryExact);
+        }
+        let name_terms = tokenize(name);
+        let article_sku = sku.to_ascii_lowercase();
+        if self.normalized_name == name_terms.join(" ")
+            || self.normalized_sku.as_ref() == Some(&article_sku)
+        {
+            return Some(Rank::NormalizedExact);
+        }
+        let name_rank = self
+            .terms
+            .iter()
+            .map(|term| {
+                name_terms
+                    .iter()
+                    .filter_map(|word| term_rank(term, word))
+                    .min()
+            })
+            .try_fold(Rank::Token, |worst, rank| rank.map(|rank| worst.max(rank)));
+        let sku_rank = self
+            .normalized_sku
+            .as_deref()
+            .and_then(|query| term_rank(query, &article_sku));
+        name_rank.into_iter().chain(sku_rank).min()
+    }
+}
+
+fn tokenize(value: &str) -> Vec<String> {
+    // Lowercase before splitting so German and English use the same path.
+    let lower: String = value.to_lowercase().replace('ß', "ss").nfc().collect();
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn key(kind: char, value: &str) -> String {
+    format!("{kind}:{value}")
+}
+
+pub(crate) fn index_keys(sku: &str, name: &str) -> Vec<String> {
+    let sku_normalized = sku.to_ascii_lowercase();
+    let terms = tokenize(name);
+    let mut keys = BTreeSet::from([
+        key('b', sku),
+        key('b', name),
+        key('e', &sku_normalized),
+        key('e', &terms.join(" ")),
+    ]);
+    for term in terms.iter().chain(std::iter::once(&sku_normalized)) {
+        keys.insert(key('t', term));
+        for (byte, _) in term.char_indices().skip(MIN_PREFIX) {
+            // The terminal prefix is already represented by the token key.
+            keys.insert(key('p', &term[..byte]));
+        }
+        keys.extend(deletion_keys(term));
+    }
+    keys.into_iter().collect()
+}
+
+fn fuzzy_term(term: &str) -> bool {
+    FUZZY_LENGTH.contains(&term.chars().count()) && term.chars().any(char::is_alphabetic)
+}
+
+fn deletion_keys(term: &str) -> BTreeSet<String> {
+    if !fuzzy_term(term) {
+        return BTreeSet::new();
+    }
+    let chars: Vec<_> = term.chars().collect();
+    // Sharing a signature is only a way to find candidates, never a match.
+    let mut keys = BTreeSet::from([key('d', term)]);
+    for i in 0..chars.len() {
+        let shortened: String = chars[..i].iter().chain(&chars[i + 1..]).collect();
+        keys.insert(key('d', &shortened));
+    }
+    keys
+}
+
+fn term_rank(query: &str, term: &str) -> Option<Rank> {
+    if query == term {
+        return Some(Rank::Token);
+    }
+    if term.starts_with(query) && query.chars().count() >= MIN_PREFIX {
+        return Some(Rank::Prefix);
+    }
+    if !fuzzy_term(query) || !fuzzy_term(term) {
+        return None;
+    }
+    let query: Vec<_> = query.chars().collect();
+    let term: Vec<_> = term.chars().collect();
+    one_edit_apart(&query, &term).then_some(Rank::Fuzzy)
+}
+
+fn one_edit_apart(left: &[char], right: &[char]) -> bool {
+    let common = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let (left, right) = (&left[common..], &right[common..]);
+    match (left, right) {
+        ([_, rest @ ..], shorter) if rest.len() == shorter.len() => rest == shorter,
+        (shorter, [_, rest @ ..]) if rest.len() == shorter.len() => rest == shorter,
+        ([_, a @ ..], [_, b @ ..]) if a == b => true,
+        ([a, b, tail @ ..], [c, d, rest @ ..]) => a == d && b == c && tail == rest,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_are_verified_after_index_signature_collisions() {
+        for typo in ["motro", "motr", "motorr", "moter"] {
+            assert_eq!(term_rank(typo, "motor"), Some(Rank::Fuzzy));
+            assert!(!deletion_keys(typo).is_disjoint(&deletion_keys("motor")));
+        }
+        assert!(!deletion_keys("otorm").is_disjoint(&deletion_keys("motor")));
+        assert!(term_rank("otorm", "motor").is_none());
+        assert!(term_rank("1234", "1235").is_none());
+        assert_eq!(term_rank("mot", "motor"), Some(Rank::Prefix));
+        assert!(term_rank("m", "motor").is_none());
+    }
+
+    #[test]
+    fn query_keys_cover_german_case_normalization_and_sku_prefixes() {
+        let keys = index_keys("NM-4812", "Großes Gehäuse");
+        for query in ["GROSSES GEHÄUSE", "nm-48", "GEHA\u{0308}U"] {
+            let query = Query::new(Request {
+                query: query.to_owned(),
+                limit: 10,
+            })
+            .unwrap();
+            assert!(query.lanes().flatten().any(|key| keys.contains(&key)));
+        }
+    }
+}

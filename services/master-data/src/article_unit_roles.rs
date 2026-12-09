@@ -21,6 +21,7 @@ use mongodb::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 const DB_TIMEOUT: Duration = Duration::from_secs(2);
@@ -29,7 +30,7 @@ const SCALE: u8 = 6;
 const DECIMAL_FACTOR: i128 = 1_000_000;
 const MAX_QUANTITY: i128 = 10_i128.pow(24) - 1;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct StockUnit {
     unit: String,
@@ -236,11 +237,7 @@ pub(crate) async fn ensure_index(database: &Database) -> mongodb::error::Result<
 
 async fn latest(store: &Store, scope: Scope, id: Uuid) -> mongodb::error::Result<Option<Record>> {
     let record = collection(store.database())
-        .find_one(doc! {
-            "roles.tenant_id": scope.tenant.to_string(),
-            "roles.organization_id": scope.organization.to_string(),
-            "roles.article_id": id.to_string(),
-        })
+        .find_one(article_selector(scope, id))
         .sort(doc! { "roles.revision": -1 })
         .max_time(DB_TIMEOUT)
         .await?;
@@ -253,6 +250,72 @@ async fn latest(store: &Store, scope: Scope, id: Uuid) -> mongodb::error::Result
         ));
     }
     Ok(record)
+}
+
+fn article_selector(scope: Scope, id: Uuid) -> mongodb::bson::Document {
+    doc! {
+        "roles.tenant_id": scope.tenant.to_string(),
+        "roles.organization_id": scope.organization.to_string(),
+        "roles.article_id": id.to_string(),
+    }
+}
+
+/// The company seed has already resolved this Article and unit in the same scope.
+pub(crate) async fn seed_initial_stock(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    unit: &str,
+    created_at: OffsetDateTime,
+) -> std::io::Result<()> {
+    use std::io::Error;
+    let command = Revise {
+        expected_revision: 0,
+        stock: StockUnit {
+            unit: unit.into(),
+            increment: "1".into(),
+        },
+        purchase: None,
+        sales: None,
+    };
+    let record = Record {
+        roles: command.resolve(scope, id, 1, None).map_err(Error::other)?,
+        schema_version: SCHEMA_VERSION,
+        recorded_by: scope.actor,
+        recorded_at: DateTime::from_millis(created_at.unix_timestamp() * 1_000),
+    };
+    let target = collection(store.database());
+    match target
+        .insert_one(&record)
+        .await
+        .map_err(Store::classify_insert)
+    {
+        Ok(_) => Ok(()),
+        Err(InsertError::Conflict) => {
+            // Validate the immutable starting revision, and leave later edits alone.
+            let mut selector = article_selector(scope, id);
+            selector.insert("roles.revision", 1);
+            let existing = target
+                .find_one(selector)
+                .max_time(DB_TIMEOUT)
+                .await
+                .map_err(|_| Error::other("Cannot verify NovaMotion unit roles replay"))?;
+            if existing.is_some_and(|existing| {
+                existing.schema_version == SCHEMA_VERSION
+                    && existing.roles.stock == record.roles.stock
+                    && existing.roles.purchase == record.roles.purchase
+                    && existing.roles.sales == record.roles.sales
+                    && existing.roles.purchase_pack_rule.is_none()
+            }) {
+                Ok(())
+            } else {
+                Err(Error::other("NovaMotion unit roles seed conflict"))
+            }
+        }
+        Err(InsertError::Database(_)) => {
+            Err(Error::other("Cannot persist NovaMotion Article unit roles"))
+        }
+    }
 }
 
 pub(crate) async fn find(

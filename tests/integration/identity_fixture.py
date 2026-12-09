@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from uuid import UUID, uuid5
 
 
 DIRECTORY = Path(os.getenv("ERP4US_TEST_IDENTITY_DIR", ".dev-auth"))
@@ -33,6 +34,20 @@ UNIT_ROLES_WRITE = "master-data.article-unit-roles.write"
 QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
                      PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
+
+
+def company_reader(company):
+    return f"synthetic-{company['prefix'].lower()}-reader"
+
+
+def company_buyer(company):
+    return f"synthetic-{company['prefix'].lower()}-buyer"
+
+
+def company_catalog():
+    # The standalone Registry driver imports this module without a source tree.
+    catalog = Path(__file__).resolve().parents[2] / "services/master-data/src/novamotion-companies-v2.json"
+    return json.loads(catalog.read_text(encoding="utf-8"))
 
 
 def b64(data):
@@ -282,6 +297,30 @@ def initialize():
                     "tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": permissions,
                 }],
             }
+
+    if os.getenv("ERP4US_TEST_NOVAMOTION_V2") == "1":
+        profile = company_catalog()
+        for company in profile["companies"]:
+            organization = company["organization"]
+            policy["principals"][company_reader(company)] = {
+                "actor_id": str(uuid5(UUID(organization), "synthetic-company-reader")),
+                "grants": [{
+                    "tenant_id": profile["tenant"], "organization_id": organization,
+                    "permissions": [f"master-data.{resource}.read"
+                                    for resource in ("article", "partner", "unit",
+                                                     "article-unit-roles")],
+                }],
+            }
+            if company["catalog"] == "goods":
+                policy["principals"][company_buyer(company)] = {
+                    "actor_id": str(uuid5(UUID(organization), "synthetic-company-buyer")),
+                    "grants": [{
+                        "tenant_id": profile["tenant"], "organization_id": organization,
+                        "permissions": ["master-data.partner.read", UNIT_ROLES_READ, *CATALOG_PERMISSIONS,
+                                        "procurement.supplier-quote-draft.read",
+                                        "procurement.supplier-quote-draft.write"],
+                    }],
+                }
 
     for filename, contents in (("issuer-jwks.json", jwks), ("identity-policy.json", policy)):
         path = DIRECTORY / filename
