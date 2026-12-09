@@ -29,6 +29,7 @@ mod query;
     feature = "preview-receiving-proof"
 ))]
 mod receipt;
+mod stock_identity;
 mod stock_threshold;
 
 #[derive(Deserialize)]

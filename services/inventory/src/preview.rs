@@ -1,8 +1,8 @@
-use crate::{allocate, consumer::ConfirmedOrder, line_key};
+use crate::{allocate, consumer::ConfirmedOrder, line_key, stock_identity::CatalogStock};
 use erp4us_messaging::Envelope;
 use mongodb::{
     Client, Collection, Database,
-    bson::{Bson, DateTime, Document, doc},
+    bson::{DateTime, Document, doc},
     error::Error,
 };
 use std::{env, io};
@@ -93,14 +93,14 @@ impl Warehouse {
     }
 
     pub(super) fn stock_key(&self, sku: &str, revision: Option<&str>) -> Document {
-        let mut scope = scoped(self.tenant, self.organization);
-        scope.extend(doc! {
-            "warehouseId": self.id.to_string(),
-            "catalogSku": sku,
-            "productRevision": revision.map_or(Bson::Null, |value| Bson::String(value.into())),
-            "unit": "EA",
-        });
-        scope
+        CatalogStock {
+            tenant: self.tenant,
+            organization: self.organization,
+            warehouse: self.id,
+            sku,
+            revision,
+        }
+        .balance_id()
     }
 }
 
