@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+import exact_planned_purchasing
 from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import validate_url
 from referencing import Registry, Resource
@@ -1509,4 +1510,10 @@ index = change["postingIndex"]
 assert change["expectedHistoricalDate"] == postings[index]["businessDate"]
 recomputed = instants[index].astimezone(ZoneInfo(change["newDefaultTimeZone"])).date()
 assert recomputed.isoformat() != change["expectedHistoricalDate"]
+exact_planned_purchasing.check(
+    ROOT, registry, netted_wire, validator("nats-inventory-purchase-receipt-posted-v1.json"),
+    api_validator(procurement_api, "PurchaseReceiptSource"),
+    api_validator(procurement_api, "IssuedPurchaseBatch"),
+    api_validator(procurement_api, "BudgetApproval"),
+)
 print("OpenAPI, JSON Schemas and protocol examples validated")

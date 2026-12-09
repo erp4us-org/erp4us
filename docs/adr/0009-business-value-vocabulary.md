@@ -315,6 +315,11 @@ records**. Keep the existing v1-compatible #380 flow for eligible legacy
 plans. The [#345 §8 decision][#345] authorizes using exact `Quantity` in the
 next majors; the specific boundary and rollout below are proposed.
 
+The [draft owner contracts and migration](../../contracts/proposals/exact-planned-purchasing.md)
+map the current call sites and specify exact plan and receipt facts (NATS
+payload v2), Procurement planned purchase/receipt-source HTTP v3, and
+Inventory fixed receipt HTTP v2. These are review fixtures.
+
 A buyer needs to approve and explicitly issue the reviewed purchase terms,
 and a separate receiver needs to post the agreed quantity against the
 waiting material plan. Freeze the reviewed terms revision, price basis,
