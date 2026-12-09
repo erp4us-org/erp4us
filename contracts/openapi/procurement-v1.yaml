@@ -54,11 +54,11 @@ paths:
                   truncated:
                     type: boolean
                     description: More matches exist than the requested limit. Refine by supplier to narrow the result.
-        '400': { description: Invalid query, plan ID or scope selectors. }
+        '400': { description: 'Invalid query, plan ID or scope selectors.' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped read grant or actor. }
         '404': { description: No plan or exact buy line in the verified scope. }
-        '503': { description: Owner or persistence unavailable, capacity exhausted or stored evidence invalid. }
+        '503': { description: 'Owner or persistence unavailable, capacity exhausted or stored evidence invalid.' }
   /v1/procurement/proposals/by-plan/{plan_id}/terms/configured-quote:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }

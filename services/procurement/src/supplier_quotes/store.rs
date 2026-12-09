@@ -127,19 +127,37 @@ impl Store {
     pub(crate) async fn open_configured(db: &Database) -> io::Result<Self> {
         // Even older binaries must never read a configured-unit snapshot as rev2.
         let store = Self::open_collection(db, "configured_supplier_quote_drafts").await?;
-        store.0.create_indexes([
-            IndexModel::builder().keys(doc! {
-                "tenant_id": 1, "organization_id": 1,
-                "draft.calculation.terms.article_id": 1, "draft.draft_id": 1,
-            }).options(IndexOptions::builder().name("configured_quote_by_article".to_owned()).build()).build(),
-            IndexModel::builder().keys(doc! {
-                "tenant_id": 1, "organization_id": 1, "draft.calculation.terms.article_id": 1,
-                "draft.calculation.terms.supplier_id": 1, "draft.draft_id": 1,
-            }).options(IndexOptions::builder().name("configured_quote_by_article_supplier".to_owned()).build()).build(),
-        ])
-        .max_time(DB_TIMEOUT)
-        .await
-        .map_err(|_| io::Error::other("Cannot initialize Procurement configured quote lookup indexes"))?;
+        store
+            .0
+            .create_indexes([
+                IndexModel::builder()
+                    .keys(doc! {
+                        "tenant_id": 1, "organization_id": 1,
+                        "draft.calculation.terms.article_id": 1, "draft.draft_id": 1,
+                    })
+                    .options(
+                        IndexOptions::builder()
+                            .name("configured_quote_by_article".to_owned())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! {
+                        "tenant_id": 1, "organization_id": 1, "draft.calculation.terms.article_id": 1,
+                        "draft.calculation.terms.supplier_id": 1, "draft.draft_id": 1,
+                    })
+                    .options(
+                        IndexOptions::builder()
+                            .name("configured_quote_by_article_supplier".to_owned())
+                            .build(),
+                    )
+                    .build(),
+            ])
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| {
+                io::Error::other("Cannot initialize Procurement configured quote lookup indexes")
+            })?;
         Ok(store)
     }
 

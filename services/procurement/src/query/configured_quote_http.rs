@@ -26,7 +26,6 @@ use axum::{
 use procurement::purchase_intent::ArticleLookup;
 use serde::Deserialize;
 use tokio::time::Instant;
-use uuid::Uuid;
 
 const ARTICLE_READ: &str = "master-data.article.read";
 
