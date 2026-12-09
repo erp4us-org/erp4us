@@ -27,6 +27,7 @@ def main():
         novamotion,
     )) + (
         'material_plan::exact::tests::scoped_owner_reads_exact_evidence_without_registering_a_route',
+        'material_plan::exact::saved::owner::tests::mongo_admits_exact_plans_and_replays_allocations',
         acl,
     )
     cargo = ['cargo', 'test', '--locked', '-p', 'inventory']

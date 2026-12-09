@@ -7,6 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+pub(in crate::material_plan) mod saved;
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Plan {
@@ -22,7 +24,7 @@ pub(crate) struct Plan {
     demand_rows: Vec<Demand>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Bom {
     sku: String,
@@ -47,7 +49,7 @@ struct Demand {
 }
 
 // Nonnegative owner subset of the pinned SDK Quantity schema.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Quantity {
     value: String,
@@ -55,7 +57,7 @@ struct Quantity {
 }
 
 impl Quantity {
-    fn positive_microunits(&self) -> Option<u128> {
+    fn microunits(&self) -> Option<u128> {
         let (whole, fraction) = match self.value.split_once('.') {
             Some((whole, fraction)) if !fraction.is_empty() && !fraction.ends_with('0') => {
                 (whole, fraction)
@@ -79,18 +81,25 @@ impl Quantity {
         {
             return None;
         }
-        format!("{whole}{fraction:0<6}")
-            .parse::<u128>()
-            .ok()
-            .filter(|value| *value != 0)
+        format!("{whole}{fraction:0<6}").parse().ok()
+    }
+
+    fn positive_microunits(&self) -> Option<u128> {
+        self.microunits().filter(|value| *value != 0)
+    }
+
+    fn on_increment(&self, increment: &Self) -> Option<u128> {
+        if self.unit != increment.unit {
+            return None;
+        }
+        let value = self.microunits()?;
+        value
+            .is_multiple_of(increment.positive_microunits()?)
+            .then_some(value)
     }
 
     fn uses_increment(&self, increment: &Self) -> bool {
-        self.unit == increment.unit
-            && self
-                .positive_microunits()
-                .zip(increment.positive_microunits())
-                .is_some_and(|(value, step)| value.is_multiple_of(step))
+        self.on_increment(increment).is_some_and(|value| value > 0)
     }
 }
 
