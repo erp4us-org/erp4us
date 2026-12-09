@@ -54,14 +54,14 @@ def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=")
 
 
-def token(*, subject="synthetic-writer", header_type="at+jwt", **overrides):
+def token(*, subject="synthetic-writer", header_type="at+jwt", key=None, **overrides):
     now = int(time.time())
     header = {"alg": "RS256", "kid": "synthetic-rsa", "typ": header_type}
     claims = {"sub": subject, "iss": ISSUER, "aud": AUDIENCE, "iat": now,
               "exp": now + 300, **overrides}
     data = b".".join(b64(json.dumps(part).encode()) for part in (header, claims))
     signature = subprocess.check_output(
-        ["openssl", "dgst", "-sha256", "-sign", KEY], input=data
+        ["openssl", "dgst", "-sha256", "-sign", KEY if key is None else key], input=data
     )
     return (data + b"." + b64(signature)).decode()
 
@@ -71,16 +71,20 @@ def grant(tenant, organization, *actions):
             "permissions": [f"master-data.article.{action}" for action in actions]}
 
 
+def create_issuer(key):
+    subprocess.run(["openssl", "genpkey", "-quiet", "-algorithm", "RSA", "-pkeyopt",
+                    "rsa_keygen_bits:2048", "-pkeyopt", "rsa_keygen_pubexp:65537",
+                    "-out", key], check=True)
+    modulus = subprocess.check_output(["openssl", "rsa", "-in", key, "-noout", "-modulus"])
+    return {"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "synthetic-rsa",
+                      "n": b64(bytes.fromhex(modulus.decode().split("=")[1])).decode(),
+                      "e": "AQAB"}]}
+
+
 def initialize():
     os.umask(0o077)
     DIRECTORY.mkdir()
-    subprocess.run(["openssl", "genpkey", "-quiet", "-algorithm", "RSA", "-pkeyopt",
-                    "rsa_keygen_bits:2048", "-pkeyopt", "rsa_keygen_pubexp:65537",
-                    "-out", KEY], check=True)
-    modulus = subprocess.check_output(["openssl", "rsa", "-in", KEY, "-noout", "-modulus"])
-    jwks = {"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "synthetic-rsa",
-                      "n": b64(bytes.fromhex(modulus.decode().split("=")[1])).decode(),
-                      "e": "AQAB"}]}
+    jwks = create_issuer(KEY)
     policy = {"issuer": ISSUER, "audience": AUDIENCE, "principals": {
         "synthetic-writer": {"actor_id": ACTOR, "grants": [
             {

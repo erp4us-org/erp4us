@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 use super::exact_write::Store;
+#[cfg(test)]
+use crate::supplier_quotes::exact_order::issue::Allocation;
 use crate::{
     Scope,
     budget_policy::JsonObject,
@@ -31,6 +33,10 @@ const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const INVALID: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
 const CONFLICT: StatusCode = StatusCode::CONFLICT;
 type WriteError = TransactionError<StatusCode>;
+
+#[cfg(test)]
+#[path = "exact_handoff/peer.rs"]
+pub(super) mod peer;
 
 pub(crate) fn subject(scope: Scope) -> Result<String, Error> {
     Netted::ROUTE.subject(1, SubjectScope::Tenant(scope.tenant_id), 2)
@@ -138,12 +144,11 @@ struct AllocationEvidence {
     #[serde(with = "canonical_id")]
     organization_id: Uuid,
     #[serde(deserialize_with = "object")]
-    allocation: crate::supplier_quotes::exact_order::issue::Allocation,
+    allocation: Allocation,
 }
 
-/// This scope and publisher come from the trusted delivery/peer binding,
-/// independently of the payload and envelope. The joined fixture supplies
-/// them in place of a deployed v2 broker ACL and peer authorization.
+/// The scope and publisher come from the trusted delivery binding,
+/// independently of the payload and envelope.
 #[derive(Clone, Copy)]
 pub(crate) struct InventoryBinding<'a> {
     pub(crate) scope: Scope,
@@ -290,30 +295,15 @@ impl Admission<'_> {
 
 #[cfg(test)]
 impl Store {
-    pub(super) async fn register_buy(
+    pub(super) async fn save_buy(
         &self,
-        binding: InventoryBinding<'_>,
-        requested: (Uuid, Uuid),
-        bytes: &[u8],
+        scope: Scope,
+        target: peer::Target,
+        allocation: Allocation,
     ) -> Result<(), StatusCode> {
-        let scope = binding.authorized()?;
-        if bytes.len() > MAX_BODY_BYTES {
+        if (target.plan, target.allocation) != (allocation.plan_id, allocation.allocation_id) {
             return Err(INVALID);
         }
-        let JsonObject(evidence): JsonObject<AllocationEvidence> =
-            serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-        if evidence.tenant_id != scope.tenant_id
-            || evidence.organization_id != scope.organization_id
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let allocation = evidence.allocation;
-        if evidence.schema_version != 1
-            || requested != (allocation.plan_id, allocation.allocation_id)
-        {
-            return Err(INVALID);
-        }
-        allocation.check().map_err(|_| INVALID)?;
         let deadline = Instant::now() + SAVE_TIMEOUT;
         tokio::time::timeout_at(
             deadline,
@@ -321,9 +311,9 @@ impl Store {
                 (scope, allocation.plan_id),
                 deadline,
                 UNAVAILABLE,
-                &(self, scope, &allocation),
-                |&(store, scope, allocation), session| {
-                    Box::pin(store.register_buy_in(scope, allocation, session))
+                &(self, scope, target, &allocation),
+                |&(store, scope, target, allocation), session| {
+                    Box::pin(store.register_buy_in(scope, target, allocation, session))
                 },
             ),
         )
@@ -334,7 +324,8 @@ impl Store {
     async fn register_buy_in(
         &self,
         scope: Scope,
-        allocation: &crate::supplier_quotes::exact_order::issue::Allocation,
+        target: peer::Target,
+        allocation: &Allocation,
         session: &mut ClientSession,
     ) -> Result<(), WriteError> {
         let plan = self
@@ -358,6 +349,9 @@ impl Store {
             || event.organization_id != Some(scope.organization_id)
         {
             return Err(WriteError::Rule(UNAVAILABLE));
+        }
+        if (event.payload.order_id, event.payload.line_id) != (target.order, target.line) {
+            return Err(WriteError::Rule(INVALID));
         }
         let row = event
             .payload

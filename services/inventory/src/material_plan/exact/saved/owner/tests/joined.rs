@@ -4,7 +4,7 @@ use crate::{
     material_plan::exact::{Plan, saved::relay::publish_next},
 };
 use erp4us_messaging::{Contract, Delivery, consumer, stream};
-use std::time::Duration;
+use std::{io::Read, path::PathBuf, time::Duration};
 
 #[tokio::test]
 #[ignore = "requires a disposable MongoDB replica set, scoped broker and fixture exchange file"]
@@ -145,38 +145,13 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     assert_eq!(event["correlationId"], json!(correlation));
     assert_eq!(event["messageId"], json!(pending.event_id));
 
-    assert_eq!(
-        exact_handoff::buy_evidence(&restarted, &headers, target, plan, Uuid::new_v4()).await,
-        Err(StatusCode::NOT_FOUND)
-    );
-    let no_read = state(restarted.db.clone(), &["inventory.material-plan.send"]);
-    assert_eq!(
-        exact_handoff::buy_evidence(
-            &no_read,
-            &headers,
-            target,
-            plan,
-            saved_buys[0].2.allocation_id
-        )
-        .await,
-        Err(StatusCode::FORBIDDEN)
-    );
     let mut buys = Vec::new();
     for (command, intent, allocation) in saved_buys {
         assert_eq!(
             allocate(&restarted, &headers, target, plan, command, intent).await,
             Ok(allocation.clone())
         );
-        let bytes = exact_handoff::buy_evidence(
-            &restarted,
-            &headers,
-            target,
-            plan,
-            allocation.allocation_id,
-        )
-        .await
-        .unwrap();
-        buys.push(String::from_utf8(bytes).unwrap());
+        buys.push(allocation.allocation_id);
     }
     assert_eq!(
         reopen(&restarted, &headers, target)
@@ -309,13 +284,97 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
         .iter()
         .map(|(name, values)| (name.to_string(), json!(values.first().unwrap().as_str())))
         .collect::<serde_json::Map<_, _>>();
+    let make = allocate(
+        &restarted,
+        &fixture_headers(scope),
+        target,
+        plan,
+        Uuid::new_v4(),
+        make(uuid(&payload["demandRows"][1]["demandId"]), "1", "EA"),
+    )
+    .await
+    .unwrap();
+    let legacy_line = line();
+    seed_reservation(
+        &restarted.db,
+        scope,
+        legacy_line,
+        &warehouse,
+        Uuid::new_v4(),
+    )
+    .await;
+    legacy(&restarted, scope, legacy_line).await.unwrap();
+    assert!(matches!(
+        material_plan::read(
+            &restarted,
+            &fixture_headers(scope),
+            legacy_line.order,
+            legacy_line.line,
+            PlanPath::Legacy
+        )
+        .await,
+        Ok(PlanView::Legacy(_))
+    ));
+    assert!(matches!(
+        material_plan::read(
+            &restarted,
+            &fixture_headers(scope),
+            target.order,
+            target.line,
+            PlanPath::Legacy
+        )
+        .await,
+        Err(StatusCode::NOT_FOUND)
+    ));
+    let corrupt = line();
+    plans(&restarted.db)
+        .insert_one(doc! {
+            "_id": key(scope, corrupt.order, corrupt.line).unwrap(),
+            "schemaVersion": 2, "planningPath": "exact-v2", "exactSavedPlan": "invalid",
+        })
+        .await
+        .unwrap();
+
+    let path = PathBuf::from(std::env::var_os("ERP4US_EXACT_HANDOFF_FILE").unwrap());
+    let peer = erp4us_identity::Auth::load(
+        path.with_file_name("identity-policy.json")
+            .to_str()
+            .unwrap(),
+        path.with_file_name("issuer-jwks.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let peer_actor = Uuid::from_u128(501);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let inventory = Inventory {
+            auth: peer,
+            ..restarted
+        };
+        axum::serve(listener, super::super::peer::router(inventory, peer_actor))
+            .await
+            .unwrap();
+    });
+    let pending_file = path.with_extension("tmp");
     std::fs::write(
-        std::env::var_os("ERP4US_EXACT_HANDOFF_FILE").unwrap(),
+        &pending_file,
         serde_json::to_vec(&json!({
             "subject": event["messageType"], "headers": headers,
-            "body": pending.envelope, "buys": buys,
+            "body": pending.envelope, "plan": plan, "buys": buys, "port": port,
+            "make": make.allocation_id,
+            "legacy": [legacy_line.order, legacy_line.line],
+            "corrupt": [corrupt.order, corrupt.line],
         }))
         .unwrap(),
     )
     .unwrap();
+    std::fs::rename(pending_file, path).unwrap();
+    // The test driver keeps this owner's input pipe open during the Procurement test.
+    tokio::task::spawn_blocking(|| {
+        assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+    })
+    .await
+    .unwrap();
+    tasks.shutdown().await;
 }

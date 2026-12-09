@@ -4,7 +4,10 @@ use crate::{
     material_plan::tests::{headers as event_headers, read, sample},
     query::{
         ISSUE_PURCHASE_PERMISSION, READ_PURCHASE_PERMISSION,
-        exact_handoff::{Admission, InventoryBinding},
+        exact_handoff::{
+            Admission, InventoryBinding,
+            peer::{InventoryPeer, Target},
+        },
         exact_read::issued_order,
         receipt_source_tests::{
             ACTOR, AUDIENCE, ORG, PLAN, TENANT, auth, auth_with_foreign_permissions, headers,
@@ -100,7 +103,18 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     let wire = wire_headers(&exchange);
     let original = exchange["body"].as_str().unwrap().as_bytes();
     let event: Value = serde_json::from_slice(original).unwrap();
-    let buys = exchange["buys"].as_array().unwrap();
+    let uuid = |value: &Value| serde_json::from_value::<Uuid>(value.clone()).unwrap();
+    let peer = InventoryPeer::new(
+        u16::try_from(exchange["port"].as_u64().unwrap()).unwrap(),
+        std::env::var("ERP4US_EXACT_TEST_PEER")
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let caller = std::env::var("ERP4US_EXACT_TEST_CALLER")
+        .unwrap()
+        .parse()
+        .unwrap();
     let binding = InventoryBinding {
         scope,
         publisher: "erp4us.inventory",
@@ -150,23 +164,24 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     let mut kg = quote_from(&fixtures[0], 1);
     let mut second_supplier = quote_from(&fixtures[1], 0);
     second_supplier["allocation"]["supplier_id"] = fixtures[3]["supplier_id"].clone();
-    let targets: Vec<_> = buys
+    let targets: Vec<_> = exchange["buys"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|wire| {
-            let evidence: Value = serde_json::from_str(wire.as_str().unwrap()).unwrap();
-            let plan = serde_json::from_value(evidence["allocation"]["plan_id"].clone()).unwrap();
-            let allocation =
-                serde_json::from_value(evidence["allocation"]["allocation_id"].clone()).unwrap();
-            (plan, allocation)
+        .map(|allocation| Target {
+            plan: uuid(&exchange["plan"]),
+            allocation: uuid(allocation),
+            order: uuid(&event["payload"]["orderId"]),
+            line: uuid(&event["payload"]["lineId"]),
         })
         .collect();
     assert_eq!(targets.len(), 3);
-    for (fixture, (plan, allocation)) in [&mut case, &mut kg, &mut second_supplier]
+    for (fixture, target) in [&mut case, &mut kg, &mut second_supplier]
         .into_iter()
         .zip(&targets)
     {
-        fixture["allocation"]["plan_id"] = json!(plan);
-        fixture["allocation"]["allocation_id"] = json!(allocation);
+        fixture["allocation"]["plan_id"] = json!(target.plan);
+        fixture["allocation"]["allocation_id"] = json!(target.allocation);
     }
 
     let legacy = drafts::Store::new(store.db.clone());
@@ -188,9 +203,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         Err(CONFLICT),
     );
     assert_eq!(
-        store
-            .register_buy(binding, targets[0], buys[0].as_str().unwrap().as_bytes())
-            .await,
+        peer.register_buy(&store, &caller, scope, targets[0]).await,
         Err(StatusCode::NOT_FOUND)
     );
     for (subject, headers) in [
@@ -223,13 +236,20 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             store.register(denied, subject, &wire, original).await,
             Err(StatusCode::FORBIDDEN),
         );
-        assert_eq!(
-            store
-                .register_buy(denied, targets[0], buys[0].as_str().unwrap().as_bytes())
-                .await,
-            Err(StatusCode::FORBIDDEN),
-        );
     }
+    assert_eq!(
+        peer.register_buy(
+            &store,
+            &caller,
+            Scope {
+                organization_id: Uuid::new_v4(),
+                ..scope
+            },
+            targets[0]
+        )
+        .await,
+        Err(StatusCode::FORBIDDEN)
+    );
     let mut wrong_source = event.clone();
     wrong_source["sourceService"] = json!("erp4us.sales");
     assert_eq!(
@@ -331,7 +351,6 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     {
         let policy = make_policy(currency);
         let allocation: Allocation = serde_json::from_value(fixture["allocation"].clone()).unwrap();
-        let body = buys[index].as_str().unwrap().as_bytes();
         let requested = targets[index];
         let quote = save_quote(&store, scope, fixture).await;
         let target = Command {
@@ -349,8 +368,12 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             store.claim(&buyer, &local, selection, now).await,
             Err(StatusCode::NOT_FOUND)
         );
-        store.register_buy(binding, requested, body).await.unwrap();
-        store.register_buy(binding, requested, body).await.unwrap();
+        peer.register_buy(&store, &caller, scope, requested)
+            .await
+            .unwrap();
+        peer.register_buy(&store, &caller, scope, requested)
+            .await
+            .unwrap();
         let command = Command {
             command_id: Uuid::new_v4(),
             ..target
@@ -377,27 +400,49 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                     .is_some()
             );
 
-            let mut changed: Value = serde_json::from_slice(body).unwrap();
-            changed["allocation"]["supplier_id"] = json!(Uuid::new_v4());
+            let original = peer.read(&caller, scope, requested).await.unwrap();
+            assert_eq!(original, allocation);
+            let mut changed = serde_json::to_value(&original).unwrap();
+            changed["supplier_id"] = json!(Uuid::new_v4());
             assert_eq!(
                 store
-                    .register_buy(binding, requested, &serde_json::to_vec(&changed).unwrap())
+                    .save_buy(scope, requested, serde_json::from_value(changed).unwrap())
                     .await,
                 Err(CONFLICT)
             );
-            let mut wrong_pin: Value = serde_json::from_slice(body).unwrap();
-            wrong_pin["allocation"]["conversion"]["unit_roles_revision"] = json!(17);
+            let mut wrong_pin = serde_json::to_value(&original).unwrap();
+            wrong_pin["conversion"]["unit_roles_revision"] = json!(17);
             assert_eq!(
                 store
-                    .register_buy(binding, requested, &serde_json::to_vec(&wrong_pin).unwrap())
+                    .save_buy(scope, requested, serde_json::from_value(wrong_pin).unwrap())
                     .await,
                 Err(INVALID)
             );
             assert_eq!(
                 store
-                    .register_buy(binding, (requested.0, Uuid::new_v4()), body)
+                    .save_buy(
+                        scope,
+                        Target {
+                            line: Uuid::new_v4(),
+                            ..requested
+                        },
+                        original
+                    )
                     .await,
                 Err(INVALID)
+            );
+            assert_eq!(
+                peer.register_buy(
+                    &store,
+                    &caller,
+                    scope,
+                    Target {
+                        plan: Uuid::new_v4(),
+                        ..requested
+                    }
+                )
+                .await,
+                Err(UNAVAILABLE)
             );
 
             assert_eq!(
@@ -656,9 +701,8 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             .await,
         Ok(())
     );
-    for (request, buy) in targets.into_iter().zip(buys) {
-        restarted
-            .register_buy(binding, request, buy.as_str().unwrap().as_bytes())
+    for request in targets {
+        peer.register_buy(&restarted, &caller, scope, request)
             .await
             .unwrap();
     }
