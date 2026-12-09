@@ -1,0 +1,103 @@
+{
+  "tenant": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+  "actor": "08afdc16-80a3-4f69-bee9-bb931338d86b",
+  "created_at": "2026-01-02T00:00:00Z",
+  "companies": [
+    {
+      "name": "NovaMotion Automation",
+      "organization": "feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1",
+      "slot": 1,
+      "prefix": "NM2-AUT",
+      "unit": "EA",
+      "catalog": "goods",
+      "families": [
+        "Enclosed linear actuator for washdown conveyors",
+        "Servo-driven lift column for assembly cells",
+        "Absolute encoder kit for gantry positioning",
+        "Indexed pallet transfer for robot loading"
+      ],
+      "customer": "Copper Vale Packaging Systems",
+      "supplier": "Grey Alder Servo Works"
+    },
+    {
+      "name": "NovaMotion Timber",
+      "organization": "b7b2c2d5-0d18-4044-af54-dbedf96a9b70",
+      "slot": 2,
+      "prefix": "NM2-TIM",
+      "unit": "EA",
+      "catalog": "goods",
+      "families": [
+        "Kiln-dried spruce stud for interior framing",
+        "Larch decking board with grooved finish",
+        "Birch plywood panel for cabinet carcasses",
+        "Glulam beam for exposed roof framing"
+      ],
+      "customer": "Mossbridge Timber Frame Studio",
+      "supplier": "Silver Tarn Sawmill"
+    },
+    {
+      "name": "NovaMotion Trading",
+      "organization": "c1b107cc-d753-47a3-b7ea-8453083bb526",
+      "slot": 3,
+      "prefix": "NM2-TRD",
+      "unit": "EA",
+      "catalog": "goods",
+      "families": [
+        "Stackable Euro tote for parts distribution",
+        "Reusable insulated crate for regional freight",
+        "Tamper-evident strap kit for returnable containers",
+        "Foldable pallet collar for mixed shipments"
+      ],
+      "customer": "North Quay Workshop Supply",
+      "supplier": "Saffron Gate Transit Packaging"
+    },
+    {
+      "name": "NovaMotion Services",
+      "organization": "d6af805a-6747-443c-a8ff-5bdaa046eecc",
+      "slot": 4,
+      "prefix": "NM2-SVC",
+      "unit": "H",
+      "catalog": "service",
+      "families": [
+        "Remote commissioning consultation for conveyor controls",
+        "On-site operator training for automated cells",
+        "Preventive maintenance planning workshop",
+        "Machine safety documentation review"
+      ],
+      "customer": "Juniper Reach Food Processing",
+      "supplier": "Lantern Hill Controls Training"
+    },
+    {
+      "name": "NovaMotion Components USA",
+      "organization": "e78c408d-b600-48a5-b757-595e97baabde",
+      "slot": 5,
+      "prefix": "NM2-USA",
+      "unit": "EA",
+      "catalog": "goods",
+      "families": [
+        "Hardened locating pin for welding fixtures",
+        "Sealed bearing cartridge for drive shafts",
+        "Anodized coupling hub for servo motors",
+        "Threaded insert for machine guarding"
+      ],
+      "customer": "Prairie Lantern Motion Assembly",
+      "supplier": "Red Mesa Precision Metals"
+    },
+    {
+      "name": "NovaMotion Manufacturing China",
+      "organization": "f711406e-04f7-484d-93b3-1dbe60423588",
+      "slot": 6,
+      "prefix": "NM2-CHN",
+      "unit": "EA",
+      "catalog": "goods",
+      "families": [
+        "Welded steel base for modular production lines",
+        "Machined aluminum carriage for pick-and-place robots",
+        "Powder-coated enclosure for drive controllers",
+        "Ground mounting plate for linear guide rails"
+      ],
+      "customer": "Pearl Delta Assembly Equipment",
+      "supplier": "Jade Harbor Surface Finishing"
+    }
+  ]
+}
