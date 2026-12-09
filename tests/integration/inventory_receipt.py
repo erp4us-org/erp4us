@@ -25,7 +25,10 @@ def main():
         'mongo_posts_leaf_production_once_and_recovers_the_original_result',
         'mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales',
         novamotion,
-    )) + (acl,)
+    )) + (
+        'material_plan::exact::tests::scoped_owner_reads_exact_evidence_without_registering_a_route',
+        acl,
+    )
     cargo = ['cargo', 'test', '--locked', '-p', 'inventory']
     # Check the exact names before starting Docker: libtest succeeds if zero match.
     ignored = subprocess.check_output(

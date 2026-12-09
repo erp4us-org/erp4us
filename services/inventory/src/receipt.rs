@@ -450,6 +450,9 @@ mod http;
 mod mongo;
 mod source;
 
+#[cfg(test)]
+pub(crate) use source::{fixture_auth, fixture_headers};
+
 #[cfg(any(
     feature = "preview-receiving-proof",
     feature = "preview-execution-proof"

@@ -30,6 +30,8 @@ use tokio::{
 use uuid::Uuid;
 
 mod configured_quote_http;
+#[cfg(test)]
+mod exact_read;
 mod expected_supply_http;
 mod line_lifecycle_http;
 mod line_lifecycle_store;

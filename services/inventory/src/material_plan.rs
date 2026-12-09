@@ -26,6 +26,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
+mod exact;
 pub(super) mod handoff;
 pub(super) mod shortages;
 
@@ -106,19 +107,39 @@ enum PlanPath {
     Exact,
 }
 
-fn plan_path(record: &Document) -> Result<PlanPath, StatusCode> {
-    match record.get("planningPath") {
-        None => Ok(PlanPath::Legacy),
-        Some(Bson::String(path)) if path == "legacy-v1" => Ok(PlanPath::Legacy),
-        Some(Bson::String(path)) if path == "exact-v2" => Ok(PlanPath::Exact),
-        _ => Err(UNAVAILABLE),
+pub(crate) enum PathError {
+    OtherMajor,
+    Invalid,
+}
+
+impl From<PathError> for StatusCode {
+    fn from(error: PathError) -> Self {
+        match error {
+            PathError::OtherMajor => Self::NOT_FOUND,
+            PathError::Invalid => UNAVAILABLE,
+        }
     }
 }
 
-pub(crate) fn require_legacy(record: &Document) -> Result<(), StatusCode> {
+fn plan_path(record: &Document) -> Result<PlanPath, PathError> {
+    let path = match record.get("planningPath") {
+        None => Ok(PlanPath::Legacy),
+        Some(Bson::String(path)) if path == "legacy-v1" => Ok(PlanPath::Legacy),
+        Some(Bson::String(path)) if path == "exact-v2" => Ok(PlanPath::Exact),
+        _ => Err(PathError::Invalid),
+    }?;
+    match (path, record.get("schemaVersion")) {
+        (PlanPath::Legacy, None | Some(Bson::Int32(1)))
+        | (PlanPath::Exact, Some(Bson::Int32(2))) => Ok(path),
+        _ => Err(PathError::Invalid),
+    }
+}
+
+pub(crate) fn require_legacy(record: &Document) -> Result<(), PathError> {
     match plan_path(record)? {
-        PlanPath::Legacy => Ok(()),
-        PlanPath::Exact => Err(StatusCode::NOT_FOUND),
+        PlanPath::Legacy if !record.contains_key("exactPlan") => Ok(()),
+        PlanPath::Legacy => Err(PathError::Invalid),
+        PlanPath::Exact => Err(PathError::OtherMajor),
     }
 }
 
@@ -190,19 +211,53 @@ fn plans(db: &Database) -> Collection<Document> {
     db.collection("material_plans")
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum PlanView {
+    Legacy(Plan),
+    Exact(exact::Plan),
+}
+
 pub(super) async fn get(
     State(state): State<Inventory>,
     headers: HeaderMap,
     Path((order, line)): Path<(Uuid, Uuid)>,
-) -> Result<Json<Plan>, StatusCode> {
-    let scope = authorize(&state.auth, &headers, READ)?;
+) -> Result<Json<PlanView>, StatusCode> {
+    read(&state, &headers, order, line, PlanPath::Legacy)
+        .await
+        .map(Json)
+}
+
+async fn read(
+    state: &Inventory,
+    headers: &HeaderMap,
+    order: Uuid,
+    line: Uuid,
+    path: PlanPath,
+) -> Result<PlanView, StatusCode> {
+    let scope = authorize(&state.auth, headers, READ)?;
     let id = key(scope, order, line)?;
     let record = plans(&state.db)
         .find_one(doc! {"_id": id})
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(legacy_record::<Record>(record)?.plan))
+    project(record, order, line, path)
+}
+
+fn project(
+    record: Document,
+    order: Uuid,
+    line: Uuid,
+    path: PlanPath,
+) -> Result<PlanView, StatusCode> {
+    if plan_path(&record)? != path {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    match path {
+        PlanPath::Legacy => Ok(PlanView::Legacy(legacy_record::<Record>(record)?.plan)),
+        PlanPath::Exact => exact::read(record, order, line).map(PlanView::Exact),
+    }
 }
 
 pub(super) async fn create(
@@ -536,6 +591,7 @@ mod tests {
         assert!(legacy_record::<Record>(marked.clone()).is_ok());
         // Even a numerically compatible plan cannot be read in the wrong major.
         marked.insert("planningPath", "exact-v2");
+        marked.insert("schemaVersion", 2);
         assert_eq!(
             legacy_record::<Record>(marked.clone()).err(),
             Some(StatusCode::NOT_FOUND)

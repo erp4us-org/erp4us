@@ -220,10 +220,7 @@ pub(crate) async fn send(
     };
     let set = bson::to_document(&handoff).map_err(|_| UNAVAILABLE)?;
     if let Some(saved) = records
-        .find_one_and_update(
-            guard,
-            doc! {"$set": {"handoff": set}},
-        )
+        .find_one_and_update(guard, doc! {"$set": {"handoff": set}})
         .return_document(ReturnDocument::After)
         .await
         .map_err(|_| UNAVAILABLE)?
@@ -326,6 +323,10 @@ pub(crate) async fn relay() -> io::Result<()> {
             let Some(row) = rows.find_one(doc! {
                 "_id.tenantId": scope.tenant.to_string(), "_id.organizationId": scope.organization.to_string(),
                 "handoff.pending": true,
+                "$or": [
+                    {"planningPath": {"$exists": false}},
+                    {"planningPath": "legacy-v1"},
+                ],
             }).sort(doc! {"handoff.event_id": 1}).await.map_err(|_| "read")? else { return Ok(false); };
             let id = row.get_document("_id").map_err(|_| "identity")?.clone();
             let record: PreparedPlan = legacy_record(row).map_err(|_| "decode")?;

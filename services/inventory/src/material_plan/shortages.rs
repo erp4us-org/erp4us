@@ -1,6 +1,6 @@
 //! Explain the committed net plan, without querying live stock or purchases.
 
-use super::{Plan, READ, UNAVAILABLE, key, require_legacy};
+use super::{PathError, Plan, READ, UNAVAILABLE, key, require_legacy};
 use crate::{
     netting::{self, Item, NetRow, Node},
     query::{Inventory, authorize},
@@ -169,12 +169,9 @@ pub(crate) fn decode(
 ) -> Result<Frozen, FrozenError> {
     use FrozenError::{Changed, Invalid};
 
-    require_legacy(saved).map_err(|status| {
-        if status == StatusCode::NOT_FOUND {
-            FrozenError::Unsupported
-        } else {
-            Invalid
-        }
+    require_legacy(saved).map_err(|error| match error {
+        PathError::OtherMajor => FrozenError::Unsupported,
+        PathError::Invalid => Invalid,
     })?;
     let plan: Plan = from_document(saved.get_document("plan").map_err(|_| Invalid)?.clone())
         .map_err(|_| Invalid)?;

@@ -196,11 +196,7 @@ pub(in crate::receipt) mod tests {
         actor: ACTOR,
     };
 
-    pub(in crate::receipt) fn fixture_auth(
-        scope: Scope,
-        audience: Option<&str>,
-        permissions: &[&str],
-    ) -> Auth {
+    pub(crate) fn fixture_auth(scope: Scope, audience: Option<&str>, permissions: &[&str]) -> Auth {
         let folder = std::env::temp_dir().join(format!("inventory-owned-auth-{}", Uuid::new_v4()));
         fs::create_dir(&folder).unwrap();
         let policy = folder.join("policy.json");
@@ -225,7 +221,7 @@ pub(in crate::receipt) mod tests {
         auth.unwrap()
     }
 
-    pub(in crate::receipt) fn fixture_headers(scope: Scope) -> HeaderMap {
+    pub(crate) fn fixture_headers(scope: Scope) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, HeaderValue::from_static(BEARER));
         headers.insert(TENANT_HEADER, scope.tenant.to_string().parse().unwrap());
