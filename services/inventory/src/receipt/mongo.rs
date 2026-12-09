@@ -636,10 +636,7 @@ impl Store {
                     match step {
                         Step::Rejected(reject) => return Err(Failure::Rejected(reject)),
                         Step::Database(error)
-                            if retry_stock_transaction(&error) || duplicate(&error) =>
-                        {
-                            ()
-                        }
+                            if retry_stock_transaction(&error) || duplicate(&error) => {}
                         Step::Database(_) => return Err(Failure::Unavailable),
                     }
                 }
