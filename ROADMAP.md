@@ -98,6 +98,7 @@ The [requirements phases](docs/requirements/phases.yaml) describe acceptance hor
 
 ## Verified development baseline
 
+- [Backend #403](https://github.com/erp4us-org/erp4us/pull/403) merged the [#400](https://github.com/erp4us-org/erp4us/issues/400) WP1 reader slice at `a670184cfca3de8af41344fa1d990a496aaad997` after [passing PR CI](https://github.com/erp4us-org/erp4us/actions/runs/48306752172) at `7f71d18357044397559a3f938536226dd5653b84`. Controlled owner fixtures cover scoped exact plan, issuance and posted-receipt evidence alongside legacy records. Bounded Inventory and Procurement writes through issuance and stock posting, and their joined owner proof, remain open.
 - [Backend #120](https://github.com/erp4us-org/erp4us/pull/120) is merged. Historical manufacturing evidence below remains tied to its tested revisions.
 - [Platform #11](https://github.com/erp4us-org/erp4us-platform/pull/11) integrates the isolated runtime observer and scoped browser/API proof. [Platform #28](https://github.com/erp4us-org/erp4us-platform/pull/28) exercises reviewed supplier confirmation date updates on exact source pins.
 - [SDK #21](https://github.com/erp4us-org/erp4us-sdk/pull/21) proves Python JetStream interoperability; [SDK #22](https://github.com/erp4us-org/erp4us-sdk/pull/22) reconciles ownership and locked consumption evidence.

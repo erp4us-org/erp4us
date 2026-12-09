@@ -45,6 +45,38 @@ def company_count(total, companies, index):
     return base + (index < extra)
 
 
+def search_partners(query, role, bearer, scope, *, limit=10, expected=200):
+    status, _, body = request("/v1/partners:search", json.dumps({
+        "query": query, "role": role, "limit": limit,
+    }).encode(), bearer=bearer, scope=scope)
+    assert status == expected, (role, query, expected, status)
+    return body
+
+
+def verify_partner_search(rows, prefix, role, bearer, scope):
+    def summary(row):
+        return {key: row[key] for key in ("id", "code", "name", "roles")}
+
+    last = rows[-1]
+    query = last["code"][:-1].lower()
+    expected = [summary(row) for row in rows if row["code"].startswith(query.upper())]
+    assert len(rows) > 25 and last["id"] in [row["id"] for row in expected]
+    assert search_partners(query, role, bearer, scope) == {
+        "matches": expected, "truncated": False,
+    }
+    assert search_partners(last["code"].lower(), role, bearer, scope, limit=1) == {
+        "matches": [summary(last)], "truncated": False,
+    }
+    assert search_partners(last["name"].upper(), role, bearer, scope, limit=1)["matches"] == [summary(last)]
+    other_role = "supplier" if role == "customer" else "customer"
+    assert search_partners(last["code"], other_role, bearer, scope) == {
+        "matches": [], "truncated": False,
+    }
+    bounded = {"matches": [summary(row) for row in rows[:3]], "truncated": True}
+    for _ in range(2):
+        assert search_partners(prefix.lower(), role, bearer, scope, limit=3) == bounded
+
+
 def verify_partners(profile, company, bearer, scope, customers, suppliers):
     path = "/v1/partners"
     partners = list(pages(path, bearer, scope, "code"))
@@ -74,6 +106,8 @@ def verify_partners(profile, company, bearer, scope, customers, suppliers):
                 assert partner["addresses"] == {"billing": terms["address"], "delivery": terms["delivery_address"]}
         for row in (rows[0], rows[-1]):
             assert get(f"{path}/{row['id']}", bearer, scope) == row
+        if count > 25:
+            verify_partner_search(rows, prefix, role, bearer, scope)
         expected.extend(rows)
     assert partners == expected
     status, _, _ = request(path + ":register", json.dumps({
@@ -178,6 +212,13 @@ def main():
         for path in paths[neighbor]:
             get(path, bearer, own_scope, expected=404)
         get("/v1/articles", bearer, (OTHER_TENANT, own_scope[1]), expected=403)
+        if args.customers > 150 and args.suppliers > 150:
+            foreign_code = f"{companies[neighbor]['prefix']}-CUSTOMER"
+            assert search_partners(foreign_code, "customer", bearer, own_scope) == {
+                "matches": [], "truncated": False,
+            }
+            search_partners(foreign_code, "customer", bearer, foreign_scope, expected=403)
+            search_partners(foreign_code, "customer", bearer, (OTHER_TENANT, own_scope[1]), expected=403)
     print(json.dumps({"profile": "novamotion-v2", "articles": args.articles,
                       "customers": args.customers, "suppliers": args.suppliers,
                       "companies": report}, sort_keys=True))

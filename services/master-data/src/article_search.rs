@@ -122,10 +122,13 @@ impl Query {
     }
 }
 
-fn tokenize(value: &str) -> Vec<String> {
+pub(crate) fn normalize_name(value: &str) -> String {
     // Lowercase before splitting so German and English use the same path.
-    let lower: String = value.to_lowercase().replace('ß', "ss").nfc().collect();
-    lower
+    value.to_lowercase().replace('ß', "ss").nfc().collect()
+}
+
+pub(crate) fn tokenize(value: &str) -> Vec<String> {
+    normalize_name(value)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|term| !term.is_empty())
         .map(str::to_owned)

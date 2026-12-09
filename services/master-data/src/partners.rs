@@ -18,6 +18,9 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod search;
+pub(crate) use search::search;
+
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Role {
@@ -77,6 +80,13 @@ fn text(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+fn valid_code(value: &str) -> bool {
+    (1..=32).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+}
+
 impl Address {
     fn is_valid(&self) -> bool {
         text(&self.street)
@@ -116,6 +126,8 @@ struct Partner {
     addresses: Option<Addresses>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updated_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_keys_v1: Option<Vec<String>>,
     #[serde(flatten)]
     details: RegisterPartner,
 }
@@ -138,12 +150,7 @@ struct PartnerView {
 
 impl Partner {
     fn new(scope: Scope, details: RegisterPartner) -> Result<Self, &'static str> {
-        if !(1..=32).contains(&details.code.len())
-            || !details
-                .code
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
-        {
+        if !valid_code(&details.code) {
             return Err("Partner code must have 1-32 uppercase ASCII letters, digits or hyphens");
         }
         if !text(&details.name) {
@@ -172,6 +179,7 @@ impl Partner {
             schema_version: 1,
             addresses: None,
             updated_by: None,
+            search_keys_v1: Some(search::index_keys(&details.code, &details.name)),
             details,
         })
     }
@@ -298,12 +306,7 @@ pub(crate) async fn list(
         filter.insert("roles", role.as_str());
     }
     if let Some(after) = query.after {
-        if after.is_empty()
-            || after.len() > 32
-            || !after
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
-        {
+        if !valid_code(&after) {
             return problem(StatusCode::BAD_REQUEST, "Invalid partner page cursor");
         }
         filter.insert("code", doc! {"$gt": after});
@@ -364,7 +367,7 @@ pub(crate) async fn ensure_index(database: &Database) -> mongodb::error::Result<
                 .build(),
         )
         .await?;
-    Ok(())
+    search::prepare(database).await
 }
 
 pub(crate) async fn register(

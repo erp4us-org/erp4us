@@ -580,6 +580,75 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/partners:search:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: searchPartners
+      description: >
+        Read-only search across the verified tenant and organization. Requires
+        `master-data.partner.read`; the requested customer or supplier role filters
+        stored partner records, including records with both roles.
+        Case-insensitive whole business code matches rank first, followed by normalized
+        whole name, code prefix, and name token/prefix matches. Name matching uses Unicode
+        lowercase, ß as ss and NFC; name tokens are alphanumeric runs. All query tokens
+        must match for the name token/prefix rank. Partial prefixes require at least two
+        characters. Ties are ordered by ascending business code; each partner appears once.
+        Each of up to four ranked queries reads at most limit + 1 eligible candidates.
+        A truncated result is incomplete; refine the query. There is no cursor, total,
+        fuzzy matching or cross-scope suggestion. The response is not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [query, role]
+              properties:
+                query:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  description: Literal business code or name. Leading and trailing whitespace is ignored; blank text and control characters are rejected.
+                role: { type: string, enum: [customer, supplier] }
+                limit: { type: integer, minimum: 1, maximum: 20, default: 10 }
+      responses:
+        '200':
+          description: Ranked scoped partner summaries. Empty matches with truncated false mean no match in the selected role and scope.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [matches, truncated]
+                properties:
+                  matches:
+                    type: array
+                    maxItems: 20
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [id, code, name, roles]
+                      properties:
+                        id: { type: string, format: uuid }
+                        code: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+                        name: { type: string, minLength: 1, maxLength: 120 }
+                        roles:
+                          type: array
+                          minItems: 1
+                          maxItems: 2
+                          uniqueItems: true
+                          items: { type: string, enum: [customer, supplier] }
+                  truncated: { type: boolean }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/partners:register:
     parameters:
       - $ref: '#/components/parameters/Tenant'

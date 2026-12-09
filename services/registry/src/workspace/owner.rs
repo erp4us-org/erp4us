@@ -1,4 +1,7 @@
-use super::{intent::Intent, quote::Handoff};
+use super::{
+    intent::{Intent, PartnerRole},
+    quote::Handoff,
+};
 use axum::http::{HeaderValue, StatusCode, header};
 use erp4us_identity::{ORGANIZATION_HEADER, Scope, TENANT_HEADER};
 use http_body_util::{BodyExt, Full, Limited};
@@ -16,7 +19,8 @@ const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const QUOTE_PREVIEW: &str = "/v1/procurement/supplier-quote-draft-preview/policy-versioned";
 const MAX_SAVED_QUOTES: u16 = 20;
 const ARTICLE_SEARCH: &str = "/v1/articles:search";
-const ARTICLE_SEARCH_LIMIT: usize = 10;
+const PARTNER_SEARCH: &str = "/v1/partners:search";
+const SEARCH_LIMIT: usize = 10;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,12 +142,44 @@ impl Owners {
         scope: Scope,
         bearer: &HeaderValue,
     ) -> Result<(String, Value, bool), StatusCode> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "query": text, "limit": ARTICLE_SEARCH_LIMIT
-        }))
-        .map_err(|_| UNAVAILABLE)?;
-        let request =
-            Request::post(ARTICLE_SEARCH).header(header::CONTENT_TYPE, "application/json");
+        self.search(
+            ARTICLE_SEARCH,
+            serde_json::json!({
+                "query": text, "limit": SEARCH_LIMIT
+            }),
+            scope,
+            bearer,
+        )
+        .await
+    }
+
+    pub(super) async fn search_partners(
+        &self,
+        role: PartnerRole,
+        text: &str,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<(String, Value, bool), StatusCode> {
+        self.search(
+            PARTNER_SEARCH,
+            serde_json::json!({
+                "query": text, "role": role, "limit": SEARCH_LIMIT
+            }),
+            scope,
+            bearer,
+        )
+        .await
+    }
+
+    async fn search(
+        &self,
+        path: &'static str,
+        body: Value,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<(String, Value, bool), StatusCode> {
+        let body = serde_json::to_vec(&body).map_err(|_| UNAVAILABLE)?;
+        let request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
         let data = observe(self.master_data, request, body.into(), scope, bearer)
             .await
             .map_err(|status| match status {
@@ -154,11 +190,11 @@ impl Owners {
             })?;
         let matches = data["matches"].as_array().ok_or(UNAVAILABLE)?;
         let truncated = data["truncated"].as_bool().ok_or(UNAVAILABLE)?;
-        if matches.len() > ARTICLE_SEARCH_LIMIT {
+        if matches.len() > SEARCH_LIMIT {
             return Err(UNAVAILABLE);
         }
         let empty = matches.is_empty() && !truncated;
-        Ok((ARTICLE_SEARCH.to_owned(), data, empty))
+        Ok((path.to_owned(), data, empty))
     }
 
     pub(super) async fn saved_quotes(
@@ -268,7 +304,7 @@ impl Owners {
                 ),
                 Missing::StockEvidence,
             ),
-            Intent::Quote(_) | Intent::SavedQuotes => return None,
+            Intent::Partner(..) | Intent::Quote(_) | Intent::SavedQuotes => return None,
         };
         Some(Read {
             target,

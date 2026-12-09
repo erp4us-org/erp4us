@@ -281,6 +281,29 @@ term must match the name to qualify there, and the weakest term determines
 the rank. Ties use ascending binary SKU order. Candidates are rechecked
 against the actual Article; sharing a search key alone cannot produce a hit.
 
+### Customer and supplier lookup (#401)
+
+Use `Find customer NovaMotion`, `Find supplier NM-SUP`, `Finde Kunde NovaMotion`,
+or `Finde Lieferant NM-SUP` with no `mode` or warehouse selection. The Workspace
+uses the scoped `master-data.partner.read` grant and forwards the original bearer
+and verified scope to [Master Data](../../contracts/openapi/master-data-v1.yaml).
+The selected role filters the owner's records. These goals never invoke a model.
+Missing lookup text yields `partner_filter`.
+
+The deterministic `answer` contains evidence `/v1/partners:search` and the
+owner's `{matches, truncated}` for up to 10 summaries. A complete empty result
+yields `no_match`; on truncation the user can refine the query. A direct browse
+screen can POST `{query, role, limit}` to the same owner path with limit 1–20.
+Use the returned `id` for the existing scoped partner detail route. Keep list
+pagination on `GET /v1/partners`; no search text is added to URLs.
+
+Master Data creates the search index and backfills derived keys on startup
+before accepting traffic. Business data, revisions and existing v1 responses
+stay unchanged. Upgrade the partner writers together with the reader: old
+writers do not populate search keys. The previous binary can read and write
+with the additional field and index in place; on re-upgrade the startup backfill
+also covers records created during rollback.
+
 The scoped MongoDB index supports separate binary and normalized exact lanes
 and up to nine term lanes (eight query tokens plus a whole-SKU alternative).
 Each lane reads at most 64 candidate summaries plus one overflow probe in
