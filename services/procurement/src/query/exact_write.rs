@@ -1,7 +1,7 @@
 //! Internal rehearsal. No routes, grants or subscriptions bind these writes.
 
 use super::{
-    Auth, HeaderMap, READ_PARTNERS_PERMISSION, READ_PERMISSION, SAVE_TIMEOUT, StatusCode,
+    Approval, Auth, HeaderMap, READ_PARTNERS_PERMISSION, READ_PERMISSION, SAVE_TIMEOUT, StatusCode,
     WRITE_TERMS_PERMISSION, authorize, canonical_identity,
     configured_quote_http::ARTICLE_READ,
     exact_read::{checked_order, key as order_key},
@@ -10,11 +10,15 @@ use super::{
 };
 use crate::{
     Scope,
-    budget_policy::Policy,
+    budget_approvals::{self, Intent, Record, Review},
+    budget_policy::{Policy, PolicySnapshot},
     drafts::{DRAFTS, EXACT_PATH, INBOX},
-    supplier_quotes::exact_order::{
-        Order,
-        issue::{Allocation, Command, SyntheticApproval, SyntheticQuote},
+    supplier_quotes::{
+        exact_order::{
+            OfferPin, Order,
+            issue::{Allocation, Command, SelectedQuote},
+        },
+        store::Store as Quotes,
     },
     terms_store::{
         DB_TIMEOUT, TransactionError, WriteGuard, duplicate_key, ensure_collection,
@@ -33,8 +37,6 @@ use uuid::Uuid;
 
 const ALLOCATIONS: &str = "exact_buy_allocations";
 const CLAIMS: &str = "exact_allocation_claims";
-const TERMS: &str = "synthetic_exact_approved_terms";
-const QUOTES: &str = "synthetic_exact_saved_quotes";
 const ORDERS: &str = "exact_issued_orders";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const INVALID: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
@@ -46,6 +48,67 @@ struct Selection {
     target: Command,
     #[serde(with = "crate::material_plan::canonical_id")]
     quote_id: Uuid,
+    offer_pin: OfferPin,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Terms {
+    selection: Selection,
+    allocation: Allocation,
+    quote: SelectedQuote,
+    #[serde(with = "crate::material_plan::canonical_id")]
+    editor: Uuid,
+    #[serde(with = "crate::material_plan::canonical_id")]
+    policy_id: Uuid,
+    policy_revision: i32,
+    policy_snapshot: PolicySnapshot,
+}
+
+impl Terms {
+    fn review<'a>(&self, scope: Scope, policy: &'a Policy) -> Result<Review<'a, ()>, WriteError> {
+        let target = self.selection.target;
+        if policy.snapshot() != self.policy_snapshot {
+            return Err(WriteError::Rule(CONFLICT));
+        }
+        let review = Review::for_target(
+            scope,
+            budget_approvals::Target {
+                proposal_id: target.draft_id,
+                plan_id: target.plan_id,
+                revision: target.terms_revision,
+                editor: self.editor,
+            },
+            (),
+            self.quote
+                .budget_amount()
+                .map_err(|_| WriteError::Rule(INVALID))?,
+            policy,
+        )
+        .map_err(approval_error)?;
+        if review.version() != (target.terms_revision, self.policy_id, self.policy_revision) {
+            return Err(WriteError::Rule(CONFLICT));
+        }
+        Ok(review)
+    }
+
+    fn matches(&self, command: Command) -> bool {
+        let target = self.selection.target;
+        (
+            target.plan_id,
+            target.allocation_id,
+            target.draft_id,
+            target.terms_revision,
+        ) == (
+            command.plan_id,
+            command.allocation_id,
+            command.draft_id,
+            command.terms_revision,
+        )
+    }
+}
+
+fn approval_error(error: budget_approvals::Failure) -> WriteError {
+    WriteError::Rule(error.into())
 }
 
 fn scoped(scope: Scope, id: Uuid) -> Document {
@@ -85,12 +148,13 @@ fn insert_error(error: mongodb::error::Error) -> WriteError {
 
 pub(super) struct Store {
     db: Database,
+    quotes: Quotes,
     pub(super) guard: WriteGuard,
 }
 
 impl Store {
     async fn open(db: Database) -> Result<Self, StatusCode> {
-        for name in [DRAFTS, INBOX, ALLOCATIONS, CLAIMS, TERMS, QUOTES, ORDERS] {
+        for name in [DRAFTS, INBOX, ALLOCATIONS, CLAIMS, ORDERS] {
             ensure_collection(&db, name)
                 .await
                 .map_err(|_| UNAVAILABLE)?;
@@ -115,7 +179,10 @@ impl Store {
             }
         }
         let guard = WriteGuard::open(&db).await.map_err(|_| UNAVAILABLE)?;
-        Ok(Self { db, guard })
+        let quotes = Quotes::open_configured(&db)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        Ok(Self { db, guard, quotes })
     }
 
     pub(super) fn collection(&self, name: &str) -> Collection<Document> {
@@ -193,6 +260,9 @@ impl Store {
             .session(&mut *session)
             .await?
         {
+            if !saved.contains_key("commercialTerms") {
+                return Err(WriteError::Rule(UNAVAILABLE));
+            }
             if decode::<Command>(&saved, "command")? != command
                 || saved.get_str("issuer") != Ok(issuer.as_str())
             {
@@ -207,38 +277,32 @@ impl Store {
             return checked_order(&saved, id).map_err(WriteError::Rule);
         }
 
-        let allocation = self
-            .load(
-                ALLOCATIONS,
-                scope,
-                command.allocation_id,
-                "allocation",
-                session,
-            )
-            .await?;
-        let claim = self.claim_record(scope, command.draft_id, session).await?;
-        let selection: Selection = decode(&claim, "selection")?;
-        if selection.target.plan_id != command.plan_id
-            || selection.target.allocation_id != command.allocation_id
-            || selection.target.draft_id != command.draft_id
-            || selection.target.terms_revision != command.terms_revision
-        {
+        let (terms, decisions) = self.claim_record(scope, command.draft_id, session).await?;
+        if !terms.matches(command) {
             return Err(WriteError::Rule(CONFLICT));
         }
-        let terms: SyntheticApproval = self
-            .load(TERMS, scope, command.draft_id, "approval", session)
-            .await?;
-        let quote: SyntheticQuote = self
-            .load(QUOTES, scope, selection.quote_id, "quote", session)
-            .await?;
-        if claim.get_str("editor") != Ok(terms.editor.to_string().as_str())
-            || selection.quote_id != quote.quote_id
-            || decode::<SyntheticQuote>(&claim, "quote")? != quote
+        if terms.editor == identity.actor
+            || decisions
+                .iter()
+                .any(|decision| decision.actor_id() == identity.actor)
         {
-            return Err(WriteError::Rule(INVALID));
+            return Err(WriteError::Rule(StatusCode::FORBIDDEN));
         }
+        let review = terms.review(scope, policy)?;
+        review
+            .require_complete(&decisions)
+            .map_err(approval_error)?;
+        self.check_current(scope, &terms, now, session).await?;
+        let (_, policy_id, policy_revision) = review.version();
         let order = terms
-            .issue(command, allocation, quote, scope, policy, now)
+            .quote
+            .clone()
+            .issue(
+                command,
+                terms.allocation.clone(),
+                (policy_id, policy_revision),
+                now,
+            )
             .map_err(|_| WriteError::Rule(INVALID))?;
         orders
             .insert_one(doc! {
@@ -248,7 +312,9 @@ impl Store {
                 "draftId": command.draft_id.to_string(),
                 "allocationId": command.allocation_id.to_string(),
                 "issuer": issuer, "command": encode(&command)?,
-                "approval": encode(&terms)?, "issuedOrder": encode(&order)?,
+                "commercialTerms": encode(&terms)?,
+                "decisions": bson::to_bson(&decisions).map_err(|_| WriteError::Rule(UNAVAILABLE))?,
+                "issuedOrder": encode(&order)?,
             })
             .session(session)
             .await
@@ -261,6 +327,7 @@ impl Store {
         auth: &Auth,
         headers: &HeaderMap,
         selection: Selection,
+        policy: &Policy,
         now: Timestamp,
     ) -> Result<Uuid, StatusCode> {
         let identity = canonical_identity(authorize(auth, headers, READ_PERMISSION)?, headers)?;
@@ -285,9 +352,9 @@ impl Store {
                 (scope, target.plan_id),
                 deadline,
                 UNAVAILABLE,
-                &(self, scope, identity.actor, selection, now),
-                |&(store, scope, actor, selection, now), session| {
-                    Box::pin(store.claim_in(scope, actor, selection, now, session))
+                &(self, scope, identity.actor, selection, policy, now),
+                |&(store, scope, actor, selection, policy, now), session| {
+                    Box::pin(store.claim_in(scope, actor, selection, (policy, now), session))
                 },
             ),
         )
@@ -300,58 +367,49 @@ impl Store {
         scope: Scope,
         actor: Uuid,
         selection: Selection,
-        now: Timestamp,
+        (policy, now): (&Policy, Timestamp),
         session: &mut ClientSession,
     ) -> Result<Uuid, WriteError> {
         let claims = self.collection(CLAIMS);
         let target = selection.target;
-        let editor = actor.to_string();
         if let Some(record) = claims
             .find_one(command_key(scope, target.command_id))
             .max_time(DB_TIMEOUT)
             .session(&mut *session)
             .await?
         {
-            if record.get_i32("schemaVersion") != Ok(1) {
+            if record.get_i32("schemaVersion") != Ok(2) {
                 return Err(WriteError::Rule(UNAVAILABLE));
             }
-            if decode::<Selection>(&record, "selection")? == selection
-                && record.get_str("editor") == Ok(editor.as_str())
-            {
+            let terms: Terms = decode(&record, "terms")?;
+            if terms.selection == selection && terms.editor == actor {
                 return Ok(target.draft_id);
             }
             return Err(WriteError::Rule(CONFLICT));
         }
-        let allocation: Allocation = self
-            .load(
-                ALLOCATIONS,
-                scope,
-                target.allocation_id,
-                "allocation",
-                session,
-            )
-            .await?;
-        let quote: SyntheticQuote = self
-            .load(QUOTES, scope, selection.quote_id, "quote", session)
-            .await?;
-        if allocation.plan_id != target.plan_id
-            || allocation.allocation_id != target.allocation_id
-            || quote.quote_id != selection.quote_id
-        {
-            return Err(WriteError::Rule(INVALID));
-        }
-        quote
-            .check(&allocation, now)
+        let (allocation, quote) = self.load_selection(scope, selection, now, session).await?;
+        let (currency, cents, _) = quote
+            .budget_amount()
             .map_err(|_| WriteError::Rule(INVALID))?;
+        let required = policy
+            .requirements(scope, currency, cents)
+            .map_err(|_| WriteError::Rule(INVALID))?;
+        let terms = Terms {
+            selection,
+            allocation,
+            quote,
+            editor: actor,
+            policy_id: required.policy_id(),
+            policy_revision: required.policy_revision(),
+            policy_snapshot: policy.snapshot(),
+        };
         claims
             .insert_one(doc! {
                 "_id": scoped(scope, target.draft_id),
-                "schemaVersion": 1,
+                "schemaVersion": 2,
                 "commandId": target.command_id.to_string(),
                 "allocationId": target.allocation_id.to_string(),
-                "selection": encode(&selection)?,
-                "editor": editor,
-                "quote": encode(&quote)?,
+                "terms": encode(&terms)?, "decisions": [],
             })
             .session(session)
             .await
@@ -359,12 +417,135 @@ impl Store {
         Ok(target.draft_id)
     }
 
+    async fn approve(
+        &self,
+        auth: &Auth,
+        headers: &HeaderMap,
+        target: Command,
+        intent: Intent,
+        policy: &Policy,
+        now: Timestamp,
+    ) -> Result<Approval, StatusCode> {
+        authorize(auth, headers, READ_PERMISSION)?;
+        let command = intent.authorizing_operation()?;
+        let identity =
+            canonical_identity(authorize(auth, headers, command.permission())?, headers)?;
+        let deadline = Instant::now() + SAVE_TIMEOUT;
+        timeout_at(
+            deadline,
+            self.guard.write(
+                (identity.into(), target.plan_id),
+                deadline,
+                UNAVAILABLE,
+                &(self, identity, target, &command, policy, now),
+                |&(store, identity, target, command, policy, now), session| {
+                    Box::pin(store.approve_in(identity, target, command, (policy, now), session))
+                },
+            ),
+        )
+        .await
+        .map_err(|_| UNAVAILABLE)?
+    }
+
+    async fn approve_in(
+        &self,
+        identity: erp4us_identity::Scope,
+        target: Command,
+        command: &budget_approvals::Command,
+        (policy, now): (&Policy, Timestamp),
+        session: &mut ClientSession,
+    ) -> Result<Approval, WriteError> {
+        let scope = identity.into();
+        let (terms, decisions) = self.claim_record(scope, target.draft_id, session).await?;
+        if !terms.matches(target) {
+            return Err(WriteError::Rule(CONFLICT));
+        }
+        let review = terms.review(scope, policy)?;
+        if let Some(record) = decisions
+            .iter()
+            .find(|row| row.intent.command_id == command.intent.command_id)
+        {
+            return record
+                .clone()
+                .replay(command, identity.actor, &review)
+                .map_err(approval_error);
+        }
+        self.check_current(scope, &terms, now, session).await?;
+        let record = review
+            .decide(&decisions, command, identity.actor)
+            .map_err(approval_error)?;
+        let updated = self
+            .collection(CLAIMS)
+            .update_one(
+                doc! {"_id": scoped(scope, target.draft_id)},
+                doc! {"$push": {"decisions": encode(&record)?}},
+            )
+            .session(session)
+            .await?;
+        if updated.matched_count != 1 {
+            return Err(WriteError::Rule(UNAVAILABLE));
+        }
+        Ok(record.original_result)
+    }
+
+    async fn check_current(
+        &self,
+        scope: Scope,
+        terms: &Terms,
+        now: Timestamp,
+        session: &mut ClientSession,
+    ) -> Result<(), WriteError> {
+        let (allocation, quote) = self
+            .load_selection(scope, terms.selection, now, session)
+            .await?;
+        if allocation != terms.allocation || quote != terms.quote {
+            return Err(WriteError::Rule(INVALID));
+        }
+        Ok(())
+    }
+
+    async fn load_selection(
+        &self,
+        scope: Scope,
+        selection: Selection,
+        now: Timestamp,
+        session: &mut ClientSession,
+    ) -> Result<(Allocation, SelectedQuote), WriteError> {
+        let record = self
+            .collection(ALLOCATIONS)
+            .find_one(doc! {"_id": scoped(scope, selection.target.allocation_id)})
+            .max_time(DB_TIMEOUT)
+            .session(&mut *session)
+            .await?
+            .ok_or(WriteError::Rule(StatusCode::NOT_FOUND))?;
+        let allocation: Allocation = decode(&record, "allocation")?;
+        let quote = self
+            .quotes
+            .exact_in(scope, selection.quote_id, session)
+            .await
+            .map_err(|error| match error {
+                TransactionError::Rule(error) => WriteError::Rule(error.into()),
+                TransactionError::Database(error) => WriteError::Database(error),
+            })?;
+        if allocation.plan_id != selection.target.plan_id
+            || allocation.allocation_id != selection.target.allocation_id
+            || quote.draft.id() != selection.quote_id
+            || quote.offer.pin() != selection.offer_pin
+        {
+            return Err(WriteError::Rule(INVALID));
+        }
+        quote
+            .check(&allocation, scope, now)
+            .map_err(|_| WriteError::Rule(INVALID))?;
+        Ok((allocation, quote))
+    }
+
     async fn claim_record(
         &self,
         scope: Scope,
         id: Uuid,
         session: &mut ClientSession,
-    ) -> Result<Document, WriteError> {
+    ) -> Result<(Terms, Vec<Record>), WriteError> {
         let record = self
             .collection(CLAIMS)
             .find_one(doc! {"_id": scoped(scope, id)})
@@ -372,28 +553,22 @@ impl Store {
             .session(session)
             .await?
             .ok_or(WriteError::Rule(StatusCode::NOT_FOUND))?;
-        if record.get_i32("schemaVersion") != Ok(1) {
+        if record.get_i32("schemaVersion") != Ok(2) {
             return Err(WriteError::Rule(UNAVAILABLE));
         }
-        Ok(record)
-    }
-
-    async fn load<T: DeserializeOwned>(
-        &self,
-        collection: &str,
-        scope: Scope,
-        id: Uuid,
-        field: &str,
-        session: &mut ClientSession,
-    ) -> Result<T, WriteError> {
-        let record = self
-            .collection(collection)
-            .find_one(doc! {"_id": scoped(scope, id)})
-            .max_time(DB_TIMEOUT)
-            .session(session)
-            .await?
-            .ok_or(WriteError::Rule(StatusCode::NOT_FOUND))?;
-        decode(&record, field)
+        let terms: Terms = decode(&record, "terms")?;
+        if terms.selection.target.draft_id != id {
+            return Err(WriteError::Rule(UNAVAILABLE));
+        }
+        let decisions = record
+            .get_array("decisions")
+            .map_err(|_| WriteError::Rule(UNAVAILABLE))?;
+        if decisions.len() > crate::budget_policy::MAX_STAGES {
+            return Err(WriteError::Rule(UNAVAILABLE));
+        }
+        let decisions = bson::from_bson(bson::Bson::Array(decisions.clone()))
+            .map_err(|_| WriteError::Rule(UNAVAILABLE))?;
+        Ok((terms, decisions))
     }
 }
 

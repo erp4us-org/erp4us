@@ -142,15 +142,15 @@ impl Record {
         .map_err(|_| Failure::Unavailable)
     }
 
-    pub(super) fn replay(
+    pub(super) fn replay<T>(
         self,
         command: &Command,
         actor_id: Uuid,
-        current: &Review<'_>,
+        current: &Review<'_, T>,
     ) -> Result<Approval, Failure> {
         if self.schema_version != 1
-            || self.original_result.proposal_id != current.terms.terms.proposal_id
-            || self.original_result.plan_id != current.terms.terms.plan_id
+            || self.original_result.proposal_id != current.target.proposal_id
+            || self.original_result.plan_id != current.target.plan_id
         {
             return Err(Failure::Unavailable);
         }
@@ -169,8 +169,16 @@ impl Record {
     }
 }
 
-pub(super) struct Review<'a> {
-    terms: &'a Saved,
+pub(super) struct Target {
+    pub proposal_id: Uuid,
+    pub plan_id: Uuid,
+    pub revision: i32,
+    pub editor: Uuid,
+}
+
+pub(super) struct Review<'a, T = &'a Saved> {
+    target: Target,
+    terms: T,
     requirements: Requirements<'a>,
     snapshot: PolicySnapshot,
     currency: &'static str,
@@ -190,14 +198,43 @@ impl<'a> Review<'a> {
             return Err(Failure::Conflict);
         }
         let policy = policy.ok_or(Failure::Unavailable)?;
-        let (currency, cents, total) = terms.terms.budget_amount();
+        Self::for_target(
+            scope,
+            Target {
+                proposal_id: terms.terms.proposal_id,
+                plan_id: terms.terms.plan_id,
+                revision: terms.terms.revision,
+                editor: terms.actor_id,
+            },
+            terms,
+            terms.terms.budget_amount(),
+            policy,
+        )
+    }
+
+    /// Validate the entire approval prefix before returning legacy terms.
+    pub(super) fn approved_terms(&self, decisions: &[Record]) -> Result<(&'a Saved, u64), Failure> {
+        self.require_complete(decisions)?;
+        Ok((self.terms, self.terms.terms.total().as_u64()))
+    }
+}
+
+impl<'a, T> Review<'a, T> {
+    pub(super) fn for_target(
+        scope: Scope,
+        target: Target,
+        terms: T,
+        (currency, cents, total): (&'static str, u64, String),
+        policy: &'a Policy,
+    ) -> Result<Self, Failure> {
         let requirements = policy
             .requirements(scope, currency, cents)
             .map_err(|_| Failure::Unavailable)?;
-        if terms.terms.revision < 1 {
+        if target.revision < 1 {
             return Err(Failure::Unavailable);
         }
         Ok(Self {
+            target,
             terms,
             requirements,
             snapshot: policy.snapshot(),
@@ -208,7 +245,7 @@ impl<'a> Review<'a> {
 
     pub(super) fn version(&self) -> (i32, Uuid, i32) {
         (
-            self.terms.terms.revision,
+            self.target.revision,
             self.requirements.policy_id(),
             self.requirements.policy_revision(),
         )
@@ -245,7 +282,7 @@ impl<'a> Review<'a> {
             });
         }
         self.requirements
-            .next_stage(self.terms.actor_id, &prefix)
+            .next_stage(self.target.editor, &prefix)
             .map_err(|_| Failure::Unavailable)?;
         Ok(prefix)
     }
@@ -255,15 +292,12 @@ impl<'a> Review<'a> {
         Ok(self.result_at(prefix.len()))
     }
 
-    /// Validate the entire approval prefix before allowing its bound terms to
-    /// be used for issuance. `prefix` verifies each original result against
-    /// the current review, including the whole draft total and exact versions.
-    pub(super) fn approved_terms(&self, decisions: &[Record]) -> Result<(&'a Saved, u64), Failure> {
+    pub(super) fn require_complete(&self, decisions: &[Record]) -> Result<(), Failure> {
         let prefix = self.prefix(decisions)?;
         if prefix.len() != self.requirements.stages().len() {
             return Err(Failure::Conflict);
         }
-        Ok((self.terms, self.terms.terms.total().as_u64()))
+        Ok(())
     }
 
     pub(super) fn decide(
@@ -277,7 +311,7 @@ impl<'a> Review<'a> {
         let stage = self
             .requirements
             .validate_next(
-                self.terms.actor_id,
+                self.target.editor,
                 &prefix,
                 CompletedStage {
                     key: &command.intent.stage_key,
@@ -309,9 +343,9 @@ impl<'a> Review<'a> {
     fn result_at(&self, completed: usize) -> Approval {
         let stages = self.requirements.stages();
         Approval {
-            proposal_id: self.terms.terms.proposal_id,
-            plan_id: self.terms.terms.plan_id,
-            terms_revision: self.terms.terms.revision,
+            proposal_id: self.target.proposal_id,
+            plan_id: self.target.plan_id,
+            terms_revision: self.target.revision,
             policy_id: self.requirements.policy_id(),
             policy_revision: self.requirements.policy_revision(),
             currency: self.currency.to_owned(),

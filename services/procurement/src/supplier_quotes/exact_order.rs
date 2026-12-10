@@ -144,7 +144,7 @@ enum ConversionKind {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Offer {
+pub(crate) struct Offer {
     #[serde(with = "canonical_id")]
     offer_id: Uuid,
     offer_revision: i32,
@@ -155,6 +155,17 @@ struct Offer {
     pricing: Pricing,
     #[serde(deserialize_with = "object")]
     tier: Tier,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OfferPin {
+    #[serde(with = "canonical_id")]
+    offer_id: Uuid,
+    offer_revision: i32,
+    #[serde(with = "canonical_id")]
+    tier_id: Uuid,
+    tier_revision: i32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -244,6 +255,15 @@ impl Conversion {
 }
 
 impl Offer {
+    pub(crate) fn pin(&self) -> OfferPin {
+        OfferPin {
+            offer_id: self.offer_id,
+            offer_revision: self.offer_revision,
+            tier_id: self.tier.tier_id,
+            tier_revision: self.tier.tier_revision,
+        }
+    }
+
     fn computed_net(
         &self,
         purchase: &Quantity,
