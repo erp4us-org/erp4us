@@ -56,6 +56,25 @@ impl ExactNet {
 
 impl Decimal {
     #[cfg(test)]
+    pub(super) fn least_common_multiple(&self, other: &Self) -> Self {
+        let scale = self.scale.max(other.scale);
+        let at_scale =
+            |decimal: &Self| &decimal.units * power_of_ten(u32::from(scale - decimal.scale));
+        Self {
+            units: at_scale(self).lcm(&at_scale(other)),
+            scale,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn microunits(self) -> Result<u128, Failure> {
+        let value = self.at_stock_scale(6)?;
+        (&value.units * power_of_ten(u32::from(6 - value.scale)))
+            .try_into()
+            .map_err(|_| Failure::Invalid)
+    }
+
+    #[cfg(test)]
     pub(super) fn at_least(&self, minimum: &Self) -> bool {
         let scale = self.scale.max(minimum.scale);
         let at_scale =

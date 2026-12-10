@@ -577,5 +577,6 @@ fn decisions(record: &Document) -> Result<Vec<Record>, WriteError> {
     bson::from_bson(bson::Bson::Array(decisions.clone())).map_err(|_| WriteError::Rule(UNAVAILABLE))
 }
 
+pub(crate) mod observation;
 mod receiving;
 mod tests;

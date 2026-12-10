@@ -16,25 +16,25 @@ use uuid::Uuid;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Posted {
+pub(crate) struct Posted {
     #[serde(with = "canonical_id")]
-    receipt_id: Uuid,
+    pub(crate) receipt_id: Uuid,
     #[serde(with = "canonical_id")]
-    plan_id: Uuid,
+    pub(crate) plan_id: Uuid,
     #[serde(with = "canonical_id")]
     demand_id: Uuid,
     #[serde(with = "canonical_id")]
     allocation_id: Uuid,
     #[serde(with = "canonical_id")]
-    purchase_order_id: Uuid,
+    pub(crate) purchase_order_id: Uuid,
     #[serde(with = "canonical_id")]
-    purchase_line_id: Uuid,
+    pub(crate) purchase_line_id: Uuid,
     sku: String,
     #[serde(deserialize_with = "required_revision")]
     revision: Option<String>,
     #[serde(deserialize_with = "object")]
     accepted_stock: Quantity,
-    receipt_sequence: i32,
+    pub(crate) receipt_sequence: i32,
 }
 
 impl Contract for Posted {
@@ -65,9 +65,8 @@ impl Contract for Posted {
     }
 }
 
-pub(super) fn decode(
+pub(crate) fn decode(
     scope: Scope,
-    order: &Order,
     subject: &str,
     headers: &HeaderMap,
     bytes: &[u8],
@@ -97,9 +96,21 @@ pub(super) fn decode(
             .get("actor")
             .and_then(Value::as_object)
             .is_some_and(|actor| actor.len() == 2)
-        || fact.plan_id != order.plan_id
-        || fact.purchase_order_id != order.purchase_order_id
     {
+        return Err(invalid());
+    }
+    Ok(event)
+}
+
+pub(crate) struct Limit {
+    pub(crate) accepted: u128,
+    pub(crate) ordered: u128,
+    pub(crate) minimum_step: u128,
+}
+
+pub(crate) fn check_order(fact: &Posted, order: &Order) -> Result<Limit, Error> {
+    let invalid = || Error::InvalidEnvelope("exact receipt evidence");
+    if fact.plan_id != order.plan_id || fact.purchase_order_id != order.purchase_order_id {
         return Err(invalid());
     }
     let line = order
@@ -111,16 +122,40 @@ pub(super) fn decode(
     let accepted = positive(&fact.accepted_stock, unit).map_err(|_| invalid())?;
     let increment = positive(&line.conversion.stock_increment, unit).map_err(|_| invalid())?;
     let limit = positive(&line.ordered_stock, unit).map_err(|_| invalid())?;
+    // Stock-only evidence must also represent an exact lot on the frozen
+    // purchase increment, not simply fit the finer stock increment.
+    let conversion = &line.conversion;
+    let purchase_step = positive(&conversion.purchase_increment, &line.ordered_purchase.unit)
+        .map_err(|_| invalid())?;
+    let factor = positive(&conversion.to, unit).map_err(|_| invalid())?;
+    let converted_step = purchase_step.multiply(&factor);
     if line.demand_id != fact.demand_id
         || line.allocation_id != fact.allocation_id
         || line.sku != fact.sku
         || line.revision != fact.revision
         || !accepted.is_multiple_of(&increment)
+        || !accepted.is_multiple_of(&converted_step)
         || !limit.at_least(&accepted)
     {
         return Err(invalid());
     }
-    Ok(event)
+    let accepted = accepted.microunits().map_err(|_| invalid())?;
+    let ordered = limit.microunits().map_err(|_| invalid())?;
+    // For steps finer than six decimal places, scale the stock increment to
+    // common integer units first. The LCM is the minimum representable lot.
+    let minimum_step = increment
+        .least_common_multiple(&converted_step)
+        .microunits()
+        .map_err(|_| invalid())?;
+    let preceding = u128::try_from(fact.receipt_sequence - 1).map_err(|_| invalid())?;
+    if accepted + preceding * minimum_step > ordered {
+        return Err(invalid());
+    }
+    Ok(Limit {
+        accepted,
+        ordered,
+        minimum_step,
+    })
 }
 
 #[cfg(test)]
@@ -128,6 +163,18 @@ mod tests {
     use super::*;
     use crate::supplier_quotes::exact_order::tests::orders;
     use serde_json::json;
+
+    fn decode(
+        scope: Scope,
+        order: &Order,
+        subject: &str,
+        headers: &HeaderMap,
+        bytes: &[u8],
+    ) -> Result<Envelope<Posted>, Error> {
+        let event = super::decode(scope, subject, headers, bytes)?;
+        check_order(&event.payload, order)?;
+        Ok(event)
+    }
 
     #[test]
     fn reads_original_receipt_evidence_and_rejects_other_scope_line_or_major() {

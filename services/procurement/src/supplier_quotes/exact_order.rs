@@ -15,7 +15,8 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 pub(crate) mod issue;
-mod receipt;
+#[cfg(test)]
+pub(crate) mod receipt;
 
 #[cfg(test)]
 pub(crate) mod tests;

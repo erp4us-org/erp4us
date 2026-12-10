@@ -184,12 +184,29 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     let Delivery::JetStream(name) = Plan::DELIVERY else {
         panic!("expected JetStream")
     };
+    use super::super::super::receiving::outbox::Fact;
+    let receipt_subject = Fact::ROUTE
+        .subject(1, erp4us_messaging::Scope::Tenant(scope.tenant), 2)
+        .unwrap();
     let stream = provisioner
         .operations()
         .create_stream(stream::Config {
             name: name.into(),
-            subjects: vec![subject.into()],
+            subjects: vec![subject.into(), receipt_subject.clone()],
             storage: stream::StorageType::File,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    stream
+        .create_consumer(consumer::pull::Config {
+            durable_name: Some("procurement-purchase-receipts-v2".into()),
+            filter_subject: receipt_subject,
+            deliver_policy: consumer::DeliverPolicy::All,
+            ack_policy: consumer::AckPolicy::Explicit,
+            ack_wait: Duration::from_secs(3),
+            max_ack_pending: 1,
+            max_deliver: -1,
             ..Default::default()
         })
         .await

@@ -170,7 +170,7 @@ async fn persist_delivery(
             tracing::warn!(
                 reason,
                 stream_sequence,
-                "Procurement quarantined an Inventory material plan"
+                "Procurement quarantined Inventory evidence"
             );
             AckKind::Term
         }
@@ -515,4 +515,33 @@ pub(crate) mod tests {
             assert_eq!(record.len(), 5, "safe metadata only");
         }
     }
+}
+#[cfg(test)]
+pub(crate) async fn exact_receipt_ack(
+    observer: &crate::query::exact_write::observation::Observer,
+    store: &Store,
+    scope: Scope,
+    sequence: u64,
+    delivered: i64,
+    message: &erp4us_messaging::Message,
+) -> AckKind {
+    use crate::query::exact_write::observation::{Failure as ReceiptFailure, Outcome};
+    let record = async {
+        if delivered > RETRY.len() as i64 + 1 {
+            return Action::Quarantine("retry-exhausted");
+        }
+        let Some(headers) = message.headers.as_ref() else {
+            return Action::Quarantine("invalid-exact-receipt");
+        };
+        match observer
+            .record(scope, message.subject.as_str(), headers, &message.payload)
+            .await
+        {
+            Ok(Outcome::Recorded | Outcome::Replay) => Action::Ack,
+            Ok(Outcome::Conflict) => Action::Quarantine("conflicting-exact-receipt"),
+            Err(ReceiptFailure::Invalid) => Action::Quarantine("invalid-exact-receipt"),
+            Err(ReceiptFailure::Unavailable) => record_action(delivered, Err(Failure::Unavailable)),
+        }
+    };
+    persist_delivery(store, exact_handoff::STREAM, sequence, delivered, record).await
 }
