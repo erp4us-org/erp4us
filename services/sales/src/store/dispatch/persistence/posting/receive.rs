@@ -9,6 +9,8 @@ use mongodb::{
 };
 use std::time::Duration;
 use tokio::time::timeout;
+#[cfg(feature = "preview-execution-proof")]
+use uuid::Uuid;
 
 const DURABLE: &str = "sales-dispatch-v1";
 const QUARANTINE: &str = "dispatch_result_quarantine";
@@ -216,13 +218,15 @@ impl<'a> Receiver<'a> {
 }
 
 #[cfg(feature = "preview-execution-proof")]
-const PREVIEW_SCOPE: PostingScope = PostingScope {
-    tenant: crate::preview::TENANT,
-    organization: crate::preview::ORGANIZATION,
-};
+fn preview_scope(organization: Uuid) -> PostingScope {
+    PostingScope {
+        tenant: crate::preview::TENANT,
+        organization,
+    }
+}
 
 #[cfg(feature = "preview-execution-proof")]
-pub(crate) async fn provision() -> std::io::Result<()> {
+pub(crate) async fn provision(organization: Uuid) -> std::io::Result<()> {
     use std::io;
 
     let provision = |stage| {
@@ -230,7 +234,7 @@ pub(crate) async fn provision() -> std::io::Result<()> {
             "Could not provision Sales result durable: {stage:?}"
         ))
     };
-    let (stream_name, subject) = binding(PREVIEW_SCOPE).map_err(provision)?;
+    let (stream_name, subject) = binding(preview_scope(organization)).map_err(provision)?;
     let broker = crate::preview::connect("provisioner").await?;
     timeout(BROKER_LIMIT, async {
         let stream = broker
@@ -265,12 +269,12 @@ pub(crate) async fn provision() -> std::io::Result<()> {
 }
 
 #[cfg(feature = "preview-execution-proof")]
-pub(in crate::store::dispatch) async fn run(store: &DispatchStore) -> std::io::Result<()> {
+pub(in crate::store::dispatch) async fn run(store: &DispatchStore, organization: Uuid) -> std::io::Result<()> {
     use std::io;
     use tokio::time::sleep;
 
     let broker = crate::preview::connect("sales_dispatch").await?;
-    let mut receiver = Receiver::open(store, PREVIEW_SCOPE, &broker)
+    let mut receiver = Receiver::open(store, preview_scope(organization), &broker)
         .await
         .map_err(|_| io::Error::other("Could not attach to Sales result durable"))?;
     let idle = Duration::from_millis(300);

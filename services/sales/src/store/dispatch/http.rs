@@ -46,8 +46,8 @@ pub(super) fn router(auth: Auth, store: DispatchStore, dispatcher: Scope) -> Rou
     routes(Api {
         auth,
         store,
-        tenant: crate::preview::TENANT,
-        organization: crate::preview::ORGANIZATION,
+        tenant: dispatcher.tenant,
+        organization: dispatcher.organization,
         dispatchers: vec![DispatcherBinding {
             scope: dispatcher,
             kind: ActorKind::User,

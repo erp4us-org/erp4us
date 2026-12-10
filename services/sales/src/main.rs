@@ -27,7 +27,7 @@ struct Sales {
     auth: Auth,
     orders: Store,
     #[cfg(feature = "preview-execution-proof")]
-    execution: bool,
+    execution: Option<preview::Execution>,
 }
 
 #[derive(Deserialize)]
@@ -63,19 +63,22 @@ async fn create(
 ) -> Result<(StatusCode, Json<Draft>), StatusCode> {
     let scope = scope(&app.auth, &headers, CREATE)?;
     let Json(input) = input.map_err(command_rejection)?;
+    #[cfg(not(feature = "preview-execution-proof"))]
     if input.shipment_terms.is_some() {
-        #[cfg(not(feature = "preview-execution-proof"))]
         return Err(StatusCode::BAD_REQUEST);
-        #[cfg(feature = "preview-execution-proof")]
-        {
-            if !app.execution {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            if !preview::matches_scope(scope) || !input.is_preview_dispatch_line() {
-                return Err(StatusCode::UNPROCESSABLE_ENTITY);
-            }
-        }
     }
+    #[cfg(feature = "preview-execution-proof")]
+    let shipment_execution = if input.shipment_terms.is_some() {
+        let execution = app.execution.ok_or(StatusCode::BAD_REQUEST)?;
+        if scope.tenant != preview::TENANT || scope.organization != execution.organization()
+            || !execution.accepts(&input)
+        {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        Some(execution)
+    } else {
+        None
+    };
     let quantity = input.quantity().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     // An identical retry returns the original snapshots even if an upstream owner is down.
     if let Some(old) = app.orders.get(scope, input.id).await.map_err(storage)? {
@@ -88,7 +91,7 @@ async fn create(
     let draft = Draft::new(&input, quantity, customer, product, created_at)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     #[cfg(feature = "preview-execution-proof")]
-    if input.shipment_terms.is_some() && !draft.matches_preview_dispatch_line(&input) {
+    if shipment_execution.is_some_and(|execution| !execution.matches_draft(&draft, &input)) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let order = SavedOrder::new(scope, input, draft);
@@ -207,14 +210,15 @@ async fn main() -> io::Result<()> {
         None => serve().await,
         Some("relay") => delivery::relay(open_orders().await?).await,
         #[cfg(feature = "preview-execution-proof")]
-        Some("execution-provision") if preview::enabled() => store::dispatch::provision().await,
-        #[cfg(feature = "preview-execution-proof")]
-        Some("dispatch-relay") if preview::enabled() => {
-            store::dispatch::relay(open_orders().await?).await
-        }
-        #[cfg(feature = "preview-execution-proof")]
-        Some("dispatch-result-worker") if preview::enabled() => {
-            store::dispatch::consume(open_orders().await?).await
+        Some(role @ ("execution-provision" | "dispatch-relay" | "dispatch-result-worker")) => {
+            let execution = preview::Execution::configured()?
+                .ok_or_else(|| io::Error::other("Sales execution requires an enabled proof profile"))?;
+            let organization = execution.organization();
+            match role {
+                "execution-provision" => store::dispatch::provision(organization).await,
+                "dispatch-relay" => store::dispatch::relay(open_orders().await?, organization).await,
+                _ => store::dispatch::consume(open_orders().await?, organization).await,
+            }
         }
         Some(_) => Err(io::Error::other("Unknown or disabled Sales role")),
     }
@@ -233,7 +237,9 @@ async fn open_orders() -> io::Result<Store> {
 
 async fn serve() -> io::Result<()> {
     #[cfg(feature = "preview-execution-proof")]
-    let dispatcher = preview::enabled().then(preview::dispatcher).transpose()?;
+    let execution = preview::Execution::configured()?;
+    #[cfg(feature = "preview-execution-proof")]
+    let dispatcher = execution.map(preview::dispatcher).transpose()?;
     let orders = open_orders().await?;
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
@@ -283,7 +289,7 @@ async fn serve() -> io::Result<()> {
             auth,
             orders,
             #[cfg(feature = "preview-execution-proof")]
-            execution: dispatcher.is_some(),
+            execution,
         });
     #[cfg(feature = "preview-execution-proof")]
     let router = router.merge(dispatch);

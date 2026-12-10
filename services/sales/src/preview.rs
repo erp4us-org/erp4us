@@ -1,4 +1,4 @@
-use crate::required;
+use crate::{domain::{CreateDraft, Draft}, required};
 use erp4us_identity::Scope;
 use erp4us_messaging::{ConnectOptions, Connection, JetStream};
 use std::{env, io, time::Duration};
@@ -9,15 +9,54 @@ pub(crate) const TENANT: Uuid = uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5");
 pub(crate) const ORGANIZATION: Uuid = uuid!("3e793fb5-75a7-45f6-8f66-45a58fcec674");
 const BROKER_LIMIT: Duration = Duration::from_secs(5);
 
-pub(crate) fn enabled() -> bool {
-    env::var("ERP4US_PREVIEW_EXECUTION").as_deref() == Ok("1")
+#[derive(Clone, Copy)]
+pub(crate) enum Execution {
+    Legacy,
+    Automation,
 }
 
-pub(crate) fn matches_scope(scope: Scope) -> bool {
-    scope.tenant == TENANT && scope.organization == ORGANIZATION
+impl Execution {
+    pub(crate) fn configured() -> io::Result<Option<Self>> {
+        let legacy = env::var("ERP4US_PREVIEW_EXECUTION").as_deref() == Ok("1");
+        match env::var("ERP4US_AUTOMATION_DISPATCH_PROOF").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("0") => Ok(legacy.then_some(Self::Legacy)),
+            Ok("1") if !legacy => Ok(Some(Self::Automation)),
+            _ => Err(io::Error::other("Sales Automation dispatch requires an exclusive proof profile")),
+        }
+    }
+
+    pub(crate) fn organization(self) -> Uuid {
+        match self {
+            Self::Legacy => ORGANIZATION,
+            Self::Automation => uuid!("feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1"),
+        }
+    }
+
+    pub(crate) fn for_order(tenant: &str, organization: &str) -> Option<Self> {
+        [Self::Legacy, Self::Automation].into_iter().find(|profile| {
+            tenant == TENANT.to_string() && organization == profile.organization().to_string()
+        })
+    }
+
+    pub(crate) fn accepts(self, input: &CreateDraft) -> bool {
+        let (sku, pieces, _) = self.line();
+        input.sku == sku && input.product_revision == "A" && input.pieces == pieces
+    }
+
+    pub(crate) fn matches_draft(self, draft: &Draft, input: &CreateDraft) -> bool {
+        let (_, _, customer) = self.line();
+        self.accepts(input) && draft.matches_dispatch_snapshot(input, customer)
+    }
+
+    fn line(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Legacy => ("NM-1000", "10", "CUS-ATLAS"),
+            Self::Automation => ("NM2-AUT-00002", "3", "NM2-AUT-CUSTOMER-002"),
+        }
+    }
 }
 
-pub(crate) fn dispatcher() -> io::Result<Scope> {
+pub(crate) fn dispatcher(execution: Execution) -> io::Result<Scope> {
     let actor = required("ERP4US_SALES_DISPATCHER_ACTOR_ID")?;
     let actor = Uuid::try_parse(&actor)
         .ok()
@@ -25,7 +64,7 @@ pub(crate) fn dispatcher() -> io::Result<Scope> {
         .ok_or_else(|| io::Error::other("Invalid ERP4US_SALES_DISPATCHER_ACTOR_ID"))?;
     Ok(Scope {
         tenant: TENANT,
-        organization: ORGANIZATION,
+        organization: execution.organization(),
         actor,
     })
 }
