@@ -208,6 +208,18 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
             Some("automation-production-worker") if production => {
                 receipt::execution::run_production(warehouse).await
             }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("execution-provision") if production => {
+                receipt::execution::Role::Provision.run(warehouse).await
+            }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("dispatch-worker") if production => {
+                receipt::execution::Role::Dispatch.run(warehouse).await
+            }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("dispatch-result-relay") if production => {
+                receipt::execution::Role::DispatchRelay.run(warehouse).await
+            }
             _ => Err(io::Error::other(
                 "Unsupported Inventory Automation proof role",
             )),
