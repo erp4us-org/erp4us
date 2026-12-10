@@ -9,7 +9,8 @@ import subprocess
 from time import sleep
 from uuid import UUID, uuid4, uuid5
 
-from delivery import eventually
+from automation_receipt_broker import DURABLE as RECEIPT_DURABLE, SUBJECT as RECEIPT_SUBJECT
+from delivery import broker_probe, eventually
 from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, company_buyer, company_catalog, token
 from novamotion_companies import fixture_id
 from novamotion_scenario import fixture_id as v1_fixture_id
@@ -34,6 +35,8 @@ AUTOMATION_WAREHOUSE = "a295097f-937a-4fcb-99c8-6bf86ca3ad98"
 COMPONENT = "NM2-AUT-00001"
 AUTOMATION_COMPOSE = ["docker", "compose"]
 AUTOMATION_POLICY = Path(__file__).with_name("fixtures") / "disposable-automation-budget-policy-v1.json"
+RECEIPT_RELAY = "inventory-receipt-relay"
+RECEIPT_WORKER = "procurement-receipt-worker"
 
 
 def call(origin, path, *, bearer, scope, expected=200, body=None):
@@ -69,13 +72,13 @@ def inventory_seed(*overrides, rejection=None):
         assert result.returncode != 0 and rejection in result.stderr, rejection
 
 
-def stock(scope):
+def stock(scope, warehouse=AUTOMATION_WAREHOUSE):
     selector = json.dumps({
-        "_id.tenantId": scope[0], "_id.organizationId": scope[1], "_id.warehouseId": AUTOMATION_WAREHOUSE,
+        "_id.tenantId": scope[0], "_id.organizationId": scope[1], "_id.warehouseId": warehouse,
     })
     movement_selector = json.dumps({
         "_id.stock.tenantId": scope[0], "_id.stock.organizationId": scope[1],
-        "_id.stock.warehouseId": AUTOMATION_WAREHOUSE,
+        "_id.stock.warehouseId": warehouse,
     })
     return mongo_eval(COMPOSE, (
         "const inv = db.getSiblingDB('inventory');"
@@ -118,6 +121,171 @@ def replay_confirmation(order, scope):
         sleep(2.1)
     finally:
         manage("start", "sales-relay")
+
+
+def automation_compose(*args):
+    subprocess.run([*AUTOMATION_COMPOSE, *args], check=True, timeout=45)
+
+
+def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy, issuer):
+    receiver = {"bearer": token(subject="synthetic-automation-receiver"), "scope": scope}
+    order_id, line_id = order["purchase_order_id"], line["purchase_line_id"]
+    plan_id = proposal["plan_id"]
+    sales_path = f"/v1/inventory/reservations/{proposal['order_id']}/{proposal['line_id']}/material-plan"
+    receiving_path = f"{sales_path}/purchase-orders/{order_id}/lines/{line_id}/receipts"
+    intent_path = receiving_path + "/intent"
+    status_path = f"{purchase_path}/{order_id}/lines/{line_id}/receipt-status"
+    first_request = {"pieces": "1", "acknowledged_receipt_id": None}
+    base = stock(scope)
+
+    def status():
+        return call(PROCUREMENT, status_path, **issuer)
+
+    common = {"purchase_order_id": order_id, "purchase_line_id": line_id,
+              "unit": "EA", "ordered_pieces": "4"}
+    unknown = {**common, "state": "unknown", "received_pieces": None, "open_pieces": None,
+               "through_receipt_sequence": None, "projected_at": None}
+    assert status() == unknown
+    for foreign in (timber, (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        call(INVENTORY, intent_path, **{**receiver, "scope": foreign}, body=first_request, expected=403)
+        call(PROCUREMENT, status_path, **{**issuer, "scope": foreign}, expected=403)
+    call(INVENTORY, intent_path, **issuer, body=first_request, expected=403)
+    call(PROCUREMENT, status_path, **receiver, expected=403)
+    call(PROCUREMENT, status_path, **legacy, expected=403)
+    for field in (line_id, order_id, proposal["line_id"]):
+        wrong = receiving_path.replace(field, str(uuid4()))
+        call(INVENTORY, wrong + "/intent", **receiver, body=first_request, expected=404)
+    call(PROCUREMENT, status_path.replace(line_id, str(uuid4())), **issuer, expected=404)
+    assert stock(scope) == base
+
+    invalid = subprocess.run(
+        [*AUTOMATION_COMPOSE, "run", "--rm", "-T", "--no-deps",
+         "-e", f"PROCUREMENT_ORGANIZATION_ID={timber[1]}", "procurement-receipt-init"],
+        capture_output=True, text=True, timeout=40,
+    )
+    assert invalid.returncode != 0 and "require an explicit, exact scope" in invalid.stderr
+    automation_compose("run", "--rm", "-T", "--no-deps", "procurement-receipt-init")
+    # The receipt consumer principal can pull/ack its durable but cannot publish a receipt.
+    denied = broker_probe(COMPOSE, "procurement_automation_receipts",
+                          os.environ["AUTOMATION_RECEIPT_PULL_PASSWORD"],
+                          [f"PUB {RECEIPT_SUBJECT} 2", "{}"])
+    assert "Permissions Violation" in denied and RECEIPT_SUBJECT in denied
+
+    def post_lot(pieces, acknowledged, sequence, total, remaining):
+        prepare = {"pieces": pieces, "acknowledged_receipt_id": acknowledged}
+        intent = call(INVENTORY, intent_path, **receiver, body=prepare, expected=201)
+        assert intent == {"state": "prepared", "receipt_id": intent["receipt_id"], "pieces": pieces}
+        assert call(INVENTORY, intent_path, **receiver, body=prepare) == intent
+        command = {"receipt_id": intent["receipt_id"], "pieces": pieces}
+        call(INVENTORY, receiving_path.replace(line_id, str(uuid4())), **receiver, body=command, expected=409)
+        receipt = call(INVENTORY, receiving_path, **receiver, body=command, expected=201)
+        assert receipt["pieces"] == pieces and receipt["receipt_id"] == command["receipt_id"]
+        allocation = receipt["allocation_after"]
+        assert allocation == {
+            "plan_id": plan_id, "purchase_order_id": order_id, "purchase_line_id": line_id,
+            "sku": COMPONENT, "revision": None, "unit": "EA", "through_receipt_sequence": sequence,
+            "receipt_allocated_pieces": str(total), "line_open_pieces": str(remaining),
+            "plan_held_pieces": str(total + 2), "plan_remaining_shortage_pieces": str(remaining),
+        }
+        assert call(INVENTORY, receiving_path, **receiver) == allocation
+        snapshot = stock(scope)
+        assert snapshot["movements"] == base["movements"] + sequence
+        assert quantities(snapshot) == [(COMPONENT, None, "EA", total + 2, 0, 0),
+                                       (SKU, REVISION, "EA", 0, 0, 0)]
+        return command, receipt
+
+    def published(command, sequence):
+        message = js_query("MSG.GET", {"last_by_subj": RECEIPT_SUBJECT}).get("message")
+        if not message:
+            return None
+        event = json.loads(base64.b64decode(message["data"]))
+        if event["payload"]["receiptId"] != command["receipt_id"]:
+            return None
+        assert (event["sourceService"], event["tenantId"], event["organizationId"]) == (
+            "erp4us.inventory", *scope,
+        )
+        assert event["payload"] == {
+            "receiptId": command["receipt_id"], "planId": plan_id, "purchaseOrderId": order_id,
+            "purchaseLineId": line_id, "sku": COMPONENT, "revision": None, "unit": "EA",
+            "pieces": command["pieces"], "receiptSequence": sequence,
+        }
+        return message
+
+    def receipt_acked(message):
+        info = broker_request(f"$JS.API.CONSUMER.INFO.{STREAM}.{RECEIPT_DURABLE}", {})
+        return info["ack_floor"]["stream_seq"] >= message["seq"]
+
+    def observation(total, remaining, sequence):
+        view = status()
+        if view["through_receipt_sequence"] != sequence:
+            return None
+        assert view == {**common, "state": "observed", "received_pieces": str(total),
+                        "open_pieces": str(remaining), "through_receipt_sequence": sequence,
+                        "projected_at": view["projected_at"]}
+        assert view["projected_at"]
+        return view
+
+    # Post the first lot with no relay or consumer. Restart Inventory before
+    # publication to establish that both stock and the pending fact are durable.
+    first, first_receipt = post_lot("1", None, 1, 1, 3)
+    assert status() == unknown and published(first, 1) is None
+    automation_compose("restart", "inventory")
+    wait_until_ready(INVENTORY)
+    assert call(INVENTORY, receiving_path, **receiver, body=first) == first_receipt
+    automation_compose("up", "--no-build", "-d", "--no-deps", RECEIPT_RELAY, RECEIPT_WORKER)
+    one = eventually(lambda: published(first, 1), "first committed Automation receipt publication")
+    eventually(lambda: receipt_acked(one), "first receipt durable acknowledgement")
+    partial = observation(1, 3, 1)
+    assert partial
+
+    automation_compose("stop", RECEIPT_WORKER)
+    call(INVENTORY, intent_path, **receiver, body={"pieces": "4", "acknowledged_receipt_id": first["receipt_id"]},
+         expected=409)
+    second, second_receipt = post_lot("3", first["receipt_id"], 2, 4, 0)
+    two = eventually(lambda: published(second, 2), "second committed Automation receipt publication")
+    assert status() == partial, "the owner observation must not anticipate an undelivered lot"
+    automation_compose("start", RECEIPT_WORKER)
+    eventually(lambda: receipt_acked(two), "second receipt durable acknowledgement")
+    complete = observation(4, 0, 2)
+    assert complete
+
+    selector = json.dumps({
+        "_id.tenantId": scope[0], "_id.organizationId": scope[1], "_id.receiptId": second["receipt_id"],
+        "state": "confirmed", "outbox.pending": False,
+    })
+    eventually(lambda: mongo_eval(COMPOSE, "print(db.getSiblingDB('inventory').purchase_receipts"
+                                  f".countDocuments({selector}))"), "Inventory publication marker")
+    automation_compose("stop", RECEIPT_RELAY, RECEIPT_WORKER)
+    # Simulate lost publication acknowledgement after the broker's deduplication
+    # window. Only Inventory's own outbox marker is rewound.
+    assert mongo_eval(COMPOSE, "print(db.getSiblingDB('inventory').purchase_receipts.updateOne("
+                      f"{selector}, {{$set: {{'outbox.pending': true}},"
+                      "$unset: {'outbox.publishedAt': ''}}).modifiedCount)") == 1
+    sleep(2.1)
+    automation_compose("restart", "inventory", "procurement")
+    wait_until_ready(INVENTORY)
+    wait_until_ready(PROCUREMENT)
+    assert status() == complete
+    call(INVENTORY, receiving_path, **receiver, body=first, expected=409)
+    assert call(INVENTORY, receiving_path, **receiver, body=second) == second_receipt
+    automation_compose("start", RECEIPT_RELAY, RECEIPT_WORKER)
+
+    def replayed():
+        message = published(second, 2)
+        return message if message and message["seq"] > two["seq"] else None
+
+    replay = eventually(replayed, "original committed receipt bytes republished")
+    assert replay["data"] == two["data"]
+    eventually(lambda: receipt_acked(replay), "replayed receipt acknowledged")
+    assert status() == complete
+    assert stock(scope)["movements"] == base["movements"] + 2
+    movements = mongo_eval(COMPOSE, "print(JSON.stringify(db.getSiblingDB('inventory').stock_movements"
+                           f".find({json.dumps({'planId': plan_id, '_id.kind': 'purchase-receipt'})})"
+                           ".sort({quantity: 1}).toArray()))")
+    assert [(row["_id"]["receiptId"], row["_id"]["stock"]["warehouseId"], row["quantity"])
+            for row in movements] == [(first["receipt_id"], AUTOMATION_WAREHOUSE, 1),
+                                      (second["receipt_id"], AUTOMATION_WAREHOUSE, 3)]
+    automation_compose("stop", RECEIPT_RELAY, RECEIPT_WORKER)
 
 
 def review_shortage_terms(automation, scope, timber, proposal_path, proposal, legacy, reader):
@@ -394,6 +562,9 @@ def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope
     assert call(PROCUREMENT, purchase_path, **issuer) == batch
     assert call(PROCUREMENT, source_path, **receiver) == expected_source
     call(PROCUREMENT, approval_path, **buyer, expected=503)
+    verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy, issuer)
+    assert call(PROCUREMENT, purchase_path, **issuer) == batch
+    assert call(PROCUREMENT, legacy_purchase_path, **legacy) == legacy_purchase
 
 
 def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_plan):
@@ -520,6 +691,7 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
     v1_path = f"/v1/inventory/reservations/{v1_order['id']}/{v1_order['line']['id']}/material-plan"
     v1_plan = call(INVENTORY, v1_path, **legacy)
     assert v1_plan["warehouse_id"] == WAREHOUSE
+    legacy_stock = stock(legacy["scope"], WAREHOUSE)
     assert stock(scope) == {"balances": [], "movements": 0}
     inventory_seed("ERP4US_INVENTORY_AUTOMATION_PROOF=0", rejection="explicit Automation proof opt-in")
     for field in ("TENANT", "ORGANIZATION", "WAREHOUSE"):
@@ -609,21 +781,25 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
                               f"{{_id: {inbox_id}}}))") == 1
     handoff_path = plan_path + "/procurement-handoff"
     sender = execute_handoff(plan, handoff_path, automation, scope, timber, legacy, buyer, v1_plan)
-    assert stock(scope) == committed
+    received = stock(scope)
+    assert received["movements"] == committed["movements"] + 2
+    assert quantities(received) == [(COMPONENT, None, "EA", 6, 0, 0), (SKU, REVISION, "EA", 0, 0, 0)]
     assert call(INVENTORY, path, **buyer) == reservation
     assert call(INVENTORY, plan_path, **buyer) == plan
     manage("stop", "inventory-worker")
     manage("up", "--no-build", "-d", "--no-deps", "inventory")
     wait_until_ready(INVENTORY)
     assert call(INVENTORY, v1_path, **legacy) == v1_plan
+    assert stock(legacy["scope"], WAREHOUSE) == legacy_stock
     call(INVENTORY, handoff_path, **sender, body=b"", expected=403)
 
 
 def main():
     if not __debug__ or os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         raise SystemExit("Use the disposable Compose test stack with assertions enabled")
-    if "tests/integration/compose.novamotion-v2.yaml" not in os.getenv("COMPOSE_FILE", "").split(":"):
-        raise SystemExit("This proof requires the disposable NovaMotion v2 Compose overlay")
+    overlays = set(os.getenv("COMPOSE_FILE", "").split(":"))
+    if not {"tests/integration/compose.novamotion-v2.yaml", "tests/integration/compose.automation-receipts.yaml"} <= overlays:
+        raise SystemExit("This proof requires the disposable NovaMotion and Automation receipt Compose overlays")
 
     companies = {company["prefix"]: company for company in company_catalog()["companies"]}
     automation = companies["NM2-AUT"]
@@ -698,7 +874,7 @@ def main():
     assert call(MANUFACTURING, PRODUCTS, **legacy) == v1_products
     assert call(SALES, v1_detail, **legacy) == v1_order
     execute_inventory(saved, automation, scope, timber, legacy, v1_order)
-    print("Automation scoped Sales, Inventory plan and 4 EA Procurement proposal survived replay with v1 isolation")
+    print("Automation posted 1 + 3 EA and Procurement observed 4 received / 0 open after v1 replay")
 
 
 if __name__ == "__main__":

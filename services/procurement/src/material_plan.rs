@@ -14,7 +14,7 @@ pub(super) const AUTOMATION_SCOPE: Scope = Scope {
 };
 // The v1 fact has no destination field. This binding is valid only for the
 // isolated publisher/consumer pair and its single configured warehouse.
-const AUTOMATION_WAREHOUSE: Uuid = uuid::uuid!("a295097f-937a-4fcb-99c8-6bf86ca3ad98");
+pub(super) const AUTOMATION_WAREHOUSE: Uuid = uuid::uuid!("a295097f-937a-4fcb-99c8-6bf86ca3ad98");
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,14 +173,20 @@ impl AuthorizedPlan {
     pub(super) fn bind_automation(&mut self) -> bool {
         if self.scope != AUTOMATION_SCOPE
             || self.origin.actor_kind != "user"
-            || self.plan.bom.sku != "NM2-AUT-00002"
-            || self.plan.bom.revision != "A"
-            || !matches!(self.plan.buy_rows.as_slice(), [row] if row.key() == ("NM2-AUT-00001", None) && row.pieces == "4")
+            || !self.plan.is_automation()
         {
             return false;
         }
         self.warehouse_id = Some(AUTOMATION_WAREHOUSE);
         true
+    }
+}
+
+impl PlanNetted {
+    pub(super) fn is_automation(&self) -> bool {
+        self.bom.sku == "NM2-AUT-00002"
+            && self.bom.revision == "A"
+            && matches!(self.buy_rows.as_slice(), [row] if row.key() == ("NM2-AUT-00001", None) && row.pieces == "4")
     }
 }
 

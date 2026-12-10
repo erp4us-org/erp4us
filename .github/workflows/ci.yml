@@ -419,13 +419,39 @@ jobs:
           replay=$(python3 tests/integration/novamotion_scenario.py)
           test "$first" = "$replay"
           printf '%s\n' "$first"
-      - name: Verify NovaMotion v2 catalogs, Automation handoff to Procurement, and disposable reset
+      - name: Build the isolated Inventory receiving proof image for Automation
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: services/inventory/Dockerfile
+          tags: erp4us-ci-inventory-receiving-proof:latest
+          build-args: ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=1
+          load: true
+          cache-from: |
+            type=gha,scope=inventory-receiving-proof-${{ env.CACHE_NAMESPACE }}
+            type=gha,scope=inventory-${{ env.CACHE_NAMESPACE }}
+      - name: Verify NovaMotion v2 catalogs, Automation receiving, and disposable reset
         env:
-          COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.novamotion-v2.yaml
+          COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.novamotion-v2.yaml:tests/integration/compose.automation-receipts.yaml
         run: |
+          export AUTOMATION_RECEIPT_NATS_CONFIG="$RUNNER_TEMP/automation-receipt-nats.conf"
+          python3 tests/integration/automation_receipt_broker.py "$AUTOMATION_RECEIPT_NATS_CONFIG"
+          AUTOMATION_RECEIPT_PUBLISH_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_RECEIPT_PULL_PASSWORD=$(openssl rand -hex 32)
+          export AUTOMATION_RECEIPT_PUBLISH_PASSWORD AUTOMATION_RECEIPT_PULL_PASSWORD
+          printf '::add-mask::%s\n' "$AUTOMATION_RECEIPT_PUBLISH_PASSWORD" "$AUTOMATION_RECEIPT_PULL_PASSWORD"
+          export COMPOSE_PROFILES=automation-receipts
+          cleanup() {
+            if [ "$?" -ne 0 ]; then
+              docker compose logs --no-color --tail=80 inventory inventory-receipt-relay procurement procurement-receipt-worker || true
+            fi
+            docker compose down --volumes
+          }
+          trap cleanup EXIT
           seed() {
             docker compose run --rm -T --no-deps -e ERP4US_NOVAMOTION_PROFILE=v2 "$@" master-data-catalog-seed
           }
+          docker compose up --no-build --wait --wait-timeout 45 nats
           docker compose up --no-build -d procurement
           python3 tests/integration/novamotion_companies.py --empty
           python3 tests/integration/novamotion_supplier_quotes.py --empty

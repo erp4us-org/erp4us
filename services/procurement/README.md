@@ -264,19 +264,23 @@ line IDs and 4 EA against the actual plan, including restart and restoration
 of the legacy policy. The receiver-source grant does not allow reading the
 commercial batch. The purchase reader's expected-supply view keeps the
 outstanding quantity unavailable; the confirmation lookup rejects an unknown
-line. The Inventory fixture checks 2 EA physical, 2 held and 0 free, with
-only the opening movement. The original plan remains 4 EA short.
+line. Before any lot is posted, the Inventory fixture checks 2 EA physical,
+2 held and 0 free, with only the opening movement.
 
-The v1 contract accepts positive whole-EA lots such as 1 plus 3, but the
-Inventory API [rejects enabling the receiving proof alongside the Automation
-proof](../inventory/src/query.rs). The supported receiving profile uses a
-separate proof build against a fixed Procurement peer; there is no supported
-combined Automation receipt profile. The v1 receipt outbox publisher and
-Procurement observer are exercised by the [isolated transport proof](../../tests/integration/receipt_transport.py),
-not by the running Automation relay, worker or `receipt-status` HTTP route.
-A joined proof needs an explicitly scoped Inventory receiving profile and
-durable v1 delivery and observation for that same issued line. Do not infer
-received or remaining quantities from the purchase quantity.
+The [additional receipt overlay](../../tests/integration/compose.automation-receipts.yaml)
+enables `ERP4US_PROCUREMENT_AUTOMATION_RECEIPTS=1` for the exact Automation
+tenant and organization. It provisions the dedicated v1 durable, runs the
+receipt worker with its own pull/ack principal, and mounts `receipt-status`
+with the existing `procurement.purchase-order.read` grant. The worker matches
+the persisted plan/warehouse provenance and exact immutable issued line,
+then records the receipt inbox and contiguous observation before acknowledgement.
+The isolated transport proof separately exercises out-of-order delivery,
+conflicts and replay. No observation or a known gap yields `unknown`; an
+observed quantity is only as of its recorded sequence.
 
-To disable the proof, stop its relay and worker. Retain the committed proposals
-for authorized readback, or remove the disposable stack and its volumes.
+The owner rehearsal posts 1 and 3 EA on the existing Inventory commands, and
+checks the partial 1 received / 3 open observation and final 4 received /
+0 open after restart and replay. The seeded 12 EA draft and unrelated legacy
+order stay separate. To roll back, stop the receipt relay and worker and remove
+the opt-in; the additive observation collections and committed owner records
+can be retained. No exact-v2 path is activated.

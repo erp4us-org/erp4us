@@ -1,6 +1,6 @@
 //! Pure projection of committed Inventory receipts, not a stock or order balance authority.
 //!
-//! A future adapter must first authorize the producing principal and scope, validate the
+//! The adapter must first authorize the producing principal and scope, validate the
 //! wire contract, and load the exact immutable issued line from Procurement. It must
 //! serialize writers, enforce durable uniqueness, and commit inbox/staging and projection
 //! changes together before ACK. None of these responsibilities is a broker guarantee.
@@ -8,8 +8,6 @@
 //! Admission needs three indexed lookups, never a history scan. Apply at most a bounded
 //! number of indexed next rows per transaction; durably continue unfinished work and
 //! reconcile missing rows. This kernel retains no facts or retention policy.
-
-#![cfg(test)]
 
 use crate::{
     Scope,
@@ -21,7 +19,9 @@ use uuid::Uuid;
 
 const MAX_SEQUENCE: u32 = 1_000_000;
 
+mod automation;
 mod store;
+pub(super) use automation::{Observer, View, enabled};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LineKey<'a> {
@@ -310,6 +310,7 @@ impl<'a> Projection<'a> {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 

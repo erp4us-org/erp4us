@@ -11,7 +11,7 @@ use crate::{
     terms_store,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         DefaultBodyLimit, FromRequest, Path, Query, Request, State, rejection::QueryRejection,
     },
@@ -548,7 +548,28 @@ async fn issue_purchase_batch(
     .await
 }
 
+async fn get_receipt_status(
+    State(api): State<Api>,
+    Extension(observer): Extension<crate::receipt_projection::Observer>,
+    headers: HeaderMap,
+    Path(target): Path<crate::supplier_confirmation::Target>,
+) -> Result<Json<crate::receipt_projection::View>, StatusCode> {
+    let identity = purchase_identity(&api.auth, &headers, false)?;
+    bounded(
+        &api.operations,
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move {
+            observer
+                .read(&api.store, identity.into(), target)
+                .await
+                .map(Json)
+        },
+    )
+    .await
+}
+
 pub(super) async fn serve() -> io::Result<()> {
+    let automation_receipts = crate::receipt_projection::enabled()?;
     let lifecycle_enabled = line_lifecycle_http::enabled(
         env::var("ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref(),
     )?;
@@ -578,6 +599,14 @@ pub(super) async fn serve() -> io::Result<()> {
     )?;
     let budget_policy = budget_approvals::load_policy()?.map(Arc::new);
     let store = Store::open().await?;
+    let receipt_status = if automation_receipts {
+        Router::new().route(
+            "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipt-status",
+            get(get_receipt_status).layer(Extension(crate::receipt_projection::Observer::open(store.database()).await?)),
+        )
+    } else {
+        Router::new()
+    };
     let lifecycle = line_lifecycle_http::routes(lifecycle_enabled, store.database());
     let terms = store.open_terms().await?;
     let approvals = store.open_approvals().await?;
@@ -627,6 +656,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 delivery_explanation_enabled,
             ))
             .merge(expected_supply_http::routes())
+            .merge(receipt_status)
             .merge(lifecycle)
             .route(
                 "/v1/procurement/proposals/by-plan/{plan_id}/terms",

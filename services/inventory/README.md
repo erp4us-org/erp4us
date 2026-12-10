@@ -51,6 +51,21 @@ execution proof. To roll back, stop the Automation roles; preserve committed
 records for readback, or tear down the disposable project and its volumes.
 There is no schema migration.
 
+The [additional receipt overlay](../../tests/integration/compose.automation-receipts.yaml)
+combines that mode with the dedicated `preview-receiving-proof` build and
+`ERP4US_INVENTORY_RECEIVING_PROOF=1`. The receiving routes require their
+existing scoped grants and the stored Automation plan's warehouse. They verify
+the exact issued order and line with Procurement. Each confirmed whole-EA lot
+increases physical stock and the waiting plan's hold in the same transaction;
+free stock and the original netting snapshot do not change.
+
+In this overlay `relay-automation-receipts` uses an additional pending-outbox
+index and publishes only committed `NM2-AUT-00001` receipts for the Automation
+warehouse under its dedicated broker ACL. The relay preserves the original
+fact and message ID on retry and advances the marker after broker acknowledgement.
+Disabling the overlay leaves the existing data and opt-in legacy receiving
+proof available.
+
 ## Purchase receipt timing
 
 The [opt-in receiving proof](../../contracts/openapi/inventory-v1.yaml) lets an

@@ -1,4 +1,6 @@
-use super::{Api, ReceiptPath, Rejection, UNAVAILABLE, utc_timestamp};
+use super::{
+    Api, READ_PERMISSION, ReceiptPath, Rejection, UNAVAILABLE, utc_timestamp, verified_scope,
+};
 use crate::receipt::{
     application,
     mongo::{Checkpoint, ReceiptHistory, Saved},
@@ -47,8 +49,10 @@ async fn read(
     Path(path): Path<ReceiptPath>,
     headers: HeaderMap,
 ) -> Result<Json<View>, Rejection> {
-    let snapshot =
-        application::checkpoint(&api.store, &api.auth, &headers, path.parse()?, api.peer).await?;
+    let line = path.parse()?;
+    api.sales_line(verified_scope(&api.auth, &headers, READ_PERMISSION)?, line)
+        .await?;
+    let snapshot = application::checkpoint(&api.store, &api.auth, &headers, line, api.peer).await?;
     Ok(Json(View::try_from(snapshot)?))
 }
 
@@ -129,8 +133,10 @@ async fn timing(
     if query.is_some() {
         return Err(StatusCode::BAD_REQUEST.into());
     }
-    let timing =
-        application::timing(&api.store, &api.auth, &headers, path.parse()?, api.peer).await?;
+    let line = path.parse()?;
+    api.sales_line(verified_scope(&api.auth, &headers, READ_PERMISSION)?, line)
+        .await?;
+    let timing = application::timing(&api.store, &api.auth, &headers, line, api.peer).await?;
     let (record_completeness, effective_time_completeness, receipts) = match timing.history {
         ReceiptHistory::LimitExceeded => ("limit_exceeded", "unavailable", Vec::new()),
         ReceiptHistory::Complete(receipts) => {

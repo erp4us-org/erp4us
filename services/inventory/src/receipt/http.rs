@@ -33,16 +33,55 @@ struct Api {
     store: Store,
     auth: Auth,
     peer: Owner,
+    automation: Option<crate::preview::Warehouse>,
 }
 
-pub(super) fn router(store: Store, auth: Auth, peer: Owner) -> Router {
+impl Api {
+    async fn sales_line(
+        &self,
+        scope: erp4us_identity::Scope,
+        line: Line,
+    ) -> Result<SalesLine, Rejection> {
+        let sales = SalesLine {
+            scope: Organization {
+                tenant: scope.tenant,
+                organization: scope.organization,
+            },
+            order: line.order,
+            line: line.line,
+        };
+        if let Some(warehouse) = self.automation {
+            if (scope.tenant, scope.organization) != (warehouse.tenant, warehouse.organization) {
+                return Err(StatusCode::FORBIDDEN.into());
+            }
+            if self.store.plan_destination(sales).await?.1 != warehouse.id {
+                return Err(StatusCode::NOT_FOUND.into());
+            }
+        } else if scope.organization == crate::preview::AUTOMATION_WAREHOUSE.organization {
+            return Err(StatusCode::FORBIDDEN.into());
+        }
+        Ok(sales)
+    }
+}
+
+pub(super) fn router(
+    store: Store,
+    auth: Auth,
+    peer: Owner,
+    automation: Option<crate::preview::Warehouse>,
+) -> Router {
     Router::new()
         .route(RECEIPTS, get(allocation).post(confirm))
         .route(INTENT, get(reopen).post(prepare))
         .merge(checkpoint::routes())
         .layer(DefaultBodyLimit::max(1024))
         .layer(middleware::from_fn(private_response))
-        .with_state(Api { store, auth, peer })
+        .with_state(Api {
+            store,
+            auth,
+            peer,
+            automation,
+        })
 }
 
 async fn private_response(request: Request, next: Next) -> Response {
@@ -152,6 +191,7 @@ async fn prepare(
 ) -> Result<(StatusCode, Json<IntentView>), Rejection> {
     let receiving = Receiving::authorize(&state.store, &state.auth, request.headers())?;
     let line = path.parse()?;
+    state.sales_line(receiving.scope(), line).await?;
     let input: PrepareBody = body(request, &state).await?;
     let ack = input
         .acknowledged_receipt_id
@@ -174,10 +214,9 @@ async fn reopen(
     headers: HeaderMap,
 ) -> Result<Json<IntentView>, Rejection> {
     let receiving = Receiving::authorize(&state.store, &state.auth, &headers)?;
-    let intent = receiving
-        .reopen(path.parse()?)
-        .await?
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let line = path.parse()?;
+    state.sales_line(receiving.scope(), line).await?;
+    let intent = receiving.reopen(line).await?.ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(IntentView::try_from(intent)?))
 }
 
@@ -188,6 +227,7 @@ async fn confirm(
 ) -> Result<(StatusCode, Json<ReceiptView>), Rejection> {
     let receiving = Receiving::authorize(&state.store, &state.auth, request.headers())?;
     let line = path.parse()?;
+    state.sales_line(receiving.scope(), line).await?;
     let input: ConfirmBody = body(request, &state).await?;
     let effective_accepted_at = input
         .effective_accepted_at
@@ -217,14 +257,7 @@ async fn allocation(
 ) -> Result<Json<AllocationView>, Rejection> {
     let scope = verified_scope(&state.auth, &headers, READ_PERMISSION)?;
     let line = path.parse()?;
-    let sales = SalesLine {
-        scope: Organization {
-            tenant: scope.tenant,
-            organization: scope.organization,
-        },
-        order: line.order,
-        line: line.line,
-    };
+    let sales = state.sales_line(scope, line).await?;
     let (plan, _) = state.store.plan_destination(sales).await?;
     let (binding, allocation) = state
         .store

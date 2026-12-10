@@ -44,8 +44,10 @@ mod dispatch;
 mod fact;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod leaf_allocation;
-#[cfg(test)]
+#[cfg(any(test, feature = "preview-receiving-proof"))]
 mod outbox;
+#[cfg(feature = "preview-receiving-proof")]
+pub(crate) use outbox::relay_automation_receipts;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod production;
 #[cfg(any(test, feature = "preview-execution-proof"))]
