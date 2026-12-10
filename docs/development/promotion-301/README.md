@@ -152,8 +152,8 @@ Those published references qualify the earlier backend source only.
    unsigned BuildKit provenance, SBOM, producer scan and receipts). Preserve
    the Actions evidence outside its retention window using the approved
    evidence store. Record the successful promotion run and attempt, receipt
-    artifact ID and original ZIP digest in the candidate's existing tracking issue.
-   Coordinate pull-only intake through [Platform #167](https://github.com/erp4us-org/erp4us-platform/issues/167)
+   artifact ID and original ZIP digest in the candidate's existing tracking issue.
+   Coordinate pull-only intake through [Platform #81](https://github.com/erp4us-org/erp4us-platform/issues/81)
    alongside the separate [UI #81](https://github.com/erp4us-org/erp4us-ui/issues/81)
    publication. Registry remains a separately verified, optional role; image
    publication does not integrate or enable its pilot.
