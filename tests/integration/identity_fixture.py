@@ -318,6 +318,8 @@ def initialize():
                                    "inventory.stock-threshold.read"]),
                     ("handoff-check", ["inventory.material-plan.send"]),
                     ("proposal-reader", ["procurement.proposal.read", PURCHASE_READ]),
+                    ("unit-role-steward", [UNIT_ROLES_WRITE]),
+                    ("approval-probe", ["procurement.proposal.read", "procurement.approval.department"]),
                 ):
                     subject = f"synthetic-automation-{role}"
                     policy["principals"][subject] = {
