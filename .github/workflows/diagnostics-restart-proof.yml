@@ -1,0 +1,60 @@
+name: Diagnostics joint restart proof
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions: {}
+
+jobs:
+  joint-restart:
+    if: >-
+      github.repository == 'erp4us-org/erp4us' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'sortie/issue-327' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.state == 'open' &&
+      github.event.review.commit_id == github.event.pull_request.head.sha &&
+      github.event.review.user.type == 'User' &&
+      (github.event.review.author_association == 'OWNER' ||
+       github.event.review.author_association == 'MEMBER') &&
+      github.event.review.state == 'commented' &&
+      github.event.review.body == 'Run diagnostics restart proof'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMPOSE_PROJECT_NAME: restart-proof-${{ github.run_id }}-${{ github.run_attempt }}
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_CONFIG_NOSYSTEM: '1'
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Fetch the exact reviewed fixture head anonymously
+        env:
+          FIXTURE_SHA: ${{ github.event.review.commit_id }}
+        run: |
+          git init --quiet .
+          git fetch --no-tags --depth=1 https://github.com/erp4us-org/erp4us.git "$FIXTURE_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$FIXTURE_SHA"
+          {
+            printf 'Fixture head: %s\n\n' "$FIXTURE_SHA"
+            printf 'Job: %s, run %s, attempt %s\n\n' \
+              "$GITHUB_JOB" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'Compose project: %s\n\n' "$COMPOSE_PROJECT_NAME"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run joint fixture and verify scoped teardown
+        env:
+          TMPDIR: ${{ runner.temp }}
+          CARGO_HOME: ${{ runner.temp }}/restart-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/restart-target
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          DOCKER_CONFIG: ${{ runner.temp }}/restart-docker
+          DOCKER_HOST: unix:///var/run/docker.sock
+          ERP4US_RUN_DIAGNOSTICS_RESTART_FIXTURE: '1'
+        run: |
+          mkdir "$DOCKER_CONFIG"
+          python3 -B tests/integration/diagnostics_restart.py | tee -a "$GITHUB_STEP_SUMMARY"

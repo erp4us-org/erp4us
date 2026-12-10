@@ -1,0 +1,33 @@
+# Opt-in overlay for the pinned Platform compose.restart-agent.yaml only.
+services:
+  nats:
+    image: nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6
+    command: ["nats-server", "--user", "platform_diagnostics", "--pass", "synthetic-restart-fixture"]
+
+  diagnostics:
+    image: docker.io/library/python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+    user: "${RESTART_FIXTURE_UID:?Use the integration runner}:${RESTART_FIXTURE_GID:?Use the integration runner}"
+    command: ["/fixture/diagnostics"]
+    environment:
+      ERP4US_BIND: 127.0.0.1:8091
+      ERP4US_IDENTITY_POLICY: /fixture/auth/identity-policy.json
+      ERP4US_ISSUER_JWKS: /fixture/auth/issuer-jwks.json
+      ERP4US_RESTART_DEPLOYMENT_ID: ${RESTART_FIXTURE_DEPLOYMENT:-}
+      ERP4US_RESTART_AGENT_SOCKET: /fixture/socket/agent.sock
+      ERP4US_RESTART_AGENT_UID: ${RESTART_FIXTURE_AGENT_UID:-}
+      NATS_URL: nats://nats:4222
+      NATS_PASSWORD: synthetic-restart-fixture
+    volumes:
+      - type: bind
+        source: ${RESTART_FIXTURE_FILES:?Use the integration runner}
+        target: /fixture
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  default:
+    internal: true
