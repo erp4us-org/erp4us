@@ -19,9 +19,9 @@ For infrastructure use Docker Compose v2, actionlint 1.7.12 and ShellCheck 0.11.
 
 | Local group | Existing CI placement | What it checks |
 | --- | --- | --- |
-| `./scripts/quality/check.sh --guidance` | `contracts` | Agent Skills and engineering links (local paths), [retained SDK snapshots](repository-compatibility.md), architecture/ratchet/aggregate fixtures. Does not verify agent behavior or link fragments. |
+| `./scripts/quality/check.sh --guidance` | `contracts` | Agent Skills and engineering links (local paths), architecture/ratchet/aggregate fixtures. Does not verify agent behavior or link fragments. |
 | `./scripts/quality/check.sh --contracts` | `contracts` | SDK NATS envelope provenance and byte equality, OpenAPI, JSON Schema, known semantic references and NATS fixtures, historic Article compatibility, and requirements/index/tests. |
-| `./scripts/quality/check.sh --rust` | `rust` | Cargo metadata ownership, manifest lint inheritance, no direct `async-nats` outside the shared crate, workspace rustfmt/Clippy/locked tests. |
+| `./scripts/quality/check.sh --rust` | `rust` | Cargo metadata ownership, manifest lint inheritance, no direct `async-nats` in backend workspace members, workspace rustfmt/Clippy/locked tests. |
 | `./scripts/quality/check.sh --ui` | `compose` | Prettier with the temporary legacy ratchet, targeted TypeScript/Angular ESLint, strict Playwright typing and strict Angular build. |
 | `./scripts/quality/check.sh --infra` | `infra` (required by `contracts`) | actionlint (including inline ShellCheck), standalone shell files and the Compose base plus delivery overlay model using inert fixture values. Does not start any service. |
 
