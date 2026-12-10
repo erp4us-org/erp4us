@@ -66,6 +66,25 @@ fact and message ID on retry and advances the marker after broker acknowledgemen
 Disabling the overlay leaves the existing data and opt-in legacy receiving
 proof available.
 
+The [production overlay](../../tests/integration/compose.automation-production.yaml)
+adds `ERP4US_AUTOMATION_PRODUCTION_PROOF=1` to the execution-proof builds
+alongside the Automation receiving setup. Manufacturing verifies readiness
+with the releasing actor's Inventory grants, saves the run, then records
+matching whole-EA actuals under a different, explicitly bound actor. Its
+completion relay and Inventory's production worker use the existing v1
+completion contract with separate broker grants. Run them only on a
+disposable broker without the legacy production worker.
+
+Inventory rechecks the frozen plan, warehouse and physical holds in its
+transaction. Six held components become two ledger movements: −6 components
+and +3 assemblies, with the three assemblies held for the original Sales
+line. The plan and receipt checkpoint stay historical; the current receipt
+allocation returns a conflict once the run has consumed that hold. Inventory
+saves its result outbox in the transaction; this proof does not relay it or
+post a shipment. No migration or backfill is needed. Stop the new roles to
+disable the flow; an already committed posting is retained, and resetting the
+synthetic scenario requires tearing down its disposable volumes.
+
 ## Purchase receipt timing
 
 The [opt-in receiving proof](../../contracts/openapi/inventory-v1.yaml) lets an

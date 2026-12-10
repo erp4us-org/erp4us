@@ -51,9 +51,11 @@ async fn main() -> io::Result<()> {
             priced_product_seed::seed(database.collection("catalogs")).await
         }
         #[cfg(feature = "preview-execution-proof")]
-        Some("completion-relay") if execution_enabled()? => {
-            run_release::runtime::completion_relay(database).await
+        Some("completion-relay") => {
+            let scope = execution_scope()?.ok_or_else(execution_required)?;
+            run_release::runtime::completion_relay(database, scope).await
         }
+        #[cfg(not(feature = "preview-execution-proof"))]
         Some("completion-relay") => Err(execution_required()),
         None => serve(database).await,
         Some(_) => Err(io::Error::other("Unknown manufacturing command")),
@@ -62,7 +64,7 @@ async fn main() -> io::Result<()> {
 
 fn execution_required() -> io::Error {
     io::Error::other(
-        "Manufacturing execution requires the proof build and ERP4US_PREVIEW_EXECUTION=1",
+        "Manufacturing execution requires the proof build and an explicit execution opt-in",
     )
 }
 
@@ -74,24 +76,40 @@ fn execution_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
     }
 }
 
-fn execution_enabled() -> io::Result<bool> {
-    execution_setting(env::var("ERP4US_PREVIEW_EXECUTION").as_deref())
+fn execution_mode() -> io::Result<(bool, bool)> {
+    let legacy = execution_setting(env::var("ERP4US_PREVIEW_EXECUTION").as_deref())?;
+    let automation = execution_setting(env::var("ERP4US_AUTOMATION_PRODUCTION_PROOF").as_deref())?;
+    if legacy && automation {
+        return Err(io::Error::other(
+            "Manufacturing execution proof modes are mutually exclusive",
+        ));
+    }
+    Ok((legacy, automation))
+}
+
+#[cfg(feature = "preview-execution-proof")]
+fn execution_scope() -> io::Result<Option<(Uuid, Uuid)>> {
+    let (legacy, automation) = execution_mode()?;
+    Ok(if legacy {
+        Some(run_release::PREVIEW_SCOPE)
+    } else {
+        automation.then_some(run_release::AUTOMATION_SCOPE)
+    })
 }
 
 async fn serve(database: Database) -> io::Result<()> {
-    let execution = execution_enabled()?;
+    #[cfg(not(feature = "preview-execution-proof"))]
+    execution_mode()?;
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
     )?;
     #[cfg(feature = "preview-execution-proof")]
-    let execution_routes = if execution {
-        Some(run_release::runtime::router(database.clone(), auth.clone()).await?)
+    let execution_routes = if let Some(scope) = execution_scope()? {
+        Some(run_release::runtime::router(database.clone(), auth.clone(), scope).await?)
     } else {
         None
     };
-    #[cfg(not(feature = "preview-execution-proof"))]
-    let _ = execution;
 
     let catalogs = database.collection("catalogs");
     let router = Router::new()

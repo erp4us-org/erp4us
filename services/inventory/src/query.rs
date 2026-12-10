@@ -159,6 +159,7 @@ pub(super) fn require_receiving_proof() -> io::Result<()> {
 pub(super) async fn serve(
     execution: Option<preview::Warehouse>,
     automation: Option<preview::Warehouse>,
+    automation_production: bool,
 ) -> io::Result<()> {
     let receiving_proof = proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())?;
     let auth = Auth::load(
@@ -176,7 +177,10 @@ pub(super) async fn serve(
     };
     #[cfg(feature = "preview-execution-proof")]
     let readiness = execution
+        .or(automation.filter(|_| automation_production))
         .map(|warehouse| crate::receipt::execution::readiness_router(&db, auth.clone(), warehouse));
+    #[cfg(not(feature = "preview-execution-proof"))]
+    let _ = automation_production;
     #[cfg(any(
         feature = "preview-receiving-proof",
         feature = "preview-execution-proof"

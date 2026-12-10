@@ -490,30 +490,49 @@ impl Store {
         plan: Uuid,
         purchase: PurchaseLine,
     ) -> Result<Option<(Binding, Allocation)>, Failure> {
-        timeout(DB_LIMIT, async {
+        self.read_snapshot(async |session| {
+            let reservation_key = sales_key(sales);
             let Some(document) = self
-                .majority_read(LINES)
+                .db
+                .collection::<Document>(LINES)
                 .find_one(doc! {
                     "purchaseKey": purchase_key(sales.scope, plan, purchase),
-                    "reservationKey": sales_key(sales),
+                    "reservationKey": &reservation_key,
                 })
-                .max_time(DB_LIMIT)
-                .await
-                .map_err(|_| Failure::Unavailable)?
+                .session(&mut *session)
+                .await?
             else {
                 return Ok(None);
             };
-            let (line, allocation) = records::read_line(&document).map_err(Failure::Rejected)?;
+            let (line, allocation) = records::read_line(&document)?;
             if line.binding.row.key.sales != sales
                 || line.binding.row.key.plan != plan
                 || line.binding.purchase != purchase
             {
-                return Err(Failure::Rejected(Reject::InvalidState));
+                return Err(Reject::InvalidState.into());
+            }
+            if line.binding.row.key.stock.warehouse == crate::preview::AUTOMATION_WAREHOUSE.id {
+                let reservation = self
+                    .db
+                    .collection::<Document>("reservations")
+                    .find_one(doc! {"_id": &reservation_key})
+                    .session(session)
+                    .await?
+                    .ok_or(Reject::InvalidState)?;
+                if reservation.get_document("_id") != Ok(&reservation_key)
+                    || records::id(&reservation, "materialPlanId")? != plan
+                {
+                    return Err(Reject::InvalidState.into());
+                }
+                // The Automation proof has one final run. Its posting
+                // and this guard commit with consumption of the leaf hold.
+                if reservation.contains_key("productionGuard") {
+                    return Err(Reject::PlanIneligible.into());
+                }
             }
             Ok(Some((line.binding, allocation)))
         })
         .await
-        .map_err(|_| Failure::Unavailable)?
     }
 
     pub(super) async fn post(

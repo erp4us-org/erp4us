@@ -211,6 +211,8 @@ paths:
         free stock, a purchase order, an unconfirmed receipt, or a completed child without its allocation.
         Return 503 rather than guessing zero where a required hold or structure cannot be verified.
         Supports only the bounded preview with one run per pinned assembly and unambiguous input ownership.
+        The disposable Automation production profile reads the same frozen sale-linked plan and the holds updated by
+        its v1 receipts, in the configured Automation warehouse.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -334,12 +336,14 @@ paths:
       operationId: getPreviewPurchaseReceiptAllocation
       x-contract-status: proposed
       description: >
-        Proposed local preview, not implemented. Requires inventory.purchase-receipt.read in the
+        Local preview. Requires inventory.purchase-receipt.read in the
         verified tenant and organization. Reads the current Inventory allocation and outstanding
         shortage for the specified purchase line and its linked plan row in one local snapshot,
         independently of Procurement. This does not alter the original material-plan snapshot or
         material-plan.netted event. The view exists once a receipt binds the specified line;
         before then absence is not an assertion about order existence, available stock or balance.
+        In the Automation production proof, after Inventory posts the run, this read no longer presents
+        the receipt allocation as an eligible hold. Use the receipt checkpoint for posted receipt history.
         Response JSON bodies are bounded to 16 KiB.
       responses:
         '200':
@@ -353,6 +357,7 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped purchase receipt read grant }
         '404': { description: No matching recorded purchase receipt allocation in the authorized scope }
+        '409': { description: Automation production has posted and the waiting-row allocation is no longer current }
         '503': { description: Inventory allocation state cannot be safely read }
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/checkpoint:
     parameters:

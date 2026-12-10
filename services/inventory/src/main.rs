@@ -181,14 +181,16 @@ async fn run() -> Result<(), &'static str> {
 }
 async fn run_role(mode: Option<&str>) -> io::Result<()> {
     let execution = preview::execution_warehouse()?;
-    if let Some(warehouse) = preview::automation_warehouse()? {
+    let automation = preview::automation_warehouse()?;
+    let production = preview::automation_production_enabled(automation, execution)?;
+    if let Some(warehouse) = automation {
         if execution.is_some() {
             return Err(io::Error::other(
                 "Inventory proof modes are mutually exclusive",
             ));
         }
         return match mode {
-            Some("serve") => query::serve(None, Some(warehouse)).await,
+            Some("serve") => query::serve(None, Some(warehouse), production).await,
             Some("seed-preview") => preview::seed(Some(warehouse)).await,
             Some("provision-consumer") => consumer::provision(warehouse).await,
             Some("consume") => consumer::consume(warehouse).await,
@@ -197,6 +199,14 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
             Some("relay-automation-receipts") => {
                 query::require_receiving_proof()?;
                 receipt::relay_automation_receipts(warehouse).await
+            }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("automation-production-provision") if production => {
+                receipt::execution::provision_production(warehouse).await
+            }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("automation-production-worker") if production => {
+                receipt::execution::run_production(warehouse).await
             }
             _ => Err(io::Error::other(
                 "Unsupported Inventory Automation proof role",
@@ -208,7 +218,7 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
             "Inventory execution requires an explicit role",
         )),
         None => run().await.map_err(io::Error::other),
-        Some("serve") => query::serve(execution, None).await,
+        Some("serve") => query::serve(execution, None, false).await,
         Some("provision-stock-threshold") => stock_threshold::provision().await,
         Some("seed-preview") => preview::seed(execution).await,
         Some("provision-consumer") => consumer::provision(preview::Warehouse::load_legacy()?).await,
