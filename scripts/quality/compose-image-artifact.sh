@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exchange exact amd64 images only between jobs of the same unprivileged CI run.
+# Exchange exact amd64 images only within the same unprivileged CI run attempt.
 set -euo pipefail
 catalog_names=$(python3 scripts/quality/service_catalog.py names)
 proof_names=$(python3 scripts/quality/service_catalog.py proof-names)
@@ -46,9 +46,15 @@ case "$#:${1:-}" in
         esac
         for service in "${services[@]}"; do
             dir="$root/$prefix-$service-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
-            test "$(cat "$dir/source-commit.txt")" = "$GITHUB_SHA"
-            test "$(cat "$dir/run-attempt.txt")" = "$GITHUB_RUN_ATTEMPT"
-            (cd -- "$dir" && test "$(sha256sum image.tar.gz)" = "$(cat SHA256SUMS)")
+            if [[ $(cat "$dir/source-commit.txt") != "$GITHUB_SHA" ||
+                  $(cat "$dir/run-attempt.txt") != "$GITHUB_RUN_ATTEMPT" ]]; then
+                echo "Missing or mismatched run evidence for $service; re-run all jobs" >&2
+                exit 1
+            fi
+            if ! (cd -- "$dir" && test "$(sha256sum image.tar.gz)" = "$(cat SHA256SUMS)"); then
+                echo "Image archive checksum mismatch for $service" >&2
+                exit 1
+            fi
             docker image load --input "$dir/image.tar.gz"
             check_image "$service"
             # The containerd image/index ID can change when saving a single platform.

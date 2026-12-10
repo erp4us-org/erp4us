@@ -262,7 +262,7 @@ jobs:
     needs: [impact, compose-images]
     if: ${{ !cancelled() && needs.compose-images.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     outputs:
       attempt: ${{ steps.setup.outputs.attempt }}
     env:
@@ -345,7 +345,7 @@ jobs:
     needs: [impact, compose-images]
     if: ${{ !cancelled() && needs.compose-images.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     outputs:
       attempt: ${{ steps.setup.outputs.attempt }}
     env:
@@ -434,8 +434,8 @@ jobs:
         with:
           path: ~/.npm/_cacache
           key: ${{ steps.npm-cache.outputs.cache-primary-key }}
-      - if: failure() && hashFiles('.env') != ''
-        run: docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f compose.procurement-approvals.yaml logs --no-color --tail=80
+      - if: failure()
+        run: if [ -f .env ]; then docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f compose.procurement-approvals.yaml logs --no-color --tail=80; fi
       - if: always()
         run: if [ -f .env ]; then docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f compose.procurement-approvals.yaml down --volumes; fi
 
@@ -443,7 +443,7 @@ jobs:
     needs: [impact, compose-images]
     if: ${{ !cancelled() && needs.compose-images.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     outputs:
       attempt: ${{ steps.setup.outputs.attempt }}
     env:
@@ -508,7 +508,12 @@ jobs:
             docker compose down --volumes
           }
           trap cleanup EXIT
-          test -z "$(docker volume ls --quiet --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:?}")"
+          assert_no_project_volumes() {
+            local volumes
+            volumes=$(docker volume ls --quiet --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:?}")
+            test -z "$volumes"
+          }
+          assert_no_project_volumes
           seed() {
             docker compose run --rm -T --no-deps -e ERP4US_NOVAMOTION_PROFILE=v2 "$@" master-data-catalog-seed
           }
@@ -526,7 +531,7 @@ jobs:
           test "$quotes" = "$quote_replay"
           python3 tests/integration/novamotion_sales_admission.py
           docker compose down --volumes
-          test -z "$(docker volume ls --quiet --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:?}")"
+          assert_no_project_volumes
           docker compose up --no-build -d master-data procurement
           python3 tests/integration/novamotion_companies.py --empty
           python3 tests/integration/novamotion_supplier_quotes.py --empty

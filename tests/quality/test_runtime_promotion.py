@@ -190,6 +190,17 @@ class RuntimePromotionTest(unittest.TestCase):
         self.change_metadata("ui", "artifact", created_at=self.time(-20), expires_at=self.time(-1))
         self.invoke("Artifact is expired")
 
+    def test_backend_requires_the_protected_compose_check_from_the_reviewed_attempt(self):
+        jobs_path = self.root / "backend-jobs.json"
+        jobs = backend.read_json(jobs_path)
+        compose, = [job for job in jobs if job["name"] == "compose"]
+        other_jobs = [job for job in jobs if job["name"] != "compose"]
+        json_file(jobs_path, other_jobs)
+        self.invoke("Expected exactly one compose job")
+        for field, value in (("conclusion", "failure"), ("run_attempt", 2), ("head_sha", "0" * 40)):
+            json_file(jobs_path, [compose | {field: value}, *other_jobs])
+            self.invoke(f"compose: unexpected {field}")
+
     def test_rejects_tampered_zip_and_missing_role(self):
         with (self.root / "backend.zip").open("ab") as stream:
             stream.write(b"changed")
