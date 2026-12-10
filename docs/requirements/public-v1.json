@@ -124,7 +124,7 @@
       "status": "proposed",
       "priority": "P2",
       "milestone": "M4",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-01",
         "SC-03"
@@ -141,7 +141,8 @@
         46,
         438,
         439,
-        440
+        440,
+        441
       ],
       "prs": [],
       "tests": [],
@@ -968,7 +969,7 @@
       "status": "proposed",
       "priority": "P2",
       "milestone": "M4",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-02",
         "SC-03",
@@ -988,7 +989,8 @@
         "UOM-001"
       ],
       "issues": [
-        46
+        46,
+        441
       ],
       "prs": [],
       "tests": [],

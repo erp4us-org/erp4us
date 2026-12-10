@@ -73,11 +73,14 @@ def stock(scope):
     selector = json.dumps({
         "_id.tenantId": scope[0], "_id.organizationId": scope[1], "_id.warehouseId": AUTOMATION_WAREHOUSE,
     })
+    movement_selector = json.dumps({
+        "_id.stock.tenantId": scope[0], "_id.stock.organizationId": scope[1],
+        "_id.stock.warehouseId": AUTOMATION_WAREHOUSE,
+    })
     return mongo_eval(COMPOSE, (
         "const inv = db.getSiblingDB('inventory');"
         f"const balances = inv.balances.find({selector}).sort({{'_id.catalogSku': 1}}).toArray();"
-        f"print(JSON.stringify({{balances, openings: inv.stock_movements.countDocuments("
-        f"{{'_id.stock.warehouseId': '{AUTOMATION_WAREHOUSE}'}})}}));"
+        f"print(JSON.stringify({{balances, movements: inv.stock_movements.countDocuments({movement_selector})}}));"
     ))
 
 
@@ -251,8 +254,10 @@ def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope
     department = principal("department-approver")
     budget = principal("budget-approver")
     issuer = principal("purchase-issuer")
+    receiver = principal("receipt-source-reader")
     approval_path = proposal_path + "/approval"
     purchase_path = proposal_path + "/purchase-orders"
+    source_path = purchase_path + "/receipt-source"
     policy = json.loads(AUTOMATION_POLICY.read_text())
     assert (policy["tenant_id"], policy["organization_id"]) == scope
     terms = call(PROCUREMENT, proposal_path + "/terms", **buyer)
@@ -270,6 +275,7 @@ def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope
     call(PROCUREMENT, approval_path, **buyer, expected=503)
     call(PROCUREMENT, approval_path, **department, body=first, expected=503)
     call(PROCUREMENT, purchase_path, **issuer, expected=404)
+    call(PROCUREMENT, source_path, **receiver, expected=404)
     legacy_approval_path = v1_path + "/approval"
     legacy_purchase_path = v1_path + "/purchase-orders"
     legacy_approval = call(PROCUREMENT, legacy_approval_path, **legacy)
@@ -323,12 +329,41 @@ def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope
     ids = {batch["batch_id"], order["purchase_order_id"], line["purchase_line_id"]}
     assert len(ids) == 3 and all(UUID(value).int for value in ids)
 
+    expected_source = {
+        "plan_id": proposal["plan_id"],
+        "lines": [{
+            "purchase_order_id": order["purchase_order_id"],
+            "purchase_line_id": line["purchase_line_id"],
+            "sku": COMPONENT, "revision": None, "unit": "EA", "ordered_pieces": "4",
+        }],
+    }
+    assert call(PROCUREMENT, source_path, **receiver) == expected_source
+    call(PROCUREMENT, purchase_path, **receiver, expected=403)
+    for role in (buyer, department, budget, issuer):
+        call(PROCUREMENT, source_path, **role, expected=403)
+    for foreign in (timber, (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        call(PROCUREMENT, source_path, **{**receiver, "scope": foreign}, expected=403)
+    call(PROCUREMENT, legacy_purchase_path + "/receipt-source", **receiver, expected=404)
+    legacy_receiver = {**legacy, "bearer": token(subject="synthetic-planned-quote-receiver")}
+    call(PROCUREMENT, source_path, **legacy_receiver, expected=404)
+
+    # These issued-line reads do not attest receipt or outstanding quantity.
+    expected_supply = call(PROCUREMENT, purchase_path + f"/expected-supply?sku={COMPONENT}", **issuer)
+    assert (expected_supply["plan_id"], expected_supply["batch_id"]) == (batch["plan_id"], batch["batch_id"])
+    supply_line, = expected_supply["lines"]
+    assert {key: supply_line[key] for key in expected_source["lines"][0]} == expected_source["lines"][0]
+    assert expected_supply["balance_status"] == "unavailable" and expected_supply["outstanding_pieces"] is None
+    confirmation_path = f"{purchase_path}/{order['purchase_order_id']}/lines"
+    call(PROCUREMENT, f"{confirmation_path}/{line['purchase_line_id']}/supplier-confirmation", **issuer)
+    call(PROCUREMENT, f"{confirmation_path}/{uuid4()}/supplier-confirmation", **issuer, expected=404)
+
     subprocess.run([*AUTOMATION_COMPOSE, "restart", "procurement"], check=True, timeout=45)
     wait_until_ready(PROCUREMENT)
     assert call(PROCUREMENT, approval_path, **buyer) == approved
     assert call(PROCUREMENT, approval_path, **department, body=first) == first_result
     assert call(PROCUREMENT, approval_path, **budget, body=second) == approved
     assert call(PROCUREMENT, purchase_path, **issuer, body=issue) == batch
+    assert call(PROCUREMENT, source_path, **receiver) == expected_source
     call(PROCUREMENT, purchase_path, **issuer, body={**issue, "command_id": str(uuid4())}, expected=409)
     assert call(PROCUREMENT, purchase_path, **issuer) == batch
     call(PROCUREMENT, purchase_path, **legacy, expected=404)
@@ -357,6 +392,7 @@ def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope
     assert call(PROCUREMENT, legacy_approval_path, **legacy) == legacy_approval
     assert call(PROCUREMENT, legacy_purchase_path, **legacy) == legacy_purchase
     assert call(PROCUREMENT, purchase_path, **issuer) == batch
+    assert call(PROCUREMENT, source_path, **receiver) == expected_source
     call(PROCUREMENT, approval_path, **buyer, expected=503)
 
 
@@ -484,14 +520,14 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
     v1_path = f"/v1/inventory/reservations/{v1_order['id']}/{v1_order['line']['id']}/material-plan"
     v1_plan = call(INVENTORY, v1_path, **legacy)
     assert v1_plan["warehouse_id"] == WAREHOUSE
-    assert stock(scope) == {"balances": [], "openings": 0}
+    assert stock(scope) == {"balances": [], "movements": 0}
     inventory_seed("ERP4US_INVENTORY_AUTOMATION_PROOF=0", rejection="explicit Automation proof opt-in")
     for field in ("TENANT", "ORGANIZATION", "WAREHOUSE"):
         inventory_seed(f"INVENTORY_{field}_ID={uuid4()}", rejection="Automation proof warehouse mismatch")
-    assert stock(scope) == {"balances": [], "openings": 0}
+    assert stock(scope) == {"balances": [], "movements": 0}
     inventory_seed()
     initial = stock(scope)
-    assert initial["openings"] == 1
+    assert initial["movements"] == 1
     assert quantities(initial) == [(COMPONENT, None, "EA", 2, 2, 0), (SKU, REVISION, "EA", 0, 0, 0)]
 
     # The tenant subject and durable are shared by design. Only the scoped
@@ -534,7 +570,7 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
         {"sku": COMPONENT, "revision": None, "requested": "6", "reserved": "2", "uncovered": "4"},
     ]
     committed = stock(scope)
-    assert committed["openings"] == 1
+    assert committed["movements"] == 1
     assert quantities(committed) == [(COMPONENT, None, "EA", 2, 0, 0), (SKU, REVISION, "EA", 0, 0, 0)]
 
     for endpoint in (path, plan_path):

@@ -19,6 +19,9 @@
   acceptance:
   - Release revision B after a build with A; navigating the delivered serial still resolves A, its alternatives
     selected and change provenance.
+  - Expand a revisioned steel-bar-to-gearbox definition through stockable blanks and shafts. Plan each intermediate
+    as make or buy against existing stock without repeating dependent demand. Its Article may also be sold or
+    consumed. Keep a routing-only operation as WIP without requiring an Article.
   scenarios:
   - SC-01
   - SC-03
@@ -31,10 +34,11 @@
   - 438
   - 439
   - 440
+  - 441
   prs: []
   contracts: []
   tests: []
   evidence: []
   questions:
   - Which structure types permit recursion?
-  revision: 1
+  revision: 2
