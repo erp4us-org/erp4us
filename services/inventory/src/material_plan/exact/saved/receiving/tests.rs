@@ -292,6 +292,7 @@ async fn mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay() {
             .unwrap()
             .unwrap();
         assert!(!stored.contains_key("posted"));
+        assert!(!stored.contains_key("exactOutbox"));
         let duplicate = ledger.find_one(second_move.clone()).await.unwrap().unwrap();
         assert!(stock::read_movement(&duplicate, &destination, &prepared).is_err());
         ledger.delete_one(second_move).await.unwrap();

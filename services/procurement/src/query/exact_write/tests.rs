@@ -1098,7 +1098,14 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             1
         );
     }
-    serve_receipt_source(restarted.db, issued).await;
+    serve_receipt_source(restarted.db, &issued).await;
+    let db = Client::with_uri_str(&uri)
+        .await
+        .unwrap()
+        .default_database()
+        .unwrap();
+    observation::joined::observe(&db, &uri, scope, uuid(&event["payload"]["planId"]), &issued)
+        .await;
 }
 
 async fn check_receipt_audit(
@@ -1134,7 +1141,7 @@ async fn check_receipt_audit(
     }
 }
 
-async fn serve_receipt_source(db: Database, issued: Vec<Value>) {
+async fn serve_receipt_source(db: Database, issued: &[Value]) {
     use axum::{
         Router,
         extract::Path as RoutePath,

@@ -235,7 +235,38 @@ exact balance.
 
 The joined proof covers split fixed-pack and fractional mass receipts, a new
 Inventory client, duplicate confirmation and ledger replay, denials, and
-legacy plan coexistence. Runtime peer authentication and same-receiver
-binding, exact receiving activation, and v2 posted-receipt outbox and
-observation remain open. No runtime route, broker grant or storage migration
-is introduced. Stage 01 requires separate joined acceptance.
+legacy plan coexistence.
+
+### Durable posted receipt and observation rehearsal (#427)
+
+The exact Inventory confirmation transaction saves the `receiptPosted` v2
+envelope and pending marker with the lot, stock and ledger. Confirmation replay
+returns the original result. A scoped relay reads only committed pending exact
+receipts; it retries the original bytes and message ID and clears the marker
+only after JetStream confirms publication. Existing exact fixture receipts
+without an outbox are not reconstructed from stock or emitted on replay.
+
+The separate Procurement test durable validates the envelope and loads the
+scoped immutable issued order. `acceptedStock` is evidence of posted stock;
+it does not attest a separate measured purchase quantity or restate the
+conversion pin. In this fixed-ratio slice it must be divisible by both the
+frozen stock increment and the converted purchase increment. For example,
+`1 EA` on a `1 CASE → 12 EA` line is not a receivable lot, even though it
+matches the stock increment. The sequence and cumulative observed stock must
+fit the frozen ordered stock, allowing at least one valid lot for each missing
+sequence. There is no catch-weight or correction observation in this slice.
+
+Procurement durably admits each unique scoped message, receipt and issued
+line/sequence together with its observation summary. A known gap hides the
+aggregate until the positive sequences form a contiguous prefix. A
+contradiction on a verified line leaves its observation unknown; unrelated
+or invalid input cannot change it. The fixture retains only safe broker
+references for rejected deliveries and ACKs accepted facts after the majority
+commit. The observation does not authorize stock posting, payment or a
+workflow transition and is not an authoritative open balance.
+
+These are disposable owner stores and scoped fixture broker roles. Runtime
+peer authentication and same-receiver delegation, exact receiving and event
+activation, reconciliation of unresolved lines, and joined product acceptance
+remain open. There is no runtime route, published grant, wire schema change
+or migration.

@@ -34,7 +34,7 @@ pub(crate) mod exact_handoff;
 #[cfg(test)]
 mod exact_read;
 #[cfg(test)]
-mod exact_write;
+pub(crate) mod exact_write;
 mod expected_supply_http;
 mod line_lifecycle_http;
 mod line_lifecycle_store;

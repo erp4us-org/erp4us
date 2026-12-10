@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 pub(super) mod joined;
+pub(super) mod outbox;
 mod stock;
 mod tests;
 
@@ -532,7 +533,10 @@ impl Receipt<'_> {
             .collection::<Document>(RECEIPTS)
             .update_one(
                 doc! {"_id": self.receipt_id()},
-                doc! {"$set": {"posted": record(&posted)?, "destination": destination.balance_id()}},
+                doc! {"$set": {
+                    "posted": record(&posted)?, "destination": destination.balance_id(),
+                    "exactOutbox": record(&outbox::prepare(self.scope, &posted.lot)?)?,
+                }},
             )
             .session(&mut *session)
             .await?;

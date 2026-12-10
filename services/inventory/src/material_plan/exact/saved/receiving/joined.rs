@@ -7,8 +7,9 @@ use crate::{
 };
 use axum::http::{HeaderMap, StatusCode, header};
 use erp4us_identity::{Auth, ORGANIZATION_HEADER, TENANT_HEADER};
+use erp4us_messaging::{Contract, Delivery, HeaderMap as WireHeaders, JetStream};
 use mongodb::Client;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -151,10 +152,13 @@ pub(in super::super) async fn receive(
 
     let db = connect(uri).await;
     initialize_waiting(&db).await.unwrap();
+    outbox::initialize(&db).await.unwrap();
+    let broker = crate::exact_handoff_broker::connect("inventory_exact_receipt_relay").await;
+    let jetstream = broker.jetstream(Duration::from_secs(3));
     assert_eq!(peer.issued.len(), buys.len());
     for ((line, allocation), (sku, remaining, total, unit)) in peer.issued.iter().zip(buys).zip([
         ("PACK-LEAF", "1", "24", "EA"),
-        ("WEIGHT-LEAF", "0.075", "0.125", "KG"),
+        ("WEIGHT-LEAF", "0.025", "0.125", "KG"),
     ]) {
         let example = &lots[sku];
         let first = Request {
@@ -203,6 +207,62 @@ pub(in super::super) async fn receive(
         };
         assert_eq!(receipt.prepare().await.unwrap(), prepared);
         assert_eq!(receipt.confirm().await.unwrap(), posted);
+        let outbox = reopened.collection::<Document>(RECEIPTS);
+        let pending: crate::material_plan::handoff::Handoff = field(
+            &outbox
+                .find_one(doc! {"_id": receipt.receipt_id()})
+                .await
+                .unwrap()
+                .unwrap(),
+            "exactOutbox",
+        )
+        .unwrap();
+        assert!(pending.pending);
+        if unit == "EA" {
+            let wrong_publisher =
+                crate::exact_handoff_broker::connect("inventory_exact_plan_relay")
+                    .await
+                    .jetstream(Duration::from_secs(2));
+            assert_eq!(
+                outbox::publish(&reopened, &wrong_publisher, scope, None, || Ok(())).await,
+                Err("ack"),
+                "publication without the receipt grant cannot clear the pending fact"
+            );
+            assert_eq!(
+                outbox::publish(&reopened, &jetstream, scope, None, || {
+                    Err("interrupted after broker ACK")
+                })
+                .await,
+                Err("interrupted after broker ACK")
+            );
+        }
+        let reopened = connect(uri).await;
+        let resumed = crate::exact_handoff_broker::connect("inventory_exact_receipt_relay")
+            .await
+            .jetstream(Duration::from_secs(3));
+        assert_eq!(
+            outbox::publish(&reopened, &resumed, scope, None, || Ok(())).await,
+            Ok(true)
+        );
+        assert_eq!(
+            outbox::publish(&reopened, &resumed, scope, None, || Ok(())).await,
+            Ok(false)
+        );
+        let stored: crate::material_plan::handoff::Handoff = field(
+            &outbox
+                .find_one(doc! {"_id": receipt.receipt_id()})
+                .await
+                .unwrap()
+                .unwrap(),
+            "exactOutbox",
+        )
+        .unwrap();
+        assert_eq!(stored.envelope, pending.envelope);
+        assert_eq!(stored.event_id, pending.event_id);
+        assert!(!stored.pending);
+        if unit == "EA" {
+            first_pack_deliveries(&jetstream, scope, &pending.envelope).await;
+        }
 
         let second = Request {
             receipt: Uuid::new_v4(),
@@ -223,9 +283,36 @@ pub(in super::super) async fn receive(
         };
         prepare(&receipt, &source_again).await.unwrap();
         let (posted, replay) = tokio::join!(receipt.confirm(), receipt.confirm());
-        let posted = posted.unwrap();
-        assert_eq!(replay.unwrap(), posted);
-        assert_eq!(posted.progress.sequence, 2);
+        let middle = posted.unwrap();
+        assert_eq!(replay.unwrap(), middle);
+        assert_eq!(middle.progress.sequence, 2);
+        let posted = if unit == "KG" {
+            // Commit the last two lots in order, then deliver the third first.
+            let third = Request {
+                receipt: Uuid::new_v4(),
+                predecessor: Some(second.receipt),
+                accepted: first.accepted.clone(),
+                ..second.clone()
+            };
+            let receipt = Receipt {
+                request: &third,
+                ..receipt
+            };
+            prepare(&receipt, &source_again).await.unwrap();
+            let posted = receipt.confirm().await.unwrap();
+            assert_eq!(posted.progress.sequence, 3);
+            assert_eq!(
+                outbox::publish(&reopened, &jetstream, scope, Some(third.receipt), || Ok(())).await,
+                Ok(true)
+            );
+            posted
+        } else {
+            middle
+        };
+        assert_eq!(
+            outbox::publish(&reopened, &jetstream, scope, None, || Ok(())).await,
+            Ok(true)
+        );
         assert_eq!(posted.progress.purchase, source.source.ordered_purchase);
         let total = Quantity {
             value: total.into(),
@@ -237,7 +324,7 @@ pub(in super::super) async fn receive(
 
         let excess = Request {
             receipt: Uuid::new_v4(),
-            predecessor: Some(second.receipt),
+            predecessor: Some(posted.lot.request.receipt),
             ..first.clone()
         };
         let excess = Receipt {
@@ -252,7 +339,7 @@ pub(in super::super) async fn receive(
                 .count_documents(doc! {"lot.binding.purchase_order": line.order.to_string()})
                 .await
                 .unwrap(),
-            2
+            u64::try_from(posted.progress.sequence).unwrap()
         );
         let movements = reopened.collection::<Document>(stock::MOVEMENTS);
         assert_eq!(
@@ -260,7 +347,7 @@ pub(in super::super) async fn receive(
                 .count_documents(doc! {"purchaseOrderId": line.order.to_string()})
                 .await
                 .unwrap(),
-            2
+            u64::try_from(posted.progress.sequence).unwrap()
         );
         let catalog = CatalogStock {
             tenant: scope.tenant,
@@ -281,6 +368,99 @@ pub(in super::super) async fn receive(
             );
         }
     }
+    let original = receipt_stream().await.get_raw_message(6).await.unwrap();
+    publish_variant(
+        &jetstream,
+        original.subject.as_str(),
+        &original.headers,
+        &original.payload,
+        "/payload/receiptId",
+        json!(Uuid::new_v4()),
+    )
+    .await;
+}
+
+async fn receipt_stream() -> erp4us_messaging::stream::Stream<()> {
+    let Delivery::JetStream(name) = outbox::Fact::DELIVERY else {
+        panic!("expected JetStream")
+    };
+    let provisioner = crate::exact_handoff_broker::connect("provisioner").await;
+    provisioner
+        .jetstream(Duration::from_secs(3))
+        .operations()
+        .get_stream_no_info(name)
+        .await
+        .unwrap()
+}
+
+async fn first_pack_deliveries(broker: &JetStream, scope: Scope, envelope: &str) {
+    let subject = outbox::Fact::ROUTE
+        .subject(1, erp4us_messaging::Scope::Tenant(scope.tenant), 2)
+        .unwrap();
+    let original = receipt_stream()
+        .await
+        .get_last_raw_message_by_subject(&subject)
+        .await
+        .unwrap();
+    assert_eq!(
+        original.sequence, 6,
+        "one publish despite the lost local marker"
+    );
+    assert_eq!(original.payload.as_ref(), envelope.as_bytes());
+    broker.replay::<outbox::Fact>(&original).await.unwrap();
+
+    // Send synthetic invalid variants through the owner-only subject, so
+    // the receiving owner must still check both scope and business evidence.
+    for (pointer, value) in [
+        ("/organizationId", json!(Uuid::new_v4())),
+        ("/payload/purchaseLineId", json!(Uuid::new_v4())),
+        ("/payload/acceptedStock/value", json!("1")),
+        ("/payload/receiptSequence", json!(3)),
+    ] {
+        publish_variant(
+            broker,
+            &subject,
+            &original.headers,
+            &original.payload,
+            pointer,
+            value,
+        )
+        .await;
+    }
+}
+
+async fn publish_variant(
+    broker: &JetStream,
+    subject: &str,
+    headers: &WireHeaders,
+    body: &[u8],
+    pointer: &str,
+    value: Value,
+) {
+    let mut event: Value = serde_json::from_slice(body).unwrap();
+    let mut headers = headers.clone();
+    let message = Uuid::new_v4().to_string();
+    event["messageId"] = json!(message);
+    event["correlationId"] = json!(message);
+    *event.pointer_mut(pointer).unwrap() = value;
+    headers.insert(
+        "Erp4us-Organization-Id",
+        event["organizationId"].as_str().unwrap(),
+    );
+    headers.insert("Erp4us-Message-Id", message.as_str());
+    headers.insert("Erp4us-Correlation-Id", message.as_str());
+    headers.insert("Nats-Msg-Id", message.as_str());
+    broker
+        .operations()
+        .publish_with_headers(
+            subject.to_owned(),
+            headers,
+            serde_json::to_vec(&event).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
 }
 
 async fn connect(uri: &str) -> Database {

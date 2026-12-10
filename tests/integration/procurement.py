@@ -233,10 +233,17 @@ with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
         restartable_exact_plan_broker(exact_tenant) as (broker, restart_broker), \
         fixture_replica_databases(databases) as (uris, _, _):
     exchange_file = Path(exchange, 'handoff.json')
+    broker_port_file = Path(exchange, 'broker-port')
     exact_org = example['netted']['envelope']['organizationId']
     access = peer_fixture(Path(exchange), exact_tenant, exact_org)
 
-    def stage(spec, role):
+    def set_broker_port(port):
+        # Docker can reassign an automatically published port on restart.
+        pending = broker_port_file.with_suffix('.tmp')
+        pending.write_text(port)
+        pending.replace(broker_port_file)
+
+    def stage(spec, *roles):
         owner, uri_name, test = spec
         env = dict(os.environ)
         for _, name, _ in stages:
@@ -244,23 +251,25 @@ with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
         env[uri_name] = urlsplit(uris[owner])._replace(path=f'/{databases[owner]}').geturl()
         env['ERP4US_EXACT_HANDOFF_FILE'] = str(exchange_file)
         env['ERP4US_EXACT_BROKER_TEST_ACCESS'] = json.dumps({
-            'port': broker['port'],
-            'passwords': {name: broker['passwords'][name] for name in ('provisioner', role)},
+            'port_file': str(broker_port_file),
+            'passwords': {name: broker['passwords'][name] for name in ('provisioner', *roles)},
         })
         return ['cargo', 'test', '--locked', '-p', owner, '--', '--ignored', '--exact', test], env
 
-    inventory, inventory_env = stage(stages[0], 'inventory_exact_plan_relay')
+    set_broker_port(broker['port'])
+    inventory, inventory_env = stage(stages[0], 'inventory_exact_plan_relay', 'inventory_exact_receipt_relay')
     inventory_env.update(ERP4US_EXACT_TEST_EMPTY_ORG=empty_org,
                          ERP4US_EXACT_TEST_RECEIVER=access['receiver'],
                          ERP4US_EXACT_TEST_RECEIVER_NO_SOURCE=access['receiver-no-source'])
     with owner_process(inventory, inventory_env) as inventory_owner:
         await_file(exchange_file, inventory_owner)
         check_owner_get(json.loads(exchange_file.read_text()), access, exact_tenant, exact_org)
-        broker['port'] = restart_broker()
-        command, env = stage(stages[1], 'procurement_exact_inventory')
+        set_broker_port(restart_broker())
+        command, env = stage(stages[1], 'procurement_exact_inventory', 'procurement_exact_receipts')
         env['ERP4US_EXACT_TEST_CALLER'] = access['caller']
         env['ERP4US_EXACT_TEST_PEER'] = access['procurement']
         with owner_process(command, env) as procurement_owner:
             await_file(Path(exchange, 'receipt-owner.json'), procurement_owner)
             finish(inventory_owner, 'Inventory')
+            set_broker_port(restart_broker())
             finish(procurement_owner, 'Procurement')

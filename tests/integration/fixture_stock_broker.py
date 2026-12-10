@@ -80,9 +80,11 @@ def restartable_stock_broker():
 @contextmanager
 def restartable_exact_plan_broker(tenant):
     subject = f"v1.business.{tenant}.inventory.event.material-plan.netted.v2"
+    receipt = f"v1.business.{tenant}.inventory.event.purchase-receipt.posted.v2"
     stream = "ERP4US_BUSINESS_EVENTS_V2"
     durable = "procurement-material-plans-v2"
     identifier = f"{stream}.{durable}"
+    receipt_identifier = f"{stream}.procurement-purchase-receipts-v2"
     grants = {
         "provisioner": [
             f"$JS.API.STREAM.CREATE.{stream}",
@@ -91,12 +93,20 @@ def restartable_exact_plan_broker(tenant):
             f"$JS.API.CONSUMER.CREATE.{identifier}.{subject}",
             f"$JS.API.CONSUMER.DURABLE.CREATE.{identifier}",
             f"$JS.API.CONSUMER.INFO.{identifier}",
+            f"$JS.API.CONSUMER.CREATE.{receipt_identifier}.{receipt}",
+            f"$JS.API.CONSUMER.DURABLE.CREATE.{receipt_identifier}",
         ],
         "inventory_exact_plan_relay": [subject],
+        "inventory_exact_receipt_relay": [receipt],
         "procurement_exact_inventory": [
             f"$JS.API.CONSUMER.INFO.{identifier}",
             f"$JS.API.CONSUMER.MSG.NEXT.{identifier}",
             f"$JS.ACK.{identifier}.>",
+        ],
+        "procurement_exact_receipts": [
+            f"$JS.API.CONSUMER.INFO.{receipt_identifier}",
+            f"$JS.API.CONSUMER.MSG.NEXT.{receipt_identifier}",
+            f"$JS.ACK.{receipt_identifier}.>",
         ],
     }
     passwords = {role: secrets.token_hex(24) for role in grants}
