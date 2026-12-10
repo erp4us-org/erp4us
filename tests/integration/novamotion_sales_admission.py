@@ -120,13 +120,17 @@ def check_supplier_prerequisite(automation, scope):
     assert call(MASTER_DATA, mapping_path(binding), **buyer) == {"articleId": terms["article_id"]}
     article = call(MASTER_DATA, f"/v1/articles/{terms['article_id']}",
                    bearer=token(subject="synthetic-automation-planner"), scope=scope)
+    assert (article["tenant_id"], article["organization_id"]) == scope
     assert article["sku"] == COMPONENT
     supplier = call(MASTER_DATA, f"/v1/partners/{terms['supplier_id']}", **buyer)
     assert (supplier["tenant_id"], supplier["organization_id"]) == scope
-    assert supplier["roles"] == ["supplier"]
+    assert supplier["code"] == "NM2-AUT-SUPPLIER" and supplier["roles"] == ["supplier"]
     quote = call(PROCUREMENT, path, **buyer)
     assert quote["status"] == "draft"
-    assert quote["calculation"]["terms"]["quote_reference"] == "NM2-AUT-Q-00001"
+    saved = quote["calculation"]["terms"]
+    assert (saved["article_id"], saved["supplier_id"], saved["quote_reference"]) == (
+        article["id"], supplier["id"], "NM2-AUT-Q-00001",
+    )
     assert quote["calculation"]["stock_quantity"] == {"value": "12", "unit": "EA"}
     print(f"Scoped candidate {supplier['code']} / NM2-AUT-Q-00001 is a draft for 12 EA; "
           "obtain confirmed terms for 4 EA and a policy covering Automation before seeking approval")
@@ -185,6 +189,7 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
     }
     eventually(lambda: plan_acked(message["seq"]), "Automation Procurement acknowledgement")
     proposal = call(PROCUREMENT, proposal_path, **reader)
+    assert UUID(proposal["proposal_id"]).int != 0
     assert proposal == {"proposal_id": proposal["proposal_id"], "plan_id": plan["id"],
                         "order_id": plan["order_id"], "line_id": plan["line_id"],
                         "status": "draft", "bom": event["payload"]["bom"], "lines": expected_rows}
@@ -232,8 +237,11 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
                        f"const scope = {{'_id.tenantId': '{scope[0]}', '_id.organizationId': '{scope[1]}'}};"
                        "print(JSON.stringify({warehouse: draft.warehouseId, source: draft.sourceEventId,"
                        "drafts: proc.material_plan_drafts.countDocuments(scope),"
+                       f"linked: proc.material_plan_drafts.countDocuments({{'_id.planId': '{plan['id']}'}}),"
                        "inbox: proc.material_plan_inbox.countDocuments(scope)}))")
-    assert proof == {"warehouse": AUTOMATION_WAREHOUSE, "source": pending["event_id"], "drafts": 1, "inbox": 1}
+    assert proof == {
+        "warehouse": AUTOMATION_WAREHOUSE, "source": pending["event_id"], "drafts": 1, "linked": 1, "inbox": 1,
+    }
     subprocess.run([*AUTOMATION_COMPOSE, "restart", "procurement"], check=True, timeout=45)
     wait_until_ready(PROCUREMENT)
     assert call(PROCUREMENT, proposal_path, **reader) == proposal

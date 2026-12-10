@@ -339,12 +339,13 @@ pub(crate) async fn relay(scope: Warehouse) -> io::Result<()> {
     ).await.map_err(|_| io::Error::other("Could not initialize Inventory plan outbox index"))?;
     let automation = scope == preview::AUTOMATION_WAREHOUSE;
     let mut pending_plans = doc! {
-                "_id.tenantId": scope.tenant.to_string(), "_id.organizationId": scope.organization.to_string(),
-                "handoff.pending": true,
-                "$or": [
-                    {"planningPath": {"$exists": false}},
-                    {"planningPath": "legacy-v1"},
-                ],
+        "_id.tenantId": scope.tenant.to_string(),
+        "_id.organizationId": scope.organization.to_string(),
+        "handoff.pending": true,
+        "$or": [
+            {"planningPath": {"$exists": false}},
+            {"planningPath": "legacy-v1"},
+        ],
     };
     if automation {
         pending_plans.insert("plan.warehouse_id", scope.id.to_string());

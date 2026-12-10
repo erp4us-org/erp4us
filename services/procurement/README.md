@@ -201,6 +201,7 @@ Use a dedicated MongoDB account for the `procurement` database. Set `PROCUREMENT
 `procurement.drafts` stores the initial snapshot and creation metadata. The retry key for this operation is `(tenant ID, organization ID, shortage ID)`. The key and draft are inserted atomically in one MongoDB document. If an operator loses the response to a positive shortage, retrying the same typed snapshot returns the original proposal; retrying with a different positive quantity under that key returns a conflict. An independent tenant or organization can reuse the shortage ID without reading or changing the first draft.
 
 The fixture has no expiry or pruning: replay protection holds while the draft is retained. It does not define a production retry window or actor-level authorization; those are separate decisions for [INT-003](../../docs/requirements/catalog/INT.yaml). Revisions, withdrawal, supplier selection and purchasing approval remain out of scope. Roll back by stopping the adapter and retaining the database; no existing service collections are migrated.
+
 ## NovaMotion Automation handoff proof
 
 The [disposable owner test](../../tests/integration/novamotion_sales_admission.py)
