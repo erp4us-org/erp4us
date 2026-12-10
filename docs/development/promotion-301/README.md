@@ -37,8 +37,8 @@ Compare this with the hosted read-only dispatch before approving publication.
 These are expected Linux amd64 manifest digests for
 `ghcr.io/erp4us-org/erp4us-runtime-<role>`, with candidate tag
 `dev-4112be9042d7c22f4c669965d150d5b07f636cfd-run-48636991501-1`.
-The hosted qualification and publication receipt are pending; only a
-successful registry readback establishes the published references.
+The [successful publication receipt](https://github.com/erp4us-org/erp4us/actions/runs/48648688387/artifacts/16457760726)
+records the registry readback for this Alpha.3 selection.
 
 | Role | Expected manifest digest |
 |---|---|
@@ -170,3 +170,35 @@ failure, investigate the package and token access with the maintainer; do not
 overwrite tags, change package visibility, or bypass verification. Platform
 owns clean-host intake, joint runtime qualification and any deployment
 rollback.
+
+## Follow-up evaluation (#475)
+
+Keep the existing Backend and [Workspace](https://github.com/erp4us-org/erp4us-ui/issues/81)
+publishers independent. The Backend selection can be dispatched as soon as its
+own canonical artifacts qualify. Workspace owns its runtime and compatibility
+evidence; its [current workflow](https://github.com/erp4us-org/erp4us-ui/blob/ac18ad52510d6c211b5920a1cd6a2a12dae40fed/.github/workflows/promote-workspace-runtime.yml)
+still selects a reviewed Backend source and uses its protected publisher. A UI
+follow-up can remove promotion pin churn locally while retaining evidence of
+which Backend it was tested against. Changing Backend alone need not trigger a
+new Workspace build if the same Workspace digest passes compatibility for the
+new pair.
+
+An automatic development publication path would have to reuse the existing
+owner publisher and admit only a successful canonical `main` push from the
+approved producer workflow and exact attempt; event delivery alone conveys no
+authority. It would also need an approved replacement for the existing manual
+handoff approval, with the same digest, evidence, allowlist, collision, and
+readback checks. The measured publication step is short relative to pin CI, so
+this change keeps manual approval and the fresh publication scan. Neither a PR
+completion, a branch artifact nor a mutable latest tag is a candidate selector.
+
+[Platform #68](https://github.com/erp4us-org/erp4us-platform/issues/68) and
+[#81](https://github.com/erp4us-org/erp4us-platform/issues/81) own assembly:
+select compatible Backend and Workspace digests explicitly from the separate
+receipts, plus the required profile dependencies and migration inputs. Use
+matching evidence where it applies and verify changed combinations with the
+existing targeted joint pull-only checks, including OIDC and the affected
+workflow. Do not select by publication order or assume matching source pins
+prove exact-image compatibility. [Platform #167](https://github.com/erp4us-org/erp4us-platform/issues/167)
+keeps its frozen Alpha.3 selection. Official release approval remains under
+[#144](https://github.com/erp4us-org/erp4us/issues/144); deployment is separate.

@@ -312,8 +312,12 @@ class RuntimePromotionTest(unittest.TestCase):
         qualification = evidence / "qualification.json"
         json_file(qualification, {"schema_version": 1, "handoff_digest": handoff_digest,
                                   "workflow_run": {}, "reports": reports})
-        args = (work, handoff, handoff_digest, evidence, self.digest(qualification), self.output)
+        qualification_digest = self.digest(qualification)
+        args = (work, handoff, handoff_digest, evidence, qualification_digest, self.output)
         with patch.object(publisher, "workflow_run", return_value={}), patch.object(publisher, "skopeo") as registry:
+            with self.assertRaisesRegex(ValueError, "explicitly approved handoff"):
+                publisher.publish(work, handoff, "sha256:" + "0" * 64, evidence, qualification_digest, self.output)
+            registry.assert_not_called()
             report.write_text("changed")
             with self.assertRaisesRegex(ValueError, "Fresh scan reports"):
                 publisher.publish(*args)
