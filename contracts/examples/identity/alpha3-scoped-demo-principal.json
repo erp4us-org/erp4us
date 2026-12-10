@@ -1,0 +1,33 @@
+{
+  "actor_id": "80125f68-0e91-4486-ac10-511857d3b533",
+  "grants": [
+    {
+      "tenant_id": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+      "organization_id": "feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1",
+      "permissions": [
+        "master-data.article.read",
+        "master-data.article-unit-roles.read",
+        "master-data.classification.read",
+        "master-data.partner.read",
+        "master-data.supplier-catalog.read",
+        "master-data.unit.read",
+        "sales.order.read",
+        "sales.order.draft.create",
+        "manufacturing.plan.read",
+        "manufacturing.production-run.read",
+        "inventory.reservation.read",
+        "inventory.material-plan.read",
+        "inventory.production-readiness.read",
+        "inventory.stock-threshold.read",
+        "procurement.proposal.read",
+        "procurement.purchase-order.read",
+        "procurement.manual-draft.read",
+        "procurement.supplier-quote-draft.read"
+      ]
+    }
+  ],
+  "platform_permissions": [
+    "platform.health.read",
+    "platform.runtime.read"
+  ]
+}

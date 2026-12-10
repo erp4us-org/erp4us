@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -10,12 +11,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import time
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import identity_fixture as identity
 from fixture_mongo import fixture_replica_databases
 from inventory_stock_threshold import inventory_http
-from observer_registry import TARGET, call, master_data, registry, setup
+from observer_registry import TARGET, URL, call, master_data, registry, setup, submission
 
 
 GOAL = "/v1/workspace/goals"
@@ -502,10 +503,11 @@ def verify_saved_quotes(file, config, env):
             thread.join(timeout=5)
 
 
-def verify_health(port, fast, observation=None, error=None, *, embedding_reason=None):
+def verify_health(port, fast, observation=None, error=None, *, embedding_reason=None,
+                  subject="synthetic-writer"):
     chat_reason = {"disabled": "disabled", "unrouted": "unrouted",
                    "configured": None, "misconfigured": error}[fast]
-    assert call(port, (200,), HEALTH)[1] == {
+    assert call(port, (200,), HEALTH, subject=subject)[1] == {
         "fast": fast, "embedding": "disabled", "last_observation": observation,
         "configuration_error": error,
         "capabilities": {
@@ -672,6 +674,9 @@ def verify_https(file, config, env, article, by_name, stock_path):
         file.write_text(json.dumps(config))
         with registry(env, forbidden_log_text=redacted) as (port, _):
             verify_health(port, "configured", embedding_reason="adapter_unavailable")
+            if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1":
+                verify_health(port, "configured", embedding_reason="adapter_unavailable",
+                              subject=identity.SCOPED_DEMO_SUBJECT)
             assert not requests, "model health sent a provider request"
             call(port, (400,), GOAL, body={"text": ENGLISH, "allow_model": True, "url": origin})
             verify(port, article, by_name, stock_path, seen, embedding_reason="adapter_unavailable")
@@ -736,6 +741,16 @@ def exercise(uris, mongo, internal, directory):
         workspace_env = env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(file)}
         with registry(workspace_env) as (port, _):
             verify_health(port, "disabled")
+            demo = policy["principals"].get(identity.SCOPED_DEMO_SUBJECT)
+            if demo is not None:
+                scope = demo["grants"][0]
+                options = {"subject": identity.SCOPED_DEMO_SUBJECT,
+                           "tenant": scope["tenant_id"], "organization": scope["organization_id"]}
+                verify_health(port, "disabled", subject=identity.SCOPED_DEMO_SUBJECT)
+                call(port, (403,), URL + "/registration", **options)
+                call(port, (403,), URL + "/registration", body=submission(), **options)
+                for transition in ("activate", "deactivate"):
+                    call(port, (403,), f"{URL}/{transition}", body={"expectedRevision": str(uuid4())}, **options)
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
             clarify(port, ENGLISH, "model_disabled")
         with model_provider() as (model_port, seen, _):
