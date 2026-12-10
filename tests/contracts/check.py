@@ -80,6 +80,40 @@ def check_article_classification(api):
     assert not nominal.is_valid({"type": "text", "value": "\t"})
     assert not nominal.is_valid({"type": "integer", "value": 2**31})
 
+    for suffix, schema, item in (
+        ("attributes", "ClassificationAttributePage", {
+            "id": mass, "definition": {"name": "Mass", "constraint": {"type": "decimal", "unit": "G"}},
+        }),
+        ("classes", "ArticleClassPage", {
+            "id": screw["class_id"], "revision": 2, "class": {
+                "name": "Screw", "attributes": [{"attribute_id": mass, "required": True}],
+            },
+        }),
+    ):
+        path = api["paths"][f"/v1/classification/{suffix}"]
+        operation = path["get"]
+        assert set(path) == {"parameters", "get"}
+        assert not {"requestBody", "security"} & operation.keys()
+        assert set(operation["responses"]) == {"200", "400", "401", "403", "503"}
+        assert {p["name"]: p["schema"] for p in path["parameters"] if p.get("in") == "query"} == {
+            "name": {"$ref": "#/components/schemas/ClassificationText"},
+            "after": {"$ref": "#/components/schemas/ClassificationId"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 25},
+        }
+        assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "$ref": f"#/components/schemas/{schema}",
+        }
+        page = api_validator(api, schema)
+        page.validate({"items": []})
+        page.validate({"items": [item]})
+        page.validate({"items": [item], "next_after": item["id"]})
+        assert not page.is_valid({"items": [item], "next_after": None})
+        assert not page.is_valid({"items": [item] * 51})
+        assert not page.is_valid({"items": [{**item, "tenant_id": str(uuid4())}]})
+        assert not page.is_valid({"items": [{key: value for key, value in item.items() if key != "id"}]})
+        if suffix == "classes":
+            assert not page.is_valid({"items": [{**item, "revision": 0}]})
+
 
 def check_execution_readiness_api(inventory):
     # This validates the proposed contract, not any configured grant or route.

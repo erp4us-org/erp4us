@@ -418,7 +418,7 @@ impl Store {
         doc! { "_id": 1, "sku": 1, "name": 1, "revision": 1 }
     }
 
-    fn binary_collation() -> Collation {
+    pub(crate) fn binary_collation() -> Collation {
         Collation::builder().locale("simple").build()
     }
 
