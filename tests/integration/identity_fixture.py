@@ -325,6 +325,9 @@ def initialize():
                     ("receipt-source-reader", ["procurement.purchase-order.receipt-source.read"]),
                     ("receiver", ["inventory.purchase-receipt.post", "inventory.purchase-receipt.read",
                                   "procurement.purchase-order.receipt-source.read"]),
+                    ("run-releaser", ["manufacturing.production-run.read", "manufacturing.production-run.release",
+                                      "inventory.material-plan.read", "inventory.production-readiness.read"]),
+                    ("run-completer", ["manufacturing.production-run.read", "manufacturing.production-run.complete"]),
                 ):
                     subject = f"synthetic-automation-{role}"
                     policy["principals"][subject] = {

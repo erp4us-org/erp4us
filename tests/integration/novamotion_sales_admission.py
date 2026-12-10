@@ -9,7 +9,7 @@ import subprocess
 from time import sleep
 from uuid import UUID, uuid4, uuid5
 
-from automation_receipt_broker import DURABLE as RECEIPT_DURABLE, SUBJECT as RECEIPT_SUBJECT
+from automation_receipt_broker import COMPLETION_SUBJECT, DURABLE as RECEIPT_DURABLE, PRODUCTION_DURABLE, SUBJECT as RECEIPT_SUBJECT
 from delivery import broker_probe, eventually
 from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, company_buyer, company_catalog, token
 from novamotion_companies import fixture_id
@@ -37,6 +37,9 @@ AUTOMATION_COMPOSE = ["docker", "compose"]
 AUTOMATION_POLICY = Path(__file__).with_name("fixtures") / "disposable-automation-budget-policy-v1.json"
 RECEIPT_RELAY = "inventory-receipt-relay"
 RECEIPT_WORKER = "procurement-receipt-worker"
+COMPLETION_RELAY = "manufacturing-completion-relay"
+PRODUCTION_WORKER = "inventory-production-worker"
+PRODUCTION_OVERLAY = "tests/integration/compose.automation-production.yaml"
 
 
 def call(origin, path, *, bearer, scope, expected=200, body=None):
@@ -125,6 +128,146 @@ def replay_confirmation(order, scope):
 
 def automation_compose(*args):
     subprocess.run([*AUTOMATION_COMPOSE, *args], check=True, timeout=45)
+
+
+def production_enabled():
+    return PRODUCTION_OVERLAY in os.getenv("COMPOSE_FILE", "").split(":")
+
+
+def production_actor(role, scope):
+    return {"bearer": token(subject=f"synthetic-automation-run-{role}"), "scope": scope}
+
+
+def production_paths(plan):
+    order, line = plan["order_id"], plan["line_id"]
+    reservation = f"/v1/inventory/reservations/{order}/{line}"
+    readiness = f"{reservation}/material-plan/execution-readiness/{SKU}/{REVISION}"
+    run = f"/v1/manufacturing/orders/{order}/lines/{line}/production-runs/{SKU}/{REVISION}"
+    return reservation, readiness, run + "/release", run + "/completion"
+
+
+def assert_readiness(plan, releaser, held):
+    _, readiness, _, _ = production_paths(plan)
+    view = call(INVENTORY, readiness, **releaser)
+    assert view == {
+        "order_id": plan["order_id"], "line_id": plan["line_id"], "plan_id": plan["id"],
+        "sku": SKU, "revision": REVISION, "output_pieces": "3", "unit": "EA",
+        "observed_at": view["observed_at"], "state": "ready" if held == 6 else "blocked",
+        "inputs": [{"sku": COMPONENT, "revision": None, "required_pieces": "6",
+                    "held_pieces": str(held), "missing_pieces": str(6 - held)}],
+    }
+
+
+def verify_production(plan, scope, timber, buyer, received):
+    reservation, readiness, release, completion = production_paths(plan)
+    releaser = production_actor("releaser", scope)
+    completer = production_actor("completer", scope)
+    assert_readiness(plan, releaser, 6)
+    release_command = {"command_id": str(uuid4()), "expected_plan_id": plan["id"]}
+    inputs = [{"sku": COMPONENT, "revision": None, "pieces": "6"}]
+    for foreign in (timber, (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        call(INVENTORY, readiness, **{**releaser, "scope": foreign}, expected=403)
+        call(MANUFACTURING, release, **{**releaser, "scope": foreign}, body=release_command, expected=403)
+    call(INVENTORY, readiness, **buyer, expected=403)
+    call(MANUFACTURING, release, **completer, body=release_command, expected=403)
+    for field in ("order_id", "line_id"):
+        call(MANUFACTURING, release.replace(plan[field], str(uuid4())), **releaser,
+             body=release_command, expected=404)
+    stale = {**release_command, "expected_plan_id": str(uuid4())}
+    assert call(MANUFACTURING, release, **releaser, body=stale, expected=409) == {"code": "plan_changed"}
+
+    wrong_warehouse = subprocess.run(
+        [*AUTOMATION_COMPOSE, "run", "--rm", "-T", "--no-deps", "-e", f"INVENTORY_WAREHOUSE_ID={WAREHOUSE}",
+         "inventory-production-init"], capture_output=True, text=True, timeout=40,
+    )
+    assert wrong_warehouse.returncode != 0 and "Automation proof warehouse mismatch" in wrong_warehouse.stderr
+    automation_compose("run", "--rm", "-T", "--no-deps", "inventory-production-init")
+    for user, secret, subject in (
+        ("inventory_production", "AUTOMATION_PRODUCTION_PASSWORD", COMPLETION_SUBJECT),
+        ("manufacturing_completion_relay", "AUTOMATION_COMPLETION_PASSWORD", COMPLETION_SUBJECT[:-1] + "2"),
+    ):
+        denied = broker_probe(COMPOSE, user, os.environ[secret], [f"PUB {subject} 2", "{}"])
+        assert "Permissions Violation" in denied and subject in denied
+
+    instructions = call(MANUFACTURING, release, **releaser, body=release_command, expected=201)
+    assert instructions == {
+        "state": "released", "run_id": instructions["run_id"], "released_at": instructions["released_at"],
+        "order_id": plan["order_id"], "line_id": plan["line_id"], "plan_id": plan["id"],
+        "sku": SKU, "revision": REVISION, "output_pieces": "3", "unit": "EA", "inputs": inputs,
+    }
+    actuals = {"command_id": str(uuid4()), "run_id": instructions["run_id"], "unit": "EA",
+               "output_pieces": "3", "inputs": inputs}
+    call(MANUFACTURING, completion, **releaser, body=actuals, expected=403)
+    for foreign in (timber, (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        call(MANUFACTURING, completion, **{**completer, "scope": foreign}, body=actuals, expected=403)
+    call(MANUFACTURING, completion, **completer, body={**actuals, "output_pieces": "2"}, expected=409)
+    call(MANUFACTURING, completion, **completer, expected=404)
+    saved = call(MANUFACTURING, completion, **completer, body=actuals, expected=202)
+    assert saved["state"] == "completion_recorded" and saved["run_id"] == instructions["run_id"]
+    assert saved["plan_id"] == plan["id"] and saved["inputs"] == inputs and saved["output_pieces"] == "3"
+    assert stock(scope) == received, "Manufacturing cannot post Inventory stock"
+
+    def recover():
+        assert call(MANUFACTURING, release, **releaser, body=release_command) == instructions
+        assert call(MANUFACTURING, completion, **completer, body=actuals) == saved
+        assert call(MANUFACTURING, completion, **completer) == saved
+
+    automation_compose("restart", "manufacturing", "inventory")
+    wait_until_ready(MANUFACTURING)
+    wait_until_ready(INVENTORY)
+    recover()
+    automation_compose("up", "--no-build", "-d", "--no-deps", COMPLETION_RELAY, PRODUCTION_WORKER)
+
+    def delivered(after=0):
+        message = js_query("MSG.GET", {"last_by_subj": COMPLETION_SUBJECT}).get("message")
+        if not message or message["seq"] <= after:
+            return None
+        event = json.loads(base64.b64decode(message["data"]))
+        assert (event["tenantId"], event["organizationId"]) == scope
+        actor = str(uuid5(UUID(scope[1]), "synthetic-automation-run-completer"))
+        assert event["actor"] == {"id": actor, "kind": "user"}
+        assert event["payload"]["completionId"] == saved["completion_id"]
+        info = broker_request(f"$JS.API.CONSUMER.INFO.{STREAM}.{PRODUCTION_DURABLE}", {})
+        return message if info["ack_floor"]["stream_seq"] >= message["seq"] else None
+
+    posted = eventually(delivered, "Automation production delivery acknowledged")
+    expected_stock = stock(scope)
+    assert expected_stock["movements"] == received["movements"] + 2
+    assert quantities(expected_stock) == [(COMPONENT, None, "EA", 0, 0, 0), (SKU, REVISION, "EA", 3, 0, 0)]
+    output = call(INVENTORY, reservation, **buyer)
+    assert (output["reserved"], output["outstanding"], output["warehouse_id"]) == ("3", "0", AUTOMATION_WAREHOUSE)
+    call(INVENTORY, readiness, **releaser, expected=409)
+    posting_key = {"tenantId": scope[0], "organizationId": scope[1], "planId": plan["id"],
+                   "sku": SKU, "revision": REVISION}
+    posting = mongo_eval(COMPOSE, "const inv = db.getSiblingDB('inventory');"
+                         f"print(JSON.stringify(inv.production_stock_postings.findOne({{_id: {json.dumps(posting_key)}}})));")
+    assert posting["runId"] == saved["run_id"] and posting["completionId"] == saved["completion_id"]
+    assert posting["warehouseId"] == AUTOMATION_WAREHOUSE and posting["salesHold"] == {"pieces": 3}
+    movement_filter = json.dumps({"postingId": posting["postingId"], "_id.kind": "production-posting"})
+    moves = mongo_eval(COMPOSE, "print(JSON.stringify(db.getSiblingDB('inventory').stock_movements"
+                       f".find({movement_filter}).sort({{quantity: 1}}).toArray()))")
+    assert [(row["_id"]["stock"]["catalogSku"], row["_id"]["stock"]["warehouseId"], row["quantity"])
+            for row in moves] == [(COMPONENT, AUTOMATION_WAREHOUSE, -6), (SKU, AUTOMATION_WAREHOUSE, 3)]
+
+    completion_selector = json.dumps({"_id.tenantId": scope[0], "_id.organizationId": scope[1],
+                                      "_id.orderId": plan["order_id"], "_id.lineId": plan["line_id"],
+                                      "outbox.pending": False,
+                                      "outbox.messageId": json.loads(base64.b64decode(posted["data"]))["messageId"]})
+    completions = "db.getSiblingDB('manufacturing').production_run_completions"
+    eventually(lambda: mongo_eval(COMPOSE, f"print({completions}.countDocuments({completion_selector}))") == 1,
+               "Manufacturing completion publication marker")
+    automation_compose("stop", COMPLETION_RELAY, PRODUCTION_WORKER)
+    # Model loss of the relay's acknowledgment marker; re-deliver the same
+    # owner fact beyond the broker deduplication window.
+    assert mongo_eval(COMPOSE, f"print({completions}.updateOne("
+                      f"{completion_selector}, {{$set: {{'outbox.pending': true}},"
+                      "$unset: {'outbox.publishedAt': ''}}).modifiedCount)") == 1
+    sleep(2.1)
+    automation_compose("start", COMPLETION_RELAY, PRODUCTION_WORKER)
+    replay = eventually(lambda: delivered(posted["seq"]), "Automation production replay acknowledged")
+    assert replay["data"] == posted["data"]
+    assert stock(scope) == expected_stock and call(INVENTORY, reservation, **buyer) == output
+    recover()
 
 
 def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy, issuer):
@@ -228,6 +371,14 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
     # Post the first lot with no relay or consumer. Restart Inventory before
     # publication to establish that both stock and the pending fact are durable.
     first, first_receipt = post_lot("1", None, 1, 1, 3)
+    if production_enabled():
+        plan = {"id": plan_id, "order_id": proposal["order_id"], "line_id": proposal["line_id"]}
+        releaser = production_actor("releaser", scope)
+        assert_readiness(plan, releaser, 3)
+        _, _, release, _ = production_paths(plan)
+        blocked = call(MANUFACTURING, release, **releaser, expected=409,
+                       body={"command_id": str(uuid4()), "expected_plan_id": plan_id})
+        assert blocked == {"code": "inputs_blocked"}
     assert status() == unknown and published(first, 1) is None
     automation_compose("restart", "inventory")
     wait_until_ready(INVENTORY)
@@ -286,6 +437,15 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
             for row in movements] == [(first["receipt_id"], AUTOMATION_WAREHOUSE, 1),
                                       (second["receipt_id"], AUTOMATION_WAREHOUSE, 3)]
     automation_compose("stop", RECEIPT_RELAY, RECEIPT_WORKER)
+    if production_enabled():
+        buyer = {"bearer": token(subject="synthetic-automation-allocator"), "scope": scope}
+        checkpoint = call(INVENTORY, receiving_path + "/checkpoint", **receiver)
+        verify_production(plan, scope, timber, buyer, stock(scope))
+        assert call(INVENTORY, receiving_path, **receiver, expected=409) == {"code": "plan_ineligible"}
+        assert call(INVENTORY, receiving_path, **receiver, body=second) == second_receipt
+        after = call(INVENTORY, receiving_path + "/checkpoint", **receiver)
+        assert after.pop("observed_at") and checkpoint.pop("observed_at") and after == checkpoint
+        assert status() == complete
 
 
 def review_shortage_terms(automation, scope, timber, proposal_path, proposal, legacy, reader):
@@ -781,10 +941,11 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
                               f"{{_id: {inbox_id}}}))") == 1
     handoff_path = plan_path + "/procurement-handoff"
     sender = execute_handoff(plan, handoff_path, automation, scope, timber, legacy, buyer, v1_plan)
-    received = stock(scope)
-    assert received["movements"] == committed["movements"] + 2
-    assert quantities(received) == [(COMPONENT, None, "EA", 6, 0, 0), (SKU, REVISION, "EA", 0, 0, 0)]
-    assert call(INVENTORY, path, **buyer) == reservation
+    if not production_enabled():
+        received = stock(scope)
+        assert received["movements"] == committed["movements"] + 2
+        assert quantities(received) == [(COMPONENT, None, "EA", 6, 0, 0), (SKU, REVISION, "EA", 0, 0, 0)]
+        assert call(INVENTORY, path, **buyer) == reservation
     assert call(INVENTORY, plan_path, **buyer) == plan
     manage("stop", "inventory-worker")
     manage("up", "--no-build", "-d", "--no-deps", "inventory")
@@ -808,6 +969,8 @@ def main():
     planner = {"bearer": token(subject="synthetic-automation-planner"), "scope": scope}
     seller = {"bearer": token(subject="synthetic-automation-seller"), "scope": scope}
     legacy = {"bearer": token(), "scope": (TENANT, ORGANIZATION)}
+    if production_enabled():
+        automation_compose("up", "--no-build", "-d", "--no-deps", "manufacturing")
     for origin in (MASTER_DATA, MANUFACTURING, SALES):
         wait_until_ready(origin)
 
@@ -875,6 +1038,10 @@ def main():
     assert call(SALES, v1_detail, **legacy) == v1_order
     execute_inventory(saved, automation, scope, timber, legacy, v1_order)
     print("Automation posted 1 + 3 EA and Procurement observed 4 received / 0 open after v1 replay")
+    if production_enabled():
+        assert call(SALES, v1_detail, **legacy) == v1_order
+        assert call(SALES, detail, **seller)["status"] == "confirmed"
+        print("Automation consumed 6 held EA and reserved 3 produced EA for the original Sales line; no dispatch")
 
 
 if __name__ == "__main__":

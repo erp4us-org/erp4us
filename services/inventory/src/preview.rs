@@ -110,6 +110,25 @@ fn checked_automation_warehouse(warehouse: Warehouse) -> io::Result<Warehouse> {
     Ok(warehouse)
 }
 
+pub(super) fn automation_production_enabled(
+    automation: Option<Warehouse>,
+    legacy: Option<Warehouse>,
+) -> io::Result<bool> {
+    match env::var("ERP4US_AUTOMATION_PRODUCTION_PROOF").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("0") => Ok(false),
+        Ok("1")
+            if cfg!(feature = "preview-execution-proof")
+                && automation == Some(AUTOMATION_WAREHOUSE)
+                && legacy.is_none() =>
+        {
+            Ok(true)
+        }
+        _ => Err(io::Error::other(
+            "Automation production requires the execution proof build and exclusive Automation warehouse",
+        )),
+    }
+}
+
 pub(super) fn scoped(tenant: Uuid, organization: Uuid) -> Document {
     doc! { "tenantId": tenant.to_string(), "organizationId": organization.to_string() }
 }

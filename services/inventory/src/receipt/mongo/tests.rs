@@ -685,6 +685,13 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
         Ok(Post::Created(_))
     ));
     assert_eq!(on_hand(&plate_key).await, 20);
+    let wrong_warehouse = Store::for_execution(&db, Uuid::new_v4());
+    assert_eq!(
+        wrong_warehouse.post_production_proof(delivery()).await,
+        Err(Failure::Rejected(Reject::UnverifiedDestination))
+    );
+    assert_eq!(on_hand(&plate_key).await, 20);
+    assert_eq!(on_hand(&frames).await, 0);
 
     // Last ledger insert fails, after earlier physical changes have been staged.
     let ledger = store.majority_read(LEDGER);
