@@ -234,25 +234,28 @@ order, line and plan. These are test buyer inputs; a real quote would require
 confirmation from the supplier for the actual quantity.
 
 The rehearsal checks that wrong quantities, suppliers, scopes and stale
-evidence cannot create a selection, and that retries after restart return the
-original quote and terms revisions. The legacy budget policy is still mounted:
-approval read and a stage decision with a scoped grant both return `503`
-because that policy does not cover Automation. Price compatibility is not
-approval. No decision or purchase order is created.
+evidence cannot create a selection. After advancing the Article unit-role
+revision to exercise the stale check, the buyer reviews and saves a fresh
+quote for the same terms with the current unit-role evidence. Reselection
+creates terms revision 3 and preserves revisions 1 and 2.
 
-Before trying approval in the next disposable slice, obtain an explicitly
-reviewed EUR policy using the existing
-[v1 budget policy schema](../../contracts/schemas/procurement-budget-policy-v1.json).
-It must name tenant `ddcae139-c1e8-47d2-8b48-349cb6f30ce5` and Automation
-organization `feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1`, have its own policy ID
-and revision, and specify the approved ordered stages, amount thresholds
-and distinct-approver rule. No stages or thresholds are inferred from the
-legacy policy or the fixture price. Mount the reviewed policy through
-`ERP4US_PROCUREMENT_BUDGET_POLICY_FILE` and `compose.procurement-approvals.yaml`
-for the isolated Automation phase; the current loader takes one scoped file.
-Use scoped approvers with `procurement.proposal.read` and the corresponding
-`procurement.approval.<stage_key>` grants, distinct from the terms editor,
-and target the saved terms and reviewed policy revisions.
+The [disposable synthetic Automation policy](../../tests/integration/fixtures/disposable-automation-budget-policy-v1.json)
+uses the existing [v1 budget policy schema](../../contracts/schemas/procurement-budget-policy-v1.json)
+and the reviewed demo fixture's two-stage structure. It has its own policy
+ID and Automation organization scope. The EUR 0.00 department and EUR 900.00
+budget thresholds are test values chosen to exercise both stages at EUR
+949.00. They express no customer or production policy.
+
+The [owner rehearsal](../../tests/integration/novamotion_sales_admission.py)
+checks that the legacy policy fails closed for Automation, then temporarily
+mounts the synthetic policy via `ERP4US_PROCUREMENT_BUDGET_POLICY_FILE` and
+`compose.procurement-approvals.yaml`. Two distinct simulated approvers record
+decisions through the real v1 owner commands on revision 3, and a separate
+simulated issuer explicitly issues the one 4 EA purchase. The rehearsal checks
+wrong roles, scopes and revisions, the frozen quote and order/line/plan
+references, exact replay after restart and no duplicate order. It restores
+the legacy policy and checks that issued history remains scoped and readable.
+This exercise records no supplier communication.
 
 To disable the proof, stop its relay and worker. Retain the committed proposals
 for authorized readback, or remove the disposable stack and its volumes.

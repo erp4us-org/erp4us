@@ -319,7 +319,9 @@ def initialize():
                     ("handoff-check", ["inventory.material-plan.send"]),
                     ("proposal-reader", ["procurement.proposal.read", PURCHASE_READ]),
                     ("unit-role-steward", [UNIT_ROLES_WRITE]),
-                    ("approval-probe", ["procurement.proposal.read", "procurement.approval.department"]),
+                    ("department-approver", ["procurement.proposal.read", "procurement.approval.department"]),
+                    ("budget-approver", ["procurement.proposal.read", "procurement.approval.budget"]),
+                    ("purchase-issuer", [PURCHASE_READ, PURCHASE_ISSUE]),
                 ):
                     subject = f"synthetic-automation-{role}"
                     policy["principals"][subject] = {
