@@ -257,5 +257,26 @@ references, exact replay after restart and no duplicate order. It restores
 the legacy policy and checks that issued history remains scoped and readable.
 This exercise records no supplier communication.
 
+For [#453](https://github.com/erp4us-org/erp4us/issues/453), the rehearsal reads
+`GET /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/receipt-source`
+as a separate, scoped synthetic reader. It checks the immutable order and
+line IDs and 4 EA against the actual plan, including restart and restoration
+of the legacy policy. The receiver-source grant does not allow reading the
+commercial batch. The purchase reader's expected-supply view keeps the
+outstanding quantity unavailable; the confirmation lookup rejects an unknown
+line. The Inventory fixture checks 2 EA physical, 2 held and 0 free, with
+only the opening movement. The original plan remains 4 EA short.
+
+The v1 contract accepts positive whole-EA lots such as 1 plus 3, but the
+Inventory API [rejects enabling the receiving proof alongside the Automation
+proof](../inventory/src/query.rs). The supported receiving profile uses a
+separate proof build against a fixed Procurement peer; there is no supported
+combined Automation receipt profile. The v1 receipt outbox publisher and
+Procurement observer are exercised by the [isolated transport proof](../../tests/integration/receipt_transport.py),
+not by the running Automation relay, worker or `receipt-status` HTTP route.
+A joined proof needs an explicitly scoped Inventory receiving profile and
+durable v1 delivery and observation for that same issued line. Do not infer
+received or remaining quantities from the purchase quantity.
+
 To disable the proof, stop its relay and worker. Retain the committed proposals
 for authorized readback, or remove the disposable stack and its volumes.
