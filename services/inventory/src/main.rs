@@ -192,6 +192,7 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
             Some("seed-preview") => preview::seed(Some(warehouse)).await,
             Some("provision-consumer") => consumer::provision(warehouse).await,
             Some("consume") => consumer::consume(warehouse).await,
+            Some("relay-plans") => material_plan::handoff::relay(warehouse).await,
             _ => Err(io::Error::other(
                 "Unsupported Inventory Automation proof role",
             )),
@@ -207,7 +208,9 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
         Some("seed-preview") => preview::seed(execution).await,
         Some("provision-consumer") => consumer::provision(preview::Warehouse::load_legacy()?).await,
         Some("consume") => consumer::consume(preview::Warehouse::load_legacy()?).await,
-        Some("relay-plans") => material_plan::handoff::relay().await,
+        Some("relay-plans") => {
+            material_plan::handoff::relay(preview::Warehouse::load_legacy()?).await
+        }
         Some("relay-exact-plans") => material_plan::relay_exact().await,
         Some(_role) => {
             #[cfg(feature = "preview-execution-proof")]
