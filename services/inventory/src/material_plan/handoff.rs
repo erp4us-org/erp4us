@@ -218,7 +218,9 @@ pub(crate) async fn send(
     }
     let payload = NettedPlan::project(&record.plan);
     if automation.is_some()
-        && (payload.order_id != order || payload.line_id != line || !payload.is_automation_shortage())
+        && (payload.order_id != order
+            || payload.line_id != line
+            || !payload.is_automation_shortage())
     {
         return Err(CONFLICT);
     }

@@ -216,7 +216,10 @@ pub(super) async fn serve(
     let router = if automation.is_some() {
         router
     } else {
-        router.route(material_plan::shortages::PATH, get(material_plan::shortages::get))
+        router.route(
+            material_plan::shortages::PATH,
+            get(material_plan::shortages::get),
+        )
     };
     let router = router
         .layer(DefaultBodyLimit::max(1024))
