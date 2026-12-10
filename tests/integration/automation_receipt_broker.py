@@ -16,8 +16,11 @@ def main(output):
     before, after = base.split(marker)
     # Keep provisioning and diagnostics on their existing credentials. Only the
     # Inventory receipt relay may publish this business fact in this fixture.
+    provisioner = 'password: $DEV_NATS_ADMIN_PASSWORD}'
+    if before.count(provisioner) != 1:
+        raise ValueError("The disposable provisioner ACL must be extended to deny the receipt subject")
     before = before.replace(
-        'password: $DEV_NATS_ADMIN_PASSWORD}',
+        provisioner,
         f'password: $DEV_NATS_ADMIN_PASSWORD, permissions: {{publish: {{deny: ["{SUBJECT}"]}}}}}}',
     )
     users = f""",

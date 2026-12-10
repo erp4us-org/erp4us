@@ -470,7 +470,9 @@ pub(super) async fn proof_router(
     Ok(http::router(
         store,
         auth,
-        application::Owner::Preview,
+        application::Owner::Preview {
+            automation: automation.is_some(),
+        },
         automation,
     ))
 }

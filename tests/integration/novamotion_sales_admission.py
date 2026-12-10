@@ -72,13 +72,13 @@ def inventory_seed(*overrides, rejection=None):
         assert result.returncode != 0 and rejection in result.stderr, rejection
 
 
-def stock(scope):
+def stock(scope, warehouse=AUTOMATION_WAREHOUSE):
     selector = json.dumps({
-        "_id.tenantId": scope[0], "_id.organizationId": scope[1], "_id.warehouseId": AUTOMATION_WAREHOUSE,
+        "_id.tenantId": scope[0], "_id.organizationId": scope[1], "_id.warehouseId": warehouse,
     })
     movement_selector = json.dumps({
         "_id.stock.tenantId": scope[0], "_id.stock.organizationId": scope[1],
-        "_id.stock.warehouseId": AUTOMATION_WAREHOUSE,
+        "_id.stock.warehouseId": warehouse,
     })
     return mongo_eval(COMPOSE, (
         "const inv = db.getSiblingDB('inventory');"
@@ -158,6 +158,12 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
     call(PROCUREMENT, status_path.replace(line_id, str(uuid4())), **issuer, expected=404)
     assert stock(scope) == base
 
+    invalid = subprocess.run(
+        [*AUTOMATION_COMPOSE, "run", "--rm", "-T", "--no-deps",
+         "-e", f"PROCUREMENT_ORGANIZATION_ID={timber[1]}", "procurement-receipt-init"],
+        capture_output=True, text=True, timeout=40,
+    )
+    assert invalid.returncode != 0 and "require an explicit, exact scope" in invalid.stderr
     automation_compose("run", "--rm", "-T", "--no-deps", "procurement-receipt-init")
     # The receipt consumer principal can pull/ack its durable but cannot publish a receipt.
     denied = broker_probe(COMPOSE, "procurement_automation_receipts",
@@ -188,12 +194,22 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
                                        (SKU, REVISION, "EA", 0, 0, 0)]
         return command, receipt
 
-    def published(command):
+    def published(command, sequence):
         message = js_query("MSG.GET", {"last_by_subj": RECEIPT_SUBJECT}).get("message")
         if not message:
             return None
         event = json.loads(base64.b64decode(message["data"]))
-        return message if event["payload"]["receiptId"] == command["receipt_id"] else None
+        if event["payload"]["receiptId"] != command["receipt_id"]:
+            return None
+        assert (event["sourceService"], event["tenantId"], event["organizationId"]) == (
+            "erp4us.inventory", *scope,
+        )
+        assert event["payload"] == {
+            "receiptId": command["receipt_id"], "planId": plan_id, "purchaseOrderId": order_id,
+            "purchaseLineId": line_id, "sku": COMPONENT, "revision": None, "unit": "EA",
+            "pieces": command["pieces"], "receiptSequence": sequence,
+        }
+        return message
 
     def receipt_acked(message):
         info = broker_request(f"$JS.API.CONSUMER.INFO.{STREAM}.{RECEIPT_DURABLE}", {})
@@ -212,12 +228,12 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
     # Post the first lot with no relay or consumer. Restart Inventory before
     # publication to establish that both stock and the pending fact are durable.
     first, first_receipt = post_lot("1", None, 1, 1, 3)
-    assert status() == unknown and published(first) is None
+    assert status() == unknown and published(first, 1) is None
     automation_compose("restart", "inventory")
     wait_until_ready(INVENTORY)
     assert call(INVENTORY, receiving_path, **receiver, body=first) == first_receipt
     automation_compose("up", "--no-build", "-d", "--no-deps", RECEIPT_RELAY, RECEIPT_WORKER)
-    one = eventually(lambda: published(first), "first committed Automation receipt publication")
+    one = eventually(lambda: published(first, 1), "first committed Automation receipt publication")
     eventually(lambda: receipt_acked(one), "first receipt durable acknowledgement")
     partial = observation(1, 3, 1)
     assert partial
@@ -226,7 +242,7 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
     call(INVENTORY, intent_path, **receiver, body={"pieces": "4", "acknowledged_receipt_id": first["receipt_id"]},
          expected=409)
     second, second_receipt = post_lot("3", first["receipt_id"], 2, 4, 0)
-    two = eventually(lambda: published(second), "second committed Automation receipt publication")
+    two = eventually(lambda: published(second, 2), "second committed Automation receipt publication")
     assert status() == partial, "the owner observation must not anticipate an undelivered lot"
     automation_compose("start", RECEIPT_WORKER)
     eventually(lambda: receipt_acked(two), "second receipt durable acknowledgement")
@@ -255,7 +271,7 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
     automation_compose("start", RECEIPT_RELAY, RECEIPT_WORKER)
 
     def replayed():
-        message = published(second)
+        message = published(second, 2)
         return message if message and message["seq"] > two["seq"] else None
 
     replay = eventually(replayed, "original committed receipt bytes republished")
@@ -675,6 +691,7 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
     v1_path = f"/v1/inventory/reservations/{v1_order['id']}/{v1_order['line']['id']}/material-plan"
     v1_plan = call(INVENTORY, v1_path, **legacy)
     assert v1_plan["warehouse_id"] == WAREHOUSE
+    legacy_stock = stock(legacy["scope"], WAREHOUSE)
     assert stock(scope) == {"balances": [], "movements": 0}
     inventory_seed("ERP4US_INVENTORY_AUTOMATION_PROOF=0", rejection="explicit Automation proof opt-in")
     for field in ("TENANT", "ORGANIZATION", "WAREHOUSE"):
@@ -773,6 +790,7 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
     manage("up", "--no-build", "-d", "--no-deps", "inventory")
     wait_until_ready(INVENTORY)
     assert call(INVENTORY, v1_path, **legacy) == v1_plan
+    assert stock(legacy["scope"], WAREHOUSE) == legacy_stock
     call(INVENTORY, handoff_path, **sender, body=b"", expected=403)
 
 

@@ -442,6 +442,9 @@ jobs:
           printf '::add-mask::%s\n' "$AUTOMATION_RECEIPT_PUBLISH_PASSWORD" "$AUTOMATION_RECEIPT_PULL_PASSWORD"
           export COMPOSE_PROFILES=automation-receipts
           cleanup() {
+            if [ "$?" -ne 0 ]; then
+              docker compose logs --no-color --tail=80 inventory inventory-receipt-relay procurement procurement-receipt-worker || true
+            fi
             docker compose down --volumes
           }
           trap cleanup EXIT
