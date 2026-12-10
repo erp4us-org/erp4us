@@ -84,6 +84,7 @@ fn permitted(warehouse: Warehouse, envelope: &Envelope<ConfirmedOrder>) -> bool 
     envelope.source_service == SALES
         && envelope.tenant_id == Some(warehouse.tenant)
         && envelope.organization_id == Some(warehouse.organization)
+        && preview::accepts_product(warehouse, &envelope.payload)
         && envelope
             .actor
             .as_ref()
@@ -105,8 +106,7 @@ fn unavailable<E>(_: E) -> io::Error {
     io::Error::other("Inventory broker operation unavailable")
 }
 
-pub(super) async fn provision() -> io::Result<()> {
-    let warehouse = Warehouse::load()?;
+pub(super) async fn provision(warehouse: Warehouse) -> io::Result<()> {
     let filter = ConfirmedOrder::ROUTE
         .subject(1, Scope::Tenant(warehouse.tenant), 1)
         .map_err(unavailable)?;
@@ -149,8 +149,7 @@ pub(super) async fn provision() -> io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn consume() -> io::Result<()> {
-    let warehouse = Warehouse::load()?;
+pub(super) async fn consume(warehouse: Warehouse) -> io::Result<()> {
     let db = preview::open().await?;
     let broker = connect("inventory_sales").await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
@@ -245,5 +244,25 @@ mod tests {
         assert!(!permitted(warehouse, &envelope));
         envelope.payload.pieces = "1.0".into();
         assert!(envelope.validate().is_err());
+    }
+
+    #[test]
+    fn automation_confirmation_requires_sales_scope_and_pinned_catalog_stock() {
+        let warehouse = preview::AUTOMATION_WAREHOUSE;
+        let mut envelope: Envelope<ConfirmedOrder> = serde_json::from_str(include_str!(
+            "../../../contracts/examples/nats/sales-order-confirmed-v1.json"
+        ))
+        .unwrap();
+        envelope.tenant_id = Some(warehouse.tenant);
+        assert!(!permitted(warehouse, &envelope));
+        envelope.organization_id = Some(warehouse.organization);
+        assert!(!permitted(warehouse, &envelope));
+        envelope.payload.sku = preview::AUTOMATION_PRODUCT.into();
+        assert!(permitted(warehouse, &envelope));
+        envelope.tenant_id = Some(Uuid::from_u128(42));
+        assert!(!permitted(warehouse, &envelope));
+        envelope.tenant_id = Some(warehouse.tenant);
+        envelope.payload.product_revision = "B".into();
+        assert!(!permitted(warehouse, &envelope));
     }
 }

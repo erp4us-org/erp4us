@@ -202,6 +202,9 @@ pub(crate) async fn send(
             .unwrap_or_else(|| doc! {"$exists": false}.into()),
     );
     let record: PreparedPlan = legacy_record(row)?;
+    if record.plan.warehouse_id == crate::preview::AUTOMATION_WAREHOUSE.id {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if let Some(handoff) = record.handoff {
         return Ok((StatusCode::OK, Json(view(record.plan.id, handoff))));
     }

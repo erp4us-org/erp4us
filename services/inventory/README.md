@@ -23,6 +23,35 @@ The example starts an isolated, disposable MongoDB replica set, provisions an In
 
 **Procurement handoff.** An explicitly authorized command captures positive leaf shortages in one [versioned event](../../contracts/schemas/nats-inventory-material-plan-netted-v1.json) on the stored plan. The separate NATS relay marks it published only after a broker acknowledgement. Procurement alone records its proposal. There is no supplier selection, purchase approval or order issuance in this handoff.
 
+## NovaMotion Automation Inventory proof
+
+The [disposable owner test](../../tests/integration/novamotion_sales_admission.py)
+sets `ERP4US_INVENTORY_AUTOMATION_PROOF=1` on `seed-preview`, `serve`,
+`provision-consumer` and `consume`. All four require the same configured
+tenant, Automation organization and dedicated warehouse as the
+[test overlay](../../tests/integration/compose.novamotion-v2.yaml). The seed
+admits `NM2-AUT-00002/A` at zero and `NM2-AUT-00001` with two physical EA.
+Seed replay does not replenish held stock. The consumer admits only the pinned
+Automation Sales confirmation. The scoped reservation and plan use the
+existing v1 contracts, preserving the confirmed event and warehouse identities.
+
+Run the Automation consumer only on a disposable broker with exclusive use
+of `inventory-sales-v1`. The broker subject is tenant-wide and the durable
+cannot fan out by organization; another Inventory consumer on that durable
+could take a delivery intended for Automation. Concurrent multi-company
+consumption needs a separate reviewed broker and consumer design. The proof
+accepts an authorized confirmed line and saves the legacy material plan.
+Procurement handoff is denied for this warehouse even if the default API is
+restarted over the same store. The retained Procurement worker is configured
+for the legacy organization; it has no approved Automation supplier, terms or
+approval workflow in this proof. Receiving, production and dispatch are also
+outside this mode.
+
+The option is disabled by default and cannot be combined with the legacy
+execution proof. To roll back, stop the Automation roles; preserve committed
+records for readback, or tear down the disposable project and its volumes.
+There is no schema migration.
+
 ## Purchase receipt timing
 
 The [opt-in receiving proof](../../contracts/openapi/inventory-v1.yaml) lets an
