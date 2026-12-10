@@ -88,7 +88,7 @@ impl Attribute {
         }
     }
 
-    fn accepts(&self, nominal: &Nominal) -> bool {
+    pub(super) fn accepts(&self, nominal: &Nominal) -> bool {
         match (&self.constraint, nominal) {
             (Constraint::Text {}, Nominal::Text { value }) => validate_article_name(value).is_ok(),
             (Constraint::Integer {}, Nominal::Integer { .. }) => true,
@@ -161,7 +161,7 @@ struct Value {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Nominal {
+pub(super) enum Nominal {
     Text { value: String },
     Integer { value: i32 },
     Decimal { value: String, unit: String },

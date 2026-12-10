@@ -1,3 +1,4 @@
+mod catalog;
 mod discovery;
 mod model;
 mod repository;
@@ -6,7 +7,10 @@ pub(crate) use repository::ensure_indexes;
 
 use self::{
     model::{Assignment, Attribute, Class, Object},
-    repository::{ASSIGNMENTS, ATTRIBUTES, CLASSES, Record, attributes, collection, read},
+    repository::{
+        ASSIGNMENTS, ATTRIBUTES, CLASSES, CURRENT_ASSIGNMENTS, CURRENT_CLASSES, Record,
+        append_with_current, attributes, collection, read,
+    },
 };
 use crate::{
     article_pack_rules::article_id,
@@ -55,6 +59,12 @@ pub(crate) fn routes(auth: Auth) -> Router<Store> {
             get(get_class)
                 .layer(permit(READ))
                 .merge(put(publish_class).layer(permit(DEFINE))),
+        )
+        .route(
+            "/v1/classification/classes/{id}/revisions/{revision}/articles",
+            get(catalog::list_articles)
+                .layer(permit("master-data.article.read"))
+                .layer(permit(READ)),
         )
         .route(
             "/v1/articles/{id}/classification",
@@ -242,7 +252,15 @@ async fn publish_class(
     if definitions.len() != class.attribute_ids().count() {
         return Err(Rejection::Invalid("Class attributes must exist in scope"));
     }
-    let saved = repository::publish_class(&store, scope, id, revision, class).await?;
+    let saved = append_with_current(
+        &store,
+        scope,
+        id,
+        revision,
+        class,
+        (CLASSES, CURRENT_CLASSES),
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
@@ -339,9 +357,15 @@ async fn assign(
     assignment
         .validate_values(&class.body, &definitions)
         .map_err(Rejection::Invalid)?;
-    // The latest record is immutable, and the scoped unique index arbitrates
-    // competing inserts of the next revision.
-    let saved = insert(&target, scope, id, revision, assignment).await?;
+    let saved = append_with_current(
+        &store,
+        scope,
+        id,
+        revision,
+        assignment,
+        (ASSIGNMENTS, CURRENT_ASSIGNMENTS),
+    )
+    .await?;
     Ok(assignment_response(
         StatusCode::CREATED,
         id,
