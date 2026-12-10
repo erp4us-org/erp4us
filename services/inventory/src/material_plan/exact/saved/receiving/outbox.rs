@@ -162,11 +162,13 @@ pub(super) async fn publish(
     id.insert("receiptId", receipt.to_string());
     let posted: super::Posted = field(&row, "posted").map_err(|_| "posted")?;
     let pending: Handoff = field(&row, "exactOutbox").map_err(|_| "outbox")?;
+    if pending.envelope.len() > MAX_PAYLOAD {
+        return Err("outbox payload limit");
+    }
     let event: Envelope<Fact> = serde_json::from_str(&pending.envelope).map_err(|_| "decode")?;
     event.validate().map_err(|_| "envelope")?;
     if lot != posted.lot
         || row.get_document("_id") != Ok(&id)
-        || pending.envelope.len() > MAX_PAYLOAD
         || event.message_id != pending.event_id
         || event.message_id == receipt
         || event.correlation_id != event.message_id

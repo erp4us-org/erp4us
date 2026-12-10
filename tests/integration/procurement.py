@@ -263,5 +263,6 @@ with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
         with owner_process(command, env) as procurement_owner:
             await_file(Path(exchange, 'receipt-owner.json'), procurement_owner)
             finish(inventory_owner, 'Inventory')
-            assert restart_broker() == broker['port'], 'receipt durable must reopen on the same endpoint'
+            restarted_port = restart_broker()
+            assert restarted_port == broker['port'], 'receipt durable must reopen on the same endpoint'
             finish(procurement_owner, 'Procurement')
