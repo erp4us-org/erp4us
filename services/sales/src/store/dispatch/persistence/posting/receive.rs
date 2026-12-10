@@ -269,7 +269,10 @@ pub(crate) async fn provision(organization: Uuid) -> std::io::Result<()> {
 }
 
 #[cfg(feature = "preview-execution-proof")]
-pub(in crate::store::dispatch) async fn run(store: &DispatchStore, organization: Uuid) -> std::io::Result<()> {
+pub(in crate::store::dispatch) async fn run(
+    store: &DispatchStore,
+    organization: Uuid,
+) -> std::io::Result<()> {
     use std::io;
     use tokio::time::sleep;
 

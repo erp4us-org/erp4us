@@ -328,6 +328,7 @@ def initialize():
                     ("run-releaser", ["manufacturing.production-run.read", "manufacturing.production-run.release",
                                       "inventory.material-plan.read", "inventory.production-readiness.read"]),
                     ("run-completer", ["manufacturing.production-run.read", "manufacturing.production-run.complete"]),
+                    ("dispatcher", ["sales.order.read", "sales.order.dispatch"]),
                 ):
                     subject = f"synthetic-automation-{role}"
                     policy["principals"][subject] = {

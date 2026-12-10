@@ -144,7 +144,10 @@ impl<'a> Relay<'a> {
 }
 
 #[cfg(feature = "preview-execution-proof")]
-pub(in crate::store::dispatch) async fn run(store: &DispatchStore, organization: Uuid) -> std::io::Result<()> {
+pub(in crate::store::dispatch) async fn run(
+    store: &DispatchStore,
+    organization: Uuid,
+) -> std::io::Result<()> {
     use crate::preview;
     use std::{io, time::Duration};
     use tokio::time::sleep;

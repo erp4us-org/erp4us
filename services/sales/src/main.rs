@@ -70,7 +70,8 @@ async fn create(
     #[cfg(feature = "preview-execution-proof")]
     let shipment_execution = if input.shipment_terms.is_some() {
         let execution = app.execution.ok_or(StatusCode::BAD_REQUEST)?;
-        if scope.tenant != preview::TENANT || scope.organization != execution.organization()
+        if scope.tenant != preview::TENANT
+            || scope.organization != execution.organization()
             || !execution.accepts(&input)
         {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
@@ -211,12 +212,15 @@ async fn main() -> io::Result<()> {
         Some("relay") => delivery::relay(open_orders().await?).await,
         #[cfg(feature = "preview-execution-proof")]
         Some(role @ ("execution-provision" | "dispatch-relay" | "dispatch-result-worker")) => {
-            let execution = preview::Execution::configured()?
-                .ok_or_else(|| io::Error::other("Sales execution requires an enabled proof profile"))?;
+            let execution = preview::Execution::configured()?.ok_or_else(|| {
+                io::Error::other("Sales execution requires an enabled proof profile")
+            })?;
             let organization = execution.organization();
             match role {
                 "execution-provision" => store::dispatch::provision(organization).await,
-                "dispatch-relay" => store::dispatch::relay(open_orders().await?, organization).await,
+                "dispatch-relay" => {
+                    store::dispatch::relay(open_orders().await?, organization).await
+                }
                 _ => store::dispatch::consume(open_orders().await?, organization).await,
             }
         }

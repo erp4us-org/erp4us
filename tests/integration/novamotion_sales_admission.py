@@ -9,7 +9,10 @@ import subprocess
 from time import sleep
 from uuid import UUID, uuid4, uuid5
 
-from automation_receipt_broker import COMPLETION_SUBJECT, DURABLE as RECEIPT_DURABLE, PRODUCTION_DURABLE, SUBJECT as RECEIPT_SUBJECT
+from automation_receipt_broker import (
+    COMMAND_STREAM, COMPLETION_SUBJECT, DISPATCH_COMMAND, DISPATCH_DURABLE, DISPATCH_RESULT,
+    DISPATCH_RESULT_DURABLE, DURABLE as RECEIPT_DURABLE, PRODUCTION_DURABLE, SUBJECT as RECEIPT_SUBJECT,
+)
 from delivery import broker_probe, eventually
 from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, company_buyer, company_catalog, token
 from novamotion_companies import fixture_id
@@ -40,6 +43,7 @@ RECEIPT_WORKER = "procurement-receipt-worker"
 COMPLETION_RELAY = "manufacturing-completion-relay"
 PRODUCTION_WORKER = "inventory-production-worker"
 PRODUCTION_OVERLAY = "tests/integration/compose.automation-production.yaml"
+DISPATCH_OVERLAY = "tests/integration/compose.automation-dispatch.yaml"
 
 
 def call(origin, path, *, subject, scope, expected=200, body=None):
@@ -133,6 +137,10 @@ def automation_compose(*args):
 
 def production_enabled():
     return PRODUCTION_OVERLAY in os.getenv("COMPOSE_FILE", "").split(":")
+
+
+def dispatch_enabled():
+    return DISPATCH_OVERLAY in os.getenv("COMPOSE_FILE", "").split(":")
 
 
 def production_actor(role, scope):
@@ -269,6 +277,136 @@ def verify_production(plan, scope, timber, buyer, received):
     assert replay["data"] == posted["data"]
     assert stock(scope) == expected_stock and call(INVENTORY, reservation, **buyer) == output
     recover()
+    return posting
+
+
+def dispatch_delivery(stream, subject, durable, after=0):
+    message = broker_request(f"$JS.API.STREAM.MSG.GET.{stream}", {"last_by_subj": subject}).get("message")
+    if not message or message["seq"] <= after:
+        return None
+    info = broker_request(f"$JS.API.CONSUMER.INFO.{stream}.{durable}", {})
+    return message if info["ack_floor"]["stream_seq"] >= message["seq"] else None
+
+
+def verify_dispatch(plan, production, scope, timber, legacy, buyer):
+    order, line = plan["order_id"], plan["line_id"]
+    detail = f"{ORDERS}/{order}"
+    path = f"{detail}/lines/{line}/dispatch"
+    dispatcher = {"subject": "synthetic-automation-dispatcher", "scope": scope}
+    confirmer = {"subject": "synthetic-automation-confirmer", "scope": scope}
+    saved_order = call(SALES, detail, **dispatcher)
+    assert saved_order["line"]["shipment_terms"] == "ship-complete"
+    reservation, _, _, _ = production_paths(plan)
+    held = call(INVENTORY, reservation, **buyer)
+    before = stock(scope)
+    assert held["reserved"] == "3" and held["warehouse_id"] == AUTOMATION_WAREHOUSE
+    command = {"command_id": str(uuid4()), "expected_revision": saved_order["revision"], "pieces": "3"}
+    call(SALES, path, **dispatcher, expected=404)
+    call(SALES, path, **confirmer, body=command, expected=403)
+    call(SALES, path, **legacy, expected=403)
+    for foreign in (timber, (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        actor = {**dispatcher, "scope": foreign}
+        call(SALES, path, **actor, expected=403)
+        call(SALES, path, **actor, body=command, expected=403)
+    call(SALES, f"{detail}/lines/{uuid4()}/dispatch", **dispatcher, body=command, expected=404)
+    for change, code in (({"pieces": "2"}, "ship_complete_required"),
+                         ({"expected_revision": 1}, "order_changed")):
+        assert call(SALES, path, **dispatcher, body={**command, **change}, expected=409) == {"code": code}
+    call(SALES, path, **dispatcher, expected=404)
+
+    for service in ("inventory-execution-init", "sales-execution-init"):
+        automation_compose("run", "--rm", "-T", "--no-deps", service)
+    for user, secret, forbidden in (
+        ("sales_dispatch_relay", "AUTOMATION_DISPATCH_PUBLISH_PASSWORD", DISPATCH_RESULT),
+        ("inventory_dispatch_relay", "AUTOMATION_DISPATCH_RESULT_PUBLISH_PASSWORD", DISPATCH_COMMAND),
+    ):
+        denied = broker_probe(COMPOSE, user, os.environ[secret], [f"PUB {forbidden} 2", "{}"])
+        assert "Permissions Violation" in denied and forbidden in denied
+
+    pending = call(SALES, path, **dispatcher, body=command, expected=202)
+    assert pending == {
+        "state": "pending", "dispatch_id": pending["dispatch_id"], "order_id": order, "line_id": line,
+        "order_revision": saved_order["revision"], "terms": "ship-complete", "sku": SKU,
+        "product_revision": REVISION, "unit": "EA", "pieces": "3", "requested_at": pending["requested_at"],
+    }
+    automation_compose("restart", "sales")
+    wait_until_ready(SALES)
+    assert call(SALES, path, **dispatcher, body=command) == pending
+    assert call(SALES, path, **confirmer) == pending
+    assert stock(scope) == before and call(INVENTORY, reservation, **buyer) == held
+
+    command_roles = ("sales-dispatch-relay", "inventory-dispatch-worker")
+    result_roles = ("inventory-dispatch-result-relay", "sales-dispatch-result-worker")
+    automation_compose("up", "--no-build", "-d", "--no-deps", *command_roles)
+    request_message = eventually(lambda: dispatch_delivery(COMMAND_STREAM, DISPATCH_COMMAND, DISPATCH_DURABLE),
+                                 "Automation dispatch command acknowledged")
+    request_event = json.loads(base64.b64decode(request_message["data"]))
+    actor_id = str(uuid5(UUID(scope[1]), dispatcher["subject"]))
+    assert (request_event["tenantId"], request_event["organizationId"]) == scope
+    assert request_event["actor"] == {"id": actor_id, "kind": "user"}
+    assert request_event["payload"] == {
+        "dispatchId": pending["dispatch_id"], "orderId": order, "lineId": line,
+        "confirmationEventId": saved_order["confirmation_event_id"], "sku": SKU,
+        "productRevision": REVISION, "unit": "EA", "pieces": "3",
+    }
+    after = stock(scope)
+    assert after["movements"] == before["movements"] + 1
+    assert quantities(after) == [(COMPONENT, None, "EA", 0, 0, 0), (SKU, REVISION, "EA", 0, 0, 0)]
+    assert call(INVENTORY, reservation, **buyer) == {**held, "reserved": "0"}
+    assert call(SALES, path, **dispatcher) == pending
+
+    automation_compose("up", "--no-build", "-d", "--no-deps", *result_roles)
+    result_message = eventually(lambda: dispatch_delivery(STREAM, DISPATCH_RESULT, DISPATCH_RESULT_DURABLE),
+                                "Automation dispatch posting acknowledged by Sales")
+    result_event = json.loads(base64.b64decode(result_message["data"]))
+    posting_id = result_event["payload"]["postingId"]
+    assert (result_event["tenantId"], result_event["organizationId"]) == scope
+    assert result_event["causationId"] == request_event["messageId"]
+    assert result_event["payload"] == {**request_event["payload"], "postingId": posting_id}
+    shipped = {**pending, "state": "shipped", "posting_id": posting_id, "posted_at": result_event["timestamp"]}
+    assert call(SALES, path, **confirmer) == shipped
+
+    inv = "db.getSiblingDB('inventory')"
+    sales = "db.getSiblingDB('sales').dispatches"
+    line_key = json.dumps(production["reservationKey"])
+    row = mongo_eval(COMPOSE, f"print(JSON.stringify({inv}.reservations.findOne({{_id: {line_key}}})))")
+    assert (row["materialPlanId"], row["productionGuard"], row["dispatchPostingId"]) == (
+        plan["id"], production["postingId"], posting_id)
+    moves = mongo_eval(COMPOSE, f"print(JSON.stringify({inv}.stock_movements"
+                       f".find({{postingId: {json.dumps(posting_id)}, '_id.kind': 'dispatch-posting'}}).toArray()))")
+    assert len(moves) == 1
+    assert moves[0]["_id"]["stock"] == row["stock"]
+    assert (moves[0]["_id"]["dispatchId"], moves[0]["quantity"], moves[0]["actor"]) == (
+        pending["dispatch_id"], -3, actor_id)
+
+    # Lose both relay markers, then re-deliver identical committed bytes beyond
+    # JetStream's deduplication window. All four roles reopen their owner stores.
+    markers = [(records, json.dumps({**selector, "outbox.pending": False})) for records, selector in (
+        (sales, {"_id": pending["dispatch_id"], "tenant_id": scope[0], "organization_id": scope[1]}),
+        (f"{inv}.dispatch_stock_postings", {"_id": production["reservationKey"], "postingId": posting_id}),
+    )]
+    for records, selector in markers:
+        eventually(lambda: mongo_eval(COMPOSE, f"print({records}.countDocuments({selector}))") == 1,
+                   f"{records} publication marker")
+    automation_compose("stop", *command_roles, *result_roles)
+    for records, selector in markers:
+        assert mongo_eval(COMPOSE, f"print({records}.updateOne({selector},"
+                          " {$set: {'outbox.pending': true}}).modifiedCount)") == 1
+    sleep(2.1)
+    automation_compose("start", *command_roles, *result_roles)
+    for stream, subject, durable, original in (
+        (COMMAND_STREAM, DISPATCH_COMMAND, DISPATCH_DURABLE, request_message),
+        (STREAM, DISPATCH_RESULT, DISPATCH_RESULT_DURABLE, result_message),
+    ):
+        replay = eventually(lambda: dispatch_delivery(stream, subject, durable, original["seq"]),
+                            f"replayed {durable} delivery acknowledged")
+        assert replay["data"] == original["data"]
+    assert call(SALES, path, **dispatcher, body=command) == shipped
+    assert call(SALES, path, **dispatcher, body={**command, "command_id": str(uuid4())}, expected=409) == {
+        "code": "dispatch_conflict"}
+    assert call(SALES, detail, **dispatcher) == saved_order
+    assert stock(scope) == after and call(INVENTORY, reservation, **buyer) == {**held, "reserved": "0"}
+    automation_compose("stop", *command_roles, *result_roles)
 
 
 def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy, issuer):
@@ -441,12 +579,14 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
     if production_enabled():
         buyer = {"subject": "synthetic-automation-allocator", "scope": scope}
         checkpoint = call(INVENTORY, receiving_path + "/checkpoint", **receiver)
-        verify_production(plan, scope, timber, buyer, stock(scope))
+        production = verify_production(plan, scope, timber, buyer, stock(scope))
         assert call(INVENTORY, receiving_path, **receiver, expected=409) == {"code": "plan_ineligible"}
         assert call(INVENTORY, receiving_path, **receiver, body=second) == second_receipt
         after = call(INVENTORY, receiving_path + "/checkpoint", **receiver)
         assert after.pop("observed_at") and checkpoint.pop("observed_at") and after == checkpoint
         assert status() == complete
+        if dispatch_enabled():
+            verify_dispatch(plan, production, scope, timber, legacy, buyer)
 
 
 def review_shortage_terms(automation, scope, timber, proposal_path, proposal, legacy, reader):
@@ -969,6 +1109,9 @@ def main():
     legacy = {"subject": "synthetic-writer", "scope": (TENANT, ORGANIZATION)}
     if production_enabled():
         automation_compose("up", "--no-build", "-d", "--no-deps", "manufacturing")
+    if dispatch_enabled():
+        assert production_enabled(), "The Automation dispatch proof requires production"
+        automation_compose("up", "--no-build", "-d", "--no-deps", "sales")
     for origin in (MASTER_DATA, MANUFACTURING, SALES):
         wait_until_ready(origin)
 
@@ -999,6 +1142,8 @@ def main():
     assert customer["code"] == "NM2-AUT-CUSTOMER-002"
     draft = {"id": str(uuid4()), "customer_id": customer_id,
              "sku": SKU, "product_revision": REVISION, "pieces": "3"}
+    if dispatch_enabled():
+        draft["shipment_terms"] = "ship-complete"
     detail = f"{ORDERS}/{draft['id']}"
     call(SALES, ORDERS, **seller, body=draft, expected=422)
     call(SALES, detail, **seller, expected=404)
@@ -1039,7 +1184,9 @@ def main():
     if production_enabled():
         assert call(SALES, v1_detail, **legacy) == v1_order
         assert call(SALES, detail, **seller)["status"] == "confirmed"
-        print("Automation consumed 6 held EA and reserved 3 produced EA for the original Sales line; no dispatch")
+        print("Automation consumed 6 held EA and reserved 3 produced EA for the original Sales line")
+    if dispatch_enabled():
+        print("Automation posted one 3 EA dispatch, cleared the finished hold, and reconciled Sales after replay")
 
 
 if __name__ == "__main__":

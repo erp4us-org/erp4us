@@ -445,26 +445,45 @@ jobs:
           build-args: ERP4US_EXECUTION_PROOF_BUILD=1
           load: true
           cache-from: type=gha,scope=manufacturing-${{ env.CACHE_NAMESPACE }}
-      - name: Verify NovaMotion v2 catalogs, Automation receiving and production, and disposable reset
+      - name: Build the isolated Sales dispatch proof image for Automation
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: services/sales/Dockerfile
+          tags: erp4us-ci-sales-automation-proof:latest
+          build-args: ERP4US_EXECUTION_PROOF_BUILD=1
+          load: true
+          cache-from: type=gha,scope=sales-${{ env.CACHE_NAMESPACE }}
+      - name: Verify NovaMotion v2 catalogs, Automation receiving through dispatch, and disposable reset
         env:
-          COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.novamotion-v2.yaml:tests/integration/compose.automation-receipts.yaml:tests/integration/compose.automation-production.yaml
+          COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.novamotion-v2.yaml:tests/integration/compose.automation-receipts.yaml:tests/integration/compose.automation-production.yaml:tests/integration/compose.automation-dispatch.yaml
           AUTOMATION_COMPLETER_ACTOR: 39362668-373d-55d5-bbfb-6a0bdbeca3ec
+          AUTOMATION_DISPATCHER_ACTOR: 56c901a9-3b47-5878-a089-a2b83d659f99
         run: |
           export AUTOMATION_RECEIPT_NATS_CONFIG="$RUNNER_TEMP/automation-receipt-nats.conf"
-          python3 tests/integration/automation_receipt_broker.py "$AUTOMATION_RECEIPT_NATS_CONFIG" --production
+          python3 tests/integration/automation_receipt_broker.py "$AUTOMATION_RECEIPT_NATS_CONFIG" --production --dispatch
           AUTOMATION_RECEIPT_PUBLISH_PASSWORD=$(openssl rand -hex 32)
           AUTOMATION_RECEIPT_PULL_PASSWORD=$(openssl rand -hex 32)
           AUTOMATION_COMPLETION_PASSWORD=$(openssl rand -hex 32)
           AUTOMATION_PRODUCTION_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_DISPATCH_PUBLISH_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_DISPATCH_PULL_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_DISPATCH_RESULT_PUBLISH_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_DISPATCH_RESULT_PULL_PASSWORD=$(openssl rand -hex 32)
           export AUTOMATION_RECEIPT_PUBLISH_PASSWORD AUTOMATION_RECEIPT_PULL_PASSWORD
           export AUTOMATION_COMPLETION_PASSWORD AUTOMATION_PRODUCTION_PASSWORD
           printf '::add-mask::%s\n' "$AUTOMATION_RECEIPT_PUBLISH_PASSWORD" "$AUTOMATION_RECEIPT_PULL_PASSWORD"
           printf '::add-mask::%s\n' "$AUTOMATION_COMPLETION_PASSWORD" "$AUTOMATION_PRODUCTION_PASSWORD"
-          export COMPOSE_PROFILES=automation-receipts,automation-production
+          export AUTOMATION_DISPATCH_PUBLISH_PASSWORD AUTOMATION_DISPATCH_PULL_PASSWORD
+          export AUTOMATION_DISPATCH_RESULT_PUBLISH_PASSWORD AUTOMATION_DISPATCH_RESULT_PULL_PASSWORD
+          printf '::add-mask::%s\n' "$AUTOMATION_DISPATCH_PUBLISH_PASSWORD" "$AUTOMATION_DISPATCH_PULL_PASSWORD"
+          printf '::add-mask::%s\n' "$AUTOMATION_DISPATCH_RESULT_PUBLISH_PASSWORD" "$AUTOMATION_DISPATCH_RESULT_PULL_PASSWORD"
+          export COMPOSE_PROFILES=automation-receipts,automation-production,automation-dispatch
           cleanup() {
             if [ "$?" -ne 0 ]; then
               docker compose logs --no-color --tail=80 inventory inventory-receipt-relay procurement procurement-receipt-worker \
-                manufacturing manufacturing-completion-relay inventory-production-worker || true
+                manufacturing manufacturing-completion-relay inventory-production-worker \
+                sales sales-dispatch-relay sales-dispatch-result-worker inventory-dispatch-worker inventory-dispatch-result-relay || true
             fi
             docker compose down --volumes
           }
@@ -486,6 +505,7 @@ jobs:
           test "$quotes" = "$quote_replay"
           python3 tests/integration/novamotion_sales_admission.py
           docker compose down --volumes
+          test -z "$(docker volume ls --quiet --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:?}")"
           docker compose up --no-build -d master-data procurement
           python3 tests/integration/novamotion_companies.py --empty
           python3 tests/integration/novamotion_supplier_quotes.py --empty

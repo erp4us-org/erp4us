@@ -1,4 +1,7 @@
-use crate::{domain::{CreateDraft, Draft}, required};
+use crate::{
+    domain::{CreateDraft, Draft},
+    required,
+};
 use erp4us_identity::Scope;
 use erp4us_messaging::{ConnectOptions, Connection, JetStream};
 use std::{env, io, time::Duration};
@@ -21,7 +24,9 @@ impl Execution {
         match env::var("ERP4US_AUTOMATION_DISPATCH_PROOF").as_deref() {
             Err(env::VarError::NotPresent) | Ok("0") => Ok(legacy.then_some(Self::Legacy)),
             Ok("1") if !legacy => Ok(Some(Self::Automation)),
-            _ => Err(io::Error::other("Sales Automation dispatch requires an exclusive proof profile")),
+            _ => Err(io::Error::other(
+                "Sales Automation dispatch requires an exclusive proof profile",
+            )),
         }
     }
 
@@ -33,9 +38,11 @@ impl Execution {
     }
 
     pub(crate) fn for_order(tenant: &str, organization: &str) -> Option<Self> {
-        [Self::Legacy, Self::Automation].into_iter().find(|profile| {
-            tenant == TENANT.to_string() && organization == profile.organization().to_string()
-        })
+        [Self::Legacy, Self::Automation]
+            .into_iter()
+            .find(|profile| {
+                tenant == TENANT.to_string() && organization == profile.organization().to_string()
+            })
     }
 
     pub(crate) fn accepts(self, input: &CreateDraft) -> bool {

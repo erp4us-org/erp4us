@@ -43,7 +43,6 @@ impl CreateDraft {
         }
         pieces(&self.pieces)
     }
-
 }
 
 pub(crate) fn valid_sku(value: &str) -> bool {
@@ -249,7 +248,11 @@ impl Draft {
     }
 
     #[cfg(feature = "preview-execution-proof")]
-    pub(crate) fn matches_dispatch_snapshot(&self, input: &CreateDraft, customer_code: &str) -> bool {
+    pub(crate) fn matches_dispatch_snapshot(
+        &self,
+        input: &CreateDraft,
+        customer_code: &str,
+    ) -> bool {
         self.id == input.id
             && self.customer.id == input.customer_id
             && self.customer.code == customer_code
