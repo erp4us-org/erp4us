@@ -13,8 +13,10 @@ The [CI workflow](../../.github/workflows/ci.yml) builds each Linux amd64 image
 once, with BuildKit provenance and an SPDX SBOM. The matrix loads the selected
 manifest, verifies its revision and service configuration, and scans that
 runtime with the existing Trivy policy (no fixable HIGH or CRITICAL findings).
-Compose and Compose OIDC use the existing same-run Docker transfers. The
-candidate job reuses the original OCI bytes after `quality-gate` succeeds.
+The Compose lanes use separate Docker transfers from that exact attempt.
+The candidate job verifies the current attempt's `quality-gate` output and
+reuses the original OCI bytes. The three opt-in Automation matrix entries
+produce test-only Docker transfers and never stage backend candidate inputs.
 
 The producer runs only on pushes to `main` and dispatches on `main` of
 `erp4us-org/erp4us`. PRs, merge groups, schedules and other refs keep their
@@ -24,8 +26,9 @@ publication, OIDC signing or release permissions.
 
 | Artifact | Retention | Purpose |
 |---|---:|---|
-| `compose-image-<role>-<sha>` | 2 days | Same-run Compose transfer |
-| `image-evidence-<role>-linux-<arch>` | 7 days | Standalone unsigned BuildKit evidence |
+| `compose-image-<role>-<sha>-<attempt>` | 2 days | Same-attempt runtime transfer |
+| `compose-proof-<variant>-<sha>-<attempt>` | 2 days | Same-attempt Automation proof transfer |
+| `image-evidence-<role>-linux-<arch>[-<attempt>]` | 7 days | Standalone unsigned BuildKit evidence; attempt suffix for the Compose matrix |
 | `backend-runtime-input-<attempt>-<role>` | 2 days | Main-only staging; can exist even if later gates fail |
 | `backend-runtime-linux-amd64-<sha>-<attempt>` | 7 days | Complete bundle after the gate |
 
@@ -57,11 +60,16 @@ jq -e --arg repo "$repo" --arg attempt "$attempt" --arg run_id "$run_id" '
   and (.event == "push" or .event == "workflow_dispatch")
   and .status == "completed" and .conclusion == "success"
 ' <<< "$run" >/dev/null
-gh api --paginate "$api/jobs" | jq -es '
-  [.[].jobs[] | select(.conclusion == "success") | .name] as $passed
-  | ["quality-gate", "backend-runtime-candidate"] - $passed == []
-' >/dev/null
 sha=$(jq -er .head_sha <<< "$run")
+gh api --paginate "$api/jobs" | jq -es --arg sha "$sha" --arg run "$run_id" --arg attempt "$attempt" '
+  [.[].jobs[]] as $jobs
+  | all("compose", "quality-gate", "backend-runtime-candidate";
+      . as $name | [$jobs[] | select(.name == $name)] as $matches
+      | ($matches | length) == 1
+      and ($matches[0] | .status == "completed" and .conclusion == "success"
+        and .head_sha == $sha and (.run_id | tostring) == $run
+        and (.run_attempt | tostring) == $attempt))
+' >/dev/null
 test "$(git rev-parse HEAD)" = "$sha"
 bundle=$(mktemp -d)
 gh run download "$run_id" --repo "$repo" --dir "$bundle" \
