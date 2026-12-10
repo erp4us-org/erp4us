@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Router {
     Router::new()
+        .merge(crate::classification::routes(auth.clone()))
         .route(
             "/v1/articles/{id}/unit-roles",
             get(article_unit_roles::find)
@@ -190,7 +191,7 @@ pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Rou
         .with_state(store)
 }
 
-async fn authorize(
+pub(crate) async fn authorize(
     State((auth, permission)): State<(Auth, &'static str)>,
     mut request: Request,
     next: Next,

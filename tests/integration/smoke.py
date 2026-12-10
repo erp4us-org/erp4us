@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from pathlib import Path
 from uuid import UUID, uuid4
+from article_classification import exercise as exercise_classification, verify_persisted as verify_classification
 from identity_fixture import (ACTOR, EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION,
                               OTHER_TENANT, TENANT, token)
 
@@ -156,7 +157,7 @@ def verify_units():
     print("Master Data unit registration and scope checks passed")
 
 
-def verify_restore(compose, path, article, payload):
+def verify_restore(compose, path, article, payload, classification):
     target = [*compose, "-p", f"erp4us-restore-{uuid4().hex}"]
     port = os.getenv("ERP4US_RESTORE_PORT", "8081")
     config = json.loads(subprocess.check_output([*compose, "config", "--format", "json"], text=True))
@@ -208,6 +209,7 @@ def verify_restore(compose, path, article, payload):
             assert mongo_eval(target, count_articles, process_env=target_env) == snapshot_count
             assert mongo_eval(compose, count_articles) == snapshot_count
             assert request(path)[2] == article
+            verify_classification(request, classification, origin=origin)
             recovery_seconds = time.monotonic() - recovery_started
             print(f"Master Data recovery passed: invalid archive rejected; {snapshot_count} articles "
                   f"in source and target; backup {backup_seconds:.1f}s, rehearsal {recovery_seconds:.1f}s")
@@ -574,19 +576,21 @@ def main():
     assert status == problem["status"] == 409
     assert headers.get_content_type() == "application/problem+json"
     name_path, name_result = verify_name_lookup(reader, writer, separate_writer)
+    classification = exercise_classification(request)
     if "--restart" in sys.argv:
         subprocess.run([*compose, "restart", "master-data"], check=True)
         wait_until_ready()
         assert request(path, bearer=token())[2] == body
         assert request(sku_path, bearer=token(subject="synthetic-reader"))[2] == body
         assert request(name_path, bearer=token(subject="synthetic-reader"))[2] == name_result
+        verify_classification(request, classification)
     if "--outbox" in sys.argv:
         verify_lookup_failure(compose, reader)
         verify_outbox(compose, body, traceparent)
     if "--units" in sys.argv:
         verify_units()
     if "--restore" in sys.argv:
-        verify_restore(compose, path, body, payload)
+        verify_restore(compose, path, body, payload, classification)
     verify_rename(path, body, writer, reader)
     verify_supplier_catalog(compose, body, writer, reader, foreign_article_ids)
     print("Master Data HTTP smoke passed" + (" (including restart)" if "--restart" in sys.argv else ""))

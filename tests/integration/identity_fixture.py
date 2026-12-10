@@ -31,6 +31,9 @@ PACK_READ = "master-data.article-pack-rule.read"
 PACK_WRITE = "master-data.article-pack-rule.write"
 UNIT_ROLES_READ = "master-data.article-unit-roles.read"
 UNIT_ROLES_WRITE = "master-data.article-unit-roles.write"
+CLASSIFICATION_READ = "master-data.classification.read"
+CLASSIFICATION_DEFINE = "master-data.classification.define"
+CLASSIFICATION_ASSIGN = "master-data.classification.assign"
 QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
                      PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
@@ -111,6 +114,33 @@ def initialize():
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
+        "synthetic-classification-reader": {
+            "actor_id": "ad4009d3-a482-4849-b1fb-818678297f72",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [CLASSIFICATION_READ]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
+        "synthetic-classification-steward": {
+            "actor_id": "1e55aa6b-db32-4fb9-896e-a6fad9055221",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [CLASSIFICATION_DEFINE, "master-data.unit.register"]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
+        "synthetic-classification-assigner": {
+            "actor_id": "bd7224af-7e55-4870-96ae-5d07739330dd",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [CLASSIFICATION_ASSIGN]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
         "synthetic-saved-quote-reader": {
             "actor_id": "8696017a-75ff-4cd7-8fa9-ae80140099d4",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
