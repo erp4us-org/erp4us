@@ -24,34 +24,37 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
-    pub(super) fn select_preview_warehouse(
+    pub(super) fn reservation_filter(
         &self,
         scope: Scope,
-        selector: &mut Document,
-        warehouse_field: &str,
-    ) -> Result<(), StatusCode> {
-        if let Some(warehouse) = self.automation_warehouse() {
-            if scope.tenant != warehouse.tenant || scope.organization != warehouse.organization {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            if warehouse_field == "stock" {
-                selector.insert(
-                    "stock",
-                    warehouse.stock_key(
-                        preview::AUTOMATION_PRODUCT,
-                        Some(preview::AUTOMATION_REVISION),
-                    ),
-                );
-            } else {
-                selector.insert(warehouse_field, warehouse.id.to_string());
-            }
+        line: &Document,
+    ) -> Result<Document, StatusCode> {
+        let mut filter = doc! {"_id": line, "sourceEventId": {"$exists": true}};
+        if let Some(warehouse) = self.automation_warehouse_for(scope)? {
+            filter.insert(
+                "stock",
+                warehouse.stock_key(
+                    preview::AUTOMATION_PRODUCT,
+                    Some(preview::AUTOMATION_REVISION),
+                ),
+            );
         }
-        Ok(())
+        Ok(filter)
     }
 
-    pub(super) fn automation_warehouse(&self) -> Option<preview::Warehouse> {
-        self.stock_warehouse
-            .filter(|warehouse| *warehouse == preview::AUTOMATION_WAREHOUSE)
+    pub(super) fn automation_warehouse_for(
+        &self,
+        scope: Scope,
+    ) -> Result<Option<preview::Warehouse>, StatusCode> {
+        let warehouse = self
+            .stock_warehouse
+            .filter(|warehouse| *warehouse == preview::AUTOMATION_WAREHOUSE);
+        if warehouse.is_some_and(|warehouse| {
+            scope.tenant != warehouse.tenant || scope.organization != warehouse.organization
+        }) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(warehouse)
     }
 }
 
@@ -121,8 +124,7 @@ async fn lookup(
         order,
         line,
     );
-    let mut selector = doc! {"_id": key, "sourceEventId": {"$exists": true}};
-    state.select_preview_warehouse(scope, &mut selector, "stock")?;
+    let selector = state.reservation_filter(scope, &key)?;
     let row = preview::reservations(&state.db)
         .find_one(selector)
         .await

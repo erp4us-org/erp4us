@@ -245,4 +245,24 @@ mod tests {
         envelope.payload.pieces = "1.0".into();
         assert!(envelope.validate().is_err());
     }
+
+    #[test]
+    fn automation_confirmation_requires_sales_scope_and_pinned_catalog_stock() {
+        let warehouse = preview::AUTOMATION_WAREHOUSE;
+        let mut envelope: Envelope<ConfirmedOrder> = serde_json::from_str(include_str!(
+            "../../../contracts/examples/nats/sales-order-confirmed-v1.json"
+        ))
+        .unwrap();
+        envelope.tenant_id = Some(warehouse.tenant);
+        assert!(!permitted(warehouse, &envelope));
+        envelope.organization_id = Some(warehouse.organization);
+        assert!(!permitted(warehouse, &envelope));
+        envelope.payload.sku = preview::AUTOMATION_PRODUCT.into();
+        assert!(permitted(warehouse, &envelope));
+        envelope.tenant_id = Some(Uuid::from_u128(42));
+        assert!(!permitted(warehouse, &envelope));
+        envelope.tenant_id = Some(warehouse.tenant);
+        envelope.payload.product_revision = "B".into();
+        assert!(!permitted(warehouse, &envelope));
+    }
 }

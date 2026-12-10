@@ -419,7 +419,7 @@ jobs:
           replay=$(python3 tests/integration/novamotion_scenario.py)
           test "$first" = "$replay"
           printf '%s\n' "$first"
-      - name: Verify NovaMotion v2 catalogs, supplier drafts, Sales admission and disposable reset
+      - name: Verify NovaMotion v2 catalogs, supplier drafts, Sales and Inventory execution, and disposable reset
         env:
           COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.novamotion-v2.yaml
         run: |
