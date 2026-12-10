@@ -7,50 +7,71 @@ and reviewed, the optional Registry image. It uses the repository-owned
 remains a historical backend/UI proof. Workspace UI, Platform intake, official
 releases, release tags and deployment have separate owners and gates.
 
-## Candidate for the demonstrator (#318)
+## Alpha.3 Demo-capable candidate (#471)
 
-[Canonical backend CI, run 47836778240, attempt 1](https://github.com/erp4us-org/erp4us/actions/runs/47836778240/attempts/1)
-passed at `ca5dd67427c47979666f21918966fcad0c78661d`. The
-[promotion pin](review.json) selects the
-[seven-role runtime ZIP](https://github.com/erp4us-org/erp4us/actions/runs/47836778240/artifacts/16068847094)
-and the [optional Registry ZIP](https://github.com/erp4us-org/erp4us/actions/runs/47836778240/artifacts/16066669325)
-from that same attempt. Registry expires first, on **2026-12-14 at 14:05:27 UTC**.
+[Canonical backend CI, run 48636991501, attempt 1](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/attempts/1)
+passed on a `main` push at `4112be9042d7c22f4c669965d150d5b07f636cfd`, including
+the merged [scoped Demo owner proof](../alpha3-scoped-demo.md). Both
+[Cargo.toml](https://github.com/erp4us-org/erp4us/blob/4112be9042d7c22f4c669965d150d5b07f636cfd/Cargo.toml)
+and [Cargo.lock](https://github.com/erp4us-org/erp4us/blob/4112be9042d7c22f4c669965d150d5b07f636cfd/Cargo.lock)
+pin identity and messaging to SDK `b726c8774d8e596ab289e45ea41fd1f0a001bdbb`.
+The [promotion pin](review.json) records the digests of the original ZIPs:
+
+| Input | Actions artifact | Expires (UTC) |
+|---|---|---|
+| Seven backend roles | [16453683729](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/artifacts/16453683729) | 2026-12-17 20:39:47 |
+| Optional Registry | [16452650748](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/artifacts/16452650748) | 2026-12-17 20:15:47 |
+
+Both dispatches, including final registry readback, must finish before the
+Registry ZIP expires. The [seven-role producer](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/job/149495428364)
+reused only the OCI inputs from this attempt after its
+[quality gate](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/job/149495354719).
 
 Local preflight verified the original ZIPs, archived image and evidence
-hashes, and re-scanned all eight exact manifests with the existing Trivy gate.
+hashes, and the OCI blobs referenced by all eight manifests.
+On 2026-12-10 at 20:42 UTC all eight passed the existing Trivy 0.76.2
+re-scan gate (no fixable HIGH or CRITICAL findings).
 The SHA-256 of its `handoff.json` is
-`sha256:1487ac1c9e17e9b2b3fd63c1efc86933888904fc15abb1d53599ea02db25bfe8`.
+`sha256:e831abb8400f003d3fa95cb9d34c6099c0aef3bf8eadc416c9038d36e2c71f21`.
 Compare this with the hosted read-only dispatch before approving publication.
 These are expected Linux amd64 manifest digests for
-`ghcr.io/erp4us-org/erp4us-runtime-<role>`; a new publication receipt must
-confirm registry readback before they can be used as product pins.
+`ghcr.io/erp4us-org/erp4us-runtime-<role>`, with candidate tag
+`dev-4112be9042d7c22f4c669965d150d5b07f636cfd-run-48636991501-1`.
+The hosted qualification and publication receipt are pending; only a
+successful registry readback establishes the published references.
 
 | Role | Expected manifest digest |
 |---|---|
-| `article-delivery` | `sha256:7cdb74e0c2db2d9ea886862d93d49d55b12f8ee9c5ae5ce389e6f9b19377e8c2` |
-| `diagnostics` | `sha256:4f4b3f0e2a52b1893e653c2e3c0246fca89bd471d7fd5e9912762d5f48e923d7` |
-| `inventory` | `sha256:0741b0391466794268a6419834f50904e28e0b5b056fd1b01b106cdf5e2adc3f` |
-| `manufacturing` | `sha256:8489b68a995b90b45726372bc696f37ea826f110276cd49e34d16bda6f75029b` |
-| `master-data` | `sha256:d533165c40f88f1f3e23825c2f2ee4a535c73e0457174105c83d5f0b8e489fb0` |
-| `procurement` | `sha256:3e6ad81c959731538f984b34dcf792676304a53c48a544702788bb1fb7bd023f` |
-| `sales` | `sha256:c5063a1ad6fff96992f863359d4ab215e05be3e4b00255039fac63cb75007207` |
-| `registry` (optional) | `sha256:de3d22f4d7a9dc7d6e40b1c39c5f512d3399cad31f66410a768ab06cfe007094` |
+| `article-delivery` | `sha256:fadeccb1d39567c886177434bc2e2d6c62d51b65d71507c1227752070edfa4b9` |
+| `diagnostics` | `sha256:94ca4e5ae48ad031060b3f4385374f2c85fa44e368776e38f0b726b7e4e6b457` |
+| `inventory` | `sha256:5a991a6b3ee25e7807c13b8e9a5109a7c128be3a755ec79844634b65addb4120` |
+| `manufacturing` | `sha256:099950a2b5745c4fecc0cd27781638957d4c1fc8aeabfa777f86edc4457a2693` |
+| `master-data` | `sha256:30efd13bdde23ca11a1d9d861a845071d592cabf20aecdae764ef992cf830b10` |
+| `procurement` | `sha256:08f553b7b9b8b2e86721bdd6dcb104c6d0c14b100a2f2495d1c998c23007e8ba` |
+| `sales` | `sha256:93b9c071a997a9f2552265ae7e3bcdd777b72367c9aeae3aa871ef4e535a2c4f` |
+| `registry` (optional) | `sha256:8911e6d3ac1e1076d1c3c4001659b487892dc5f2685712c9c8a0a6199c70c6d6` |
 
 | Scope | Evidence at the candidate revision |
 |---|---|
-| NovaMotion [#311](https://github.com/erp4us-org/erp4us/pull/311) | [Compose seeds and replays v1](https://github.com/erp4us-org/erp4us/actions/runs/47836778240/job/146692301109#step:31:1) with the same-run backend images. This covers the synthetic order and purchasing scenario, not the full [#152](https://github.com/erp4us-org/erp4us/issues/152) acceptance. |
-| Preview identity | [Compose OIDC](https://github.com/erp4us-org/erp4us/actions/runs/47836778240/job/146692301086) verified provenance, pulled the [pinned Keycloak digest](../../../infrastructure/preview-identity-image.json) and passed real browser sign-in, receiving and the exact-image scan. The [anonymous pull evidence](https://github.com/erp4us-org/erp4us/issues/303#issuecomment-7476118317) applies to that identical digest from its own producer. |
-| Optional Registry [#315](https://github.com/erp4us-org/erp4us/pull/315) | [Exact image scan and isolated startup smoke](https://github.com/erp4us-org/erp4us/actions/runs/47836778240/job/146689779766); [trusted HTTPS integration against a synthetic provider](https://github.com/erp4us-org/erp4us/actions/runs/47836778240/job/146689699874#step:9:1). No upstream model call was qualified. |
-| Diagnostics [#317](https://github.com/erp4us-org/erp4us/pull/317) | [Diagnostics image build and scan](https://github.com/erp4us-org/erp4us/actions/runs/47836778240/job/146689780008) and [owner tests](https://github.com/erp4us-org/erp4us/actions/runs/47836778240/job/146689699874) cover the included fail-closed restart boundary. A real host restart still requires the separate Platform adapter. |
+| NovaMotion and scoped Demo [#470](https://github.com/erp4us-org/erp4us/pull/470) | [Compose v1 seed/replay](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/job/149477905714#step:32:1) and the [isolated v2 catalog, Automation and Demo owner proof](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/job/149477905714#step:36:1). The latter uses synthetic signed identities and execution-proof builds for Inventory, Manufacturing and Sales; it exercises scoped reads, Sales draft replay, role/tenant/organization and mutation denials, and Diagnostics runtime unavailability without an observation artifact. |
+| Preview identity | [Compose OIDC](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/job/149477905941) verified provenance of the [pinned Keycloak digest](../../../infrastructure/preview-identity-image.json), ordinary Preview browser sign-in, receiving, supplier quote authorization and the exact identity image scan. Installed Demo login remains open. |
+| Optional Registry | [Exact image scan and isolated startup smoke](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/job/149476027958) and [Rust owner checks](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/job/149475938684) cover the synthetic Workspace exercise, including signed Demo health projections and lifecycle denials. Live upstream model calls are outside this evidence. |
 
-[UI #89](https://github.com/erp4us-org/erp4us-ui/issues/89) owns verifying and
-updating the Workspace compatibility pin to this backend revision. Keep the
-previous reviewed combination until both producer receipts and the compatible
-UI pin are available. [Platform #81](https://github.com/erp4us-org/erp4us-platform/issues/81)
-owns the joint clean-host pull-only proof, including independent store image
-qualification. Optional Registry remains separate from the AI-off profile.
+[UI #202](https://github.com/erp4us-org/erp4us-ui/issues/202#issuecomment-7599076172)
+tracks the post-integration compatibility pin to this backend source and the
+separate Workspace candidate. [Platform #167](https://github.com/erp4us-org/erp4us-platform/issues/167)
+tracks the matching immutable Backend/UI pair and pull-only clean install
+with real Demo OIDC, scoped denials and retained stop/start. The Backend
+owner proof and Platform edge fixture are development evidence. Standard
+candidate images do not automatically enable disposable execution proof
+features. Optional Registry remains separate from the AI-off profile.
 
-## Previous publication for #301
+## Earlier backend candidates
+
+The [historical #318 review and preflight](https://github.com/erp4us-org/erp4us/blob/e5db9896d94def41d5c8766c253115cfc76c732a/docs/development/promotion-301/README.md#candidate-for-the-demonstrator-318)
+predate the scoped Demo owner proof and are not eligible for #471.
+
+### Previous publication for #301
 
 [Backend CI run 47748891517, attempt 1](https://github.com/erp4us-org/erp4us/actions/runs/47748891517/attempts/1)
 passed at `21b1b57d5a4d6fa2bff66930161309b688ffc884`. This matches the backend
@@ -80,16 +101,33 @@ Those published references qualify the earlier backend source only.
    promotion workflow on the PR. Require the existing CI and DCO gates before
    merging. The publisher runs by manual dispatch on canonical `main` only.
    The maintainer/orchestrator handles both dispatches after merge.
-2. Dispatch `promote-backend-runtime.yml` on `main` with `publish=false`
-   (default). The read-only job verifies artifact metadata, ZIP bytes,
+2. Before dispatch, confirm canonical `main` contains the reviewed pin and
+   both ZIPs are still within the expiry window above. Run the read-only
+   dispatch on that revision:
+
+   ```sh
+   gh workflow run promote-backend-runtime.yml --repo erp4us-org/erp4us \
+     --ref main -f publish=false
+   ```
+
+   The read-only job verifies artifact metadata, ZIP bytes,
    all archive blobs needed by the selected manifests and producer evidence.
    It scans the single-manifest OCI layouts using the existing Trivy gate
    (no fixable HIGH/CRITICAL findings). Review the handoff and reports in
    `backend-promotion-qualification-<attempt>` and the SHA-256 in the summary.
    The rehearsal does not access the destination packages.
-3. Dispatch again on the reviewed `main` workflow revision with `publish=true`
-   and `approved_handoff=sha256:<reviewed handoff SHA-256>`. The workflow
-   requires a matching handoff and re-runs qualification on the new attempt.
+3. After comparing the hosted handoff with the expected SHA-256 above and
+   explicitly approving the read-only qualification, verify that `main`
+   still contains the workflow and pin reviewed in the read-only dispatch.
+   Then dispatch publication for this candidate:
+
+   ```sh
+   gh workflow run promote-backend-runtime.yml --repo erp4us-org/erp4us \
+     --ref main -f publish=true \
+     -f approved_handoff=sha256:e831abb8400f003d3fa95cb9d34c6099c0aef3bf8eadc416c9038d36e2c71f21
+   ```
+
+   The workflow requires a matching handoff and re-runs qualification.
    The publisher independently fetches current producer metadata and verifies
    the original ZIPs again, then compares the handoff and scan evidence
    against that attempt. On rerun, use **Re-run all jobs**. A lost, expired,
@@ -109,10 +147,10 @@ Those published references qualify the earlier backend source only.
    Keep it with the qualification artifact (fresh Trivy reports and original
    unsigned BuildKit provenance, SBOM, producer scan and receipts). Preserve
    the Actions evidence outside its retention window using the approved
-   evidence store. Send the resulting references and evidence to
-   [Platform #68](https://github.com/erp4us-org/erp4us-platform/issues/68) /
-   [#81](https://github.com/erp4us-org/erp4us-platform/issues/81) for pull-only
-   validation, alongside the separate [UI #81](https://github.com/erp4us-org/erp4us-ui/issues/81)
+   evidence store. Record the successful promotion run and attempt, receipt
+   artifact ID and original ZIP digest in [#471](https://github.com/erp4us-org/erp4us/issues/471).
+   Coordinate pull-only intake through [Platform #167](https://github.com/erp4us-org/erp4us-platform/issues/167)
+   alongside the separate [UI #81](https://github.com/erp4us-org/erp4us-ui/issues/81)
    publication. Registry remains a separately verified, optional role; image
    publication does not integrate or enable its pilot.
 
