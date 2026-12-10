@@ -223,10 +223,36 @@ read keeps its existing response shape.
 
 For `NM2-AUT-00001`, the scoped catalog maps `NM2-AUT-SF-00001` for
 `NM2-AUT-SUPPLIER` to the required Article. Procurement's seeded
-`NM2-AUT-Q-00001` is a non-binding draft for 12 EA. Obtain supplier-confirmed
-terms for 4 EA and a policy covering the Automation organization before
-seeking approval. The existing preview policy covers the legacy organization.
-The handoff creates no commercial terms or approvals.
+`NM2-AUT-Q-00001` is a separate non-binding draft for 12 EA. In the rehearsal,
+the Automation buyer opens the actual proposal and explicitly supplies the
+synthetic quote `SYNTHETIC-AUTOMATION-SHORTAGE-4EA` at EUR 237.25 per EA,
+EUR 949.00 for 4 EA. The buyer reviews and saves the configured-unit quote,
+saves the matching non-binding terms, then selects the saved quote on the
+actual buy row. The second terms revision freezes the quote reference,
+supplier, configured units and price evidence. The proposal keeps its original
+order, line and plan. These are test buyer inputs; a real quote would require
+confirmation from the supplier for the actual quantity.
+
+The rehearsal checks that wrong quantities, suppliers, scopes and stale
+evidence cannot create a selection, and that retries after restart return the
+original quote and terms revisions. The legacy budget policy is still mounted:
+approval read and a stage decision with a scoped grant both return `503`
+because that policy does not cover Automation. Price compatibility is not
+approval. No decision or purchase order is created.
+
+Before trying approval in the next disposable slice, obtain an explicitly
+reviewed EUR policy using the existing
+[v1 budget policy schema](../../contracts/schemas/procurement-budget-policy-v1.json).
+It must name tenant `ddcae139-c1e8-47d2-8b48-349cb6f30ce5` and Automation
+organization `feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1`, have its own policy ID
+and revision, and specify the approved ordered stages, amount thresholds
+and distinct-approver rule. No stages or thresholds are inferred from the
+legacy policy or the fixture price. Mount the reviewed policy through
+`ERP4US_PROCUREMENT_BUDGET_POLICY_FILE` and `compose.procurement-approvals.yaml`
+for the isolated Automation phase; the current loader takes one scoped file.
+Use scoped approvers with `procurement.proposal.read` and the corresponding
+`procurement.approval.<stage_key>` grants, distinct from the terms editor,
+and target the saved terms and reviewed policy revisions.
 
 To disable the proof, stop its relay and worker. Retain the committed proposals
 for authorized readback, or remove the disposable stack and its volumes.

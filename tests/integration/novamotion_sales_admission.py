@@ -12,7 +12,7 @@ from delivery import eventually
 from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, company_buyer, company_catalog, token
 from novamotion_companies import fixture_id
 from novamotion_scenario import fixture_id as v1_fixture_id
-from novamotion_supplier_quotes import mapping_path, sample
+from novamotion_supplier_quotes import DRAFTS, mapping_path, sample
 from procurement_handoff import PROCUREMENT, STREAM as PLAN_STREAM, SUBJECT as PLAN_SUBJECT, acked as plan_acked, publish_fixture
 from sales_confirmation import STREAM, SUBJECT, js_query
 from sales_inventory import COMPOSE, INVENTORY, WAREHOUSE, broker_request, manage
@@ -114,12 +114,14 @@ def replay_confirmation(order, scope):
         manage("start", "sales-relay")
 
 
-def check_supplier_prerequisite(automation, scope):
-    buyer = {"bearer": token(subject=company_buyer(automation)), "scope": scope}
+def review_shortage_terms(automation, scope, timber, proposal_path, proposal, legacy, reader):
+    buyer_subject = company_buyer(automation)
+    buyer = {"bearer": token(subject=buyer_subject), "scope": scope}
+    assert call(PROCUREMENT, proposal_path, **buyer) == proposal
     path, binding, terms = sample(automation, 1)
     assert call(MASTER_DATA, mapping_path(binding), **buyer) == {"articleId": terms["article_id"]}
-    article = call(MASTER_DATA, f"/v1/articles/{terms['article_id']}",
-                   bearer=token(subject="synthetic-automation-planner"), scope=scope)
+    article_path = f"/v1/articles/{terms['article_id']}"
+    article = call(MASTER_DATA, article_path, **buyer)
     assert (article["tenant_id"], article["organization_id"]) == scope
     assert article["sku"] == COMPONENT
     supplier = call(MASTER_DATA, f"/v1/partners/{terms['supplier_id']}", **buyer)
@@ -132,8 +134,106 @@ def check_supplier_prerequisite(automation, scope):
         article["id"], supplier["id"], "NM2-AUT-Q-00001",
     )
     assert quote["calculation"]["stock_quantity"] == {"value": "12", "unit": "EA"}
-    print(f"Scoped candidate {supplier['code']} / NM2-AUT-Q-00001 is a draft for 12 EA; "
-          "obtain confirmed terms for 4 EA and a policy covering Automation before seeking approval")
+    # Explicit test buyer input for this shortage; no supplier communication
+    # and no commercial values copied or prorated from the 12 EA draft.
+    fixture_terms = {
+        "article_id": article["id"], "supplier_id": supplier["id"],
+        "quote_reference": "SYNTHETIC-AUTOMATION-SHORTAGE-4EA",
+        "quantity": {"value": "4", "unit": "EA"},
+        "unit_price": {"amount": "237.25", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+    }
+
+    def save_quote(quote_terms):
+        target = f"{DRAFTS}/{uuid4()}/configured-units"
+        review = call(PROCUREMENT, target + "/preview", **buyer, body=quote_terms)
+        call(PROCUREMENT, target, **buyer, expected=404)
+        command = {"terms": quote_terms, "review_token": review["review_token"]}
+        saved = call(PROCUREMENT, target, **buyer, body=command, expected=201)
+        assert saved["status"] == "draft" and saved["calculation"] == review["calculation"]
+        return target, command, saved
+
+    quote_path, quote_command, fixture_quote = save_quote(fixture_terms)
+    calculation = fixture_quote["calculation"]
+    assert calculation["terms"] == fixture_terms
+    assert calculation["stock_quantity"] == {"value": "4", "unit": "EA"}
+    assert calculation["rounded_net"] == {"amount": "949.00", "currency": "EUR"}
+    assert fixture_quote["draft_id"] != quote["draft_id"]
+    _, other_binding, _ = sample(automation, 2)
+    _, _, other_supplier_quote = save_quote({
+        **fixture_terms, "supplier_id": other_binding["supplierId"],
+        "quote_reference": "SYNTHETIC-AUTOMATION-WRONG-SUPPLIER-PROBE",
+    })
+
+    terms_path = proposal_path + "/terms"
+    line = proposal["lines"][0]
+    key = {field: line[field] for field in ("sku", "revision")}
+    terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
+        {**key, "supplier_id": supplier["id"], "unit_price": fixture_terms["unit_price"]["amount"]},
+    ]}
+    terms_revision = call(PROCUREMENT, terms_path, **buyer, body=terms_command, expected=201)
+    assert terms_revision == {
+        "proposal_id": proposal["proposal_id"], "plan_id": proposal["plan_id"], "revision": 1,
+        "status": "draft", "currency": "EUR", "total": "949.00",
+        "lines": [{**line, "supplier": calculation["supplier"], "unit_price": "237.25", "line_total": "949.00"}],
+    }
+
+    selection_path = terms_path + "/configured-quote"
+    select = {**key, "command_id": str(uuid4()), "expected_revision": 1, "quote_draft_id": fixture_quote["draft_id"]}
+    call(PROCUREMENT, selection_path, **reader, body=select, expected=403)
+    for foreign in (timber, (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        call(PROCUREMENT, selection_path, **{**buyer, "scope": foreign}, body=select, expected=403)
+    call(PROCUREMENT, selection_path, **legacy, body=select, expected=404)
+    call(PROCUREMENT, quote_path, **legacy, expected=404)
+    for ineligible in (quote, other_supplier_quote):
+        call(PROCUREMENT, selection_path, **buyer, body={**select, "quote_draft_id": ineligible["draft_id"]},
+             expected=409)
+    assert call(PROCUREMENT, terms_path, **buyer) == terms_revision
+    selection = call(PROCUREMENT, selection_path, **buyer, body=select, expected=201)
+    assert selection == {
+        **key, "plan_id": proposal["plan_id"], "terms_revision": 2, "quote_draft_id": fixture_quote["draft_id"],
+        "calculation": calculation, "compatible_with_issuance": True,
+    }
+
+    # Advance only the Article evidence revision through its owner. New
+    # selection fails on stale evidence; committed history remains readable.
+    roles_path = article_path + "/unit-roles"
+    roles = call(MASTER_DATA, roles_path, **buyer)
+    assert "purchase_pack_rule" not in roles
+    assert roles["purchase"] == roles["sales"] == {**roles["stock"], "stock_per_unit": "1"}
+    updated = call(MASTER_DATA, roles_path, bearer=token(subject="synthetic-automation-unit-role-steward"),
+                   scope=scope, body={"expected_revision": roles["revision"], "stock": roles["stock"]}, expected=201)
+    assert updated == {**roles, "revision": roles["revision"] + 1}
+    for expected_revision in (1, 2):
+        call(PROCUREMENT, selection_path, **buyer,
+             body={**select, "command_id": str(uuid4()), "expected_revision": expected_revision}, expected=409)
+
+    def verify_committed_terms():
+        buyer = {"bearer": token(subject=buyer_subject), "scope": scope}
+        assert call(PROCUREMENT, proposal_path, **buyer) == proposal
+        assert call(PROCUREMENT, quote_path, **buyer, body=quote_command) == fixture_quote
+        assert call(PROCUREMENT, terms_path, **buyer, body=terms_command) == terms_revision
+        assert call(PROCUREMENT, selection_path, **buyer, body=select) == selection
+        assert call(PROCUREMENT, terms_path, **buyer) == {**terms_revision, "revision": 2}
+        assert call(PROCUREMENT, selection_path + "?terms_revision=1", **buyer) == []
+        assert call(PROCUREMENT, selection_path + "?terms_revision=2", **buyer) == [selection]
+        call(PROCUREMENT, selection_path + "?terms_revision=3", **buyer, expected=404)
+        assert call(PROCUREMENT, path, **buyer) == quote
+
+        approval_path = proposal_path + "/approval"
+        # A scoped principal with a real stage grant reaches the policy
+        # check. This probe does not supply or establish a policy.
+        approver = {"bearer": token(subject="synthetic-automation-approval-probe"), "scope": scope}
+        call(PROCUREMENT, approval_path, **buyer, expected=503)
+        approval_probe = {
+            "command_id": str(uuid4()), "terms_revision": 2, "policy_id": str(uuid4()),
+            "policy_revision": 1, "stage_key": "department",
+        }
+        call(PROCUREMENT, approval_path, **buyer, body=approval_probe, expected=403)
+        call(PROCUREMENT, approval_path, **approver, body=approval_probe, expected=503)
+        call(PROCUREMENT, proposal_path + "/purchase-orders", **reader, expected=404)
+
+    verify_committed_terms()
+    return verify_committed_terms
 
 
 def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_plan):
@@ -199,7 +299,7 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
     call(PROCUREMENT, v1_proposal_path, **reader, expected=404)
     for suffix in ("/terms", "/approval", "/purchase-orders"):
         call(PROCUREMENT, proposal_path + suffix, **reader, expected=404)
-    check_supplier_prerequisite(automation, scope)
+    verify_terms = review_shortage_terms(automation, scope, timber, proposal_path, proposal, legacy, reader)
 
     # Lose the relay's local publication marker and restart the real worker
     # against the same durable. Re-deliver the committed Inventory bytes.
@@ -245,6 +345,8 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
     subprocess.run([*AUTOMATION_COMPOSE, "restart", "procurement"], check=True, timeout=45)
     wait_until_ready(PROCUREMENT)
     assert call(PROCUREMENT, proposal_path, **reader) == proposal
+    verify_terms()
+    print("Automation: 4 EA synthetic terms retained at revision 2; no applicable approval policy or purchase order")
     assert call(PROCUREMENT, v1_proposal_path, **legacy) == v1_proposal
     assert call(INVENTORY, path, **sender, body=b"") == published
     subprocess.run([*AUTOMATION_COMPOSE, "stop", "inventory-plan-relay", "procurement-worker"],

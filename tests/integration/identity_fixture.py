@@ -318,6 +318,8 @@ def initialize():
                                    "inventory.stock-threshold.read"]),
                     ("handoff-check", ["inventory.material-plan.send"]),
                     ("proposal-reader", ["procurement.proposal.read", PURCHASE_READ]),
+                    ("unit-role-steward", [UNIT_ROLES_WRITE]),
+                    ("approval-probe", ["procurement.proposal.read", "procurement.approval.department"]),
                 ):
                     subject = f"synthetic-automation-{role}"
                     policy["principals"][subject] = {
@@ -343,7 +345,10 @@ def initialize():
                         "tenant_id": profile["tenant"], "organization_id": organization,
                         "permissions": ["master-data.partner.read", UNIT_ROLES_READ, *CATALOG_PERMISSIONS,
                                         "procurement.supplier-quote-draft.read",
-                                        "procurement.supplier-quote-draft.write"],
+                                        "procurement.supplier-quote-draft.write"] + (
+                            ["master-data.article.read", "procurement.proposal.read", "procurement.proposal.terms.write"]
+                            if company["prefix"] == "NM2-AUT" else []
+                        ),
                     }],
                 }
 
