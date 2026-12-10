@@ -114,8 +114,8 @@ pub(in super::super) async fn observe(
     issued: &[Value],
 ) {
     use DeliveryCheck::{CommitWithoutAck, Confirm, Terminate};
-    let [pack, weight] = issued else {
-        panic!("expected two scoped issued orders")
+    let [pack, weight, not_received] = issued else {
+        panic!("expected three scoped issued orders")
     };
     let read = async |observer: &Observer, line: &Value| {
         let id = |field: &str| line[field].as_str().unwrap().parse().unwrap();
@@ -175,6 +175,7 @@ pub(in super::super) async fn observe(
     let resumed = durable(scope).await;
     deliver(&resumed, &observer, &store, scope, (15, 1, Confirm)).await;
     assert_eq!(read(&observer, weight).await, Some((3, 125_000)));
+    assert_eq!(read(&observer, not_received).await, None);
     deliver(
         &resumed,
         &observer,
