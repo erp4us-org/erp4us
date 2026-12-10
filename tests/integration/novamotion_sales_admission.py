@@ -42,9 +42,10 @@ PRODUCTION_WORKER = "inventory-production-worker"
 PRODUCTION_OVERLAY = "tests/integration/compose.automation-production.yaml"
 
 
-def call(origin, path, *, bearer, scope, expected=200, body=None):
+def call(origin, path, *, subject, scope, expected=200, body=None):
     data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
-    status, _, record = request(path, data, bearer=bearer, scope=scope, origin=origin)
+    # Compose restarts and replay can span the lifetime of a fixture token.
+    status, _, record = request(path, data, bearer=token(subject=subject), scope=scope, origin=origin)
     assert status == expected, (path, scope, expected, status)
     return record
 
@@ -135,7 +136,7 @@ def production_enabled():
 
 
 def production_actor(role, scope):
-    return {"bearer": token(subject=f"synthetic-automation-run-{role}"), "scope": scope}
+    return {"subject": f"synthetic-automation-run-{role}", "scope": scope}
 
 
 def production_paths(plan):
@@ -271,7 +272,7 @@ def verify_production(plan, scope, timber, buyer, received):
 
 
 def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy, issuer):
-    receiver = {"bearer": token(subject="synthetic-automation-receiver"), "scope": scope}
+    receiver = {"subject": "synthetic-automation-receiver", "scope": scope}
     order_id, line_id = order["purchase_order_id"], line["purchase_line_id"]
     plan_id = proposal["plan_id"]
     sales_path = f"/v1/inventory/reservations/{proposal['order_id']}/{proposal['line_id']}/material-plan"
@@ -438,7 +439,7 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
                                       (second["receipt_id"], AUTOMATION_WAREHOUSE, 3)]
     automation_compose("stop", RECEIPT_RELAY, RECEIPT_WORKER)
     if production_enabled():
-        buyer = {"bearer": token(subject="synthetic-automation-allocator"), "scope": scope}
+        buyer = {"subject": "synthetic-automation-allocator", "scope": scope}
         checkpoint = call(INVENTORY, receiving_path + "/checkpoint", **receiver)
         verify_production(plan, scope, timber, buyer, stock(scope))
         assert call(INVENTORY, receiving_path, **receiver, expected=409) == {"code": "plan_ineligible"}
@@ -449,8 +450,7 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
 
 
 def review_shortage_terms(automation, scope, timber, proposal_path, proposal, legacy, reader):
-    buyer_subject = company_buyer(automation)
-    buyer = {"bearer": token(subject=buyer_subject), "scope": scope}
+    buyer = {"subject": company_buyer(automation), "scope": scope}
     assert call(PROCUREMENT, proposal_path, **buyer) == proposal
     path, binding, terms = sample(automation, 1)
     assert call(MASTER_DATA, mapping_path(binding), **buyer) == {"articleId": terms["article_id"]}
@@ -534,7 +534,7 @@ def review_shortage_terms(automation, scope, timber, proposal_path, proposal, le
     roles = call(MASTER_DATA, roles_path, **buyer)
     assert "purchase_pack_rule" not in roles
     assert roles["purchase"] == roles["sales"] == {**roles["stock"], "stock_per_unit": "1"}
-    updated = call(MASTER_DATA, roles_path, bearer=token(subject="synthetic-automation-unit-role-steward"),
+    updated = call(MASTER_DATA, roles_path, subject="synthetic-automation-unit-role-steward",
                    scope=scope, body={"expected_revision": roles["revision"], "stock": roles["stock"]}, expected=201)
     assert updated == {**roles, "revision": roles["revision"] + 1}
     for expected_revision in (1, 2):
@@ -556,7 +556,6 @@ def review_shortage_terms(automation, scope, timber, proposal_path, proposal, le
                         "calculation": current_quote["calculation"]}
 
     def verify_committed_terms():
-        buyer = {"bearer": token(subject=buyer_subject), "scope": scope}
         assert call(PROCUREMENT, proposal_path, **buyer) == proposal
         assert call(PROCUREMENT, quote_path, **buyer, body=quote_command) == fixture_quote
         assert call(PROCUREMENT, current_path, **buyer, body=current_command) == current_quote
@@ -576,9 +575,9 @@ def review_shortage_terms(automation, scope, timber, proposal_path, proposal, le
 
 def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope, timber, legacy, v1_path):
     def principal(role):
-        return {"bearer": token(subject=f"synthetic-automation-{role}"), "scope": scope}
+        return {"subject": f"synthetic-automation-{role}", "scope": scope}
 
-    buyer = {"bearer": token(subject=company_buyer(automation)), "scope": scope}
+    buyer = {"subject": company_buyer(automation), "scope": scope}
     department = principal("department-approver")
     budget = principal("budget-approver")
     issuer = principal("purchase-issuer")
@@ -672,7 +671,7 @@ def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope
     for foreign in (timber, (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
         call(PROCUREMENT, source_path, **{**receiver, "scope": foreign}, expected=403)
     call(PROCUREMENT, legacy_purchase_path + "/receipt-source", **receiver, expected=404)
-    legacy_receiver = {**legacy, "bearer": token(subject="synthetic-planned-quote-receiver")}
+    legacy_receiver = {**legacy, "subject": "synthetic-planned-quote-receiver"}
     call(PROCUREMENT, source_path, **legacy_receiver, expected=404)
 
     # These issued-line reads do not attest receipt or outstanding quantity.
@@ -729,8 +728,8 @@ def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope
 
 def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_plan):
     subject = "synthetic-automation-handoff-check"
-    sender = {"bearer": token(subject=subject), "scope": scope}
-    reader = {"bearer": token(subject="synthetic-automation-proposal-reader"), "scope": scope}
+    sender = {"subject": subject, "scope": scope}
+    reader = {"subject": "synthetic-automation-proposal-reader", "scope": scope}
     v1_proposal_path = f"/v1/procurement/proposals/by-plan/{v1_plan['id']}"
     v1_proposal = call(PROCUREMENT, v1_proposal_path, **legacy)
     last_legacy = js_query("MSG.GET", {"last_by_subj": PLAN_SUBJECT})["message"]
@@ -844,8 +843,8 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
 
 
 def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
-    buyer = {"bearer": token(subject="synthetic-automation-allocator"), "scope": scope}
-    confirmer = {"bearer": token(subject="synthetic-automation-confirmer"), "scope": scope}
+    buyer = {"subject": "synthetic-automation-allocator", "scope": scope}
+    confirmer = {"subject": "synthetic-automation-confirmer", "scope": scope}
     path = f"/v1/inventory/reservations/{draft['id']}/{draft['line']['id']}"
     plan_path = path + "/material-plan"
     v1_path = f"/v1/inventory/reservations/{v1_order['id']}/{v1_order['line']['id']}/material-plan"
@@ -871,7 +870,7 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
                    check=True, timeout=45)
     wait_until_ready(INVENTORY)
     call(INVENTORY, path, **buyer, expected=404)
-    assert request(plan_path, b"", origin=INVENTORY, **buyer)[0] == 404
+    call(INVENTORY, plan_path, **buyer, body=b"", expected=404)
     assert stock(scope) == initial
 
     detail = f"{ORDERS}/{draft['id']}"
@@ -890,8 +889,7 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
         "sku": SKU, "product_revision": REVISION, "unit": "EA", "requested": "3", "reserved": "0",
         "outstanding": "3", "source_event_id": event_id,
     }
-    status, _, plan = request(plan_path, b"", origin=INVENTORY, **buyer)
-    assert status == 201
+    plan = call(INVENTORY, plan_path, **buyer, body=b"", expected=201)
     assert tuple(plan[field] for field in ("order_id", "line_id", "warehouse_id", "source_event_id")) == (
         draft["id"], draft["line"]["id"], AUTOMATION_WAREHOUSE, event_id,
     )
@@ -909,7 +907,7 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
         call(INVENTORY, endpoint, **{**buyer, "scope": timber}, expected=403)
         call(INVENTORY, endpoint, **{**legacy, "scope": (OTHER_TENANT, EXTERNAL_ORGANIZATION)}, expected=403)
     call(INVENTORY, v1_path, **legacy, expected=403)
-    assert request(plan_path, b"", origin=INVENTORY, **legacy)[0] == 403
+    call(INVENTORY, plan_path, **legacy, body=b"", expected=403)
     call(INVENTORY, f"/v1/inventory/warehouses/{WAREHOUSE}/stock-threshold?unit=EA&threshold=10",
          **buyer, expected=403)
 
@@ -966,9 +964,9 @@ def main():
     automation = companies["NM2-AUT"]
     scope = (TENANT, automation["organization"])
     timber = (TENANT, companies["NM2-TIM"]["organization"])
-    planner = {"bearer": token(subject="synthetic-automation-planner"), "scope": scope}
-    seller = {"bearer": token(subject="synthetic-automation-seller"), "scope": scope}
-    legacy = {"bearer": token(), "scope": (TENANT, ORGANIZATION)}
+    planner = {"subject": "synthetic-automation-planner", "scope": scope}
+    seller = {"subject": "synthetic-automation-seller", "scope": scope}
+    legacy = {"subject": "synthetic-writer", "scope": (TENANT, ORGANIZATION)}
     if production_enabled():
         automation_compose("up", "--no-build", "-d", "--no-deps", "manufacturing")
     for origin in (MASTER_DATA, MANUFACTURING, SALES):
