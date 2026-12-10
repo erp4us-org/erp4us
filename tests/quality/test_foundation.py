@@ -159,60 +159,83 @@ class RatchetTests(unittest.TestCase):
 
 
 class CiResultTests(unittest.TestCase):
-    def test_allowed_skips_and_blocking_outcomes(self):
-        result = {name: {"result": "success"} for name in (
-            "impact", "rust", "infra", "compose", "compose-oidc", "compose-images", "audit", "contracts", "coverage", "service-images", "registry-image",
+    def setUp(self):
+        self.results = {name: {"result": "success", "outputs": {"attempt": "2"}} for name in (
+            "impact", "rust", "infra", "compose", "compose-images", "audit", "contracts",
+            "coverage", "service-images", "registry-image", *ci["COMPOSE_LANES"],
         )}
+
+    def check(self, event="pull_request"):
+        return ci["check"](event, self.results, "2")
+
+    def test_allowed_skips_and_blocking_outcomes(self):
+        result = self.results
         result["impact"]["outputs"] = {"rust": "false", "audit": "false", "compose": "true"}
         for group in ("rust", "audit", "coverage", "service-images", "registry-image"):
             result[group]["result"] = "skipped"
-        self.assertEqual(ci["check"]("pull_request", result), [])
+        self.assertEqual(self.check(), [])
         for state in ("cancelled", "failure", "skipped"):
             result["compose"]["result"] = state
-            self.assertIn(f"compose: expected success, got {state}", ci["check"]("pull_request", result))
+            self.assertIn(f"compose: expected success, got {state}", self.check())
         result["impact"]["result"] = "failure"
-        self.assertIn("impact: expected success, got failure", ci["check"]("pull_request", result))
+        self.assertIn("impact: expected success, got failure", self.check())
 
-    def test_oidc_follows_compose_selection_and_blocks_on_unexpected_result(self):
-        result = {name: {"result": "success"} for name in (
-            "impact", "rust", "infra", "compose", "compose-oidc", "compose-images", "audit", "contracts", "coverage", "service-images", "registry-image",
-        )}
+    def test_compose_lanes_follow_selection_and_block_on_unexpected_results(self):
+        result = self.results
+        compose_jobs = ("compose", "compose-images", *ci["COMPOSE_LANES"])
         result["coverage"]["result"] = "skipped"
         result["impact"]["outputs"] = {"compose": "true"}
-        self.assertEqual(ci["check"]("pull_request", result), [])
-        for state in ("cancelled", "failure", "skipped"):
-            result["compose-oidc"]["result"] = state
-            self.assertIn(f"compose-oidc: expected success, got {state}", ci["check"]("pull_request", result))
+        self.assertEqual(self.check(), [])
+        for lane in ci["COMPOSE_LANES"]:
+            for state in ("cancelled", "failure", "skipped"):
+                result[lane]["result"] = state
+                self.assertIn(f"{lane}: expected success, got {state}", self.check())
+            result[lane]["result"] = "success"
         result["impact"]["outputs"]["compose"] = "false"
-        result["compose-images"]["result"] = result["compose"]["result"] = result["compose-oidc"]["result"] = "skipped"
-        self.assertEqual(ci["check"]("pull_request", result), [])
-        result["compose-oidc"]["result"] = "success"
-        self.assertIn("compose-oidc: expected skipped, got success", ci["check"]("pull_request", result))
+        for job in compose_jobs:
+            result[job]["result"] = "skipped"
+        self.assertEqual(self.check(), [])
+        for lane in ci["COMPOSE_LANES"]:
+            result[lane]["result"] = "success"
+            self.assertIn(f"{lane}: expected skipped, got success", self.check())
+            result[lane]["result"] = "skipped"
         result["impact"]["result"] = "failure"
-        result["compose-oidc"]["result"] = "skipped"
-        self.assertIn("compose-oidc: expected success, got skipped", ci["check"]("pull_request", result))
+        self.assertIn("compose-oidc: expected success, got skipped", self.check())
+
+    def test_protected_compose_check_requires_every_lane_and_current_attempt(self):
+        result = self.results
+        self.assertEqual(ci["check_compose"]("pull_request", result, "2"), [])
+        for lane in ci["COMPOSE_LANES"]:
+            job = result.pop(lane)
+            self.assertIn(f"{lane}: expected success, got missing", ci["check_compose"]("pull_request", result, "2"))
+            result[lane] = job
+            job["result"] = "failure"
+            self.assertIn(f"{lane}: expected success, got failure", ci["check_compose"]("pull_request", result, "2"))
+            job["result"] = "success"
+            job["outputs"]["attempt"] = "1"
+            self.assertIn(f"{lane}: evidence must come from attempt 2", ci["check_compose"]("pull_request", result, "2")[0])
+            job["outputs"]["attempt"] = "2"
+        result["coverage"]["result"] = "skipped"
+        result["compose"]["outputs"]["attempt"] = "1"
+        self.assertIn("compose: evidence must come from attempt 2", self.check()[0])
 
     def test_compose_image_matrix_cannot_be_skipped_or_fail_when_required(self):
-        result = {name: {"result": "success"} for name in (
-            "impact", "rust", "infra", "compose", "compose-oidc", "compose-images", "audit", "contracts", "coverage", "service-images", "registry-image",
-        )}
+        result = self.results
         result["coverage"]["result"] = "skipped"
         result["impact"]["outputs"] = {"compose": "true"}
-        self.assertEqual(ci["check"]("pull_request", result), [])
+        self.assertEqual(self.check(), [])
         for state in ("failure", "cancelled", "skipped"):
             result["compose-images"]["result"] = state
-            self.assertIn(f"compose-images: expected success, got {state}", ci["check"]("pull_request", result))
+            self.assertIn(f"compose-images: expected success, got {state}", self.check())
             result["registry-image"]["result"] = state
-            self.assertIn(f"registry-image: expected success, got {state}", ci["check"]("pull_request", result))
+            self.assertIn(f"registry-image: expected success, got {state}", self.check())
 
     def test_main_runs_full_checks_and_schedule_needs_coverage(self):
-        result = {name: {"result": "success"} for name in (
-            "impact", "rust", "infra", "compose", "compose-oidc", "compose-images", "audit", "contracts", "coverage", "service-images", "registry-image",
-        )}
+        result = self.results
         result["impact"]["result"] = result["coverage"]["result"] = "skipped"
-        self.assertEqual(ci["check"]("push", result), [])
-        self.assertIn("coverage: expected success, got skipped", ci["check"]("schedule", result))
+        self.assertEqual(self.check("push"), [])
+        self.assertIn("coverage: expected success, got skipped", self.check("schedule"))
         result["coverage"]["result"] = "success"
-        self.assertEqual(ci["check"]("schedule", result), [])
+        self.assertEqual(self.check("schedule"), [])
         result["service-images"]["result"] = "failure"
-        self.assertIn("service-images: expected success, got failure", ci["check"]("schedule", result))
+        self.assertIn("service-images: expected success, got failure", self.check("schedule"))

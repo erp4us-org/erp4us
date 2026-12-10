@@ -1,4 +1,4 @@
-"""Select CI checks for a PR; unclassified inputs always run the full suite."""
+"""Select CI checks for a PR; the Compose group selects all four lanes."""
 
 import sys
 
@@ -18,7 +18,7 @@ def classify(paths):
             compose = True
             continue
         # Integration-only fixtures can still be read by Rust tests. Treat any
-        # other input as shared, including unknown services and local crates.
+        # other input as shared, including unknown services and CI setup/build inputs.
         return {"rust": True, "audit": True, "compose": True}
     return {"rust": False, "audit": False, "compose": compose}
 

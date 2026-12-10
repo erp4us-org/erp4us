@@ -22,7 +22,7 @@ REGISTRY_ROLE = "registry"
 ROLES = {*BACKEND_ROLES, UI_ROLE}
 BACKEND_WORKFLOW = ("erp4us-org/erp4us", ".github/workflows/ci.yml")
 PRODUCERS = {
-    "backend": (*BACKEND_WORKFLOW, ("quality-gate", "backend-runtime-candidate")),
+    "backend": (*BACKEND_WORKFLOW, ("compose", "quality-gate", "backend-runtime-candidate")),
     REGISTRY_ROLE: (*BACKEND_WORKFLOW, ("quality-gate", "registry-image")),
     "ui": ("erp4us-org/erp4us-ui", ".github/workflows/backend-compatibility.yml",
            ("runtime-image", "runtime-verification", "manufacturing-sales-procurement (static-runtime)",

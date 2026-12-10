@@ -2,9 +2,11 @@
 # Exchange exact amd64 images only between jobs of the same unprivileged CI run.
 set -euo pipefail
 catalog_names=$(python3 scripts/quality/service_catalog.py names)
-mapfile -t services <<< "$catalog_names"
+proof_names=$(python3 scripts/quality/service_catalog.py proof-names)
 : "${GITHUB_SHA:?Expected exact workflow checkout SHA}"
+: "${GITHUB_RUN_ATTEMPT:?Expected workflow run attempt}"
 [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+[[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
 check_image() {
     local service=$1 image
     image="erp4us-ci-$service:latest"
@@ -21,7 +23,7 @@ case "$#:${1:-}" in
     3:save)
         dir=$2
         service=$3
-        if ! grep -Fxq -- "$service" <<< "$catalog_names"; then
+        if ! grep -Fxq -- "$service" <<< "$catalog_names"$'\n'"$proof_names"; then
             echo "Unexpected service: $service" >&2
             exit 2
         fi
@@ -30,14 +32,22 @@ case "$#:${1:-}" in
         docker image inspect --format '{{json .Config}}' "erp4us-ci-$service:latest" > "$dir/config.json"
         docker image inspect --format '{{json .RootFS.Layers}}' "erp4us-ci-$service:latest" > "$dir/layers.json"
         printf '%s\n' "$GITHUB_SHA" > "$dir/source-commit.txt"
+        printf '%s\n' "$GITHUB_RUN_ATTEMPT" > "$dir/run-attempt.txt"
         docker image save --platform linux/amd64 "erp4us-ci-$service:latest" | gzip -1 > "$dir/image.tar.gz"
         (cd -- "$dir" && sha256sum image.tar.gz > SHA256SUMS)
         ;;
-    2:load)
+    3:load)
         root=$2
+        case "$3" in
+            core) services=(master-data article-delivery); prefix=compose-image ;;
+            runtime) mapfile -t services <<< "$catalog_names"; prefix=compose-image ;;
+            proof) mapfile -t services <<< "$proof_names"; prefix=compose-proof ;;
+            *) echo "Unexpected image group: $3" >&2; exit 2 ;;
+        esac
         for service in "${services[@]}"; do
-            dir="$root/compose-image-$service-$GITHUB_SHA"
+            dir="$root/$prefix-$service-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
             test "$(cat "$dir/source-commit.txt")" = "$GITHUB_SHA"
+            test "$(cat "$dir/run-attempt.txt")" = "$GITHUB_RUN_ATTEMPT"
             (cd -- "$dir" && test "$(sha256sum image.tar.gz)" = "$(cat SHA256SUMS)")
             docker image load --input "$dir/image.tar.gz"
             check_image "$service"
@@ -58,8 +68,11 @@ for field in ("config", "layers"):
     if original != loaded:
         raise SystemExit(f"Runtime {field} mismatch: {root.name}")
 PY
+            if [[ "$3" != proof ]]; then
+                docker tag "$image" "${COMPOSE_PROJECT_NAME:?Expected isolated project}-$service:latest"
+            fi
             printf 'Verified runtime config and layers for %s\n' "$service"
         done
         ;;
-    *) printf 'Usage: %s save DIRECTORY SERVICE | load DIRECTORY\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s save DIRECTORY IMAGE | load DIRECTORY {core|runtime|proof}\n' "$0" >&2; exit 2 ;;
 esac
