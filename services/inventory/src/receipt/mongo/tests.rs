@@ -2247,6 +2247,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         recovered.clone(),
         fixture_auth(SCOPE, None, &[POST, "inventory.purchase-receipt.read"]),
         peer,
+        None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -2591,7 +2592,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
     let scope = first.sales.scope;
     assert_eq!(
         store
-            .publish_pending_receipt(scope, committed[0].0.receipt_id, &jetstream)
+            .publish_pending_receipt(scope, committed[0].0.receipt_id, &jetstream, None)
             .await,
         Err(outbox::Failure::NotAcknowledged),
         "a failed broker acknowledgement must leave the original receipt pending",
@@ -2602,7 +2603,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
     };
     assert_eq!(
         store
-            .publish_pending_receipt(foreign, committed[0].0.receipt_id, &jetstream)
+            .publish_pending_receipt(foreign, committed[0].0.receipt_id, &jetstream, None)
             .await,
         Ok(None),
     );
@@ -2628,14 +2629,14 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
         let receipt = command.receipt_id;
         assert_eq!(
             store
-                .publish_pending_receipt(scope, receipt, &jetstream)
+                .publish_pending_receipt(scope, receipt, &jetstream, None)
                 .await
                 .unwrap(),
             Some((sequence, false)),
         );
         assert_eq!(
             store
-                .publish_pending_receipt(scope, receipt, &jetstream)
+                .publish_pending_receipt(scope, receipt, &jetstream, None)
                 .await
                 .unwrap(),
             None,

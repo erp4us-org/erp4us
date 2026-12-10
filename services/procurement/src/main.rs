@@ -17,7 +17,6 @@ mod purchase_batch;
 mod purchase_store;
 mod query;
 mod receipt_projection;
-#[cfg(test)]
 mod receipt_wire;
 mod store;
 mod supplier_confirmation;
@@ -184,6 +183,8 @@ async fn main() -> ExitCode {
         Some("provision-consumer") => consumer::provision().await,
         Some("consume") => consumer::consume().await,
         Some("consume-exact-plans") => consumer::consume_exact().await,
+        Some("provision-automation-receipts") => consumer::provision_receipts().await,
+        Some("consume-automation-receipts") => consumer::consume_receipts().await,
         Some(_) => Err(io::Error::other("Unknown Procurement role")),
     };
     match outcome {

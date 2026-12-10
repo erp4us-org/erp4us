@@ -323,6 +323,8 @@ def initialize():
                     ("budget-approver", ["procurement.proposal.read", "procurement.approval.budget"]),
                     ("purchase-issuer", [PURCHASE_READ, PURCHASE_ISSUE]),
                     ("receipt-source-reader", ["procurement.purchase-order.receipt-source.read"]),
+                    ("receiver", ["inventory.purchase-receipt.post", "inventory.purchase-receipt.read",
+                                  "procurement.purchase-order.receipt-source.read"]),
                 ):
                     subject = f"synthetic-automation-{role}"
                     policy["principals"][subject] = {

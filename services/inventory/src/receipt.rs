@@ -462,9 +462,18 @@ pub(crate) use source::{fixture_auth, fixture_headers};
 pub(super) async fn proof_router(
     db: &mongodb::Database,
     auth: erp4us_identity::Auth,
+    automation: Option<crate::preview::Warehouse>,
 ) -> std::io::Result<axum::Router> {
     let store = mongo::Store::open(db)
         .await
         .map_err(|_| std::io::Error::other("Unable to initialize the receiving proof store"))?;
-    Ok(http::router(store, auth, application::Owner::Preview))
+    Ok(http::router(
+        store,
+        auth,
+        application::Owner::Preview,
+        automation,
+    ))
 }
+
+#[cfg(feature = "preview-receiving-proof")]
+pub(super) use mongo::relay_automation_receipts;

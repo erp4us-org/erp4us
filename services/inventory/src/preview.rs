@@ -50,6 +50,7 @@ pub(super) const AUTOMATION_WAREHOUSE: Warehouse = Warehouse {
     id: uuid::uuid!("a295097f-937a-4fcb-99c8-6bf86ca3ad98"),
 };
 pub(super) const AUTOMATION_PRODUCT: &str = "NM2-AUT-00002";
+pub(super) const AUTOMATION_COMPONENT: &str = "NM2-AUT-00001";
 pub(super) const AUTOMATION_REVISION: &str = "A";
 
 #[cfg(any(test, feature = "preview-execution-proof"))]
@@ -161,7 +162,7 @@ pub(super) async fn seed(execution: Option<Warehouse>) -> io::Result<()> {
                 true,
                 [
                     (AUTOMATION_PRODUCT, Some(AUTOMATION_REVISION), 0),
-                    ("NM2-AUT-00001", None, 2),
+                    (AUTOMATION_COMPONENT, None, 2),
                 ],
             )
             .await

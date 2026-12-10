@@ -3,7 +3,7 @@ use crate::{
     drafts::{Failure, Store},
     material_plan::{AUTOMATION_SCOPE, STREAM, decode, subject},
     query::exact_handoff::{self, Admission, InventoryBinding},
-    required,
+    receipt_projection, receipt_wire, required,
     terms_store::{WriteGuard, ensure_collection},
 };
 use axum::http::StatusCode;
@@ -14,6 +14,7 @@ use tokio::time::{sleep, timeout};
 
 const DURABLE: &str = "procurement-material-plans-v1";
 const EXACT_DURABLE: &str = "procurement-material-plans-v2";
+const RECEIPT_DURABLE: &str = "procurement-automation-receipts-v1";
 const ACK_WAIT: Duration = Duration::from_secs(30);
 const LEASE_INTERVAL: Duration = Duration::from_secs(10);
 const LEASE_PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -84,6 +85,19 @@ fn check_policy(
 pub(super) async fn provision() -> io::Result<()> {
     let (scope, _) = v1_scope()?;
     let filter = subject(scope).map_err(broker_unavailable)?;
+    provision_v1(DURABLE, filter).await
+}
+
+pub(super) async fn provision_receipts() -> io::Result<()> {
+    let scope = receipts_scope()?;
+    provision_v1(
+        RECEIPT_DURABLE,
+        receipt_wire::subject(scope).map_err(broker_unavailable)?,
+    )
+    .await
+}
+
+async fn provision_v1(name: &str, filter: String) -> io::Result<()> {
     let broker = connect("provisioner", "_INBOX.procurement-inventory").await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
     let stream = jetstream
@@ -92,10 +106,19 @@ pub(super) async fn provision() -> io::Result<()> {
         .await
         .map_err(broker_unavailable)?;
     let durable = stream
-        .get_or_create_consumer(DURABLE, durable_config(DURABLE, filter.clone()))
+        .get_or_create_consumer(name, durable_config(name, filter.clone()))
         .await
         .map_err(broker_unavailable)?;
-    check_policy(durable.cached_info(), STREAM, DURABLE, &filter)
+    check_policy(durable.cached_info(), STREAM, name, &filter)
+}
+
+fn receipts_scope() -> io::Result<Scope> {
+    if !receipt_projection::enabled()? {
+        return Err(io::Error::other(
+            "Procurement Automation receipts require an explicit opt-in",
+        ));
+    }
+    Ok(AUTOMATION_SCOPE)
 }
 
 fn v1_scope() -> io::Result<(Scope, bool)> {
@@ -243,9 +266,30 @@ pub(super) async fn consume_exact() -> io::Result<()> {
     .await
 }
 
+pub(super) async fn consume_receipts() -> io::Result<()> {
+    let scope = receipts_scope()?;
+    let filter = receipt_wire::subject(scope).map_err(broker_unavailable)?;
+    let store = Store::open().await?;
+    let observer = receipt_projection::Observer::open(store.database()).await?;
+    let broker = connect(
+        "procurement_automation_receipts",
+        "_INBOX.procurement-automation-receipts",
+    )
+    .await?;
+    consume_from(
+        &broker,
+        &store,
+        scope,
+        &filter,
+        PlanConsumer::Receipts(observer),
+    )
+    .await
+}
+
 enum PlanConsumer<'a> {
     V1 { automation: bool },
     Exact(Admission<'a>),
+    Receipts(receipt_projection::Observer),
 }
 
 impl PlanConsumer<'_> {
@@ -253,6 +297,7 @@ impl PlanConsumer<'_> {
         match self {
             Self::V1 { .. } => (STREAM, DURABLE),
             Self::Exact(_) => (exact_handoff::STREAM, EXACT_DURABLE),
+            Self::Receipts(_) => (STREAM, RECEIPT_DURABLE),
         }
     }
 
@@ -302,6 +347,17 @@ impl PlanConsumer<'_> {
                     Err(_) => INVALID,
                 }
             }
+            Self::Receipts(observer) => match observer.record(store, scope, message).await {
+                Ok(false) => Action::Ack,
+                // A bounded chunk made progress. Retry this delivery until the
+                // runnable prefix has been applied; the inbox makes it a replay.
+                Ok(true) => Action::Retry(Duration::from_secs(1)),
+                Err(StatusCode::CONFLICT) => Action::Quarantine("conflicting-receipt"),
+                Err(StatusCode::SERVICE_UNAVAILABLE) => {
+                    record_action(delivered, Err(Failure::Unavailable))
+                }
+                Err(_) => INVALID,
+            },
         }
     }
 }

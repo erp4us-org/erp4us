@@ -120,6 +120,10 @@ impl<'a> Receiving<'a> {
         })
     }
 
+    pub(super) fn scope(&self) -> erp4us_identity::Scope {
+        self.receiver.scope()
+    }
+
     fn selection(&self, line: Line) -> Result<Selection, Failure> {
         Selection::new(self.receiver.scope(), line.order, line.line, line.purchase)
             .map_err(Failure::Request)

@@ -193,6 +193,11 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
             Some("provision-consumer") => consumer::provision(warehouse).await,
             Some("consume") => consumer::consume(warehouse).await,
             Some("relay-plans") => material_plan::handoff::relay(warehouse).await,
+            #[cfg(feature = "preview-receiving-proof")]
+            Some("relay-automation-receipts") => {
+                query::require_receiving_proof()?;
+                receipt::relay_automation_receipts(warehouse).await
+            }
             _ => Err(io::Error::other(
                 "Unsupported Inventory Automation proof role",
             )),

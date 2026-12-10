@@ -145,16 +145,22 @@ fn proof_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
     }
 }
 
+#[cfg(feature = "preview-receiving-proof")]
+pub(super) fn require_receiving_proof() -> io::Result<()> {
+    if proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())? {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "Inventory receipt relay requires the receiving proof opt-in",
+        ))
+    }
+}
+
 pub(super) async fn serve(
     execution: Option<preview::Warehouse>,
     automation: Option<preview::Warehouse>,
 ) -> io::Result<()> {
     let receiving_proof = proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())?;
-    if receiving_proof && automation.is_some() {
-        return Err(io::Error::other(
-            "Inventory proof modes are mutually exclusive",
-        ));
-    }
     let auth = Auth::load(
         &preview::required("ERP4US_IDENTITY_POLICY")?,
         &preview::required("ERP4US_ISSUER_JWKS")?,
@@ -176,7 +182,7 @@ pub(super) async fn serve(
         feature = "preview-execution-proof"
     ))]
     let proof = if receiving_proof {
-        Some(crate::receipt::proof_router(&db, auth.clone()).await?)
+        Some(crate::receipt::proof_router(&db, auth.clone(), automation).await?)
     } else {
         None
     };

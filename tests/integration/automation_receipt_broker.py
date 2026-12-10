@@ -1,0 +1,39 @@
+"""Extend the disposable broker with the exact v1 Automation receipt ACLs."""
+
+import sys
+from pathlib import Path
+
+from identity_fixture import TENANT
+
+SUBJECT = f"v1.business.{TENANT}.inventory.event.purchase-receipt.posted.v1"
+DURABLE = "procurement-automation-receipts-v1"
+STREAM = "ERP4US_BUSINESS_EVENTS_V1"
+
+
+def main(output):
+    base = Path("infrastructure/compose/article-nats.conf").read_text()
+    marker = "    # Isolated execution fixture appends its scoped users here."
+    before, after = base.split(marker)
+    # Keep provisioning and diagnostics on their existing credentials. Only the
+    # Inventory receipt relay may publish this business fact in this fixture.
+    before = before.replace(
+        'password: $DEV_NATS_ADMIN_PASSWORD}',
+        f'password: $DEV_NATS_ADMIN_PASSWORD, permissions: {{publish: {{deny: ["{SUBJECT}"]}}}}}}',
+    )
+    users = f""",
+    {{user: "inventory_automation_receipts", password: $AUTOMATION_RECEIPT_PUBLISH_PASSWORD, permissions: {{
+      publish: ["{SUBJECT}"],
+      subscribe: ["_INBOX.inventory-automation-receipts.>"]
+    }}}},
+    {{user: "procurement_automation_receipts", password: $AUTOMATION_RECEIPT_PULL_PASSWORD, permissions: {{
+      publish: ["$JS.API.CONSUMER.INFO.{STREAM}.{DURABLE}",
+                "$JS.API.CONSUMER.MSG.NEXT.{STREAM}.{DURABLE}",
+                "$JS.ACK.{STREAM}.{DURABLE}.>"],
+      subscribe: ["_INBOX.procurement-automation-receipts.>"]
+    }}}}
+"""
+    Path(output).write_text(before.rstrip() + users + after)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

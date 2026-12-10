@@ -909,7 +909,7 @@ paths:
       operationId: getPreviewPurchaseReceiptStatus
       x-contract-status: proposed
       description: >
-        Proposed local preview, not implemented. Requires procurement.purchase-order.read and
+        Local preview enabled only in the isolated Automation receipt proof. Requires procurement.purchase-order.read and
         visibility of this issued line in the verified scope. A separate, eventually consistent read;
         issuance and receipt-source responses remain immutable. Status is derived from committed
         Inventory receipt facts only. An observed balance is as of an applied per-line sequence,
@@ -926,7 +926,7 @@ paths:
               schema: { $ref: '#/components/schemas/PurchaseReceiptStatus' }
         '400': { description: Invalid scope selectors or plan/purchase order/purchase line identifiers }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { description: Missing scoped purchase order read grant }
+        '403': { description: Missing scoped purchase order read grant or outside the opted-in Automation scope }
         '404': { description: No matching visible issued order and line in the authorized plan and scope }
         '503': { description: Procurement cannot safely read the issued line or its projection state }
 components:

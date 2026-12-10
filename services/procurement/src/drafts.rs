@@ -82,7 +82,7 @@ pub(super) struct Draft {
     pub status: Status,
     pub plan: PlanNetted,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    warehouse_id: Option<String>,
+    pub(super) warehouse_id: Option<String>,
     #[serde(with = "canonical_id")]
     source_event_id: Uuid,
     origin: Origin,
