@@ -41,9 +41,11 @@ cannot fan out by organization; another Inventory consumer on that durable
 could take a delivery intended for Automation. Concurrent multi-company
 consumption needs a separate reviewed broker and consumer design. The proof
 accepts an authorized confirmed line and saves the legacy material plan.
-Procurement handoff and receiving, production and dispatch proof roles are
-outside this mode; downstream execution still needs owner acceptance for the
-Automation scope and purchasing inputs.
+Procurement handoff is denied for this warehouse even if the default API is
+restarted over the same store. The retained Procurement worker is configured
+for the legacy organization; it has no approved Automation supplier, terms or
+approval workflow in this proof. Receiving, production and dispatch are also
+outside this mode.
 
 The option is disabled by default and cannot be combined with the legacy
 execution proof. To roll back, stop the Automation roles; preserve committed

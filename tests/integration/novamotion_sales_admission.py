@@ -178,7 +178,8 @@ def execute_inventory(draft, scope, timber, legacy, v1_order):
     assert request(plan_path, b"", origin=INVENTORY, **legacy)[0] == 403
     call(INVENTORY, f"/v1/inventory/warehouses/{WAREHOUSE}/stock-threshold?unit=EA&threshold=10",
          **buyer, expected=403)
-    assert request(plan_path + "/procurement-handoff", b"", origin=INVENTORY, **buyer)[0] == 404
+    handoff = {"bearer": token(subject="synthetic-automation-handoff-check"), "scope": scope}
+    assert request(plan_path + "/procurement-handoff", b"", origin=INVENTORY, **handoff)[0] == 404
 
     assert call(SALES, detail + "/confirmation", **confirmer, body=command) == confirmed
     replay_confirmation(confirmed, scope)
@@ -210,11 +211,14 @@ def execute_inventory(draft, scope, timber, legacy, v1_order):
     manage("up", "--no-build", "-d", "--no-deps", "inventory")
     wait_until_ready(INVENTORY)
     assert call(INVENTORY, v1_path, **legacy) == v1_plan
+    assert request(plan_path + "/procurement-handoff", b"", origin=INVENTORY, **handoff)[0] == 403
 
 
 def main():
     if not __debug__ or os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         raise SystemExit("Use the disposable Compose test stack with assertions enabled")
+    if "tests/integration/compose.novamotion-v2.yaml" not in os.getenv("COMPOSE_FILE", "").split(":"):
+        raise SystemExit("This proof requires the disposable NovaMotion v2 Compose overlay")
 
     companies = {company["prefix"]: company for company in company_catalog()["companies"]}
     automation = companies["NM2-AUT"]
