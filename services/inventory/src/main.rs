@@ -158,24 +158,48 @@ async fn run() -> Result<(), &'static str> {
     }
     let command: Command =
         serde_json::from_slice(&bytes).map_err(|_| "invalid Inventory command")?;
-    let db = Client::with_uri_str(uri)
+    let client = Client::with_uri_str(uri)
         .await
-        .map_err(|_| "invalid Inventory connection")?
-        .database("inventory");
-    let reply = match command {
-        Command::Confirmed {order_id, line_id, warehouse_id, article_id, unit: Unit::Each, quantity} => {
-            if quantity <= 0 { return Err("quantity must be positive"); }
-            let key = line_key(&scope, order_id, line_id);
-            let mut stock_key = scope;
-            stock_key.extend(doc! { "warehouseId": warehouse_id.to_string(), "articleId": article_id.to_string(), "unit": "EA" });
-            let allocation = reserve(db, key, stock_key, quantity).await.map_err(|_| "reservation not acknowledged")?;
-            serde_json::to_string(&allocation)
-        }
-        Command::Cancel {order_id, line_id} => {
-            let release = cancellation::cancel(&db, line_key(&scope, order_id, line_id)).await.map_err(|_| "cancellation not acknowledged")?;
-            serde_json::to_string(&release)
-        }
-    }.map_err(|_| "cannot encode result")?;
+        .map_err(|_| "invalid Inventory connection")?;
+    let reply = async {
+        let db = client.database("inventory");
+        let encoded = match command {
+            Command::Confirmed {
+                order_id,
+                line_id,
+                warehouse_id,
+                article_id,
+                unit: Unit::Each,
+                quantity,
+            } => {
+                if quantity <= 0 {
+                    return Err("quantity must be positive");
+                }
+                let key = line_key(&scope, order_id, line_id);
+                let mut stock_key = scope;
+                stock_key.extend(doc! {
+                    "warehouseId": warehouse_id.to_string(),
+                    "articleId": article_id.to_string(),
+                    "unit": "EA",
+                });
+                let allocation = reserve(db, key, stock_key, quantity)
+                    .await
+                    .map_err(|_| "reservation not acknowledged")?;
+                serde_json::to_string(&allocation)
+            }
+            Command::Cancel { order_id, line_id } => {
+                let release = cancellation::cancel(&db, line_key(&scope, order_id, line_id))
+                    .await
+                    .map_err(|_| "cancellation not acknowledged")?;
+                serde_json::to_string(&release)
+            }
+        };
+        encoded.map_err(|_| "cannot encode result")
+    }
+    .await;
+    // Let the driver finish session cleanup before Tokio tears down its pool workers.
+    client.shutdown().await;
+    let reply = reply?;
     println!("{reply}");
     Ok(())
 }
