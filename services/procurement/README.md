@@ -201,3 +201,32 @@ Use a dedicated MongoDB account for the `procurement` database. Set `PROCUREMENT
 `procurement.drafts` stores the initial snapshot and creation metadata. The retry key for this operation is `(tenant ID, organization ID, shortage ID)`. The key and draft are inserted atomically in one MongoDB document. If an operator loses the response to a positive shortage, retrying the same typed snapshot returns the original proposal; retrying with a different positive quantity under that key returns a conflict. An independent tenant or organization can reuse the shortage ID without reading or changing the first draft.
 
 The fixture has no expiry or pruning: replay protection holds while the draft is retained. It does not define a production retry window or actor-level authorization; those are separate decisions for [INT-003](../../docs/requirements/catalog/INT.yaml). Revisions, withdrawal, supplier selection and purchasing approval remain out of scope. Roll back by stopping the adapter and retaining the database; no existing service collections are migrated.
+
+## NovaMotion Automation handoff proof
+
+The [disposable owner test](../../tests/integration/novamotion_sales_admission.py)
+stops the legacy relay and worker after their acknowledgement, then uses the
+[test overlay](../../tests/integration/compose.novamotion-v2.yaml) with
+`ERP4US_PROCUREMENT_AUTOMATION_PROOF=1` for `provision-consumer` and `consume`.
+The existing tenant-wide `procurement-material-plans-v1` durable and relay
+publisher ACL are reused. Use this mode only on the exclusive disposable
+broker; never run it alongside another organization's worker on that durable.
+
+The existing [v1 event](../../contracts/schemas/nats-inventory-material-plan-netted-v1.json)
+has no warehouse field. Inventory restricts both staging and publication to
+the seeded Automation warehouse; Procurement persists the matching fixed
+warehouse binding in the draft alongside the scoped order, line, plan and
+original event ID. The worker validates the Inventory producer, user actor,
+Automation scope and exact buy row. The existing inbox and draft transaction
+acks an identical replay and quarantines conflicting facts. The v1 proposal
+read keeps its existing response shape.
+
+For `NM2-AUT-00001`, the scoped catalog maps `NM2-AUT-SF-00001` for
+`NM2-AUT-SUPPLIER` to the required Article. Procurement's seeded
+`NM2-AUT-Q-00001` is a non-binding draft for 12 EA. Obtain supplier-confirmed
+terms for 4 EA and a policy covering the Automation organization before
+seeking approval. The existing preview policy covers the legacy organization.
+The handoff creates no commercial terms or approvals.
+
+To disable the proof, stop its relay and worker. Retain the committed proposals
+for authorized readback, or remove the disposable stack and its volumes.

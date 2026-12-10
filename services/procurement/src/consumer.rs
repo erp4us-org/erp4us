@@ -1,7 +1,7 @@
 use crate::{
     Scope, configured_scope,
     drafts::{Failure, Store},
-    material_plan::{STREAM, decode, subject},
+    material_plan::{AUTOMATION_SCOPE, STREAM, decode, subject},
     query::exact_handoff::{self, Admission, InventoryBinding},
     required,
     terms_store::{WriteGuard, ensure_collection},
@@ -9,7 +9,7 @@ use crate::{
 use axum::http::StatusCode;
 use erp4us_messaging::{AckKind, ConnectOptions, Connection, consumer, stream};
 use futures_util::StreamExt;
-use std::{future::Future, io, time::Duration};
+use std::{env, future::Future, io, time::Duration};
 use tokio::time::{sleep, timeout};
 
 const DURABLE: &str = "procurement-material-plans-v1";
@@ -82,7 +82,7 @@ fn check_policy(
 }
 
 pub(super) async fn provision() -> io::Result<()> {
-    let scope = configured_scope().map_err(io::Error::other)?;
+    let (scope, _) = v1_scope()?;
     let filter = subject(scope).map_err(broker_unavailable)?;
     let broker = connect("provisioner", "_INBOX.procurement-inventory").await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
@@ -96,6 +96,27 @@ pub(super) async fn provision() -> io::Result<()> {
         .await
         .map_err(broker_unavailable)?;
     check_policy(durable.cached_info(), STREAM, DURABLE, &filter)
+}
+
+fn v1_scope() -> io::Result<(Scope, bool)> {
+    let scope = configured_scope().map_err(io::Error::other)?;
+    let automation = match env::var("ERP4US_PROCUREMENT_AUTOMATION_PROOF").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => {
+            return Err(io::Error::other(
+                "Invalid ERP4US_PROCUREMENT_AUTOMATION_PROOF setting",
+            ));
+        }
+    };
+    if (automation && scope != AUTOMATION_SCOPE)
+        || (!automation && scope.organization_id == AUTOMATION_SCOPE.organization_id)
+    {
+        return Err(io::Error::other(
+            "Procurement Automation proof scope mismatch",
+        ));
+    }
+    Ok((scope, automation))
 }
 
 fn retry_delay(delivered: i64) -> Option<Duration> {
@@ -182,11 +203,18 @@ async fn persist_delivery(
 }
 
 pub(super) async fn consume() -> io::Result<()> {
-    let scope = configured_scope().map_err(io::Error::other)?;
+    let (scope, automation) = v1_scope()?;
     let filter = subject(scope).map_err(broker_unavailable)?;
     let store = Store::open().await?;
     let broker = connect("procurement_inventory", "_INBOX.procurement-inventory").await?;
-    consume_from(&broker, &store, scope, &filter, PlanConsumer::Legacy).await
+    consume_from(
+        &broker,
+        &store,
+        scope,
+        &filter,
+        PlanConsumer::V1 { automation },
+    )
+    .await
 }
 
 pub(super) async fn consume_exact() -> io::Result<()> {
@@ -216,14 +244,14 @@ pub(super) async fn consume_exact() -> io::Result<()> {
 }
 
 enum PlanConsumer<'a> {
-    Legacy,
+    V1 { automation: bool },
     Exact(Admission<'a>),
 }
 
 impl PlanConsumer<'_> {
     fn binding(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Legacy => (STREAM, DURABLE),
+            Self::V1 { .. } => (STREAM, DURABLE),
             Self::Exact(_) => (exact_handoff::STREAM, EXACT_DURABLE),
         }
     }
@@ -245,10 +273,13 @@ impl PlanConsumer<'_> {
         // Only quarantine writes are retried beyond the final business attempt.
         let exhausted = delivered > RETRY.len() as i64 + 1;
         match self {
-            Self::Legacy => {
-                let Some(event) = decode(scope, filter, subject, Some(headers), body) else {
+            Self::V1 { automation } => {
+                let Some(mut event) = decode(scope, filter, subject, Some(headers), body) else {
                     return INVALID;
                 };
+                if *automation && !event.bind_automation() {
+                    return INVALID;
+                }
                 if exhausted {
                     return Action::Quarantine("retry-exhausted");
                 }

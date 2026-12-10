@@ -27,7 +27,7 @@ The example starts an isolated, disposable MongoDB replica set, provisions an In
 
 The [disposable owner test](../../tests/integration/novamotion_sales_admission.py)
 sets `ERP4US_INVENTORY_AUTOMATION_PROOF=1` on `seed-preview`, `serve`,
-`provision-consumer` and `consume`. All four require the same configured
+`provision-consumer`, `consume` and `relay-plans`. All require the same configured
 tenant, Automation organization and dedicated warehouse as the
 [test overlay](../../tests/integration/compose.novamotion-v2.yaml). The seed
 admits `NM2-AUT-00002/A` at zero and `NM2-AUT-00001` with two physical EA.
@@ -40,12 +40,11 @@ of `inventory-sales-v1`. The broker subject is tenant-wide and the durable
 cannot fan out by organization; another Inventory consumer on that durable
 could take a delivery intended for Automation. Concurrent multi-company
 consumption needs a separate reviewed broker and consumer design. The proof
-accepts an authorized confirmed line and saves the legacy material plan.
-Procurement handoff is denied for this warehouse even if the default API is
-restarted over the same store. The retained Procurement worker is configured
-for the legacy organization; it has no approved Automation supplier, terms or
-approval workflow in this proof. Receiving, production and dispatch are also
-outside this mode.
+accepts an authorized confirmed line and saves the v1 material plan. A caller
+with `inventory.material-plan.send` can explicitly hand off its single
+4 EA uncovered component row. The default API still denies handoff for this
+warehouse, even over the same store. See the [exclusive Procurement proof](../procurement/README.md#novamotion-automation-handoff-proof)
+for the worker switch and remaining buyer prerequisites.
 
 The option is disabled by default and cannot be combined with the legacy
 execution proof. To roll back, stop the Automation roles; preserve committed

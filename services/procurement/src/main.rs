@@ -88,7 +88,7 @@ struct Proposal {
     source: Shortage,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Scope {
     tenant_id: Uuid,
     organization_id: Uuid,

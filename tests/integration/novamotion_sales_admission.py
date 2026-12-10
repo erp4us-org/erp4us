@@ -1,16 +1,19 @@
 """Exercise the Automation order and material plan on disposable owners."""
 
 import base64
+from copy import deepcopy
 import json
 import os
 import subprocess
 from time import sleep
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 from delivery import eventually
-from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, company_catalog, token
+from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, company_buyer, company_catalog, token
 from novamotion_companies import fixture_id
 from novamotion_scenario import fixture_id as v1_fixture_id
+from novamotion_supplier_quotes import mapping_path, sample
+from procurement_handoff import PROCUREMENT, STREAM as PLAN_STREAM, SUBJECT as PLAN_SUBJECT, acked as plan_acked, publish_fixture
 from sales_confirmation import STREAM, SUBJECT, js_query
 from sales_inventory import COMPOSE, INVENTORY, WAREHOUSE, broker_request, manage
 from smoke import base as MASTER_DATA
@@ -27,6 +30,7 @@ REVISION = "A"
 PRICE = "1290.00"
 AUTOMATION_WAREHOUSE = "a295097f-937a-4fcb-99c8-6bf86ca3ad98"
 COMPONENT = "NM2-AUT-00001"
+AUTOMATION_COMPOSE = ["docker", "compose"]
 
 
 def call(origin, path, *, bearer, scope, expected=200, body=None):
@@ -110,7 +114,145 @@ def replay_confirmation(order, scope):
         manage("start", "sales-relay")
 
 
-def execute_inventory(draft, scope, timber, legacy, v1_order):
+def check_supplier_prerequisite(automation, scope):
+    buyer = {"bearer": token(subject=company_buyer(automation)), "scope": scope}
+    path, binding, terms = sample(automation, 1)
+    assert call(MASTER_DATA, mapping_path(binding), **buyer) == {"articleId": terms["article_id"]}
+    article = call(MASTER_DATA, f"/v1/articles/{terms['article_id']}",
+                   bearer=token(subject="synthetic-automation-planner"), scope=scope)
+    assert (article["tenant_id"], article["organization_id"]) == scope
+    assert article["sku"] == COMPONENT
+    supplier = call(MASTER_DATA, f"/v1/partners/{terms['supplier_id']}", **buyer)
+    assert (supplier["tenant_id"], supplier["organization_id"]) == scope
+    assert supplier["code"] == "NM2-AUT-SUPPLIER" and supplier["roles"] == ["supplier"]
+    quote = call(PROCUREMENT, path, **buyer)
+    assert quote["status"] == "draft"
+    saved = quote["calculation"]["terms"]
+    assert (saved["article_id"], saved["supplier_id"], saved["quote_reference"]) == (
+        article["id"], supplier["id"], "NM2-AUT-Q-00001",
+    )
+    assert quote["calculation"]["stock_quantity"] == {"value": "12", "unit": "EA"}
+    print(f"Scoped candidate {supplier['code']} / NM2-AUT-Q-00001 is a draft for 12 EA; "
+          "obtain confirmed terms for 4 EA and a policy covering Automation before seeking approval")
+
+
+def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_plan):
+    subject = "synthetic-automation-handoff-check"
+    sender = {"bearer": token(subject=subject), "scope": scope}
+    reader = {"bearer": token(subject="synthetic-automation-proposal-reader"), "scope": scope}
+    v1_proposal_path = f"/v1/procurement/proposals/by-plan/{v1_plan['id']}"
+    v1_proposal = call(PROCUREMENT, v1_proposal_path, **legacy)
+    last_legacy = js_query("MSG.GET", {"last_by_subj": PLAN_SUBJECT})["message"]
+    eventually(lambda: plan_acked(last_legacy["seq"]), "legacy Procurement acknowledgement")
+    manage("stop", "inventory-plan-relay")
+    subprocess.run([*AUTOMATION_COMPOSE, "stop", "procurement-worker"], check=True, timeout=45)
+
+    for service, override, reason in (
+        ("inventory-plan-relay", "ERP4US_INVENTORY_AUTOMATION_PROOF=0", "explicit Automation proof opt-in"),
+        ("procurement-worker", "ERP4US_PROCUREMENT_AUTOMATION_PROOF=0", "Automation proof scope mismatch"),
+        ("procurement-worker", f"PROCUREMENT_ORGANIZATION_ID={timber[1]}", "Automation proof scope mismatch"),
+    ):
+        result = subprocess.run(
+            [*AUTOMATION_COMPOSE, "run", "--rm", "-T", "--no-deps", "-e", override, service],
+            capture_output=True, text=True, timeout=40,
+        )
+        assert result.returncode != 0 and reason in result.stderr, (service, reason)
+
+    proposal_path = f"/v1/procurement/proposals/by-plan/{plan['id']}"
+    call(PROCUREMENT, proposal_path, **reader, expected=404)
+    call(INVENTORY, path, **planner, body=b"", expected=403)
+    call(INVENTORY, path, **{**sender, "scope": timber}, body=b"", expected=403)
+    call(INVENTORY, path, **{**sender, "scope": (OTHER_TENANT, EXTERNAL_ORGANIZATION)}, body=b"", expected=403)
+    call(INVENTORY, path, **sender, body=b'{"buyRows":[]}', expected=400)
+    call(INVENTORY, path, **planner, expected=404)
+    pending = call(INVENTORY, path, **sender, body=b"", expected=201)
+    assert pending["plan_id"] == plan["id"] and pending["state"] == "pending"
+    assert call(INVENTORY, path, **sender, body=b"") == pending
+    assert call(INVENTORY, path, **planner) == pending
+
+    subprocess.run([*AUTOMATION_COMPOSE, "run", "--rm", "-T", "--no-deps", "procurement-consumer-init"],
+                   check=True, timeout=45)
+    subprocess.run([*AUTOMATION_COMPOSE, "up", "--no-build", "-d", "--no-deps", "inventory-plan-relay",
+                    "procurement-worker"], check=True, timeout=45)
+    published = {**pending, "state": "published"}
+    eventually(lambda: call(INVENTORY, path, **planner) == published, "Automation handoff publication")
+    message = js_query("MSG.GET", {"last_by_subj": PLAN_SUBJECT})["message"]
+    event = json.loads(base64.b64decode(message["data"]))
+    expected_rows = [{"sku": COMPONENT, "revision": None, "unit": "EA", "pieces": "4"}]
+    assert event["messageId"] == pending["event_id"] and event["sourceService"] == "erp4us.inventory"
+    assert (event["tenantId"], event["organizationId"]) == scope
+    assert event["actor"] == {"id": str(uuid5(UUID(scope[1]), subject)), "kind": "user"}
+    assert event["causationId"] == event["correlationId"] == plan["source_event_id"]
+    assert event["payload"] == {
+        "planId": plan["id"], "orderId": plan["order_id"], "lineId": plan["line_id"],
+        "bom": {"sku": SKU, "revision": REVISION}, "buyRows": expected_rows,
+    }
+    eventually(lambda: plan_acked(message["seq"]), "Automation Procurement acknowledgement")
+    proposal = call(PROCUREMENT, proposal_path, **reader)
+    assert UUID(proposal["proposal_id"]).int != 0
+    assert proposal == {"proposal_id": proposal["proposal_id"], "plan_id": plan["id"],
+                        "order_id": plan["order_id"], "line_id": plan["line_id"],
+                        "status": "draft", "bom": event["payload"]["bom"], "lines": expected_rows}
+    call(PROCUREMENT, proposal_path, **{**reader, "scope": timber}, expected=403)
+    call(PROCUREMENT, proposal_path, **{**reader, "scope": (OTHER_TENANT, EXTERNAL_ORGANIZATION)}, expected=403)
+    call(PROCUREMENT, proposal_path, **legacy, expected=404)
+    call(PROCUREMENT, v1_proposal_path, **reader, expected=404)
+    for suffix in ("/terms", "/approval", "/purchase-orders"):
+        call(PROCUREMENT, proposal_path + suffix, **reader, expected=404)
+    check_supplier_prerequisite(automation, scope)
+
+    # Lose the relay's local publication marker and restart the real worker
+    # against the same durable. Re-deliver the committed Inventory bytes.
+    subprocess.run([*AUTOMATION_COMPOSE, "stop", "inventory-plan-relay", "procurement-worker"],
+                   check=True, timeout=45)
+    key = dict(tenantId=scope[0], organizationId=scope[1], orderId=plan["order_id"], lineId=plan["line_id"])
+    selector = json.dumps({"_id": key, "handoff.event_id": pending["event_id"], "handoff.pending": False})
+    assert mongo_eval(COMPOSE, "print(db.getSiblingDB('inventory').material_plans.updateOne("
+                      f"{selector}, {{$set: {{'handoff.pending': true}},"
+                      "$unset: {'handoff.published_at': ''}}).modifiedCount)") == 1
+    sleep(2.1)
+    subprocess.run([*AUTOMATION_COMPOSE, "start", "inventory-plan-relay", "procurement-worker"],
+                   check=True, timeout=45)
+    eventually(lambda: call(INVENTORY, path, **planner) == published, "Automation handoff replay publication")
+    replay = js_query("MSG.GET", {"last_by_subj": PLAN_SUBJECT})["message"]
+    assert replay["seq"] > message["seq"] and replay["data"] == message["data"]
+    eventually(lambda: plan_acked(replay["seq"]), "Automation Procurement replay acknowledgement")
+
+    foreign = {**event, "messageId": str(uuid4()), "organizationId": timber[1]}
+    invalid_actor = {**event, "messageId": str(uuid4()), "actor": {**event["actor"], "id": str(UUID(int=0))}}
+    conflicting = deepcopy(event)
+    conflicting["messageId"] = str(uuid4())
+    conflicting["payload"]["lineId"] = str(uuid4())
+    for rejected, reason in ((foreign, "invalid-or-forbidden-envelope"),
+                             (invalid_actor, "invalid-or-forbidden-envelope"),
+                             (conflicting, "conflicting-plan")):
+        sequence = publish_fixture(rejected)
+        quarantine = json.dumps({"_id": f"{PLAN_STREAM}:{sequence}", "reason": reason})
+        eventually(lambda: mongo_eval(COMPOSE, "print(db.getSiblingDB('procurement')."
+                   f"material_plan_quarantine.countDocuments({quarantine}))"), reason)
+
+    draft_key = json.dumps({"tenantId": scope[0], "organizationId": scope[1], "planId": plan["id"]})
+    proof = mongo_eval(COMPOSE, "const proc = db.getSiblingDB('procurement');"
+                       f"const draft = proc.material_plan_drafts.findOne({{_id: {draft_key}}});"
+                       f"const scope = {{'_id.tenantId': '{scope[0]}', '_id.organizationId': '{scope[1]}'}};"
+                       "print(JSON.stringify({warehouse: draft.warehouseId, source: draft.sourceEventId,"
+                       "drafts: proc.material_plan_drafts.countDocuments(scope),"
+                       f"linked: proc.material_plan_drafts.countDocuments({{'_id.planId': '{plan['id']}'}}),"
+                       "inbox: proc.material_plan_inbox.countDocuments(scope)}))")
+    assert proof == {
+        "warehouse": AUTOMATION_WAREHOUSE, "source": pending["event_id"], "drafts": 1, "linked": 1, "inbox": 1,
+    }
+    subprocess.run([*AUTOMATION_COMPOSE, "restart", "procurement"], check=True, timeout=45)
+    wait_until_ready(PROCUREMENT)
+    assert call(PROCUREMENT, proposal_path, **reader) == proposal
+    assert call(PROCUREMENT, v1_proposal_path, **legacy) == v1_proposal
+    assert call(INVENTORY, path, **sender, body=b"") == published
+    subprocess.run([*AUTOMATION_COMPOSE, "stop", "inventory-plan-relay", "procurement-worker"],
+                   check=True, timeout=45)
+    return sender
+
+
+def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
     buyer = {"bearer": token(subject="synthetic-automation-allocator"), "scope": scope}
     confirmer = {"bearer": token(subject="synthetic-automation-confirmer"), "scope": scope}
     path = f"/v1/inventory/reservations/{draft['id']}/{draft['line']['id']}"
@@ -178,8 +320,6 @@ def execute_inventory(draft, scope, timber, legacy, v1_order):
     assert request(plan_path, b"", origin=INVENTORY, **legacy)[0] == 403
     call(INVENTORY, f"/v1/inventory/warehouses/{WAREHOUSE}/stock-threshold?unit=EA&threshold=10",
          **buyer, expected=403)
-    handoff = {"bearer": token(subject="synthetic-automation-handoff-check"), "scope": scope}
-    assert request(plan_path + "/procurement-handoff", b"", origin=INVENTORY, **handoff)[0] == 404
 
     assert call(SALES, detail + "/confirmation", **confirmer, body=command) == confirmed
     replay_confirmation(confirmed, scope)
@@ -207,11 +347,16 @@ def execute_inventory(draft, scope, timber, legacy, v1_order):
     inbox_id = json.dumps({"tenantId": scope[0], "organizationId": scope[1], "messageId": event_id})
     assert mongo_eval(COMPOSE, f"print(db.getSiblingDB('inventory').sales_inbox.countDocuments("
                               f"{{_id: {inbox_id}}}))") == 1
+    handoff_path = plan_path + "/procurement-handoff"
+    sender = execute_handoff(plan, handoff_path, automation, scope, timber, legacy, buyer, v1_plan)
+    assert stock(scope) == committed
+    assert call(INVENTORY, path, **buyer) == reservation
+    assert call(INVENTORY, plan_path, **buyer) == plan
     manage("stop", "inventory-worker")
     manage("up", "--no-build", "-d", "--no-deps", "inventory")
     wait_until_ready(INVENTORY)
     assert call(INVENTORY, v1_path, **legacy) == v1_plan
-    assert request(plan_path + "/procurement-handoff", b"", origin=INVENTORY, **handoff)[0] == 403
+    call(INVENTORY, handoff_path, **sender, body=b"", expected=403)
 
 
 def main():
@@ -292,8 +437,8 @@ def main():
     call(SALES, detail, **neighbor, expected=403)
     assert call(MANUFACTURING, PRODUCTS, **legacy) == v1_products
     assert call(SALES, v1_detail, **legacy) == v1_order
-    execute_inventory(saved, scope, timber, legacy, v1_order)
-    print("Automation authorized confirmation, scoped Inventory holds and shortage, saved plan, replay and v1 isolation passed")
+    execute_inventory(saved, automation, scope, timber, legacy, v1_order)
+    print("Automation scoped Sales, Inventory plan and 4 EA Procurement proposal survived replay with v1 isolation")
 
 
 if __name__ == "__main__":

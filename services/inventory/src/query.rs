@@ -209,17 +209,18 @@ pub(super) async fn serve(
             "/v1/inventory/reservations/{order_id}/{line_id}/material-plan",
             get(material_plan::get).post(material_plan::create),
         );
-    let router =
-        if automation.is_some() {
-            router
-        } else {
-            router
-            .route(material_plan::shortages::PATH, get(material_plan::shortages::get))
-            .route(
-                "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff",
-                get(material_plan::handoff::get).post(material_plan::handoff::send),
-            )
-        };
+    let router = router.route(
+        "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff",
+        get(material_plan::handoff::get).post(material_plan::handoff::send),
+    );
+    let router = if automation.is_some() {
+        router
+    } else {
+        router.route(
+            material_plan::shortages::PATH,
+            get(material_plan::shortages::get),
+        )
+    };
     let router = router
         .layer(DefaultBodyLimit::max(1024))
         .layer(middleware::from_fn(
