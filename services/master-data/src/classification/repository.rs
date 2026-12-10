@@ -5,7 +5,7 @@ use crate::{
 };
 use mongodb::{
     Collection, Database, IndexModel,
-    bson::{DateTime, Document, doc},
+    bson::{DateTime, doc},
     error::Result,
     options::{Acknowledgment, CollectionOptions, Hint, IndexOptions, ReadConcern, WriteConcern},
 };
@@ -175,15 +175,20 @@ pub(super) async fn publish_class(
         .start_transaction()
         .write_concern(majority_write())
         .max_commit_time(DB_TIMEOUT)
-        .and_run2(async |session| {
-            history.insert_one(&record).session(&mut *session).await?;
-            current
-                .replace_one(selector.clone(), &record)
-                .upsert(true)
-                .session(session)
-                .await?;
-            Ok(())
-        })
+        .and_run(
+            (history, current, selector, &record),
+            |session, (history, current, selector, record)| {
+                Box::pin(async move {
+                    history.insert_one(*record).session(&mut *session).await?;
+                    current
+                        .replace_one(selector.clone(), *record)
+                        .upsert(true)
+                        .session(session)
+                        .await?;
+                    Ok(())
+                })
+            },
+        )
         .await
         .map_err(Store::classify_insert)?;
     Ok(record.body)
