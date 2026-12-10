@@ -61,7 +61,7 @@ pub(crate) struct Article {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ArticleSummary {
     #[serde(rename(deserialize = "_id"), with = "uuid::serde::hyphenated")]
-    id: Uuid,
+    pub(crate) id: Uuid,
     pub(crate) sku: String,
     pub(crate) name: String,
     revision: u32,

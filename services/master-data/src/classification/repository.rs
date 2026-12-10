@@ -1,11 +1,11 @@
-use super::model::{Attribute, Class};
+use super::model::{Assignment, Attribute};
 use crate::{
     domain::Scope,
     store::{InsertError, Store},
 };
 use mongodb::{
     Collection, Database, IndexModel,
-    bson::{DateTime, doc},
+    bson::{DateTime, Document, doc},
     error::Result,
     options::{Acknowledgment, CollectionOptions, Hint, IndexOptions, ReadConcern, WriteConcern},
 };
@@ -17,10 +17,13 @@ pub(super) const ATTRIBUTES: &str = "classification_attributes";
 pub(super) const CLASSES: &str = "article_class_revisions";
 pub(super) const CURRENT_CLASSES: &str = "article_class_current";
 pub(super) const ASSIGNMENTS: &str = "article_classification_revisions";
+pub(super) const CURRENT_ASSIGNMENTS: &str = "article_classification_current";
 const DB_TIMEOUT: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: i32 = 1;
 const LIST_ID_INDEX: &str = "classification_scope_id_v1";
 const LIST_NAME_INDEX: &str = "classification_scope_name_id_v1";
+const CLASS_ARTICLES_INDEX: &str = "classification_scope_class_revision_id_v1";
+const EXACT_ARTICLES_INDEX: &str = "classification_scope_class_revision_value_id_v1";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Record<T> {
@@ -91,9 +94,9 @@ pub(crate) async fn ensure_indexes(database: &Database) -> Result<()> {
             .max_time(DB_TIMEOUT)
             .await?;
     }
-    for name in [ATTRIBUTES, CURRENT_CLASSES] {
+    for name in [ATTRIBUTES, CURRENT_CLASSES, CURRENT_ASSIGNMENTS] {
         collection::<Attribute>(database, name)
-            .create_indexes([
+            .create_index(
                 IndexModel::builder()
                     .keys(doc! { "tenant_id": 1, "organization_id": 1, "id": 1 })
                     .options(
@@ -104,6 +107,13 @@ pub(crate) async fn ensure_indexes(database: &Database) -> Result<()> {
                             .build(),
                     )
                     .build(),
+            )
+            .max_time(DB_TIMEOUT)
+            .await?;
+    }
+    for name in [ATTRIBUTES, CURRENT_CLASSES] {
+        collection::<Attribute>(database, name)
+            .create_index(
                 IndexModel::builder()
                     .keys(doc! { "tenant_id": 1, "organization_id": 1, "body.name": 1, "id": 1 })
                     .options(
@@ -113,17 +123,45 @@ pub(crate) async fn ensure_indexes(database: &Database) -> Result<()> {
                             .build(),
                     )
                     .build(),
-            ])
+            )
             .max_time(DB_TIMEOUT)
             .await?;
     }
-    reconcile_current_classes(database).await
+    let class_key = doc! {
+        "tenant_id": 1, "organization_id": 1, "body.class_id": 1, "body.class_revision": 1,
+    };
+    let mut exact_key = class_key.clone();
+    exact_key.extend(doc! {
+        "body.values.attribute_id": 1, "body.values.nominal.type": 1, "body.values.nominal.value": 1,
+    });
+    for (mut keys, name) in [
+        (class_key, CLASS_ARTICLES_INDEX),
+        (exact_key, EXACT_ARTICLES_INDEX),
+    ] {
+        keys.insert("id", 1);
+        collection::<Assignment>(database, CURRENT_ASSIGNMENTS)
+            .create_index(
+                IndexModel::builder()
+                    .keys(keys)
+                    .options(
+                        IndexOptions::builder()
+                            .name(name.to_owned())
+                            .collation(Store::binary_collation())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .max_time(DB_TIMEOUT)
+            .await?;
+    }
+    reconcile_current(database, CLASSES, CURRENT_CLASSES).await?;
+    reconcile_current(database, ASSIGNMENTS, CURRENT_ASSIGNMENTS).await
 }
 
-async fn reconcile_current_classes(database: &Database) -> Result<()> {
+async fn reconcile_current(database: &Database, history: &str, current: &str) -> Result<()> {
     // History is authoritative. Rebuild missing heads at startup, including
     // pre-discovery data, without replacing a newer transactional publication.
-    let mut result = collection::<Class>(database, CLASSES)
+    let mut result = collection::<Attribute>(database, history)
         .aggregate([
             doc! { "$sort": { "tenant_id": 1, "organization_id": 1, "id": 1, "revision": -1 } },
             doc! { "$group": {
@@ -133,7 +171,7 @@ async fn reconcile_current_classes(database: &Database) -> Result<()> {
             doc! { "$replaceWith": "$current" },
             doc! { "$unset": "_id" },
             doc! { "$merge": {
-                "into": CURRENT_CLASSES,
+                "into": current,
                 "on": ["tenant_id", "organization_id", "id"],
                 "whenNotMatched": "insert",
                 "whenMatched": [{ "$replaceWith": { "$cond": [
@@ -151,16 +189,17 @@ async fn reconcile_current_classes(database: &Database) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn publish_class(
+pub(super) async fn append_with_current<T: Serialize + Send + Sync>(
     store: &Store,
     scope: Scope,
     id: Uuid,
     revision: i32,
-    class: Class,
-) -> std::result::Result<Class, InsertError> {
-    let record = Record::new(scope, id, revision, class);
-    let history = collection::<Class>(store.database(), CLASSES);
-    let current = collection::<Class>(store.database(), CURRENT_CLASSES);
+    body: T,
+    (history, current): (&str, &str),
+) -> std::result::Result<T, InsertError> {
+    let record = Record::new(scope, id, revision, body);
+    let history = collection::<T>(store.database(), history);
+    let current = collection::<T>(store.database(), current);
     let mut selector = Store::scope_selector(scope);
     selector.insert("id", id.to_string());
     let mut session = store
@@ -169,8 +208,7 @@ pub(super) async fn publish_class(
         .start_session()
         .await
         .map_err(InsertError::Database)?;
-    // The unique history key arbitrates competing publishers of the next
-    // revision. Retrying transient errors keeps the history and its head atomic.
+    // The unique history key arbitrates competing appends of the next revision.
     session
         .start_transaction()
         .write_concern(majority_write())
@@ -209,6 +247,50 @@ pub(super) async fn list<T: DeserializeOwned + Send + Sync>(
         }
         None => LIST_ID_INDEX,
     };
+    page(target, selector, index, after, limit).await
+}
+
+pub(super) async fn list_assigned(
+    store: &Store,
+    scope: Scope,
+    class: (Uuid, i32),
+    exact: Option<(Uuid, &str, &str)>,
+    after: Option<Uuid>,
+    limit: u8,
+) -> Result<(Vec<Record<Assignment>>, Option<Uuid>)> {
+    let mut selector = Store::scope_selector(scope);
+    selector.extend(doc! { "body.class_id": class.0.to_string(), "body.class_revision": class.1 });
+    let index = if let Some((attribute_id, kind, value)) = exact {
+        // All three terms must match the same assignment slot.
+        selector.insert(
+            "body.values",
+            doc! { "$elemMatch": {
+                "attribute_id": attribute_id.to_string(),
+                "nominal.type": kind,
+                "nominal.value": value,
+            }},
+        );
+        EXACT_ARTICLES_INDEX
+    } else {
+        CLASS_ARTICLES_INDEX
+    };
+    page(
+        &collection(store.database(), CURRENT_ASSIGNMENTS),
+        selector,
+        index,
+        after,
+        limit,
+    )
+    .await
+}
+
+async fn page<T: DeserializeOwned + Send + Sync>(
+    target: &Collection<Record<T>>,
+    mut selector: Document,
+    index: &str,
+    after: Option<Uuid>,
+    limit: u8,
+) -> Result<(Vec<Record<T>>, Option<Uuid>)> {
     if let Some(after) = after {
         selector.insert("id", doc! { "$gt": after.to_string() });
     }

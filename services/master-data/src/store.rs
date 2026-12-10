@@ -418,6 +418,33 @@ impl Store {
         doc! { "_id": 1, "sku": 1, "name": 1, "revision": 1 }
     }
 
+    pub(crate) async fn article_summaries(
+        &self,
+        scope: Scope,
+        ids: impl Iterator<Item = Uuid>,
+    ) -> mongodb::error::Result<BTreeMap<Uuid, ArticleSummary>> {
+        let ids: Vec<_> = ids.map(|id| id.to_string()).collect();
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut selector = Self::scope_selector(scope);
+        selector.insert("_id", doc! { "$in": ids });
+        let mut cursor = self
+            .articles
+            .clone_with_type::<ArticleSummary>()
+            .find(selector)
+            .projection(Self::article_summary_projection())
+            .hint(Hint::Name("_id_".into()))
+            .max_time(ARTICLE_LOOKUP_MAX_TIME)
+            .await?;
+        let mut articles = BTreeMap::new();
+        while cursor.advance().await? {
+            let article = cursor.deserialize_current()?;
+            articles.insert(article.id, article);
+        }
+        Ok(articles)
+    }
+
     pub(crate) fn binary_collation() -> Collation {
         Collation::builder().locale("simple").build()
     }

@@ -36,10 +36,13 @@ def validator(name):
                                 format_checker=FormatChecker())
 
 
-def api_validator(api, schema):
-    return Draft202012Validator({
+def api_validator(api, schema, *, path=None):
+    wrapper = {
         "$ref": f"#/components/schemas/{schema}", "components": api["components"],
-    }, format_checker=FormatChecker())
+    }
+    if path is not None:
+        wrapper["$id"] = path.as_uri()
+    return Draft202012Validator(wrapper, registry=registry, format_checker=FormatChecker())
 
 
 def check_article_classification(api):
@@ -113,6 +116,24 @@ def check_article_classification(api):
         assert not page.is_valid({"items": [{key: value for key, value in item.items() if key != "id"}]})
         if suffix == "classes":
             assert not page.is_valid({"items": [{**item, "revision": 0}]})
+
+    path = api["paths"]["/v1/classification/classes/{id}/revisions/{revision}/articles"]
+    operation = path["get"]
+    assert set(operation["responses"]) == {"200", "400", "401", "403", "404", "422", "503"}
+    assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ClassifiedArticlePage",
+    }
+    query = {p["name"]: p["schema"] for p in path["parameters"] if p.get("in") == "query"}
+    assert set(query) == {"attribute_id", "type", "value", "after", "limit"}
+    assert query["type"]["enum"] == ["text", "enum"]
+    page = api_validator(api, "ClassifiedArticlePage", path=OPENAPI)
+    item = {"id": str(uuid4()), "sku": "NM-SCREW", "name": "Fastening screw",
+            "revision": 1, "assignment_revision": 2}
+    page.validate({"items": []})
+    page.validate({"items": [item], "next_after": item["id"]})
+    assert not page.is_valid({"items": [{**item, "assignment_revision": 0}]})
+    assert not page.is_valid({"items": [{**item, "stock": 0}]})
+    assert not page.is_valid({"items": [item], "next_after": None})
 
 
 def check_execution_readiness_api(inventory):

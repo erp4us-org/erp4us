@@ -48,9 +48,9 @@ Every call uses verified tenant and organization through the existing identity
 policy. Grants are opt-in. A caller without the operation grant receives 403;
 an exact read with an authorized foreign scope receives the same 404 as a
 missing record. References outside the write's scope cannot be used. The JSON
-body limit is 4 KiB. No changes are made to Article registration, search, read,
-events or unit roles. A competing writer cannot overwrite a revision; after
-409 or an uncertain result,
+body limit is 4 KiB. Existing Article registration, ordinary reads, search,
+events and unit roles keep their contracts. A competing writer cannot overwrite
+a revision; after 409 or an uncertain result,
 GET the exact resource and compare before deciding whether to submit another
 revision.
 
@@ -75,19 +75,56 @@ read grants where historical access is required. An older binary can resume
 legacy Article operations with the new collections retained. Back up or restore
 classification definitions, class revisions and assignments together with the
 Articles and units in the same Master Data database. The `article_class_current`
-collection is derived; it can be left out of a restore. Startup reconciles it
-from the latest immutable revisions before serving requests. Publication
-inserts the immutable revision and updates its current row in one majority
-transaction on the existing replica set. Both list paths use scoped indexes
-and fetch at most one extra row to establish continuation. Stop pre-discovery
-class writers before upgrading: older binaries can publish to history but
-do not maintain the current rows. If rolling back, stop the newer service
-before resuming the old writers; startup reconciliation catches up on the
-next upgrade.
+and `article_classification_current` collections are derived; both can be left
+out of a restore. Startup reconciles them from the latest immutable revisions
+before serving requests. Publishing a class or appending an assignment inserts
+the immutable revision and updates its current row in one majority
+transaction on the existing replica set. Stop older class and assignment
+writers before upgrading: older binaries can append to history without
+maintaining the corresponding current rows. If rolling back, stop the newer
+service before resuming the old writers; startup reconciliation catches up on
+the next upgrade.
+
+## Find catalog Articles by exact classification
+
+With both `master-data.classification.read` and `master-data.article.read`,
+call `GET /v1/classification/classes/{id}/revisions/{revision}/articles`.
+Use an exact published revision and a definition ID from one of its slots.
+For example, append `?attribute_id=<Thread ID>&type=text&value=M8`, or use
+the material definition with `type=enum&value=Stainless+steel`. If all three
+parameters are omitted the query lists by class revision alone. An unknown
+optional value can appear in that list but never matches an equality filter;
+it is not a recorded `0`. One text or enum predicate is supported per call.
+There is no trimming, case folding, unit conversion or similarity inference.
+A missing class revision in scope returns 404; an incompatible definition or
+typed value returns 422. Partial or malformed filters return 400.
+
+An Article appears only if its **current assignment** pins the requested class
+revision. Publishing a new class revision does not move existing assignments.
+After a new assignment is saved, the superseded one remains readable by its
+exact revision but cannot match the catalog filter. Each result carries its
+Article summary and the `assignment_revision` observed by the lookup. The
+page follows the same UUID cursor rules as discovery, ordered by Article ID,
+with the same limits and no shared snapshot. The lookup uses scoped compound
+indexes on current assignments, with a same-slot typed equality predicate
+and at most one extra row for continuation. It reads Article summaries by
+scoped ID for the returned page; there are no prices or stock claims.
+
+The [disposable NovaMotion v1 rehearsal](../../tests/integration/novamotion_scenario.py)
+seeds the class and definitions through
+the owner HTTP API, assigns the existing `NM-SCREW` (M8, Stainless steel)
+without changing its Article, and registers `NM-CLASS-SCREW-BRASS` (M8, Brass)
+and `NM-CLASS-SCREW-UNKNOWN` (Stainless steel, thread unconfirmed). The
+fixture uses stable definition/class IDs and Article SKUs. A replay verifies
+the exact saved facts and reuses the same Article IDs; on a fresh stack the
+two new Articles receive new owner-assigned IDs. No additional inventory or
+pricing facts are seeded. Read-only UI discovery is tracked separately
+in [UI #202](https://github.com/erp4us-org/erp4us-ui/issues/202) against #466.
 
 Later #435 slices cover boolean, range and multi-select, cardinality beyond one,
 localized labels/synonyms and validation previews. Authorized facets
-and Article detail integration belong to #437. External taxonomy mapping and
+including multi-attribute conjunctions, range filters and Article detail
+integration belong to #437. External taxonomy mapping and
 measured facts are separate. Before allowing reclassification or revisions of
 an attribute under the same ID: what compatibility and migration rules should
 preserve the meaning of existing assignments and saved filters?

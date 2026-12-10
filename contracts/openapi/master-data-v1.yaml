@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.6.0
+  version: 0.7.0
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -138,6 +138,62 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '415': { $ref: '#/components/responses/Problem' }
         '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/classification/classes/{id}/revisions/{revision}/articles:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationRevision'
+      - in: query
+        name: attribute_id
+        description: Immutable definition ID from the selected class revision.
+        schema: { $ref: '#/components/schemas/ClassificationId' }
+      - in: query
+        name: type
+        description: Explicit nominal type; supply together with attribute_id and value.
+        schema: { type: string, enum: [text, enum] }
+      - in: query
+        name: value
+        description: Exact case-sensitive value, without trimming, normalization or conversion.
+        schema: { $ref: '#/components/schemas/ClassificationText' }
+      - in: query
+        name: after
+        description: Exclusive Article ID position; reuse the same scope, class revision and filter.
+        schema: { $ref: '#/components/schemas/ClassificationId' }
+      - in: query
+        name: limit
+        schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+    get:
+      operationId: listArticlesByClassification
+      description: >
+        Requires master-data.classification.read and master-data.article.read in the verified scope.
+        Lists Articles whose current assignment is pinned to the exact published class revision in
+        the path. A historical class revision remains eligible; historical assignments do not.
+        Omit all three attribute parameters to list by class revision alone, including
+        assignments where an optional value is unknown. A value filter matches only an explicitly
+        recorded text or enum value; an unknown value never matches. No similarity or substitution
+        inference. Results are ordered by canonical Article UUID text ascending. Pages are
+        independent reads, not a snapshot. An empty page is successful.
+      responses:
+        '200':
+          description: A page of matching Articles and their selected assignment revisions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClassifiedArticlePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: The class revision does not exist in scope.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: The definition is not a slot of the selected class revision, or the value/type is incompatible.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/classification:
     parameters:
@@ -1059,6 +1115,25 @@ components:
               id: { $ref: '#/components/schemas/ClassificationId' }
               revision: { $ref: '#/components/schemas/PackRevision' }
               class: { $ref: '#/components/schemas/ArticleClassRevision' }
+        next_after: *classificationNextAfter
+    ClassifiedArticlePage:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, sku, name, revision, assignment_revision]
+            properties:
+              id: { $ref: '#/components/schemas/ClassificationId' }
+              sku: { $ref: '../schemas/register-article-v1.json#/properties/sku' }
+              name: { $ref: '../schemas/register-article-v1.json#/properties/name' }
+              revision: { type: integer, minimum: 1 }
+              assignment_revision: { $ref: '#/components/schemas/PackRevision' }
         next_after: *classificationNextAfter
     ClassificationId:
       type: string

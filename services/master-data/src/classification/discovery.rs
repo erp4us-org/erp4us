@@ -27,28 +27,33 @@ fn page_query(
     query: std::result::Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<(Option<String>, Option<Uuid>, u8)> {
     let Query(query) = query.map_err(|_| Rejection::BadQuery)?;
-    let limit = query.limit.unwrap_or(25);
-    if !(1..=50).contains(&limit)
-        || query
-            .name
-            .as_deref()
-            .is_some_and(|name| validate_article_name(name).is_err())
+    if query
+        .name
+        .as_deref()
+        .is_some_and(|name| validate_article_name(name).is_err())
     {
         return Err(Rejection::BadQuery);
     }
-    let after = query
-        .after
-        .as_deref()
+    let (after, limit) = page_position(query.after.as_deref(), query.limit)?;
+    Ok((query.name, after, limit))
+}
+
+pub(super) fn page_position(after: Option<&str>, limit: Option<u8>) -> Result<(Option<Uuid>, u8)> {
+    let limit = limit.unwrap_or(25);
+    if !(1..=50).contains(&limit) {
+        return Err(Rejection::BadQuery);
+    }
+    let after = after
         .map(|value| article_id(value).ok_or(Rejection::BadQuery))
         .transpose()?;
-    Ok((query.name, after, limit))
+    Ok((after, limit))
 }
 
 #[derive(Serialize)]
 pub(super) struct Page<T> {
-    items: Vec<T>,
+    pub(super) items: Vec<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    next_after: Option<Uuid>,
+    pub(super) next_after: Option<Uuid>,
 }
 
 #[derive(Serialize)]

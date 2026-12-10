@@ -132,6 +132,15 @@ def initialize():
                                              (OTHER_TENANT, ORGANIZATION))
             ],
         },
+        "synthetic-classified-catalog-reader": {
+            "actor_id": "411a7e4c-934e-4e8d-ae2e-86db9beb7f38",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [CLASSIFICATION_READ, "master-data.article.read"]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
         "synthetic-classification-assigner": {
             "actor_id": "bd7224af-7e55-4870-96ae-5d07739330dd",
             "grants": [

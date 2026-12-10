@@ -10,6 +10,7 @@ from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZA
 
 ATTRIBUTES = "/v1/classification/attributes"
 CLASSES = "/v1/classification/classes"
+CATALOG_READER = "synthetic-classified-catalog-reader"
 
 
 def exercise(request):
@@ -17,6 +18,7 @@ def exercise(request):
     steward = token(subject="synthetic-classification-steward")
     assigner = token(subject="synthetic-classification-assigner")
     legacy_reader = token(subject="synthetic-reader")
+    catalog_reader = token(subject=CATALOG_READER)
     checkpoints = {}
 
     def put(path, payload, expected=201, **options):
@@ -31,8 +33,8 @@ def exercise(request):
         else:
             assert result["status"] == expected
 
-    def retain(path, payload, *, location=None):
-        status, headers, result = request(path, bearer=reader)
+    def retain(path, payload, *, location=None, bearer=reader):
+        status, headers, result = request(path, bearer=bearer)
         assert (status, result) == (200, payload), (path, status, result)
         assert headers["Cache-Control"] == "no-store"
         assert headers.get("Content-Location") == location
@@ -50,6 +52,14 @@ def exercise(request):
 
     def class_path(key, revision):
         return f"/v1/classification/classes/{key}/revisions/{revision}"
+
+    def catalog_path(revision, **query):
+        path = f"{class_path(screw_class, revision)}/articles"
+        return f"{path}?{urlencode(query)}" if query else path
+
+    def article_match(article, assignment_revision):
+        return {**{key: article[key] for key in ("id", "sku", "name", "revision")},
+                "assignment_revision": assignment_revision}
 
     def named(path, name):
         return f"{path}?{urlencode({'name': name})}"
@@ -82,9 +92,11 @@ def exercise(request):
                                     bearer=steward, scope=scope)
         assert status in (201, 409), (status, result)
 
-    material, mass, thread, poles = (str(uuid4()) for _ in range(4))
+    material, mass, thread, poles, inspection = (str(uuid4()) for _ in range(5))
     screw_class, motor_class = str(uuid4()), str(uuid4())
     screw, legacy_screw = register_article("Stainless steel screw")
+    second_screw, other_screw = register_article("Brass screw")
+    unknown_screw, unknown_thread = register_article("Screw pending thread identification")
     motor, _ = register_article("Motor")
     service, _ = register_article("Engineering consultation")
     screw_current = f"{screw}/classification"
@@ -100,6 +112,7 @@ def exercise(request):
         mass: {"name": "Nominal mass", "constraint": {"type": "decimal", "unit": "G"}},
         thread: {"name": "Thread", "constraint": {"type": "text"}},
         poles: {"name": "Pole pairs", "constraint": {"type": "integer"}},
+        inspection: {"name": "Inspection code", "constraint": {"type": "text"}},
     }
     mass_path = attribute_path(mass)
     material_path = attribute_path(material)
@@ -116,7 +129,8 @@ def exercise(request):
         retain(attribute_path(key), definition)
     put(material_path, {**definitions[material], "name": "Modified material"}, 409)
 
-    screw_v1 = {"name": "Screw", "attributes": [slot(material, True), slot(mass, False), slot(thread, False)]}
+    optional_slots = [slot(thread, False), slot(inspection, False)]
+    screw_v1 = {"name": "Screw", "attributes": [slot(material, True), slot(mass, False), *optional_slots]}
     screw_v2 = {**screw_v1, "attributes": [slot(material, True), slot(mass, True), slot(thread, False)]}
     motor_v1 = {"name": "Motor", "attributes": [slot(poles, True), slot(material, False)]}
     put(class_path(screw_class, 2), screw_v2, 409)
@@ -176,10 +190,25 @@ def exercise(request):
         put(screw_first, {**without_mass, "values": invalid_values}, 422)
     assert request(screw_current, bearer=reader)[0] == 404
     put(screw_first, without_mass)
+    also_m8 = {**without_mass, "values": [value(material, "enum", "Brass"), value(thread, "text", "M8")]}
+    unresolved = {**without_mass, "values": [
+        value(material, "enum", "Stainless steel"), value(inspection, "text", "M8"),
+    ]}
+    put(f"{second_screw}/classification/revisions/1", also_m8)
+    put(f"{unknown_screw}/classification/revisions/1", unresolved)
     retain(screw_first, without_mass, location=screw_first)
     retain(screw_current, without_mass, location=screw_first)
 
     put(class_path(screw_class, 2), screw_v2)
+    m8 = {"attribute_id": thread, "type": "text", "value": "M8"}
+    matches = sorted((article_match(legacy_screw, 1), article_match(other_screw, 1)), key=lambda row: row["id"])
+    assert request(catalog_path(1, **m8), bearer=catalog_reader)[2] == {"items": matches}
+    assert request(catalog_path(1, limit=1, **m8), bearer=catalog_reader)[2] == {
+        "items": matches[:1], "next_after": matches[0]["id"],
+    }
+    assert request(catalog_path(1, limit=1, after=matches[0]["id"], **m8), bearer=catalog_reader)[2] == {
+        "items": matches[1:],
+    }
     retain(class_path(screw_class, 1), screw_v1)
     retain(class_path(screw_class, 2), screw_v2)
     retain(class_path(motor_class, 1), motor_v1)
@@ -197,6 +226,33 @@ def exercise(request):
     put(f"{screw_current}/revisions/3", without_mass, 422)  # Cannot downgrade the pinned revision.
     retain(screw_current, with_mass, location=screw_second)
     retain(screw_second, with_mass, location=screw_second)
+
+    catalog = catalog_path(1, **m8)
+    assert request(catalog, bearer=None)[0] == 401
+    for ungranted in (legacy_reader, reader, steward, assigner):
+        assert request(catalog, bearer=ungranted)[0] == 403
+    for scope in ((TENANT, EXTERNAL_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        assert request(catalog, bearer=catalog_reader, scope=scope)[0] == 403
+    assert request(catalog_path(4, **m8), bearer=catalog_reader)[0] == 404
+    for changes in ({"attribute_id": poles}, {"type": "enum"}, {"attribute_id": material}):
+        assert request(catalog_path(1, **{**m8, **changes}), bearer=catalog_reader)[0] == 422
+    assert request(catalog_path(2, **{**m8, "attribute_id": inspection}), bearer=catalog_reader)[0] == 422
+    for query in ("attribute_id=bad&type=text&value=M8", "type=text&value=M8", "limit=51",
+                  "after=bad", "type=integer", "value=M8&value=M10", "tenant_id=ignored"):
+        assert request(f"{catalog_path(1)}?{query}", bearer=catalog_reader)[0] == 400
+    for value_that_does_not_match in ("m8", "M8 ", "0", "unknown"):
+        retain(catalog_path(1, **{**m8, "value": value_that_does_not_match}), {"items": []},
+               bearer=catalog_reader)
+    retain(catalog, {"items": [article_match(other_screw, 1)]}, bearer=catalog_reader)
+    retain(catalog_path(2, **m8), {"items": [article_match(legacy_screw, 2)]}, bearer=catalog_reader)
+    retain(catalog_path(3, **m8), {"items": []}, bearer=catalog_reader)
+    retain(catalog_path(1, attribute_id=material, type="enum", value="Stainless steel"),
+           {"items": [article_match(unknown_thread, 1)]}, bearer=catalog_reader)
+    # Omitting the predicate includes the unrecorded thread; a different slot with M8 cannot match it.
+    by_id = sorted((article_match(other_screw, 1), article_match(unknown_thread, 1)), key=lambda row: row["id"])
+    retain(catalog_path(1, limit=1), {"items": by_id[:1], "next_after": by_id[0]["id"]}, bearer=catalog_reader)
+    retain(catalog_path(1, limit=1, after=by_id[0]["id"]), {"items": by_id[1:]}, bearer=catalog_reader)
+    retain(catalog_path(1, limit=1, after=by_id[1]["id"]), {"items": []}, bearer=catalog_reader)
 
     # Competing writes of the same assignment revision cannot overwrite each other.
     motor_assignment = {"class_id": motor_class, "class_revision": 1, "values": [value(poles, "integer", 2)]}
@@ -220,17 +276,28 @@ def exercise(request):
     for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
         for path in (material_path, class_path(screw_class, 1), screw_current, screw_first):
             assert request(path, bearer=reader, scope=scope)[0] == 404
+        assert request(catalog, bearer=catalog_reader, scope=scope)[0] == 404
         for path in (ATTRIBUTES, CLASSES):
             assert request(path, bearer=reader, scope=scope)[2] == {"items": []}
         put(screw_first, without_mass, 404, scope=scope)
         put(class_path(screw_class, 1), screw_v1, 422, scope=scope)
-        foreign_article, _ = register_article("Foreign screw", bearer=foreign_writer, scope=scope)
+        foreign_article, foreign_row = register_article("Foreign screw", bearer=foreign_writer, scope=scope)
         put(f"{foreign_article}/classification/revisions/1", without_mass, 422, scope=scope)
         # A caller-chosen UUID can exist independently in a different scope.
         foreign_definition = {**definitions[material], "name": "Foreign material"}
         foreign_class = {"name": "Foreign screw", "attributes": [slot(material, True)]}
         put(material_path, foreign_definition, scope=scope)
         put(class_path(screw_class, 1), foreign_class, scope=scope)
+        assert request(catalog_path(1), bearer=catalog_reader, scope=scope)[2] == {"items": []}
+        put(f"{foreign_article}/classification/revisions/1", {
+            "class_id": screw_class, "class_revision": 1,
+            "values": [value(material, "enum", "Stainless steel")],
+        }, scope=scope)
+        material_filter = catalog_path(1, attribute_id=material, type="enum", value="Stainless steel")
+        assert request(material_filter, bearer=catalog_reader, scope=scope)[2] == {
+            "items": [article_match(foreign_row, 1)],
+        }
+        retain(material_filter, {"items": [article_match(unknown_thread, 1)]}, bearer=catalog_reader)
         for path, entry in ((ATTRIBUTES, attribute_entry(material, foreign_definition)),
                             (CLASSES, class_entry(screw_class, 1, foreign_class))):
             assert request(path, bearer=reader, scope=scope)[2] == {"items": [entry]}
@@ -245,8 +312,10 @@ def exercise(request):
 
 def verify_persisted(request, checkpoints, **options):
     reader = token(subject="synthetic-classification-reader")
+    catalog_reader = token(subject=CATALOG_READER)
     for path, (expected, location) in checkpoints.items():
-        status, headers, result = request(path, bearer=reader, **options)
+        bearer = catalog_reader if path.split("?")[0].endswith("/articles") else reader
+        status, headers, result = request(path, bearer=bearer, **options)
         assert (status, result) == (200, expected), (path, status, result)
         assert headers.get("Content-Location") == location
     print("Article classification persisted with exact historical revisions and current discovery pages")

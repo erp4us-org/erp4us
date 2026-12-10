@@ -37,6 +37,8 @@ the shortages through JetStream, saves and approves terms, issues one local
 purchase order, then explicitly applies one synthetic supplier confirmation.
 It reads the resulting owner state and prints the IDs to use for follow-up
 reads. No supplier is contacted. The CSV preview is a separate read.
+The same rehearsal seeds the [exact Article classification example](article-classification.md#find-catalog-articles-by-exact-classification)
+in Master Data and reports its pinned class and Article IDs.
 
 On the same untouched dataset, rerun the Python command to resume an interrupted
 seed or verify replay. The order and client command IDs are deterministic. Owners
