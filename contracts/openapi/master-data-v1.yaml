@@ -1,12 +1,63 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.5.0
+  version: 0.6.0
 servers:
   - url: http://127.0.0.1:8080
 security:
   - AccessToken: []
 paths:
+  /v1/classification/attributes:
+    parameters: &classificationListParameters
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - in: query
+        name: name
+        description: Exact, case-sensitive name; no trimming or normalization.
+        schema: { $ref: '#/components/schemas/ClassificationText' }
+      - in: query
+        name: after
+        description: Exclusive UUID position from next_after; reuse the same scope and name filter.
+        schema: { $ref: '#/components/schemas/ClassificationId' }
+      - in: query
+        name: limit
+        schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+    get:
+      operationId: listClassificationAttributes
+      description: >
+        Requires master-data.classification.read. Lists reusable immutable definitions in the
+        verified scope, ordered by canonical UUID text ascending. Pages are independent reads,
+        not a snapshot. An empty page is successful.
+      responses:
+        '200':
+          description: A page of attribute definitions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClassificationAttributePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/classification/classes:
+    parameters: *classificationListParameters
+    get:
+      operationId: listCurrentArticleClasses
+      description: >
+        Requires master-data.classification.read. Lists the latest published revision per class
+        in the verified scope, ordered by canonical UUID text ascending, matching only the current
+        name when filtered. Use the returned ID and revision to reopen the exact class and its
+        required/optional slots; resolve each slot's attribute_id to an immutable typed definition.
+        Pages are independent reads, not a snapshot. An empty page is successful.
+      responses:
+        '200':
+          description: A page of current published classes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleClassPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/classification/attributes/{id}:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -974,6 +1025,41 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
   schemas:
+    ClassificationAttributePage:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, definition]
+            properties:
+              id: { $ref: '#/components/schemas/ClassificationId' }
+              definition: { $ref: '#/components/schemas/ClassificationAttribute' }
+        next_after: &classificationNextAfter
+          description: Last returned ID if another matching row was observed; otherwise omitted.
+          $ref: '#/components/schemas/ClassificationId'
+    ArticleClassPage:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, revision, class]
+            properties:
+              id: { $ref: '#/components/schemas/ClassificationId' }
+              revision: { $ref: '#/components/schemas/PackRevision' }
+              class: { $ref: '#/components/schemas/ArticleClassRevision' }
+        next_after: *classificationNextAfter
     ClassificationId:
       type: string
       format: uuid
