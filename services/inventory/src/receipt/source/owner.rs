@@ -25,7 +25,7 @@ pub(in crate::receipt) const READ_PERMISSION: &str = "inventory.purchase-receipt
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(in crate::receipt) struct Receiver {
+pub(crate) struct Receiver {
     identity: Scope,
     bearer: HeaderValue,
 }
@@ -54,10 +54,7 @@ pub(in crate::receipt) fn verified_scope(
 }
 
 impl Receiver {
-    pub(in crate::receipt) fn verify(
-        auth: &Auth,
-        incoming: &HeaderMap,
-    ) -> Result<Self, StatusCode> {
+    pub(crate) fn verify(auth: &Auth, incoming: &HeaderMap) -> Result<Self, StatusCode> {
         Self::with_permission(auth, incoming, POST_PERMISSION)
     }
 
@@ -82,7 +79,7 @@ impl Receiver {
         Ok(Self { identity, bearer })
     }
 
-    pub(in crate::receipt) fn scope(&self) -> Scope {
+    pub(crate) fn scope(&self) -> Scope {
         self.identity
     }
 
@@ -91,15 +88,19 @@ impl Receiver {
         if plan.is_nil() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        Request::get(format!(
+        self.owner_request(format!(
             "/v1/procurement/proposals/by-plan/{plan}/purchase-orders/receipt-source"
         ))
-        .header(header::AUTHORIZATION, &self.bearer)
-        .header(TENANT_HEADER, self.identity.tenant.to_string())
-        .header(ORGANIZATION_HEADER, self.identity.organization.to_string())
-        .header(header::ACCEPT, "application/json")
-        .body(())
-        .map_err(|_| UNAVAILABLE)
+    }
+
+    fn owner_request(&self, path: String) -> Result<Request<()>, StatusCode> {
+        Request::get(path)
+            .header(header::AUTHORIZATION, &self.bearer)
+            .header(TENANT_HEADER, self.identity.tenant.to_string())
+            .header(ORGANIZATION_HEADER, self.identity.organization.to_string())
+            .header(header::ACCEPT, "application/json")
+            .body(())
+            .map_err(|_| UNAVAILABLE)
     }
 
     /// The future runtime caller must pass the fixed Compose peer selected by
@@ -110,7 +111,28 @@ impl Receiver {
         plan: Uuid,
         purchase: PurchaseLine,
     ) -> Result<Selected, StatusCode> {
-        let mut request = self.request(plan)?.map(|()| Empty::<Bytes>::new());
+        let data = self.send(peer, self.request(plan)?, false).await?;
+        self.decode(plan, purchase, &data)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fetch_exact(&self, port: u16, order: Uuid) -> Result<Bytes, StatusCode> {
+        if order.is_nil() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let request = self.owner_request(format!(
+            "/v3/procurement/purchase-orders/{order}/receipt-source"
+        ))?;
+        self.send(("127.0.0.1", port), request, true).await
+    }
+
+    async fn send(
+        &self,
+        peer: impl ToSocketAddrs,
+        request: Request<()>,
+        require_no_store: bool,
+    ) -> Result<Bytes, StatusCode> {
+        let mut request = request.map(|()| Empty::<Bytes>::new());
         request
             .headers_mut()
             .insert(header::HOST, HeaderValue::from_static("procurement"));
@@ -129,31 +151,33 @@ impl Receiver {
                 .send_request(request)
                 .await
                 .map_err(|_| UNAVAILABLE)?;
-            self.response(plan, purchase, response.map(Body::new)).await
+            read_owner(response.map(Body::new), require_no_store).await
         })
         .await
         .map_err(|_| UNAVAILABLE)?
     }
 
-    async fn response(
+    fn decode(
         &self,
         plan: Uuid,
         purchase: PurchaseLine,
-        response: Response<Body>,
+        data: &[u8],
     ) -> Result<Selected, StatusCode> {
-        let data = read_owner(response).await?;
-        select(self.identity, plan, purchase, &data).map_err(|reject| match reject {
+        select(self.identity, plan, purchase, data).map_err(|reject| match reject {
             Reject::NotFound => StatusCode::NOT_FOUND,
             _ => UNAVAILABLE,
         })
     }
 }
 
-async fn read_owner(response: Response<Body>) -> Result<Bytes, StatusCode> {
+async fn read_owner(response: Response<Body>, require_no_store: bool) -> Result<Bytes, StatusCode> {
     match response.status() {
         StatusCode::OK
             if response.headers().get(header::CONTENT_TYPE)
-                == Some(&HeaderValue::from_static("application/json")) =>
+                == Some(&HeaderValue::from_static("application/json"))
+                && (!require_no_store
+                    || response.headers().get(header::CACHE_CONTROL)
+                        == Some(&HeaderValue::from_static("no-store"))) =>
         {
             Limited::new(response.into_body(), MAX_SOURCE_BYTES)
                 .collect()
@@ -325,6 +349,13 @@ pub(in crate::receipt) mod tests {
             .unwrap()
     }
 
+    async fn decode_response(
+        receiver: &Receiver,
+        response: Response<Body>,
+    ) -> Result<Selected, StatusCode> {
+        receiver.decode(PLAN, PAIR, &read_owner(response, false).await?)
+    }
+
     fn source_document() -> serde_json::Value {
         json!({
             "plan_id": PLAN, "lines": [{
@@ -339,14 +370,12 @@ pub(in crate::receipt) mod tests {
         let auth = owner_auth(AUDIENCE, &[POST_PERMISSION]);
         let receiver = Receiver::verify(&auth, &headers()).unwrap();
         let data = serde_json::to_vec(&source_document()).unwrap();
-        let selected = receiver
-            .response(
-                PLAN,
-                PAIR,
-                response(StatusCode::OK, "application/json", data.clone()),
-            )
-            .await
-            .unwrap();
+        let selected = decode_response(
+            &receiver,
+            response(StatusCode::OK, "application/json", data.clone()),
+        )
+        .await
+        .unwrap();
         assert_eq!(selected.as_issued().actor, ACTOR);
         assert_eq!(selected.as_issued().purchase, PAIR);
         assert_eq!(selected.as_issued().ordered, 12);
@@ -390,8 +419,7 @@ pub(in crate::receipt) mod tests {
             ),
         ] {
             assert_eq!(
-                receiver
-                    .response(PLAN, PAIR, response(status, mime, body))
+                decode_response(&receiver, response(status, mime, body))
                     .await
                     .unwrap_err(),
                 expected

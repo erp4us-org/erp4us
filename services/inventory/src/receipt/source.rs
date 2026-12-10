@@ -7,9 +7,10 @@ use erp4us_identity::Scope;
 use serde::{Deserialize, Deserializer, de};
 use uuid::Uuid;
 
+pub(crate) use owner::Receiver;
 #[cfg(test)]
 pub(crate) use owner::tests::{fixture_auth, fixture_headers};
-pub(super) use owner::{READ_PERMISSION, Receiver, verified_scope};
+pub(super) use owner::{READ_PERMISSION, verified_scope};
 mod owner;
 
 const MAX_LINES: usize = 32;

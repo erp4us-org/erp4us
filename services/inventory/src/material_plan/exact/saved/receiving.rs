@@ -1,5 +1,5 @@
 //! Isolated owner rehearsal. The waiting row is provisioned from frozen
-//! Inventory and Procurement fixture evidence, with no external entry point.
+//! Inventory and Procurement evidence, with no external entry point.
 
 use super::{Basis, MICRO, Pack, Quantity, STOCK_LIMIT, Sourcing, View, frozen_stock};
 use crate::{preview::scoped, stock_admission, stock_identity::CatalogStock};
@@ -14,6 +14,7 @@ use mongodb::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
+pub(super) mod joined;
 mod stock;
 mod tests;
 
@@ -34,13 +35,20 @@ enum Reject {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SourceLine {
+    #[serde(with = "super::id")]
     purchase_line_id: Uuid,
+    #[serde(with = "super::id")]
     demand_id: Uuid,
+    #[serde(with = "super::id")]
     allocation_id: Uuid,
     sku: String,
+    #[serde(deserialize_with = "super::required_revision")]
     revision: Option<String>,
+    #[serde(deserialize_with = "super::object")]
     ordered_purchase: Quantity,
+    #[serde(deserialize_with = "super::object")]
     ordered_stock: Quantity,
+    #[serde(deserialize_with = "super::object")]
     conversion: Conversion,
 }
 
@@ -48,13 +56,18 @@ struct SourceLine {
 #[serde(deny_unknown_fields)]
 struct Conversion {
     kind: String,
+    #[serde(with = "super::id")]
     article_id: Uuid,
     unit_roles_revision: i32,
     purchase_increment: Quantity,
     stock_increment: Quantity,
     from: Quantity,
     to: Quantity,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::optional_id"
+    )]
     rule_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rule_revision: Option<i32>,
@@ -64,6 +77,8 @@ struct Conversion {
 struct Binding {
     warehouse: Uuid,
     plan: Uuid,
+    sales_order: Uuid,
+    sales_line: Uuid,
     purchase_order: Uuid,
     source: SourceLine,
 }
@@ -130,6 +145,8 @@ impl Binding {
             .then_some(Self {
                 warehouse: warehouse_id,
                 plan: source_plan,
+                sales_order: plan.order_id,
+                sales_line: plan.line_id,
                 purchase_order: order,
                 source,
             })
@@ -283,14 +300,26 @@ fn key(scope: Scope, field: &str, id: Uuid) -> Document {
 }
 
 async fn provision(db: &Database, scope: Scope, binding: &Binding) -> Result<()> {
-    let rows = db.collection::<Document>(WAITING);
-    rows.create_index(
-        IndexModel::builder()
-            .keys(doc! {"purchaseKey": 1})
-            .options(IndexOptions::builder().unique(true).build())
-            .build(),
-    )
-    .await?;
+    initialize_waiting(db).await?;
+    db.collection::<Document>(WAITING)
+        .insert_one(waiting_row(scope, binding)?)
+        .await?;
+    Ok(())
+}
+
+async fn initialize_waiting(db: &Database) -> Result<()> {
+    db.collection::<Document>(WAITING)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"purchaseKey": 1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    Ok(())
+}
+
+fn waiting_row(scope: Scope, binding: &Binding) -> Result<Document> {
     let mut purchase = key(scope, "purchaseOrderId", binding.purchase_order);
     purchase.insert(
         "purchaseLineId",
@@ -304,13 +333,11 @@ async fn provision(db: &Database, scope: Scope, binding: &Binding) -> Result<()>
         held: quantity(0, &binding.source.ordered_stock.unit)
             .ok_or_else(|| Error::custom(Reject::InvalidState))?,
     };
-    rows.insert_one(doc! {
+    Ok(doc! {
         "_id": key(scope, "allocationId", binding.source.allocation_id),
         "schemaVersion": VERSION, "purchaseKey": purchase,
         "binding": record(binding)?, "progress": record(&progress)?,
     })
-    .await?;
-    Ok(())
 }
 
 struct Receipt<'a> {
@@ -388,19 +415,40 @@ impl Receipt<'_> {
 
     async fn prepare(&self) -> Result<Lot> {
         stock_admission::transaction(self.db, self, |session, receipt| {
-            receipt.prepare_in(session).boxed()
+            receipt.prepare_in(session, None).boxed()
         })
         .await
     }
 
-    async fn prepare_in(&self, session: &mut ClientSession) -> Result<Lot> {
+    async fn prepare_in(
+        &self,
+        session: &mut ClientSession,
+        source: Option<&Binding>,
+    ) -> Result<Lot> {
         if self.request.receipt.is_nil() || self.scope.actor.is_nil() {
             return Err(Error::custom(Reject::InvalidState));
         }
         if let Some((lot, _)) = self.stored(session).await? {
+            if source.is_some_and(|source| *source != lot.binding) {
+                return Err(Error::custom(Reject::ChangedIntent));
+            }
             return Ok(lot);
         }
+        if let Some(source) = source {
+            self.db
+                .collection::<Document>(WAITING)
+                .update_one(
+                    doc! {"_id": self.waiting_id()},
+                    doc! {"$setOnInsert": waiting_row(self.scope, source)?},
+                )
+                .upsert(true)
+                .session(&mut *session)
+                .await?;
+        }
         let (binding, progress, pending) = self.waiting(session).await?;
+        if source.is_some_and(|source| *source != binding) {
+            return Err(Error::custom(Reject::ChangedIntent));
+        }
         if pending.is_some() {
             return Err(Error::custom(Reject::Sequence));
         }

@@ -192,6 +192,17 @@ impl Policy {
         Self::restore(scope, id, revision, snapshot, CURRENCY)
     }
 
+    #[cfg(test)]
+    pub(super) fn from_exact_snapshot(
+        scope: Scope,
+        id: Uuid,
+        revision: i32,
+        snapshot: &PolicySnapshot,
+        currency: &str,
+    ) -> Result<Self, Failure> {
+        Self::restore(scope, id, revision, snapshot, currency)
+    }
+
     fn restore(
         scope: Scope,
         id: Uuid,

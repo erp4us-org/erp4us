@@ -1,4 +1,4 @@
-//! Scoped owner projections for isolated issuance fixtures. These functions are
+//! Scoped owner projections for isolated exact issuance. These functions are
 //! compiled into the owner reader tests; they are not installed on the router.
 
 use super::{
@@ -29,7 +29,7 @@ pub(super) fn key(identity: Scope, order: Uuid) -> Document {
     }
 }
 
-async fn find(
+pub(super) async fn find(
     db: &Database,
     collection: &str,
     identity: Scope,

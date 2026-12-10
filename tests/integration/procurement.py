@@ -1,5 +1,6 @@
 """Run the shortage and buyer-query fixtures as separate Procurement processes."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
 import os
@@ -132,8 +133,29 @@ def peer_fixture(directory, tenant, organization):
     (directory / 'identity-policy.json').write_text(json.dumps({
         'issuer': ISSUER, 'audience': audience, 'principals': principals,
     }))
-    return {subject: f'Bearer {token(subject=subject, key=key, aud=audience)}'
-            for subject in principals}
+    access = {subject: f'Bearer {token(subject=subject, key=key, aud=audience)}'
+              for subject in principals}
+    # Separate owner policies bind the same synthetic bearer to the same actor
+    # and scope. No real provider or deployed audience wiring is exercised here.
+    audience = 'exact-receipt-rehearsal'
+    actors = {'receiver': 504, 'receiver-no-source': 505}
+    for owner, grants in (
+        ('inventory', {subject: ['inventory.purchase-receipt.post'] for subject in actors}),
+        ('procurement', {'receiver': ['procurement.purchase-order.receipt-source.read']}),
+    ):
+        (directory / f'receipt-{owner}-policy.json').write_text(json.dumps({
+            'issuer': ISSUER, 'audience': audience,
+            'principals': {
+                subject: {'actor_id': str(UUID(int=actor)), 'grants': [
+                    {'tenant_id': tenant, 'organization_id': organization,
+                     'permissions': grants.get(subject, [])},
+                ]}
+                for subject, actor in actors.items()
+            },
+        }))
+    access.update({subject: f'Bearer {token(subject=subject, key=key, aud=audience)}'
+                   for subject in actors})
+    return access
 
 
 def check_owner_get(exchange, access, tenant, organization):
@@ -180,7 +202,31 @@ def check_owner_get(exchange, access, tenant, organization):
     get(404, allocation=str(uuid4()))
     get(404, allocation=exchange['make'])
     get(404, *exchange['legacy'])
-    get(503, *exchange['corrupt'])
+    get(503, *exchange['corrupt'], **{'x-erp4us-organization': empty_org})
+
+
+@contextmanager
+def owner_process(command, env):
+    with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, start_new_session=True) as owner:
+        try:
+            yield owner
+        finally:
+            if owner.poll() is None:
+                os.killpg(owner.pid, signal.SIGKILL)
+
+
+def await_file(path, owner):
+    deadline = monotonic() + 120
+    while not path.exists():
+        if owner.poll() is not None or monotonic() >= deadline:
+            raise RuntimeError(f'Owner did not stage {path.name}')
+        sleep(0.1)
+
+
+def finish(owner, name):
+    owner.stdin.close()
+    if owner.wait(timeout=120) != 0:
+        raise RuntimeError(f'{name} exact owner proof failed')
 
 
 with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
@@ -204,25 +250,17 @@ with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
         return ['cargo', 'test', '--locked', '-p', owner, '--', '--ignored', '--exact', test], env
 
     inventory, inventory_env = stage(stages[0], 'inventory_exact_plan_relay')
-    with subprocess.Popen(inventory, env=inventory_env, stdin=subprocess.PIPE,
-                          start_new_session=True) as owner:
-        try:
-            deadline = monotonic() + 120
-            while not exchange_file.exists():
-                if owner.poll() is not None or monotonic() >= deadline:
-                    raise RuntimeError('Inventory did not stage the exact peer proof')
-                sleep(0.1)
-            check_owner_get(json.loads(exchange_file.read_text()), access, exact_tenant, exact_org)
-            broker['port'] = restart_broker()
-            command, env = stage(stages[1], 'procurement_exact_inventory')
-            env['ERP4US_EXACT_TEST_CALLER'] = access['caller']
-            env['ERP4US_EXACT_TEST_PEER'] = access['procurement']
-            subprocess.run(command, env=env, check=True, timeout=120)
-        finally:
-            owner.stdin.close()
-            try:
-                if owner.wait(timeout=10) != 0:
-                    raise RuntimeError('Inventory exact peer proof failed')
-            except subprocess.TimeoutExpired:
-                os.killpg(owner.pid, signal.SIGKILL)
-                raise
+    inventory_env.update(ERP4US_EXACT_TEST_EMPTY_ORG=empty_org,
+                         ERP4US_EXACT_TEST_RECEIVER=access['receiver'],
+                         ERP4US_EXACT_TEST_RECEIVER_NO_SOURCE=access['receiver-no-source'])
+    with owner_process(inventory, inventory_env) as inventory_owner:
+        await_file(exchange_file, inventory_owner)
+        check_owner_get(json.loads(exchange_file.read_text()), access, exact_tenant, exact_org)
+        broker['port'] = restart_broker()
+        command, env = stage(stages[1], 'procurement_exact_inventory')
+        env['ERP4US_EXACT_TEST_CALLER'] = access['caller']
+        env['ERP4US_EXACT_TEST_PEER'] = access['procurement']
+        with owner_process(command, env) as procurement_owner:
+            await_file(Path(exchange, 'receipt-owner.json'), procurement_owner)
+            finish(inventory_owner, 'Inventory')
+            finish(procurement_owner, 'Procurement')

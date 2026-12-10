@@ -16,7 +16,7 @@ async fn exact(db: &Database, warehouse: Warehouse, sku: &str) -> Result<()> {
     transaction(db, (db, stock), |session, (db, stock)| {
         async move {
             super::exact::lock(db, stock, "KG", session).await?;
-            super::exact::prove_empty(db, stock, session).await
+            super::exact::prove_empty(db, stock, None, session).await
         }
         .boxed()
     })

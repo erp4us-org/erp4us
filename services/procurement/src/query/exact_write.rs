@@ -105,6 +105,13 @@ impl Terms {
             command.terms_revision,
         )
     }
+
+    fn has_participant(&self, decisions: &[Record], actor: Uuid) -> bool {
+        self.editor == actor
+            || decisions
+                .iter()
+                .any(|decision| decision.actor_id() == actor)
+    }
 }
 
 fn approval_error(error: budget_approvals::Failure) -> WriteError {
@@ -281,11 +288,7 @@ impl Store {
         if !terms.matches(command) {
             return Err(WriteError::Rule(CONFLICT));
         }
-        if terms.editor == identity.actor
-            || decisions
-                .iter()
-                .any(|decision| decision.actor_id() == identity.actor)
-        {
+        if terms.has_participant(&decisions, identity.actor) {
             return Err(WriteError::Rule(StatusCode::FORBIDDEN));
         }
         let review = terms.review(scope, policy)?;
@@ -560,16 +563,19 @@ impl Store {
         if terms.selection.target.draft_id != id {
             return Err(WriteError::Rule(UNAVAILABLE));
         }
-        let decisions = record
-            .get_array("decisions")
-            .map_err(|_| WriteError::Rule(UNAVAILABLE))?;
-        if decisions.len() > crate::budget_policy::MAX_STAGES {
-            return Err(WriteError::Rule(UNAVAILABLE));
-        }
-        let decisions = bson::from_bson(bson::Bson::Array(decisions.clone()))
-            .map_err(|_| WriteError::Rule(UNAVAILABLE))?;
-        Ok((terms, decisions))
+        Ok((terms, decisions(&record)?))
     }
 }
 
+fn decisions(record: &Document) -> Result<Vec<Record>, WriteError> {
+    let decisions = record
+        .get_array("decisions")
+        .map_err(|_| WriteError::Rule(UNAVAILABLE))?;
+    if decisions.len() > crate::budget_policy::MAX_STAGES {
+        return Err(WriteError::Rule(UNAVAILABLE));
+    }
+    bson::from_bson(bson::Bson::Array(decisions.clone())).map_err(|_| WriteError::Rule(UNAVAILABLE))
+}
+
+mod receiving;
 mod tests;

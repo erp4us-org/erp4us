@@ -131,16 +131,60 @@ impl SelectedQuote {
         (policy_id, policy_revision): (Uuid, i32),
         now: Timestamp,
     ) -> Result<Order, InvalidEvidence> {
+        let order = self
+            .issued_snapshot(
+                command,
+                allocation,
+                (policy_id, policy_revision),
+                now,
+                (Uuid::new_v4(), Uuid::new_v4()),
+            )
+            .checked()?;
+        order.receipt_source()?;
+        Ok(order)
+    }
+
+    pub(crate) fn check_issued(
+        self,
+        command: Command,
+        allocation: Allocation,
+        policy: (Uuid, i32),
+        scope: Scope,
+        order: &Order,
+    ) -> Result<(), InvalidEvidence> {
+        let [line] = order.lines.as_slice() else {
+            return Err(InvalidEvidence);
+        };
+        let issued = order.issued_at.parse().map_err(|_| InvalidEvidence)?;
+        self.check(&allocation, scope, issued)?;
+        let expected = self.issued_snapshot(
+            command,
+            allocation,
+            policy,
+            issued,
+            (order.purchase_order_id, line.purchase_line_id),
+        );
+        (expected == *order).then_some(()).ok_or(InvalidEvidence)
+    }
+
+    fn issued_snapshot(
+        self,
+        command: Command,
+        allocation: Allocation,
+        (policy_id, policy_revision): (Uuid, i32),
+        now: Timestamp,
+        (purchase_order_id, purchase_line_id): (Uuid, Uuid),
+    ) -> Order {
         let saved = self.draft.calculation();
         let (numerator, denominator) = saved.unrounded_net.ratio();
         let net = PostedMoney {
             amount: saved.rounded_net.amount.clone(),
             currency: saved.rounded_net.currency,
         };
-        let order = Order {
+        Order {
             draft_id: command.draft_id,
             plan_id: allocation.plan_id,
-            purchase_order_id: Uuid::new_v4(),
+            purchase_order_id,
             supplier_id: allocation.supplier_id,
             approved_terms_revision: command.terms_revision,
             policy_id,
@@ -153,7 +197,7 @@ impl SelectedQuote {
             },
             document_net: net.clone(),
             lines: vec![Line {
-                purchase_line_id: Uuid::new_v4(),
+                purchase_line_id,
                 demand_id: allocation.demand_id,
                 allocation_id: allocation.allocation_id,
                 sku: allocation.sku,
@@ -170,8 +214,5 @@ impl SelectedQuote {
                 line_net: net,
             }],
         }
-        .checked()?;
-        order.receipt_source()?;
-        Ok(order)
     }
 }

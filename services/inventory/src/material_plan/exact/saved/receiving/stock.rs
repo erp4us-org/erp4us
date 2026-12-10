@@ -1,11 +1,16 @@
-use super::{Lot, Progress, Quantity, Reject, VERSION, field, quantity, record, version};
-use crate::{stock_admission::exact, stock_identity::CatalogStock};
+use super::{Binding, Lot, Progress, Quantity, Reject, VERSION, field, quantity, record, version};
+use crate::{
+    material_plan::{PlanPath, admitted_path, key, plans},
+    stock_admission::{Denied, exact},
+    stock_identity::CatalogStock,
+};
 use mongodb::{
     ClientSession, Database,
     bson::{Document, doc},
     error::{Error, Result},
 };
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 const BALANCES: &str = "balances";
 pub(super) const MOVEMENTS: &str = "stock_movements";
@@ -57,7 +62,8 @@ pub(super) async fn increase(
     let id = stock.balance_id();
     let invalid = || Error::custom(Reject::InvalidState);
     let mut balance = if fresh {
-        exact::prove_empty(db, stock, session).await?;
+        let checked_plan = checked_zero_coverage_plan(db, stock, lot, session).await?;
+        exact::prove_empty(db, stock, checked_plan.as_ref(), session).await?;
         let zero = quantity(0, &increment.unit).ok_or_else(invalid)?;
         Balance {
             on_hand: zero.clone(),
@@ -97,6 +103,53 @@ pub(super) async fn increase(
             .await?;
     }
     Ok(balance)
+}
+
+// The bound exact plan is itself a commitment record. Exclude only that
+// checked plan, and only when it holds no opening stock for this destination.
+async fn checked_zero_coverage_plan(
+    db: &Database,
+    stock: &CatalogStock<'_>,
+    lot: &Lot,
+    session: &mut ClientSession,
+) -> Result<Option<Document>> {
+    let binding = &lot.binding;
+    let scope = erp4us_identity::Scope {
+        tenant: stock.tenant,
+        organization: stock.organization,
+        actor: lot.actor,
+    };
+    let denied = || Error::custom(Denied::HistoricalStock);
+    let id = key(scope, binding.sales_order, binding.sales_line).map_err(|_| denied())?;
+    let Some(row) = plans(db)
+        .find_one(doc! {"_id": &id})
+        .max_time(Duration::from_secs(2))
+        .session(session)
+        .await?
+    else {
+        // The isolated #414 fixture has no saved plan.
+        return Ok(None);
+    };
+    admitted_path(&row, PlanPath::Exact).map_err(|_| denied())?;
+    let plan =
+        super::super::read(&row, binding.sales_order, binding.sales_line).map_err(|_| denied())?;
+    if Binding::checked(
+        &plan,
+        binding.plan,
+        binding.purchase_order,
+        binding.source.clone(),
+    )
+    .as_ref()
+        != Some(binding)
+        || plan.evidence.leaves.iter().any(|leaf| {
+            leaf.sku == stock.sku
+                && leaf.revision.as_deref() == stock.revision
+                && leaf.covered_stock.on_increment(&leaf.stock_increment) != Some(0)
+        })
+    {
+        return Err(denied());
+    }
+    Ok(Some(id))
 }
 
 pub(super) fn movement_id(stock: &CatalogStock<'_>, lot: &Lot) -> Document {

@@ -295,18 +295,22 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     .await
     .unwrap();
     let legacy_line = line();
+    let legacy_warehouse = Warehouse {
+        id: Uuid::new_v4(),
+        ..warehouse
+    };
     // Legacy netting distinguishes configured zero stock from an unknown item.
     restarted
         .db
         .collection::<Document>("balances")
-        .insert_one(doc! {"_id": warehouse.stock_key("COUNT", None), "available": 0})
+        .insert_one(doc! {"_id": legacy_warehouse.stock_key("COUNT", None), "available": 0})
         .await
         .unwrap();
     seed_reservation(
         &restarted.db,
         scope,
         legacy_line,
-        &warehouse,
+        &legacy_warehouse,
         Uuid::new_v4(),
     )
     .await;
@@ -334,9 +338,16 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
         Err(StatusCode::NOT_FOUND)
     ));
     let corrupt = line();
+    let corrupt_scope = Scope {
+        organization: std::env::var("ERP4US_EXACT_TEST_EMPTY_ORG")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        ..scope
+    };
     plans(&restarted.db)
         .insert_one(doc! {
-            "_id": key(scope, corrupt.order, corrupt.line).unwrap(),
+            "_id": key(corrupt_scope, corrupt.order, corrupt.line).unwrap(),
             "schemaVersion": 2, "planningPath": "exact-v2", "exactSavedPlan": "invalid",
         })
         .await
@@ -376,12 +387,33 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
         .unwrap(),
     )
     .unwrap();
-    std::fs::rename(pending_file, path).unwrap();
-    // The test driver keeps this owner's input pipe open during the Procurement test.
+    std::fs::rename(pending_file, &path).unwrap();
+    // EOF means Procurement has committed issuance and started its owner GET.
     tokio::task::spawn_blocking(|| {
         assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
     })
     .await
     .unwrap();
     tasks.shutdown().await;
+    super::super::super::receiving::joined::receive(
+        &path,
+        &uri,
+        scope,
+        (target.order, target.line),
+        plan,
+        &buys,
+        &fixture["lots"],
+    )
+    .await;
+    assert!(matches!(
+        material_plan::read(
+            &state(connect().await, PERMISSIONS),
+            &fixture_headers(scope),
+            legacy_line.order,
+            legacy_line.line,
+            PlanPath::Legacy,
+        )
+        .await,
+        Ok(PlanView::Legacy(_))
+    ));
 }
