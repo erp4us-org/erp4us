@@ -116,8 +116,9 @@ the owner HTTP API, assigns the existing `NM-SCREW` (M8, Stainless steel)
 without changing its Article, and registers `NM-CLASS-SCREW-BRASS` (M8, Brass)
 and `NM-CLASS-SCREW-UNKNOWN` (Stainless steel, thread unconfirmed). The
 fixture uses stable definition/class IDs and Article SKUs. A replay verifies
-the exact saved facts and reuses the same Article IDs. No additional inventory
-or pricing facts are seeded. Read-only UI discovery is tracked separately
+the exact saved facts and reuses the same Article IDs; on a fresh stack the
+two new Articles receive new owner-assigned IDs. No additional inventory or
+pricing facts are seeded. Read-only UI discovery is tracked separately
 in [UI #202](https://github.com/erp4us-org/erp4us-ui/issues/202) against #466.
 
 Later #435 slices cover boolean, range and multi-select, cardinality beyond one,
