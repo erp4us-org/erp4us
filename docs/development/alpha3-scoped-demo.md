@@ -106,4 +106,6 @@ artifact (and separately verified Registry ZIP, if selected). Reuse the
 [#301 promotion procedure](promotion-301/README.md#operator-procedure).
 PR evidence cannot supply that producer; publication requires the later
 immutable registry readback receipt. Standard candidate images do not
-automatically enable the disposable execution proof features.
+include the disposable execution proof features. See the [frozen owner
+capability matrix](alpha3-owner-execution.md) for what the restricted
+installation can qualify and where the workflow stops.
