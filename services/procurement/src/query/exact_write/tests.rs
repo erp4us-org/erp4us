@@ -22,6 +22,7 @@ use crate::{
 };
 use mongodb::Client;
 use serde_json::{Value, json};
+use std::{io::Read, path::Path};
 
 impl Store {
     async fn register(
@@ -199,7 +200,17 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         AUDIENCE,
         &[READ_PURCHASE_PERMISSION, ISSUE_PURCHASE_PERMISSION],
     );
-    let receiver = auth(Uuid::from_u128(503), AUDIENCE, &[READ_RECEIPT_SOURCE_PERMISSION]);
+    let receiver = auth(
+        Uuid::from_u128(503),
+        AUDIENCE,
+        &[READ_RECEIPT_SOURCE_PERMISSION],
+    );
+    let foreign_receiver = auth_with_foreign_permissions(
+        Uuid::from_u128(503),
+        AUDIENCE,
+        &[],
+        &[READ_RECEIPT_SOURCE_PERMISSION],
+    );
     let now = timestamp("2026-11-28T08:00:00Z");
     let later = timestamp("2026-12-02T08:00:00Z");
     let policy_id = Uuid::new_v4();
@@ -980,6 +991,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             .await
             .unwrap();
     }
+    let mut issued = Vec::new();
     for (selection, winner, expected) in results {
         assert_eq!(
             restarted
@@ -1021,7 +1033,11 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             serde_json::to_value(source).unwrap(),
             serde_json::to_value(stored.receipt_source().unwrap()).unwrap()
         );
-        for participant in [ACTOR, Uuid::from_u128(22), Uuid::from_u128(31)] {
+        let mut participants = vec![ACTOR, Uuid::from_u128(22), Uuid::from_u128(31)];
+        if expected["document_net"]["amount"] == "100.00" {
+            participants.push(Uuid::from_u128(32));
+        }
+        for participant in participants {
             let excluded = auth(participant, AUDIENCE, &[READ_RECEIPT_SOURCE_PERMISSION]);
             assert_eq!(
                 receiving::receipt_source(&restarted.db, &excluded, &local, id)
@@ -1038,7 +1054,29 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
                     .unwrap_err(),
                 StatusCode::NOT_FOUND
             );
+            assert_eq!(
+                receiving::receipt_source(&restarted.db, &receiver, &outside, id)
+                    .await
+                    .unwrap_err(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                receiving::receipt_source(&restarted.db, &foreign_receiver, &outside, id)
+                    .await
+                    .unwrap_err(),
+                StatusCode::NOT_FOUND
+            );
         }
+        assert_eq!(
+            receiving::receipt_source(&restarted.db, &issuer, &local, id)
+                .await
+                .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        if issued.is_empty() {
+            check_receipt_audit(&restarted, &receiver, &local, id.parse().unwrap(), scope).await;
+        }
+        issued.push(json!({"order": id, "line": expected["lines"][0]["purchase_line_id"]}));
     }
     for collection in [ALLOCATIONS, CLAIMS, ORDERS] {
         assert_eq!(
@@ -1060,4 +1098,95 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             1
         );
     }
+    serve_receipt_source(restarted.db, issued).await;
+}
+
+async fn check_receipt_audit(
+    store: &Store,
+    receiver: &Auth,
+    headers: &HeaderMap,
+    id: Uuid,
+    scope: Scope,
+) {
+    let records = store.collection(ORDERS);
+    let key = doc! {"_id": order_key(erp4us_identity::Scope {
+        tenant: scope.tenant_id, organization: scope.organization_id, actor: ACTOR,
+    }, id)};
+    let original = records.find_one(key.clone()).await.unwrap().unwrap();
+    for corruption in [
+        doc! {"issuedOrder.policy_revision": 2},
+        doc! {"decisions": []},
+    ] {
+        records
+            .update_one(key.clone(), doc! {"$set": corruption})
+            .await
+            .unwrap();
+        assert_eq!(
+            receiving::receipt_source(&store.db, receiver, headers, &id.to_string())
+                .await
+                .unwrap_err(),
+            UNAVAILABLE
+        );
+        records
+            .replace_one(key.clone(), original.clone())
+            .await
+            .unwrap();
+    }
+}
+
+async fn serve_receipt_source(db: Database, issued: Vec<Value>) {
+    use axum::{
+        Router,
+        extract::Path as RoutePath,
+        http::{HeaderValue, header},
+        response::IntoResponse,
+        routing::get,
+    };
+    let handoff = std::env::var("ERP4US_EXACT_HANDOFF_FILE").unwrap();
+    let folder = Path::new(&handoff).parent().unwrap();
+    let auth = Auth::load(
+        folder
+            .join("receipt-procurement-policy.json")
+            .to_str()
+            .unwrap(),
+        folder.join("issuer-jwks.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let server = Router::new().route(
+        "/v3/procurement/purchase-orders/{order}/receipt-source",
+        get(
+            move |RoutePath(order): RoutePath<String>, headers: HeaderMap| {
+                let db = db.clone();
+                let auth = auth.clone();
+                async move {
+                    let mut response = receiving::receipt_source(&db, &auth, &headers, &order)
+                        .await
+                        .map(axum::Json)
+                        .into_response();
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    response
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let metadata = folder.join("receipt-owner.json");
+    let pending = metadata.with_extension("tmp");
+    std::fs::write(
+        &pending,
+        serde_json::to_vec(&json!({"port": port, "issued": issued})).unwrap(),
+    )
+    .unwrap();
+    std::fs::rename(pending, metadata).unwrap();
+    tokio::task::spawn_blocking(|| {
+        assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+    })
+    .await
+    .unwrap();
+    tasks.shutdown().await;
 }

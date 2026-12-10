@@ -132,7 +132,13 @@ impl SelectedQuote {
         now: Timestamp,
     ) -> Result<Order, InvalidEvidence> {
         let order = self
-            .issued_snapshot(command, allocation, (policy_id, policy_revision), now, (Uuid::new_v4(), Uuid::new_v4()))
+            .issued_snapshot(
+                command,
+                allocation,
+                (policy_id, policy_revision),
+                now,
+                (Uuid::new_v4(), Uuid::new_v4()),
+            )
             .checked()?;
         order.receipt_source()?;
         Ok(order)
@@ -152,7 +158,11 @@ impl SelectedQuote {
         let issued = order.issued_at.parse().map_err(|_| InvalidEvidence)?;
         self.check(&allocation, scope, issued)?;
         let expected = self.issued_snapshot(
-            command, allocation, policy, issued, (order.purchase_order_id, line.purchase_line_id),
+            command,
+            allocation,
+            policy,
+            issued,
+            (order.purchase_order_id, line.purchase_line_id),
         );
         (expected == *order).then_some(()).ok_or(InvalidEvidence)
     }

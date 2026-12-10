@@ -1,4 +1,4 @@
-//! Scoped owner projections for isolated issuance fixtures. These functions are
+//! Scoped owner projections for isolated exact issuance. These functions are
 //! compiled into the owner reader tests; they are not installed on the router.
 
 use super::{

@@ -449,6 +449,8 @@ pub(super) mod execution;
 mod http;
 mod mongo;
 mod source;
+#[cfg(test)]
+pub(crate) use source::Receiver as SourceReceiver;
 
 #[cfg(test)]
 pub(crate) use source::{fixture_auth, fixture_headers};

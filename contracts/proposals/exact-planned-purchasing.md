@@ -211,3 +211,31 @@ reapproval after commercial terms change. These need owner offer lifecycle and
 terms-revision operations before runtime exact issuance. No migration of
 disposable synthetic commercial records or legacy purchasing data is needed.
 Public exact activation and delegated Inventory reads remain separate.
+
+### Joined exact receipt rehearsal (#425)
+
+The test-build Procurement GET at the proposed v3 path projects the bounded
+`receiptSource` from the majority-read, scoped issued order. Before returning
+it, Procurement checks the immutable commercial snapshot, complete recorded
+decisions and frozen policy against that order, and excludes its editor,
+approvers and issuer from receiving. The source carries no prices, approval
+details or actor IDs. The order can still be read after the quote expires or
+is removed; the current quote and policy do not authorize a historical read.
+
+The existing isolated broker and owner suite runs the exact handoff, claim and
+issuance before Inventory reads the source over loopback HTTP. Only owner
+coordinates and issued IDs are exchanged by the test driver. Separate test
+policies verify the same signed receiver token under each owner's own grant
+and scoped database access. Inventory matches the returned purchase line to
+its saved plan, buy allocation and frozen conversion before starting the
+receipt transaction. Initial posting can exclude only the checked exact plan
+from the historical stock scan, only for a destination with zero opening
+coverage in that plan. Other historical commitments still block opening an
+exact balance.
+
+The joined proof covers split fixed-pack and fractional mass receipts, a new
+Inventory client, duplicate confirmation and ledger replay, denials, and
+legacy plan coexistence. Runtime peer authentication and same-receiver
+binding, exact receiving activation, and v2 posted-receipt outbox and
+observation remain open. No runtime route, broker grant or storage migration
+is introduced. Stage 01 requires separate joined acceptance.
