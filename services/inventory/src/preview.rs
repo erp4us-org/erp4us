@@ -44,6 +44,14 @@ pub(super) struct Warehouse {
     pub id: Uuid,
 }
 
+pub(super) const AUTOMATION_WAREHOUSE: Warehouse = Warehouse {
+    tenant: uuid::uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5"),
+    organization: uuid::uuid!("feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1"),
+    id: uuid::uuid!("a295097f-937a-4fcb-99c8-6bf86ca3ad98"),
+};
+pub(super) const AUTOMATION_PRODUCT: &str = "NM2-AUT-00002";
+pub(super) const AUTOMATION_REVISION: &str = "A";
+
 #[cfg(any(test, feature = "preview-execution-proof"))]
 const EXECUTION_WAREHOUSE: Warehouse = Warehouse {
     tenant: uuid::uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5"),
@@ -82,11 +90,42 @@ fn checked_execution_warehouse(warehouse: Warehouse) -> io::Result<Warehouse> {
     Ok(warehouse)
 }
 
+pub(super) fn automation_warehouse() -> io::Result<Option<Warehouse>> {
+    match env::var("ERP4US_INVENTORY_AUTOMATION_PROOF").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("0") => Ok(None),
+        Ok("1") => checked_automation_warehouse(Warehouse::load()?).map(Some),
+        _ => Err(io::Error::other(
+            "Invalid ERP4US_INVENTORY_AUTOMATION_PROOF setting",
+        )),
+    }
+}
+
+fn checked_automation_warehouse(warehouse: Warehouse) -> io::Result<Warehouse> {
+    if warehouse != AUTOMATION_WAREHOUSE {
+        return Err(io::Error::other(
+            "Inventory Automation proof warehouse mismatch",
+        ));
+    }
+    Ok(warehouse)
+}
+
 pub(super) fn scoped(tenant: Uuid, organization: Uuid) -> Document {
     doc! { "tenantId": tenant.to_string(), "organizationId": organization.to_string() }
 }
 
 impl Warehouse {
+    pub(super) fn load_legacy() -> io::Result<Self> {
+        let warehouse = Self::load()?;
+        if warehouse.organization == AUTOMATION_WAREHOUSE.organization
+            || warehouse.id == AUTOMATION_WAREHOUSE.id
+        {
+            return Err(io::Error::other(
+                "Inventory Automation warehouse requires the explicit Automation proof opt-in",
+            ));
+        }
+        Ok(warehouse)
+    }
+
     pub(super) fn load() -> io::Result<Self> {
         Ok(Self {
             tenant: uuid_env("INVENTORY_TENANT_ID")?,
@@ -110,14 +149,26 @@ impl Warehouse {
 pub(super) async fn seed(execution: Option<Warehouse>) -> io::Result<()> {
     let warehouse = match execution {
         Some(warehouse) => warehouse,
-        None => Warehouse::load()?,
+        None => Warehouse::load_legacy()?,
     };
     let physical = execution.is_some() || cfg!(any(test, feature = "preview-receiving-proof"));
     let seed = async {
         let db = open().await?;
-        seed_warehouse(&db, warehouse, physical)
+        let result = if warehouse == AUTOMATION_WAREHOUSE {
+            seed_catalog(
+                &db,
+                warehouse,
+                true,
+                [
+                    (AUTOMATION_PRODUCT, Some(AUTOMATION_REVISION), 0),
+                    ("NM2-AUT-00001", None, 2),
+                ],
+            )
             .await
-            .map_err(|_| io::Error::other("Inventory preview seed unavailable"))
+        } else {
+            seed_warehouse(&db, warehouse, physical).await
+        };
+        result.map_err(|_| io::Error::other("Inventory preview seed unavailable"))
     };
     if execution.is_some() {
         tokio::time::timeout(std::time::Duration::from_secs(30), seed)
@@ -137,25 +188,46 @@ pub(super) async fn seed_warehouse(
     // NovaMotion starts with no finished modules or subassemblies. A separate
     // stocked product exercises partial finished-goods allocation.
     // Material opening stock is physical on-hand, not outstanding receipts.
-    for (sku, revision, opening) in [
-        ("NM-1000", Some("A"), 0),
-        ("NM-2000", Some("A"), 6),
-        ("NM-1100", Some("A"), 0),
-        ("NM-1200", Some("A"), 0),
-        ("NM-PROFILE", None, 20),
-        ("NM-ENDPLATE", None, 8),
-        ("NM-SCREW", None, 120),
-        ("NM-MOTOR", None, 4),
-        ("NM-COUPLING", None, 10),
-        ("NM-SPINDLE", None, 0),
-        ("NM-RAIL", None, 12),
-        ("NM-SENSOR", None, 10),
-        ("NM-CABLE", None, 10),
-        ("NM-PACK", None, 10),
-    ] {
+    seed_catalog(
+        db,
+        warehouse,
+        physical,
+        [
+            ("NM-1000", Some("A"), 0),
+            ("NM-2000", Some("A"), 6),
+            ("NM-1100", Some("A"), 0),
+            ("NM-1200", Some("A"), 0),
+            ("NM-PROFILE", None, 20),
+            ("NM-ENDPLATE", None, 8),
+            ("NM-SCREW", None, 120),
+            ("NM-MOTOR", None, 4),
+            ("NM-COUPLING", None, 10),
+            ("NM-SPINDLE", None, 0),
+            ("NM-RAIL", None, 12),
+            ("NM-SENSOR", None, 10),
+            ("NM-CABLE", None, 10),
+            ("NM-PACK", None, 10),
+        ],
+    )
+    .await
+}
+
+async fn seed_catalog(
+    db: &Database,
+    warehouse: Warehouse,
+    physical: bool,
+    catalog: impl IntoIterator<Item = (&'static str, Option<&'static str>, i32)>,
+) -> mongodb::error::Result<()> {
+    for (sku, revision, opening) in catalog {
         seed_balance(db, warehouse.stock_key(sku, revision), opening, physical).await?;
     }
     Ok(())
+}
+
+pub(super) fn accepts_product(warehouse: Warehouse, confirmation: &ConfirmedOrder) -> bool {
+    warehouse != AUTOMATION_WAREHOUSE
+        || (confirmation.sku == AUTOMATION_PRODUCT
+            && confirmation.product_revision == AUTOMATION_REVISION)
 }
 
 pub(super) async fn seed_balance(
@@ -268,6 +340,29 @@ mod tests {
             },
         ] {
             assert!(checked_execution_warehouse(warehouse).is_err());
+        }
+    }
+
+    #[test]
+    fn automation_scope_is_an_exact_tuple_separate_from_legacy() {
+        assert!(checked_automation_warehouse(AUTOMATION_WAREHOUSE).is_ok());
+        assert!(checked_execution_warehouse(AUTOMATION_WAREHOUSE).is_err());
+        for warehouse in [
+            Warehouse {
+                tenant: Uuid::from_u128(42),
+                ..AUTOMATION_WAREHOUSE
+            },
+            Warehouse {
+                organization: EXECUTION_WAREHOUSE.organization,
+                ..AUTOMATION_WAREHOUSE
+            },
+            Warehouse {
+                id: EXECUTION_WAREHOUSE.id,
+                ..AUTOMATION_WAREHOUSE
+            },
+            EXECUTION_WAREHOUSE,
+        ] {
+            assert!(checked_automation_warehouse(warehouse).is_err());
         }
     }
 }

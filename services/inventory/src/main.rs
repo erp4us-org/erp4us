@@ -181,16 +181,32 @@ async fn run() -> Result<(), &'static str> {
 }
 async fn run_role(mode: Option<&str>) -> io::Result<()> {
     let execution = preview::execution_warehouse()?;
+    if let Some(warehouse) = preview::automation_warehouse()? {
+        if execution.is_some() {
+            return Err(io::Error::other(
+                "Inventory proof modes are mutually exclusive",
+            ));
+        }
+        return match mode {
+            Some("serve") => query::serve(None, Some(warehouse)).await,
+            Some("seed-preview") => preview::seed(Some(warehouse)).await,
+            Some("provision-consumer") => consumer::provision(warehouse).await,
+            Some("consume") => consumer::consume(warehouse).await,
+            _ => Err(io::Error::other(
+                "Unsupported Inventory Automation proof role",
+            )),
+        };
+    }
     match mode {
         None if execution.is_some() => Err(io::Error::other(
             "Inventory execution requires an explicit role",
         )),
         None => run().await.map_err(io::Error::other),
-        Some("serve") => query::serve(execution).await,
+        Some("serve") => query::serve(execution, None).await,
         Some("provision-stock-threshold") => stock_threshold::provision().await,
         Some("seed-preview") => preview::seed(execution).await,
-        Some("provision-consumer") => consumer::provision().await,
-        Some("consume") => consumer::consume().await,
+        Some("provision-consumer") => consumer::provision(preview::Warehouse::load_legacy()?).await,
+        Some("consume") => consumer::consume(preview::Warehouse::load_legacy()?).await,
         Some("relay-plans") => material_plan::handoff::relay().await,
         Some("relay-exact-plans") => material_plan::relay_exact().await,
         Some(_role) => {

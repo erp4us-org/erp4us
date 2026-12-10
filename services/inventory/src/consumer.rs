@@ -84,6 +84,7 @@ fn permitted(warehouse: Warehouse, envelope: &Envelope<ConfirmedOrder>) -> bool 
     envelope.source_service == SALES
         && envelope.tenant_id == Some(warehouse.tenant)
         && envelope.organization_id == Some(warehouse.organization)
+        && preview::accepts_product(warehouse, &envelope.payload)
         && envelope
             .actor
             .as_ref()
@@ -105,8 +106,7 @@ fn unavailable<E>(_: E) -> io::Error {
     io::Error::other("Inventory broker operation unavailable")
 }
 
-pub(super) async fn provision() -> io::Result<()> {
-    let warehouse = Warehouse::load()?;
+pub(super) async fn provision(warehouse: Warehouse) -> io::Result<()> {
     let filter = ConfirmedOrder::ROUTE
         .subject(1, Scope::Tenant(warehouse.tenant), 1)
         .map_err(unavailable)?;
@@ -149,8 +149,7 @@ pub(super) async fn provision() -> io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn consume() -> io::Result<()> {
-    let warehouse = Warehouse::load()?;
+pub(super) async fn consume(warehouse: Warehouse) -> io::Result<()> {
     let db = preview::open().await?;
     let broker = connect("inventory_sales").await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));

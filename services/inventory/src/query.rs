@@ -23,6 +23,38 @@ pub(super) struct Inventory {
     pub stock_warehouse: Option<preview::Warehouse>,
 }
 
+impl Inventory {
+    pub(super) fn select_preview_warehouse(
+        &self,
+        scope: Scope,
+        selector: &mut Document,
+        warehouse_field: &str,
+    ) -> Result<(), StatusCode> {
+        if let Some(warehouse) = self.automation_warehouse() {
+            if scope.tenant != warehouse.tenant || scope.organization != warehouse.organization {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            if warehouse_field == "stock" {
+                selector.insert(
+                    "stock",
+                    warehouse.stock_key(
+                        preview::AUTOMATION_PRODUCT,
+                        Some(preview::AUTOMATION_REVISION),
+                    ),
+                );
+            } else {
+                selector.insert(warehouse_field, warehouse.id.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn automation_warehouse(&self) -> Option<preview::Warehouse> {
+        self.stock_warehouse
+            .filter(|warehouse| *warehouse == preview::AUTOMATION_WAREHOUSE)
+    }
+}
+
 pub(super) fn authorize(
     auth: &Auth,
     headers: &HeaderMap,
@@ -89,8 +121,10 @@ async fn lookup(
         order,
         line,
     );
+    let mut selector = doc! {"_id": key, "sourceEventId": {"$exists": true}};
+    state.select_preview_warehouse(scope, &mut selector, "stock")?;
     let row = preview::reservations(&state.db)
-        .find_one(doc! {"_id": key, "sourceEventId": {"$exists": true}})
+        .find_one(selector)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -109,13 +143,21 @@ fn proof_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
     }
 }
 
-pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<()> {
+pub(super) async fn serve(
+    execution: Option<preview::Warehouse>,
+    automation: Option<preview::Warehouse>,
+) -> io::Result<()> {
     let receiving_proof = proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())?;
+    if receiving_proof && automation.is_some() {
+        return Err(io::Error::other(
+            "Inventory proof modes are mutually exclusive",
+        ));
+    }
     let auth = Auth::load(
         &preview::required("ERP4US_IDENTITY_POLICY")?,
         &preview::required("ERP4US_ISSUER_JWKS")?,
     )?;
-    let db = if execution.is_some() {
+    let db = if execution.is_some() || automation.is_some() {
         tokio::time::timeout(std::time::Duration::from_secs(5), preview::open())
             .await
             .map_err(|_| {
@@ -164,15 +206,19 @@ pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<(
         .route(
             "/v1/inventory/reservations/{order_id}/{line_id}/material-plan",
             get(material_plan::get).post(material_plan::create),
-        )
-        .route(
-            material_plan::shortages::PATH,
-            get(material_plan::shortages::get),
-        )
-        .route(
-            "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff",
-            get(material_plan::handoff::get).post(material_plan::handoff::send),
-        )
+        );
+    let router =
+        if automation.is_some() {
+            router
+        } else {
+            router
+            .route(material_plan::shortages::PATH, get(material_plan::shortages::get))
+            .route(
+                "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff",
+                get(material_plan::handoff::get).post(material_plan::handoff::send),
+            )
+        };
+    let router = router
         .layer(DefaultBodyLimit::max(1024))
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
@@ -191,7 +237,9 @@ pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<(
         .with_state(Inventory {
             db,
             auth,
-            stock_warehouse: execution.or_else(|| preview::Warehouse::load().ok()),
+            stock_warehouse: automation
+                .or(execution)
+                .or_else(|| preview::Warehouse::load_legacy().ok()),
         });
     #[cfg(any(
         feature = "preview-receiving-proof",

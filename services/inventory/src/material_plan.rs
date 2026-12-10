@@ -251,8 +251,10 @@ async fn read(
 ) -> Result<PlanView, StatusCode> {
     let scope = authorize(&state.auth, headers, READ)?;
     let id = key(scope, order, line)?;
+    let mut selector = doc! {"_id": id};
+    state.select_preview_warehouse(scope, &mut selector, "plan.warehouse_id")?;
     let record = plans(&state.db)
-        .find_one(doc! {"_id": id})
+        .find_one(selector)
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -289,20 +291,27 @@ pub(super) async fn create(
         return Err(StatusCode::BAD_REQUEST);
     }
     let id = key(scope, order, line)?;
+    let mut selector = doc! {"_id": &id};
+    state.select_preview_warehouse(scope, &mut selector, "plan.warehouse_id")?;
     if let Some(record) = plans(&state.db)
-        .find_one(doc! {"_id": &id})
+        .find_one(selector)
         .await
         .map_err(|_| UNAVAILABLE)?
     {
         admitted_path(&record, PlanPath::Legacy)?;
         return Ok((StatusCode::OK, Json(legacy_record::<Record>(record)?.plan)));
     }
+    let mut selector = doc! {"_id": &id, "sourceEventId": {"$exists": true}};
+    state.select_preview_warehouse(scope, &mut selector, "stock")?;
     let row = preview::reservations(&state.db)
-        .find_one(doc! {"_id": &id, "sourceEventId": {"$exists": true}})
+        .find_one(selector)
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let demand = Demand::read(scope, order, line, &row).ok_or(UNAVAILABLE)?;
+    if demand.warehouse == preview::AUTOMATION_WAREHOUSE && state.automation_warehouse().is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if demand.pieces == 0 || row.contains_key("cancellation") {
         return Err(CONFLICT);
     }
@@ -517,6 +526,11 @@ async fn commit_plan(
     {
         admitted_path(&existing, PlanPath::Legacy).map_err(Error::custom)?;
         let record: Record = legacy_record(existing).map_err(Error::custom)?;
+        if demand.warehouse == preview::AUTOMATION_WAREHOUSE
+            && record.plan.warehouse_id != demand.warehouse.id
+        {
+            return Err(Error::custom(PlanningFailure::LineChanged));
+        }
         return Ok((record.plan, false));
     }
     claim_reservation(session, reservations, id, demand, *plan_id).await?;
