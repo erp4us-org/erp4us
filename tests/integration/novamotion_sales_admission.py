@@ -114,8 +114,9 @@ def replay_confirmation(order, scope):
         manage("start", "sales-relay")
 
 
-def check_supplier_prerequisite(automation, scope):
+def review_shortage_terms(automation, scope, proposal_path, proposal):
     buyer = {"bearer": token(subject=company_buyer(automation)), "scope": scope}
+    assert call(PROCUREMENT, proposal_path, **buyer) == proposal
     path, binding, terms = sample(automation, 1)
     assert call(MASTER_DATA, mapping_path(binding), **buyer) == {"articleId": terms["article_id"]}
     article = call(MASTER_DATA, f"/v1/articles/{terms['article_id']}",
@@ -132,8 +133,48 @@ def check_supplier_prerequisite(automation, scope):
         article["id"], supplier["id"], "NM2-AUT-Q-00001",
     )
     assert quote["calculation"]["stock_quantity"] == {"value": "12", "unit": "EA"}
-    print(f"Scoped candidate {supplier['code']} / NM2-AUT-Q-00001 is a draft for 12 EA; "
-          "obtain confirmed terms for 4 EA and a policy covering Automation before seeking approval")
+    # Explicit test buyer input for this shortage; no supplier communication
+    # and no commercial values copied or prorated from the 12 EA draft.
+    quote_path = f"{path.rsplit('/', 2)[0]}/{uuid4()}/configured-units"
+    fixture_terms = {
+        "article_id": article["id"], "supplier_id": supplier["id"],
+        "quote_reference": "SYNTHETIC-AUTOMATION-SHORTAGE-4EA",
+        "quantity": {"value": "4", "unit": "EA"},
+        "unit_price": {"amount": "237.25", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+    }
+    review = call(PROCUREMENT, quote_path + "/preview", **buyer, body=fixture_terms)
+    calculation = review["calculation"]
+    assert calculation["terms"] == fixture_terms
+    assert calculation["stock_quantity"] == {"value": "4", "unit": "EA"}
+    assert calculation["rounded_net"] == {"amount": "949.00", "currency": "EUR"}
+    quote_command = {"terms": fixture_terms, "review_token": review["review_token"]}
+    fixture_quote = call(PROCUREMENT, quote_path, **buyer, body=quote_command, expected=201)
+    assert fixture_quote["status"] == "draft" and fixture_quote["calculation"] == calculation
+    assert fixture_quote["draft_id"] != quote["draft_id"]
+
+    terms_path = proposal_path + "/terms"
+    line = proposal["lines"][0]
+    key = {field: line[field] for field in ("sku", "revision")}
+    terms_command = {"command_id": str(uuid4()), "expected_revision": 0, "lines": [
+        {**key, "supplier_id": supplier["id"], "unit_price": fixture_terms["unit_price"]["amount"]},
+    ]}
+    terms_revision = call(PROCUREMENT, terms_path, **buyer, body=terms_command, expected=201)
+    assert terms_revision == {
+        "proposal_id": proposal["proposal_id"], "plan_id": proposal["plan_id"], "revision": 1,
+        "status": "draft", "currency": "EUR", "total": "949.00",
+        "lines": [{**line, "supplier": calculation["supplier"], "unit_price": "237.25", "line_total": "949.00"}],
+    }
+
+    selection_path = terms_path + "/configured-quote"
+    select = {**key, "command_id": str(uuid4()), "expected_revision": 1, "quote_draft_id": fixture_quote["draft_id"]}
+    selection = call(PROCUREMENT, selection_path, **buyer, body=select, expected=201)
+    assert selection == {
+        **key, "plan_id": proposal["plan_id"], "terms_revision": 2, "quote_draft_id": fixture_quote["draft_id"],
+        "calculation": calculation, "compatible_with_issuance": True,
+    }
+    assert call(PROCUREMENT, terms_path, **buyer) == {**terms_revision, "revision": 2}
+    assert call(PROCUREMENT, selection_path + "?terms_revision=2", **buyer) == [selection]
+    assert call(PROCUREMENT, proposal_path + "/approval", **buyer, expected=503) is None
 
 
 def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_plan):
@@ -199,7 +240,7 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
     call(PROCUREMENT, v1_proposal_path, **reader, expected=404)
     for suffix in ("/terms", "/approval", "/purchase-orders"):
         call(PROCUREMENT, proposal_path + suffix, **reader, expected=404)
-    check_supplier_prerequisite(automation, scope)
+    review_shortage_terms(automation, scope, proposal_path, proposal)
 
     # Lose the relay's local publication marker and restart the real worker
     # against the same durable. Re-deliver the committed Inventory bytes.
