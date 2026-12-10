@@ -3,7 +3,7 @@ use crate::{
     drafts,
     material_plan::tests::{headers as event_headers, read, sample},
     query::{
-        ISSUE_PURCHASE_PERMISSION, READ_PURCHASE_PERMISSION,
+        ISSUE_PURCHASE_PERMISSION, READ_PURCHASE_PERMISSION, READ_RECEIPT_SOURCE_PERMISSION,
         exact_handoff::{
             Admission, InventoryBinding,
             peer::{InventoryPeer, Target},
@@ -199,6 +199,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         AUDIENCE,
         &[READ_PURCHASE_PERMISSION, ISSUE_PURCHASE_PERMISSION],
     );
+    let receiver = auth(Uuid::from_u128(503), AUDIENCE, &[READ_RECEIPT_SOURCE_PERMISSION]);
     let now = timestamp("2026-11-28T08:00:00Z");
     let later = timestamp("2026-12-02T08:00:00Z");
     let policy_id = Uuid::new_v4();
@@ -1013,6 +1014,22 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         let stored = issued_order(&restarted.db, ORDERS, &issuer, &local, id)
             .await
             .unwrap();
+        let source = receiving::receipt_source(&restarted.db, &receiver, &local, id)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(source).unwrap(),
+            serde_json::to_value(stored.receipt_source().unwrap()).unwrap()
+        );
+        for participant in [ACTOR, Uuid::from_u128(22), Uuid::from_u128(31)] {
+            let excluded = auth(participant, AUDIENCE, &[READ_RECEIPT_SOURCE_PERMISSION]);
+            assert_eq!(
+                receiving::receipt_source(&restarted.db, &excluded, &local, id)
+                    .await
+                    .unwrap_err(),
+                StatusCode::FORBIDDEN
+            );
+        }
         assert_eq!(serde_json::to_value(stored).unwrap(), expected);
         for outside in [headers(PLAN, ORG), headers(TENANT, PLAN)] {
             assert_eq!(

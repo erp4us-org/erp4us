@@ -29,7 +29,7 @@ pub(super) fn key(identity: Scope, order: Uuid) -> Document {
     }
 }
 
-async fn find(
+pub(super) async fn find(
     db: &Database,
     collection: &str,
     identity: Scope,
