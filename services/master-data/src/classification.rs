@@ -1,3 +1,4 @@
+mod discovery;
 mod model;
 mod repository;
 
@@ -35,6 +36,14 @@ const ASSIGN: &str = "master-data.classification.assign";
 pub(crate) fn routes(auth: Auth) -> Router<Store> {
     let permit = |permission| middleware::from_fn_with_state((auth.clone(), permission), authorize);
     Router::new()
+        .route(
+            "/v1/classification/attributes",
+            get(discovery::list_attributes).layer(permit(READ)),
+        )
+        .route(
+            "/v1/classification/classes",
+            get(discovery::list_classes).layer(permit(READ)),
+        )
         .route(
             "/v1/classification/attributes/{id}",
             get(get_attribute)
@@ -76,6 +85,7 @@ async fn deadline(request: Request, next: Next) -> Response {
 
 enum Rejection {
     BadPath,
+    BadQuery,
     Body(StatusCode),
     Invalid(&'static str),
     Missing,
@@ -87,6 +97,10 @@ impl IntoResponse for Rejection {
     fn into_response(self) -> Response {
         match self {
             Self::BadPath => problem(StatusCode::BAD_REQUEST, "Invalid ID or revision"),
+            Self::BadQuery => problem(
+                StatusCode::BAD_REQUEST,
+                "Invalid classification list parameters",
+            ),
             Self::Body(status) => problem(status, "Invalid JSON request"),
             Self::Invalid(detail) => problem(StatusCode::UNPROCESSABLE_ENTITY, detail),
             Self::Missing => problem(StatusCode::NOT_FOUND, "Classification resource not found"),
@@ -99,6 +113,15 @@ impl IntoResponse for Rejection {
 impl From<mongodb::error::Error> for Rejection {
     fn from(error: mongodb::error::Error) -> Self {
         Self::Database(error)
+    }
+}
+
+impl From<InsertError> for Rejection {
+    fn from(error: InsertError) -> Self {
+        match error {
+            InsertError::Conflict => Self::Conflict,
+            InsertError::Database(error) => Self::Database(error),
+        }
     }
 }
 
@@ -134,10 +157,7 @@ async fn insert<T: Serialize + Send + Sync>(
     target
         .insert_one(&record)
         .await
-        .map_err(|error| match Store::classify_insert(error) {
-            InsertError::Conflict => Rejection::Conflict,
-            InsertError::Database(error) => Rejection::Database(error),
-        })?;
+        .map_err(Store::classify_insert)?;
     Ok(record.body)
 }
 
@@ -222,7 +242,7 @@ async fn publish_class(
     if definitions.len() != class.attribute_ids().count() {
         return Err(Rejection::Invalid("Class attributes must exist in scope"));
     }
-    let saved = insert(&target, scope, id, revision, class).await?;
+    let saved = repository::publish_class(&store, scope, id, revision, class).await?;
     Ok((StatusCode::CREATED, Json(saved)))
 }
 

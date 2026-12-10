@@ -1,10 +1,13 @@
-use super::model::Attribute;
-use crate::{domain::Scope, store::Store};
+use super::model::{Attribute, Class};
+use crate::{
+    domain::Scope,
+    store::{InsertError, Store},
+};
 use mongodb::{
     Collection, Database, IndexModel,
     bson::{DateTime, doc},
     error::Result,
-    options::{Acknowledgment, CollectionOptions, IndexOptions, ReadConcern, WriteConcern},
+    options::{Acknowledgment, CollectionOptions, Hint, IndexOptions, ReadConcern, WriteConcern},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, time::Duration};
@@ -12,14 +15,17 @@ use uuid::Uuid;
 
 pub(super) const ATTRIBUTES: &str = "classification_attributes";
 pub(super) const CLASSES: &str = "article_class_revisions";
+pub(super) const CURRENT_CLASSES: &str = "article_class_current";
 pub(super) const ASSIGNMENTS: &str = "article_classification_revisions";
 const DB_TIMEOUT: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: i32 = 1;
+const LIST_ID_INDEX: &str = "classification_scope_id_v1";
+const LIST_NAME_INDEX: &str = "classification_scope_name_id_v1";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Record<T> {
     #[serde(with = "uuid::serde::hyphenated")]
-    id: Uuid,
+    pub(super) id: Uuid,
     #[serde(with = "uuid::serde::hyphenated")]
     tenant_id: Uuid,
     #[serde(with = "uuid::serde::hyphenated")]
@@ -61,14 +67,16 @@ pub(super) fn collection<T: Send + Sync>(database: &Database, name: &str) -> Col
         name,
         CollectionOptions::builder()
             .read_concern(ReadConcern::majority())
-            .write_concern(
-                WriteConcern::builder()
-                    .w(Acknowledgment::Majority)
-                    .w_timeout(DB_TIMEOUT)
-                    .build(),
-            )
+            .write_concern(majority_write())
             .build(),
     )
+}
+
+fn majority_write() -> WriteConcern {
+    WriteConcern::builder()
+        .w(Acknowledgment::Majority)
+        .w_timeout(DB_TIMEOUT)
+        .build()
 }
 
 pub(crate) async fn ensure_indexes(database: &Database) -> Result<()> {
@@ -83,7 +91,146 @@ pub(crate) async fn ensure_indexes(database: &Database) -> Result<()> {
             .max_time(DB_TIMEOUT)
             .await?;
     }
+    for name in [ATTRIBUTES, CURRENT_CLASSES] {
+        collection::<Attribute>(database, name)
+            .create_indexes([
+                IndexModel::builder()
+                    .keys(doc! { "tenant_id": 1, "organization_id": 1, "id": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name(LIST_ID_INDEX.to_owned())
+                            .unique(true)
+                            .collation(Store::binary_collation())
+                            .build(),
+                    )
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! { "tenant_id": 1, "organization_id": 1, "body.name": 1, "id": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name(LIST_NAME_INDEX.to_owned())
+                            .collation(Store::binary_collation())
+                            .build(),
+                    )
+                    .build(),
+            ])
+            .max_time(DB_TIMEOUT)
+            .await?;
+    }
+    reconcile_current_classes(database).await
+}
+
+async fn reconcile_current_classes(database: &Database) -> Result<()> {
+    // History is authoritative. Rebuild missing heads at startup, including
+    // pre-discovery data, without replacing a newer transactional publication.
+    let mut result = collection::<Class>(database, CLASSES)
+        .aggregate([
+            doc! { "$sort": { "tenant_id": 1, "organization_id": 1, "id": 1, "revision": -1 } },
+            doc! { "$group": {
+                "_id": { "tenant": "$tenant_id", "organization": "$organization_id", "id": "$id" },
+                "current": { "$first": "$$ROOT" },
+            }},
+            doc! { "$replaceWith": "$current" },
+            doc! { "$unset": "_id" },
+            doc! { "$merge": {
+                "into": CURRENT_CLASSES,
+                "on": ["tenant_id", "organization_id", "id"],
+                "whenNotMatched": "insert",
+                "whenMatched": [{ "$replaceWith": { "$cond": [
+                    { "$gt": ["$$new.revision", "$revision"] },
+                    { "$mergeObjects": ["$$new", { "_id": "$_id" }] },
+                    "$$ROOT",
+                ]}}],
+            }},
+        ])
+        .collation(Store::binary_collation())
+        .max_time(Duration::from_secs(60))
+        .await?;
+    // $merge emits no rows; exhaust the cursor to complete the startup step.
+    while result.advance().await? {}
     Ok(())
+}
+
+pub(super) async fn publish_class(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    revision: i32,
+    class: Class,
+) -> std::result::Result<Class, InsertError> {
+    let record = Record::new(scope, id, revision, class);
+    let history = collection::<Class>(store.database(), CLASSES);
+    let current = collection::<Class>(store.database(), CURRENT_CLASSES);
+    let mut selector = Store::scope_selector(scope);
+    selector.insert("id", id.to_string());
+    let mut session = store
+        .database()
+        .client()
+        .start_session()
+        .await
+        .map_err(InsertError::Database)?;
+    // The unique history key arbitrates competing publishers of the next
+    // revision. Retrying transient errors keeps the history and its head atomic.
+    session
+        .start_transaction()
+        .write_concern(majority_write())
+        .max_commit_time(DB_TIMEOUT)
+        .and_run(
+            (history, current, selector, &record),
+            |session, (history, current, selector, record)| {
+                Box::pin(async move {
+                    history.insert_one(*record).session(&mut *session).await?;
+                    current
+                        .replace_one(selector.clone(), *record)
+                        .upsert(true)
+                        .session(session)
+                        .await?;
+                    Ok(())
+                })
+            },
+        )
+        .await
+        .map_err(Store::classify_insert)?;
+    Ok(record.body)
+}
+
+pub(super) async fn list<T: DeserializeOwned + Send + Sync>(
+    target: &Collection<Record<T>>,
+    scope: Scope,
+    name: Option<&str>,
+    after: Option<Uuid>,
+    limit: u8,
+) -> Result<(Vec<Record<T>>, Option<Uuid>)> {
+    let mut selector = Store::scope_selector(scope);
+    let index = match name {
+        Some(name) => {
+            selector.insert("body.name", name);
+            LIST_NAME_INDEX
+        }
+        None => LIST_ID_INDEX,
+    };
+    if let Some(after) = after {
+        selector.insert("id", doc! { "$gt": after.to_string() });
+    }
+    let mut cursor = target
+        .find(selector)
+        .sort(doc! { "id": 1 })
+        .collation(Store::binary_collation())
+        .hint(Hint::Name(index.to_owned()))
+        .max_time(DB_TIMEOUT)
+        .limit(i64::from(limit) + 1)
+        .await?;
+    let limit = usize::from(limit);
+    let mut rows = Vec::with_capacity(limit);
+    while rows.len() < limit && cursor.advance().await? {
+        rows.push(cursor.deserialize_current()?.supported()?);
+    }
+    let next_after = if rows.len() == limit && cursor.advance().await? {
+        rows.last().map(|row| row.id)
+    } else {
+        None
+    };
+    Ok((rows, next_after))
 }
 
 pub(super) async fn read<T: DeserializeOwned + Send + Sync>(

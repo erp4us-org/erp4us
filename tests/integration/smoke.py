@@ -180,8 +180,10 @@ def verify_restore(compose, path, article, payload, classification):
                 [*target, "up", "--wait", "--wait-timeout", "90", "mongo", "mongo-init"],
                 env=target_env, check=True,
             )
+            # Restore authoritative records without the derived discovery collection.
+            # This also represents a backup from before discovery was introduced.
             restore = mongo_tool(target, "mongorestore", "--archive", "--stopOnError",
-                                 "--nsInclude=master_data.*")
+                                 "--nsInclude=master_data.*", "--nsExclude=master_data.article_class_current")
             assert mongo_eval(target, count_articles, process_env=target_env) == 0
             corrupt = subprocess.run(
                 restore, input=b"invalid archive header", stderr=subprocess.PIPE, env=target_env,

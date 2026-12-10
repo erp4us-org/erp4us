@@ -3,9 +3,13 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from urllib.parse import urlencode
 from uuid import uuid4
 
-from identity_fixture import ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
+from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
+
+ATTRIBUTES = "/v1/classification/attributes"
+CLASSES = "/v1/classification/classes"
 
 
 def exercise(request):
@@ -46,6 +50,26 @@ def exercise(request):
 
     def class_path(key, revision):
         return f"/v1/classification/classes/{key}/revisions/{revision}"
+
+    def named(path, name):
+        return f"{path}?{urlencode({'name': name})}"
+
+    def class_entry(key, revision, body):
+        return {"id": key, "revision": revision, "class": body}
+
+    def attribute_entry(key, definition):
+        return {"id": key, "definition": definition}
+
+    def retain_pages(path, entries):
+        expected = sorted(entries, key=lambda row: row["id"])
+        query = {"limit": 1}
+        for index, row in enumerate(expected):
+            page = {"items": [row]}
+            if index < len(expected) - 1:
+                page["next_after"] = row["id"]
+            retain(f"{path}?{urlencode(query)}", page)
+            query["after"] = row["id"]
+        retain(f"{path}?{urlencode(query)}", {"items": []})
 
     def slot(key, required):
         return {"attribute_id": key, "required": required}
@@ -100,7 +124,34 @@ def exercise(request):
     put(class_path(screw_class, 1), {**screw_v1, "attributes": [slot(material, True), slot(material, False)]}, 422)
     put(class_path(screw_class, 1), screw_v1)
     put(class_path(screw_class, 1), screw_v2, 409)
-    put(class_path(motor_class, 1), motor_v1)
+    class_barrier = Barrier(2, timeout=5)
+
+    def publish_motor(body):
+        class_barrier.wait()
+        return request(class_path(motor_class, 1), json.dumps(body).encode(), bearer=steward, method="PUT")
+
+    # Competing publishers must leave exactly one matching immutable revision and list entry.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(publish_motor, (motor_v1, {**motor_v1, "attributes": [slot(poles, True)]})))
+    assert sorted(result[0] for result in results) == [201, 409], results
+    motor_v1 = next(result[2] for result in results if result[0] == 201)
+
+    for path in (ATTRIBUTES, CLASSES):
+        assert request(path, bearer=None)[0] == 401
+        for ungranted in (legacy_reader, steward, assigner):
+            assert request(path, bearer=ungranted)[0] == 403
+        assert request(path, bearer=reader, scope=(OTHER_TENANT, EXTERNAL_ORGANIZATION))[0] == 403
+        for invalid in ("limit=0", "limit=51", "limit=1&limit=2", "name=%20", "after=no",
+                        "after=00000000-0000-0000-0000-000000000000", "tenant_id=ignored"):
+            assert request(f"{path}?{invalid}", bearer=reader)[0] == 400
+
+    for class_id, body in ((screw_class, screw_v1), (motor_class, motor_v1)):
+        retain(named(CLASSES, body["name"]), {"items": [class_entry(class_id, 1, body)]})
+        for attribute in body["attributes"]:
+            key = attribute["attribute_id"]
+            definition = definitions[key]
+            retain(named(ATTRIBUTES, definition["name"]), {"items": [attribute_entry(key, definition)]})
+    retain(named(CLASSES, "screw"), {"items": []})
 
     without_mass = {"class_id": screw_class, "class_revision": 1,
                     "values": [value(material, "enum", "Stainless steel"), value(thread, "text", "M8")]}
@@ -132,6 +183,13 @@ def exercise(request):
     retain(class_path(screw_class, 1), screw_v1)
     retain(class_path(screw_class, 2), screw_v2)
     retain(class_path(motor_class, 1), motor_v1)
+    retain(named(CLASSES, "Screw"), {"items": [class_entry(screw_class, 2, screw_v2)]})
+    renamed_screw = {**screw_v2, "name": "Machine screw"}
+    put(class_path(screw_class, 3), renamed_screw)
+    retain(named(CLASSES, "Screw"), {"items": []})
+    retain(named(CLASSES, renamed_screw["name"]), {"items": [class_entry(screw_class, 3, renamed_screw)]})
+    retain_pages(CLASSES, [class_entry(screw_class, 3, renamed_screw), class_entry(motor_class, 1, motor_v1)])
+    retain_pages(ATTRIBUTES, [attribute_entry(key, definition) for key, definition in definitions.items()])
     put(screw_second, {**without_mass, "class_revision": 2}, 422)
     put(screw_second, {**without_mass, "class_id": motor_class}, 422)
     put(screw_second, with_mass)
@@ -162,16 +220,26 @@ def exercise(request):
     for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
         for path in (material_path, class_path(screw_class, 1), screw_current, screw_first):
             assert request(path, bearer=reader, scope=scope)[0] == 404
+        for path in (ATTRIBUTES, CLASSES):
+            assert request(path, bearer=reader, scope=scope)[2] == {"items": []}
         put(screw_first, without_mass, 404, scope=scope)
         put(class_path(screw_class, 1), screw_v1, 422, scope=scope)
         foreign_article, _ = register_article("Foreign screw", bearer=foreign_writer, scope=scope)
         put(f"{foreign_article}/classification/revisions/1", without_mass, 422, scope=scope)
         # A caller-chosen UUID can exist independently in a different scope.
-        put(material_path, {**definitions[material], "name": "Foreign material"}, scope=scope)
+        foreign_definition = {**definitions[material], "name": "Foreign material"}
+        foreign_class = {"name": "Foreign screw", "attributes": [slot(material, True)]}
+        put(material_path, foreign_definition, scope=scope)
+        put(class_path(screw_class, 1), foreign_class, scope=scope)
+        for path, entry in ((ATTRIBUTES, attribute_entry(material, foreign_definition)),
+                            (CLASSES, class_entry(screw_class, 1, foreign_class))):
+            assert request(path, bearer=reader, scope=scope)[2] == {"items": [entry]}
+            name = foreign_class["name"] if path == CLASSES else foreign_definition["name"]
+            retain(named(path, name), {"items": []})
         retain(material_path, definitions[material])
     assert request(screw_current, bearer=legacy_reader)[0] == 403
     assert request(screw, bearer=legacy_reader)[2] == legacy_screw
-    print("Typed Article classification, validation, concurrency and scope checks passed")
+    print("Typed Article classification, scoped discovery, validation and concurrency checks passed")
     return checkpoints
 
 
@@ -181,4 +249,4 @@ def verify_persisted(request, checkpoints, **options):
         status, headers, result = request(path, bearer=reader, **options)
         assert (status, result) == (200, expected), (path, status, result)
         assert headers.get("Content-Location") == location
-    print("Article classification persisted with exact historical and current revisions")
+    print("Article classification persisted with exact historical revisions and current discovery pages")
