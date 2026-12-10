@@ -5,6 +5,7 @@ mod catalog_seed;
 mod domain;
 mod http;
 mod partners;
+mod session;
 mod store;
 mod supplier_catalog;
 mod supplier_price_preview;
@@ -44,6 +45,9 @@ async fn main() -> io::Result<()> {
     let issuer_keys = env::var("ERP4US_ISSUER_JWKS")
         .map_err(|_| io::Error::other("ERP4US_ISSUER_JWKS is required"))?;
     let auth = erp4us_identity::Auth::load(&identity_policy, &issuer_keys)?;
+    let display_names = session::DisplayNames::load(
+        env::var_os("MASTER_DATA_SESSION_DISPLAY_NAMES").as_deref(),
+    )?;
     let store = open_store(&uri).await?;
     let address = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let address: SocketAddr = address
@@ -51,7 +55,10 @@ async fn main() -> io::Result<()> {
         .map_err(|_| io::Error::other("ERP4US_BIND must be a socket address"))?;
     let listener = TcpListener::bind(address).await?;
     tracing::info!(address = %listener.local_addr()?, "Master Data listening");
-    axum::serve(listener, http::router(store, auth))
+    axum::serve(
+        listener,
+        http::router(store, auth.clone(), session::Session::new(auth, display_names)),
+    )
         .with_graceful_shutdown(shutdown())
         .await
 }

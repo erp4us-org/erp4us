@@ -1,7 +1,7 @@
 use crate::{
     article_pack_rules, article_search, article_unit_roles,
     domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name, validate_sku},
-    partners,
+    partners, session,
     store::{InsertError, Store},
     supplier_catalog, supplier_price_preview,
 };
@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-pub(crate) fn router(store: Store, auth: Auth) -> Router {
+pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Router {
     Router::new()
         .route(
             "/v1/articles/{id}/unit-roles",
@@ -185,21 +185,7 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
         )
         .route(
             "/v1/session",
-            get(move |headers: axum::http::HeaderMap| async move {
-                let mut response = match auth.authenticate(&headers) {
-                    Ok(principal) => Json(principal).into_response(),
-                    Err(Denial::Unauthenticated) => (
-                        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-                        StatusCode::UNAUTHORIZED,
-                    )
-                        .into_response(),
-                    Err(_) => StatusCode::FORBIDDEN.into_response(),
-                };
-                response
-                    .headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                response
-            }),
+            get(session::read).with_state(session),
         )
         .layer(DefaultBodyLimit::max(4096))
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))

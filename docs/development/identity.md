@@ -35,6 +35,40 @@ Example `identity-policy.json`:
 
 Grant `master-data.article.rename` separately to editors. `POST /v1/articles/{id}/rename` accepts `name` and `expectedRevision` from the last read. A successful response contains the updated Article and incremented revision; on `409`, reload the Article before deciding whether to retry. Foreign and absent Article IDs are indistinguishable to an editor authorized in the requested scope. The command does not change the SKU or publish a registration event.
 
+## Optional session display name
+
+For [#458](https://github.com/erp4us-org/erp4us/issues/458), an operator can point
+`MASTER_DATA_SESSION_DISPLAY_NAMES` at a read-only JSON file available to Master
+Data. It maps internal actor UUIDs from that installation's identity policy to
+approved human-readable names, for example:
+
+```json
+{
+  "242a290f-4bbc-438e-aefe-e3697a8bcd16": "Robin Example"
+}
+```
+
+The service verifies the access token and resolves its issuer subject through
+the identity policy before looking up that actor's name. Review the names and
+bindings together when changing issuers or reassigning subjects. Keep names
+only for human actors whose names should be shown; don't put email addresses,
+credentials or sensitive attributes in this file. Names are trimmed, limited
+to 120 Unicode characters, and cannot be blank, UUIDs, or contain control
+characters or bidirectional overrides/isolates. Invalid configured files fail
+startup without logging their contents. An unset setting or an actor without
+an entry leaves `display_name` absent.
+
+Only the bearer for that actor receives the name in `GET /v1/session`
+(`Cache-Control: no-store`). It is presentation data and has no effect on
+permissions. Clients should render it as plain text, clear it on sign-out or
+account change, and use the current verified session response. Without a name,
+show generic signed-in status; do not substitute a subject, UUID, claim or
+role. No extra authentication or database lookup is needed. To update or
+remove names, recreate Master Data with the revised file or without the
+setting. No schema migration is required.
+
+## Scoped business operations
+
 Supplier catalogue stewards need `master-data.supplier-catalog.import` to submit up to 20 bindings to `POST /v1/supplier-catalog:import`. Each entry supplies `supplierId`, exact `value`, and `articleId`; both records must be in the authorized scope and the partner must have the supplier role. Identical retries return `204`, including after an uncertain response. Contradictions return `409` without applying any new bindings. A temporary persistence failure may return `503`; retry the same batch, not a modified one. Lookups use `GET /v1/supplier-catalog?supplierId=<uuid>&value=<encoded-value>` with `master-data.supplier-catalog.read`. An absent binding and a binding in another scope both return `404`. The catalogue is included in whole-database Master Data backups; do not drop it when rolling back the app.
 
 ### Preview a synthetic supplier price list

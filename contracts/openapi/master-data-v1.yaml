@@ -118,10 +118,12 @@ paths:
   /v1/session:
     get:
       operationId: getVerifiedSession
-      description: Return the operator-configured actor and grants for this verified bearer. Does not accept a tenant or organization selector.
+      description: >
+        Return the operator-configured actor and grants for this verified bearer.
+        Does not accept a tenant or organization selector.
       responses:
         '200':
-          description: Actor and its organization-scoped permission grants. Not cacheable.
+          description: Actor, optional display name and permission grants. Not cacheable.
           content:
             application/json:
               schema:
@@ -129,6 +131,15 @@ paths:
                 required: [actor_id, grants]
                 properties:
                   actor_id: { type: string, format: uuid }
+                  display_name:
+                    type: string
+                    minLength: 1
+                    maxLength: 120
+                    description: >
+                      Operator-configured plain-text label for the verified actor, for
+                      display only. Omitted when no label is configured for this actor.
+                      When absent, show a generic signed-in label without substituting
+                      an identifier or token attribute.
                   platform_permissions: { type: array, items: { type: string } }
                   grants:
                     type: array
