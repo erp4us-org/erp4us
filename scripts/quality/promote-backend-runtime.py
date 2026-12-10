@@ -106,11 +106,8 @@ def runnable_layout(archive_path, destination, manifest_digest, config_digest):
 
 
 def prepare(review, destination_path, inputs, work):
-    roles = set(promotion.BACKEND_ROLES)
-    if REGISTRY in review:
-        roles.add(REGISTRY)
-    destinations = promotion.reviewed_destinations(destination_path, review["destinations_digest"], roles)
-    if destinations != {role: DESTINATIONS[role] for role in roles}:
+    destinations = promotion.reviewed_destinations(destination_path, review["destinations_digest"], set(DESTINATIONS))
+    if destinations != DESTINATIONS:
         raise ValueError("Destination is outside the canonical backend GHCR role mapping")
     artifacts = {}
     records = []

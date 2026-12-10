@@ -97,17 +97,21 @@ Those published references qualify the earlier backend source only.
 
 ## Operator procedure
 
-1. Review the destination map, the exact source run and producer jobs, and the
-   promotion workflow on the PR. Require the existing CI and DCO gates before
-   merging. The publisher runs by manual dispatch on canonical `main` only.
-   The maintainer/orchestrator handles both dispatches after merge.
-2. Before dispatch, confirm canonical `main` contains the reviewed pin and
-   both ZIPs are still within the expiry window above. Run the read-only
-   dispatch on that revision:
+1. Use the reviewed workflow on canonical `main`. For each candidate, record
+   the review JSON in the existing tracking issue or evidence record. Use
+   the [Alpha.3 review](review.json) as a format example: schema version 1,
+   the exact `backend` and optional `registry` source commit, event, run ID,
+   attempt, artifact ID and original ZIP digest, and the SHA-256 of the
+   canonical [destination map](destinations.json) with the `sha256:` prefix.
+   Review the source runs, producer jobs and selected artifacts. No source
+   change or CI run is needed solely to select another qualified candidate.
+2. The maintainer/orchestrator verifies that every selected ZIP is still
+   available and runs the read-only dispatch. `review` is the content of
+   the review JSON saved locally as `candidate-review.json`.
 
    ```sh
    gh workflow run promote-backend-runtime.yml --repo erp4us-org/erp4us \
-     --ref main -f publish=false
+     --ref main -F review=@candidate-review.json -f publish=false
    ```
 
    The read-only job verifies artifact metadata, ZIP bytes,
@@ -116,22 +120,22 @@ Those published references qualify the earlier backend source only.
    (no fixable HIGH/CRITICAL findings). Review the handoff and reports in
    `backend-promotion-qualification-<attempt>` and the SHA-256 in the summary.
    The rehearsal does not access the destination packages.
-3. After comparing the hosted handoff with the expected SHA-256 above and
-   explicitly approving the read-only qualification, verify that `main`
-   still contains the workflow and pin reviewed in the read-only dispatch.
-   Then dispatch publication for this candidate:
+3. Check that the hosted handoff matches the reviewed inputs, verify that
+   `main` still contains the reviewed workflow and destination map, and
+   explicitly approve the read-only qualification. With the same review JSON
+   and `approved_handoff` set to the reviewed SHA-256, dispatch publication:
 
    ```sh
    gh workflow run promote-backend-runtime.yml --repo erp4us-org/erp4us \
-     --ref main -f publish=true \
-     -f approved_handoff=sha256:e831abb8400f003d3fa95cb9d34c6099c0aef3bf8eadc416c9038d36e2c71f21
+     --ref main -F review=@candidate-review.json -f publish=true \
+     -f approved_handoff="$approved_handoff"
    ```
 
    The workflow requires a matching handoff and re-runs qualification.
    The publisher independently fetches current producer metadata and verifies
    the original ZIPs again, then compares the handoff and scan evidence
    against that attempt. On rerun, use **Re-run all jobs**. A lost, expired,
-   unsuccessful or superseded input needs a new reviewed pin; it is never
+   unsuccessful or superseded input needs a new reviewed selection; it is never
    substituted automatically.
 4. The publisher is the sole `packages: write` job. It uses the repository
    workflow token with an isolated temporary auth file. Use only these
@@ -148,14 +152,14 @@ Those published references qualify the earlier backend source only.
    unsigned BuildKit provenance, SBOM, producer scan and receipts). Preserve
    the Actions evidence outside its retention window using the approved
    evidence store. Record the successful promotion run and attempt, receipt
-   artifact ID and original ZIP digest in [#471](https://github.com/erp4us-org/erp4us/issues/471).
+    artifact ID and original ZIP digest in the candidate's existing tracking issue.
    Coordinate pull-only intake through [Platform #167](https://github.com/erp4us-org/erp4us-platform/issues/167)
    alongside the separate [UI #81](https://github.com/erp4us-org/erp4us-ui/issues/81)
    publication. Registry remains a separately verified, optional role; image
    publication does not integrate or enable its pilot.
 
-With no reviewed Registry input, omit `registry` from both review and map and
-update the reviewed map digest. The receipt then explicitly excludes Registry.
+With no reviewed Registry input, omit `registry` from the review JSON. The
+destination map and its digest stay the same; the receipt explicitly excludes Registry.
 If included, a failure in Registry verification stops the whole promotion.
 
 GHCR writes across roles are not atomic. A failed transfer or readback yields

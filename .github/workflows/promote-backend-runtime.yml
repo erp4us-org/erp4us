@@ -2,6 +2,10 @@ name: Promote development backend runtime
 on:
   workflow_dispatch:
     inputs:
+      review:
+        description: Reviewed candidate JSON (source attempts, artifact IDs and digests, destination-map digest)
+        type: string
+        required: true
       publish:
         description: Publish to GHCR after verification (false rehearses without destination access)
         type: boolean
@@ -20,7 +24,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  REVIEW: docs/development/promotion-301/review.json
   DESTINATIONS: docs/development/promotion-301/destinations.json
 
 jobs:
@@ -37,11 +40,13 @@ jobs:
       - name: Fetch and verify exact reviewed candidates
         env:
           GH_TOKEN: ${{ github.token }}
+          CANDIDATE_REVIEW: ${{ inputs.review }}
           APPROVED_HANDOFF: ${{ inputs.approved_handoff }}
           PUBLISH: ${{ inputs.publish }}
         run: |
+          printf '%s\n' "$CANDIDATE_REVIEW" > "$RUNNER_TEMP/review.json"
           python3 scripts/quality/promote-backend-runtime.py prepare \
-            --review "$REVIEW" --destinations "$DESTINATIONS" \
+            --review "$RUNNER_TEMP/review.json" --destinations "$DESTINATIONS" \
             --inputs "$RUNNER_TEMP/inputs" --fetch "$RUNNER_TEMP/verified"
           handoff="sha256:$(sha256sum "$RUNNER_TEMP/verified/handoff.json" | cut -d ' ' -f1)"
           if [[ "$PUBLISH" == true && "$handoff" != "$APPROVED_HANDOFF" ]]; then
@@ -86,9 +91,11 @@ jobs:
       - name: Refresh and reverify the original candidates
         env:
           GH_TOKEN: ${{ github.token }}
+          CANDIDATE_REVIEW: ${{ inputs.review }}
         run: |
+          printf '%s\n' "$CANDIDATE_REVIEW" > "$RUNNER_TEMP/review.json"
           python3 scripts/quality/promote-backend-runtime.py prepare \
-            --review "$REVIEW" --destinations "$DESTINATIONS" \
+            --review "$RUNNER_TEMP/review.json" --destinations "$DESTINATIONS" \
             --inputs "$RUNNER_TEMP/inputs" --fetch "$RUNNER_TEMP/verified"
       - name: Copy without digest conversion and verify raw registry readback
         env:
