@@ -28,6 +28,9 @@
   - BD-008
   issues:
   - 46
+  - 438
+  - 439
+  - 440
   prs: []
   contracts: []
   tests: []

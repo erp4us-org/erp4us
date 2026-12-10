@@ -4,6 +4,7 @@ import base64
 from copy import deepcopy
 import json
 import os
+from pathlib import Path
 import subprocess
 from time import sleep
 from uuid import UUID, uuid4, uuid5
@@ -14,6 +15,7 @@ from novamotion_companies import fixture_id
 from novamotion_scenario import fixture_id as v1_fixture_id
 from novamotion_supplier_quotes import DRAFTS, mapping_path, sample
 from procurement_handoff import PROCUREMENT, STREAM as PLAN_STREAM, SUBJECT as PLAN_SUBJECT, acked as plan_acked, publish_fixture
+from procurement_issuance import command_for
 from sales_confirmation import STREAM, SUBJECT, js_query
 from sales_inventory import COMPOSE, INVENTORY, WAREHOUSE, broker_request, manage
 from smoke import base as MASTER_DATA
@@ -31,6 +33,7 @@ PRICE = "1290.00"
 AUTOMATION_WAREHOUSE = "a295097f-937a-4fcb-99c8-6bf86ca3ad98"
 COMPONENT = "NM2-AUT-00001"
 AUTOMATION_COMPOSE = ["docker", "compose"]
+AUTOMATION_POLICY = Path(__file__).with_name("fixtures") / "disposable-automation-budget-policy-v1.json"
 
 
 def call(origin, path, *, bearer, scope, expected=200, body=None):
@@ -207,33 +210,154 @@ def review_shortage_terms(automation, scope, timber, proposal_path, proposal, le
         call(PROCUREMENT, selection_path, **buyer,
              body={**select, "command_id": str(uuid4()), "expected_revision": expected_revision}, expected=409)
 
+    # Review the same buyer inputs with current owner evidence. Reselect using
+    # the current terms revision; the original quote and selection stay frozen.
+    current_path, current_command, current_quote = save_quote(fixture_terms)
+    assert current_quote["draft_id"] != fixture_quote["draft_id"]
+    assert current_quote["calculation"] == {
+        **calculation, "unit_roles": {**calculation["unit_roles"], "revision": updated["revision"]},
+    }
+    assert calculation["unit_roles"]["revision"] == roles["revision"]
+    reselect = {**select, "command_id": str(uuid4()), "expected_revision": 2,
+                "quote_draft_id": current_quote["draft_id"]}
+    selected = call(PROCUREMENT, selection_path, **buyer, body=reselect, expected=201)
+    assert selected == {**selection, "terms_revision": 3, "quote_draft_id": current_quote["draft_id"],
+                        "calculation": current_quote["calculation"]}
+
     def verify_committed_terms():
         buyer = {"bearer": token(subject=buyer_subject), "scope": scope}
         assert call(PROCUREMENT, proposal_path, **buyer) == proposal
         assert call(PROCUREMENT, quote_path, **buyer, body=quote_command) == fixture_quote
+        assert call(PROCUREMENT, current_path, **buyer, body=current_command) == current_quote
         assert call(PROCUREMENT, terms_path, **buyer, body=terms_command) == terms_revision
         assert call(PROCUREMENT, selection_path, **buyer, body=select) == selection
-        assert call(PROCUREMENT, terms_path, **buyer) == {**terms_revision, "revision": 2}
+        assert call(PROCUREMENT, selection_path, **buyer, body=reselect) == selected
+        assert call(PROCUREMENT, terms_path, **buyer) == {**terms_revision, "revision": 3}
         assert call(PROCUREMENT, selection_path + "?terms_revision=1", **buyer) == []
         assert call(PROCUREMENT, selection_path + "?terms_revision=2", **buyer) == [selection]
-        call(PROCUREMENT, selection_path + "?terms_revision=3", **buyer, expected=404)
+        assert call(PROCUREMENT, selection_path + "?terms_revision=3", **buyer) == [selected]
+        call(PROCUREMENT, selection_path + "?terms_revision=4", **buyer, expected=404)
         assert call(PROCUREMENT, path, **buyer) == quote
 
-        approval_path = proposal_path + "/approval"
-        # A scoped principal with a real stage grant reaches the policy
-        # check. This probe does not supply or establish a policy.
-        approver = {"bearer": token(subject="synthetic-automation-approval-probe"), "scope": scope}
-        call(PROCUREMENT, approval_path, **buyer, expected=503)
-        approval_probe = {
-            "command_id": str(uuid4()), "terms_revision": 2, "policy_id": str(uuid4()),
-            "policy_revision": 1, "stage_key": "department",
-        }
-        call(PROCUREMENT, approval_path, **buyer, body=approval_probe, expected=403)
-        call(PROCUREMENT, approval_path, **approver, body=approval_probe, expected=503)
-        call(PROCUREMENT, proposal_path + "/purchase-orders", **reader, expected=404)
-
     verify_committed_terms()
-    return verify_committed_terms
+    return current_quote, verify_committed_terms
+
+
+def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope, timber, legacy, v1_path):
+    def principal(role):
+        return {"bearer": token(subject=f"synthetic-automation-{role}"), "scope": scope}
+
+    buyer = {"bearer": token(subject=company_buyer(automation)), "scope": scope}
+    department = principal("department-approver")
+    budget = principal("budget-approver")
+    issuer = principal("purchase-issuer")
+    approval_path = proposal_path + "/approval"
+    purchase_path = proposal_path + "/purchase-orders"
+    policy = json.loads(AUTOMATION_POLICY.read_text())
+    assert (policy["tenant_id"], policy["organization_id"]) == scope
+    terms = call(PROCUREMENT, proposal_path + "/terms", **buyer)
+    assert (terms["revision"], terms["total"]) == (3, "949.00")
+    pending = {
+        "proposal_id": proposal["proposal_id"], "plan_id": proposal["plan_id"], "terms_revision": terms["revision"],
+        "policy_id": policy["policy_id"], "policy_revision": policy["revision"], "currency": "EUR",
+        "total": "949.00", "state": "pending",
+        "stages": [{"key": stage, "state": "pending"} for stage in ("department", "budget")],
+    }
+    issue = command_for(pending)
+    first = {**command_for(pending), "stage_key": "department"}
+    second = {**command_for(pending), "stage_key": "budget"}
+
+    call(PROCUREMENT, approval_path, **buyer, expected=503)
+    call(PROCUREMENT, approval_path, **department, body=first, expected=503)
+    call(PROCUREMENT, purchase_path, **issuer, expected=404)
+    legacy_approval_path = v1_path + "/approval"
+    legacy_purchase_path = v1_path + "/purchase-orders"
+    legacy_approval = call(PROCUREMENT, legacy_approval_path, **legacy)
+    legacy_purchase = call(PROCUREMENT, legacy_purchase_path, **legacy)
+    assert legacy_approval["state"] == "approved" and legacy_purchase["state"] == "issued"
+
+    # The loader accepts one scoped file. Replace only the API container on
+    # this disposable stack; the worker, broker, grants and data are retained.
+    reload = [*AUTOMATION_COMPOSE, "up", "--no-build", "-d", "--no-deps", "--force-recreate", "procurement"]
+    subprocess.run(reload, check=True, timeout=45,
+                   env={**os.environ, "ERP4US_PROCUREMENT_BUDGET_POLICY_FILE": str(AUTOMATION_POLICY.resolve())})
+    wait_until_ready(PROCUREMENT)
+    call(PROCUREMENT, legacy_approval_path, **legacy, expected=503)
+    assert call(PROCUREMENT, legacy_purchase_path, **legacy) == legacy_purchase
+    assert call(PROCUREMENT, approval_path, **buyer) == pending
+    call(PROCUREMENT, purchase_path, **issuer, body=issue, expected=409)
+
+    for foreign in (timber, (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        call(PROCUREMENT, approval_path, **{**department, "scope": foreign}, body=first, expected=403)
+        call(PROCUREMENT, purchase_path, **{**issuer, "scope": foreign}, body=issue, expected=403)
+    call(PROCUREMENT, approval_path, **buyer, body=first, expected=403)
+    call(PROCUREMENT, approval_path, **budget, body=first, expected=403)
+    call(PROCUREMENT, approval_path, **budget, body=second, expected=409)
+    for stale in ({"terms_revision": 2}, {"policy_revision": policy["revision"] + 1}):
+        call(PROCUREMENT, approval_path, **department, body={**first, **stale}, expected=409)
+    assert call(PROCUREMENT, approval_path, **buyer) == pending
+    first_result = call(PROCUREMENT, approval_path, **department, body=first, expected=201)
+    expected_stages = [{"key": "department", "state": "approved"}, {"key": "budget", "state": "pending"}]
+    assert first_result == {**pending, "stages": expected_stages}
+    call(PROCUREMENT, purchase_path, **issuer, body=issue, expected=409)
+    approved = call(PROCUREMENT, approval_path, **budget, body=second, expected=201)
+    assert approved == {**pending, "state": "approved",
+                        "stages": [{**stage, "state": "approved"} for stage in pending["stages"]]}
+    call(PROCUREMENT, purchase_path, **buyer, body=issue, expected=403)
+    call(PROCUREMENT, purchase_path, **budget, body=issue, expected=403)
+    for stale in ({"terms_revision": 2}, {"policy_revision": policy["revision"] + 1}):
+        call(PROCUREMENT, purchase_path, **issuer, body={**issue, **stale}, expected=409)
+    call(PROCUREMENT, purchase_path, **issuer, expected=404)
+
+    batch = call(PROCUREMENT, purchase_path, **issuer, body=issue, expected=201)
+    assert all(batch[key] == proposal[key] for key in ("proposal_id", "order_id", "line_id", "plan_id"))
+    assert all(batch[key] == approved[key] for key in ("terms_revision", "policy_id", "policy_revision", "total", "currency"))
+    assert batch["state"] == "issued"
+    order, = batch["purchase_orders"]
+    line, = order["lines"]
+    assert order["supplier"] == terms["lines"][0]["supplier"] == quote["calculation"]["supplier"]
+    assert order["total"] == batch["total"]
+    assert {key: value for key, value in line.items() if key != "purchase_line_id"} == {
+        **proposal["lines"][0], "unit_price": "237.25", "line_total": "949.00",
+    }
+    ids = {batch["batch_id"], order["purchase_order_id"], line["purchase_line_id"]}
+    assert len(ids) == 3 and all(UUID(value).int for value in ids)
+
+    subprocess.run([*AUTOMATION_COMPOSE, "restart", "procurement"], check=True, timeout=45)
+    wait_until_ready(PROCUREMENT)
+    assert call(PROCUREMENT, approval_path, **buyer) == approved
+    assert call(PROCUREMENT, approval_path, **department, body=first) == first_result
+    assert call(PROCUREMENT, approval_path, **budget, body=second) == approved
+    assert call(PROCUREMENT, purchase_path, **issuer, body=issue) == batch
+    call(PROCUREMENT, purchase_path, **issuer, body={**issue, "command_id": str(uuid4())}, expected=409)
+    assert call(PROCUREMENT, purchase_path, **issuer) == batch
+    call(PROCUREMENT, purchase_path, **legacy, expected=404)
+    call(PROCUREMENT, legacy_purchase_path, **issuer, expected=404)
+
+    # Procurement's own persistence evidence: one batch bound to this plan,
+    # with the full quote and both actual decisions frozen at issuance.
+    selector = json.dumps({"_id.planId": proposal["plan_id"]})
+    records = mongo_eval(COMPOSE, "const batches = db.getSiblingDB('procurement').issued_purchase_batches;"
+                         f"print(JSON.stringify(batches.find({selector}).limit(2).toArray()));")
+    record, = records
+    assert record["_id"] == {"tenantId": scope[0], "organizationId": scope[1], "planId": proposal["plan_id"]}
+    stored_order, = record["batch"]["orders"]
+    stored_line, = stored_order["lines"]
+    assert stored_order["order_id"] == order["purchase_order_id"]
+    assert stored_line["line_id"] == line["purchase_line_id"] and stored_line["configured_quote"] == quote
+    assert record["batch"]["origin"]["intent"] == issue
+    assert record["approvedTerms"]["terms"]["lines"][0]["configured_quote"] == quote
+    assert [decision["intent"] for decision in record["approvalDecisions"]] == [first, second]
+    assert [decision["actorId"] for decision in record["approvalDecisions"]] == [
+        str(uuid5(UUID(scope[1]), f"synthetic-automation-{stage}-approver")) for stage in ("department", "budget")
+    ]
+
+    subprocess.run(reload, check=True, timeout=45)
+    wait_until_ready(PROCUREMENT)
+    assert call(PROCUREMENT, legacy_approval_path, **legacy) == legacy_approval
+    assert call(PROCUREMENT, legacy_purchase_path, **legacy) == legacy_purchase
+    assert call(PROCUREMENT, purchase_path, **issuer) == batch
+    call(PROCUREMENT, approval_path, **buyer, expected=503)
 
 
 def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_plan):
@@ -299,7 +423,7 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
     call(PROCUREMENT, v1_proposal_path, **reader, expected=404)
     for suffix in ("/terms", "/approval", "/purchase-orders"):
         call(PROCUREMENT, proposal_path + suffix, **reader, expected=404)
-    verify_terms = review_shortage_terms(automation, scope, timber, proposal_path, proposal, legacy, reader)
+    quote, verify_terms = review_shortage_terms(automation, scope, timber, proposal_path, proposal, legacy, reader)
 
     # Lose the relay's local publication marker and restart the real worker
     # against the same durable. Re-deliver the committed Inventory bytes.
@@ -342,11 +466,9 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
     assert proof == {
         "warehouse": AUTOMATION_WAREHOUSE, "source": pending["event_id"], "drafts": 1, "linked": 1, "inbox": 1,
     }
-    subprocess.run([*AUTOMATION_COMPOSE, "restart", "procurement"], check=True, timeout=45)
-    wait_until_ready(PROCUREMENT)
-    assert call(PROCUREMENT, proposal_path, **reader) == proposal
+    approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope, timber, legacy, v1_proposal_path)
     verify_terms()
-    print("Automation: 4 EA synthetic terms retained at revision 2; no applicable approval policy or purchase order")
+    print("Automation: distinct simulated approvers and issuer recorded one 4 EA purchase under the disposable v1 policy")
     assert call(PROCUREMENT, v1_proposal_path, **legacy) == v1_proposal
     assert call(INVENTORY, path, **sender, body=b"") == published
     subprocess.run([*AUTOMATION_COMPOSE, "stop", "inventory-plan-relay", "procurement-worker"],

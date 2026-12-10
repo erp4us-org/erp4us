@@ -64,6 +64,9 @@
   issues:
   - 41
   - 53
+  - 435
+  - 436
+  - 437
   prs: *id003
   contracts: *id004
   tests: *id005
