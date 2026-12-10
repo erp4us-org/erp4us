@@ -26,8 +26,8 @@ FOREIGN_ARTICLE_SCOPES = (
 
 
 def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION), *,
-            origin=base, timeout=7, method=None):
-    headers = {"Accept": "application/json"}
+            origin=base, timeout=7, method=None, extra_headers=None):
+    headers = {"Accept": "application/json", **(extra_headers or {})}
     if bearer is DEFAULT_BEARER:
         bearer = token()
     if bearer is not None:

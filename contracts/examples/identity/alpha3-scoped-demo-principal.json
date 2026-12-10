@@ -19,7 +19,6 @@
         "inventory.material-plan.read",
         "inventory.production-readiness.read",
         "inventory.stock-threshold.read",
-        "inventory.purchase-receipt.read",
         "procurement.proposal.read",
         "procurement.purchase-order.read",
         "procurement.manual-draft.read",

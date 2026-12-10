@@ -258,6 +258,7 @@ if __name__ == "__main__":
                 or directory.parent.stat().st_mode & 0o077):
             raise SystemExit("Use a separate identity directory under a private temporary directory")
         action = prepare if command.startswith("prepare-") else configure
-        action(directory, execution=command.endswith("-execution"), scoped_demo=command.endswith("-scoped-demo"))
+        action(directory, execution=command.endswith("-execution"),
+               scoped_demo=command.endswith("-scoped-demo"))
     else:
         raise SystemExit("Usage: preview-identity.py prepare|configure|{prepare,configure}-{execution,scoped-demo} DIR")

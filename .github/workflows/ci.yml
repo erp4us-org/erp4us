@@ -107,6 +107,8 @@ jobs:
       - name: Exercise Inventory reservation and replay on a replica set
         run: cargo build --locked -p inventory && python3 tests/integration/inventory.py
       - name: Exercise authorized workspace intent with synthetic HTTP and pinned HTTPS models
+        env:
+          ERP4US_TEST_SCOPED_DEMO: '1'
         run: '"$RUNNER_TEMP/observer-venv/bin/python" tests/integration/workspace_intent.py'
       - name: Exercise Inventory receipt atomicity and durable recovery on replica sets
         run: python3 tests/integration/inventory_receipt.py
@@ -116,7 +118,7 @@ jobs:
         run: python3 tests/integration/sales_dispatch.py
       - name: Post and observe a joined dispatch over scoped JetStream
         run: python3 tests/integration/joined_dispatch.py
-      - name: Check synthetic receipt identity isolation without starting a provider
+      - name: Check synthetic Preview and scoped Demo identity isolation without starting a provider
         run: python3 tests/integration/preview_receiving_identity.py
       - name: Exercise Procurement draft creation and lookup on a replica set
         run: cargo build --locked -p procurement && python3 tests/integration/procurement.py
@@ -254,7 +256,7 @@ jobs:
         with: { persist-credentials: false }
       - run: |
           sh scripts/init-dev.sh
-          ERP4US_TEST_NOVAMOTION_V2=1 python3 tests/integration/identity_fixture.py
+          ERP4US_TEST_NOVAMOTION_V2=1 ERP4US_TEST_SCOPED_DEMO=1 python3 tests/integration/identity_fixture.py
           while IFS='=' read -r _name value; do
             printf '::add-mask::%s\n' "$value"
           done < .env
@@ -454,8 +456,9 @@ jobs:
           build-args: ERP4US_EXECUTION_PROOF_BUILD=1
           load: true
           cache-from: type=gha,scope=sales-${{ env.CACHE_NAMESPACE }}
-      - name: Verify NovaMotion v2 catalogs, Automation receiving through dispatch, and disposable reset
+      - name: Verify NovaMotion v2 catalogs, Automation dispatch, scoped Demo, and disposable reset
         env:
+          ERP4US_TEST_SCOPED_DEMO: '1'
           COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.novamotion-v2.yaml:tests/integration/compose.automation-receipts.yaml:tests/integration/compose.automation-production.yaml:tests/integration/compose.automation-dispatch.yaml
           AUTOMATION_COMPLETER_ACTOR: 39362668-373d-55d5-bbfb-6a0bdbeca3ec
           AUTOMATION_DISPATCHER_ACTOR: 56c901a9-3b47-5878-a089-a2b83d659f99
@@ -492,7 +495,7 @@ jobs:
             docker compose run --rm -T --no-deps -e ERP4US_NOVAMOTION_PROFILE=v2 "$@" master-data-catalog-seed
           }
           docker compose up --no-build --wait --wait-timeout 45 nats
-          docker compose up --no-build -d procurement
+          docker compose up --no-build -d procurement diagnostics
           python3 tests/integration/novamotion_companies.py --empty
           python3 tests/integration/novamotion_supplier_quotes.py --empty
           seed

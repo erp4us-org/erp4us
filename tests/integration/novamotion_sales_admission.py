@@ -14,7 +14,9 @@ from automation_receipt_broker import (
     DISPATCH_RESULT_DURABLE, DURABLE as RECEIPT_DURABLE, PRODUCTION_DURABLE, SUBJECT as RECEIPT_SUBJECT,
 )
 from delivery import broker_probe, eventually
-from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, company_buyer, company_catalog, token
+from diagnostics import ORIGIN as DIAGNOSTICS
+from identity_fixture import (EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, SCOPED_DEMO_PROFILE,
+                              SCOPED_DEMO_SUBJECT, TENANT, company_buyer, company_catalog, token)
 from novamotion_companies import fixture_id
 from novamotion_scenario import fixture_id as v1_fixture_id
 from novamotion_supplier_quotes import DRAFTS, mapping_path, sample
@@ -587,6 +589,89 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
         assert status() == complete
         if dispatch_enabled():
             verify_dispatch(plan, production, scope, timber, legacy, buyer)
+            if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1":
+                verify_scoped_demo(plan, scope, timber, receiving_path, purchase_path, status_path)
+
+
+def verify_scoped_demo(plan, scope, timber, receiving_path, purchase_path, status_path):
+    # Claims and browser headers must not become owner permissions.
+    bearer = token(subject=SCOPED_DEMO_SUBJECT, roles=["admin"], realm_access={"roles": ["admin"]})
+    forged_headers = {"X-Erp4us-Role": "admin", "X-Erp4us-Permissions": "platform.service.restart"}
+
+    def owner(origin, path, *, status=200, selectors=scope, body=None, credential=bearer):
+        data = None if body is None else json.dumps(body).encode()
+        actual, headers, result = request(path, data, bearer=credential, scope=selectors,
+                                          origin=origin, extra_headers=forged_headers)
+        assert actual == status, (path, selectors, status, actual)
+        return headers, result
+
+    session = owner(MASTER_DATA, "/v1/session", selectors=None)[1]
+    profile = json.loads(SCOPED_DEMO_PROFILE.read_text())
+    assert {key: session[key] for key in profile} == profile
+    article = owner(MASTER_DATA, f"/v1/articles:find-by-sku?sku={COMPONENT}")[1]
+    assert article["sku"] == COMPONENT
+    reservation, _, release, completion = production_paths(plan)
+    saved_plan = owner(INVENTORY, reservation + "/material-plan")[1]
+    assert {key: saved_plan[key] for key in plan} == plan
+    assert owner(MANUFACTURING, completion)[1]["state"] == "completion_recorded"
+    proposal = f"/v1/procurement/proposals/by-plan/{plan['id']}"
+    assert owner(PROCUREMENT, proposal)[1]["plan_id"] == plan["id"]
+    purchase = owner(PROCUREMENT, purchase_path)[1]
+    assert purchase["state"] == "issued"
+    status = owner(PROCUREMENT, status_path)[1]
+    assert (status["received_pieces"], status["open_pieces"]) == ("4", "0")
+    owner(INVENTORY, receiving_path + "/checkpoint", status=403)
+    dispatch = f"{ORDERS}/{plan['order_id']}/lines/{plan['line_id']}/dispatch"
+    shipped = owner(SALES, dispatch)[1]
+    assert (shipped["state"], shipped["pieces"]) == ("shipped", "3")
+
+    saved_order = owner(SALES, f"{ORDERS}/{plan['order_id']}")[1]
+    draft = {"id": str(uuid4()), "customer_id": saved_order["customer"]["id"],
+             "sku": SKU, "product_revision": REVISION, "pieces": "1"}
+    saved = owner(SALES, ORDERS, status=201, body=draft)[1]
+    assert (saved["id"], saved["status"], saved["total"]) == (draft["id"], "draft", PRICE)
+    assert owner(SALES, ORDERS, body=draft)[1] == saved
+    detail = f"{ORDERS}/{draft['id']}"
+    owner(SALES, detail + "/confirmation", status=403,
+          body={"command_id": str(uuid4()), "expected_revision": 1})
+    assert owner(SALES, detail)[1] == saved
+    for selectors in (timber, (OTHER_TENANT, scope[1])):
+        for origin, path in ((MASTER_DATA, "/v1/articles"), (SALES, detail),
+                             (INVENTORY, reservation), (MANUFACTURING, completion),
+                             (PROCUREMENT, proposal)):
+            owner(origin, path, status=403, selectors=selectors)
+        owner(SALES, ORDERS, status=403, selectors=selectors, body=draft)
+
+    inventory_before = stock(scope)
+    for origin, path in ((SALES, dispatch), (MANUFACTURING, release), (MANUFACTURING, completion),
+                         (INVENTORY, receiving_path), (PROCUREMENT, purchase_path)):
+        owner(origin, path, status=403, body={})
+    for stage in ("department", "budget"):
+        owner(PROCUREMENT, proposal + "/approval", status=403,
+              body={**command_for(purchase), "stage_key": stage})
+    owner(PROCUREMENT, purchase_path + "/receipt-source", status=403)
+    assert stock(scope) == inventory_before and owner(SALES, dispatch)[1] == shipped
+
+    health = "/v1/admin/application-health"
+    headers, report = owner(DIAGNOSTICS, health, selectors=None)
+    assert headers["Cache-Control"] == "no-store"
+    assert set(report) == {"observed_at_unix_ms", "application_checks", "jetstream", "article_relay_heartbeat"}
+    assert {item["service"] for item in report["application_checks"]} == {"master-data", "manufacturing", "jetstream"}
+    headers, runtime = owner(DIAGNOSTICS, "/v1/admin/runtime", selectors=None)
+    assert headers["Cache-Control"] == "no-store"
+    assert runtime == {"state": "unavailable", "observed_at_unix_ms": None,
+                       "expires_at_unix_ms": None, "services": None}
+    owner(DIAGNOSTICS, "/v1/admin/diagnostic-logs", status=403, selectors=None)
+    target = {"deployment_id": str(uuid4()), "service_id": "manufacturing"}
+    owner(DIAGNOSTICS, "/v1/admin/service-restarts:preview", status=403, selectors=None, body=target)
+    owner(DIAGNOSTICS, "/v1/admin/service-restarts:execute", status=403, selectors=None,
+          body={"target": target, "preview_id": str(uuid4()), "confirm_restart": True})
+
+    owner(DIAGNOSTICS, health, status=403, selectors=None,
+          credential=token(subject="synthetic-automation-seller", roles=["admin"]))
+    owner(SALES, detail, status=403, credential=token(subject="synthetic-platform"))
+    owner(SALES, detail, status=403, credential=token(subject="synthetic-automation-receiver"))
+    print("Scoped Demo: live business reads, non-binding draft replay, diagnostics and owner denials passed")
 
 
 def review_shortage_terms(automation, scope, timber, proposal_path, proposal, legacy, reader):
@@ -1099,6 +1184,8 @@ def main():
     overlays = set(os.getenv("COMPOSE_FILE", "").split(":"))
     if not {"tests/integration/compose.novamotion-v2.yaml", "tests/integration/compose.automation-receipts.yaml"} <= overlays:
         raise SystemExit("This proof requires the disposable NovaMotion and Automation receipt Compose overlays")
+    if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1" and not dispatch_enabled():
+        raise SystemExit("The scoped Demo proof requires the disposable dispatch overlay")
 
     companies = {company["prefix"]: company for company in company_catalog()["companies"]}
     automation = companies["NM2-AUT"]

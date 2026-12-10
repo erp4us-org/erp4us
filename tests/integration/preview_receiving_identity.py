@@ -173,9 +173,45 @@ def check_supplier_quote():
         assert [user['id'] for user in users if user['username'] == username] == [steward]
 
 
+def check_scoped_demo():
+    fixture = identity(budget=True, issuance=True, receiving=True, supplier_quote=True)
+    profile = json.loads(fixture.SCOPED_DEMO_PROFILE.read_text())
+    subject = profile['actor_id']
+    [grant] = profile['grants']
+    permissions = grant['permissions'] + profile['platform_permissions']
+    assert len(permissions) == len(set(permissions)) and all('*' not in name for name in permissions)
+    ordinary = fixture.identity_policy()
+    execution = fixture.identity_policy(fixture.EXECUTION_ISSUER, execution=True)
+    assert subject not in ordinary['principals'] and subject not in execution['principals']
+    assert 'demo' not in fixture.preview_accounts(False) and 'demo' not in fixture.preview_accounts(True)
+
+    with tempfile.TemporaryDirectory() as directory:
+        demo = Path(directory) / 'scoped-demo'
+        fixture.prepare(demo, scoped_demo=True)
+        policy = json.loads((demo / 'identity-policy.json').read_text())
+        assert policy == {'issuer': fixture.SCOPED_DEMO_ISSUER, 'audience': fixture.AUDIENCE,
+                          'principals': {subject: profile}}
+        realm = json.loads((demo / f'realm/{fixture.SCOPED_DEMO_REALM}-realm.json').read_text())
+        [user] = realm['users']
+        assert (user['id'], user['username']) == (subject, 'demo')
+        assert 'realmRoles' not in user and 'clientRoles' not in user and 'groups' not in user
+        [client] = realm['clients']
+        assert client['standardFlowEnabled'] and not client['directAccessGrantsEnabled']
+        assert client['attributes']['pkce.code.challenge.method'] == 'S256'
+        try:
+            fixture.prepare(demo, scoped_demo=True)
+        except SystemExit as error:
+            assert 'fresh directory' in str(error)
+        else:
+            raise AssertionError('the Demo profile must not reuse an existing realm')
+        assert fixture.identity_policy() == ordinary
+        assert fixture.identity_policy(fixture.EXECUTION_ISSUER, execution=True) == execution
+
+
 if __name__ == '__main__':
     # Inert values for serialization only; this suite never starts an identity provider.
     with patch('secrets.token_urlsafe', return_value='unused-test-placeholder'):
         check_receiving()
         check_material_evidence()
         check_supplier_quote()
+        check_scoped_demo()

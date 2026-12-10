@@ -37,6 +37,10 @@ CLASSIFICATION_ASSIGN = "master-data.classification.assign"
 QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
                      PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
+SCOPED_DEMO_SUBJECT = "synthetic-alpha3-demo"
+SCOPED_DEMO_PROFILE = (
+    Path(__file__).resolve().parents[2] / "contracts/examples/identity/alpha3-scoped-demo-principal.json"
+)
 
 
 def company_reader(company):
@@ -399,6 +403,9 @@ def initialize():
                         ),
                     }],
                 }
+
+    if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1":
+        policy["principals"][SCOPED_DEMO_SUBJECT] = json.loads(SCOPED_DEMO_PROFILE.read_text())
 
     for filename, contents in (("issuer-jwks.json", jwks), ("identity-policy.json", policy)):
         path = DIRECTORY / filename
