@@ -40,6 +40,7 @@ impl Store {
         crate::partners::ensure_index(&database).await?;
         crate::article_pack_rules::ensure_index(&database).await?;
         crate::article_unit_roles::ensure_index(&database).await?;
+        crate::classification::ensure_indexes(&database).await?;
         let articles = database.collection("articles");
         let outbox = database.collection("outbox");
         database

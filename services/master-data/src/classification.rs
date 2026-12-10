@@ -1,0 +1,331 @@
+mod model;
+mod repository;
+
+pub(crate) use repository::ensure_indexes;
+
+use self::{
+    model::{Assignment, Attribute, Class, Object},
+    repository::{ASSIGNMENTS, ATTRIBUTES, CLASSES, Record, attributes, collection, read},
+};
+use crate::{
+    article_pack_rules::article_id,
+    domain::Scope,
+    http::{authorize, problem, unavailable},
+    store::{InsertError, Store},
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Request, State, rejection::JsonRejection},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, put},
+};
+use erp4us_identity::Auth;
+use mongodb::Collection;
+use serde::Serialize;
+use std::time::Duration;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const READ: &str = "master-data.classification.read";
+const DEFINE: &str = "master-data.classification.define";
+const ASSIGN: &str = "master-data.classification.assign";
+
+pub(crate) fn routes(auth: Auth) -> Router<Store> {
+    let permit = |permission| middleware::from_fn_with_state((auth.clone(), permission), authorize);
+    Router::new()
+        .route(
+            "/v1/classification/attributes/{id}",
+            get(get_attribute)
+                .layer(permit(READ))
+                .merge(put(create_attribute).layer(permit(DEFINE))),
+        )
+        .route(
+            "/v1/classification/classes/{id}/revisions/{revision}",
+            get(get_class)
+                .layer(permit(READ))
+                .merge(put(publish_class).layer(permit(DEFINE))),
+        )
+        .route(
+            "/v1/articles/{id}/classification",
+            get(get_current_assignment).layer(permit(READ)),
+        )
+        .route(
+            "/v1/articles/{id}/classification/revisions/{revision}",
+            get(get_assignment)
+                .layer(permit(READ))
+                .merge(put(assign).layer(permit(ASSIGN))),
+        )
+        .layer(middleware::from_fn(deadline))
+}
+
+async fn deadline(request: Request, next: Next) -> Response {
+    match timeout(Duration::from_secs(5), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Classification operation timed out",
+            ),
+        )
+            .into_response(),
+    }
+}
+
+enum Rejection {
+    BadPath,
+    Body(StatusCode),
+    Invalid(&'static str),
+    Missing,
+    Conflict,
+    Database(mongodb::error::Error),
+}
+
+impl IntoResponse for Rejection {
+    fn into_response(self) -> Response {
+        match self {
+            Self::BadPath => problem(StatusCode::BAD_REQUEST, "Invalid ID or revision"),
+            Self::Body(status) => problem(status, "Invalid JSON request"),
+            Self::Invalid(detail) => problem(StatusCode::UNPROCESSABLE_ENTITY, detail),
+            Self::Missing => problem(StatusCode::NOT_FOUND, "Classification resource not found"),
+            Self::Conflict => problem(StatusCode::CONFLICT, "Classification revision conflict"),
+            Self::Database(error) => unavailable("article_classification", error),
+        }
+    }
+}
+
+impl From<mongodb::error::Error> for Rejection {
+    fn from(error: mongodb::error::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+type Result<T> = std::result::Result<T, Rejection>;
+
+fn id(value: &str) -> Result<Uuid> {
+    article_id(value).ok_or(Rejection::BadPath)
+}
+
+fn exact_path((key, revision): (String, String)) -> Result<(Uuid, i32)> {
+    let revision = revision
+        .parse::<i32>()
+        .ok()
+        .filter(|&value| value > 0)
+        .ok_or(Rejection::BadPath)?;
+    Ok((id(&key)?, revision))
+}
+
+fn body<T>(value: std::result::Result<Json<Object<T>>, JsonRejection>) -> Result<T> {
+    value
+        .map(|Json(Object(command))| command)
+        .map_err(|error| Rejection::Body(error.status()))
+}
+
+async fn insert<T: Serialize + Send + Sync>(
+    target: &Collection<Record<T>>,
+    scope: Scope,
+    id: Uuid,
+    revision: i32,
+    body: T,
+) -> Result<T> {
+    let record = Record::new(scope, id, revision, body);
+    target
+        .insert_one(&record)
+        .await
+        .map_err(|error| match Store::classify_insert(error) {
+            InsertError::Conflict => Rejection::Conflict,
+            InsertError::Database(error) => Rejection::Database(error),
+        })?;
+    Ok(record.body)
+}
+
+fn check_next(revision: i32, latest: i32) -> Result<()> {
+    if latest.checked_add(1) != Some(revision) {
+        return Err(Rejection::Conflict);
+    }
+    Ok(())
+}
+
+async fn get_attribute(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(key): Path<String>,
+) -> Result<Json<Attribute>> {
+    let record = read(
+        &collection(store.database(), ATTRIBUTES),
+        scope,
+        id(&key)?,
+        Some(1),
+    )
+    .await?
+    .ok_or(Rejection::Missing)?;
+    Ok(Json(record.body))
+}
+
+async fn create_attribute(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(key): Path<String>,
+    command: std::result::Result<Json<Object<Attribute>>, JsonRejection>,
+) -> Result<(StatusCode, Json<Attribute>)> {
+    let id = id(&key)?;
+    let attribute = body(command)?;
+    attribute.validate().map_err(Rejection::Invalid)?;
+    if let Some(unit) = attribute.unit()
+        && !store.unit_code_exists(scope, unit).await?
+    {
+        return Err(Rejection::Invalid("Unit not registered in scope"));
+    }
+    let saved = insert(
+        &collection(store.database(), ATTRIBUTES),
+        scope,
+        id,
+        1,
+        attribute,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn get_class(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(path): Path<(String, String)>,
+) -> Result<Json<Class>> {
+    let (id, revision) = exact_path(path)?;
+    let record = read(
+        &collection(store.database(), CLASSES),
+        scope,
+        id,
+        Some(revision),
+    )
+    .await?
+    .ok_or(Rejection::Missing)?;
+    Ok(Json(record.body))
+}
+
+async fn publish_class(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(path): Path<(String, String)>,
+    command: std::result::Result<Json<Object<Class>>, JsonRejection>,
+) -> Result<(StatusCode, Json<Class>)> {
+    let (id, revision) = exact_path(path)?;
+    let class = body(command)?;
+    class.validate().map_err(Rejection::Invalid)?;
+    let target: Collection<Record<Class>> = collection(store.database(), CLASSES);
+    let latest = read(&target, scope, id, None).await?;
+    check_next(revision, latest.map_or(0, |row| row.revision))?;
+    let definitions = attributes(&store, scope, class.attribute_ids()).await?;
+    if definitions.len() != class.attribute_ids().count() {
+        return Err(Rejection::Invalid("Class attributes must exist in scope"));
+    }
+    let saved = insert(&target, scope, id, revision, class).await?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn get_current_assignment(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(key): Path<String>,
+) -> Result<Response> {
+    read_assignment(&store, scope, id(&key)?, None).await
+}
+
+async fn get_assignment(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(path): Path<(String, String)>,
+) -> Result<Response> {
+    let (id, revision) = exact_path(path)?;
+    read_assignment(&store, scope, id, Some(revision)).await
+}
+
+async fn read_assignment(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    revision: Option<i32>,
+) -> Result<Response> {
+    let record = read(
+        &collection(store.database(), ASSIGNMENTS),
+        scope,
+        id,
+        revision,
+    )
+    .await?
+    .ok_or(Rejection::Missing)?;
+    Ok(assignment_response(
+        StatusCode::OK,
+        id,
+        record.revision,
+        record.body,
+    ))
+}
+
+fn assignment_response(
+    status: StatusCode,
+    id: Uuid,
+    revision: i32,
+    assignment: Assignment,
+) -> Response {
+    let location = format!("/v1/articles/{id}/classification/revisions/{revision}");
+    (
+        status,
+        [(header::CONTENT_LOCATION, location)],
+        Json(assignment),
+    )
+        .into_response()
+}
+
+async fn assign(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(path): Path<(String, String)>,
+    command: std::result::Result<Json<Object<Assignment>>, JsonRejection>,
+) -> Result<Response> {
+    let (id, revision) = exact_path(path)?;
+    let assignment = body(command)?;
+    assignment
+        .validate_reference()
+        .map_err(Rejection::Invalid)?;
+    if store.get(scope, id).await?.is_none() {
+        return Err(Rejection::Missing);
+    }
+    let target = collection(store.database(), ASSIGNMENTS);
+    let latest = read(&target, scope, id, None).await?;
+    check_next(revision, latest.as_ref().map_or(0, |row| row.revision))?;
+    if latest.is_some_and(|row| !assignment.follows(&row.body)) {
+        return Err(Rejection::Invalid("Incompatible class or class revision"));
+    }
+    let class: Record<Class> = read(
+        &collection(store.database(), CLASSES),
+        scope,
+        assignment.class_id,
+        Some(assignment.class_revision),
+    )
+    .await?
+    .ok_or(Rejection::Invalid(
+        "Published class revision not found in scope",
+    ))?;
+    let definitions = attributes(&store, scope, class.body.attribute_ids()).await?;
+    if definitions.len() != class.body.attribute_ids().count() {
+        return Err(Rejection::Database(mongodb::error::Error::custom(
+            "Missing published attribute",
+        )));
+    }
+    assignment
+        .validate_values(&class.body, &definitions)
+        .map_err(Rejection::Invalid)?;
+    // The latest record is immutable, and the scoped unique index arbitrates
+    // competing inserts of the next revision.
+    let saved = insert(&target, scope, id, revision, assignment).await?;
+    Ok(assignment_response(
+        StatusCode::CREATED,
+        id,
+        revision,
+        saved,
+    ))
+}

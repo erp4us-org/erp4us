@@ -1,12 +1,154 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.4.0
+  version: 0.5.0
 servers:
   - url: http://127.0.0.1:8080
 security:
   - AccessToken: []
 paths:
+  /v1/classification/attributes/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+    get:
+      operationId: getClassificationAttribute
+      description: Requires master-data.classification.read. Resolves an immutable scoped definition.
+      responses:
+        '200': &classificationAttribute
+          description: The attribute ID is the ID in the request path.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClassificationAttribute' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: createClassificationAttribute
+      description: >
+        Requires master-data.classification.define. Creates an immutable reusable definition at
+        a caller-chosen UUID. Decimal unit codes must already exist in the verified scope.
+        An occupied UUID in this scope returns 409. Recover an uncertain write with GET.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClassificationAttribute' }
+      responses:
+        '201': *classificationAttribute
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/classification/classes/{id}/revisions/{revision}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationRevision'
+    get:
+      operationId: getArticleClassRevision
+      description: Requires master-data.classification.read. Resolves the exact published revision.
+      responses:
+        '200': &classificationClass
+          description: Published class body. Class ID and revision are in the request path.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleClassRevision' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: publishArticleClassRevision
+      description: >
+        Requires master-data.classification.define. Publishes an immutable revision of a class
+        at a caller-chosen UUID, starting at revision 1. An occupied revision or a skipped
+        predecessor is a 409. Each attribute must exist in scope and may appear once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ArticleClassRevision' }
+      responses:
+        '201': *classificationClass
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/classification:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+    get:
+      operationId: getCurrentArticleClassification
+      description: >
+        Requires master-data.classification.read. Returns the latest assignment in scope
+        (404 if absent) with its immutable revision in the Content-Location header.
+      responses: &classificationRead
+        '200': &classificationAssignment
+          description: Nominal assignment with its exact published class reference.
+          headers:
+            Content-Location:
+              required: true
+              schema: { type: string, format: uri-reference }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleClassification' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/classification/revisions/{revision}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationRevision'
+    get:
+      operationId: getArticleClassificationRevision
+      description: Requires master-data.classification.read. Reads the exact assignment revision.
+      responses: *classificationRead
+    put:
+      operationId: assignArticleClassification
+      description: >
+        Requires master-data.classification.assign. Appends a complete nominal specification to
+        an existing scoped Article, starting at revision 1. Each value must match the pinned
+        class revision, including its type, unit and enum choices. Each attribute may appear once.
+        Omit unknown optional values; explicit integer 0 and decimal "0" are known. Later
+        assignments keep the same class ID and use the same or a newer published class revision.
+        An occupied assignment revision or a skipped predecessor returns 409. Recover an uncertain
+        write by reading the exact assignment revision. Article registration/read/search is unchanged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ArticleClassification' }
+      responses:
+        '201': *classificationAssignment
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/unit-roles:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -784,6 +926,16 @@ components:
       bearerFormat: JWT
       description: RS256 OAuth access token issued for the configured resource audience.
   parameters:
+    ClassificationId:
+      in: path
+      name: id
+      required: true
+      schema: { $ref: '#/components/schemas/ClassificationId' }
+    ClassificationRevision:
+      in: path
+      name: revision
+      required: true
+      schema: { $ref: '#/components/schemas/PackRevision' }
     PartnerId:
       in: path
       name: id
@@ -822,6 +974,105 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
   schemas:
+    ClassificationId:
+      type: string
+      format: uuid
+      not: { const: '00000000-0000-0000-0000-000000000000' }
+    ClassificationText:
+      type: string
+      minLength: 1
+      maxLength: 120
+      pattern: '[^\s]'
+      not: { pattern: '[\u0000-\u001f\u007f]' }
+    ClassificationDecimal:
+      type: string
+      description: Canonical nonnegative exact decimal, with no rounding or unit conversion.
+      pattern: '^(0|[1-9][0-9]{0,17})(\.[0-9]{0,5}[1-9])?(?![\s\S])'
+    ClassificationAttribute:
+      type: object
+      additionalProperties: false
+      required: [name, constraint]
+      properties:
+        name: { $ref: '#/components/schemas/ClassificationText' }
+        constraint:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [type]
+              properties:
+                type: { enum: [text, integer] }
+            - type: object
+              additionalProperties: false
+              required: [type, unit]
+              properties:
+                type: { const: decimal }
+                unit: { $ref: '#/components/schemas/PackUnitCode' }
+            - type: object
+              additionalProperties: false
+              required: [type, allowed_values]
+              properties:
+                type: { const: enum }
+                allowed_values:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  uniqueItems: true
+                  items: { $ref: '#/components/schemas/ClassificationText' }
+    ArticleClassRevision:
+      type: object
+      additionalProperties: false
+      required: [name, attributes]
+      properties:
+        name: { $ref: '#/components/schemas/ClassificationText' }
+        attributes:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: object
+            additionalProperties: false
+            required: [attribute_id, required]
+            properties:
+              attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+              required: { type: boolean }
+    ArticleClassification:
+      type: object
+      additionalProperties: false
+      required: [class_id, class_revision, values]
+      properties:
+        class_id: { $ref: '#/components/schemas/ClassificationId' }
+        class_revision: { $ref: '#/components/schemas/PackRevision' }
+        values:
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            additionalProperties: false
+            required: [attribute_id, nominal]
+            properties:
+              attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+              nominal: { $ref: '#/components/schemas/ClassificationNominal' }
+    ClassificationNominal:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type, value]
+          properties:
+            type: { enum: [text, enum] }
+            value: { $ref: '#/components/schemas/ClassificationText' }
+        - type: object
+          additionalProperties: false
+          required: [type, value]
+          properties:
+            type: { const: integer }
+            value: { type: integer, minimum: -2147483648, maximum: 2147483647 }
+        - type: object
+          additionalProperties: false
+          required: [type, value, unit]
+          properties:
+            type: { const: decimal }
+            value: { $ref: '#/components/schemas/ClassificationDecimal' }
+            unit: { $ref: '#/components/schemas/PackUnitCode' }
     PositiveUnitDecimal:
       type: string
       pattern: '^(0|[1-9][0-9]{0,17})(\.[0-9]{0,5}[1-9])?(?![\s\S])'

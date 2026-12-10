@@ -2,6 +2,7 @@ mod article_pack_rules;
 mod article_search;
 mod article_unit_roles;
 mod catalog_seed;
+mod classification;
 mod domain;
 mod http;
 mod partners;

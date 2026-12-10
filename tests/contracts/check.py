@@ -42,6 +42,45 @@ def api_validator(api, schema):
     }, format_checker=FormatChecker())
 
 
+def check_article_classification(api):
+    attribute = api_validator(api, "ClassificationAttribute")
+    for constraint in (
+        {"type": "text"}, {"type": "integer"}, {"type": "decimal", "unit": "G"},
+        {"type": "enum", "allowed_values": ["Stainless steel", "Brass"]},
+    ):
+        attribute.validate({"name": "Nominal specification", "constraint": constraint})
+    for invalid in (
+        {"type": "text", "unit": "G"}, {"type": "decimal"}, {"type": "object"},
+        {"type": "enum", "allowed_values": ["Brass", "Brass"]},
+    ):
+        assert not attribute.is_valid({"name": "Nominal specification", "constraint": invalid})
+
+    mass, material = str(uuid4()), str(uuid4())
+    api_validator(api, "ArticleClassRevision").validate({
+        "name": "Screw", "attributes": [
+            {"attribute_id": mass, "required": False}, {"attribute_id": material, "required": True},
+        ],
+    })
+    assignment = api_validator(api, "ArticleClassification")
+    values = [
+        {"attribute_id": material, "nominal": {"type": "enum", "value": "Stainless steel"}},
+        {"attribute_id": mass, "nominal": {"type": "decimal", "value": "8.5", "unit": "G"}},
+    ]
+    screw = {"class_id": str(uuid4()), "class_revision": 1, "values": values}
+    assignment.validate(screw)
+    assignment.validate({**screw, "values": values[:1]})
+    assert not assignment.is_valid({**screw, "class_revision": 0})
+    assert not assignment.is_valid({**screw, "organization_id": str(uuid4())})
+    nominal = api_validator(api, "ClassificationNominal")
+    nominal.validate({"type": "integer", "value": 2})
+    nominal.validate({"type": "integer", "value": 0})
+    nominal.validate({"type": "decimal", "value": "0", "unit": "G"})
+    for value in (8.5, None, "8.0", "00", "-0", "8e0", "0.0000001", "8\n"):
+        assert not nominal.is_valid({"type": "decimal", "value": value, "unit": "G"})
+    assert not nominal.is_valid({"type": "text", "value": "\t"})
+    assert not nominal.is_valid({"type": "integer", "value": 2**31})
+
+
 def check_execution_readiness_api(inventory):
     # This validates the proposed contract, not any configured grant or route.
     path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"
@@ -1331,6 +1370,7 @@ for kind, example in config.items():
 
 assert (manifest_path.parent / manifest["openapi"]).resolve() == OPENAPI
 api = yaml.safe_load(OPENAPI.read_text())
+check_article_classification(api)
 operations = {op["operationId"]: (url, method, op) for url, path in api["paths"].items()
               for method, op in path.items() if isinstance(op, dict) and "operationId" in op}
 for ref in manifest["entities"]:
