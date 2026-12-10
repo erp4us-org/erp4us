@@ -196,6 +196,12 @@ def verify_restore(compose, path, article, payload):
             )
             origin = f"http://127.0.0.1:{port}"
             wait_until_ready(origin)
+            if "--session-display-names" in sys.argv:
+                status, _, configured = request("/v1/session", scope=None)
+                assert status == 200 and configured.pop("display_name") == "Robin Example"
+                status, headers, unconfigured = request("/v1/session", scope=None, origin=origin)
+                assert status == 200 and headers["Cache-Control"] == "no-store"
+                assert unconfigured == configured
             status, _, restored = request(path, origin=origin)
             assert status == 200 and restored == article
             assert request("/v1/articles:register", payload, origin=origin)[0] == 409
@@ -462,6 +468,39 @@ def verify_supplier_catalog(compose, original, writer, reader, foreign_article_i
         assert preview(a, *rows)[2] == result
 
 
+def verify_session_names():
+    path = "/v1/session"
+    writer = token(name="Ignored Claim", display_name="Ignored Claim")
+    reader = token(subject="synthetic-reader")
+    platform = token(subject="synthetic-platform", name="Ignored Claim", preferred_username="ignored")
+
+    def session(bearer, scope=None):
+        status, headers, body = request(path, bearer=bearer, scope=scope)
+        assert status == 200 and headers["Cache-Control"] == "no-store"
+        return body
+
+    first = session(writer)
+    assert first["actor_id"] == ACTOR and first["display_name"] == "Robin Example"
+    assert session(platform) == {
+        "actor_id": "263494cf-c105-473e-9843-38dd023d8a39",
+        "grants": [],
+        "platform_permissions": ["platform.health.read"],
+    }
+    assert session(reader, scope=(OTHER_TENANT, OTHER_ORGANIZATION)) == {
+        "actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
+        "display_name": "Émilie Example",
+        "grants": [{
+            "tenant_id": TENANT,
+            "organization_id": ORGANIZATION,
+            "permissions": ["master-data.article.read"],
+        }],
+    }
+    assert session(writer) == first
+    status, headers, body = request(path, bearer=token(subject="unbound", name="Robin Example"))
+    assert status == 403 and headers["Cache-Control"] == "no-store" and body is None
+    print("Verified session display names and account switching passed")
+
+
 def main():
     compose = [os.environ["COMPOSE_BIN"]] if "COMPOSE_BIN" in os.environ else ["docker", "compose"]
     wait_until_ready()
@@ -474,12 +513,17 @@ def main():
     separate_writer = token(subject="synthetic-registration")
     signed_data, signature = writer.rsplit(".", 1)
     altered_signature = ("B" if signature[0] == "A" else "A") + signature[1:]
+    if "--session-display-names" in sys.argv:
+        verify_session_names()
     for unauthorized in (None, "not-a-token", token(iss="https://other.invalid"),
                          token(aud="different-api"), token(exp=int(time.time()) - 1),
                          token(nbf=int(time.time()) + 600), token(header_type="JWT", typ="ID"),
                          f"{signed_data}.{altered_signature}"):
         status, headers, _ = request(collection, payload, bearer=unauthorized)
         assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
+        status, headers, body = request("/v1/session", bearer=unauthorized, scope=None)
+        assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
+        assert headers["Cache-Control"] == "no-store" and body is None
     assert request(collection, payload, writer, None)[0] == 400
     assert request(collection, payload, writer, ("not-a-uuid", ORGANIZATION))[0] == 400
     assert request(collection, payload, token(subject="unbound"))[0] == 403

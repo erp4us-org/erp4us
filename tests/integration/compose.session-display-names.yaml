@@ -1,0 +1,7 @@
+# Opt-in for the disposable Master Data session smoke.
+services:
+  master-data:
+    environment:
+      MASTER_DATA_SESSION_DISPLAY_NAMES: /etc/erp4us/session-display-names.json
+    volumes:
+      - ./tests/integration/fixtures/session-display-names.json:/etc/erp4us/session-display-names.json:ro
