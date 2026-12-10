@@ -1164,7 +1164,14 @@ def main():
     assert call(MANUFACTURING, bom_detail, **planner) == bom
     assert call(MANUFACTURING, preview, **planner, body=demand) == plan
     assert call(SALES, ORDERS, **seller, body=draft) == saved
-    call(SALES, ORDERS, **seller, body={**draft, "pieces": "4"}, expected=409)
+    if dispatch_enabled():
+        call(SALES, ORDERS, **seller, body={**draft, "pieces": "4"}, expected=422)
+        # A valid draft without shipment terms still conflicts with the saved command.
+        conflict = draft.copy()
+        del conflict["shipment_terms"]
+    else:
+        conflict = {**draft, "pieces": "4"}
+    call(SALES, ORDERS, **seller, body=conflict, expected=409)
     call(SALES, f"{detail}/confirmation", **seller, expected=403,
          body={"command_id": str(uuid4()), "expected_revision": 1})
     assert call(SALES, detail, **seller) == saved
