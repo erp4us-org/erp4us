@@ -183,10 +183,7 @@ pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Rou
                 authorize,
             )),
         )
-        .route(
-            "/v1/session",
-            get(session::read).with_state(session),
-        )
+        .route("/v1/session", get(session::read).with_state(session))
         .layer(DefaultBodyLimit::max(4096))
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route("/health/ready", get(ready))

@@ -9,53 +9,49 @@ use serde_json::Value;
 use std::{collections::HashMap, ffi::OsStr, fs::File, io, sync::Arc};
 use uuid::Uuid;
 
-#[derive(Clone, Default)]
-pub(crate) struct DisplayNames(Arc<HashMap<Uuid, String>>);
-
-impl DisplayNames {
-    pub(crate) fn load(path: Option<&OsStr>) -> io::Result<Self> {
-        let Some(path) = path else {
-            return Ok(Self::default());
-        };
-        let file = File::open(path)
-            .map_err(|_| io::Error::other("Could not open Master Data session display names"))?;
-        let mut names: HashMap<Uuid, String> = serde_json::from_reader(io::BufReader::new(file))
-            .map_err(|_| io::Error::other("Invalid Master Data session display names file"))?;
-        for name in names.values_mut() {
-            let trimmed = name.trim();
-            if trimmed.is_empty()
-                || trimmed.chars().count() > 120
-                || Uuid::try_parse(trimmed).is_ok()
-                || name.chars().any(|ch| {
-                    ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                })
-            {
-                return Err(io::Error::other("Invalid Master Data session display name"));
-            }
-            *name = trimmed.to_owned();
-        }
-        Ok(Self(Arc::new(names)))
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Session {
     auth: Auth,
-    display_names: DisplayNames,
+    display_names: Arc<HashMap<Uuid, String>>,
 }
 
 impl Session {
-    pub(crate) fn new(auth: Auth, display_names: DisplayNames) -> Self {
-        Self {
+    pub(crate) fn load(auth: Auth, path: Option<&OsStr>) -> io::Result<Self> {
+        let display_names = match path {
+            Some(path) => load_display_names(path)?,
+            None => HashMap::new(),
+        };
+        Ok(Self {
             auth,
-            display_names,
-        }
+            display_names: Arc::new(display_names),
+        })
     }
+}
+
+fn load_display_names(path: &OsStr) -> io::Result<HashMap<Uuid, String>> {
+    let file = File::open(path)
+        .map_err(|_| io::Error::other("Could not open Master Data session display names"))?;
+    let mut names: HashMap<Uuid, String> = serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|_| io::Error::other("Invalid Master Data session display names file"))?;
+    for name in names.values_mut() {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 120
+            || Uuid::try_parse(trimmed).is_ok()
+            || name.chars().any(|ch| {
+                ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err(io::Error::other("Invalid Master Data session display name"));
+        }
+        *name = trimmed.to_owned();
+    }
+    Ok(names)
 }
 
 pub(crate) async fn read(State(session): State<Session>, headers: HeaderMap) -> Response {
     let mut response = match session.auth.authenticate(&headers) {
-        Ok(principal) if session.display_names.0.is_empty() => Json(principal).into_response(),
+        Ok(principal) if session.display_names.is_empty() => Json(principal).into_response(),
         // The SDK principal exposes the policy actor ID through its serialized
         // representation. Enrich that response only after SDK authentication.
         Ok(principal) => match serde_json::to_value(principal) {
@@ -64,7 +60,7 @@ pub(crate) async fn read(State(session): State<Session>, headers: HeaderMap) -> 
                     .get("actor_id")
                     .and_then(Value::as_str)
                     .and_then(|id| Uuid::try_parse(id).ok())
-                    .and_then(|id| session.display_names.0.get(&id));
+                    .and_then(|id| session.display_names.get(&id));
                 if let Some(name) = name {
                     body.insert("display_name".into(), Value::String(name.clone()));
                 }

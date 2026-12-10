@@ -319,9 +319,9 @@ jobs:
           retention-days: 7
       - name: Bootstrap a clean synthetic stack and rehearse recovery
         run: |
-          docker compose config --quiet
-          docker compose up --no-build --wait --wait-timeout 90
-          python3 tests/integration/smoke.py --restart --outbox --units --restore
+          docker compose -f compose.yaml -f tests/integration/compose.session-display-names.yaml config --quiet
+          docker compose -f compose.yaml -f tests/integration/compose.session-display-names.yaml up --no-build --wait --wait-timeout 90
+          python3 tests/integration/smoke.py --restart --outbox --units --restore --session-display-names
       - run: python3 tests/integration/article_unit_roles.py
       - run: python3 tests/integration/partners.py
       - run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d

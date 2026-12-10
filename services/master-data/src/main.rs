@@ -45,7 +45,8 @@ async fn main() -> io::Result<()> {
     let issuer_keys = env::var("ERP4US_ISSUER_JWKS")
         .map_err(|_| io::Error::other("ERP4US_ISSUER_JWKS is required"))?;
     let auth = erp4us_identity::Auth::load(&identity_policy, &issuer_keys)?;
-    let display_names = session::DisplayNames::load(
+    let session = session::Session::load(
+        auth.clone(),
         env::var_os("MASTER_DATA_SESSION_DISPLAY_NAMES").as_deref(),
     )?;
     let store = open_store(&uri).await?;
@@ -55,10 +56,7 @@ async fn main() -> io::Result<()> {
         .map_err(|_| io::Error::other("ERP4US_BIND must be a socket address"))?;
     let listener = TcpListener::bind(address).await?;
     tracing::info!(address = %listener.local_addr()?, "Master Data listening");
-    axum::serve(
-        listener,
-        http::router(store, auth.clone(), session::Session::new(auth, display_names)),
-    )
+    axum::serve(listener, http::router(store, auth, session))
         .with_graceful_shutdown(shutdown())
         .await
 }
