@@ -15,8 +15,8 @@ from automation_receipt_broker import (
 )
 from delivery import broker_probe, eventually
 from diagnostics import ORIGIN as DIAGNOSTICS
-from identity_fixture import (EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, SCOPED_DEMO_PROFILE,
-                              SCOPED_DEMO_SUBJECT, TENANT, company_buyer, company_catalog, token)
+from identity_fixture import (EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, SCOPED_DEMO_SUBJECT,
+                              TENANT, company_buyer, company_catalog, scoped_demo_principal, token)
 from novamotion_companies import fixture_id
 from novamotion_scenario import fixture_id as v1_fixture_id
 from novamotion_supplier_quotes import DRAFTS, mapping_path, sample
@@ -606,7 +606,7 @@ def verify_scoped_demo(plan, scope, timber, receiving_path, purchase_path, statu
         return headers, result
 
     session = owner(MASTER_DATA, "/v1/session", selectors=None)[1]
-    profile = json.loads(SCOPED_DEMO_PROFILE.read_text())
+    profile = scoped_demo_principal()
     assert {key: session[key] for key in profile} == profile
     article = owner(MASTER_DATA, f"/v1/articles:find-by-sku?sku={COMPONENT}")[1]
     assert article["sku"] == COMPONENT
