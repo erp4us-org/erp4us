@@ -166,9 +166,12 @@ def exercise(request):
     ):
         put(thread_path, {**definitions[thread], "localizations": invalid}, 422)
     for key, definition in definitions.items():
-        command = {**definition, "localizations": localized_definitions[key]} if key in localized_definitions else definition
+        command = definition
+        if key in localized_definitions:
+            command = {**definition, "localizations": localized_definitions[key]}
         put(attribute_path(key), command)
         retain(attribute_path(key), definition)
+    put(thread_path, {**definitions[thread], "localizations": localized_definitions[thread]}, 409)
     put(thread_path, {**definitions[thread], "localizations": {"de": {"label": "Other thread"}}}, 409)
     put(material_path, {**definitions[material], "name": "Modified material"}, 409)
 
@@ -189,7 +192,9 @@ def exercise(request):
     put(class_path(screw_class, 2), screw_v2, 409)
     put(class_path(screw_class, 1), {**screw_v1, "attributes": [[material, True]]}, 422)
     put(class_path(screw_class, 1), {**screw_v1, "attributes": [slot(material, True), slot(material, False)]}, 422)
-    put(class_path(screw_class, 1), {**screw_v1, "localizations": screw_terms})
+    localized_screw = {**screw_v1, "localizations": screw_terms}
+    put(class_path(screw_class, 1), localized_screw)
+    put(class_path(screw_class, 1), localized_screw, 409)
     put(class_path(screw_class, 1), screw_v2, 409)
     class_barrier = Barrier(2, timeout=5)
 
@@ -270,6 +275,10 @@ def exercise(request):
     put(class_path(screw_class, 2), {**screw_v2, "localizations": {
         "de": {"label": "Maschinenschraube", "synonyms": ["Befestigungsschraube"]},
     }})
+    assert request(resolved(CLASSES, "Befestigungsschraube"), bearer=reader)[2] == candidates(
+        (screw_class, 2, "Maschinenschraube"),
+    )
+    assert request(resolved(CLASSES, "Gewindeschraube"), bearer=reader)[2] == candidates()
     m8 = {"attribute_id": thread, "type": "text", "value": "M8"}
     stainless = {"attribute_id": material, "type": "enum", "value": "Stainless steel"}
     conjunction = {"criteria": json.dumps([m8, stainless])}
