@@ -133,7 +133,7 @@ pub(super) fn criteria_filter(criteria: Vec<Criterion>) -> Result<CatalogFilter>
 pub(super) struct Match {
     #[serde(flatten)]
     pub(super) article: ArticleSummary,
-    assignment_revision: i32,
+    pub(super) assignment_revision: i32,
 }
 
 async fn filter_definition(

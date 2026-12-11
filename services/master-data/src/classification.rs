@@ -6,7 +6,7 @@ mod model;
 mod repository;
 mod search;
 
-pub(crate) use repository::ensure_indexes;
+pub(crate) use repository::{AssignedRevision, ensure_indexes};
 
 use self::{
     model::{Assignment, Attribute, Class, Object, SlotError},

@@ -154,6 +154,65 @@ localized writes; existing canonical operations can still read the stored
 bodies. Any class revision published by that owner has canonical fallback when
 the new owner returns.
 
+## Page through Article text and facets
+
+For catalog navigation, call `POST /v1/articles:search-page` for Article
+SKU and name, or `POST /v1/classification/classes/{id}/revisions/{revision}/articles:search`
+to combine the same text with up to four typed criteria on one current
+assignment. Both require `master-data.article.read`; the class operation also
+requires `master-data.classification.read` in the same verified scope. Use the
+[Master Data OpenAPI contract](../../contracts/openapi/master-data-v1.yaml) for
+criteria and opt-in headers. For example, search for `stainless bol` and filter
+on thread `M8` and material `Stainless steel`. Facet values do not become name
+tokens. An unclassified service Article can still use the general text search.
+
+An ASCII-case-insensitive exact SKU comes first if it satisfies the request.
+The rest follow the requested `sort`: `relevance` (default), binary `name`,
+or binary `sku`, always breaking ties by binary SKU. Relevance is binary
+whole-field equality, normalized equality, token, prefix, then typo. Name
+terms use Unicode lowercase, `ß` → `ss`, NFC and alphanumeric tokenization;
+all terms must match in the name, or the whole query must match the SKU.
+Prefixes require at least two characters. Typos are one insertion, deletion,
+substitution or adjacent transposition between terms containing a letter
+and 4–32 characters each. Facets are exact or inclusive typed intervals as
+documented below, without text normalization or unit conversion.
+
+```json
+{"query":"motor","sort":"relevance","limit":25}
+```
+
+In UI and SDK clients, pass `next_after` unchanged as `after` on the next
+request, with the same scope, query, sort and (if present) class revision
+and criteria. Display an empty first page with `truncated: false` as no match;
+`next_after: null` ends the current traversal. A successful page from this
+implementation has `truncated: false`, even with more pages. On older owners,
+the classified operation can still return `truncated: true`; treat this as
+incomplete coverage even if `next_after` is null. The legacy
+`POST /v1/articles:search` remains a bounded, non-pageable lookup for existing
+clients. A `503` means the owner could not establish the page: retain the
+last successful cursor for retry and surface the unavailable state.
+
+Each page reads one Mongo snapshot. The continuation is stateless and
+survives owner restart; it is a position, not a reference to the current
+Article name. Catalog changes between pages may move a match across that
+position or cause it to reappear; start a fresh traversal after scope/filter
+changes or to see the current order. There is no cross-page snapshot or total.
+
+The owner seeks the existing SKU/name search keys in index order (with an
+additional name/SKU compound index) and joins only scoped current assignments
+when requested. Candidate signatures are verified against actual text;
+there is no candidate-count cutoff. It reads batches of at most `limit + 1`,
+keeps at most `limit` matches, and seeks one more verified hit to prove
+continuation. Broad or collision-heavy searches can still consume more
+database work: the per-query database time and overall HTTP deadline bound
+that work and return 503 on failure. Mongo sort spill is disabled.
+
+Startup builds the additional index and uses the existing backfill for
+pre-search-key Articles and existing assignment-head reconciliation. Registration
+and rename continue updating the same keys atomically with the Article.
+Rolling back leaves existing data and the extra index readable, but removes
+the new text operation and restores bounded classified search on old owners.
+
 ## Find catalog Articles by exact classification or numeric interval
 
 With both `master-data.classification.read` and `master-data.article.read`,

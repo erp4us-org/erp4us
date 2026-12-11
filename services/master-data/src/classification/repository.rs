@@ -426,15 +426,29 @@ pub(super) async fn list_assigned(
     page(&target, selector, index, after, limit).await
 }
 
-pub(super) async fn matching_assignment(
-    store: &Store,
+#[derive(Deserialize)]
+pub(crate) struct AssignedRevision {
+    revision: i32,
+    schema_version: i32,
+}
+
+impl AssignedRevision {
+    pub(super) fn supported_revision(self) -> Result<i32> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(mongodb::error::Error::custom(
+                "Unsupported classification schema",
+            ));
+        }
+        Ok(self.revision)
+    }
+}
+
+pub(super) fn assignment_lookup(
     scope: Scope,
     class: (Uuid, i32),
-    id: Uuid,
     filters: &CatalogFilter,
-) -> Result<Option<Record<Assignment>>> {
+) -> Result<Document> {
     let mut selector = assignment_selector(scope, class);
-    selector.insert("id", id.to_string());
     match filters {
         CatalogFilter::Criteria(criteria) if !criteria.is_empty() => {
             selector.insert("$and", catalog_predicates(criteria)?);
@@ -444,14 +458,18 @@ pub(super) async fn matching_assignment(
         }
         _ => {}
     }
-    collection(store.database(), CURRENT_ASSIGNMENTS)
-        .find_one(selector)
-        .collation(Store::binary_collation())
-        .hint(Hint::Name(LIST_ID_INDEX.to_owned()))
-        .max_time(DB_TIMEOUT)
-        .await?
-        .map(Record::supported)
-        .transpose()
+    // At most one head from the unique (scope, id) index. Apply all
+    // facets to that same head before returning it to the search cursor.
+    Ok(doc! { "$lookup": {
+        "from": CURRENT_ASSIGNMENTS,
+        "localField": "_id",
+        "foreignField": "id",
+        "pipeline": [
+            doc! { "$match": selector },
+            doc! { "$project": { "_id": 0, "revision": 1, "schema_version": 1 } },
+        ],
+        "as": "assignment",
+    }})
 }
 
 fn assignment_selector(scope: Scope, class: (Uuid, i32)) -> Document {
