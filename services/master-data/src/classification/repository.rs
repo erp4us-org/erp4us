@@ -1,11 +1,11 @@
-use super::model::{Assignment, Attribute};
+use super::model::{Assignment, Attribute, Nominal};
 use crate::{
     domain::Scope,
     store::{InsertError, Store},
 };
 use mongodb::{
     Collection, Database, IndexModel,
-    bson::{DateTime, Document, doc},
+    bson::{DateTime, Document, doc, to_document},
     error::Result,
     options::{Acknowledgment, CollectionOptions, Hint, IndexOptions, ReadConcern, WriteConcern},
 };
@@ -255,29 +255,29 @@ pub(super) async fn list_assigned(
     store: &Store,
     scope: Scope,
     class: (Uuid, i32),
-    exact: &[(Uuid, &str, &str)],
+    exact: &[(Uuid, Nominal)],
     after: Option<Uuid>,
     limit: u8,
 ) -> Result<(Vec<Record<Assignment>>, Option<Uuid>)> {
     let target = collection(store.database(), CURRENT_ASSIGNMENTS);
     let mut selector = Store::scope_selector(scope);
     selector.extend(doc! { "body.class_id": class.0.to_string(), "body.class_revision": class.1 });
-    let predicate = |(attribute_id, kind, value): &(Uuid, &str, &str)| {
-        // All three terms of each criterion must match the same assignment slot.
-        doc! { "body.values": { "$elemMatch": {
-                "attribute_id": attribute_id.to_string(),
-                "nominal.type": *kind,
-                "nominal.value": *value,
-        }}}
-    };
-    let index = match exact {
+    let mut predicates = Vec::with_capacity(exact.len());
+    for (attribute_id, nominal) in exact {
+        // Use the stored BSON representation and match every field in one slot.
+        let mut slot = doc! { "attribute_id": attribute_id.to_string() };
+        for (field, value) in to_document(nominal)? {
+            slot.insert(format!("nominal.{field}"), value);
+        }
+        predicates.push(doc! { "body.values": { "$elemMatch": slot } });
+    }
+    let index = match predicates.as_slice() {
         [] => CLASS_ARTICLES_INDEX,
         [criterion] => {
-            selector.extend(predicate(criterion));
+            selector.extend(criterion.clone());
             EXACT_ARTICLES_INDEX
         }
-        criteria => {
-            let mut predicates: Vec<_> = criteria.iter().map(predicate).collect();
+        _ => {
             // MongoDB can bound this multikey index by one exact slot. Probe
             // the remaining cursor range with capped counts to prefer a rare
             // or absent slot over a common one. Counts only guide the plan.

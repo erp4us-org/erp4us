@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ExactType {
+enum LegacyType {
     Text,
     Enum,
 }
@@ -29,7 +29,7 @@ enum ExactType {
 pub(super) struct CatalogQuery {
     attribute_id: Option<String>,
     #[serde(rename = "type")]
-    kind: Option<ExactType>,
+    kind: Option<LegacyType>,
     value: Option<String>,
     criteria: Option<String>,
     after: Option<String>,
@@ -37,12 +37,10 @@ pub(super) struct CatalogQuery {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Criterion {
     attribute_id: String,
-    #[serde(rename = "type")]
-    kind: ExactType,
-    value: String,
+    #[serde(flatten)]
+    nominal: Nominal,
 }
 
 impl CatalogQuery {
@@ -51,14 +49,23 @@ impl CatalogQuery {
             (None, None, None, None) => Ok(Vec::new()),
             (None, Some(attribute_id), Some(kind), Some(value)) => Ok(vec![Criterion {
                 attribute_id,
-                kind,
-                value,
+                nominal: match kind {
+                    LegacyType::Text => Nominal::Text { value },
+                    LegacyType::Enum => Nominal::Enum { value },
+                },
             }]),
             (Some(json), None, None, None) if json.len() <= 8192 => {
                 let criteria: Vec<Object<Criterion>> =
                     serde_json::from_str(&json).map_err(|_| Rejection::BadQuery)?;
-                if !(2..=4).contains(&criteria.len()) {
-                    return Err(Rejection::BadQuery);
+                match criteria.as_slice() {
+                    [
+                        Object(Criterion {
+                            nominal: Nominal::Integer { .. } | Nominal::Decimal { .. },
+                            ..
+                        }),
+                    ] => {}
+                    [_, _, ..] if criteria.len() <= 4 => {}
+                    _ => return Err(Rejection::BadQuery),
                 }
                 Ok(criteria
                     .into_iter()
@@ -82,9 +89,8 @@ async fn validate_filter(
     scope: Scope,
     class: &Class,
     id: Uuid,
-    kind: &ExactType,
-    value: &str,
-) -> Result<&'static str> {
+    nominal: &Nominal,
+) -> Result<()> {
     if !class.attribute_ids().any(|slot| slot == id) {
         return Err(Rejection::Invalid(
             "Attribute does not belong to this class revision",
@@ -98,24 +104,12 @@ async fn validate_filter(
     )
     .await?
     .ok_or_else(|| mongodb::error::Error::custom("Missing published attribute"))?;
-    let (kind, nominal) = match kind {
-        ExactType::Text => (
-            "text",
-            Nominal::Text {
-                value: value.into(),
-            },
-        ),
-        ExactType::Enum => (
-            "enum",
-            Nominal::Enum {
-                value: value.into(),
-            },
-        ),
-    };
-    if !definition.body.accepts(&nominal) {
-        return Err(Rejection::Invalid("Incompatible nominal value or type"));
+    if !definition.body.accepts(nominal) {
+        return Err(Rejection::Invalid(
+            "Incompatible nominal value, type or unit",
+        ));
     }
-    Ok(kind)
+    Ok(())
 }
 
 pub(super) async fn list_articles(
@@ -129,14 +123,19 @@ pub(super) async fn list_articles(
     let (after, limit) = page_position(query.after.as_deref(), query.limit)?;
     let criteria = query.criteria()?;
     let mut filters = Vec::with_capacity(criteria.len());
-    for criterion in &criteria {
-        let id = article_id(&criterion.attribute_id).ok_or(Rejection::BadQuery)?;
-        if validate_article_name(&criterion.value).is_err()
-            || filters.iter().any(|(seen, _)| *seen == id)
-        {
+    for Criterion {
+        attribute_id,
+        nominal,
+    } in criteria
+    {
+        let id = article_id(&attribute_id).ok_or(Rejection::BadQuery)?;
+        if filters.iter().any(|(seen, _)| *seen == id) {
             return Err(Rejection::BadQuery);
         }
-        filters.push((id, criterion));
+        if let Nominal::Text { value } | Nominal::Enum { value } = &nominal {
+            validate_article_name(value).map_err(|_| Rejection::BadQuery)?;
+        }
+        filters.push((id, nominal));
     }
     filters.sort_unstable_by_key(|(id, _)| *id);
     let class: Record<Class> = read(
@@ -147,14 +146,11 @@ pub(super) async fn list_articles(
     )
     .await?
     .ok_or(Rejection::Missing)?;
-    let mut exact = Vec::with_capacity(filters.len());
-    for (id, criterion) in filters {
-        let value = criterion.value.as_str();
-        let kind = validate_filter(&store, scope, &class.body, id, &criterion.kind, value).await?;
-        exact.push((id, kind, value));
+    for (id, nominal) in &filters {
+        validate_filter(&store, scope, &class.body, *id, nominal).await?;
     }
     let (rows, next_after) =
-        list_assigned(&store, scope, (class_id, revision), &exact, after, limit).await?;
+        list_assigned(&store, scope, (class_id, revision), &filters, after, limit).await?;
     let mut articles = store
         .article_summaries(scope, rows.iter().map(|row| row.id))
         .await?;

@@ -163,21 +163,22 @@ paths:
           One URL-encoded JSON array (at most 8192 bytes after URL decoding).
           Do not combine with attribute_id, type or value. Each definition ID
           must be distinct and belong to the selected class revision. All
-          criteria must match, regardless of order.
+          criteria must match the named slots of the same assignment, regardless of order.
+          A single criterion is supported for integer or decimal filters; use
+          the legacy parameters for a single text or enum filter.
         content:
           application/json:
             schema:
               type: array
-              minItems: 2
+              minItems: 1
               maxItems: 4
+              if: { maxItems: 1 }
+              then:
+                items:
+                  properties:
+                    type: { enum: [integer, decimal] }
               items:
-                type: object
-                additionalProperties: false
-                required: [attribute_id, type, value]
-                properties:
-                  attribute_id: { $ref: '#/components/schemas/ClassificationId' }
-                  type: { type: string, enum: [text, enum] }
-                  value: { $ref: '#/components/schemas/ClassificationText' }
+                $ref: '#/components/schemas/ClassificationExactCriterion'
       - in: query
         name: after
         description: Exclusive Article ID position; reuse the same scope, class revision and filter.
@@ -193,8 +194,10 @@ paths:
         the path. A historical class revision remains eligible; historical assignments do not.
         Omit criteria and all three legacy attribute parameters to list by class revision alone, including
         assignments where an optional value is unknown. A value filter matches only an explicitly
-        recorded text or enum value; an unknown value never matches. No similarity or substitution
-        inference. Results are ordered by canonical Article UUID text ascending. Pages are
+        recorded text, enum, signed 32-bit integer or canonical decimal value. Decimals require
+        the exact unit code of the definition. No rounding, conversion, range, similarity or
+        substitution inference. An unknown value never matches, including when filtering for zero.
+        Results are ordered by canonical Article UUID text ascending. Pages are
         independent reads, not a snapshot. An empty page is successful.
       responses:
         '200':
@@ -215,7 +218,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: The definition is not a slot of the selected class revision, or the value/type is incompatible.
+          description: The definition is not a slot of the selected class revision, or the value, type or unit is incompatible.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1174,6 +1177,30 @@ components:
       type: string
       description: Canonical nonnegative exact decimal, with no rounding or unit conversion.
       pattern: '^(0|[1-9][0-9]{0,17})(\.[0-9]{0,5}[1-9])?(?![\s\S])'
+    ClassificationExactCriterion:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [attribute_id, type, value]
+          properties:
+            attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+            type: { enum: [text, enum] }
+            value: { $ref: '#/components/schemas/ClassificationText' }
+        - type: object
+          additionalProperties: false
+          required: [attribute_id, type, value]
+          properties:
+            attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+            type: { const: integer }
+            value: { type: integer, minimum: -2147483648, maximum: 2147483647 }
+        - type: object
+          additionalProperties: false
+          required: [attribute_id, type, value, unit]
+          properties:
+            attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+            type: { const: decimal }
+            value: { $ref: '#/components/schemas/ClassificationDecimal' }
+            unit: { $ref: '#/components/schemas/PackUnitCode' }
     ClassificationAttribute:
       type: object
       additionalProperties: false
