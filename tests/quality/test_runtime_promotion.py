@@ -54,7 +54,7 @@ class RuntimePromotionTest(unittest.TestCase):
     def time(self, seconds):
         return (self.now + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def build_inputs(self, *, backend_commit="1" * 40, changed_role=None):
+    def build_inputs(self, *, backend_commit="1" * 40, changed_role=None, run_id=42, artifact_id=99):
         for kind, (repo, workflow, names) in promotion.PRODUCERS.items():
             if kind == "registry":
                 continue
@@ -62,7 +62,7 @@ class RuntimePromotionTest(unittest.TestCase):
             bundle = self.root / kind
             bundle.mkdir()
             source = {"repository": repo, "ref": "refs/heads/main", "event": "push",
-                      "commit": sha, "run_id": "42", "run_attempt": "3"}
+                      "commit": sha, "run_id": str(run_id), "run_attempt": "3"}
             artifact_name = f"ui-runtime-candidate-linux-amd64-{sha}"
             if kind == "backend":
                 artifact_name = f"backend-runtime-linux-amd64-{sha}-3"
@@ -73,23 +73,23 @@ class RuntimePromotionTest(unittest.TestCase):
             else:
                 self.make_image(bundle, promotion.UI_ROLE, source)
 
-            self.review[kind] = {"run_id": 42, "run_attempt": 3, "artifact_id": 99,
+            self.review[kind] = {"run_id": run_id, "run_attempt": 3, "artifact_id": artifact_id,
                                  "event": "push", "commit": sha}
             successful = {"status": "completed", "conclusion": "success"}
             origin = {"id": 13, "full_name": repo}
             json_file(self.root / f"{kind}-run.json", successful | {
-                "id": 42, "run_attempt": 3, "path": workflow, "head_branch": "main",
+                "id": run_id, "run_attempt": 3, "path": workflow, "head_branch": "main",
                 "head_sha": sha, "event": "push", "repository": origin, "head_repository": origin,
             })
             json_file(self.root / f"{kind}-jobs.json", [
-                successful | {"id": i, "name": name, "run_id": 42, "run_attempt": 3, "head_sha": sha,
+                successful | {"id": i, "name": name, "run_id": run_id, "run_attempt": 3, "head_sha": sha,
                               "started_at": self.time(-300), "completed_at": self.time(-10)}
                 for i, name in enumerate(names, 1)
             ])
             json_file(self.root / f"{kind}-artifact.json", {
-                "id": 99, "name": artifact_name, "expired": False, "created_at": self.time(-20),
+                "id": artifact_id, "name": artifact_name, "expired": False, "created_at": self.time(-20),
                 "expires_at": self.time(3600), "workflow_run": {
-                    "id": 42, "repository_id": 13, "head_repository_id": 13,
+                    "id": run_id, "repository_id": 13, "head_repository_id": 13,
                     "head_branch": "main", "head_sha": sha,
                 },
             })
@@ -124,7 +124,8 @@ class RuntimePromotionTest(unittest.TestCase):
             for name in promotion.UI_IDENTITIES:
                 (scan / name).write_bytes((runtime / name).read_bytes())
             (runtime / "archive.sha256").write_text(f"{backend.checksum(tar)}  {tar.name}\n")
-            (root / "workflow-run.txt").write_text("https://github.com/erp4us-org/erp4us-ui/actions/runs/42/attempts/3\n")
+            (root / "workflow-run.txt").write_text(
+                f"https://github.com/erp4us-org/erp4us-ui/actions/runs/{source['run_id']}/attempts/3\n")
         else:
             json_file(runtime / backend.RECEIPT, backend.receipt(runtime, role, source))
 
@@ -279,7 +280,7 @@ class RuntimePromotionTest(unittest.TestCase):
         previous = self.root / publisher.REUSE
         previous.mkdir()
         with patch.object(self, "root", previous), patch.object(self, "review", {}):
-            self.build_inputs(backend_commit="0" * 40, changed_role="sales")
+            self.build_inputs(backend_commit="0" * 40, changed_role="sales", run_id=41, artifact_id=98)
             old_identity = self.review["backend"]
         return publisher.validate_review(self.backend_review("backend") | {
             "schema_version": 2, publisher.REUSE: old_identity,
@@ -294,6 +295,7 @@ class RuntimePromotionTest(unittest.TestCase):
         selected = handoff["candidate_selection"]
         self.assertEqual(selected["source"]["commit"], review["backend"]["commit"])
         self.assertEqual(selected["matching_build_inputs_digest"], fingerprint)
+        self.assertNotEqual(handoff["artifacts"]["backend"]["id"], handoff["artifacts"][publisher.REUSE]["id"])
         for image in handoff["images"]:
             role = image["role"]
             original = handoff["artifacts"][image["artifact"]]["source"]
@@ -303,11 +305,12 @@ class RuntimePromotionTest(unittest.TestCase):
                 self.assertEqual(selected["roles"][role]["decision"], "runtime-differs")
                 self.assertEqual(image["manifest_digest"], tested)
                 self.assertEqual(original["commit"], review["backend"]["commit"])
+                self.assertEqual(original["run_id"], "42")
             else:
                 self.assertEqual(selected["roles"][role]["decision"], "reuse")
                 self.assertNotEqual(image["manifest_digest"], tested)
                 self.assertEqual(original["commit"], review[publisher.REUSE]["commit"])
-                self.assertTrue(image["candidate_tag"].startswith(f"dev-{original['commit']}-"))
+                self.assertEqual(image["candidate_tag"], f"dev-{original['commit']}-run-41-3")
 
     def test_incremental_falls_back_without_opening_previous_archive_on_input_change(self):
         review = self.incremental_review()

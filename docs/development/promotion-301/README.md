@@ -202,10 +202,11 @@ serialized writer group.
   (including `Cargo.lock`, local/transitive sources and Dockerfile pins),
   builder workflow/actions, and scanner/qualification scripts. A changed
   included input or unfamiliar ignore rule selects the fresh images.
-- Even with matching inputs, each role must have identical layer
-  descriptors and OCI runtime config (including entrypoint, environment
-  and filesystem diff IDs). Only the source revision label and
-  non-runtime build timestamps/history are ignored in that comparison.
+- Even with matching inputs, each role must have equivalent OCI
+  manifests (including identical layer descriptors) and runtime config
+  (including entrypoint, environment and filesystem diff IDs). Only the
+  source revision label and non-runtime build timestamps/history, and
+  the config descriptor's resulting hash and size, may differ.
   If a role differs, use its current tested digest. If supplied older
   evidence is missing, expired or untrusted, verification fails; review
   the current-only selection and rehearse it under schema 1.
@@ -237,8 +238,8 @@ the gap: the Automation lane exercises receiving on the proof Inventory
 image and production/dispatch on the proof Inventory, Manufacturing and
 Sales images. The standard published roles do not carry those feature
 combinations. Keep the two evidence tracks distinct. For the smallest
-follow-up, first qualify an approved standard-image scenario on its exact
-published digests (including OIDC, denials, replay and restart). If
+follow-up, first qualify scoped reads and a non-binding Sales draft on
+the exact standard digests (including OIDC, denials, replay and restart). If
 installed receiving is required, review the Inventory activation and
 runtime profile with its owner first; qualification of full production
 and dispatch additionally needs reviewed Manufacturing and Sales images.

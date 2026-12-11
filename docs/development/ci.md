@@ -115,11 +115,26 @@ Dispatch-time selection removes both pin-only CI runs from future candidate sele
 Two successful canonical producer samples differed only in `ROADMAP.md`:
 [48691183079](https://github.com/erp4us-org/erp4us/actions/runs/48691183079/attempts/1)
 and [48698376397](https://github.com/erp4us-org/erp4us/actions/runs/48698376397/attempts/1).
-Elapsed from Actions run creation to the Backend ZIP was 12:34 and 13:04,
-respectively. The standard Sales build/scan jobs took 1:26 and 1:10; the final
-packaging jobs queued for two and one seconds and ran for 0:11 and 0:13.
+Elapsed from merge ([#481](https://github.com/erp4us-org/erp4us/pull/481),
+[#484](https://github.com/erp4us-org/erp4us/pull/484)) to the Backend ZIP was
+12:37 and 13:06, respectively (3 s and 2 s from merge to run creation).
+The standard Sales build/scan jobs took 1:26 and 1:10; the final packaging
+jobs queued for two and one seconds and ran for 0:11 and 0:13.
 These are producer samples; neither includes dispatch, approval wait,
 promotion, or a Workspace/Platform install.
+
+Local read-only selection of these explicit attempts took **7.9 s** for
+metadata. Fetching and verifying the original
+[previous ZIP](https://github.com/erp4us-org/erp4us/actions/runs/48691183079/artifacts/16477327324)
+and [selected ZIP](https://github.com/erp4us-org/erp4us/actions/runs/48698376397/artifacts/16480786320)
+took **5:19** over the sandbox connection (708 MB combined). With both ZIPs
+already local, verification took **9.0 s**. All seven roles selected the
+older digest, preserving the original build and newer selection identities.
+Trivy 0.76.2 passed all seven older OCI layouts in **2.4 s** with a warm local
+cache. These numbers measure preflight and scan on one pair; they do not
+establish hosted transfer or publication savings. The current-only
+schema 1 handoff over the same selected ZIP was byte-identical to the
+pre-change publisher's handoff.
 
 The [incremental selector](promotion-301/README.md#incremental-selection-496)
 eliminates manual copying of Actions IDs and digest fields. Rehearsals can

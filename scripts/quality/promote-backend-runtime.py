@@ -181,14 +181,17 @@ def image_records(key, identity, inputs, work):
 def runtime_identity(archive_path):
     with tarfile.open(archive_path, "r") as archive:
         manifests, _ = read_index(archive)
-        manifest = read_blob(archive, select_image(manifests, "amd64"))
+        image = select_image(manifests, "amd64")
+        promotion.require_fields(image, {"mediaType": OCI_MANIFEST}, "OCI image")
+        manifest = read_blob(archive, image)
         config = read_blob(archive, manifest["config"])
     # Keep rootfs diff IDs and every runtime field. Only attribution and
     # non-runtime build timestamps/history can differ from the tested image.
+    del manifest["config"]["digest"], manifest["config"]["size"]
     config.pop("created", None)
     config.pop("history", None)
     config["config"]["Labels"].pop("org.opencontainers.image.revision")
-    return json.dumps({"layers": manifest["layers"], "config": config}, sort_keys=True)
+    return json.dumps({"manifest": manifest, "config": config}, sort_keys=True)
 
 
 def prepare(review, destination_path, inputs, work, *, fetch_inputs=False):
