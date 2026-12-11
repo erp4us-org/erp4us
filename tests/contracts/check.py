@@ -184,6 +184,44 @@ def check_article_classification(api):
     assert opt_in in api["paths"]["/v1/classification/classes/{id}/revisions/{revision}"]["put"]["parameters"]
 
 
+def check_classification_localization(api):
+    attribute = {"name": "Thread", "constraint": {"type": "text"}}
+    class_revision = {
+        "name": "Motor", "attributes": [{"attribute_id": str(uuid4()), "required": True}],
+    }
+    terms = {"de": {"label": "Gewinde", "synonyms": ["Gewindebezeichnung"]},
+             "en": {"label": "Thread size"}}
+    for resource, command, legacy, localized in (
+        (attribute, "CreateClassificationAttribute", "ClassificationAttribute",
+         "LocalizedClassificationAttribute"),
+        (class_revision, "PublishArticleClassRevision", "ArticleClassRevision",
+         "LocalizedArticleClassRevision"),
+    ):
+        payload = {**resource, "localizations": terms}
+        validator = api_validator(api, command)
+        validator.validate(resource)
+        validator.validate(payload)
+        assert not api_validator(api, legacy).is_valid(payload)
+        for invalid in (
+            None, {"fr": terms["de"]}, {"en": None}, {"en": {"label": "x" * 121}},
+            {"en": {"label": "Thread", "synonyms": ["a"] * 2}},
+            {"en": {"label": "Thread", "synonyms": ["a", "b", "c", "d", "e"]}},
+        ):
+            assert not validator.is_valid({**payload, "localizations": invalid})
+        view = {"locale": "de", "label": "Gewinde", "synonyms": ["Gewindebezeichnung"],
+                "resource": resource}
+        api_validator(api, localized).validate(view)
+        assert not api_validator(api, localized).is_valid({**view, "resource": payload})
+
+    match, other = ({"id": str(uuid4()), "revision": 1, "label": "Gewinde"} for _ in range(2))
+    resolution = api_validator(api, "ClassificationResolution")
+    for outcome, matches in (("none", []), ("unique", [match]), ("ambiguous", [match, other])):
+        resolution.validate({"outcome": outcome, "matches": matches})
+    for outcome, matches in (("none", [match]), ("unique", []), ("ambiguous", [match]),
+                             ("ambiguous", [match, other, match])):
+        assert not resolution.is_valid({"outcome": outcome, "matches": matches})
+
+
 def check_execution_readiness_api(inventory):
     # This validates the proposed contract, not any configured grant or route.
     path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"
@@ -1474,6 +1512,7 @@ for kind, example in config.items():
 assert (manifest_path.parent / manifest["openapi"]).resolve() == OPENAPI
 api = yaml.safe_load(OPENAPI.read_text())
 check_article_classification(api)
+check_classification_localization(api)
 operations = {op["operationId"]: (url, method, op) for url, path in api["paths"].items()
               for method, op in path.items() if isinstance(op, dict) and "operationId" in op}
 for ref in manifest["entities"]:

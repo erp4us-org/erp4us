@@ -88,12 +88,13 @@ paths:
         Requires master-data.classification.define. Creates an immutable reusable definition at
         a caller-chosen UUID. Decimal unit codes must already exist in the verified scope.
         Boolean definitions require the type opt-in header (422 otherwise).
-        An occupied UUID in this scope returns 409. Recover an uncertain write with GET.
+        An occupied UUID in this scope returns 409. Recover an uncertain write with GET;
+        use the localized read to compare any submitted localizations.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/ClassificationAttribute' }
+            schema: { $ref: '#/components/schemas/CreateClassificationAttribute' }
       responses:
         '201': *classificationAttribute
         '400': { $ref: '#/components/responses/Problem' }
@@ -133,11 +134,12 @@ paths:
         at a caller-chosen UUID, starting at revision 1. An occupied revision or a skipped
         predecessor is a 409. Each attribute must exist in scope and may appear once.
         A boolean slot requires the type opt-in header (422 otherwise).
+        Localizations are immutable for this revision and do not inherit from its predecessor.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/ArticleClassRevision' }
+            schema: { $ref: '#/components/schemas/PublishArticleClassRevision' }
       responses:
         '201': *classificationClass
         '400': { $ref: '#/components/responses/Problem' }
@@ -147,6 +149,83 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '415': { $ref: '#/components/responses/Problem' }
         '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/classification/attributes/resolve:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationLocale'
+      - $ref: '#/components/parameters/ClassificationTerm'
+      - $ref: '#/components/parameters/ClassificationTypes'
+    get:
+      operationId: resolveClassificationAttribute
+      description: >
+        Requires master-data.classification.read. Resolves exact matches among immutable
+        definitions in the verified scope, excluding Boolean definitions unless opted into.
+      responses: &classificationResolutionResponses
+        '200':
+          description: The resolution outcome and up to two candidates in ascending UUID order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClassificationResolution' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/classification/classes/resolve:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationLocale'
+      - $ref: '#/components/parameters/ClassificationTerm'
+    get:
+      operationId: resolveCurrentArticleClass
+      description: >
+        Requires master-data.classification.read. Resolves exact matches among current
+        published class revisions in the verified scope.
+      responses: *classificationResolutionResponses
+  /v1/classification/attributes/{id}/localized:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationLocale'
+      - $ref: '#/components/parameters/ClassificationTypes'
+    get:
+      operationId: getLocalizedClassificationAttribute
+      description: Requires master-data.classification.read. Resolves the exact immutable definition.
+      responses:
+        '200':
+          description: The exact definition with presentation for the requested locale.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LocalizedClassificationAttribute' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '406': { $ref: '#/components/responses/ClassificationTypeNotAccepted' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/classification/classes/{id}/revisions/{revision}/localized:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationRevision'
+      - $ref: '#/components/parameters/ClassificationLocale'
+    get:
+      operationId: getLocalizedArticleClassRevision
+      description: Requires master-data.classification.read. Resolves the exact published revision.
+      responses:
+        '200':
+          description: The exact class revision with presentation for the requested locale.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LocalizedArticleClassRevision' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/classification/classes/{id}/revisions/{revision}/articles:
     parameters:
@@ -1076,6 +1155,19 @@ components:
       bearerFormat: JWT
       description: RS256 OAuth access token issued for the configured resource audience.
   parameters:
+    ClassificationLocale:
+      in: query
+      name: locale
+      required: true
+      schema: { $ref: '#/components/schemas/ClassificationLocale' }
+    ClassificationTerm:
+      in: query
+      name: term
+      required: true
+      description: >
+        Exact, case-sensitive match against the canonical name or the chosen locale's
+        label or synonyms. No trimming, normalization or precedence between matches.
+      schema: { $ref: '#/components/schemas/ClassificationText' }
     ClassificationTypes:
       in: header
       name: X-Erp4us-Classification-Types
@@ -1136,6 +1228,85 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
   schemas:
+    ClassificationLocale:
+      type: string
+      enum: [de, en]
+    ClassificationSynonyms:
+      type: array
+      maxItems: 4
+      uniqueItems: true
+      items: { $ref: '#/components/schemas/ClassificationText' }
+    ClassificationTranslation:
+      type: object
+      additionalProperties: false
+      required: [label]
+      properties:
+        label: { $ref: '#/components/schemas/ClassificationText' }
+        synonyms:
+          description: Each synonym must differ from the label.
+          $ref: '#/components/schemas/ClassificationSynonyms'
+          default: []
+    ClassificationLocalizations:
+      type: object
+      additionalProperties: false
+      properties:
+        de: { $ref: '#/components/schemas/ClassificationTranslation' }
+        en: { $ref: '#/components/schemas/ClassificationTranslation' }
+    ClassificationResolution:
+      type: object
+      additionalProperties: false
+      required: [outcome, matches]
+      properties:
+        outcome:
+          type: string
+          enum: [none, unique, ambiguous]
+        matches:
+          type: array
+          description: >
+            Each ID counts once. Two candidates indicate ambiguity even when more records match.
+            No candidate is selected on ambiguity.
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, revision, label]
+            properties:
+              id: { $ref: '#/components/schemas/ClassificationId' }
+              revision:
+                description: Exact class revision, or 1 for an immutable attribute definition.
+                $ref: '#/components/schemas/PackRevision'
+              label: &resolvedClassificationLabel
+                description: Label in the requested locale, or the canonical name if absent.
+                $ref: '#/components/schemas/ClassificationText'
+      oneOf:
+        - properties:
+            outcome: { const: none }
+            matches: { maxItems: 0 }
+        - properties:
+            outcome: { const: unique }
+            matches: { minItems: 1, maxItems: 1 }
+        - properties:
+            outcome: { const: ambiguous }
+            matches: { minItems: 2, maxItems: 2 }
+    LocalizedClassificationAttribute:
+      type: object
+      additionalProperties: false
+      required: [locale, label, synonyms, resource]
+      properties:
+        locale: { $ref: '#/components/schemas/ClassificationLocale' }
+        label: *resolvedClassificationLabel
+        synonyms: &resolvedClassificationSynonyms
+          description: Synonyms in the requested locale, or an empty list if absent.
+          $ref: '#/components/schemas/ClassificationSynonyms'
+        resource: { $ref: '#/components/schemas/ClassificationAttribute' }
+    LocalizedArticleClassRevision:
+      type: object
+      additionalProperties: false
+      required: [locale, label, synonyms, resource]
+      properties:
+        locale: { $ref: '#/components/schemas/ClassificationLocale' }
+        label: *resolvedClassificationLabel
+        synonyms: *resolvedClassificationSynonyms
+        resource: { $ref: '#/components/schemas/ArticleClassRevision' }
     ClassificationAttributePage:
       type: object
       additionalProperties: false
@@ -1241,7 +1412,7 @@ components:
       required: [name, constraint]
       properties:
         name: { $ref: '#/components/schemas/ClassificationText' }
-        constraint:
+        constraint: &classificationConstraint
           oneOf:
             - type: object
               additionalProperties: false
@@ -1271,7 +1442,7 @@ components:
       required: [name, attributes]
       properties:
         name: { $ref: '#/components/schemas/ClassificationText' }
-        attributes:
+        attributes: &classificationSlots
           type: array
           minItems: 1
           maxItems: 16
@@ -1282,6 +1453,22 @@ components:
             properties:
               attribute_id: { $ref: '#/components/schemas/ClassificationId' }
               required: { type: boolean }
+    CreateClassificationAttribute:
+      type: object
+      additionalProperties: false
+      required: [name, constraint]
+      properties:
+        name: { $ref: '#/components/schemas/ClassificationText' }
+        constraint: *classificationConstraint
+        localizations: { $ref: '#/components/schemas/ClassificationLocalizations' }
+    PublishArticleClassRevision:
+      type: object
+      additionalProperties: false
+      required: [name, attributes]
+      properties:
+        name: { $ref: '#/components/schemas/ClassificationText' }
+        attributes: *classificationSlots
+        localizations: { $ref: '#/components/schemas/ClassificationLocalizations' }
     ArticleClassification:
       type: object
       additionalProperties: false
