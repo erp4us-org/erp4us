@@ -240,6 +240,26 @@ impl Attribute {
         }
     }
 
+    pub(super) fn compatible_interval(&self, interval: &Interval) -> bool {
+        match (&self.constraint, interval) {
+            (Constraint::Integer { .. }, Interval::Integer { min, max }) => min <= max,
+            (
+                Constraint::Decimal { unit, .. },
+                Interval::Decimal {
+                    min,
+                    max,
+                    unit: actual,
+                },
+            ) => {
+                unit == actual
+                    && valid_decimal(min)
+                    && valid_decimal(max)
+                    && !compare_decimal(min, max).is_gt()
+            }
+            _ => false,
+        }
+    }
+
     fn validate_nominal(&self, nominal: &Nominal) -> Result<(), SlotReason> {
         if !self.compatible_nominal(nominal) {
             return Err(SlotReason::IncompatibleValue);
@@ -340,8 +360,28 @@ pub(super) enum Nominal {
     MultiSelect { values: Vec<String> },
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub(super) enum Interval {
+    #[serde(rename = "integer_interval")]
+    Integer { min: i32, max: i32 },
+    #[serde(rename = "decimal_interval")]
+    Decimal {
+        min: String,
+        max: String,
+        unit: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Predicate {
+    Exact(Nominal),
+    Interval(Interval),
+}
+
 pub(super) enum CatalogFilter {
-    Exact(Vec<(Uuid, Nominal)>),
+    Criteria(Vec<(Uuid, Predicate)>),
     Contains { attribute: Uuid, choice: String },
 }
 

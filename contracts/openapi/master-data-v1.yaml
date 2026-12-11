@@ -271,9 +271,10 @@ paths:
           Do not combine with attribute_id, type or value. Each definition ID
           must be distinct and belong to the selected class revision. All
           criteria must match the named slots of the same assignment, regardless of order.
-          A single criterion is supported for integer, decimal or boolean filters; use
-          the legacy parameters for a single text or enum filter. Boolean criteria
-          require the type opt-in header (422 otherwise).
+          A single criterion is supported for integer, decimal, boolean or interval filters;
+          use the legacy parameters for a single text or enum filter. Boolean criteria
+          require the type opt-in header (422 otherwise). Explicit interval criterion types
+          opt into interval matching.
         content:
           application/json:
             schema:
@@ -284,9 +285,11 @@ paths:
               then:
                 items:
                   properties:
-                    type: { enum: [integer, decimal, boolean] }
+                    type: { enum: [integer, decimal, boolean, integer_interval, decimal_interval] }
               items:
-                $ref: '#/components/schemas/ClassificationExactCriterion'
+                oneOf:
+                  - $ref: '#/components/schemas/ClassificationExactCriterion'
+                  - $ref: '#/components/schemas/ClassificationIntervalCriterion'
       - in: query
         name: after
         description: Exclusive Article ID position; reuse the same scope, class revision and filter.
@@ -303,13 +306,17 @@ paths:
         Omit criteria and all three legacy attribute parameters to list by class revision alone, including
         assignments where an optional value is unknown. A value filter matches only an explicitly
         recorded text, enum, signed 32-bit integer, canonical decimal or boolean value. Decimals require
-        the exact unit code of the definition. No rounding, conversion, range, similarity or
-        substitution inference. An unknown value never matches, including when filtering for zero or false.
+        the exact registered unit code of the definition. Integer and decimal interval criteria
+        match when the named slot's value is between min and max inclusive. Both endpoints
+        are required and min must be less than or equal to max. No rounding, unit conversion,
+        similarity or substitution inference. An unknown value never matches, even for zero
+        or false or an interval containing zero.
         For a multi-select slot, use attribute_id, type=multi_select and value (one allowed choice ID)
         with the multi-select opt-in header. Match when the named slot contains that exact ID,
         even if it also contains other IDs. Omitted slots and recorded empty selections never match.
         Multi-select containment is available only as a single filter, not in criteria.
-        An otherwise compatible exact value outside definition bounds matches no assignments.
+        Definition bounds restrict recorded values. Exact filters and intervals need not lie
+        within those bounds; only recorded values can match.
         Results are ordered by canonical Article UUID text ascending. Pages are
         independent reads, not a snapshot. An empty page is successful.
       responses:
@@ -331,7 +338,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: The slot, value, type or unit is incompatible, or the required opt-in is missing.
+          description: The slot, value, type or unit is incompatible, interval bounds are noncanonical or reversed, or the required opt-in is missing.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1512,6 +1519,25 @@ components:
             attribute_id: { $ref: '#/components/schemas/ClassificationId' }
             type: { const: decimal }
             value: { $ref: '#/components/schemas/ClassificationDecimal' }
+            unit: { $ref: '#/components/schemas/PackUnitCode' }
+    ClassificationIntervalCriterion:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [attribute_id, type, min, max]
+          properties:
+            attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+            type: { const: integer_interval }
+            min: { type: integer, minimum: -2147483648, maximum: 2147483647 }
+            max: { type: integer, minimum: -2147483648, maximum: 2147483647 }
+        - type: object
+          additionalProperties: false
+          required: [attribute_id, type, min, max, unit]
+          properties:
+            attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+            type: { const: decimal_interval }
+            min: { $ref: '#/components/schemas/ClassificationDecimal' }
+            max: { $ref: '#/components/schemas/ClassificationDecimal' }
             unit: { $ref: '#/components/schemas/PackUnitCode' }
     ClassificationAttribute:
       type: object
