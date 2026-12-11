@@ -343,6 +343,9 @@ def exercise(request):
     assert request(screw_second, bearer=reader)[0] == 404
     assert request(screw_first, bearer=reader)[2] == without_mass
     assert request(screw_current, bearer=reader)[2] == without_mass
+    assert request(catalog_path(1, **conjunction), bearer=catalog_reader)[2] == {
+        "items": [article_match(legacy_screw, 1)],
+    }
     assert request(catalog_path(2), bearer=catalog_reader)[2] == {"items": []}
     put(screw_second, with_mass)
     preview(screw_second, with_mass, 409)
