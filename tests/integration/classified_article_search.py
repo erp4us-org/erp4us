@@ -224,8 +224,9 @@ def seed_legacy_catalog(mongo, marker, groups):
     # before them in Article ID order so the old cap would lose real hits.
     batches = []
     for source, count in groups:
+        id_prefix = f"00000000-0522-4000-8000-{marker[:7].lower()}{len(batches):01x}"
         batch = [{
-            **source, "id": f"00000000-0522-4000-8000-{marker.lower()}{len(batches):01x}{i:03x}",
+            **source, "id": f"{id_prefix}{i:04x}",
             "sku": f"FACET-{marker}-Z{len(batches)}-{i:04}",
         } for i in range(count)]
         # Build documents in Mongo in small batches without replaying business
@@ -238,8 +239,7 @@ def seed_legacy_catalog(mongo, marker, groups):
             for (let start = 0; start < {count}; start += 250) {{
                 const articles = [], assignments = [];
                 for (let i = start; i < Math.min(start + 250, {count}); i++) {{
-                    const id = "00000000-0522-4000-8000-{marker.lower()}{len(batches):01x}" +
-                        i.toString(16).padStart(3, "0");
+                    const id = "{id_prefix}" + i.toString(16).padStart(4, "0");
                     const sku = "FACET-{marker}-Z{len(batches)}-" + i.toString().padStart(4, "0");
                     articles.push({{...prototype, _id: id, sku}});
                     assignments.push({{...head, id}});
