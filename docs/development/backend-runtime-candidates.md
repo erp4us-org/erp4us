@@ -9,7 +9,7 @@ distribution approval and publication remain under
 
 ## What qualifies
 
-The [CI workflow](../../.github/workflows/ci.yml) builds each Linux amd64 image
+The [CI workflow](../../.github/workflows/ci.yml) produces each Linux amd64 image
 once, with BuildKit provenance and an SPDX SBOM. The matrix loads the selected
 manifest, verifies its revision and service configuration, and scans that
 runtime with the existing Trivy policy (no fixable HIGH or CRITICAL findings).
@@ -30,15 +30,50 @@ publication, OIDC signing or release permissions.
 | `compose-proof-<variant>-<sha>-<attempt>` | 2 days | Same-attempt Automation proof transfer |
 | `image-evidence-<role>-linux-<arch>[-<attempt>]` | 7 days | Standalone unsigned BuildKit evidence; attempt suffix for the Compose matrix |
 | `backend-runtime-input-<attempt>-<role>` | 2 days | Main-only staging; can exist even if later gates fail |
+| `backend-runtime-input-<attempt>-diagnostics-reused` | 2 days | Main-only staging for an already built Diagnostics archive |
 | `backend-runtime-linux-amd64-<sha>-<attempt>` | 7 days | Complete bundle after the gate |
 
 Use the final bundle only. A partial Actions rerun may inherit successful jobs
 from an earlier attempt, but cannot package their inputs. Use **Re-run all
 jobs** for an exact new attempt at the same commit, including after staging
 expiry. The launch and scan evidence apply at qualification time; they are
-not a promise about later advisories. This producer never substitutes a prior
-artifact or independently selected digest. BuildKit cache hits are permitted
-within the current build, and the resulting images are scanned again.
+not a promise about later advisories. BuildKit cache hits are permitted within
+fallback builds, and every selected image is scanned again.
+
+### Standard Diagnostics reuse (#499)
+
+The standard Linux amd64 Diagnostics row on canonical main can skip BuildKit
+when a recent successful main push or main dispatch already qualified matching
+build inputs. It looks at the five latest successful main CI runs. A source
+must be in the selected commit's history and have same-attempt successful
+Diagnostics, `compose`, `quality-gate` and `backend-runtime-candidate` jobs.
+The selector verifies the fresh-build staging ZIP by immutable Actions ID and
+SHA-256, its creation and expiry, the role receipt, and the loaded platform
+manifest. It uses the two-day original staging window; a reused staging
+artifact cannot renew it.
+
+The Dockerfiles use workspace-root `COPY . .`, including the Cargo Chef
+planner. The [input comparison](../../scripts/quality/runtime_inputs.py)
+conservatively hashes each root admitted by the audited `.dockerignore` plus
+the CI recipes. This covers the Dockerfiles and pinned Rust and Debian bases,
+the Rust toolchain, workspace/lockfile, pinned SDK revision, local transitive
+and patched crates, and CI's Buildx/BuildKit pins and build arguments.
+Documentation outside that context can match; even an isolated change to
+another service's source invalidates Diagnostics until the workspace inputs
+are narrowed and proven separately. Unknown context patterns fail closed.
+The standard row uses no proof flags or `SOURCE_DATE_EPOCH`. The revision
+label stays on the original image, and its newer selection is recorded
+separately. Mutable upstream package indexes are not used to infer that a new
+build would be bit-for-bit reproducible.
+
+Missing, expired, changed, unreadable or unverifiable evidence uses the normal
+build and scan. A hit still performs the native runtime checks and a fresh
+Trivy scan; a failed current scan blocks qualification. Compose loads the
+unchanged Diagnostics OCI archive in the current attempt, verifies its
+platform manifest and uses it in the existing lanes. Other roles, opt-in
+proof images, PRs, merge groups, scheduled CI and isolated benchmark dispatches
+keep their existing build path. A first main run after changing the build
+recipe seeds a new eligible input.
 
 ## Verify and consume an attempt
 
@@ -92,6 +127,14 @@ platform manifest. The scan is bound to the archived image identity and
 uncompressed layer IDs. The source revision and role are checked in the
 digest-addressed OCI config. The platform manifest digest is distinct from
 the containing OCI index, config and tar checksums.
+
+A bundle with producer reuse uses schema version 2. Only the reused entry
+adds `selection` (the current qualified run) and `reuse` (original staging
+artifact ID and digest, and the matching build-input digest). Its `source`,
+revision label, OCI archive and build attestations still identify the original
+build. The scan is from the current attempt. The promotion reader accepts
+both bundle versions and derives a reused image's development tag from its
+original build source.
 
 For isolated inspection, a Docker Engine with a containerd image store can
 load `<role>/image.oci.tar` with `docker image load --platform linux/amd64

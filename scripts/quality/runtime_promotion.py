@@ -96,9 +96,13 @@ def verify_metadata(kind, reviewed, inputs, now):
     )
 
 
-def verify_attempt(kind, reviewed, run, jobs, artifact, now):
+def verify_attempt(kind, reviewed, run, jobs, artifact, now, *, staged_role=None):
     validate_identity(reviewed)
     repository, workflow, job_names = PRODUCERS[kind]
+    if staged_role is not None:
+        if kind != "backend" or staged_role != backend.REUSE_ROLE:
+            raise ValueError("Unexpected staged role for producer reuse")
+        job_names += (f"compose-images ({staged_role})",)
     run_id, attempt, artifact_id = (reviewed[key] for key in ("run_id", "run_attempt", "artifact_id"))
     commit, event, digest = (reviewed[key] for key in ("commit", "event", "artifact_digest"))
     successful = {"status": "completed", "conclusion": "success"}
@@ -123,6 +127,8 @@ def verify_attempt(kind, reviewed, run, jobs, artifact, now):
 
     name = (f"ui-runtime-candidate-linux-amd64-{commit}" if kind == "ui"
             else f"{kind}-runtime-linux-amd64-{commit}-{attempt}")
+    if staged_role is not None:
+        name = f"backend-runtime-input-{attempt}-{staged_role}"
     require_fields(artifact, {"id": artifact_id, "name": name, "digest": digest}, "Artifact")
     require_fields(artifact["workflow_run"], {
         "id": run_id, "repository_id": repo_id, "head_repository_id": repo_id,
@@ -174,11 +180,14 @@ def backend_image(root, directory, image):
     hashes = {str(directory / name): digest for name, digest in image["sha256"].items()}
     receipt = str(directory / backend.RECEIPT)
     hashes[receipt] = backend.checksum(root / receipt)
-    return {
+    result = {
         "role": image["role"], "platform": image["platform"],
         "manifest_digest": image["manifest_digest"], "config_digest": image["config_digest"],
         "archive": str(directory / backend.ARCHIVE), "sha256": hashes,
     }
+    if "reuse" in image:
+        result.update(build_source=image["source"], selection=image["selection"], reuse=image["reuse"])
+    return result
 
 
 def verify_ui(root, source):

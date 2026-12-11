@@ -5,6 +5,11 @@ import re
 import subprocess
 
 
+# A root not tracked by Git (for example .git) cannot be proven by a tree hash.
+CONTEXT_ROOTS = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "compose.yaml",
+                 "third-party", "infrastructure", "crates", "services"}
+
+
 def git(*args):
     return subprocess.check_output(["git", *args])
 
@@ -35,7 +40,7 @@ def backend_build_inputs(commit):
         if not re.fullmatch(r"![A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?:/|/\*\*)?", line):
             return None
         components = line[1:].rstrip("/").split("/")
-        if "." in components or ".." in components:
+        if components[0] not in CONTEXT_ROOTS or "." in components or ".." in components:
             return None
         paths.add(components[0])
     tree = git("ls-tree", "-z", commit, "--", *sorted(paths))

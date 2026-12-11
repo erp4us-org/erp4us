@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,10 +21,15 @@ PUBLISH_SPEC = importlib.util.spec_from_file_location(
     "promote_backend_runtime", SCRIPT.with_name("promote-backend-runtime.py"),
 )
 publisher = importlib.util.module_from_spec(PUBLISH_SPEC)
+SELECT_SPEC = importlib.util.spec_from_file_location(
+    "select_runtime_reuse", SCRIPT.with_name("select-runtime-reuse.py"),
+)
+selector = importlib.util.module_from_spec(SELECT_SPEC)
 sys.path.insert(0, str(SCRIPT.parent))
 try:
     SPEC.loader.exec_module(promotion)
     PUBLISH_SPEC.loader.exec_module(publisher)
+    SELECT_SPEC.loader.exec_module(selector)
     import runtime_inputs
 finally:
     sys.path.pop(0)
@@ -53,6 +59,89 @@ class RuntimePromotionTest(unittest.TestCase):
 
     def time(self, seconds):
         return (self.now + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_selects_only_verified_fresh_canonical_diagnostics_staging(self):
+        role = backend.REUSE_ROLE
+        source_dir = self.root / "backend" / role
+        zip_path = self.root / "stage.zip"
+        with ZipFile(zip_path, "w") as archive:
+            for path in source_dir.iterdir():
+                archive.write(path, path.name)
+
+        run = backend.read_json(self.root / "backend-run.json")
+        artifact = backend.read_json(self.root / "backend-artifact.json")
+        artifact.update(name=f"backend-runtime-input-3-{role}", digest=self.digest(zip_path))
+        jobs = backend.read_json(self.root / "backend-jobs.json")
+        jobs.append(jobs[-1] | {"id": 8, "name": f"compose-images ({role})"})
+        staged_receipt = backend.read_json(source_dir / backend.RECEIPT)
+        source = staged_receipt["source"] | {"run_id": "43", "run_attempt": "1", "commit": "3" * 40}
+        run_path = "runs/42/attempts/3"
+        responses = {
+            "workflows/ci.yml/runs?branch=main&status=success&per_page=5": {"workflow_runs": [run]},
+            f"runs/42/artifacts?name={artifact['name']}": {"artifacts": [artifact]},
+            f"{run_path}/jobs?per_page=100": {"total_count": len(jobs), "jobs": jobs},
+            run_path: run,
+        }
+
+        def commands(args, **kwargs):
+            if args[0] == "gh":
+                with zip_path.open("rb") as stream:
+                    shutil.copyfileobj(stream, kwargs["stdout"])
+            else:
+                self.assertEqual(args[:4], ["docker", "image", "load", "--input"])
+
+        output = self.root / "selected"
+        with patch.object(selector, "gh", side_effect=responses.__getitem__) as api, \
+                patch.object(selector, "backend_build_inputs", return_value=self.digest(zip_path)), \
+                patch.object(selector, "matching_build_inputs", return_value=None) as matching, \
+                patch.object(selector.subprocess, "run", side_effect=commands) as command, \
+                patch.object(selector.subprocess, "check_output",
+                             side_effect=[source["commit"], source["commit"], source["commit"],
+                                          source["commit"], source["commit"],
+                                          staged_receipt["manifest_digest"]]):
+            self.assertFalse(selector.select(source, output))
+            self.assertEqual(api.call_count, 1)
+            matching.return_value = self.digest(zip_path)
+            responses[f"runs/42/artifacts?name={artifact['name']}"]["artifacts"] = []
+            self.assertFalse(selector.select(source, output))
+            responses[f"runs/42/artifacts?name={artifact['name']}"]["artifacts"] = [artifact]
+            artifact["expired"] = True
+            self.assertFalse(selector.select(source, output))
+            artifact["expired"] = False
+            jobs[1]["run_attempt"] = 2
+            with self.assertRaisesRegex(ValueError, "unexpected run_attempt"):
+                selector.select(source, output)
+            jobs[1]["run_attempt"] = 3
+            command.assert_not_called()
+            self.assertFalse(output.exists())
+            self.assertTrue(selector.select(source, output))
+        self.assertEqual((output / backend.ARCHIVE).read_bytes(), (source_dir / backend.ARCHIVE).read_bytes())
+
+    def test_promotion_keeps_the_build_tag_for_a_producer_reused_image(self):
+        role = backend.REUSE_ROLE
+        bundle = self.root / "backend"
+        image_dir = bundle / role
+        selection = backend.read_json(bundle / backend.INDEX)["source"]
+        build = selection | {"commit": "3" * 40, "run_id": "41", "run_attempt": "1"}
+        shutil.rmtree(image_dir)
+        self.make_image(bundle, role, build)
+        backend.record_reuse(image_dir, role, selection, {
+            "artifact_id": 98, "artifact_digest": "sha256:" + "4" * 64,
+            "build_inputs_digest": "sha256:" + "5" * 64,
+        })
+        json_file(bundle / backend.INDEX, backend.candidate(
+            bundle, {role: role for role in promotion.BACKEND_ROLES}, selection,
+        ))
+        self.pack("backend")
+
+        work = self.root / "work"
+        work.mkdir()
+        with patch.object(publisher, "now", return_value=self.now):
+            artifact, images = publisher.image_records("backend", self.review["backend"], self.root, work)
+        self.assertEqual(artifact["source"], selection)
+        self.assertEqual(images[role]["build_source"], build)
+        self.assertEqual(images[role]["selection"], selection)
+        self.assertEqual(images[role]["candidate_tag"], f"dev-{build['commit']}-run-41-1")
 
     def build_inputs(self, *, backend_commit="1" * 40, changed_role=None, run_id=42, artifact_id=99):
         for kind, (repo, workflow, names) in promotion.PRODUCERS.items():
@@ -444,6 +533,7 @@ class RuntimeBuildInputsTest(unittest.TestCase):
                 ".dockerignore": "**\n!Cargo.lock\n!Cargo.toml\n!services/\n!crates/\n!third-party/\n",
                 "crates/transitive/src/lib.rs": "// transitive dependency",
                 "Cargo.lock": "locked crates",
+                "services/sales/src/main.rs": "// isolated service source",
                 "services/sales/Dockerfile": "FROM pinned-base\n",
                 "third-party/patch/lib.rs": "// local patch",
                 ".github/workflows/ci.yml": "# builder pin",
@@ -453,7 +543,8 @@ class RuntimeBuildInputsTest(unittest.TestCase):
                              runtime_inputs.backend_build_inputs(original))
             self.assertIsNone(runtime_inputs.matching_build_inputs(docs_only, original))
             previous = docs_only
-            for path in ("crates/transitive/src/lib.rs", "Cargo.lock", "services/sales/Dockerfile",
+            for path in ("services/sales/src/main.rs", "crates/transitive/src/lib.rs",
+                         "Cargo.lock", "services/sales/Dockerfile",
                          "third-party/patch/lib.rs", ".github/workflows/ci.yml"):
                 selected = commit({path: "changed input"})
                 with self.subTest(path=path):
@@ -462,3 +553,5 @@ class RuntimeBuildInputsTest(unittest.TestCase):
             unknown = commit({".dockerignore": "**\n!*/extra/**\n"})
             later = commit({"docs/notes.md": "more notes"})
             self.assertIsNone(runtime_inputs.matching_build_inputs(unknown, later))
+            git_context = commit({".dockerignore": "**\n!.git/**\n"})
+            self.assertIsNone(runtime_inputs.backend_build_inputs(git_context))

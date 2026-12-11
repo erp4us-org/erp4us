@@ -26,10 +26,14 @@ inputs:
   evidence-suffix:
     description: Optional suffix to isolate evidence consumed within a single run attempt
     default: ''
+  reuse-input:
+    description: Optional already-verified and loaded Diagnostics OCI input
+    default: ''
 runs:
   using: composite
   steps:
     - name: Build OCI image with SPDX SBOM and provenance
+      if: inputs.reuse-input == ''
       uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
       with:
         context: .
@@ -49,27 +53,47 @@ runs:
         SERVICE: ${{ inputs.service }}
         ARCH: ${{ inputs.arch }}
         CANDIDATE_INPUT: ${{ inputs.candidate-input }}
+        REUSE_INPUT: ${{ inputs.reuse-input }}
+        SOURCE_DATE_EPOCH_INPUT: ${{ inputs.source-date-epoch }}
       run: |
         archive="$RUNNER_TEMP/$SERVICE.tar"
         image="erp4us-ci-$SERVICE:latest"
         evidence="$RUNNER_TEMP/$SERVICE-evidence"
-        python3 scripts/quality/image_evidence.py "$archive" "$ARCH" "$evidence"
-        # Buildx exports one runtime platform. Docker 28's strict platform import
-        # can fail on its attestation manifest, already verified in the OCI archive.
-        docker image load --input "$archive"
+        revision="$GITHUB_SHA"
+        if [[ -n "$REUSE_INPUT" ]]; then
+          test "$SERVICE/$ARCH" = diagnostics/amd64
+          test -n "$CANDIDATE_INPUT"
+          test -z "$SOURCE_DATE_EPOCH_INPUT"
+          cp -r -- "$REUSE_INPUT" "$CANDIDATE_INPUT"
+          mkdir -- "$evidence"
+          cp -- "$REUSE_INPUT"/{image-digest.txt,source-commit.txt,*.intoto.json} "$evidence"
+          revision=$(cat "$evidence/source-commit.txt")
+        else
+          python3 scripts/quality/image_evidence.py "$archive" "$ARCH" "$evidence"
+          # Docker 28's strict platform import can fail on the attestation manifest.
+          docker image load --input "$archive"
+          printf '%s\n' "$revision" > "$evidence/source-commit.txt"
+        fi
         test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
-        test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+        test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$revision"
         test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 10001:10001
         test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$image")" = "[\"/usr/local/bin/$SERVICE\"]"
         docker run --rm --pull never --network none --read-only --cap-drop ALL \
           --entrypoint /usr/bin/test "$image" -x "/usr/local/bin/$SERVICE"
-        printf '%s\n' "$GITHUB_SHA" > "$evidence/source-commit.txt"
         if [[ -n "$CANDIDATE_INPUT" ]]; then
           test "$(docker image inspect --platform "linux/$ARCH" --format '{{.Id}}' "$image")" = "$(cat "$evidence/image-digest.txt")"
-          cp -r -- "$evidence" "$CANDIDATE_INPUT"
-          mv -- "$archive" "$CANDIDATE_INPUT/image.oci.tar"
+          if [[ -z "$REUSE_INPUT" ]]; then
+            cp -r -- "$evidence" "$CANDIDATE_INPUT"
+            mv -- "$archive" "$CANDIDATE_INPUT/image.oci.tar"
+          fi
           sh scripts/quality/scan-runtime-image.sh "$RUNNER_TEMP/tools/trivy" "$image" "$CANDIDATE_INPUT/trivy.json"
-          python3 scripts/quality/runtime-candidate.py record "$CANDIDATE_INPUT" "$SERVICE"
+          if [[ -n "$REUSE_INPUT" ]]; then
+            python3 scripts/quality/runtime-candidate.py record-reuse \
+              "$CANDIDATE_INPUT" "$SERVICE" "$RUNNER_TEMP/diagnostics-reuse.json"
+            printf 'Skipped Diagnostics BuildKit build; rescanned manifest %s\n' "$(cat "$evidence/image-digest.txt")"
+          else
+            python3 scripts/quality/runtime-candidate.py record "$CANDIDATE_INPUT" "$SERVICE"
+          fi
         else
           sh scripts/quality/scan-runtime-image.sh "$RUNNER_TEMP/tools/trivy" "$image"
           rm "$archive"
