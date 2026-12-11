@@ -456,7 +456,65 @@ def exercise(request):
         {**mass_filter, "value": precise}, {**mass_filter, "attribute_id": packaging_mass, "value": neighbor},
     )), {"items": [precision_matches[precise]]}, bearer=catalog_reader)
 
+    def mass_interval(minimum, maximum, **fields):
+        return {"attribute_id": mass, "type": "decimal_interval", "min": minimum, "max": maximum,
+                "unit": "G", **fields}
+
+    ten_grams = {}
+    for mass_value in ("10", "10.000001"):
+        article_path, article = register_article("Screw near the upper nominal mass limit")
+        put(f"{article_path}/classification/revisions/1", {**with_mass, "values": [
+            value(material, "enum", "Stainless steel"),
+            value(mass, "decimal", mass_value, unit="G"),
+        ]})
+        ten_grams[mass_value] = article_match(article, 1)
+    window = mass_interval("8.5", "10")
+    window_path = catalog_path(2, **exact_query(window))
+    window_matches = sorted([*pinned_matches, ten_grams["10"]], key=lambda row: row["id"])
+    retain(window_path, {"items": window_matches}, bearer=catalog_reader)
+    retain(catalog_path(2, **exact_query(window, stainless, m8, limit=1)),
+           {"items": pinned_matches[:1], "next_after": pinned_matches[0]["id"]}, bearer=catalog_reader)
+    retain(catalog_path(2, **exact_query(m8, window, stainless, limit=1, after=pinned_matches[0]["id"])),
+           {"items": pinned_matches[1:]}, bearer=catalog_reader)
+    retain(catalog_path(2, **exact_query(window, stainless, m8, limit=1, after=pinned_matches[1]["id"])),
+           {"items": []}, bearer=catalog_reader)
+    retain(catalog_path(2, **exact_query(mass_interval(precise, precise))),
+           {"items": [precision_matches[precise]]}, bearer=catalog_reader)
+    retain(catalog_path(2, **exact_query(
+        mass_interval(precise, neighbor), mass_interval(neighbor, neighbor, attribute_id=packaging_mass),
+    )), {"items": [precision_matches[precise]]}, bearer=catalog_reader)
+    retain(catalog_path(1, **exact_query(mass_interval("0", "0"))),
+           {"items": [article_match(other_screw, 1)]}, bearer=catalog_reader)
+    for criterion, expected in (
+        (mass_interval("10", "9.999999"), 422),
+        (mass_interval("0", "10.0"), 422),
+        (mass_interval("0.0000001", "10"), 422),
+        (mass_interval("0", "1000000000000000000"), 422),
+        (mass_interval("8.5", "10", unit="KG"), 422),
+        (mass_interval("8.5", "10", unit="g"), 422),
+        (mass_interval("8.5", "10", attribute_id=material), 422),
+        (mass_interval("8.5", "10", attribute_id=poles), 422),
+        (mass_interval(8.5, "10"), 400),
+        (mass_interval("8.5", None), 400),
+        (mass_interval("8.5", "10", value="8.5"), 400),
+        ({key: val for key, val in window.items() if key != "unit"}, 400),
+        ({key: val for key, val in window.items() if key != "min"}, 400),
+    ):
+        assert request(catalog_path(2, **exact_query(criterion)), bearer=catalog_reader)[0] == expected, criterion
     integer_filter = {"attribute_id": poles, "type": "integer", "value": 0}
+    for query in (
+        exact_query(window, mass_filter),
+        exact_query(window, stainless, m8, {**window, "attribute_id": packaging_mass}, integer_filter),
+        {**exact_query(window), **m8},
+        {"criteria": "[" + json.dumps(window).replace('"max": "10"', '"max": "10", "max": "10"') + "]"},
+    ):
+        assert request(catalog_path(2, **query), bearer=catalog_reader)[0] == 400
+    assert request(window_path, bearer=None)[0] == 401
+    for ungranted in (legacy_reader, reader, steward, assigner):
+        assert request(window_path, bearer=ungranted)[0] == 403
+    for scope in ((TENANT, EXTERNAL_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+        assert request(window_path, bearer=catalog_reader, scope=scope)[0] == 403
+
     for criterion, expected in (
         ({**mass_filter, "unit": "KG"}, 422),
         ({**mass_filter, "unit": "g"}, 422),
@@ -519,6 +577,16 @@ def exercise(request):
     for absent in (2, 4, -(2**31), 2**31 - 1):
         retain(f"{motor_catalog}?{urlencode(exact_query({**integer_filter, 'value': absent}))}",
                {"items": []}, bearer=catalog_reader)
+    pole_interval = {"attribute_id": poles, "type": "integer_interval", "min": -(2**31), "max": 0}
+    retain(f"{motor_catalog}?{urlencode(exact_query(pole_interval))}", {"items": [motor_row]}, bearer=catalog_reader)
+    retain(f"{motor_catalog}?{urlencode(exact_query({**pole_interval, 'min': 1, 'max': 4}))}",
+           {"items": []}, bearer=catalog_reader)  # Previous assignments cannot match.
+    for changes, expected in (
+        ({"min": 1}, 422), ({"max": 2**31}, 400), ({"max": "0"}, 400), ({"min": -1.0}, 400),
+        ({"unit": "G"}, 400),
+    ):
+        path = f"{motor_catalog}?{urlencode(exact_query({**pole_interval, **changes}))}"
+        assert request(path, bearer=catalog_reader)[0] == expected, changes
 
     foreign_writer = token(subject="synthetic-registration")
     for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
@@ -527,6 +595,7 @@ def exercise(request):
         assert request(catalog, bearer=catalog_reader, scope=scope)[0] == 404
         assert request(multi, bearer=catalog_reader, scope=scope)[0] == 404
         assert request(zero_mass, bearer=catalog_reader, scope=scope)[0] == 404
+        assert request(window_path, bearer=catalog_reader, scope=scope)[0] == 404
         for path in (ATTRIBUTES, CLASSES):
             assert request(path, bearer=reader, scope=scope)[2] == {"items": []}
         missing_article = f"/v1/articles/{uuid4()}/classification/revisions/1"
@@ -596,7 +665,11 @@ def exercise(request):
         assert request(foreign_mass, bearer=catalog_reader, scope=scope)[2] == {
             "items": [article_match(foreign_row, 2)],
         }
+        assert request(window_path, bearer=catalog_reader, scope=scope)[2] == {
+            "items": [article_match(foreign_row, 2)],
+        }
         retain(foreign_mass, {"items": pinned_matches}, bearer=catalog_reader)
+    retain(window_path, {"items": window_matches}, bearer=catalog_reader)
     assert request(screw_current, bearer=legacy_reader)[0] == 403
     assert request(screw, bearer=legacy_reader)[2] == legacy_screw
 
@@ -877,8 +950,13 @@ def exercise(request):
         retain(path, saved, location=path)
         put(path, saved, 409)
     retain(exact_moisture("19.125002"), {"items": []}, bearer=catalog_reader)
-    interval = {"attribute_id": moisture, "type": "decimal", "range": {"min": "10", "max": "12"}, "unit": "PCT"}
-    assert request(f"{board_catalog}?{urlencode(exact_query(interval))}", bearer=catalog_reader)[0] == 400
+    legacy_interval = {"attribute_id": moisture, "type": "decimal", "range": {"min": "10", "max": "12"}, "unit": "PCT"}
+    assert request(f"{board_catalog}?{urlencode(exact_query(legacy_interval))}", bearer=catalog_reader)[0] == 400
+    moisture_interval = mass_interval("19.125001", "20", attribute_id=moisture, unit="PCT")
+    moisture_window = f"{board_catalog}?{urlencode(exact_query(moisture_interval))}"
+    assert request(moisture_window, bearer=catalog_reader)[2] == {
+        "items": [article_match(board_article, 3)],
+    }
 
     revised_definition = {"name": "Board moisture (revised)", "constraint": {
         "type": "decimal", "unit": "PCT", "range": {"min": "10", "max": "19.125"},
@@ -889,6 +967,7 @@ def exercise(request):
     new_board = {**unknown_moisture, "class_revision": 2}
     put(board_rev4, {**new_board, "values": [value(revised_moisture, "decimal", "19.125001", unit="PCT")]}, 422)
     put(board_rev4, new_board)
+    retain(moisture_window, {"items": []}, bearer=catalog_reader)
     retain(board_current, new_board, location=board_rev4)
     retain(class_path(board_class, 1), board_v1)
     retain(moisture_path, moisture_definition, opt_in=NUMERIC_RANGE)

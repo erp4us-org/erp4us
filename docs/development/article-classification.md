@@ -154,7 +154,7 @@ localized writes; existing canonical operations can still read the stored
 bodies. Any class revision published by that owner has canonical fallback when
 the new owner returns.
 
-## Find catalog Articles by exact classification
+## Find catalog Articles by exact classification or numeric interval
 
 With both `master-data.classification.read` and `master-data.article.read`,
 call `GET /v1/classification/classes/{id}/revisions/{revision}/articles`.
@@ -165,7 +165,7 @@ parameters and `criteria` are omitted, the query lists by class revision alone.
 
 To find stainless M8 screws, pass a single `criteria` query parameter whose
 value is the URL-encoded JSON array below (use the actual definition UUIDs).
-The [OpenAPI operation `listArticlesByClassification`](../../contracts/openapi/master-data-v1.yaml#L142)
+The [OpenAPI operation `listArticlesByClassification`](../../contracts/openapi/master-data-v1.yaml)
 describes the query and response.
 
 ```json
@@ -184,15 +184,28 @@ range. Decimals use the same canonical strings as saved assignments: up to
 or trailing fractional zeroes. The unit code must exactly equal the definition's
 unit. Use the existing single-filter parameters for one text or enum filter.
 
+For a buyer looking for motors with one to four pole pairs, use
+`[{"attribute_id":"<pole pairs UUID>","type":"integer_interval","min":1,"max":4}]`.
+For fasteners with a nominal mass from 8.5 to 10 grams, use
+`[{"attribute_id":"<mass UUID>","type":"decimal_interval","min":"8.5","max":"10","unit":"G"}]`.
+Each interval includes both endpoints; a point interval (`min == max`) is
+valid. The explicit criterion type opts in, with no change to the response
+shape. Both endpoints must use the exact equality filter's numeric format
+and, for decimals, one exact registered unit code. Conversion is unsupported,
+including between registered units of the same kind. A query in another unit
+returns 422 rather than an empty answer. For a service Article without a
+recorded numeric slot, class-only listing still works and intervals cannot
+match that missing value.
+
 To combine filters, use two to four distinct definition IDs from the class
-revision in the path. Numeric, text and enum filters can be combined in any
-order. Each criterion must match its named slot in the same current assignment.
+revision in the path. Intervals can be combined with exact criteria or other
+intervals in any order. Each criterion must match its named slot in the same current assignment.
 An unknown optional value can appear in the unfiltered list but never matches
-equality, even if another slot holds the requested value. An explicit integer
-`0` or decimal `"0"` in the definition's unit can match. There is no trimming,
-case folding, rounding, unit conversion, range or similarity inference.
+any criterion, even if another slot holds a matching value. An explicit
+integer `0` or decimal `"0"` in the definition's unit can match. There is no
+trimming, case folding, rounding or similarity inference.
 A missing class revision in scope returns 404. A well-formed criterion with
-an incompatible slot, type, value or unit returns 422. Partial or malformed
+reversed endpoints or an incompatible slot, type, value or unit returns 422. Partial or malformed
 filters (including invalid JSON value types or out-of-range integers),
 duplicate definition IDs, mixing `criteria` with the single-filter parameters,
 and a decoded `criteria` value exceeding 8192 bytes return 400.
@@ -217,6 +230,27 @@ The unit is checked by the definition and by a residual predicate within the
 same indexed slot; it does not need an additional index key. Numeric filtering
 requires no data migration or reindex; rolling back numeric filtering leaves
 numeric assignments readable.
+
+Queries containing an interval use the existing tenant/organization/class
+revision/Article ID index in cursor order. MongoDB applies integer bounds to
+the BSON integer in the named slot. For decimals, it converts the named slot's
+canonical string to Decimal128 at query time (at most 24 significant digits;
+Decimal128 supports 34), then compares numerically in that same slot. Missing
+or unconvertible values cannot match. This preserves existing rows, nominal
+types, equality indexes and equality-only plans. A previous owner rejects
+the new criteria without requiring a data rollback or reindex.
+
+The interval bounds do not narrow the index scan: MongoDB walks the selected
+scope and class revision after the cursor until it finds one extra match or
+exhausts the slice. Sparse matches can therefore scan the entire remaining
+class revision without a blocking sort or an application-side scan. The
+10,000-Article NovaMotion rehearsal spans six companies; it is a dataset size,
+not a per-class limit or interval benchmark. The existing per-assignment cap
+of 16 slots, per-query cap of four criteria, and two-second database and
+five-second operation deadlines bound work; a timeout returns 503 rather
+than a partial page. A larger same-class workload should be measured before
+considering a numeric projection or new index.
+
 The owner reads Article summaries by scoped ID for the returned page.
 The results carry no price or stock facts.
 
@@ -318,11 +352,9 @@ publish a class revision referencing it; historical assignments still resolve
 through their original class revision. Duplicate writes retain the existing
 409 and readback behavior.
 
-Definition bounds validate a single recorded nominal fact. The catalog still
-supports exact equality criteria only: an otherwise compatible exact value
-outside the definition bounds matches no assignments. Interval predicates
-such as finding boards with moisture between 10% and 12%, or recording an
-interval as the nominal value, are outside this slice.
+Definition bounds validate a single recorded nominal fact. Catalog exact
+values and interval endpoints may extend outside those bounds; only recorded
+values can match. Recording an interval as the nominal value is unsupported.
 
 No migration or index change is required. Once bounded definitions are in
 use, retain a range-aware owner: an earlier owner cannot decode these
