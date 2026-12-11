@@ -441,7 +441,7 @@ writes. The assign grant does not authorize publishing definitions or classes.
 This additive endpoint needs no migration; rolling back removes the endpoint
 and leaves saved assignments intact.
 
-Broader facets, range filters and Article detail integration belong to #437.
+Broader facets, unit conversion and Article detail integration belong to #437.
 External taxonomy mapping and measured facts are separate. Before allowing
 reclassification or revisions of an attribute under the same ID: what
 compatibility and migration rules should preserve the meaning of existing
