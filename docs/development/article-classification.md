@@ -85,6 +85,75 @@ maintaining the corresponding current rows. If rolling back, stop the newer
 service before resuming the old writers; startup reconciliation catches up on
 the next upgrade.
 
+## Find definitions and classes by localized terms
+
+The steward can include `localizations` when creating an attribute definition
+or publishing a class revision. This optional object accepts `de` and `en`.
+Each entry requires a `label` and accepts up to four `synonyms` (default `[]`).
+Labels and synonyms use the same text limits as canonical names: 1–120 Unicode
+characters, nonblank, no ASCII controls. Within a locale, synonyms must be
+distinct and must differ from its label. Across records, duplicate terms are
+allowed. For example:
+
+| Record (canonical name) | `de` label; synonym | `en` label; synonym |
+|---|---|---|
+| Class `Screw` | `Schraube`; `Gewindeschraube` | `Machine screw`; `Threaded fastener` |
+| Attribute `Thread` | `Gewinde`; `Gewindebezeichnung` | `Thread designation`; `Thread size` |
+| Class `Motor` | `Elektromotor`; `Antriebsmotor` | `Electric motor`; `Drive motor` |
+| Attribute `Pole pairs` | `Polpaarzahl`; `Polpaare` | `Pole-pair count`; `Magnetic pole pairs` |
+
+For example, the `Thread` definition can be created with:
+
+```json
+{
+  "name": "Thread",
+  "constraint": { "type": "text" },
+  "localizations": {
+    "de": { "label": "Gewinde", "synonyms": ["Gewindebezeichnung"] },
+    "en": { "label": "Thread designation", "synonyms": ["Thread size"] }
+  }
+}
+```
+
+With the existing classification read grant, call
+`GET /v1/classification/classes/resolve?locale=de&term=Gewindeschraube`
+or `/v1/classification/attributes/resolve?locale=en&term=Thread+size`.
+Resolution matches the requested locale's label or synonyms, or the canonical
+name, using exact case-sensitive comparison without trimming or Unicode
+normalization. A record matching multiple ways counts once; a canonical match
+does not outrank a localized match on a different record. Class resolution
+searches only the current published revisions. The response has `outcome`
+(`none`, `unique`, or `ambiguous`) and `matches` containing zero, one, or the
+first two candidates by canonical UUID text, respectively. Each candidate has
+`id`, `revision` (`1` for attributes), and `label`. Two matches establish ambiguity;
+the array is not an exhaustive listing when more records match.
+
+To display a record in context, append `/localized?locale=de` to its exact
+attribute or class revision URL. That read returns `locale`, `label`, `synonyms`
+and the unchanged canonical `resource` body. Without an entry for the requested
+locale, discovery and exact reads display the canonical name; exact reads also
+return an empty synonym array. Locale selection does not fall back to another
+locale. Boolean attribute resolution and exact reads respect the existing
+`X-Erp4us-Classification-Types: boolean` opt-in.
+
+The strict Workspace v1 decoders reject unknown properties. Existing list,
+exact read and write response bodies therefore keep their original shapes, and
+`?name=` still only searches canonical names. Recover a localized write after a
+409 or uncertain result by reopening the exact `/localized` resource for each
+locale written. Localizations are part of the immutable definition or class
+revision. On a new class revision, submit the complete locale set for that
+revision; omission does not inherit old labels or synonyms. A localized
+attribute definition follows the existing rule that a change requires a new
+UUID. Existing records need no backfill or default vocabulary.
+
+Master Data stores localization metadata alongside the canonical body; the
+current class row and its terms are published atomically with the revision.
+Restore rebuilds the current class rows from history, including their localized
+terms. A rollback to a pre-localization owner hides the new reads and rejects
+localized writes; existing canonical operations can still read the stored
+bodies. Any class revision published by that owner has canonical fallback when
+the new owner returns.
+
 ## Find catalog Articles by exact classification
 
 With both `master-data.classification.read` and `master-data.article.read`,
