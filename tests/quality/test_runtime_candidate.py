@@ -179,3 +179,47 @@ class RuntimeCandidateTest(unittest.TestCase):
             self.invoke("record", self.input_for(role), role)
         self.invoke("package", self.inputs, self.bundle, error="Archive or evidence checksum mismatch")
         self.assertFalse(self.bundle.exists())
+
+    def test_reused_diagnostics_keeps_original_archive_and_records_current_attempt(self):
+        self.record_all()
+        directory = self.inputs / "backend-runtime-input-3-diagnostics"
+        receipt_path = directory / "receipt.json"
+        previous = "3" * 40
+        shutil.rmtree(directory)
+        directory = self.input_for("diagnostics", revision=previous)
+        (directory / "source-commit.txt").write_text(previous + "\n")
+        self.invoke("record", directory, "diagnostics", GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1",
+                    GITHUB_SHA=previous)
+        original = json.loads(receipt_path.read_text())
+        scan = directory / "trivy.json"
+        report = scan.read_text()
+        metadata = self.root / "reuse.json"
+        metadata.write_text(json.dumps({
+            "artifact_id": 25, "artifact_digest": "sha256:" + "4" * 64,
+            "build_inputs_digest": "sha256:" + "5" * 64,
+        }))
+
+        rejected_scan = json.loads(report)
+        rejected_scan["Results"][0]["Vulnerabilities"] = [{"Severity": "HIGH", "FixedVersion": "1.2.3"}]
+        scan.write_text(json.dumps(rejected_scan))
+        self.invoke("record-reuse", directory, "diagnostics", metadata, error="Scan failed")
+        scan.write_text(report + "\n")
+        self.invoke("record-reuse", directory, "diagnostics", metadata,
+                    GITHUB_EVENT_NAME="pull_request", error="main push or main dispatch")
+        self.invoke("record-reuse", directory, "diagnostics", metadata)
+        self.invoke("verify-compose", directory, "diagnostics")
+        self.invoke("verify-compose", directory, "diagnostics", GITHUB_RUN_ATTEMPT="4",
+                    error="Selection run attempt mismatch")
+        self.invoke("package", self.inputs, self.bundle, error="Staged artifact name")
+        directory.rename(directory.with_name(directory.name + "-reused"))
+        self.invoke("package", self.inputs, self.bundle)
+        self.invoke("verify", self.bundle)
+        index = json.loads((self.bundle / "candidate.json").read_text())
+        reused = next(image for image in index["images"] if image["role"] == "diagnostics")
+        self.assertEqual(index["schema_version"], 2)
+        self.assertEqual(reused["selection"], index["source"])
+        self.assertEqual(reused["source"], original["source"])
+        for field in ("manifest_digest", "config_digest"):
+            self.assertEqual(reused[field], original[field])
+        self.assertEqual(reused["sha256"]["image.oci.tar"], original["sha256"]["image.oci.tar"])
+        self.assertNotEqual(reused["sha256"]["trivy.json"], original["sha256"]["trivy.json"])

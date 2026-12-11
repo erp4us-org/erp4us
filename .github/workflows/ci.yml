@@ -193,29 +193,47 @@ jobs:
     name: compose-images (${{ matrix.image }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
       IMAGE: ${{ matrix.image }}
       TRANSFER: ${{ matrix.proof-args && 'compose-proof' || 'compose-image' }}-${{ matrix.image }}-${{ github.sha }}-${{ github.run_attempt }}
+      SELECT_DIAGNOSTICS: ${{ matrix.image == 'diagnostics' && !matrix.proof-args && github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (inputs.cache_namespace || 'v1') == 'v1' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.infra.outputs.compose-matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ env.SELECT_DIAGNOSTICS == 'true' && '0' || '1' }}
       - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
         with:
           version: v28.5.2
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
           set-host: true
+      - name: Select a qualified Diagnostics archive
+        id: reuse
+        if: env.SELECT_DIAGNOSTICS == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if timeout 90s python3 scripts/quality/select-runtime-reuse.py "$RUNNER_TEMP/diagnostics-reuse"; then
+            echo "path=$RUNNER_TEMP/diagnostics-reuse" >> "$GITHUB_OUTPUT"
+          else
+            echo "Diagnostics OCI reuse miss; building and testing normally"
+          fi
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        if: steps.reuse.outputs.path == ''
         with:
           version: v0.31.1
           cache-binary: false
           driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
       - if: '!matrix.proof-args'
         run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
-      - name: Build and verify the exact native runtime once
+      - name: Build or reuse and verify the exact native runtime
         if: '!matrix.proof-args'
         uses: ./.github/actions/runtime-image
         with:
@@ -223,6 +241,7 @@ jobs:
           arch: amd64
           evidence-suffix: -${{ github.run_attempt }}
           candidate-input: ${{ runner.temp }}/backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}
+          reuse-input: ${{ steps.reuse.outputs.path }}
           cache-from: type=gha,scope=${{ matrix.service }}-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope={0}-{1}', matrix.service, env.CACHE_NAMESPACE) || '' }}
       - name: Build the isolated Automation proof image once
@@ -240,7 +259,14 @@ jobs:
             ${{ matrix.service == 'inventory' && format('type=gha,scope=inventory-receiving-proof-{0}', env.CACHE_NAMESPACE) || '' }}
             type=gha,scope=${{ matrix.service }}-${{ env.CACHE_NAMESPACE }}
       - name: Save exact image for same-run Compose jobs
-        run: bash scripts/quality/compose-image-artifact.sh save "$RUNNER_TEMP/$TRANSFER" "$IMAGE"
+        env:
+          STANDARD_DIAGNOSTICS: ${{ matrix.image == 'diagnostics' && !matrix.proof-args }}
+        run: |
+          if [[ "$STANDARD_DIAGNOSTICS" == true ]]; then
+            cp -al -- "$RUNNER_TEMP/backend-runtime-input-$GITHUB_RUN_ATTEMPT-$IMAGE" "$RUNNER_TEMP/$TRANSFER"
+          else
+            bash scripts/quality/compose-image-artifact.sh save "$RUNNER_TEMP/$TRANSFER" "$IMAGE"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.TRANSFER }}
@@ -252,7 +278,7 @@ jobs:
         if: ${{ !matrix.proof-args && github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}
+          name: backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}${{ steps.reuse.outputs.path && '-reused' || '' }}
           path: ${{ runner.temp }}/backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}
           compression-level: 0
           if-no-files-found: error

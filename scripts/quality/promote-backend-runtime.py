@@ -166,11 +166,12 @@ def image_records(key, identity, inputs, work):
     else:
         require_main(source)
         images = [promotion.backend_image(root, Path("."), verify_role(root, REGISTRY, source))]
-    tag = f"dev-{source['commit']}-run-{source['run_id']}-{source['run_attempt']}"
     records = {}
     for image in images:
         role = image["role"]
         destination = DESTINATIONS[role]
+        build = image.get("build_source", source)
+        tag = f"dev-{build['commit']}-run-{build['run_id']}-{build['run_attempt']}"
         records[role] = image | {
             "artifact": key, "optional": role == REGISTRY, "destination_repository": destination,
             "expected_reference": f"{destination}@{image['manifest_digest']}", "candidate_tag": tag,

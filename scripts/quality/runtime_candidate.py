@@ -24,6 +24,7 @@ ARCHIVE = "image.oci.tar"
 SCAN = "trivy.json"
 RECEIPT = "receipt.json"
 INDEX = "candidate.json"
+REUSE_ROLE = "diagnostics"
 EVIDENCE_FILES = (ARCHIVE, SCAN, "source-commit.txt", "image-digest.txt",
                   "sbom.spdx.intoto.json", "provenance.intoto.json")
 
@@ -42,6 +43,22 @@ def require_main(source):
     if (source["repository"] != "erp4us-org/erp4us" or source["ref"] != "refs/heads/main"
             or source["event"] not in ("push", "workflow_dispatch")):
         raise ValueError("Expected an erp4us-org/erp4us main push or main dispatch")
+
+
+def check_reuse(role, build_source, selection, reuse):
+    require_main(build_source)
+    require_main(selection)
+    if (role != REUSE_ROLE or set(build_source) != set(SOURCE_FIELDS)
+            or not re.fullmatch(r"[a-f0-9]{40}", build_source["commit"])
+            or any(not re.fullmatch(r"[1-9][0-9]*", build_source[key])
+                   for key in ("run_id", "run_attempt"))
+            or build_source["run_id"] == selection["run_id"]):
+        raise ValueError("Unexpected original build source for reuse")
+    if (set(reuse) != {"artifact_id", "artifact_digest", "build_inputs_digest"}
+            or type(reuse["artifact_id"]) is not int or reuse["artifact_id"] < 1
+            or any(not re.fullmatch(r"sha256:[a-f0-9]{64}", reuse[key])
+                   for key in ("artifact_digest", "build_inputs_digest"))):
+        raise ValueError("Invalid producer reuse evidence")
 
 
 def read_json(path):
@@ -116,12 +133,20 @@ def receipt(directory, role, source, prior=None):
     }
 
 
-def verify_role(directory, role, source):
+def verify_role(directory, role, source, *, allow_reuse=False):
     try:
         prior = read_json(directory / RECEIPT)
-        if prior["source"] != source or prior["role"] != role:
+        reuse = prior.get("reuse")
+        if allow_reuse and reuse is not None:
+            if prior["selection"] != source:
+                raise ValueError("Selection run attempt mismatch")
+            check_reuse(role, prior["source"], source, reuse)
+            actual = receipt(directory, role, prior["source"], prior)
+            actual.update(selection=source, reuse=reuse)
+        elif prior["source"] == source and reuse is None:
+            actual = receipt(directory, role, source, prior)
+        else:
             raise ValueError("Source run attempt or role mismatch")
-        actual = receipt(directory, role, source, prior)
         if prior != actual:
             raise ValueError("Receipt does not match the archive and evidence")
         if {path.name for path in directory.iterdir()} != actual["sha256"].keys() | {RECEIPT}:
@@ -132,8 +157,10 @@ def verify_role(directory, role, source):
 
 
 def candidate(root, directories, source):
-    images = [verify_role(root / name, role, source) for role, name in directories.items()]
-    return {"schema_version": 1, "source": source, "images": images}
+    images = [verify_role(root / name, role, source, allow_reuse=True)
+              for role, name in directories.items()]
+    return {"schema_version": 2 if any("reuse" in image for image in images) else 1,
+            "source": source, "images": images}
 
 
 def require_names(root, expected):
@@ -144,8 +171,13 @@ def require_names(root, expected):
 def package(inputs, output, roles, source):
     require_main(source)
     directories = {role: f"backend-runtime-input-{source['run_attempt']}-{role}" for role in roles}
+    reused = f"{directories[REUSE_ROLE]}-reused"
+    if (inputs / reused).is_dir():
+        directories[REUSE_ROLE] = reused
     require_names(inputs, set(directories.values()))
     index = candidate(inputs, directories, source)
+    if (index["schema_version"] == 2) != (directories[REUSE_ROLE] == reused):
+        raise ValueError("Staged artifact name does not match the producer selection")
     output.mkdir()
     for role, name in directories.items():
         (inputs / name).rename(output / role)
@@ -161,6 +193,17 @@ def verify(bundle, roles, source):
     return verified
 
 
+def record_reuse(directory, role, source, metadata):
+    prior = read_json(directory / RECEIPT)
+    check_reuse(role, prior["source"], source, metadata)
+    current = receipt(directory, role, prior["source"])
+    original_hashes = current["sha256"] | {SCAN: prior["sha256"][SCAN]}
+    if prior != current | {"sha256": original_hashes}:
+        raise ValueError("Reused archive or build evidence changed during selection")
+    (directory / RECEIPT).unlink()
+    write_json(directory / RECEIPT, current | {"selection": source, "reuse": metadata})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -170,6 +213,10 @@ def main():
     roles = sorted(entry["service"] for entry in entries if not entry.get("optional"))
     optional_roles = sorted(entry["service"] for entry in entries if entry.get("optional"))
     record.add_argument("role", choices=sorted(roles + optional_roles))
+    reused = commands.add_parser("record-reuse")
+    reused.add_argument("directory", type=Path)
+    reused.add_argument("role", choices=(REUSE_ROLE,))
+    reused.add_argument("metadata", type=Path)
     pack = commands.add_parser("package")
     pack.add_argument("inputs", type=Path)
     pack.add_argument("output", type=Path)
@@ -178,16 +225,23 @@ def main():
     check_role = commands.add_parser("verify-optional")
     check_role.add_argument("directory", type=Path)
     check_role.add_argument("role", choices=optional_roles)
+    compose_role = commands.add_parser("verify-compose")
+    compose_role.add_argument("directory", type=Path)
+    compose_role.add_argument("role", choices=roles)
     args = parser.parse_args()
     try:
         source = source_context()
         if args.command == "record":
             write_json(args.directory / RECEIPT, receipt(args.directory, args.role, source))
+        elif args.command == "record-reuse":
+            record_reuse(args.directory, args.role, source, read_json(args.metadata))
         elif args.command == "package":
             package(args.inputs, args.output, roles, source)
         elif args.command == "verify-optional":
             require_main(source)
             verify_role(args.directory, args.role, source)
+        elif args.command == "verify-compose":
+            verify_role(args.directory, args.role, source, allow_reuse=True)
         else:
             verify(args.bundle, roles, source)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
