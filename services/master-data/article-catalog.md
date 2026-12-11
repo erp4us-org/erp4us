@@ -35,7 +35,7 @@ owner --get "$API/v1/articles" \
   --data-urlencode 'after=NM-MOTOR' --data-urlencode 'after_name=Servo motor'
 
 owner "$API/v1/articles:search" -H 'Content-Type: application/json' \
-  --data '{"query":"motor","limit":10}'
+  --data '{"query":"motor","limit":10,"exact_sku_first":true}'
 owner "$API/v1/articles/93ab6547-59f9-4372-9abb-d43515ef0304"
 ```
 
@@ -51,9 +51,11 @@ filter, or scope change. Search and classification summaries also return
 the Article's `id` for the same detail route; retain its scope when linking.
 
 Send a nonblank search term of up to 120 characters and eight normalized
-tokens. An exact ASCII-case-insensitive SKU comes first even if many
-Articles have the same name. Whole names, tokens, prefixes (two or more
-characters) and one-edit matches follow. Search normalizes case, Unicode
+tokens. With `exact_sku_first: true`, an exact ASCII-case-insensitive SKU
+comes first even if many Articles have the same name. Omit the option for
+the original whole-field (case-sensitive, then normalized) ranking.
+Token, prefix (two or more characters) and one-edit matches follow.
+Search normalizes case, Unicode
 composition and German `ß`/`ss`. For instance, `GROSSER motor` can match
 `Großer Motor für Förderanlage`. Typo matching applies to terms of 4–32
 characters with a letter; it supports a substitution, insertion, deletion
@@ -134,4 +136,4 @@ Name ordering uses the existing `(tenant_id, organization_id, name, sku)`
 index; exact SKU uses the existing unique scoped SKU index. There is no data
 migration or backfill added by these operations. Earlier binaries still
 read the same data. Consumers must omit `sort=name` and `after_name` when
-using an earlier deployment.
+using an earlier deployment, and omit `exact_sku_first` from search bodies.

@@ -43,9 +43,12 @@ def verify_pages(reader, expected):
     assert catalog(reader, sku_prefix="NM-", after="NM-Z") == EMPTY
 
 
-def search(bearer, query, *, limit=10, expected=200, **options):
+def search(bearer, query, *, limit=10, sku_first=False, expected=200, **options):
+    payload = {"query": query, "limit": limit}
+    if sku_first:
+        payload["exact_sku_first"] = True
     status, headers, body = request(
-        "/v1/articles:search", json.dumps({"query": query, "limit": limit}).encode(),
+        "/v1/articles:search", json.dumps(payload).encode(),
         bearer=bearer, **options,
     )
     assert status == expected, (query, expected, status, body)
@@ -116,7 +119,8 @@ def verify_motor_catalog(reader, expected):
     for index in range(1, 65):
         create(f"A518-HIT-{index:02d}", "motor")
     exact = create("MOTOR", "Spare drive")
-    assert search(reader, "motor", limit=2) == {
+    assert search(reader, "motor", limit=1)["matches"] == [summary(first_hit)]
+    assert search(reader, "motor", limit=2, sku_first=True) == {
         "matches": [summary(exact), summary(first_hit)],
         "truncated": True,
     }
@@ -184,7 +188,7 @@ def verify_unavailable(compose, reader, row):
         assert status == 503 and problem == {"status": 503, "detail": "Persistence unavailable"}
         assert headers.get_content_type() == "application/problem+json"
         assert headers["Cache-Control"] == "no-store"
-        assert search(reader, row["sku"], expected=503) == problem
+        assert search(reader, row["sku"], sku_first=True, expected=503) == problem
     finally:
         assert mongo_eval(
             compose, f"print(db.articles.updateOne({{_id: {identifier}}}, "

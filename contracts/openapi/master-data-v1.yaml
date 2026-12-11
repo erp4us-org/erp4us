@@ -317,6 +317,9 @@ paths:
         Multi-select containment is available only as a single filter, not in criteria.
         Definition bounds restrict recorded values. Exact filters and intervals need not lie
         within those bounds; only recorded values can match.
+        A company-defined lifecycle enum can be filtered like any other enum on the class.
+        This does not imply a base Article lifecycle or enforce a blocked-use policy.
+        Full-text search, SKU/name sorting and stock or price facets are not supported here.
         Results are ordered by canonical Article UUID text ascending. Pages are
         independent reads, not a snapshot. An empty page is successful.
       responses:
@@ -624,6 +627,8 @@ paths:
         Query parameters may occur once each; unknown parameters are rejected.
         Pass `next_after` as `after` with the same scope, sort and filters to continue.
         With `sort=name`, also pass the last returned item's `name` as `after_name`.
+        Use the separate text-search and classification operations for those views;
+        this operation does not accept free text, class criteria or a lifecycle filter.
         Pages are live reads, not a snapshot. Article `revision` is the
         master-record edit revision; Manufacturing owns product revisions and BOM evidence.
         No total count is provided. Responses are not cacheable.
@@ -669,10 +674,12 @@ paths:
       operationId: searchArticles
       description: >
         Read-only, deterministic Article SKU/name search. Requires `master-data.article.read`.
-        An exact SKU (ignoring ASCII case) ranks first, followed by binary whole-name matches,
-        normalized whole-name matches, token matches, prefixes and one-edit matches.
-        Results within a rank are ordered by
-        ascending SKU. Multi-token matches require every term in the same Article field.
+        With `exact_sku_first: true`, an exact SKU (ignoring ASCII case) ranks ahead of
+        all name hits. The default ranks binary whole-field matches first, then normalized
+        whole-field matches, token matches, token prefixes (two or more characters)
+        and one-edit matches (terms with a letter and 4–32 characters).
+        Results within a rank are ordered by ascending SKU.
+        Multi-token matches require every term in the same Article field.
         No pagination, total, model, or search across other record types or scopes.
         An empty non-truncated result means no match; a truncated result may be incomplete.
         The query is carried in the body and responses are not cacheable.
@@ -691,6 +698,10 @@ paths:
                   maxLength: 120
                   description: Literal Article text, with at least one alphanumeric character, no controls, and at most eight normalized tokens.
                 limit: { type: integer, minimum: 1, maximum: 20, default: 10 }
+                exact_sku_first:
+                  description: Look up a possible exact SKU independently of the bounded text candidates and rank it first if found.
+                  type: boolean
+                  default: false
       responses:
         '200':
           description: Scoped ranked Article summaries.

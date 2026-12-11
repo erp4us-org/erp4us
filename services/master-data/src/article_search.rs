@@ -15,6 +15,8 @@ pub(crate) struct Request {
     query: String,
     #[serde(default = "default_limit")]
     limit: u8,
+    #[serde(default)]
+    exact_sku_first: bool,
 }
 
 const fn default_limit() -> u8 {
@@ -32,6 +34,7 @@ pub(crate) struct Query {
     terms: Vec<String>,
     normalized_name: String,
     normalized_sku: Option<String>,
+    exact_sku_first: bool,
     pub(crate) limit: usize,
 }
 
@@ -62,6 +65,7 @@ impl Query {
         Some(Self {
             normalized_name: terms.join(" "),
             normalized_sku: validate_sku(&sku).is_ok().then(|| sku.to_ascii_lowercase()),
+            exact_sku_first: request.exact_sku_first,
             text,
             terms,
             limit: usize::from(request.limit),
@@ -95,19 +99,19 @@ impl Query {
     pub(crate) fn rank(&self, article: &ArticleSummary) -> Option<Rank> {
         let sku = &article.sku;
         let name = &article.name;
-        if self
+        let sku_exact = self
             .normalized_sku
             .as_deref()
-            .is_some_and(|query| sku.eq_ignore_ascii_case(query))
-        {
+            .is_some_and(|query| sku.eq_ignore_ascii_case(query));
+        if self.exact_sku_first && sku_exact {
             return Some(Rank::ExactSku);
         }
-        if self.text == *name {
+        if self.text == *name || self.text == *sku {
             return Some(Rank::BinaryExact);
         }
         let name_terms = tokenize(name);
         let article_sku = sku.to_ascii_lowercase();
-        if self.normalized_name == name_terms.join(" ") {
+        if self.normalized_name == name_terms.join(" ") || sku_exact {
             return Some(Rank::NormalizedExact);
         }
         let name_rank = self
@@ -128,7 +132,11 @@ impl Query {
     }
 
     pub(crate) fn exact_sku(&self) -> Option<String> {
-        self.normalized_sku.as_deref().map(str::to_ascii_uppercase)
+        if self.exact_sku_first {
+            self.normalized_sku.as_deref().map(str::to_ascii_uppercase)
+        } else {
+            None
+        }
     }
 }
 
@@ -238,6 +246,7 @@ mod tests {
             let query = Query::new(Request {
                 query: query.to_owned(),
                 limit: 10,
+                exact_sku_first: false,
             })
             .unwrap();
             assert!(query.lanes().flatten().any(|key| keys.contains(&key)));
