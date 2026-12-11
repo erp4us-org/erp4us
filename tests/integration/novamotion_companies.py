@@ -136,6 +136,12 @@ def snapshot(profile, company, bearer, scope, count, customers, suppliers):
     for index, row in enumerate(articles):
         assert row["name"] == f"{families[index % len(families)]} — Series {index // len(families) + 1:03}"
         assert row["revision"] == 1
+    last_series = (count - 1) // len(families) + 1
+    expected_matches = articles[(last_series - 1) * len(families):]
+    status, _, search = request("/v1/articles:search", json.dumps({
+        "query": f"sErIeS {last_series:03}", "limit": 10,
+    }).encode(), bearer=bearer, scope=scope)
+    assert status == 200 and search["matches"] == expected_matches, (company["prefix"], status, search)
     first = articles[0]
     article_path = f"/v1/articles/{first['id']}"
     detail = get(article_path, bearer, scope)
