@@ -128,10 +128,24 @@ def check_article_classification(api):
     assert query["type"]["schema"]["enum"] == ["text", "enum"]
     assert not query["criteria"].get("required")
     criteria = query["criteria"]["content"]["application/json"]["schema"]
-    assert (criteria["type"], criteria["minItems"], criteria["maxItems"]) == ("array", 2, 4)
-    assert set(criteria["items"]["required"]) == {"attribute_id", "type", "value"}
-    assert criteria["items"]["properties"]["type"] == query["type"]["schema"]
-    assert criteria["items"]["additionalProperties"] is False
+    assert (criteria["type"], criteria["minItems"], criteria["maxItems"]) == ("array", 1, 4)
+    filters = Draft202012Validator({**criteria, "components": api["components"]},
+                                  format_checker=FormatChecker())
+    text = {"attribute_id": str(uuid4()), "type": "text", "value": "M8"}
+    enum = {"attribute_id": material, "type": "enum", "value": "Brass"}
+    integer = {"attribute_id": str(uuid4()), "type": "integer", "value": 0}
+    decimal = {"attribute_id": mass, "type": "decimal", "value": "999999999999999999.999999", "unit": "G"}
+    for valid in ([text, enum], [integer], [decimal], [text, enum, integer, decimal]):
+        filters.validate(valid)
+    for invalid in (
+        [], [text], [enum], [text, enum, integer, decimal, text],
+        [{**integer, "value": "0"}], [{**integer, "value": 2**31}],
+        [{**integer, "unit": "G"}], [{**decimal, "unit": None}], [{**decimal, "value": 8.5}],
+        [{**decimal, "value": "8.50"}], [{**decimal, "value": "0.0000001"}],
+        [{key: value for key, value in decimal.items() if key != "unit"}],
+        [{**decimal, "maximum": "10"}],
+    ):
+        assert not filters.is_valid(invalid), invalid
     page = api_validator(api, "ClassifiedArticlePage", path=OPENAPI)
     item = {"id": str(uuid4()), "sku": "NM-SCREW", "name": "Fastening screw",
             "revision": 1, "assignment_revision": 2}
