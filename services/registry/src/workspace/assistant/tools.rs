@@ -16,6 +16,14 @@ const MAX_THRESHOLD: u32 = 1_000_000;
 const MAX_RESULT_BYTES: usize = 6000;
 const MAX_TEXT_CHARS: usize = 200;
 const MAX_DEPTH: usize = 8;
+/// Owner fields that identify scope or people; the model and the caller's result never need them.
+const HIDDEN_KEYS: [&str; 5] = [
+    "tenant_id",
+    "organization_id",
+    "created_by",
+    "updated_by",
+    "actor_id",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
@@ -364,7 +372,7 @@ fn searched(result: Result<(String, Value, bool), StatusCode>) -> Result<Execute
 }
 
 /// Bound untrusted owner data before it enters a prompt or a response:
-/// limit depth, list length and string length. Returns whether anything was cut.
+/// drop scope and actor identifiers, limit depth, list length and string length. Returns whether anything was cut.
 pub(super) fn compact(value: &Value) -> (Value, bool) {
     for items in [12, 6, 3, 1] {
         let mut cut = false;
@@ -402,6 +410,7 @@ fn shrink(value: &Value, items: usize, depth: usize, cut: &mut bool) -> Value {
             }
             Value::Object(
                 map.iter()
+                    .filter(|(key, _)| !HIDDEN_KEYS.contains(&key.as_str()))
                     .map(|(key, item)| (key.clone(), shrink(item, items, depth + 1, cut)))
                     .collect(),
             )

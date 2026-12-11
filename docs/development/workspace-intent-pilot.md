@@ -529,7 +529,8 @@ reports `model_calls`, `tool_calls`, known `input_tokens`/`output_tokens`,
 `unreported_calls` and `charged_micro_eur`.
 
 `grounding` is `verified` when every number- or identifier-like token in the
-answer appears in the question or the returned evidence. Otherwise it is
+answer appears as a whole token in the question or the returned owner data
+(model-chosen tool arguments do not count). Otherwise it is
 `withheld`, `answer` is `null` and only the owner evidence is returned. This is a
 heuristic guard against invented figures, not a proof of faithfulness; the
 evidence steps remain authoritative. Authoritative business calculations stay
@@ -547,7 +548,8 @@ appeared in earlier owner results. Anything else is `model_invalid`; there is
 no self-correction retry. The question and every tool result are passed to the
 model as a JSON data document that the system prompt declares untrusted.
 Tenant, organization, actor and bearer never enter a prompt. Owner data is
-shrunk (lists, depth, string and total size) before it is sent or returned.
+shrunk (lists, depth, string and total size) and stripped of `tenant_id`,
+`organization_id`, `created_by`, `updated_by` and `actor_id` before it is sent or returned.
 
 ### Configuration
 

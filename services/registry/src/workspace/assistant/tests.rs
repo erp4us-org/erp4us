@@ -793,6 +793,92 @@ async fn a_hard_budget_fails_closed_and_reservations_are_atomic_under_concurrenc
 }
 
 #[tokio::test]
+async fn grounding_ignores_model_chosen_arguments_and_partial_token_matches() {
+    for (query, answer) in [
+        ("total 99999", "There are 99999 matching articles."),
+        ("motor", "Motor 24V has 2 pieces."),
+    ] {
+        let ((_, body), ..) = run(
+            Setup::new(),
+            vec![
+                tool("article_search", &json!({"query": query})),
+                done(answer, &[1]),
+            ],
+            default_owner().await,
+        )
+        .await;
+        assert_eq!(body["grounding"], "withheld", "{answer}");
+        assert_eq!(body["answer"], Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn scope_and_actor_identifiers_in_owner_data_reach_neither_the_model_nor_the_caller() {
+    let leaky = owner(vec![(
+        "/v1/articles:search",
+        200,
+        json!({"matches": [{
+            "article_id": ARTICLE_ID, "sku": "NM2-AUT-00002", "name": "Motor 24V",
+            "tenant_id": TENANT, "organization_id": ORGANIZATION, "created_by": ACTOR
+        }], "truncated": false}),
+    )])
+    .await;
+    let ((status, body), model, _) = run(
+        Setup::new(),
+        vec![
+            tool("article_search", &json!({"query": "motor"})),
+            done("Article NM2-AUT-00002 is Motor 24V.", &[1]),
+        ],
+        leaky,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["grounding"], "verified");
+    let mut texts = vec![body.to_string()];
+    texts.extend(model.requests().iter().map(|request| request.body.clone()));
+    for text in texts {
+        for hidden in [TENANT, ORGANIZATION, ACTOR] {
+            assert!(!text.contains(&hidden.to_string()), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_the_adapter_would_reject_locally_consumes_no_budget() {
+    let directory = temp();
+    let mut setup = Setup::new().metered(3136 + 340 * 5, &directory);
+    setup.max_input_tokens = 2112;
+    let long = "m".repeat(200);
+    let matches: Vec<_> = (0..10)
+        .map(|index| {
+            json!({
+                "article_id": Uuid::from_u128(0x100 + index).to_string(),
+                "sku": format!("A-{index}"), "name": long
+            })
+        })
+        .collect();
+    let owner = owner(vec![(
+        "/v1/articles:search",
+        200,
+        json!({"matches": matches, "truncated": false}),
+    )])
+    .await;
+    // Each request makes one priced call; the follow-up prompt no longer fits and is not charged.
+    let model = scripted(
+        (0..5)
+            .map(|_| tool("article_search", &json!({"query": "m"})))
+            .collect(),
+    )
+    .await;
+    let gateway = Gateway::start(&setup, Some(&model), &owner).await;
+    for _ in 0..5 {
+        assert_eq!(reason(&gateway.ask(QUESTION).await.1), "assistant_limit");
+    }
+    assert_eq!(model.count(), 5);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn unknown_usage_stays_charged_and_the_ledger_survives_a_restart() {
     let directory = temp();
     let setup = Setup::new().metered(WORST * 2 - 1, &directory);

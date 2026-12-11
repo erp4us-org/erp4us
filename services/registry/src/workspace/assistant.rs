@@ -312,25 +312,29 @@ fn user_message(question: &str, steps: &[Step]) -> Option<String> {
     serde_json::to_string(&json!({"question": question, "tool_results": results})).ok()
 }
 
-/// Identifier- and number-like tokens in an answer must come from the evidence or the question.
+const SEPARATORS: &str = "()[]{}\"'“”„:;!?,";
+
+fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| c.is_whitespace() || SEPARATORS.contains(c))
+        .map(|token| token.trim_end_matches('.').to_lowercase())
+        .filter(|token| !token.is_empty())
+}
+
+/// Identifier- and number-like tokens in an answer must appear as whole tokens in the
+/// question or the owner data. Model-chosen tool arguments are not evidence.
 fn grounded(answer: &str, question: &str, steps: &[Step]) -> bool {
-    let mut haystack = question.to_lowercase();
+    let mut known: std::collections::HashSet<String> = tokens(question).collect();
     for step in steps {
-        haystack.push(' ');
-        haystack.push_str(&step.data.to_string().to_lowercase());
-        haystack.push(' ');
-        haystack.push_str(&step.arguments.to_string().to_lowercase());
+        known.extend(tokens(&step.data.to_string()));
         for key in ["matches", "items"] {
             if let Some(list) = step.data[key].as_array() {
-                haystack.push_str(&format!(" {} ", list.len()));
+                known.insert(list.len().to_string());
             }
         }
     }
-    answer
-        .split(|c: char| c.is_whitespace() || "()[]{}\"'“”„:;!?,".contains(c))
-        .map(|token| token.trim_end_matches(['.', ',']))
+    tokens(answer)
         .filter(|token| token.chars().any(|c| c.is_ascii_digit()))
-        .all(|token| haystack.contains(&token.to_lowercase()))
+        .all(|token| known.contains(&token))
 }
 
 impl<P: ModelProvider> Assistant<P> {
@@ -481,6 +485,10 @@ impl<P: ModelProvider> Assistant<P> {
         let tokens = lane.tokens();
         if usage.request_tokens + tokens > u64::from(self.limits.max_request_tokens) {
             return Err(ModelBudget);
+        }
+        // A prompt the adapter would reject locally must not consume any budget.
+        if system.len().saturating_add(user.len()) > lane.budget.max_input_bytes {
+            return Err(Clarification::AssistantLimit);
         }
         self.admit_rate()?;
         let actor = request.scope.actor;
