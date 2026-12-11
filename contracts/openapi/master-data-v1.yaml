@@ -27,6 +27,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ClassificationTypes'
         - $ref: '#/components/parameters/ClassificationConstraints'
+        - $ref: '#/components/parameters/ClassificationMultiSelect'
       description: >
         Requires master-data.classification.read. Lists reusable immutable definitions in the
         verified scope, ordered by canonical UUID text ascending. Pages are independent reads,
@@ -69,6 +70,7 @@ paths:
       - $ref: '#/components/parameters/ClassificationId'
       - $ref: '#/components/parameters/ClassificationTypes'
       - $ref: '#/components/parameters/ClassificationConstraints'
+      - $ref: '#/components/parameters/ClassificationMultiSelect'
     get:
       operationId: getClassificationAttribute
       description: Requires master-data.classification.read. Resolves an immutable scoped definition.
@@ -90,6 +92,7 @@ paths:
         Requires master-data.classification.define. Creates an immutable reusable definition at
         a caller-chosen UUID. Decimal unit codes must already exist in the verified scope.
         Boolean definitions require the type opt-in header (422 otherwise).
+        Multi-select definitions require their own opt-in header (422 otherwise).
         Bounded definitions require the constraint opt-in header (422 otherwise). Both
         bounds are inclusive and required when range is present; min must not exceed max.
         Decimal bounds are expressed in the definition's unit.
@@ -134,11 +137,13 @@ paths:
       operationId: publishArticleClassRevision
       parameters:
         - $ref: '#/components/parameters/ClassificationTypes'
+        - $ref: '#/components/parameters/ClassificationMultiSelect'
       description: >
         Requires master-data.classification.define. Publishes an immutable revision of a class
         at a caller-chosen UUID, starting at revision 1. An occupied revision or a skipped
         predecessor is a 409. Each attribute must exist in scope and may appear once.
         A boolean slot requires the type opt-in header (422 otherwise).
+        A multi-select slot requires the multi-select opt-in header (422 otherwise).
         Localizations are immutable for this revision and do not inherit from its predecessor.
       requestBody:
         required: true
@@ -163,6 +168,7 @@ paths:
       - $ref: '#/components/parameters/ClassificationTerm'
       - $ref: '#/components/parameters/ClassificationTypes'
       - $ref: '#/components/parameters/ClassificationConstraints'
+      - $ref: '#/components/parameters/ClassificationMultiSelect'
     get:
       operationId: resolveClassificationAttribute
       description: >
@@ -199,6 +205,7 @@ paths:
       - $ref: '#/components/parameters/ClassificationLocale'
       - $ref: '#/components/parameters/ClassificationTypes'
       - $ref: '#/components/parameters/ClassificationConstraints'
+      - $ref: '#/components/parameters/ClassificationMultiSelect'
     get:
       operationId: getLocalizedClassificationAttribute
       description: Requires master-data.classification.read. Resolves the exact immutable definition.
@@ -242,6 +249,7 @@ paths:
       - $ref: '#/components/parameters/ClassificationId'
       - $ref: '#/components/parameters/ClassificationRevision'
       - $ref: '#/components/parameters/ClassificationTypes'
+      - $ref: '#/components/parameters/ClassificationMultiSelect'
       - in: query
         name: attribute_id
         description: Immutable definition ID from the selected class revision.
@@ -249,10 +257,12 @@ paths:
       - in: query
         name: type
         description: Explicit nominal type; supply together with attribute_id and value.
-        schema: { type: string, enum: [text, enum] }
+        schema: { type: string, enum: [text, enum, multi_select] }
       - in: query
         name: value
-        description: Exact case-sensitive value, without trimming, normalization or conversion.
+        description: >
+          Exact case-sensitive value, without trimming, normalization or conversion.
+          For multi_select, this is one canonical choice ID, not an array.
         schema: { $ref: '#/components/schemas/ClassificationText' }
       - in: query
         name: criteria
@@ -295,6 +305,10 @@ paths:
         recorded text, enum, signed 32-bit integer, canonical decimal or boolean value. Decimals require
         the exact unit code of the definition. No rounding, conversion, range, similarity or
         substitution inference. An unknown value never matches, including when filtering for zero or false.
+        For a multi-select slot, use attribute_id, type=multi_select and value (one allowed choice ID)
+        with the multi-select opt-in header. Match when the named slot contains that exact ID,
+        even if it also contains other IDs. Omitted slots and recorded empty selections never match.
+        Multi-select containment is available only as a single filter, not in criteria.
         An otherwise compatible exact value outside definition bounds matches no assignments.
         Results are ordered by canonical Article UUID text ascending. Pages are
         independent reads, not a snapshot. An empty page is successful.
@@ -317,7 +331,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: The slot, value, type or unit is incompatible, or a boolean filter lacks type opt-in.
+          description: The slot, value, type or unit is incompatible, or the required opt-in is missing.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -328,6 +342,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
       - $ref: '#/components/parameters/ClassificationId'
       - $ref: '#/components/parameters/ClassificationTypes'
+      - $ref: '#/components/parameters/ClassificationMultiSelect'
     get:
       operationId: getCurrentArticleClassification
       description: >
@@ -356,6 +371,7 @@ paths:
       - $ref: '#/components/parameters/ClassificationId'
       - $ref: '#/components/parameters/ClassificationRevision'
       - $ref: '#/components/parameters/ClassificationTypes'
+      - $ref: '#/components/parameters/ClassificationMultiSelect'
     get:
       operationId: getArticleClassificationRevision
       description: Requires master-data.classification.read. Reads the exact assignment revision.
@@ -370,6 +386,8 @@ paths:
         Omit unknown optional values; explicit integer 0, decimal "0" and boolean false are known.
         A class revision with any boolean slot requires the type opt-in header (422 otherwise). Later
         assignments keep the same class ID and use the same or a newer published class revision.
+        Any multi-select slot in the class requires the multi-select opt-in header (422 otherwise).
+        An explicit empty selection satisfies a required multi-select slot and records known none.
         An occupied assignment revision or a skipped predecessor returns 409. Recover an uncertain
         write by reading the exact assignment revision. Article registration/read/search is unchanged.
       requestBody:
@@ -1193,6 +1211,15 @@ components:
         Absence or any other value leaves bounded definitions unavailable on definition reads
         and writes. Independent of the boolean opt-in; grants no permission.
       schema: { type: string, const: numeric-range }
+    ClassificationMultiSelect:
+      in: header
+      name: X-Erp4us-Classification-Multi-Select
+      description: >
+        Exactly one header with value true opts into multi-select. Without it, attribute
+        discovery excludes multi-select definitions and exact definition reads and assignment
+        reads with recorded selections (including empty) return 406. Independent of other
+        classification opt-ins; grants no permission. Keep the same opt-ins across pages.
+      schema: { type: string, const: 'true' }
     ClassificationId:
       in: path
       name: id
@@ -1222,12 +1249,12 @@ components:
       schema: { type: string, format: uuid }
   responses:
     ClassificationDefinitionNotAccepted:
-      description: The scoped definition requires the corresponding boolean or numeric-range opt-in.
+      description: The scoped definition requires the corresponding boolean, numeric-range or multi-select opt-in.
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
     ClassificationTypeNotAccepted:
-      description: This scoped assignment contains a boolean value; opt into the boolean v1 variant to read it.
+      description: This scoped assignment requires the boolean or multi-select opt-in to read it in full.
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
@@ -1394,6 +1421,10 @@ components:
       maxLength: 120
       pattern: '[^\s]'
       not: { pattern: '[\u0000-\u001f\u007f]' }
+    ClassificationChoiceId:
+      type: string
+      description: Canonical case-sensitive ID; no trimming, case folding or Unicode normalization.
+      pattern: '^[a-z][a-z0-9_-]{0,31}(?![\s\S])'
     ClassificationDecimal:
       type: string
       description: Canonical nonnegative exact decimal, with no rounding or unit conversion.
@@ -1480,6 +1511,23 @@ components:
                   maxItems: 16
                   uniqueItems: true
                   items: { $ref: '#/components/schemas/ClassificationText' }
+            - type: object
+              additionalProperties: false
+              required: [type, allowed_ids, max_selections]
+              properties:
+                type: { const: multi_select }
+                allowed_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  uniqueItems: true
+                  description: Order is immaterial on input; returned in ascending ASCII order.
+                  items: { $ref: '#/components/schemas/ClassificationChoiceId' }
+                max_selections:
+                  type: integer
+                  minimum: 1
+                  maximum: 8
+                  description: The owner also requires this limit to be at most the number of allowed IDs.
     ArticleClassRevision:
       type: object
       additionalProperties: false
@@ -1550,6 +1598,19 @@ components:
           properties:
             type: { const: boolean }
             value: { type: boolean }
+        - type: object
+          additionalProperties: false
+          required: [type, values]
+          properties:
+            type: { const: multi_select }
+            values:
+              type: array
+              maxItems: 8
+              uniqueItems: true
+              description: >
+                Exact allowed choice IDs up to the definition's limit, returned in ascending ASCII
+                order. Empty means known none; omit the optional slot for unknown.
+              items: { $ref: '#/components/schemas/ClassificationChoiceId' }
         - type: object
           additionalProperties: false
           required: [type, value, unit]
