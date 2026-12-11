@@ -149,6 +149,75 @@ Workspace readiness, and exact-set pull-only verification. The 10–20 min
 individual-service and 30–45 min coherent-candidate targets are not
 verified.
 
+### Diagnostics producer reuse measurement (#501)
+
+The [first canonical main attempt with reuse enabled](https://github.com/erp4us-org/erp4us/actions/runs/48792350022/attempts/1)
+at `fe7294ca0e10d8ff3cad6cddef9c3a807fce8f18` found no matching input and
+built Diagnostics. The [row log](https://github.com/erp4us-org/erp4us/actions/runs/48792350022/job/150008627145)
+shows both Cargo compilation vertices hit BuildKit cache. Its new
+[staging ZIP](https://github.com/erp4us-org/erp4us/actions/runs/48792350022/artifacts/16526481385)
+is 47,429,933 bytes, digest
+`sha256:35c04eac2b065dc8c4a9a6d8155a3c21a2e6cf1f3b32ffe259ab0a6f6f55d778`,
+and expires at 2026-12-13 13:29:38 UTC. The archive's recorded Linux amd64
+manifest is `sha256:0036926a46e4550f0d2dd9e9bdb01bda5a43cf7bf988cff1414f8d05f6082e23`.
+The staging artifact is eligible only after the whole producer attempt passes
+and only for matching inputs.
+
+The samples below use ten matrix rows, the same Compose lane structure and
+the default cache namespace on canonical main. Matrix elapsed is from the
+first row's start to the last row's completion; runner time sums row wall
+times without billing rounding. Gate timing uses the same convention as
+the split comparison above. Runner load and source revisions differ.
+
+| Metric | [#474 fresh baseline](https://github.com/erp4us-org/erp4us/actions/runs/48662258723/attempts/1) | [Recent fresh](https://github.com/erp4us-org/erp4us/actions/runs/48758573973/attempts/1) | [Pre-pilot fresh](https://github.com/erp4us-org/erp4us/actions/runs/48782305855/attempts/1) | [Pilot seed, fresh](https://github.com/erp4us-org/erp4us/actions/runs/48792350022/attempts/1) |
+|---|---:|---:|---:|---:|
+| Matrix elapsed | 2:38 | 2:16 | 2:31 | 2:15 |
+| Matrix runner time | 14:18 | 14:01 | 14:11 | 14:08 |
+| Diagnostics row | 1:10 | 1:04 | 1:08 | 1:06 |
+| Diagnostics build, native verification and scan composite | 0:23 | 0:22 | 0:23 | 0:21 |
+| Gate elapsed | 12:18 | 12:21 | 12:38 | pending at measurement |
+| Runner time through gate | 55:28 | 57:28 | 58:24 | pending at measurement |
+
+Manufacturing Automation was the last matrix prerequisite in all four
+samples; the business lane finished last in the three completed gate
+samples. Diagnostics finished 1:09 before the final matrix row in the
+pilot seed. Its selection miss took under a second in the log; the warm
+BuildKit action took about 10 seconds, with a further 9 seconds for Buildx
+setup and 7 for Buildx cleanup. Locally, a read-only ZIP fetch took 32.1
+seconds; hash, extraction and role receipt verification took another 0.4
+seconds with the ZIP on disk, excluding Docker load, scan and job metadata
+lookup. This sandbox transfer already exceeded the avoided hosted BuildKit
+and Buildx steps in that sample. The network paths differ, so it does not
+establish a hosted runner-time regression or saving. Keep the one-role pilot
+and compare hosted hit overhead before expanding archive retrieval.
+
+The context reduction removes 12 tracked files (43,052 bytes) from the
+shared SDK compatibility snapshots. The [first #502 Diagnostics PR row](https://github.com/erp4us-org/erp4us/actions/runs/48792966052/job/150010699570)
+built and scanned successfully and reported 2.71 MB of context vs 2.75 MB
+in the pilot seed. Both `COPY . .` vertices ran on that PR after the change.
+This is context evidence; PR and main cache modes differ and the row timing
+is not a savings estimate.
+
+No naturally occurring unchanged qualified main run was available at
+measurement; zero skipped BuildKit builds were observed. The existing
+read-only [CI dispatch](https://github.com/erp4us-org/erp4us/actions/workflows/ci.yml)
+is `main`, `cache_namespace=v1`, `article_baseline=false`
+(`gh workflow run ci.yml --ref main -f cache_namespace=v1 -f article_baseline=false`).
+Use it only while a matching successful attempt's fresh staging artifact is
+unexpired. After a context change, first let a canonical run seed the new
+context; the prior ZIP cannot prove it. `benchmark-v1` disables selection
+and uses a different cache namespace, so a cold benchmark is not a matched
+warm fallback. This rehearsal was not dispatched for #501.
+
+On a hit, record selector duration (including download, validation and
+load), the skipped BuildKit step, fresh scan and `-reused` staging receipt,
+and verify the selected manifest was loaded in all Compose lanes. Compare
+matrix elapsed, summed runner time and gate critical path with a fresh
+default-namespace run under comparable conditions. If hosted retrieval plus
+validation is slower than the warm build's avoided work, prefer the warm
+build for this role rather than adding selectors. Receipt and exact-image
+checks apply in either case.
+
 ### Historical baseline
 
 Times below exclude the wait before Actions starts. These are complete successful runs on GitHub-hosted runners before this change.
