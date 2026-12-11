@@ -47,17 +47,33 @@ def api_validator(api, schema, *, path=None):
 
 def check_article_classification(api):
     attribute = api_validator(api, "ClassificationAttribute")
+    create = api_validator(api, "CreateClassificationAttribute")
+    bounded_integer = {"type": "integer", "range": {"min": -2**31, "max": 2**31 - 1}}
+    bounded_decimal = {"type": "decimal", "unit": "PCT", "range": {"min": "0", "max": "19.125001"}}
     for constraint in (
         {"type": "text"}, {"type": "integer"}, {"type": "boolean"}, {"type": "decimal", "unit": "G"},
         {"type": "enum", "allowed_values": ["Stainless steel", "Brass"]},
+        bounded_integer, bounded_decimal,
     ):
-        attribute.validate({"name": "Nominal specification", "constraint": constraint})
+        definition = {"name": "Nominal specification", "constraint": constraint}
+        attribute.validate(definition)
+        create.validate(definition)
     for invalid in (
         {"type": "text", "unit": "G"}, {"type": "decimal"}, {"type": "object"},
         {"type": "boolean", "unit": "G"}, {"type": "boolean", "default": False},
         {"type": "enum", "allowed_values": ["Brass", "Brass"]},
+        {"type": "text", "range": bounded_integer["range"]},
+        {"type": "integer", "range": None},
+        {**bounded_integer, "range": [-1, 1]},
+        {**bounded_integer, "range": {"min": 0}},
+        {**bounded_integer, "range": {"min": 0, "max": 2**31}},
+        {**bounded_decimal, "range": {"min": "0.0", "max": "1"}},
+        {**bounded_decimal, "range": {"min": "0", "max": 1}},
+        {**bounded_decimal, "range": {"min": "0", "max": "1", "unit": "G"}},
     ):
-        assert not attribute.is_valid({"name": "Nominal specification", "constraint": invalid})
+        definition = {"name": "Nominal specification", "constraint": invalid}
+        assert not attribute.is_valid(definition)
+        assert not create.is_valid(definition)
 
     mass, material = str(uuid4()), str(uuid4())
     api_validator(api, "ArticleClassRevision").validate({
@@ -182,6 +198,16 @@ def check_article_classification(api):
         assert "406" in api["paths"][route]["get"]["responses"]
     assert opt_in in api["paths"]["/v1/classification/attributes"]["get"]["parameters"]
     assert opt_in in api["paths"]["/v1/classification/classes/{id}/revisions/{revision}"]["put"]["parameters"]
+    range_opt_in = {"$ref": "#/components/parameters/ClassificationConstraints"}
+    header = api["components"]["parameters"]["ClassificationConstraints"]
+    assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
+        "header", "X-Erp4us-Classification-Constraints", {"type": "string", "const": "numeric-range"}, False,
+    )
+    for route in ("/v1/classification/attributes/{id}", "/v1/classification/attributes/{id}/localized"):
+        assert range_opt_in in api["paths"][route]["parameters"]
+        assert "406" in api["paths"][route]["get"]["responses"]
+    assert range_opt_in in api["paths"]["/v1/classification/attributes"]["get"]["parameters"]
+    assert range_opt_in in api["paths"]["/v1/classification/attributes/resolve"]["parameters"]
 
 
 def check_classification_localization(api):

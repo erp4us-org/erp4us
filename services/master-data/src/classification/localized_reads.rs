@@ -1,9 +1,9 @@
 use super::{
-    Rejection, Result, accepts_boolean, exact_path, id,
+    Rejection, Result, attribute_visibility, exact_path, id,
     localization::Locale,
     model::{Attribute, Class},
     read_attribute, read_class,
-    repository::{ATTRIBUTES, CURRENT_CLASSES, Record, collection, resolve},
+    repository::{ATTRIBUTES, AttributeVisibility, CURRENT_CLASSES, Record, collection, resolve},
 };
 use crate::{
     domain::{Scope, validate_article_name},
@@ -106,7 +106,7 @@ pub(super) async fn resolve_attribute(
         scope,
         locale,
         &term,
-        !accepts_boolean(&headers),
+        attribute_visibility(&headers),
     )
     .await?;
     Ok(Json(resolution(locale, rows, |body: &Attribute| {
@@ -125,7 +125,7 @@ pub(super) async fn resolve_class(
         scope,
         locale,
         &term,
-        false,
+        AttributeVisibility::ALL,
     )
     .await?;
     Ok(Json(resolution(locale, rows, |body: &Class| &body.name)))

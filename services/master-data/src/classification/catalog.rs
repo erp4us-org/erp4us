@@ -109,7 +109,7 @@ async fn validate_filter(
     )
     .await?
     .ok_or_else(|| mongodb::error::Error::custom("Missing published attribute"))?;
-    if !definition.body.accepts(nominal) {
+    if !definition.body.compatible_nominal(nominal) {
         return Err(Rejection::Invalid(
             "Incompatible nominal value, type or unit",
         ));

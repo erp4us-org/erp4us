@@ -12,6 +12,7 @@ ATTRIBUTES = "/v1/classification/attributes"
 CLASSES = "/v1/classification/classes"
 CATALOG_READER = "synthetic-classified-catalog-reader"
 BOOLEAN_TYPES = {"X-Erp4us-Classification-Types": "boolean"}
+NUMERIC_RANGE = {"X-Erp4us-Classification-Constraints": "numeric-range"}
 
 
 def exercise(request):
@@ -34,12 +35,12 @@ def exercise(request):
         else:
             assert result["status"] == expected
 
-    def retain(path, payload, *, location=None, bearer=reader, boolean=False):
-        status, headers, result = request(path, bearer=bearer, extra_headers=BOOLEAN_TYPES if boolean else None)
+    def retain(path, payload, *, location=None, bearer=reader, opt_in=None):
+        status, headers, result = request(path, bearer=bearer, extra_headers=opt_in)
         assert (status, result) == (200, payload), (path, status, result)
         assert headers["Cache-Control"] == "no-store"
         assert headers.get("Content-Location") == location
-        checkpoints[path, boolean] = (result, location)
+        checkpoints[path, tuple((opt_in or {}).items())] = (result, location)
 
     def register_article(name, **options):
         status, headers, result = request("/v1/articles:register", json.dumps({
@@ -554,7 +555,7 @@ def exercise(request):
         **boolean_opt_in)
     put(galvanized_path, galvanized_definition, 409, **boolean_opt_in)
     put(attribute_path(coated), {"name": "Coated", "constraint": {"type": "boolean"}}, **boolean_opt_in)
-    retain(galvanized_path, galvanized_definition, boolean=True)
+    retain(galvanized_path, galvanized_definition, opt_in=BOOLEAN_TYPES)
     assert request(galvanized_path, bearer=reader)[0] == 406
     assert request(galvanized_path, bearer=legacy_reader, **boolean_opt_in)[0] == 403
     assert request(galvanized_path, bearer=reader, extra_headers={
@@ -572,7 +573,7 @@ def exercise(request):
     legacy_page = f"{ATTRIBUTES}?{urlencode({'name': label, 'limit': 1, 'after': before_id})}"
     retain(legacy_page, {"items": [attribute_entry(after_id, legacy_definition)]})
     retain(legacy_page, {"items": [attribute_entry(boolean_id, boolean_definition)],
-                         "next_after": boolean_id}, boolean=True)
+                         "next_after": boolean_id}, opt_in=BOOLEAN_TYPES)
 
     bolt_v1 = {"name": "Bolt", "attributes": [
         slot(galvanized, False), slot(coated, True), slot(thread, True), slot(poles, True),
@@ -617,7 +618,7 @@ def exercise(request):
         (bolt_second, bolt_assignment(True), bolt_second),
         (bolt_current, false_assignment, bolt_third),
     ):
-        retain(path, assignment, location=location, boolean=True)
+        retain(path, assignment, location=location, opt_in=BOOLEAN_TYPES)
         assert request(path, bearer=reader)[0] == 406
 
     rows = {}
@@ -630,16 +631,16 @@ def exercise(request):
     mixed_filter = boolean_catalog(false_filter, {"attribute_id": thread, "type": "text", "value": "M8"},
                                    integer_filter)
     matches_false = sorted([article_match(bolt_article, 3), rows[False]], key=lambda row: row["id"])
-    retain(boolean_catalog(false_filter), {"items": matches_false}, bearer=catalog_reader, boolean=True)
-    retain(boolean_catalog(true_filter), {"items": [rows[True]]}, bearer=catalog_reader, boolean=True)
-    retain(mixed_filter, {"items": [article_match(bolt_article, 3)]}, bearer=catalog_reader, boolean=True)
+    retain(boolean_catalog(false_filter), {"items": matches_false}, bearer=catalog_reader, opt_in=BOOLEAN_TYPES)
+    retain(boolean_catalog(true_filter), {"items": [rows[True]]}, bearer=catalog_reader, opt_in=BOOLEAN_TYPES)
+    retain(mixed_filter, {"items": [article_match(bolt_article, 3)]}, bearer=catalog_reader, opt_in=BOOLEAN_TYPES)
     retain(bolt_catalog, {"items": sorted([article_match(bolt_article, 3), *rows.values()],
                                           key=lambda row: row["id"])}, bearer=catalog_reader)
     retain(f"{boolean_catalog(false_filter)}&limit=1",
            {"items": matches_false[:1], "next_after": matches_false[0]["id"]},
-           bearer=catalog_reader, boolean=True)
+           bearer=catalog_reader, opt_in=BOOLEAN_TYPES)
     retain(f"{boolean_catalog(false_filter)}&limit=1&after={matches_false[0]['id']}",
-           {"items": matches_false[1:]}, bearer=catalog_reader, boolean=True)
+           {"items": matches_false[1:]}, bearer=catalog_reader, opt_in=BOOLEAN_TYPES)
     assert request(mixed_filter, bearer=catalog_reader)[0] == 422
     assert request(mixed_filter, bearer=reader, **boolean_opt_in)[0] == 403
     assert request(f"{bolt_catalog}?{urlencode({'attribute_id': galvanized, 'type': 'boolean', 'value': 'false'})}",
@@ -675,10 +676,10 @@ def exercise(request):
         assert request(boolean_catalog(false_filter), bearer=catalog_reader, scope=scope, **boolean_opt_in)[2] == {
             "items": [article_match(foreign_article, 1)],
         }
-    retain(boolean_catalog(false_filter), {"items": matches_false}, bearer=catalog_reader, boolean=True)
+    retain(boolean_catalog(false_filter), {"items": matches_false}, bearer=catalog_reader, opt_in=BOOLEAN_TYPES)
     retain(resolved(ATTRIBUTES, "Verzinkt"), candidates())
-    retain(resolved(ATTRIBUTES, "Verzinkt"), candidates((galvanized, 1, "Verzinkt")), boolean=True)
-    retain(localized(galvanized_path), translated(galvanized_definition, "Verzinkt"), boolean=True)
+    retain(resolved(ATTRIBUTES, "Verzinkt"), candidates((galvanized, 1, "Verzinkt")), opt_in=BOOLEAN_TYPES)
+    retain(localized(galvanized_path), translated(galvanized_definition, "Verzinkt"), opt_in=BOOLEAN_TYPES)
     assert request(localized(galvanized_path), bearer=reader)[0] == 406
     retain(localized(thread_path), translated(definitions[thread], "Gewinde", "Gewindebezeichnung", "Thread",
                                               "Gewindegröße"))
@@ -719,9 +720,125 @@ def exercise(request):
     for term, locale in (("Gear", "fr"), (" ", "de"), ("x" * 121, "de")):
         assert request(resolved(ATTRIBUTES, term, locale), bearer=reader)[0] == 400
     assert request(f"{CLASSES}/resolve?locale=de", bearer=reader)[0] == 400
+
+    bounded_poles, moisture, revised_moisture, bounded_motor_class, board_class = (str(uuid4()) for _ in range(5))
+    range_opt_in = {"extra_headers": NUMERIC_RANGE}
+    pole_path, moisture_path = attribute_path(bounded_poles), attribute_path(moisture)
+    pole_definition = {"name": "Pole pairs", "constraint": {"type": "integer", "range": {"min": 1, "max": 8}}}
+    moisture_definition = {
+        "name": "Board moisture", "constraint": {"type": "decimal", "unit": "PCT",
+                                                "range": {"min": "0", "max": "19.125001"}},
+    }
+    put(pole_path, pole_definition, 422)
+    put(pole_path, pole_definition, 422, extra_headers=BOOLEAN_TYPES)
+    put(pole_path, pole_definition, 403, bearer=reader, **range_opt_in)
+    for bounds in (None, [1, 8], {"min": 1}, {"min": 9, "max": 8}, {"min": 1, "max": 2**31}):
+        put(pole_path, {**pole_definition, "constraint": {"type": "integer", "range": bounds}},
+            422, **range_opt_in)
+    put(pole_path, pole_definition, **range_opt_in)
+    put(pole_path, {**pole_definition, "constraint": {"type": "integer", "range": {"min": 2, "max": 8}}},
+        409, **range_opt_in)
+    assert request(pole_path, bearer=reader)[0] == 406
+    assert request(pole_path, bearer=reader, extra_headers={
+        "X-Erp4us-Classification-Constraints": "Numeric-range",
+    })[0] == 406
+    assert request(galvanized_path, bearer=reader, **range_opt_in)[0] == 406
+    retain(pole_path, pole_definition, opt_in=NUMERIC_RANGE)
+    retain(resolved(ATTRIBUTES, "Pole pairs"), candidates((poles, 1, "Polpaarzahl")))
+    retain(resolved(ATTRIBUTES, "Pole pairs"), candidates((poles, 1, "Polpaarzahl"),
+                                                        (bounded_poles, 1, "Pole pairs")), opt_in=NUMERIC_RANGE)
+    pole_list = f"{named(ATTRIBUTES, 'Pole pairs')}&limit=1"
+    pole_entries = sorted([attribute_entry(poles, definitions[poles]), attribute_entry(bounded_poles, pole_definition)],
+                          key=lambda row: row["id"])
+    retain(pole_list, {"items": [attribute_entry(poles, definitions[poles])]})
+    retain(pole_list, {"items": pole_entries[:1], "next_after": pole_entries[0]["id"]}, opt_in=NUMERIC_RANGE)
+    retain(f"{pole_list}&after={pole_entries[0]['id']}", {"items": pole_entries[1:]}, opt_in=NUMERIC_RANGE)
+
+    put(moisture_path, moisture_definition, 422, **range_opt_in)  # Unit is not registered yet.
+    register_unit("PCT")
+    for bounds in ({"min": "0", "max": "0.0"}, {"min": "19.125002", "max": "19.125001"},
+                   {"min": "0", "max": "19.1250001"}, {"min": "0", "max": 19},
+                   {"min": "0", "max": "19", "unit": "G"}):
+        put(moisture_path, {**moisture_definition, "constraint": {
+            "type": "decimal", "unit": "PCT", "range": bounds,
+        }}, 422, **range_opt_in)
+    put(moisture_path, {**moisture_definition, "localizations": {"de": {"label": "Holzfeuchte"}}},
+        **range_opt_in)
+    put(moisture_path, moisture_definition, 409, **range_opt_in)
+    assert request(localized(moisture_path), bearer=reader)[0] == 406
+    retain(localized(moisture_path), translated(moisture_definition, "Holzfeuchte"), opt_in=NUMERIC_RANGE)
+
+    bounded_motor = {"name": "Bounded motor", "attributes": [slot(bounded_poles, True)]}
+    board_v1 = {"name": "Timber board", "attributes": [slot(moisture, False)]}
+    put(class_path(bounded_motor_class, 1), bounded_motor)
+    put(class_path(board_class, 1), board_v1)
+    motor_path, _ = register_article("Motor with bounded pole pairs")
+    motor_current = f"{motor_path}/classification"
+    motor_rev1, motor_rev2 = (f"{motor_current}/revisions/{revision}" for revision in (1, 2))
+    motor_nominal = {"class_id": bounded_motor_class, "class_revision": 1, "values": []}
+    put(motor_rev1, motor_nominal, 422)  # Required even when the value is unknown.
+    for count in (0, 9):
+        put(motor_rev1, {**motor_nominal, "values": [value(bounded_poles, "integer", count)]}, 422)
+    assert request(motor_current, bearer=reader)[0] == 404
+    for count, path in ((1, motor_rev1), (8, motor_rev2)):
+        saved = {**motor_nominal, "values": [value(bounded_poles, "integer", count)]}
+        put(path, saved)
+        retain(path, saved, location=path)
+
+    board_path, board_article = register_article("Timber board")
+    board_current = f"{board_path}/classification"
+    board_rev1, board_rev2, board_rev3, board_rev4 = (f"{board_current}/revisions/{i}" for i in range(1, 5))
+    unknown_moisture = {"class_id": board_class, "class_revision": 1, "values": []}
+    put(board_rev1, unknown_moisture)
+    retain(board_rev1, unknown_moisture, location=board_rev1)
+    board_catalog = f"{class_path(board_class, 1)}/articles"
+
+    def exact_moisture(amount):
+        criterion = {"attribute_id": moisture, "type": "decimal", "value": amount, "unit": "PCT"}
+        return f"{board_catalog}?{urlencode(exact_query(criterion))}"
+
+    assert request(exact_moisture("0"), bearer=catalog_reader)[2] == {"items": []}
+    for amount, unit in ((None, "PCT"), ("19.125002", "PCT"), ("0", "G"), ("0.0", "PCT")):
+        put(board_rev2, {**unknown_moisture, "values": [value(moisture, "decimal", amount, unit=unit)]}, 422)
+    assert request(board_rev2, bearer=reader)[0] == 404
+    assert request(board_current, bearer=reader)[2] == unknown_moisture
+    for revision, amount, path in ((2, "0", board_rev2), (3, "19.125001", board_rev3)):
+        saved = {**unknown_moisture, "values": [value(moisture, "decimal", amount, unit="PCT")]}
+        put(path, saved)
+        assert request(exact_moisture(amount), bearer=catalog_reader)[2] == {
+            "items": [article_match(board_article, revision)],
+        }
+        retain(path, saved, location=path)
+        put(path, saved, 409)
+    retain(exact_moisture("19.125002"), {"items": []}, bearer=catalog_reader)
+    interval = {"attribute_id": moisture, "type": "decimal", "range": {"min": "10", "max": "12"}, "unit": "PCT"}
+    assert request(f"{board_catalog}?{urlencode(exact_query(interval))}", bearer=catalog_reader)[0] == 400
+
+    revised_definition = {"name": "Board moisture (revised)", "constraint": {
+        "type": "decimal", "unit": "PCT", "range": {"min": "10", "max": "19.125"},
+    }}
+    put(attribute_path(revised_moisture), revised_definition, **range_opt_in)
+    board_v2 = {**board_v1, "attributes": [slot(revised_moisture, False)]}
+    put(class_path(board_class, 2), board_v2)
+    new_board = {**unknown_moisture, "class_revision": 2}
+    put(board_rev4, {**new_board, "values": [value(revised_moisture, "decimal", "19.125001", unit="PCT")]}, 422)
+    put(board_rev4, new_board)
+    retain(board_current, new_board, location=board_rev4)
+    retain(class_path(board_class, 1), board_v1)
+    retain(moisture_path, moisture_definition, opt_in=NUMERIC_RANGE)
+    retain(attribute_path(revised_moisture), revised_definition, opt_in=NUMERIC_RANGE)
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
+        assert request(moisture_path, bearer=reader, scope=scope, **range_opt_in)[0] == 404
+        assert request(board_rev3, bearer=reader, scope=scope)[0] == 404
+        assert request(resolved(ATTRIBUTES, "Holzfeuchte"), bearer=reader, scope=scope,
+                       **range_opt_in)[2] == candidates()
+        put(class_path(board_class, 1), board_v1, 422, scope=scope)
+        put(board_rev1, unknown_moisture, 404, scope=scope)
+
     retain_pages(CLASSES, [
         class_entry(screw_class, 3, renamed_screw), class_entry(motor_class, 1, motor_v1),
         class_entry(bolt_class, 2, bolt_v2),
+        class_entry(bounded_motor_class, 1, bounded_motor), class_entry(board_class, 2, board_v2),
     ])
     retain_pages(ATTRIBUTES, [
         *(attribute_entry(key, definition) for key, definition in definitions.items()),
@@ -734,10 +851,9 @@ def exercise(request):
 def verify_persisted(request, checkpoints, **options):
     reader = token(subject="synthetic-classification-reader")
     catalog_reader = token(subject=CATALOG_READER)
-    for (path, boolean), (expected, location) in checkpoints.items():
+    for (path, opt_in), (expected, location) in checkpoints.items():
         bearer = catalog_reader if path.split("?")[0].endswith("/articles") else reader
-        status, headers, result = request(path, bearer=bearer, extra_headers=BOOLEAN_TYPES if boolean else None,
-                                          **options)
+        status, headers, result = request(path, bearer=bearer, extra_headers=dict(opt_in), **options)
         assert (status, result) == (200, expected), (path, status, result)
         assert headers.get("Content-Location") == location
     print("Article classification persisted with exact historical revisions and current discovery pages")

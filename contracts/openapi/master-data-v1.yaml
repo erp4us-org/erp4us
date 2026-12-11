@@ -26,11 +26,12 @@ paths:
       operationId: listClassificationAttributes
       parameters:
         - $ref: '#/components/parameters/ClassificationTypes'
+        - $ref: '#/components/parameters/ClassificationConstraints'
       description: >
         Requires master-data.classification.read. Lists reusable immutable definitions in the
         verified scope, ordered by canonical UUID text ascending. Pages are independent reads,
-        not a snapshot. An empty page is successful. Boolean definitions are excluded before
-        pagination unless opted into; keep the same opt-in when following a cursor.
+        not a snapshot. An empty page is successful. Boolean and bounded definitions are excluded
+        before pagination unless opted into independently; keep the same opt-ins across pages.
       responses:
         '200':
           description: A page of attribute definitions.
@@ -67,6 +68,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
       - $ref: '#/components/parameters/ClassificationId'
       - $ref: '#/components/parameters/ClassificationTypes'
+      - $ref: '#/components/parameters/ClassificationConstraints'
     get:
       operationId: getClassificationAttribute
       description: Requires master-data.classification.read. Resolves an immutable scoped definition.
@@ -80,7 +82,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
-        '406': { $ref: '#/components/responses/ClassificationTypeNotAccepted' }
+        '406': { $ref: '#/components/responses/ClassificationDefinitionNotAccepted' }
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: createClassificationAttribute
@@ -88,6 +90,9 @@ paths:
         Requires master-data.classification.define. Creates an immutable reusable definition at
         a caller-chosen UUID. Decimal unit codes must already exist in the verified scope.
         Boolean definitions require the type opt-in header (422 otherwise).
+        Bounded definitions require the constraint opt-in header (422 otherwise). Both
+        bounds are inclusive and required when range is present; min must not exceed max.
+        Decimal bounds are expressed in the definition's unit.
         An occupied UUID in this scope returns 409. Recover an uncertain write with GET;
         use the localized read to compare any submitted localizations.
       requestBody:
@@ -157,11 +162,13 @@ paths:
       - $ref: '#/components/parameters/ClassificationLocale'
       - $ref: '#/components/parameters/ClassificationTerm'
       - $ref: '#/components/parameters/ClassificationTypes'
+      - $ref: '#/components/parameters/ClassificationConstraints'
     get:
       operationId: resolveClassificationAttribute
       description: >
         Requires master-data.classification.read. Resolves exact matches among immutable
-        definitions in the verified scope, excluding Boolean definitions unless opted into.
+        definitions in the verified scope, excluding Boolean and bounded definitions unless
+        opted into independently.
       responses: &classificationResolutionResponses
         '200':
           description: The resolution outcome and up to two candidates in ascending UUID order.
@@ -191,6 +198,7 @@ paths:
       - $ref: '#/components/parameters/ClassificationId'
       - $ref: '#/components/parameters/ClassificationLocale'
       - $ref: '#/components/parameters/ClassificationTypes'
+      - $ref: '#/components/parameters/ClassificationConstraints'
     get:
       operationId: getLocalizedClassificationAttribute
       description: Requires master-data.classification.read. Resolves the exact immutable definition.
@@ -204,7 +212,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
-        '406': { $ref: '#/components/responses/ClassificationTypeNotAccepted' }
+        '406': { $ref: '#/components/responses/ClassificationDefinitionNotAccepted' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/classification/classes/{id}/revisions/{revision}/localized:
     parameters:
@@ -287,6 +295,7 @@ paths:
         recorded text, enum, signed 32-bit integer, canonical decimal or boolean value. Decimals require
         the exact unit code of the definition. No rounding, conversion, range, similarity or
         substitution inference. An unknown value never matches, including when filtering for zero or false.
+        An otherwise compatible exact value outside definition bounds matches no assignments.
         Results are ordered by canonical Article UUID text ascending. Pages are
         independent reads, not a snapshot. An empty page is successful.
       responses:
@@ -356,7 +365,8 @@ paths:
       description: >
         Requires master-data.classification.assign. Appends a complete nominal specification to
         an existing scoped Article, starting at revision 1. Each value must match the pinned
-        class revision, including its type, unit and enum choices. Each attribute may appear once.
+        class revision, including its type, unit, enum choices and inclusive numeric bounds.
+        An out-of-range value is rejected before persistence (422). Each attribute may appear once.
         Omit unknown optional values; explicit integer 0, decimal "0" and boolean false are known.
         A class revision with any boolean slot requires the type opt-in header (422 otherwise). Later
         assignments keep the same class ID and use the same or a newer published class revision.
@@ -1175,6 +1185,14 @@ components:
         Opt into the boolean v1 variant. One header with the exact value boolean opts in;
         absence or any other value retains legacy behavior. This is not a permission.
       schema: { type: string, const: boolean }
+    ClassificationConstraints:
+      in: header
+      name: X-Erp4us-Classification-Constraints
+      description: >
+        One header with the exact value numeric-range opts into bounded definitions.
+        Absence or any other value leaves bounded definitions unavailable on definition reads
+        and writes. Independent of the boolean opt-in; grants no permission.
+      schema: { type: string, const: numeric-range }
     ClassificationId:
       in: path
       name: id
@@ -1203,8 +1221,13 @@ components:
       required: true
       schema: { type: string, format: uuid }
   responses:
+    ClassificationDefinitionNotAccepted:
+      description: The scoped definition requires the corresponding boolean or numeric-range opt-in.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
     ClassificationTypeNotAccepted:
-      description: This scoped record contains a boolean definition or value; opt into the boolean v1 variant to read it.
+      description: This scoped assignment contains a boolean value; opt into the boolean v1 variant to read it.
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
@@ -1418,13 +1441,34 @@ components:
               additionalProperties: false
               required: [type]
               properties:
-                type: { enum: [text, integer, boolean] }
+                type: { enum: [text, boolean] }
+            - type: object
+              additionalProperties: false
+              required: [type]
+              properties:
+                type: { const: integer }
+                range:
+                  type: object
+                  additionalProperties: false
+                  description: Inclusive signed 32-bit bounds. The owner requires min <= max.
+                  required: [min, max]
+                  properties:
+                    min: &classificationInteger { type: integer, minimum: -2147483648, maximum: 2147483647 }
+                    max: *classificationInteger
             - type: object
               additionalProperties: false
               required: [type, unit]
               properties:
                 type: { const: decimal }
                 unit: { $ref: '#/components/schemas/PackUnitCode' }
+                range:
+                  type: object
+                  additionalProperties: false
+                  description: Inclusive bounds in the enclosing unit. The owner requires exact min <= max.
+                  required: [min, max]
+                  properties:
+                    min: { $ref: '#/components/schemas/ClassificationDecimal' }
+                    max: { $ref: '#/components/schemas/ClassificationDecimal' }
             - type: object
               additionalProperties: false
               required: [type, allowed_values]

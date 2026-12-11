@@ -10,8 +10,8 @@ pub(crate) use repository::ensure_indexes;
 use self::{
     model::{Assignment, Attribute, Class, Object},
     repository::{
-        ASSIGNMENTS, ATTRIBUTES, CLASSES, CURRENT_ASSIGNMENTS, CURRENT_CLASSES, Record,
-        append_with_current, attributes, collection, read,
+        ASSIGNMENTS, ATTRIBUTES, AttributeVisibility, CLASSES, CURRENT_ASSIGNMENTS,
+        CURRENT_CLASSES, Record, append_with_current, attributes, collection, read,
     },
 };
 use crate::{
@@ -39,11 +39,27 @@ const READ: &str = "master-data.classification.read";
 const DEFINE: &str = "master-data.classification.define";
 const ASSIGN: &str = "master-data.classification.assign";
 const CLASSIFICATION_TYPES: &str = "x-erp4us-classification-types";
+const CLASSIFICATION_CONSTRAINTS: &str = "x-erp4us-classification-constraints";
+
+fn opted_in(headers: &HeaderMap, name: &'static str, feature: &str) -> bool {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    matches!((values.next(), values.next()), (Some(value), None) if value == feature)
+}
 
 fn accepts_boolean(headers: &HeaderMap) -> bool {
-    let values = headers.get_all(CLASSIFICATION_TYPES);
-    let mut values = values.iter();
-    matches!((values.next(), values.next()), (Some(value), None) if value == "boolean")
+    opted_in(headers, CLASSIFICATION_TYPES, "boolean")
+}
+
+fn accepts_range(headers: &HeaderMap) -> bool {
+    opted_in(headers, CLASSIFICATION_CONSTRAINTS, "numeric-range")
+}
+
+fn attribute_visibility(headers: &HeaderMap) -> AttributeVisibility {
+    AttributeVisibility {
+        include_boolean: accepts_boolean(headers),
+        include_ranges: accepts_range(headers),
+    }
 }
 
 fn require_boolean_opt_in(headers: &HeaderMap, has_boolean: bool) -> Result<()> {
@@ -134,6 +150,7 @@ enum Rejection {
     Invalid(&'static str),
     Missing,
     TypeNotAccepted,
+    RangeNotAccepted,
     Conflict,
     Database(mongodb::error::Error),
 }
@@ -152,6 +169,10 @@ impl IntoResponse for Rejection {
             Self::TypeNotAccepted => problem(
                 StatusCode::NOT_ACCEPTABLE,
                 "Boolean classification requires type opt-in",
+            ),
+            Self::RangeNotAccepted => problem(
+                StatusCode::NOT_ACCEPTABLE,
+                "Numeric classification bounds require constraint opt-in",
             ),
             Self::Conflict => problem(StatusCode::CONFLICT, "Classification revision conflict"),
             Self::Database(error) => unavailable("article_classification", error),
@@ -243,6 +264,9 @@ async fn read_attribute(
     if record.body.is_boolean() && !accepts_boolean(headers) {
         return Err(Rejection::TypeNotAccepted);
     }
+    if record.body.has_range() && !accepts_range(headers) {
+        return Err(Rejection::RangeNotAccepted);
+    }
     Ok(record)
 }
 
@@ -256,6 +280,11 @@ async fn create_attribute(
     let id = id(&key)?;
     let mut attribute = body(command)?;
     require_boolean_opt_in(&headers, attribute.is_boolean())?;
+    if attribute.has_range() && !accepts_range(&headers) {
+        return Err(Rejection::Invalid(
+            "Numeric classification bounds require constraint opt-in",
+        ));
+    }
     attribute.validate().map_err(Rejection::Invalid)?;
     if let Some(unit) = attribute.unit()
         && !store.unit_code_exists(scope, unit).await?

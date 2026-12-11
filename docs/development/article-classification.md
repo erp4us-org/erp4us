@@ -280,10 +280,57 @@ discovery in scopes containing them can fail when a page reaches one.
 Keep a boolean-aware owner in scopes using boolean classification. Legacy
 Article operations remain independent of classification.
 
-Later #435 slices cover range and multi-select, cardinality beyond one,
-localized labels/synonyms and validation previews. Authorized facets,
-range filters and Article detail
-integration belong to #437. External taxonomy mapping and
+## Inclusive numeric definition bounds
+
+[#490](https://github.com/erp4us-org/erp4us/issues/490) lets a Master Data
+steward bound a reusable integer or exact-decimal definition. For example:
+
+```json
+{"name":"Motor pole pairs","constraint":{"type":"integer","range":{"min":1,"max":8}}}
+```
+
+```json
+{"name":"Board moisture","constraint":{"type":"decimal","unit":"PCT","range":{"min":"0","max":"19.125001"}}}
+```
+
+`PCT` is an example registered unit code; use the unit registered in the
+verified scope. Both bounds are required when `range` is present and `min`
+must be less than or equal to `max`. Endpoints are inclusive. Integer bounds
+are signed 32-bit JSON integers. Decimal bounds use the same canonical,
+nonnegative decimal strings as nominal values, with at most 18 whole digits
+and six fractional digits. Both bounds use the definition's unit; values in
+another unit are rejected. There is no rounding or conversion.
+
+Send `X-Erp4us-Classification-Constraints: numeric-range` for bounded
+attribute writes and definition discovery. It is independent of the Boolean
+opt-in and grants no permission. Without it, attribute list and resolution
+exclude bounded definitions before pagination or matching, exact definition
+reads (including localized reads) return 406, and bounded definition writes
+return 422. Keep the same opt-ins across pages. Existing unbounded definitions,
+class bodies, assignments and catalog response shapes are unchanged.
+
+A known nominal value must satisfy the immutable bounds before the owner can
+save the assignment or its current projection. To record an unknown optional
+value, omit that slot from `values`; do not send `null` or substitute zero.
+An omitted required slot is invalid. The same definition ID always resolves
+to the original bounds. To change bounds, create a new definition ID and
+publish a class revision referencing it; historical assignments still resolve
+through their original class revision. Duplicate writes retain the existing
+409 and readback behavior.
+
+Definition bounds validate a single recorded nominal fact. The catalog still
+supports exact equality criteria only: an otherwise compatible exact value
+outside the definition bounds matches no assignments. Interval predicates
+such as finding boards with moisture between 10% and 12%, or recording an
+interval as the nominal value, are outside this slice.
+
+No migration or index change is required. Once bounded definitions are in
+use, retain a range-aware owner: an earlier owner cannot decode these
+definitions. Shared demo seeds and frozen Alpha.3 are unchanged.
+
+Later #435 slices cover multi-select, cardinality beyond one and validation
+previews. Authorized facets, range filters and Article detail integration
+belong to #437. External taxonomy mapping and
 measured facts are separate. Before allowing reclassification or revisions of
 an attribute under the same ID: what compatibility and migration rules should
 preserve the meaning of existing assignments and saved filters?
