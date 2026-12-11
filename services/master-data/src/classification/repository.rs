@@ -254,25 +254,30 @@ pub(super) async fn list_assigned(
     store: &Store,
     scope: Scope,
     class: (Uuid, i32),
-    exact: Option<(Uuid, &str, &str)>,
+    exact: &[(Uuid, &str, &str)],
     after: Option<Uuid>,
     limit: u8,
 ) -> Result<(Vec<Record<Assignment>>, Option<Uuid>)> {
     let mut selector = Store::scope_selector(scope);
     selector.extend(doc! { "body.class_id": class.0.to_string(), "body.class_revision": class.1 });
-    let index = if let Some((attribute_id, kind, value)) = exact {
-        // All three terms must match the same assignment slot.
-        selector.insert(
-            "body.values",
-            doc! { "$elemMatch": {
+    let predicate = |(attribute_id, kind, value): &(Uuid, &str, &str)| {
+        // All three terms of each criterion must match the same assignment slot.
+        doc! { "body.values": { "$elemMatch": {
                 "attribute_id": attribute_id.to_string(),
-                "nominal.type": kind,
-                "nominal.value": value,
-            }},
-        );
-        EXACT_ARTICLES_INDEX
-    } else {
-        CLASS_ARTICLES_INDEX
+                "nominal.type": *kind,
+                "nominal.value": *value,
+        }}}
+    };
+    let index = match exact {
+        [] => CLASS_ARTICLES_INDEX,
+        [criterion] => {
+            selector.extend(predicate(criterion));
+            EXACT_ARTICLES_INDEX
+        }
+        criteria => {
+            selector.insert("$and", criteria.iter().map(predicate).collect::<Vec<_>>());
+            EXACT_ARTICLES_INDEX
+        }
     };
     page(
         &collection(store.database(), CURRENT_ASSIGNMENTS),

@@ -158,6 +158,27 @@ paths:
         description: Exact case-sensitive value, without trimming, normalization or conversion.
         schema: { $ref: '#/components/schemas/ClassificationText' }
       - in: query
+        name: criteria
+        description: >
+          One URL-encoded JSON array (at most 8192 bytes after URL decoding).
+          Do not combine with attribute_id, type or value. Each definition ID
+          must be distinct and belong to the selected class revision. All
+          criteria must match, regardless of order.
+        content:
+          application/json:
+            schema:
+              type: array
+              minItems: 2
+              maxItems: 4
+              items:
+                type: object
+                additionalProperties: false
+                required: [attribute_id, type, value]
+                properties:
+                  attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+                  type: { type: string, enum: [text, enum] }
+                  value: { $ref: '#/components/schemas/ClassificationText' }
+      - in: query
         name: after
         description: Exclusive Article ID position; reuse the same scope, class revision and filter.
         schema: { $ref: '#/components/schemas/ClassificationId' }
@@ -170,7 +191,7 @@ paths:
         Requires master-data.classification.read and master-data.article.read in the verified scope.
         Lists Articles whose current assignment is pinned to the exact published class revision in
         the path. A historical class revision remains eligible; historical assignments do not.
-        Omit all three attribute parameters to list by class revision alone, including
+        Omit criteria and all three legacy attribute parameters to list by class revision alone, including
         assignments where an optional value is unknown. A value filter matches only an explicitly
         recorded text or enum value; an unknown value never matches. No similarity or substitution
         inference. Results are ordered by canonical Article UUID text ascending. Pages are
@@ -181,7 +202,11 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ClassifiedArticlePage' }
-        '400': { $ref: '#/components/responses/Problem' }
+        '400':
+          description: Malformed, mixed or out-of-bounds filters, duplicate definition IDs, or invalid pagination.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404':

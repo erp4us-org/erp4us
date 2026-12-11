@@ -123,9 +123,15 @@ def check_article_classification(api):
     assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/ClassifiedArticlePage",
     }
-    query = {p["name"]: p["schema"] for p in path["parameters"] if p.get("in") == "query"}
-    assert set(query) == {"attribute_id", "type", "value", "after", "limit"}
-    assert query["type"]["enum"] == ["text", "enum"]
+    query = {p["name"]: p for p in path["parameters"] if p.get("in") == "query"}
+    assert set(query) == {"attribute_id", "type", "value", "criteria", "after", "limit"}
+    assert query["type"]["schema"]["enum"] == ["text", "enum"]
+    assert not query["criteria"].get("required")
+    criteria = query["criteria"]["content"]["application/json"]["schema"]
+    assert (criteria["type"], criteria["minItems"], criteria["maxItems"]) == ("array", 2, 4)
+    assert set(criteria["items"]["required"]) == {"attribute_id", "type", "value"}
+    assert criteria["items"]["properties"]["type"] == query["type"]["schema"]
+    assert criteria["items"]["additionalProperties"] is False
     page = api_validator(api, "ClassifiedArticlePage", path=OPENAPI)
     item = {"id": str(uuid4()), "sku": "NM-SCREW", "name": "Fastening screw",
             "revision": 1, "assignment_revision": 2}
