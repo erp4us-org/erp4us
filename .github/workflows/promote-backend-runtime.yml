@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       review:
-        description: Reviewed candidate JSON (source attempts, artifact IDs and digests, destination-map digest)
+        description: Reviewed candidate JSON (source attempts, artifact IDs, digests and optional prior Backend)
         type: string
         required: true
       publish:
@@ -20,7 +20,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: development-backend-runtime-promotion
+  # Read-only rehearsals cannot compete for the serialized package writer.
+  group: ${{ inputs.publish && 'development-backend-runtime-promotion' || format('development-backend-runtime-rehearsal-{0}', github.run_id) }}
   cancel-in-progress: false
 
 env:
@@ -36,7 +37,7 @@ jobs:
       evidence_id: ${{ steps.evidence.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, fetch-depth: 0 }
       - name: Fetch and verify exact reviewed candidates
         env:
           GH_TOKEN: ${{ github.token }}
@@ -54,6 +55,8 @@ jobs:
             exit 1
           fi
           printf 'Verified preflight handoff: %s\n' "$handoff" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.candidate_selection.roles // {} | to_entries[] | "- `\(.key)`: \(.value.decision)"' \
+            "$RUNNER_TEMP/verified/handoff.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Re-scan the exact Linux amd64 manifests
         id: qualification
         env:
@@ -83,7 +86,7 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, fetch-depth: 0 }
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           artifact-ids: ${{ needs.verify.outputs.evidence_id }}

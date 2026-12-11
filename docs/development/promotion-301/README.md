@@ -171,6 +171,81 @@ overwrite tags, change package visibility, or bypass verification. Platform
 owns clean-host intake, joint runtime qualification and any deployment
 rollback.
 
+## Incremental selection (#496)
+
+From a checkout of the reviewed publisher, generate the same dispatch input
+from **explicit** canonical CI run and attempt IDs. This read-only command
+looks up and validates the artifact ID, ZIP digest and same-attempt jobs.
+It does not download the archive, dispatch Actions or access GHCR.
+
+```sh
+python3 scripts/quality/promote-backend-runtime.py select \
+  --selected "$run" "$attempt" --previous "$earlier_run" "$earlier_attempt" \
+  --destinations docs/development/promotion-301/destinations.json \
+  > candidate-review.json
+```
+
+Omit `--previous` to generate the existing schema 1 review. Add
+`--include-registry` to select Registry from the same **current** attempt;
+schema 1 and 2 both accept a separately reviewed Registry input as before.
+Incremental schema 2 compares two distinct successful canonical `main` push
+revisions within the existing archive lifetime. Review the generated JSON
+and follow the same dry-run and approval procedure above. The dry-run
+summary lists the decisions per role. Read-only rehearsals have their
+own concurrency slots; all publication dispatches keep the same
+serialized writer group.
+
+- CI still builds, scans and tests the currently selected images in its
+  own attempt. The publisher checks the older archive only when its
+  revision is an ancestor and the tracked build inputs match. The
+  conservative fingerprint includes the whole Docker workspace context
+  (including `Cargo.lock`, local/transitive sources and Dockerfile pins),
+  builder workflow/actions, and scanner/qualification scripts. A changed
+  included input or unfamiliar ignore rule selects the fresh images.
+- Even with matching inputs, each role must have equivalent OCI
+  manifests (including identical layer descriptors) and runtime config
+  (including entrypoint, environment and filesystem diff IDs). Only the
+  source revision label and non-runtime build timestamps/history, and
+  the config descriptor's resulting hash and size, may differ.
+  If a role differs, use its current tested digest. If supplied older
+  evidence is missing, expired or untrusted, verification fails; review
+  the current-only selection and rehearse it under schema 1.
+- In schema 2 the receipt's `candidate_selection` binds the current
+  qualified revision, original review identity, matching inputs digest
+  when applicable, and each role's current tested manifest and reuse
+  decision. Each published `images[].artifact` still identifies the
+  **original build** in `artifacts`, with its original tag and revision
+  label. Reused manifests still undergo the fresh scan, collision check
+  and digest readback. A matching existing tag avoids the copy.
+- Registry, the proof variants and the Alpha.3 selection are outside
+  reuse. Consumers must read the per-role immutable references and
+  both revisions; a consumer that only supports schema 1 should keep
+  using the non-incremental selection. Matching Backend inputs do not
+  establish compatibility with a separately built Workspace digest.
+
+This slice deduplicates publication, not the current CI build. The
+workspace context deliberately invalidates reuse on changes in another
+included service because `COPY . .` is shared. To skip a producer build
+later, first review a demonstrably complete per-role context and a
+same-attempt Compose transfer that tests the selected OCI while retaining
+its original build record. Durable evidence beyond Actions retention
+and a move to one approval also need separate reviewed decisions.
+
+### Proof vs. standard runtime
+
+The [owner capability matrix](../alpha3-owner-execution.md) documents
+the gap: the Automation lane exercises receiving on the proof Inventory
+image and production/dispatch on the proof Inventory, Manufacturing and
+Sales images. The standard published roles do not carry those feature
+combinations. Keep the two evidence tracks distinct. For the smallest
+follow-up, first qualify scoped reads and a non-binding Sales draft on
+the exact standard digests (including OIDC, denials, replay and restart). If
+installed receiving is required, review the Inventory activation and
+runtime profile with its owner first; qualification of full production
+and dispatch additionally needs reviewed Manufacturing and Sales images.
+Run the selected scenario against those same immutable images before
+claiming the corresponding installed capability.
+
 ## Follow-up evaluation (#475)
 
 Keep the existing Backend and [Workspace](https://github.com/erp4us-org/erp4us-ui/issues/81)

@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import chdir
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -23,6 +24,7 @@ sys.path.insert(0, str(SCRIPT.parent))
 try:
     SPEC.loader.exec_module(promotion)
     PUBLISH_SPEC.loader.exec_module(publisher)
+    import runtime_inputs
 finally:
     sys.path.pop(0)
 backend = promotion.backend
@@ -52,55 +54,55 @@ class RuntimePromotionTest(unittest.TestCase):
     def time(self, seconds):
         return (self.now + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def build_inputs(self):
+    def build_inputs(self, *, backend_commit="1" * 40, changed_role=None, run_id=42, artifact_id=99):
         for kind, (repo, workflow, names) in promotion.PRODUCERS.items():
             if kind == "registry":
                 continue
-            sha = ("1" if kind == "backend" else "2") * 40
+            sha = backend_commit if kind == "backend" else "2" * 40
             bundle = self.root / kind
             bundle.mkdir()
             source = {"repository": repo, "ref": "refs/heads/main", "event": "push",
-                      "commit": sha, "run_id": "42", "run_attempt": "3"}
+                      "commit": sha, "run_id": str(run_id), "run_attempt": "3"}
             artifact_name = f"ui-runtime-candidate-linux-amd64-{sha}"
             if kind == "backend":
                 artifact_name = f"backend-runtime-linux-amd64-{sha}-3"
                 for role in promotion.BACKEND_ROLES:
-                    self.make_image(bundle, role, source)
+                    self.make_image(bundle, role, source, changed_runtime=role == changed_role)
                 index = backend.candidate(bundle, {role: role for role in promotion.BACKEND_ROLES}, source)
                 json_file(bundle / backend.INDEX, index)
             else:
                 self.make_image(bundle, promotion.UI_ROLE, source)
 
-            self.review[kind] = {"run_id": 42, "run_attempt": 3, "artifact_id": 99,
+            self.review[kind] = {"run_id": run_id, "run_attempt": 3, "artifact_id": artifact_id,
                                  "event": "push", "commit": sha}
             successful = {"status": "completed", "conclusion": "success"}
             origin = {"id": 13, "full_name": repo}
             json_file(self.root / f"{kind}-run.json", successful | {
-                "id": 42, "run_attempt": 3, "path": workflow, "head_branch": "main",
+                "id": run_id, "run_attempt": 3, "path": workflow, "head_branch": "main",
                 "head_sha": sha, "event": "push", "repository": origin, "head_repository": origin,
             })
             json_file(self.root / f"{kind}-jobs.json", [
-                successful | {"id": i, "name": name, "run_id": 42, "run_attempt": 3, "head_sha": sha,
+                successful | {"id": i, "name": name, "run_id": run_id, "run_attempt": 3, "head_sha": sha,
                               "started_at": self.time(-300), "completed_at": self.time(-10)}
                 for i, name in enumerate(names, 1)
             ])
             json_file(self.root / f"{kind}-artifact.json", {
-                "id": 99, "name": artifact_name, "expired": False, "created_at": self.time(-20),
+                "id": artifact_id, "name": artifact_name, "expired": False, "created_at": self.time(-20),
                 "expires_at": self.time(3600), "workflow_run": {
-                    "id": 42, "repository_id": 13, "head_repository_id": 13,
+                    "id": run_id, "repository_id": 13, "head_repository_id": 13,
                     "head_branch": "main", "head_sha": sha,
                 },
             })
             self.pack(kind)
 
-    def make_image(self, root, role, source):
+    def make_image(self, root, role, source, *, changed_runtime=False):
         ui = role == promotion.UI_ROLE
         runtime = root / ("runtime" if ui else role)
         runtime.mkdir()
         scan = root / "scan" if ui else runtime
         scan.mkdir(exist_ok=True)
         tar = runtime / ("ui.oci.tar" if ui else backend.ARCHIVE)
-        diff_ids = ["sha256:" + "3" * 64]
+        diff_ids = ["sha256:" + ("4" if changed_runtime else "3") * 64]
         archive, _ = build_archive(arch="amd64", config={
             "os": "linux", "architecture": "amd64", "rootfs": {"diff_ids": diff_ids},
             "config": {"User": "101:101" if ui else "10001:10001",
@@ -122,7 +124,8 @@ class RuntimePromotionTest(unittest.TestCase):
             for name in promotion.UI_IDENTITIES:
                 (scan / name).write_bytes((runtime / name).read_bytes())
             (runtime / "archive.sha256").write_text(f"{backend.checksum(tar)}  {tar.name}\n")
-            (root / "workflow-run.txt").write_text("https://github.com/erp4us-org/erp4us-ui/actions/runs/42/attempts/3\n")
+            (root / "workflow-run.txt").write_text(
+                f"https://github.com/erp4us-org/erp4us-ui/actions/runs/{source['run_id']}/attempts/3\n")
         else:
             json_file(runtime / backend.RECEIPT, backend.receipt(runtime, role, source))
 
@@ -257,6 +260,8 @@ class RuntimePromotionTest(unittest.TestCase):
     def test_backend_dry_run_and_separate_optional_registry(self):
         _, standard = self.prepare_backend("backend")
         self.assertEqual(len(standard["images"]), 7)
+        self.assertEqual(standard["schema_version"], 1)
+        self.assertNotIn("candidate_selection", standard)
         self.assertEqual(set(standard["excluded_roles"]), {"registry"})
         self.add_registry()
         work, full = self.prepare_backend("backend", "registry", directory="with-registry")
@@ -270,6 +275,83 @@ class RuntimePromotionTest(unittest.TestCase):
             self.assertEqual([manifest["digest"] for manifest in manifests], [image["manifest_digest"]])
             for key in ("manifest_digest", "config_digest"):
                 self.assertEqual(image[key], self.digest(layout / "blobs/sha256" / image[key][7:]))
+
+    def incremental_review(self):
+        previous = self.root / publisher.REUSE
+        previous.mkdir()
+        with patch.object(self, "root", previous), patch.object(self, "review", {}):
+            self.build_inputs(backend_commit="0" * 40, changed_role="sales", run_id=41, artifact_id=98)
+            old_identity = self.review["backend"]
+        return publisher.validate_review(self.backend_review("backend") | {
+            "schema_version": 2, publisher.REUSE: old_identity,
+        })
+
+    def test_incremental_reuses_only_equivalent_runtime_with_distinct_attribution(self):
+        review = self.incremental_review()
+        work = self.root / "verified"
+        fingerprint = "sha256:" + "a" * 64
+        with patch.object(publisher, "matching_build_inputs", return_value=fingerprint):
+            handoff = publisher.prepare(review, self.destinations, self.root, work)
+        selected = handoff["candidate_selection"]
+        self.assertEqual(selected["source"]["commit"], review["backend"]["commit"])
+        self.assertEqual(selected["matching_build_inputs_digest"], fingerprint)
+        self.assertNotEqual(handoff["artifacts"]["backend"]["id"], handoff["artifacts"][publisher.REUSE]["id"])
+        for image in handoff["images"]:
+            role = image["role"]
+            original = handoff["artifacts"][image["artifact"]]["source"]
+            tested, *_ = backend.inspect_runtime(self.root / "backend" / role / backend.ARCHIVE)
+            self.assertEqual(selected["roles"][role]["selected_attempt_manifest_digest"], tested)
+            if role == "sales":
+                self.assertEqual(selected["roles"][role]["decision"], "runtime-differs")
+                self.assertEqual(image["manifest_digest"], tested)
+                self.assertEqual(original["commit"], review["backend"]["commit"])
+                self.assertEqual(original["run_id"], "42")
+            else:
+                self.assertEqual(selected["roles"][role]["decision"], "reuse")
+                self.assertNotEqual(image["manifest_digest"], tested)
+                self.assertEqual(original["commit"], review[publisher.REUSE]["commit"])
+                self.assertEqual(image["candidate_tag"], f"dev-{original['commit']}-run-41-3")
+
+    def test_incremental_falls_back_without_opening_previous_archive_on_input_change(self):
+        review = self.incremental_review()
+        (self.root / publisher.REUSE / "backend.zip").unlink()
+        with patch.object(publisher, "matching_build_inputs", return_value=None):
+            handoff = publisher.prepare(review, self.destinations, self.root, self.root / "verified")
+        self.assertNotIn(publisher.REUSE, handoff["artifacts"])
+        self.assertEqual({image["artifact"] for image in handoff["images"]}, {"backend"})
+        self.assertEqual({record["decision"] for record in handoff["candidate_selection"]["roles"].values()},
+                         {"inputs-differ"})
+
+    def test_incremental_denies_stale_evidence_and_untrusted_producers(self):
+        review = self.incremental_review()
+        with patch.object(self, "root", self.root / publisher.REUSE):
+            self.change_metadata("backend", "artifact", expires_at=self.time(-1))
+        with patch.object(publisher, "matching_build_inputs", return_value="sha256:" + "a" * 64):
+            with self.assertRaisesRegex(ValueError, "Artifact is expired"):
+                publisher.prepare(review, self.destinations, self.root, self.root / "verified-1")
+            self.change_metadata("backend", "run", head_branch="feature")
+            with self.assertRaisesRegex(ValueError, "unexpected head_branch"):
+                publisher.prepare(review, self.destinations, self.root, self.root / "verified-2")
+        with self.assertRaisesRegex(ValueError, "distinct canonical main push revisions"):
+            publisher.validate_review(review | {
+                publisher.REUSE: review[publisher.REUSE] | {"event": "workflow_dispatch"},
+            })
+
+    def test_select_resolves_exact_attempt_and_rejects_ambiguous_artifact(self):
+        run = backend.read_json(self.root / "backend-run.json")
+        artifact = backend.read_json(self.root / "backend-artifact.json")
+        jobs = backend.read_json(self.root / "backend-jobs.json")
+        extra_attempt = artifact | {"id": 98, "name": artifact["name"][:-1] + "2"}
+        with patch.object(publisher, "gh_json", side_effect=[run, artifact]) as gh:
+            with patch.object(publisher, "gh_pages", side_effect=[jobs, [extra_attempt, artifact]]):
+                self.assertEqual(publisher.select_attempt(42, 3, ("backend",)),
+                                 {"backend": self.review["backend"]})
+            self.assertTrue(gh.call_args_list[0].args[0].endswith("/runs/42/attempts/3"))
+            self.assertTrue(gh.call_args_list[1].args[0].endswith("/artifacts/99"))
+        with patch.object(publisher, "gh_json", return_value=run), \
+                patch.object(publisher, "gh_pages", side_effect=[jobs, [artifact, artifact]]):
+            with self.assertRaisesRegex(ValueError, "Expected exactly one artifact"):
+                publisher.select_attempt(42, 3, ("backend",))
 
     def test_rejects_unqualified_optional_registry_and_off_map_destination(self):
         self.add_registry()
@@ -332,3 +414,51 @@ class RuntimePromotionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Registry readback mismatch"):
                     publisher.publish(*args)
             self.assertFalse(self.output.exists())
+            with patch.object(publisher, "tag_present", return_value=True), \
+                    patch.object(publisher, "readback", side_effect=lambda image: {
+                        "reference": image["expected_reference"], "manifest_digest": image["manifest_digest"],
+                        "config_digest": image["config_digest"],
+                    }) as readback:
+                registry.reset_mock()
+                publisher.publish(*args)
+                registry.assert_not_called()
+                self.assertEqual(readback.call_count, 7)
+                self.assertEqual(len(backend.read_json(self.output)["images"]), 7)
+
+
+class RuntimeBuildInputsTest(unittest.TestCase):
+    def test_source_comparison_includes_workspace_inputs_and_policy(self):
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            def commit(files):
+                for name, value in files.items():
+                    path = Path(name)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                runtime_inputs.git("add", ".")
+                runtime_inputs.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                   "-c", "commit.gpgsign=false", "commit", "-qm", "Synthetic input")
+                return runtime_inputs.git("rev-parse", "HEAD").decode().strip()
+
+            runtime_inputs.git("init", "-q")
+            original = commit({
+                ".dockerignore": "**\n!Cargo.lock\n!Cargo.toml\n!services/\n!crates/\n!third-party/\n",
+                "crates/transitive/src/lib.rs": "// transitive dependency",
+                "Cargo.lock": "locked crates",
+                "services/sales/Dockerfile": "FROM pinned-base\n",
+                "third-party/patch/lib.rs": "// local patch",
+                ".github/workflows/ci.yml": "# builder pin",
+            })
+            docs_only = commit({"docs/notes.md": "notes"})
+            self.assertEqual(runtime_inputs.matching_build_inputs(original, docs_only),
+                             runtime_inputs.backend_build_inputs(original))
+            self.assertIsNone(runtime_inputs.matching_build_inputs(docs_only, original))
+            previous = docs_only
+            for path in ("crates/transitive/src/lib.rs", "Cargo.lock", "services/sales/Dockerfile",
+                         "third-party/patch/lib.rs", ".github/workflows/ci.yml"):
+                selected = commit({path: "changed input"})
+                with self.subTest(path=path):
+                    self.assertIsNone(runtime_inputs.matching_build_inputs(previous, selected))
+                previous = selected
+            unknown = commit({".dockerignore": "**\n!*/extra/**\n"})
+            later = commit({"docs/notes.md": "more notes"})
+            self.assertIsNone(runtime_inputs.matching_build_inputs(unknown, later))

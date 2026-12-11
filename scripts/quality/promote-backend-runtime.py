@@ -15,6 +15,7 @@ from zipfile import BadZipFile
 import runtime_promotion as promotion
 from image_evidence import read_blob, read_index, select_image
 from runtime_candidate import checksum, read_json, require_main, verify_role, verify_scan, write_json
+from runtime_inputs import matching_build_inputs
 
 
 REGISTRY = promotion.REGISTRY_ROLE
@@ -22,6 +23,7 @@ MEMBERS = {
     "backend": promotion.BACKEND_MEMBERS,
     REGISTRY: {*promotion.backend.EVIDENCE_FILES, promotion.backend.RECEIPT},
 }
+REUSE = "reuse_backend"
 DESTINATIONS = {
     role: f"ghcr.io/erp4us-org/erp4us-runtime-{role}"
     for role in (*promotion.BACKEND_ROLES, REGISTRY)
@@ -46,34 +48,83 @@ def workflow_run():
             ("repository", "workflow_ref", "sha", "run_id", "run_attempt")}
 
 
-def read_review(path):
-    review = json.loads(path.read_bytes(), object_pairs_hook=promotion.unique_object)
-    if set(review) not in ({"schema_version", "backend", "destinations_digest"},
-                          {"schema_version", "backend", REGISTRY, "destinations_digest"}):
+def validate_review(review):
+    required = {"schema_version", "backend", "destinations_digest"}
+    allowed = required | {REGISTRY, REUSE}
+    if not isinstance(review, dict) or not required <= review.keys() <= allowed:
         raise ValueError("Unexpected or missing fields in backend promotion review")
-    promotion.require_fields(review, {"schema_version": 1}, "Review")
-    for kind in MEMBERS.keys() & review.keys():
+    promotion.require_fields(review, {"schema_version": 2 if REUSE in review else 1}, "Review")
+    for kind in {*MEMBERS, REUSE} & review.keys():
         promotion.validate_identity(review[kind])
+    if REUSE in review and (
+        review[REUSE]["event"] != "push" or review["backend"]["event"] != "push"
+        or review[REUSE]["commit"] == review["backend"]["commit"]
+    ):
+        raise ValueError("Incremental selection requires distinct canonical main push revisions")
     return review
 
 
-def fetch(review, inputs):
+def shared_inputs(review):
+    if REUSE in review:
+        return matching_build_inputs(review[REUSE]["commit"], review["backend"]["commit"])
+    return None
+
+
+def gh_json(endpoint):
+    return json.loads(subprocess.check_output(["gh", "api", endpoint]))
+
+
+def gh_pages(endpoint, key):
+    pages = subprocess.check_output(["gh", "api", "--paginate", endpoint])
+    return json.loads(subprocess.check_output(["jq", "-es", f"[.[].{key}[]]"], input=pages))
+
+
+def select_attempt(run_id, attempt, kinds):
+    """Resolve immutable review IDs using only Actions metadata."""
+    if run_id < 1 or attempt < 1:
+        raise ValueError("Expected positive run and attempt IDs")
+    api = f"repos/{promotion.BACKEND_WORKFLOW[0]}/actions"
+    endpoint = f"{api}/runs/{run_id}/attempts/{attempt}"
+    run = gh_json(endpoint)
+    jobs = gh_pages(endpoint + "/jobs", "jobs")
+    artifacts = gh_pages(f"{api}/runs/{run_id}/artifacts", "artifacts")
+    commit = run["head_sha"]
+    selected = {}
+    for kind in kinds:
+        name = f"{kind}-runtime-linux-amd64-{commit}-{attempt}"
+        matches = [artifact for artifact in artifacts if artifact["name"] == name]
+        if len(matches) != 1:
+            raise ValueError(f"Expected exactly one artifact named {name}")
+        artifact = gh_json(f"{api}/artifacts/{matches[0]['id']}")
+        identity = {
+            "run_id": run_id, "run_attempt": attempt, "artifact_id": artifact["id"],
+            "commit": commit, "event": run["event"], "artifact_digest": artifact["digest"],
+        }
+        promotion.verify_attempt(kind, identity, run, jobs, artifact, now())
+        selected[kind] = identity
+    return selected
+
+
+def fetch(review, inputs, build_inputs_digest):
     """Fetch exact original ZIP bytes and fresh Actions metadata, by ID."""
     inputs.mkdir()
-    for kind in MEMBERS:
-        if kind not in review:
-            continue
-        identity = review[kind]
+    keys = [kind for kind in MEMBERS if kind in review]
+    if build_inputs_digest:
+        keys.append(REUSE)
+    for key in keys:
+        identity = review[key]
+        kind = "backend" if key == REUSE else key
+        target_dir = inputs / REUSE if key == REUSE else inputs
+        target_dir.mkdir(exist_ok=True)
         api = f"repos/{promotion.PRODUCERS[kind][0]}/actions"
         attempt = f"{api}/runs/{identity['run_id']}/attempts/{identity['run_attempt']}"
         artifact = f"{api}/artifacts/{identity['artifact_id']}"
-        for suffix, endpoint in (("-run.json", attempt), ("-artifact.json", artifact),
-                                 (".zip", artifact + "/zip")):
-            with (inputs / f"{kind}{suffix}").open("xb") as target:
-                subprocess.run(["gh", "api", endpoint], stdout=target, check=True)
-        pages = subprocess.check_output(["gh", "api", "--paginate", attempt + "/jobs"])
-        jobs = subprocess.check_output(["jq", "-es", "[.[].jobs[]]"], input=pages)
-        (inputs / f"{kind}-jobs.json").write_bytes(jobs)
+        write_json(target_dir / f"{kind}-run.json", gh_json(attempt))
+        write_json(target_dir / f"{kind}-artifact.json", gh_json(artifact))
+        write_json(target_dir / f"{kind}-jobs.json", gh_pages(attempt + "/jobs", "jobs"))
+        promotion.verify_metadata(kind, identity, target_dir, now())
+        with (target_dir / f"{kind}.zip").open("xb") as target:
+            subprocess.run(["gh", "api", artifact + "/zip"], stdout=target, check=True)
 
 
 def runnable_layout(archive_path, destination, manifest_digest, config_digest):
@@ -105,39 +156,92 @@ def runnable_layout(archive_path, destination, manifest_digest, config_digest):
     write_json(destination / "index.json", {"schemaVersion": 2, "manifests": [image]})
 
 
-def prepare(review, destination_path, inputs, work):
+def image_records(key, identity, inputs, work):
+    kind = "backend" if key == REUSE else key
+    source, artifact = promotion.verify_metadata(kind, identity, inputs, now())
+    root = work / key
+    promotion.unpack(inputs / f"{kind}.zip", artifact["digest"], MEMBERS[kind], root)
+    if kind == "backend":
+        images = promotion.verify_backend(root, source, artifact)
+    else:
+        require_main(source)
+        images = [promotion.backend_image(root, Path("."), verify_role(root, REGISTRY, source))]
+    tag = f"dev-{source['commit']}-run-{source['run_id']}-{source['run_attempt']}"
+    records = {}
+    for image in images:
+        role = image["role"]
+        destination = DESTINATIONS[role]
+        records[role] = image | {
+            "artifact": key, "optional": role == REGISTRY, "destination_repository": destination,
+            "expected_reference": f"{destination}@{image['manifest_digest']}", "candidate_tag": tag,
+        }
+    return artifact, records
+
+
+def runtime_identity(archive_path):
+    with tarfile.open(archive_path, "r") as archive:
+        manifests, _ = read_index(archive)
+        image = select_image(manifests, "amd64")
+        promotion.require_fields(image, {"mediaType": OCI_MANIFEST}, "OCI image")
+        manifest = read_blob(archive, image)
+        config = read_blob(archive, manifest["config"])
+    # Keep rootfs diff IDs and every runtime field. Only attribution and
+    # non-runtime build timestamps/history can differ from the tested image.
+    del manifest["config"]["digest"], manifest["config"]["size"]
+    config.pop("created", None)
+    config.pop("history", None)
+    config["config"]["Labels"].pop("org.opencontainers.image.revision")
+    return json.dumps({"manifest": manifest, "config": config}, sort_keys=True)
+
+
+def prepare(review, destination_path, inputs, work, *, fetch_inputs=False):
+    validate_review(review)
     destinations = promotion.reviewed_destinations(destination_path, review["destinations_digest"], set(DESTINATIONS))
     if destinations != DESTINATIONS:
         raise ValueError("Destination is outside the canonical backend GHCR role mapping")
+    build_inputs_digest = shared_inputs(review)
+    if fetch_inputs:
+        fetch(review, inputs, build_inputs_digest)
     artifacts = {}
-    records = []
-    for kind, members in MEMBERS.items():
+    records = {}
+    for kind in MEMBERS:
         if kind not in review:
             continue
-        source, artifact = promotion.verify_metadata(kind, review[kind], inputs, now())
-        root = work / kind
-        promotion.unpack(inputs / f"{kind}.zip", artifact["digest"], members, root)
-        if kind == "backend":
-            images = promotion.verify_backend(root, source, artifact)
-        else:
-            require_main(source)
-            images = [promotion.backend_image(root, Path("."), verify_role(root, REGISTRY, source))]
-        artifacts[kind] = artifact
-        tag = f"dev-{source['commit']}-run-{source['run_id']}-{source['run_attempt']}"
-        for image in images:
-            role = image["role"]
-            runnable_layout(root / image["archive"], work / "oci" / role,
-                            image["manifest_digest"], image["config_digest"])
-            destination = destinations[role]
-            records.append(image | {
-                "artifact": kind, "optional": role == REGISTRY, "destination_repository": destination,
-                "expected_reference": f"{destination}@{image['manifest_digest']}", "candidate_tag": tag,
-            })
+        artifacts[kind], images = image_records(kind, review[kind], inputs, work)
+        records.update(images)
+    selection = {}
+    if REUSE in review:
+        previous = {}
+        if build_inputs_digest:
+            artifacts[REUSE], previous = image_records(REUSE, review[REUSE], inputs / REUSE, work)
+        for role in promotion.BACKEND_ROLES:
+            tested = records[role]
+            old = previous.get(role)
+            equivalent = old is not None and runtime_identity(work / REUSE / old["archive"]) == runtime_identity(
+                work / "backend" / tested["archive"])
+            if equivalent:
+                records[role] = old
+            decision = "inputs-differ"
+            if build_inputs_digest:
+                decision = "reuse" if equivalent else "runtime-differs"
+            selection[role] = {
+                "selected_attempt_manifest_digest": tested["manifest_digest"],
+                "decision": decision,
+            }
+    ordered = [records[role] for role in (*promotion.BACKEND_ROLES, REGISTRY) if role in records]
+    for image in ordered:
+        runnable_layout(work / image["artifact"] / image["archive"], work / "oci" / image["role"],
+                        image["manifest_digest"], image["config_digest"])
     handoff = {
-        "schema_version": 1, "disposition": "backend-preflight-only",
-        "artifacts": artifacts, "images": records, "destinations_digest": review["destinations_digest"],
+        "schema_version": review["schema_version"], "disposition": "backend-preflight-only",
+        "artifacts": artifacts, "images": ordered, "destinations_digest": review["destinations_digest"],
         "excluded_roles": {} if REGISTRY in artifacts else {REGISTRY: "No separately reviewed candidate supplied"},
     }
+    if selection:
+        handoff["candidate_selection"] = {
+            "source": artifacts["backend"]["source"], "requested_previous": review[REUSE],
+            "matching_build_inputs_digest": build_inputs_digest, "roles": selection,
+        }
     write_json(work / "handoff.json", handoff)
     return handoff
 
@@ -250,6 +354,11 @@ def publish(work, handoff, approved_digest, evidence, qualification_digest, outp
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    select_cli = commands.add_parser("select", help="Generate review JSON from explicit Actions run attempts")
+    select_cli.add_argument("--selected", nargs=2, type=int, required=True, metavar=("RUN", "ATTEMPT"))
+    select_cli.add_argument("--previous", nargs=2, type=int, metavar=("RUN", "ATTEMPT"))
+    select_cli.add_argument("--include-registry", action="store_true")
+    select_cli.add_argument("--destinations", type=Path, required=True)
     prepare_cli = commands.add_parser("prepare")
     prepare_cli.add_argument("--review", type=Path, required=True)
     prepare_cli.add_argument("--destinations", type=Path, required=True)
@@ -266,12 +375,19 @@ def main():
     publish_cli.add_argument("output", type=Path)
     args = parser.parse_args()
     try:
-        if args.command == "prepare":
-            review = read_review(args.review)
-            if args.fetch:
-                fetch(review, args.inputs)
+        if args.command == "select":
+            kinds = ("backend", REGISTRY) if args.include_registry else ("backend",)
+            review = select_attempt(*args.selected, kinds)
+            review["schema_version"] = 1
+            review["destinations_digest"] = digest_file(args.destinations)
+            if args.previous:
+                review[REUSE] = select_attempt(*args.previous, ("backend",))["backend"]
+                review["schema_version"] = 2
+            print(json.dumps(validate_review(review), indent=2, sort_keys=True))
+        elif args.command == "prepare":
+            review = json.loads(args.review.read_bytes(), object_pairs_hook=promotion.unique_object)
             args.work.mkdir()
-            prepare(review, args.destinations, args.inputs, args.work)
+            prepare(review, args.destinations, args.inputs, args.work, fetch_inputs=args.fetch)
         elif args.command == "scan":
             scan(args.work, read_json(args.work / "handoff.json"), args.scanner, args.evidence)
         else:
