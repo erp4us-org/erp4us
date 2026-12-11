@@ -162,7 +162,53 @@ two new Articles receive new owner-assigned IDs. The conjunction matches only
 pricing facts are seeded. Read-only UI discovery is tracked separately
 in [UI #202](https://github.com/erp4us-org/erp4us-ui/issues/202) against #466.
 
-Later #435 slices cover boolean, range and multi-select, cardinality beyond one,
+## Boolean nominal facts and v1 clients
+
+[#485](https://github.com/erp4us-org/erp4us/issues/485) lets a steward record
+whether an Article is galvanized. Create a definition with
+`"constraint":{"type":"boolean"}` and assign
+`"nominal":{"type":"boolean","value":false}` when the answer is known to be
+no. Both JSON booleans satisfy a required boolean slot. Omit an optional
+slot when its value is unknown. Null, strings, numbers, and unit fields are
+invalid. A nominal fact such as recorded food-contact approval does not
+establish certification or make a regulatory decision.
+
+Use `X-Erp4us-Classification-Types: boolean` when creating a boolean
+definition, publishing or assigning a class revision with a boolean slot,
+reading boolean definitions or assignments with recorded boolean values, or
+filtering for a boolean value. For example, URL-encode
+`[{"attribute_id":"<galvanized UUID>","type":"boolean","value":false}]`
+as `criteria`. Combine it with other typed criteria using the existing
+same-assignment AND semantics. The legacy single-filter parameters remain
+text/enum only. BSON stores and matches the boolean directly in the existing
+exact index; missing values never match either boolean.
+
+The [Workspace discovery decoder](https://github.com/erp4us-org/erp4us-ui/blob/main/src/article-classification-api.ts)
+accepts only text, integer, decimal and enum and rejects an entire attribute
+page if a single definition fails to decode. The
+[assignment client under review](https://github.com/erp4us-org/erp4us-ui/pull/216)
+also rejects an unrecognized nominal type. Adding a variant unconditionally
+would break those readers. The optional header keeps existing v1 clients on
+their documented types:
+
+- Attribute discovery without the header excludes boolean definitions before
+  pagination. Keep the header choice fixed when following `next_after`.
+- Exact reads of boolean definitions and reads of assignments containing
+  boolean values return 406 without the header. The owner returns the whole
+  record on opt-in; it does not strip values, return a historical fallback or
+  report a recorded fact as unknown. Class and catalog summary shapes remain
+  unchanged; an old client can see a class but cannot resolve its boolean slot.
+- Boolean-dependent writes and filters without the header return 422. This
+  includes replacing an assignment on a boolean-bearing class even if the
+  replacement omits all boolean slots. The header does not grant authorization.
+
+Do not add boolean to the shared demo seed or activate boolean classes in
+existing profiles until Workspace support is coordinated. No data migration
+or reindex is needed. If rolling back before boolean support, preserve the
+records; boolean definitions and assignments require a boolean-aware owner
+to read them. Legacy Article operations remain independent of classification.
+
+Later #435 slices cover range and multi-select, cardinality beyond one,
 localized labels/synonyms and validation previews. Authorized facets,
 range filters and Article detail
 integration belong to #437. External taxonomy mapping and
