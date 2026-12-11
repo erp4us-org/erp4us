@@ -364,10 +364,12 @@ paths:
         Uses the SKU/name ranking of searchArticles with exact SKU priority always enabled.
         An ASCII-case-insensitive exact SKU that satisfies the facets comes first in every sort.
         The rest are ordered by relevance then SKU, binary name then SKU, or binary SKU alone.
-        The owner evaluates text against up to the first 128 facet-matching assignments in
-        Article UUID order, with an independent check for an eligible exact SKU outside that set.
-        The bound is applied before text ranking and independently of page size and position.
-        Pages are live reads and responses are not cacheable.
+        There is no candidate cap. A successful response covers all eligible
+        matches for the requested search semantics; inability to complete a
+        page within the owner deadline returns 503, never partial results.
+        Pages are live reads, not a catalog snapshot across requests. A concurrent
+        rename, registration or reassignment can move results across the position.
+        Responses are not cacheable.
         Request bodies are limited to 8192 bytes.
       requestBody:
         required: true
@@ -400,7 +402,7 @@ paths:
                     - type: 'null'
       responses:
         '200':
-          description: A page of results within the evaluated candidate set.
+          description: A complete page of matching Articles and their current assignment revisions.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ClassifiedSearchPage' }
@@ -786,6 +788,64 @@ paths:
           content:
             application/json:
               schema: { $ref: ../schemas/article-search-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles:search-page:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: pageArticleSearch
+      description: >
+        Read-only, exhaustive pageable SKU/name search in the verified scope.
+        Requires master-data.article.read. Uses the matching semantics of searchArticles.
+        Exact ASCII-case-insensitive SKU always comes first, followed by relevance
+        then binary SKU, binary name then SKU, or binary SKU according to sort.
+        There are no candidate caps or totals. An empty first page means no match;
+        if the owner cannot complete a page within its deadline it returns 503.
+        Pages are live reads and responses are not cacheable. Body limit is 8192 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [query]
+              properties:
+                query:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  description: Literal Article text with no controls and one to eight normalized tokens.
+                sort: { type: string, enum: [relevance, name, sku], default: relevance }
+                limit: { type: integer, minimum: 1, maximum: 50, default: 25 }
+                after: &searchAfter
+                  description: Exclusive position. Send next_after unchanged with the same scope, query and sort.
+                  oneOf:
+                    - $ref: '#/components/schemas/ClassifiedSearchPosition'
+                    - type: 'null'
+      responses:
+        '200':
+          description: A complete page of matching Articles.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, next_after, truncated]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 50
+                    items: { $ref: '../schemas/article-name-matches-v1.json#/properties/matches/items' }
+                  next_after: *searchAfter
+                  truncated: { const: false }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1582,16 +1642,15 @@ components:
           maxItems: 50
           items: *classifiedArticle
         next_after:
-          description: Position of the final item when more matches were found in the candidate set, otherwise null.
+          description: Position of the final item when there are more matches, otherwise null.
           oneOf:
             - $ref: '#/components/schemas/ClassifiedSearchPosition'
             - type: 'null'
         truncated:
           type: boolean
           description: >
-            More than 128 assignments satisfied the facets. Other text matches may exist
-            outside the evaluated set, even if items is empty or next_after is null.
-            Refine the facets before interpreting an empty result as no match.
+            False for the exhaustive implementation. Older owners can return true;
+            in that case even an empty page or null next_after is not proof of no further matches.
     ClassifiedSearchPosition:
       type: object
       additionalProperties: false
