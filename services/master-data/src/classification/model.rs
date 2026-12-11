@@ -58,11 +58,16 @@ pub(super) struct Attribute {
 enum Constraint {
     Text {},
     Integer {},
+    Boolean {},
     Decimal { unit: String },
     Enum { allowed_values: Vec<String> },
 }
 
 impl Attribute {
+    pub(super) fn is_boolean(&self) -> bool {
+        matches!(self.constraint, Constraint::Boolean {})
+    }
+
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         validate_article_name(&self.name)?;
         match &self.constraint {
@@ -91,7 +96,8 @@ impl Attribute {
     pub(super) fn accepts(&self, nominal: &Nominal) -> bool {
         match (&self.constraint, nominal) {
             (Constraint::Text {}, Nominal::Text { value }) => validate_article_name(value).is_ok(),
-            (Constraint::Integer {}, Nominal::Integer { .. }) => true,
+            (Constraint::Integer {}, Nominal::Integer { .. })
+            | (Constraint::Boolean {}, Nominal::Boolean { .. }) => true,
             (
                 Constraint::Decimal { unit },
                 Nominal::Decimal {
@@ -164,11 +170,18 @@ struct Value {
 pub(super) enum Nominal {
     Text { value: String },
     Integer { value: i32 },
+    Boolean { value: bool },
     Decimal { value: String, unit: String },
     Enum { value: String },
 }
 
 impl Assignment {
+    pub(super) fn has_boolean(&self) -> bool {
+        self.values
+            .iter()
+            .any(|value| matches!(value.nominal, Nominal::Boolean { .. }))
+    }
+
     pub(super) fn validate_reference(&self) -> Result<(), &'static str> {
         if self.class_id.is_nil() || self.class_revision < 1 || self.values.len() > MAX_ATTRIBUTES {
             return Err("Invalid class reference or too many values");
@@ -214,6 +227,29 @@ impl Assignment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mongodb::bson::{doc, to_document};
+
+    #[test]
+    fn booleans_are_exact_nominal_values_in_json_and_bson() {
+        let definition = Attribute {
+            name: "Galvanized".into(),
+            constraint: Constraint::Boolean {},
+        };
+        for value in [false, true] {
+            let json = format!(r#"{{"type":"boolean","value":{value}}}"#);
+            let nominal = serde_json::from_str::<Nominal>(&json).unwrap();
+            assert!(definition.accepts(&nominal));
+            assert_eq!(
+                to_document(&nominal).unwrap(),
+                doc! { "type": "boolean", "value": value }
+            );
+        }
+        assert!(!definition.accepts(&Nominal::Integer { value: 0 }));
+        for invalid in [r#""false""#, r#""unknown""#, "0", "1", "null"] {
+            let json = format!(r#"{{"type":"boolean","value":{invalid}}}"#);
+            assert!(serde_json::from_str::<Nominal>(&json).is_err(), "{json}");
+        }
+    }
 
     #[test]
     fn decimal_values_are_exact_canonical_strings_in_the_defined_unit() {

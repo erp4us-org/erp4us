@@ -239,8 +239,12 @@ pub(super) async fn list<T: DeserializeOwned + Send + Sync>(
     name: Option<&str>,
     after: Option<Uuid>,
     limit: u8,
+    legacy_attributes_only: bool,
 ) -> Result<(Vec<Record<T>>, Option<Uuid>)> {
     let mut selector = Store::scope_selector(scope);
+    if legacy_attributes_only {
+        selector.insert("body.constraint.type", doc! { "$ne": "boolean" });
+    }
     let index = match name {
         Some(name) => {
             selector.insert("body.name", name);

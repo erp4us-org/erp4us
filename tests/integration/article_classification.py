@@ -11,6 +11,7 @@ from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZA
 ATTRIBUTES = "/v1/classification/attributes"
 CLASSES = "/v1/classification/classes"
 CATALOG_READER = "synthetic-classified-catalog-reader"
+BOOLEAN_TYPES = {"X-Erp4us-Classification-Types": "boolean"}
 
 
 def exercise(request):
@@ -33,12 +34,12 @@ def exercise(request):
         else:
             assert result["status"] == expected
 
-    def retain(path, payload, *, location=None, bearer=reader):
-        status, headers, result = request(path, bearer=bearer)
+    def retain(path, payload, *, location=None, bearer=reader, boolean=False):
+        status, headers, result = request(path, bearer=bearer, extra_headers=BOOLEAN_TYPES if boolean else None)
         assert (status, result) == (200, payload), (path, status, result)
         assert headers["Cache-Control"] == "no-store"
         assert headers.get("Content-Location") == location
-        checkpoints[path] = (result, location)
+        checkpoints[path, boolean] = (result, location)
 
     def register_article(name, **options):
         status, headers, result = request("/v1/articles:register", json.dumps({
@@ -228,8 +229,6 @@ def exercise(request):
     put(class_path(screw_class, 3), renamed_screw)
     retain(named(CLASSES, "Screw"), {"items": []})
     retain(named(CLASSES, renamed_screw["name"]), {"items": [class_entry(screw_class, 3, renamed_screw)]})
-    retain_pages(CLASSES, [class_entry(screw_class, 3, renamed_screw), class_entry(motor_class, 1, motor_v1)])
-    retain_pages(ATTRIBUTES, [attribute_entry(key, definition) for key, definition in definitions.items()])
     put(screw_second, {**without_mass, "class_revision": 2}, 422)
     put(screw_second, {**without_mass, "class_id": motor_class}, 422)
     put(screw_second, with_mass)
@@ -457,6 +456,146 @@ def exercise(request):
         retain(foreign_mass, {"items": pinned_matches}, bearer=catalog_reader)
     assert request(screw_current, bearer=legacy_reader)[0] == 403
     assert request(screw, bearer=legacy_reader)[2] == legacy_screw
+
+    galvanized, coated, bolt_class = (str(uuid4()) for _ in range(3))
+    boolean_opt_in = {"extra_headers": BOOLEAN_TYPES}
+    galvanized_path = attribute_path(galvanized)
+    galvanized_definition = {"name": "Galvanized", "constraint": {"type": "boolean"}}
+    put(galvanized_path, galvanized_definition, 422)
+    put(galvanized_path, galvanized_definition, 403, bearer=reader, **boolean_opt_in)
+    put(galvanized_path, galvanized_definition, **boolean_opt_in)
+    put(galvanized_path, galvanized_definition, 409, **boolean_opt_in)
+    put(attribute_path(coated), {"name": "Coated", "constraint": {"type": "boolean"}}, **boolean_opt_in)
+    retain(galvanized_path, galvanized_definition, boolean=True)
+    assert request(galvanized_path, bearer=reader)[0] == 406
+    assert request(galvanized_path, bearer=legacy_reader, **boolean_opt_in)[0] == 403
+    assert request(galvanized_path, bearer=reader, extra_headers={
+        "X-Erp4us-Classification-Types": "Boolean",
+    })[0] == 406
+
+    # Legacy discovery must paginate past the boolean row, not discard it after applying the limit.
+    before_id, boolean_id, after_id = sorted(str(uuid4()) for _ in range(3))
+    label = "Nominal finish"
+    legacy_definition = {"name": label, "constraint": {"type": "text"}}
+    for key in (before_id, after_id):
+        put(attribute_path(key), legacy_definition)
+    boolean_definition = {"name": label, "constraint": {"type": "boolean"}}
+    put(attribute_path(boolean_id), boolean_definition, **boolean_opt_in)
+    legacy_page = f"{ATTRIBUTES}?{urlencode({'name': label, 'limit': 1, 'after': before_id})}"
+    retain(legacy_page, {"items": [attribute_entry(after_id, legacy_definition)]})
+    retain(legacy_page, {"items": [attribute_entry(boolean_id, boolean_definition)],
+                         "next_after": boolean_id}, boolean=True)
+
+    bolt_v1 = {"name": "Bolt", "attributes": [
+        slot(galvanized, False), slot(coated, True), slot(thread, True), slot(poles, True),
+    ]}
+    bolt_path = class_path(bolt_class, 1)
+    put(bolt_path, bolt_v1, 422)
+    put(bolt_path, bolt_v1, **boolean_opt_in)
+    retain(bolt_path, bolt_v1)
+    bolt_catalog = f"{bolt_path}/articles"
+
+    def boolean_catalog(*criteria):
+        return f"{bolt_catalog}?{urlencode(exact_query(*criteria))}"
+
+    def bolt_assignment(state, dimension="M8"):
+        values = [value(coated, "boolean", False), value(thread, "text", dimension),
+                  value(poles, "integer", 0)]
+        if state is not None:
+            values.append(value(galvanized, "boolean", state))
+        return {"class_id": bolt_class, "class_revision": 1, "values": values}
+
+    bolt, bolt_article = register_article("Explicitly ungalvanized bolt")
+    bolt_current = f"{bolt}/classification"
+    bolt_first = f"{bolt_current}/revisions/1"
+    bolt_second = f"{bolt_current}/revisions/2"
+    false_assignment = bolt_assignment(False)
+    put(bolt_first, false_assignment, 422)
+    put(bolt_first, {**false_assignment, "values": false_assignment["values"][1:]}, 422, **boolean_opt_in)
+    put(bolt_first, false_assignment, 403, bearer=reader, **boolean_opt_in)
+    for invalid in ("false", "true", 0, 1, "unknown"):
+        put(bolt_first, bolt_assignment(invalid), 422, **boolean_opt_in)
+    explicit_null = bolt_assignment(None)
+    explicit_null["values"].append(value(galvanized, "boolean", None))
+    put(bolt_first, explicit_null, 422, **boolean_opt_in)
+    put(bolt_first, false_assignment, **boolean_opt_in)
+    put(bolt_second, bolt_assignment(True), **boolean_opt_in)
+    put(bolt_second, false_assignment, 409, **boolean_opt_in)
+    bolt_third = f"{bolt_current}/revisions/3"
+    put(bolt_third, false_assignment, **boolean_opt_in)
+    put(bolt_third, bolt_assignment(None), 409, **boolean_opt_in)
+    for path, assignment, location in (
+        (bolt_first, false_assignment, bolt_first),
+        (bolt_second, bolt_assignment(True), bolt_second),
+        (bolt_current, false_assignment, bolt_third),
+    ):
+        retain(path, assignment, location=location, boolean=True)
+        assert request(path, bearer=reader)[0] == 406
+
+    rows = {}
+    for state, dimension in ((True, "M8"), (None, "M8"), (False, "M10")):
+        path, article = register_article("Catalog bolt")
+        put(f"{path}/classification/revisions/1", bolt_assignment(state, dimension), **boolean_opt_in)
+        rows[state] = article_match(article, 1)
+    false_filter = {"attribute_id": galvanized, "type": "boolean", "value": False}
+    true_filter = {**false_filter, "value": True}
+    mixed_filter = boolean_catalog(false_filter, {"attribute_id": thread, "type": "text", "value": "M8"},
+                                   integer_filter)
+    matches_false = sorted([article_match(bolt_article, 3), rows[False]], key=lambda row: row["id"])
+    retain(boolean_catalog(false_filter), {"items": matches_false}, bearer=catalog_reader, boolean=True)
+    retain(boolean_catalog(true_filter), {"items": [rows[True]]}, bearer=catalog_reader, boolean=True)
+    retain(mixed_filter, {"items": [article_match(bolt_article, 3)]}, bearer=catalog_reader, boolean=True)
+    retain(bolt_catalog, {"items": sorted([article_match(bolt_article, 3), *rows.values()],
+                                          key=lambda row: row["id"])}, bearer=catalog_reader)
+    retain(f"{boolean_catalog(false_filter)}&limit=1",
+           {"items": matches_false[:1], "next_after": matches_false[0]["id"]},
+           bearer=catalog_reader, boolean=True)
+    retain(f"{boolean_catalog(false_filter)}&limit=1&after={matches_false[0]['id']}",
+           {"items": matches_false[1:]}, bearer=catalog_reader, boolean=True)
+    assert request(mixed_filter, bearer=catalog_reader)[0] == 422
+    assert request(mixed_filter, bearer=reader, **boolean_opt_in)[0] == 403
+    assert request(f"{bolt_catalog}?{urlencode({'attribute_id': galvanized, 'type': 'boolean', 'value': 'false'})}",
+                   bearer=catalog_reader, **boolean_opt_in)[0] == 400
+    for invalid in ("false", "true", "unknown", 0, 1, None):
+        path = boolean_catalog({**false_filter, "value": invalid})
+        assert request(path, bearer=catalog_reader, **boolean_opt_in)[0] == 400
+    wrong_slot = boolean_catalog({**false_filter, "attribute_id": thread})
+    assert request(wrong_slot, bearer=catalog_reader, **boolean_opt_in)[0] == 422
+    assert request(boolean_catalog(false_filter, true_filter), bearer=catalog_reader, **boolean_opt_in)[0] == 400
+
+    bolt_v2 = {**bolt_v1, "attributes": [slot(galvanized, False)]}
+    put(class_path(bolt_class, 2), bolt_v2, **boolean_opt_in)
+    optional_bolt, _ = register_article("Bolt with no recorded finish")
+    optional_assignment = {"class_id": bolt_class, "class_revision": 2, "values": []}
+    optional_first = f"{optional_bolt}/classification/revisions/1"
+    put(optional_first, optional_assignment, 422)
+    put(optional_first, optional_assignment, **boolean_opt_in)
+    retain(optional_first, optional_assignment, location=optional_first)
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
+        assert request(galvanized_path, bearer=reader, scope=scope, **boolean_opt_in)[0] == 404
+        assert request(bolt_current, bearer=reader, scope=scope, **boolean_opt_in)[0] == 404
+        assert request(mixed_filter, bearer=catalog_reader, scope=scope, **boolean_opt_in)[0] == 404
+        put(bolt_path, bolt_v1, 422, scope=scope, **boolean_opt_in)
+        for key in (galvanized, coated):
+            put(attribute_path(key), galvanized_definition, scope=scope, **boolean_opt_in)
+        foreign_class = {**bolt_v1, "attributes": bolt_v1["attributes"][:2]}
+        put(bolt_path, foreign_class, scope=scope, **boolean_opt_in)
+        foreign_path, foreign_article = register_article("Foreign bolt", bearer=foreign_writer, scope=scope)
+        put(f"{foreign_path}/classification/revisions/1", {
+            **false_assignment, "values": [value(galvanized, "boolean", False), value(coated, "boolean", False)],
+        }, scope=scope, **boolean_opt_in)
+        assert request(boolean_catalog(false_filter), bearer=catalog_reader, scope=scope, **boolean_opt_in)[2] == {
+            "items": [article_match(foreign_article, 1)],
+        }
+    retain(boolean_catalog(false_filter), {"items": matches_false}, bearer=catalog_reader, boolean=True)
+    retain_pages(CLASSES, [
+        class_entry(screw_class, 3, renamed_screw), class_entry(motor_class, 1, motor_v1),
+        class_entry(bolt_class, 2, bolt_v2),
+    ])
+    retain_pages(ATTRIBUTES, [
+        *(attribute_entry(key, definition) for key, definition in definitions.items()),
+        attribute_entry(before_id, legacy_definition), attribute_entry(after_id, legacy_definition),
+    ])
     print("Typed Article classification, scoped discovery, validation and concurrency checks passed")
     return checkpoints
 
@@ -464,9 +603,10 @@ def exercise(request):
 def verify_persisted(request, checkpoints, **options):
     reader = token(subject="synthetic-classification-reader")
     catalog_reader = token(subject=CATALOG_READER)
-    for path, (expected, location) in checkpoints.items():
+    for (path, boolean), (expected, location) in checkpoints.items():
         bearer = catalog_reader if path.split("?")[0].endswith("/articles") else reader
-        status, headers, result = request(path, bearer=bearer, **options)
+        status, headers, result = request(path, bearer=bearer, extra_headers=BOOLEAN_TYPES if boolean else None,
+                                          **options)
         assert (status, result) == (200, expected), (path, status, result)
         assert headers.get("Content-Location") == location
     print("Article classification persisted with exact historical revisions and current discovery pages")

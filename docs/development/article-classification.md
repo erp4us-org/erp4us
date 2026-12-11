@@ -145,8 +145,9 @@ the existing database and operation deadlines apply (503 on timeout).
 The same exact index serves numeric equality: integers use the stored BSON
 Int32 and canonical decimals use exact string comparison under simple collation.
 The unit is checked by the definition and by a residual predicate within the
-same indexed slot; it does not need an additional index key. No data migration
-or reindex is needed, and rollback leaves all saved assignments readable.
+same indexed slot; it does not need an additional index key. Numeric filtering
+requires no data migration or reindex; rolling back numeric filtering leaves
+numeric assignments readable.
 The owner reads Article summaries by scoped ID for the returned page.
 The results carry no price or stock facts.
 
@@ -162,7 +163,55 @@ two new Articles receive new owner-assigned IDs. The conjunction matches only
 pricing facts are seeded. Read-only UI discovery is tracked separately
 in [UI #202](https://github.com/erp4us-org/erp4us-ui/issues/202) against #466.
 
-Later #435 slices cover boolean, range and multi-select, cardinality beyond one,
+## Boolean nominal facts and v1 clients
+
+[#485](https://github.com/erp4us-org/erp4us/issues/485) lets a steward record
+whether an Article is galvanized. Create a definition with
+`"constraint":{"type":"boolean"}` and assign
+`"nominal":{"type":"boolean","value":false}` when the answer is known to be
+no. Both JSON booleans satisfy a required boolean slot. Omit an optional
+slot when its value is unknown. Null, strings, numbers, and unit fields are
+invalid. A nominal fact such as recorded food-contact approval does not
+establish certification or make a regulatory decision.
+
+Use `X-Erp4us-Classification-Types: boolean` when creating a boolean
+definition, publishing or assigning a class revision with a boolean slot,
+reading boolean definitions or assignments with recorded boolean values, or
+filtering for a boolean value. For example, URL-encode
+`[{"attribute_id":"<galvanized UUID>","type":"boolean","value":false}]`
+as `criteria`. Combine it with other typed criteria using the existing
+same-assignment AND semantics. The legacy single-filter parameters remain
+text/enum only. BSON stores and matches the boolean directly in the existing
+exact index; missing values never match either boolean.
+
+The [Workspace discovery decoder](https://github.com/erp4us-org/erp4us-ui/blob/045decbdde2318370749560bbfba83295fe5b07f/src/article-classification-api.ts)
+accepts only text, integer, decimal and enum and rejects an entire attribute
+page if a single definition fails to decode. The
+[assignment client under review](https://github.com/erp4us-org/erp4us-ui/blob/98e4bfc481a87e1dd1660a6a6c76cc77efb91595/src/article-classification-api.ts)
+also rejects an unrecognized nominal type. Adding a variant unconditionally
+would break those readers. The optional header keeps existing v1 clients on
+their documented types:
+
+- Attribute discovery without the header excludes boolean definitions before
+  pagination. Keep the header choice fixed when following `next_after`.
+- Exact reads of boolean definitions and reads of assignments containing
+  boolean values return 406 without the header. The owner returns the whole
+  record on opt-in; it does not strip values, return a historical fallback or
+  report a recorded fact as unknown. Class and catalog summary shapes remain
+  unchanged; an old client can see a class but cannot resolve its boolean slot.
+- Boolean-dependent writes and filters without the header return 422. This
+  includes replacing an assignment on a boolean-bearing class even if the
+  replacement omits all boolean slots. The header does not grant authorization.
+
+Do not add boolean to the shared demo seed or activate boolean classes in
+existing profiles until Workspace support is coordinated. No data migration
+or reindex is needed. If rolling back before boolean support, preserve the
+records. The earlier owner cannot decode boolean records, and attribute
+discovery in scopes containing them can fail when a page reaches one.
+Keep a boolean-aware owner in scopes using boolean classification. Legacy
+Article operations remain independent of classification.
+
+Later #435 slices cover range and multi-select, cardinality beyond one,
 localized labels/synonyms and validation previews. Authorized facets,
 range filters and Article detail
 integration belong to #437. External taxonomy mapping and

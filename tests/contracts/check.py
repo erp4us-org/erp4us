@@ -48,12 +48,13 @@ def api_validator(api, schema, *, path=None):
 def check_article_classification(api):
     attribute = api_validator(api, "ClassificationAttribute")
     for constraint in (
-        {"type": "text"}, {"type": "integer"}, {"type": "decimal", "unit": "G"},
+        {"type": "text"}, {"type": "integer"}, {"type": "boolean"}, {"type": "decimal", "unit": "G"},
         {"type": "enum", "allowed_values": ["Stainless steel", "Brass"]},
     ):
         attribute.validate({"name": "Nominal specification", "constraint": constraint})
     for invalid in (
         {"type": "text", "unit": "G"}, {"type": "decimal"}, {"type": "object"},
+        {"type": "boolean", "unit": "G"}, {"type": "boolean", "default": False},
         {"type": "enum", "allowed_values": ["Brass", "Brass"]},
     ):
         assert not attribute.is_valid({"name": "Nominal specification", "constraint": invalid})
@@ -78,6 +79,16 @@ def check_article_classification(api):
     nominal.validate({"type": "integer", "value": 2})
     nominal.validate({"type": "integer", "value": 0})
     nominal.validate({"type": "decimal", "value": "0", "unit": "G"})
+    for boolean in (False, True):
+        explicit = {"type": "boolean", "value": boolean}
+        nominal.validate(explicit)
+        assert not nominal.is_valid({**explicit, "unit": "G"})
+        assignment.validate({**screw, "values": [*values, {
+            "attribute_id": str(uuid4()), "nominal": explicit,
+        }]})
+    for value in (None, "unknown", "false", "true", 0, 1):
+        assert not nominal.is_valid({"type": "boolean", "value": value})
+    assert not nominal.is_valid({"type": "boolean"})
     for value in (8.5, None, "8.0", "00", "-0", "8e0", "0.0000001", "8\n"):
         assert not nominal.is_valid({"type": "decimal", "value": value, "unit": "G"})
     assert not nominal.is_valid({"type": "text", "value": "\t"})
@@ -135,7 +146,9 @@ def check_article_classification(api):
     enum = {"attribute_id": material, "type": "enum", "value": "Brass"}
     integer = {"attribute_id": str(uuid4()), "type": "integer", "value": 0}
     decimal = {"attribute_id": mass, "type": "decimal", "value": "999999999999999999.999999", "unit": "G"}
-    for valid in ([text, enum], [integer], [decimal], [text, enum, integer, decimal]):
+    boolean = {"attribute_id": str(uuid4()), "type": "boolean", "value": False}
+    for valid in ([text, enum], [integer], [decimal], [text, enum, integer, decimal],
+                  [boolean], [{**boolean, "value": True}], [boolean, enum, decimal]):
         filters.validate(valid)
     for invalid in (
         [], [text], [enum], [text, enum, integer, decimal, text],
@@ -144,6 +157,8 @@ def check_article_classification(api):
         [{**decimal, "value": "8.50"}], [{**decimal, "value": "0.0000001"}],
         [{key: value for key, value in decimal.items() if key != "unit"}],
         [{**decimal, "maximum": "10"}],
+        *([{**boolean, "value": value}] for value in (None, "unknown", "false", "true", 0, 1)),
+        [{**boolean, "unit": "G"}], [{"attribute_id": boolean["attribute_id"], "type": "boolean"}],
     ):
         assert not filters.is_valid(invalid), invalid
     page = api_validator(api, "ClassifiedArticlePage", path=OPENAPI)
@@ -154,6 +169,19 @@ def check_article_classification(api):
     assert not page.is_valid({"items": [{**item, "assignment_revision": 0}]})
     assert not page.is_valid({"items": [{**item, "stock": 0}]})
     assert not page.is_valid({"items": [item], "next_after": None})
+
+    opt_in = {"$ref": "#/components/parameters/ClassificationTypes"}
+    header = api["components"]["parameters"]["ClassificationTypes"]
+    assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
+        "header", "X-Erp4us-Classification-Types", {"type": "string", "const": "boolean"}, False,
+    )
+    assert opt_in in path["parameters"]
+    for route in ("/v1/classification/attributes/{id}", "/v1/articles/{id}/classification",
+                  "/v1/articles/{id}/classification/revisions/{revision}"):
+        assert opt_in in api["paths"][route]["parameters"]
+        assert "406" in api["paths"][route]["get"]["responses"]
+    assert opt_in in api["paths"]["/v1/classification/attributes"]["get"]["parameters"]
+    assert opt_in in api["paths"]["/v1/classification/classes/{id}/revisions/{revision}"]["put"]["parameters"]
 
 
 def check_execution_readiness_api(inventory):

@@ -24,10 +24,13 @@ paths:
         schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
     get:
       operationId: listClassificationAttributes
+      parameters:
+        - $ref: '#/components/parameters/ClassificationTypes'
       description: >
         Requires master-data.classification.read. Lists reusable immutable definitions in the
         verified scope, ordered by canonical UUID text ascending. Pages are independent reads,
-        not a snapshot. An empty page is successful.
+        not a snapshot. An empty page is successful. Boolean definitions are excluded before
+        pagination unless opted into; keep the same opt-in when following a cursor.
       responses:
         '200':
           description: A page of attribute definitions.
@@ -63,6 +66,7 @@ paths:
       - $ref: '#/components/parameters/Tenant'
       - $ref: '#/components/parameters/Organization'
       - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationTypes'
     get:
       operationId: getClassificationAttribute
       description: Requires master-data.classification.read. Resolves an immutable scoped definition.
@@ -76,12 +80,14 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
+        '406': { $ref: '#/components/responses/ClassificationTypeNotAccepted' }
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: createClassificationAttribute
       description: >
         Requires master-data.classification.define. Creates an immutable reusable definition at
         a caller-chosen UUID. Decimal unit codes must already exist in the verified scope.
+        Boolean definitions require the type opt-in header (422 otherwise).
         An occupied UUID in this scope returns 409. Recover an uncertain write with GET.
       requestBody:
         required: true
@@ -120,10 +126,13 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: publishArticleClassRevision
+      parameters:
+        - $ref: '#/components/parameters/ClassificationTypes'
       description: >
         Requires master-data.classification.define. Publishes an immutable revision of a class
         at a caller-chosen UUID, starting at revision 1. An occupied revision or a skipped
         predecessor is a 409. Each attribute must exist in scope and may appear once.
+        A boolean slot requires the type opt-in header (422 otherwise).
       requestBody:
         required: true
         content:
@@ -145,6 +154,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
       - $ref: '#/components/parameters/ClassificationId'
       - $ref: '#/components/parameters/ClassificationRevision'
+      - $ref: '#/components/parameters/ClassificationTypes'
       - in: query
         name: attribute_id
         description: Immutable definition ID from the selected class revision.
@@ -164,8 +174,9 @@ paths:
           Do not combine with attribute_id, type or value. Each definition ID
           must be distinct and belong to the selected class revision. All
           criteria must match the named slots of the same assignment, regardless of order.
-          A single criterion is supported for integer or decimal filters; use
-          the legacy parameters for a single text or enum filter.
+          A single criterion is supported for integer, decimal or boolean filters; use
+          the legacy parameters for a single text or enum filter. Boolean criteria
+          require the type opt-in header (422 otherwise).
         content:
           application/json:
             schema:
@@ -176,7 +187,7 @@ paths:
               then:
                 items:
                   properties:
-                    type: { enum: [integer, decimal] }
+                    type: { enum: [integer, decimal, boolean] }
               items:
                 $ref: '#/components/schemas/ClassificationExactCriterion'
       - in: query
@@ -194,9 +205,9 @@ paths:
         the path. A historical class revision remains eligible; historical assignments do not.
         Omit criteria and all three legacy attribute parameters to list by class revision alone, including
         assignments where an optional value is unknown. A value filter matches only an explicitly
-        recorded text, enum, signed 32-bit integer or canonical decimal value. Decimals require
+        recorded text, enum, signed 32-bit integer, canonical decimal or boolean value. Decimals require
         the exact unit code of the definition. No rounding, conversion, range, similarity or
-        substitution inference. An unknown value never matches, including when filtering for zero.
+        substitution inference. An unknown value never matches, including when filtering for zero or false.
         Results are ordered by canonical Article UUID text ascending. Pages are
         independent reads, not a snapshot. An empty page is successful.
       responses:
@@ -218,7 +229,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: The definition is not a slot of the selected class revision, or the value, type or unit is incompatible.
+          description: The slot, value, type or unit is incompatible, or a boolean filter lacks type opt-in.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -228,6 +239,7 @@ paths:
       - $ref: '#/components/parameters/Tenant'
       - $ref: '#/components/parameters/Organization'
       - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationTypes'
     get:
       operationId: getCurrentArticleClassification
       description: >
@@ -247,6 +259,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
+        '406': { $ref: '#/components/responses/ClassificationTypeNotAccepted' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/classification/revisions/{revision}:
     parameters:
@@ -254,6 +267,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
       - $ref: '#/components/parameters/ClassificationId'
       - $ref: '#/components/parameters/ClassificationRevision'
+      - $ref: '#/components/parameters/ClassificationTypes'
     get:
       operationId: getArticleClassificationRevision
       description: Requires master-data.classification.read. Reads the exact assignment revision.
@@ -264,7 +278,8 @@ paths:
         Requires master-data.classification.assign. Appends a complete nominal specification to
         an existing scoped Article, starting at revision 1. Each value must match the pinned
         class revision, including its type, unit and enum choices. Each attribute may appear once.
-        Omit unknown optional values; explicit integer 0 and decimal "0" are known. Later
+        Omit unknown optional values; explicit integer 0, decimal "0" and boolean false are known.
+        A class revision with any boolean slot requires the type opt-in header (422 otherwise). Later
         assignments keep the same class ID and use the same or a newer published class revision.
         An occupied assignment revision or a skipped predecessor returns 409. Recover an uncertain
         write by reading the exact assignment revision. Article registration/read/search is unchanged.
@@ -1061,6 +1076,13 @@ components:
       bearerFormat: JWT
       description: RS256 OAuth access token issued for the configured resource audience.
   parameters:
+    ClassificationTypes:
+      in: header
+      name: X-Erp4us-Classification-Types
+      description: >
+        Opt into the boolean v1 variant. One header with the exact value boolean opts in;
+        absence or any other value retains legacy behavior. This is not a permission.
+      schema: { type: string, const: boolean }
     ClassificationId:
       in: path
       name: id
@@ -1089,6 +1111,11 @@ components:
       required: true
       schema: { type: string, format: uuid }
   responses:
+    ClassificationTypeNotAccepted:
+      description: This scoped record contains a boolean definition or value; opt into the boolean v1 variant to read it.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
     Unauthorized:
       description: A valid bearer access token is required.
       headers:
@@ -1195,6 +1222,13 @@ components:
             value: { type: integer, minimum: -2147483648, maximum: 2147483647 }
         - type: object
           additionalProperties: false
+          required: [attribute_id, type, value]
+          properties:
+            attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+            type: { const: boolean }
+            value: { type: boolean }
+        - type: object
+          additionalProperties: false
           required: [attribute_id, type, value, unit]
           properties:
             attribute_id: { $ref: '#/components/schemas/ClassificationId' }
@@ -1213,7 +1247,7 @@ components:
               additionalProperties: false
               required: [type]
               properties:
-                type: { enum: [text, integer] }
+                type: { enum: [text, integer, boolean] }
             - type: object
               additionalProperties: false
               required: [type, unit]
@@ -1279,6 +1313,12 @@ components:
           properties:
             type: { const: integer }
             value: { type: integer, minimum: -2147483648, maximum: 2147483647 }
+        - type: object
+          additionalProperties: false
+          required: [type, value]
+          properties:
+            type: { const: boolean }
+            value: { type: boolean }
         - type: object
           additionalProperties: false
           required: [type, value, unit]
