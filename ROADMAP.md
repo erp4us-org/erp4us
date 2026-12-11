@@ -59,6 +59,8 @@ The [Alpha.3 candidate and pull-only installation work (Platform #167)](https://
 
 The [owner capability matrix (#476)](docs/development/alpha3-owner-execution.md) records that the frozen Backend omits the Automation receipt, production and dispatch execution paths. The smallest restricted demo uses verified scoped reads and a non-binding Sales draft; with qualified upstream bindings and distinct execution actors it can show a real issued order as the last supported stage. The signed manifest and clean-install acceptance with real OIDC and retained stop/start remain open. This scope adds no Alpha gate and credits no stage exit. [#475](https://github.com/erp4us-org/erp4us/issues/475) remains the separate release-latency follow-up.
 
+**Development delivery evidence:** [Backend #474](https://github.com/erp4us-org/erp4us/pull/474) merged at `77d581e7cee0ebfc7de93e5ac12cd3705dc2264c`. The [successful split main attempt](https://github.com/erp4us-org/erp4us/actions/runs/48662258723/attempts/1) reached the CI gate in 12:18 versus 28:02, using 55:28 versus 70:24 runner minutes through the gate. The [paired PR measurements and Backend promotion baseline](docs/development/ci.md#completed-split-comparison-475) distinguish CI from delivery: the historical Backend receipt took 34:44 from qualified archives. [#475](https://github.com/erp4us-org/erp4us/issues/475) tracks replacing pin-only Backend promotion PRs with explicit reviewed dispatch inputs. Post-change publication and joint qualification of a deliberately selected Backend/Workspace digest set remain to be measured; this evidence does not change Alpha.3 acceptance.
+
 <a id="delivery-sequence"></a>
 
 ## Functional delivery sequence

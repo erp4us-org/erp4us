@@ -230,10 +230,7 @@ class RuntimePromotionTest(unittest.TestCase):
         self.invoke("Destination mapping must cover exactly")
 
     def backend_review(self, *kinds):
-        mapping = {role: publisher.DESTINATIONS[role] for role in promotion.BACKEND_ROLES}
-        if "registry" in kinds:
-            mapping["registry"] = publisher.DESTINATIONS["registry"]
-        json_file(self.destinations, mapping)
+        json_file(self.destinations, publisher.DESTINATIONS)
         return {"schema_version": 1, "destinations_digest": self.digest(self.destinations)} | {
             kind: self.review[kind] for kind in kinds
         }
@@ -265,6 +262,7 @@ class RuntimePromotionTest(unittest.TestCase):
         work, full = self.prepare_backend("backend", "registry", directory="with-registry")
         registry = next(image for image in full["images"] if image["optional"])
         self.assertEqual((registry["role"], registry["artifact"]), ("registry", "registry"))
+        self.assertEqual(standard["destinations_digest"], full["destinations_digest"])
         self.assertNotEqual(full["artifacts"]["backend"]["id"], full["artifacts"]["registry"]["id"])
         for image in full["images"]:
             layout = work / "oci" / image["role"]
@@ -314,8 +312,12 @@ class RuntimePromotionTest(unittest.TestCase):
         qualification = evidence / "qualification.json"
         json_file(qualification, {"schema_version": 1, "handoff_digest": handoff_digest,
                                   "workflow_run": {}, "reports": reports})
-        args = (work, handoff, handoff_digest, evidence, self.digest(qualification), self.output)
+        qualification_digest = self.digest(qualification)
+        args = (work, handoff, handoff_digest, evidence, qualification_digest, self.output)
         with patch.object(publisher, "workflow_run", return_value={}), patch.object(publisher, "skopeo") as registry:
+            with self.assertRaisesRegex(ValueError, "explicitly approved handoff"):
+                publisher.publish(work, handoff, "sha256:" + "0" * 64, evidence, qualification_digest, self.output)
+            registry.assert_not_called()
             report.write_text("changed")
             with self.assertRaisesRegex(ValueError, "Fresh scan reports"):
                 publisher.publish(*args)

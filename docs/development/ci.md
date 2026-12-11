@@ -35,9 +35,10 @@ The builder and Preview identity publishers run on `main` after pushes affecting
 These are build-tool and Preview identity candidates. Publication does not release the platform, deploy an environment, or satisfy the MVP acceptance checks. Release publication, release tags and deployment require separate maintainer approval; see [#1](https://github.com/erp4us-org/erp4us/issues/1).
 
 The [backend development promotion](promotion-301/README.md) is a separate
-manual-only workflow on canonical `main`. It re-verifies and re-scans the
-reviewed archive inputs before copying existing OCI bytes to GHCR, and records
-digest-based registry readback. Its default dispatch is read-only.
+manual-only workflow on canonical `main`. The dispatch supplies the exact
+reviewed archive identities. It re-verifies and re-scans those inputs before
+copying existing OCI bytes to GHCR, and records digest-based registry readback.
+Its default dispatch is read-only.
 
 ### Actions approval and default-branch rules
 
@@ -76,11 +77,38 @@ The successful pre-split attempts below ran the same Compose assertions. Times c
 | NovaMotion v1 / v2 including Automation, reset and scale | 32 / 440 s | 27 / 415 s |
 | Serial Automation image builds (Inventory / Manufacturing / Sales) | 93 / 133 / 56 s | 99 / 188 / 135 s |
 
-Each normal image transfer used about 41–47 MB (312 MB total per consumer). Save plus upload took 2–5 seconds per row; download plus verified load took 9–11 seconds per consumer. The existing npm restore steps took 1–4 seconds. The main Automation build logs show BuildKit cache imports and cached compilation vertices, yet the three build steps still consumed 282 seconds together. The new shape adds three proof transfers and more runner setup while allowing the live lanes to overlap. The slowest matrix row still precedes every lane; NovaMotion v2 and the joined business flow are the largest runtime groups. Compare successful post-split attempts against this baseline before crediting savings or adding more lanes.
+Each normal image transfer used about 41–47 MB (312 MB total per consumer). Save plus upload took 2–5 seconds per row; download plus verified load took 9–11 seconds per consumer. The existing npm restore steps took 1–4 seconds. The main Automation build logs show BuildKit cache imports and cached compilation vertices, yet the three build steps still consumed 282 seconds together. The split adds three proof transfers and extra runner setup while allowing the live lanes to overlap.
 
 In the [first split PR attempt](https://github.com/erp4us-org/erp4us/actions/runs/48652725289/attempts/1), all ten matrix rows succeeded. The three proof rows took 1:49, 3:05 and 1:40 respectively (including setup and transfer); their compressed artifacts totaled 137 MB. The four live lanes each queued for two seconds after the matrix. The 3:05 Manufacturing proof row became the matrix prerequisite, compared with the slowest pre-split PR row at 2:43. This is a partial observation; elapsed and runner-time comparisons require a completed successful attempt.
 
-For comparison, collect job and step timestamps with `gh api --paginate "repos/erp4us-org/erp4us/actions/runs/<run>/attempts/<attempt>/jobs?per_page=100"`. Separate PR read-only cache runs from main cache-export runs, and compare upload/download, verified load, queue, and individual lane timings as well as gate elapsed and runner time. Report p50/p95 once each comparable group has enough successful samples; these two individual attempts do not establish percentiles.
+#### Completed split comparison (#475)
+
+[#474](https://github.com/erp4us-org/erp4us/pull/474) merged at `77d581e7cee0ebfc7de93e5ac12cd3705dc2264c`. All selected jobs passed in the compared attempts. Durations are minutes:seconds except where noted. Total elapsed and runner time also include main-only packaging; elapsed ends at the last successful job's completion. Runner time sums job wall times without billing rounding.
+
+| Metric | Baseline PR | [Split PR 48655743634](https://github.com/erp4us-org/erp4us/actions/runs/48655743634/attempts/1) | Baseline main | [Split main 48662258723](https://github.com/erp4us-org/erp4us/actions/runs/48662258723/attempts/1) |
+| --- | ---: | ---: | ---: | ---: |
+| Gate elapsed | 29:33 | 13:29 | 28:02 | 12:18 |
+| Runner time through gate | 68:54 | 54:49 | 70:24 | 55:28 |
+| Total elapsed | 29:33 | 13:29 | 28:43 | 12:56 |
+| Total runner time | 68:54 | 54:49 | 71:29 | 56:16 |
+| Slowest default image matrix row | 2:43 | 1:13 | 2:37 | 1:17 |
+| Slowest split proof matrix row | — | 2:49 | — | 2:37 |
+| Serialized Compose / split business lane | 26:26 | 9:25 | 25:05 | 9:04 |
+| Core / NovaMotion lanes | — | 3:27 / 8:43 | — | 3:50 / 8:33 |
+| OIDC lane | 6:50 | 4:27 | 5:57 | 4:31 |
+| Per-job queue range | 2–4 s | 2–5 s | 1–5 s | 1–4 s |
+
+Gate elapsed fell by 16:04 on the PR and 15:44 on main; gate runner time fell by 14:05 and 14:56 respectively. The business lane finished last in both split attempts. The longest matrix prerequisite was the Manufacturing proof row. Uploads took 1–3 s per row except the main Inventory proof at 12 s. The composite setup step (including download and verified load) took 17–26 s per PR lane and 23–47 s on main; the jobs API reports it as one step, so those numbers are not transfer-only times. NovaMotion v2 took 449 s on the split PR and 415 s on split main; purchase planning and issuance took 205 s and 204 s. Cache and runner conditions also varied, so the differences are observed savings, not isolated causal estimates.
+
+Collect job and step timestamps with `gh api --paginate "repos/erp4us-org/erp4us/actions/runs/<run>/attempts/<attempt>/jobs?per_page=100"`. Keep PR read-only cache runs and main cache-export runs separate. Report p50/p95 only after collecting enough comparable successful samples.
+
+### Development promotion baseline (#475)
+
+In the Alpha.3 Backend sample, the selected [producer](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/attempts/1) started at 20:11:24 UTC; both candidate ZIPs existed by 20:39:53. The [#472 pin PR CI](https://github.com/erp4us-org/erp4us/actions/runs/48643219891/attempts/1) took 25:01 elapsed and 51:06 runner time. Its [main CI](https://github.com/erp4us-org/erp4us/actions/runs/48648149990/attempts/1) took 28:07 elapsed and 55:04 runner time, overlapping approval and publication. Both repeated the seven default image build jobs and the three serial Automation proof builds; cache reuse may have avoided recompilation. Neither supplied the promoted ZIPs.
+
+The [read-only dispatch](https://github.com/erp4us-org/erp4us/actions/runs/48648256974/attempts/1) took 0:41 elapsed / 0:37 runner time. The [publish dispatch](https://github.com/erp4us-org/erp4us/actions/runs/48648688387/attempts/1) took 2:14 elapsed / 2:09 runner time to successful completion at 21:14:37. That is **34:44 from the later qualified ZIP**, or **1:03:13 from producer start**, to the completed Backend receipt. Promotion re-scanned and copied existing images; it built none. These times do not include Workspace publication, Platform assembly or joint verification.
+
+Dispatch-time selection removes both pin-only CI runs from future candidate selection, without shortening required source CI or changing the scan and approval procedure. The 106:10 runner minutes for the historic pin PR and main runs illustrate the work avoided; the main run was concurrent and is not additive elapsed time. The first authorized use should record ZIP readiness, dispatches, approval waits and receipt times. To measure a complete development candidate, also record the later of Backend and Workspace qualification, the selected set, and Platform joint-verification completion. The 15–30 minute target from already qualified images is aspirational; there is no measured post-change publication or complete candidate yet.
 
 ### Historical baseline
 
