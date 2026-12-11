@@ -229,8 +229,6 @@ def exercise(request):
     put(class_path(screw_class, 3), renamed_screw)
     retain(named(CLASSES, "Screw"), {"items": []})
     retain(named(CLASSES, renamed_screw["name"]), {"items": [class_entry(screw_class, 3, renamed_screw)]})
-    retain_pages(CLASSES, [class_entry(screw_class, 3, renamed_screw), class_entry(motor_class, 1, motor_v1)])
-    retain_pages(ATTRIBUTES, [attribute_entry(key, definition) for key, definition in definitions.items()])
     put(screw_second, {**without_mass, "class_revision": 2}, 422)
     put(screw_second, {**without_mass, "class_id": motor_class}, 422)
     put(screw_second, with_mass)
@@ -565,7 +563,8 @@ def exercise(request):
     assert request(wrong_slot, bearer=catalog_reader, **boolean_opt_in)[0] == 422
     assert request(boolean_catalog(false_filter, true_filter), bearer=catalog_reader, **boolean_opt_in)[0] == 400
 
-    put(class_path(bolt_class, 2), {**bolt_v1, "attributes": [slot(galvanized, False)]}, **boolean_opt_in)
+    bolt_v2 = {**bolt_v1, "attributes": [slot(galvanized, False)]}
+    put(class_path(bolt_class, 2), bolt_v2, **boolean_opt_in)
     optional_bolt, _ = register_article("Bolt with no recorded finish")
     optional_assignment = {"class_id": bolt_class, "class_revision": 2, "values": []}
     optional_first = f"{optional_bolt}/classification/revisions/1"
@@ -589,6 +588,14 @@ def exercise(request):
             "items": [article_match(foreign_article, 1)],
         }
     retain(boolean_catalog(false_filter), {"items": matches_false}, bearer=catalog_reader, boolean=True)
+    retain_pages(CLASSES, [
+        class_entry(screw_class, 3, renamed_screw), class_entry(motor_class, 1, motor_v1),
+        class_entry(bolt_class, 2, bolt_v2),
+    ])
+    retain_pages(ATTRIBUTES, [
+        *(attribute_entry(key, definition) for key, definition in definitions.items()),
+        attribute_entry(before_id, legacy_definition), attribute_entry(after_id, legacy_definition),
+    ])
     print("Typed Article classification, scoped discovery, validation and concurrency checks passed")
     return checkpoints
 
