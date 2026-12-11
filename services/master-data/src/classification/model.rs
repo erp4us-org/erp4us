@@ -16,6 +16,19 @@ use uuid::Uuid;
 
 const MAX_ATTRIBUTES: usize = 16;
 const MAX_ENUM_CHOICES: usize = 16;
+const MAX_SELECTIONS: usize = 8;
+
+pub(super) fn valid_choice_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    id.len() <= 32
+        && bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
+        && bytes
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+}
+
+fn unique<T: Ord>(values: &[T]) -> bool {
+    values.iter().collect::<BTreeSet<_>>().len() == values.len()
+}
 
 // Derived structs also accept positional sequences. The contract only admits
 // named fields, including inside the attribute and value arrays.
@@ -117,11 +130,19 @@ enum Constraint {
     Enum {
         allowed_values: Vec<String>,
     },
+    MultiSelect {
+        allowed_ids: Vec<String>,
+        max_selections: u8,
+    },
 }
 
 impl Attribute {
     pub(super) fn is_boolean(&self) -> bool {
         matches!(self.constraint, Constraint::Boolean {})
+    }
+
+    pub(super) fn is_multi_select(&self) -> bool {
+        matches!(self.constraint, Constraint::MultiSelect { .. })
     }
 
     pub(super) fn has_range(&self) -> bool {
@@ -156,13 +177,34 @@ impl Attribute {
                     || allowed_values
                         .iter()
                         .any(|value| validate_article_name(value).is_err())
-                    || allowed_values.iter().collect::<BTreeSet<_>>().len()
-                        != allowed_values.len() =>
+                    || !unique(allowed_values) =>
             {
                 Err("Enum requires 1–16 distinct nonblank choices")
             }
+            Constraint::MultiSelect {
+                allowed_ids,
+                max_selections,
+            } if !(1..=MAX_ENUM_CHOICES).contains(&allowed_ids.len())
+                || !allowed_ids.iter().all(|id| valid_choice_id(id))
+                || !unique(allowed_ids)
+                || !(1..=MAX_SELECTIONS.min(allowed_ids.len()))
+                    .contains(&usize::from(*max_selections)) =>
+            {
+                Err("Invalid multi-select choices or selection limit")
+            }
             _ => Ok(()),
         }
+    }
+
+    pub(super) fn normalize(&mut self) {
+        if let Constraint::MultiSelect { allowed_ids, .. } = &mut self.constraint {
+            allowed_ids.sort_unstable();
+        }
+    }
+
+    pub(super) fn allows_choice(&self, id: &str) -> bool {
+        matches!(&self.constraint, Constraint::MultiSelect { allowed_ids, .. }
+            if allowed_ids.iter().any(|allowed| allowed == id))
     }
 
     pub(super) fn unit(&self) -> Option<&str> {
@@ -188,6 +230,11 @@ impl Attribute {
             ) => unit == actual && valid_decimal(value),
             (Constraint::Enum { allowed_values }, Nominal::Enum { value }) => {
                 allowed_values.contains(value)
+            }
+            (Constraint::MultiSelect { max_selections, .. }, Nominal::MultiSelect { values }) => {
+                values.len() <= usize::from(*max_selections)
+                    && unique(values)
+                    && values.iter().all(|id| self.allows_choice(id))
             }
             _ => false,
         }
@@ -290,6 +337,12 @@ pub(super) enum Nominal {
     Boolean { value: bool },
     Decimal { value: String, unit: String },
     Enum { value: String },
+    MultiSelect { values: Vec<String> },
+}
+
+pub(super) enum CatalogFilter {
+    Exact(Vec<(Uuid, Nominal)>),
+    Contains { attribute: Uuid, choice: String },
 }
 
 impl Assignment {
@@ -297,6 +350,32 @@ impl Assignment {
         self.values
             .iter()
             .any(|value| matches!(value.nominal, Nominal::Boolean { .. }))
+    }
+
+    pub(super) fn has_multi_select(&self) -> bool {
+        self.values
+            .iter()
+            .any(|value| matches!(value.nominal, Nominal::MultiSelect { .. }))
+    }
+
+    pub(super) fn normalize(&mut self) {
+        for value in &mut self.values {
+            if let Nominal::MultiSelect { values } = &mut value.nominal {
+                values.sort_unstable();
+            }
+        }
+    }
+
+    pub(super) fn selections(&self) -> impl Iterator<Item = (Uuid, &str)> {
+        self.values.iter().flat_map(|slot| {
+            let selections: &[String] = match &slot.nominal {
+                Nominal::MultiSelect { values } => values,
+                _ => &[],
+            };
+            selections
+                .iter()
+                .map(move |id| (slot.attribute_id, id.as_str()))
+        })
     }
 
     pub(super) fn validate_reference(&self) -> Result<(), &'static str> {
@@ -344,6 +423,44 @@ impl Assignment {
 mod tests {
     use super::*;
     use mongodb::bson::{doc, from_document, to_document};
+
+    #[test]
+    fn multi_select_accepts_only_distinct_allowed_ids_within_the_limit() {
+        let mut definition = Attribute {
+            name: "Surface treatments".into(),
+            constraint: Constraint::MultiSelect {
+                allowed_ids: vec!["sealed".into(), "sanded".into(), "oiled".into()],
+                max_selections: 2,
+            },
+            localizations: Localizations::default(),
+        };
+        assert!(definition.validate().is_ok());
+        definition.normalize();
+        let bson = to_document(&definition).unwrap();
+        assert_eq!(
+            bson.get_document("constraint").unwrap(),
+            &doc! {
+                "type": "multi_select",
+                "allowed_ids": ["oiled", "sanded", "sealed"],
+                "max_selections": 2,
+            }
+        );
+        for (ids, accepted) in [
+            (&[][..], true),
+            (&["sanded", "oiled"][..], true),
+            (&["oiled", "oiled"][..], false),
+            (&["sealed", "sanded", "oiled"][..], false),
+            (&["waxed"][..], false),
+        ] {
+            let nominal = Nominal::MultiSelect {
+                values: ids.iter().map(|id| (*id).into()).collect(),
+            };
+            assert_eq!(definition.validate_nominal(&nominal).is_ok(), accepted);
+        }
+        assert!(!definition.compatible_nominal(&Nominal::Enum {
+            value: "oiled".into(),
+        }));
+    }
 
     #[test]
     fn booleans_are_exact_nominal_values_in_json_and_bson() {

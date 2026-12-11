@@ -50,10 +50,11 @@ def check_article_classification(api):
     create = api_validator(api, "CreateClassificationAttribute")
     bounded_integer = {"type": "integer", "range": {"min": -2**31, "max": 2**31 - 1}}
     bounded_decimal = {"type": "decimal", "unit": "PCT", "range": {"min": "0", "max": "19.125001"}}
+    multi_select = {"type": "multi_select", "allowed_ids": ["sanded", "oiled"], "max_selections": 2}
     for constraint in (
         {"type": "text"}, {"type": "integer"}, {"type": "boolean"}, {"type": "decimal", "unit": "G"},
         {"type": "enum", "allowed_values": ["Stainless steel", "Brass"]},
-        bounded_integer, bounded_decimal,
+        bounded_integer, bounded_decimal, multi_select,
     ):
         definition = {"name": "Nominal specification", "constraint": constraint}
         attribute.validate(definition)
@@ -70,6 +71,11 @@ def check_article_classification(api):
         {**bounded_decimal, "range": {"min": "0.0", "max": "1"}},
         {**bounded_decimal, "range": {"min": "0", "max": 1}},
         {**bounded_decimal, "range": {"min": "0", "max": "1", "unit": "G"}},
+        *({**multi_select, "allowed_ids": ids} for ids in (
+            [], ["oiled", "oiled"], ["Oiled"], ["oiled\n"], ["a" * 33], ["x"] * 17,
+        )),
+        *({**multi_select, "max_selections": limit} for limit in (None, 0, 9, "2")),
+        {"type": "multi_select", "allowed_ids": ["oiled"]},
     ):
         definition = {"name": "Nominal specification", "constraint": invalid}
         assert not attribute.is_valid(definition)
@@ -109,6 +115,13 @@ def check_article_classification(api):
         assert not nominal.is_valid({"type": "decimal", "value": value, "unit": "G"})
     assert not nominal.is_valid({"type": "text", "value": "\t"})
     assert not nominal.is_valid({"type": "integer", "value": 2**31})
+    for selected in ([], ["sanded", "oiled"]):
+        explicit = {"type": "multi_select", "values": selected}
+        nominal.validate(explicit)
+        assignment.validate({**screw, "values": [{"attribute_id": mass, "nominal": explicit}]})
+    for selected in (None, "oiled", [1], ["Oiled"], ["oiled", "oiled"], [f"id{i}" for i in range(9)]):
+        assert not nominal.is_valid({"type": "multi_select", "values": selected})
+    assert not nominal.is_valid({"type": "multi_select", "value": "oiled"})
 
     for suffix, schema, item in (
         ("attributes", "ClassificationAttributePage", {
@@ -152,7 +165,7 @@ def check_article_classification(api):
     }
     query = {p["name"]: p for p in path["parameters"] if p.get("in") == "query"}
     assert set(query) == {"attribute_id", "type", "value", "criteria", "after", "limit"}
-    assert query["type"]["schema"]["enum"] == ["text", "enum"]
+    assert query["type"]["schema"]["enum"] == ["text", "enum", "multi_select"]
     assert not query["criteria"].get("required")
     criteria = query["criteria"]["content"]["application/json"]["schema"]
     assert (criteria["type"], criteria["minItems"], criteria["maxItems"]) == ("array", 1, 4)
@@ -175,6 +188,7 @@ def check_article_classification(api):
         [{**decimal, "maximum": "10"}],
         *([{**boolean, "value": value}] for value in (None, "unknown", "false", "true", 0, 1)),
         [{**boolean, "unit": "G"}], [{"attribute_id": boolean["attribute_id"], "type": "boolean"}],
+        [text, {"attribute_id": mass, "type": "multi_select", "values": ["oiled"]}],
     ):
         assert not filters.is_valid(invalid), invalid
     page = api_validator(api, "ClassifiedArticlePage", path=OPENAPI)
@@ -208,6 +222,19 @@ def check_article_classification(api):
         assert "406" in api["paths"][route]["get"]["responses"]
     assert range_opt_in in api["paths"]["/v1/classification/attributes"]["get"]["parameters"]
     assert range_opt_in in api["paths"]["/v1/classification/attributes/resolve"]["parameters"]
+    membership_opt_in = {"$ref": "#/components/parameters/ClassificationMultiSelect"}
+    header = api["components"]["parameters"]["ClassificationMultiSelect"]
+    assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
+        "header", "X-Erp4us-Classification-Multi-Select", {"type": "string", "const": "true"}, False,
+    )
+    assert membership_opt_in in path["parameters"]
+    for route in ("/v1/classification/attributes/{id}", "/v1/classification/attributes/{id}/localized",
+                  "/v1/articles/{id}/classification", "/v1/articles/{id}/classification/revisions/{revision}"):
+        assert membership_opt_in in api["paths"][route]["parameters"]
+        assert "406" in api["paths"][route]["get"]["responses"]
+    assert membership_opt_in in api["paths"]["/v1/classification/attributes/resolve"]["parameters"]
+    assert membership_opt_in in api["paths"]["/v1/classification/attributes"]["get"]["parameters"]
+    assert membership_opt_in in api["paths"]["/v1/classification/classes/{id}/revisions/{revision}"]["put"]["parameters"]
 
 
 def check_classification_localization(api):

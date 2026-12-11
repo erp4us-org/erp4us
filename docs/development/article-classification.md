@@ -328,9 +328,59 @@ No migration or index change is required. Once bounded definitions are in
 use, retain a range-aware owner: an earlier owner cannot decode these
 definitions. Shared demo seeds and frozen Alpha.3 are unchanged.
 
-Later #435 slices cover multi-select, cardinality beyond one and validation
-previews. Authorized facets, range filters and Article detail integration
-belong to #437. External taxonomy mapping and
+## Multi-select definitions and exact membership
+
+For a timber board, a steward can define the available surface treatments
+once and reuse the definition in several board classes:
+
+```json
+{"name":"Surface treatments","constraint":{
+  "type":"multi_select","allowed_ids":["oiled","sanded","sealed"],"max_selections":2
+}}
+```
+
+Send `X-Erp4us-Classification-Multi-Select: true` on definition creation,
+discovery and reads, class publication and assignment writes for classes
+with such a slot, assignment reads of recorded selections, and membership
+queries. The Boolean and numeric range headers are independent. Without the
+multi-select header, discovery excludes these definitions before pagination
+or term matching; exact and localized definition reads and assignment reads
+containing recorded selections return 406; dependent writes and filters
+return 422. Class and catalog summary shapes remain unchanged. The header
+does not grant permission.
+
+The definition accepts 1–16 distinct choice IDs. An ID starts with a lowercase
+ASCII letter, followed by up to 31 lowercase ASCII letters, digits, hyphens
+or underscores. `max_selections` is required and must be 1–8 and no greater
+than the number of allowed IDs. A nominal value such as
+`{"type":"multi_select","values":["sanded","oiled"]}` records a set. The owner
+rejects duplicates, unknown IDs, an incompatible type, and selections above
+the definition's bound. It sorts both ID arrays in ascending ASCII order on
+write and returns that order. There is no trimming or case folding. An
+explicit `values: []` means *known none* and satisfies a required slot; an
+omitted optional slot means *unknown*. For a consulting service with no
+surface treatment specification, leave the Article unclassified.
+
+With both existing read grants, add
+`?attribute_id=<definition UUID>&type=multi_select&value=oiled` to the exact
+class revision's `/articles` URL. A current assignment matches if the named
+slot contains `oiled`, including when other choices are recorded. An unknown
+slot, recorded empty set or a match in another slot does not qualify. Only
+one membership filter is supported; it cannot be combined with `criteria`.
+The existing cursor and revision rules apply.
+
+Change a vocabulary or limit by creating a new definition ID and publishing
+a new class revision. Existing definitions and assignments stay immutable.
+On an uncertain write, reopen the exact revision and compare canonical IDs;
+repeating the occupied revision returns 409. The owner indexes scoped
+membership keys in the transactionally maintained current rows; those keys
+travel with the immutable assignment and are recovered when startup rebuilds
+current rows. Existing records need no backfill. Once multi-select records
+exist, retain a multi-select-aware owner for classification: older binaries
+cannot decode those records. Ordinary Article flows remain independent.
+
+Later #435 slices cover validation previews. Broader facets, range filters and
+Article detail integration belong to #437. External taxonomy mapping and
 measured facts are separate. Before allowing reclassification or revisions of
 an attribute under the same ID: what compatibility and migration rules should
 preserve the meaning of existing assignments and saved filters?
