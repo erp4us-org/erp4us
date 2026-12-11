@@ -251,18 +251,37 @@ pub(super) async fn append_with_current<T: Serialize + Send + Sync>(
     Ok(record.body)
 }
 
+pub(super) struct AttributeVisibility {
+    pub(super) include_boolean: bool,
+    pub(super) include_ranges: bool,
+}
+
+impl AttributeVisibility {
+    pub(super) const ALL: Self = Self {
+        include_boolean: true,
+        include_ranges: true,
+    };
+
+    fn apply(&self, selector: &mut Document) {
+        if !self.include_boolean {
+            selector.insert("body.constraint.type", doc! { "$ne": "boolean" });
+        }
+        if !self.include_ranges {
+            selector.insert("body.constraint.range", doc! { "$exists": false });
+        }
+    }
+}
+
 pub(super) async fn list<T: DeserializeOwned + Send + Sync>(
     target: &Collection<Record<T>>,
     scope: Scope,
     name: Option<&str>,
     after: Option<Uuid>,
     limit: u8,
-    legacy_attributes_only: bool,
+    visibility: AttributeVisibility,
 ) -> Result<(Vec<Record<T>>, Option<Uuid>)> {
     let mut selector = Store::scope_selector(scope);
-    if legacy_attributes_only {
-        selector.insert("body.constraint.type", doc! { "$ne": "boolean" });
-    }
+    visibility.apply(&mut selector);
     let index = match name {
         Some(name) => {
             selector.insert("body.name", name);
@@ -278,12 +297,10 @@ pub(super) async fn resolve<T: DeserializeOwned + Send + Sync>(
     scope: Scope,
     locale: Locale,
     term: &str,
-    legacy_attributes_only: bool,
+    visibility: AttributeVisibility,
 ) -> Result<Vec<Record<T>>> {
     let mut selector = Store::scope_selector(scope);
-    if legacy_attributes_only {
-        selector.insert("body.constraint.type", doc! { "$ne": "boolean" });
-    }
+    visibility.apply(&mut selector);
     // A single query deduplicates entries matching both branches and observes
     // each current class head in the same read.
     selector.insert(

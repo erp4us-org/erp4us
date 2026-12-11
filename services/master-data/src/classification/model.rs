@@ -7,6 +7,7 @@ use serde::{
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt,
     marker::PhantomData,
@@ -49,6 +50,36 @@ fn object_items<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct Bounds<T> {
+    min: T,
+    max: T,
+}
+
+fn present_bounds<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Bounds<T>>, D::Error> {
+    Object::<Bounds<T>>::deserialize(deserializer).map(|Object(bounds)| Some(bounds))
+}
+
+fn valid_decimal(value: &str) -> bool {
+    value == "0" || valid_positive_decimal(value, 6)
+}
+
+// For canonical nonnegative decimals, compare the whole parts by length,
+// then digits. Fractional digits compare directly because trailing zeros
+// are forbidden and a shorter equal prefix represents a smaller fraction.
+fn compare_decimal(left: &str, right: &str) -> Ordering {
+    let (left_whole, left_fraction) = left.split_once('.').unwrap_or((left, ""));
+    let (right_whole, right_fraction) = right.split_once('.').unwrap_or((right, ""));
+    left_whole
+        .len()
+        .cmp(&right_whole.len())
+        .then_with(|| left_whole.cmp(right_whole))
+        .then_with(|| left_fraction.cmp(right_fraction))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Attribute {
     pub(super) name: String,
     constraint: Constraint,
@@ -65,10 +96,27 @@ pub(super) struct Attribute {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Constraint {
     Text {},
-    Integer {},
+    Integer {
+        #[serde(
+            default,
+            deserialize_with = "present_bounds",
+            skip_serializing_if = "Option::is_none"
+        )]
+        range: Option<Bounds<i32>>,
+    },
     Boolean {},
-    Decimal { unit: String },
-    Enum { allowed_values: Vec<String> },
+    Decimal {
+        unit: String,
+        #[serde(
+            default,
+            deserialize_with = "present_bounds",
+            skip_serializing_if = "Option::is_none"
+        )]
+        range: Option<Bounds<String>>,
+    },
+    Enum {
+        allowed_values: Vec<String>,
+    },
 }
 
 impl Attribute {
@@ -76,11 +124,33 @@ impl Attribute {
         matches!(self.constraint, Constraint::Boolean {})
     }
 
+    pub(super) fn has_range(&self) -> bool {
+        matches!(
+            self.constraint,
+            Constraint::Integer { range: Some(_) } | Constraint::Decimal { range: Some(_), .. }
+        )
+    }
+
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         validate_article_name(&self.name)?;
         self.localizations.validate()?;
         match &self.constraint {
-            Constraint::Decimal { unit } if !valid_code(unit) => Err("Invalid unit code"),
+            Constraint::Decimal { unit, .. } if !valid_code(unit) => Err("Invalid unit code"),
+            Constraint::Integer {
+                range: Some(bounds),
+            } if bounds.min > bounds.max => Err("Range minimum must not exceed maximum"),
+            Constraint::Decimal {
+                range: Some(bounds),
+                ..
+            } if !valid_decimal(&bounds.min) || !valid_decimal(&bounds.max) => {
+                Err("Range bounds must be canonical decimals")
+            }
+            Constraint::Decimal {
+                range: Some(bounds),
+                ..
+            } if compare_decimal(&bounds.min, &bounds.max).is_gt() => {
+                Err("Range minimum must not exceed maximum")
+            }
             Constraint::Enum { allowed_values }
                 if !(1..=MAX_ENUM_CHOICES).contains(&allowed_values.len())
                     || allowed_values
@@ -97,28 +167,59 @@ impl Attribute {
 
     pub(super) fn unit(&self) -> Option<&str> {
         match &self.constraint {
-            Constraint::Decimal { unit } => Some(unit),
+            Constraint::Decimal { unit, .. } => Some(unit),
             _ => None,
         }
     }
 
-    pub(super) fn accepts(&self, nominal: &Nominal) -> bool {
+    // Exact catalog criteria use the nominal type and unit without applying
+    // the definition bounds for writes.
+    pub(super) fn compatible_nominal(&self, nominal: &Nominal) -> bool {
         match (&self.constraint, nominal) {
             (Constraint::Text {}, Nominal::Text { value }) => validate_article_name(value).is_ok(),
-            (Constraint::Integer {}, Nominal::Integer { .. })
+            (Constraint::Integer { .. }, Nominal::Integer { .. })
             | (Constraint::Boolean {}, Nominal::Boolean { .. }) => true,
             (
-                Constraint::Decimal { unit },
+                Constraint::Decimal { unit, .. },
                 Nominal::Decimal {
                     value,
                     unit: actual,
                 },
-            ) => unit == actual && (value == "0" || valid_positive_decimal(value, 6)),
+            ) => unit == actual && valid_decimal(value),
             (Constraint::Enum { allowed_values }, Nominal::Enum { value }) => {
                 allowed_values.contains(value)
             }
             _ => false,
         }
+    }
+
+    fn validate_nominal(&self, nominal: &Nominal) -> Result<(), &'static str> {
+        if !self.compatible_nominal(nominal) {
+            return Err("Incompatible nominal value, type or unit");
+        }
+        let in_range = match (&self.constraint, nominal) {
+            (
+                Constraint::Integer {
+                    range: Some(bounds),
+                },
+                Nominal::Integer { value },
+            ) => (bounds.min..=bounds.max).contains(value),
+            (
+                Constraint::Decimal {
+                    range: Some(bounds),
+                    ..
+                },
+                Nominal::Decimal { value, .. },
+            ) => {
+                !compare_decimal(value, &bounds.min).is_lt()
+                    && !compare_decimal(value, &bounds.max).is_gt()
+            }
+            _ => true,
+        };
+        if !in_range {
+            return Err("Nominal value is outside the definition bounds");
+        }
+        Ok(())
     }
 }
 
@@ -224,11 +325,10 @@ impl Assignment {
         }
         for slot in &class.attributes {
             match values.remove(&slot.attribute_id) {
-                Some(nominal)
-                    if definitions
-                        .get(&slot.attribute_id)
-                        .is_some_and(|definition| definition.accepts(nominal)) => {}
-                Some(_) => return Err("Incompatible nominal value, type or unit"),
+                Some(nominal) => definitions
+                    .get(&slot.attribute_id)
+                    .ok_or("Incompatible nominal value, type or unit")?
+                    .validate_nominal(nominal)?,
                 None if slot.required => return Err("Required nominal attribute is missing"),
                 None => {}
             }
@@ -243,7 +343,7 @@ impl Assignment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mongodb::bson::{doc, to_document};
+    use mongodb::bson::{doc, from_document, to_document};
 
     #[test]
     fn booleans_are_exact_nominal_values_in_json_and_bson() {
@@ -255,13 +355,13 @@ mod tests {
         for value in [false, true] {
             let json = format!(r#"{{"type":"boolean","value":{value}}}"#);
             let nominal = serde_json::from_str::<Nominal>(&json).unwrap();
-            assert!(definition.accepts(&nominal));
+            assert!(definition.compatible_nominal(&nominal));
             assert_eq!(
                 to_document(&nominal).unwrap(),
                 doc! { "type": "boolean", "value": value }
             );
         }
-        assert!(!definition.accepts(&Nominal::Integer { value: 0 }));
+        assert!(!definition.compatible_nominal(&Nominal::Integer { value: 0 }));
         for invalid in [r#""false""#, r#""unknown""#, "0", "1", "null"] {
             let json = format!(r#"{{"type":"boolean","value":{invalid}}}"#);
             assert!(serde_json::from_str::<Nominal>(&json).is_err(), "{json}");
@@ -272,11 +372,14 @@ mod tests {
     fn decimal_values_are_exact_canonical_strings_in_the_defined_unit() {
         let attribute = Attribute {
             name: "Mass".into(),
-            constraint: Constraint::Decimal { unit: "G".into() },
+            constraint: Constraint::Decimal {
+                unit: "G".into(),
+                range: None,
+            },
             localizations: Localizations::default(),
         };
         let accepts = |value: &str, unit: &str| {
-            attribute.accepts(&Nominal::Decimal {
+            attribute.compatible_nominal(&Nominal::Decimal {
                 value: value.into(),
                 unit: unit.into(),
             })
@@ -288,6 +391,70 @@ mod tests {
         for value in ["-0", "00", "1.0", "1e2", "0.0000001", "1000000000000000000"] {
             assert!(!accepts(value, "G"), "{value}");
         }
+    }
+
+    #[test]
+    fn decimal_bounds_round_trip_and_compare_at_full_precision() {
+        let payload = serde_json::json!({
+            "name": "Bounded decimal",
+            "constraint": {
+                "type": "decimal", "unit": "G",
+                "range": { "min": "999999999999999999.999997", "max": "999999999999999999.999998" }
+            }
+        });
+        let Object(attribute) =
+            serde_json::from_value::<Object<Attribute>>(payload.clone()).unwrap();
+        assert!(attribute.validate().is_ok());
+        let stored: Attribute = from_document(to_document(&attribute).unwrap()).unwrap();
+        for (value, accepted) in [
+            ("999999999999999999.999996", false),
+            ("999999999999999999.999997", true),
+            ("999999999999999999.999998", true),
+            ("999999999999999999.999999", false),
+        ] {
+            let nominal = Nominal::Decimal {
+                value: value.into(),
+                unit: "G".into(),
+            };
+            assert_eq!(
+                stored.validate_nominal(&nominal).is_ok(),
+                accepted,
+                "{value}"
+            );
+            assert!(stored.compatible_nominal(&nominal));
+        }
+        assert_eq!(serde_json::to_value(stored).unwrap(), payload);
+    }
+
+    #[test]
+    fn numeric_bounds_allow_equal_endpoints_and_order_by_numeric_magnitude() {
+        let equal = Attribute {
+            name: "Single integer".into(),
+            constraint: Constraint::Integer {
+                range: Some(Bounds {
+                    min: i32::MIN,
+                    max: i32::MIN,
+                }),
+            },
+            localizations: Localizations::default(),
+        };
+        assert!(equal.validate().is_ok());
+        assert!(
+            equal
+                .validate_nominal(&Nominal::Integer { value: i32::MIN })
+                .is_ok()
+        );
+        assert!(
+            equal
+                .validate_nominal(&Nominal::Integer {
+                    value: i32::MIN + 1
+                })
+                .is_err()
+        );
+        assert!(compare_decimal("9.9", "10").is_lt());
+        assert!(compare_decimal("1.1", "1.100001").is_lt());
+        assert!(compare_decimal("1.01", "1.1").is_lt());
+        assert!(compare_decimal("0", "0").is_eq());
     }
 
     #[test]

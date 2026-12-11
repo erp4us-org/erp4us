@@ -1,7 +1,7 @@
 use super::{
-    Rejection, Result, accepts_boolean,
+    Rejection, Result, attribute_visibility,
     model::{Attribute, Class},
-    repository::{ATTRIBUTES, CURRENT_CLASSES, collection, list},
+    repository::{ATTRIBUTES, AttributeVisibility, CURRENT_CLASSES, collection, list},
 };
 use crate::{
     article_pack_rules::article_id,
@@ -83,7 +83,7 @@ pub(super) async fn list_attributes(
         name.as_deref(),
         after,
         limit,
-        !accepts_boolean(&headers),
+        attribute_visibility(&headers),
     )
     .await?;
     Ok(Json(Page {
@@ -110,7 +110,7 @@ pub(super) async fn list_classes(
         name.as_deref(),
         after,
         limit,
-        false,
+        AttributeVisibility::ALL,
     )
     .await?;
     Ok(Json(Page {
