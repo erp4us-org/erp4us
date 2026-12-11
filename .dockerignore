@@ -23,10 +23,6 @@
 !crates/erpctl/Cargo.toml
 !crates/erpctl/src/
 !crates/erpctl/src/**
-!crates/erp4us-messaging/
-!crates/erp4us-messaging/Cargo.toml
-!crates/erp4us-messaging/src/
-!crates/erp4us-messaging/src/**
 !services/
 !services/master-data/
 !services/master-data/Cargo.toml
@@ -48,10 +44,6 @@
 !services/registry/Cargo.toml
 !services/registry/src/
 !services/registry/src/**
-!crates/erp4us-identity/
-!crates/erp4us-identity/Cargo.toml
-!crates/erp4us-identity/src/
-!crates/erp4us-identity/src/**
 !services/manufacturing/
 !services/manufacturing/Cargo.toml
 !services/manufacturing/src/
@@ -64,3 +56,7 @@
 !services/sales/Cargo.toml
 !services/sales/src/
 !services/sales/src/**
+
+# Backend runtime builds use the locked Git SDK; keep the standalone snapshots out.
+crates/erp4us-identity
+crates/erp4us-messaging
