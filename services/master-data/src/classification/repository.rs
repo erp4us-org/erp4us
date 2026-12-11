@@ -24,6 +24,7 @@ const LIST_ID_INDEX: &str = "classification_scope_id_v1";
 const LIST_NAME_INDEX: &str = "classification_scope_name_id_v1";
 const CLASS_ARTICLES_INDEX: &str = "classification_scope_class_revision_id_v1";
 const EXACT_ARTICLES_INDEX: &str = "classification_scope_class_revision_value_id_v1";
+const EXACT_ANCHOR_PROBE_LIMIT: u64 = 256;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Record<T> {
@@ -254,34 +255,61 @@ pub(super) async fn list_assigned(
     store: &Store,
     scope: Scope,
     class: (Uuid, i32),
-    exact: Option<(Uuid, &str, &str)>,
+    exact: &[(Uuid, &str, &str)],
     after: Option<Uuid>,
     limit: u8,
 ) -> Result<(Vec<Record<Assignment>>, Option<Uuid>)> {
+    let target = collection(store.database(), CURRENT_ASSIGNMENTS);
     let mut selector = Store::scope_selector(scope);
     selector.extend(doc! { "body.class_id": class.0.to_string(), "body.class_revision": class.1 });
-    let index = if let Some((attribute_id, kind, value)) = exact {
-        // All three terms must match the same assignment slot.
-        selector.insert(
-            "body.values",
-            doc! { "$elemMatch": {
+    let predicate = |(attribute_id, kind, value): &(Uuid, &str, &str)| {
+        // All three terms of each criterion must match the same assignment slot.
+        doc! { "body.values": { "$elemMatch": {
                 "attribute_id": attribute_id.to_string(),
-                "nominal.type": kind,
-                "nominal.value": value,
-            }},
-        );
-        EXACT_ARTICLES_INDEX
-    } else {
-        CLASS_ARTICLES_INDEX
+                "nominal.type": *kind,
+                "nominal.value": *value,
+        }}}
     };
-    page(
-        &collection(store.database(), CURRENT_ASSIGNMENTS),
-        selector,
-        index,
-        after,
-        limit,
-    )
-    .await
+    let index = match exact {
+        [] => CLASS_ARTICLES_INDEX,
+        [criterion] => {
+            selector.extend(predicate(criterion));
+            EXACT_ARTICLES_INDEX
+        }
+        criteria => {
+            let mut predicates: Vec<_> = criteria.iter().map(predicate).collect();
+            // MongoDB can bound this multikey index by one exact slot. Probe
+            // the remaining cursor range with capped counts to prefer a rare
+            // or absent slot over a common one. Counts only guide the plan.
+            let mut anchor = 0;
+            let mut smallest = EXACT_ANCHOR_PROBE_LIMIT;
+            for (position, predicate) in predicates.iter().enumerate() {
+                let mut probe = selector.clone();
+                probe.extend(predicate.clone());
+                if let Some(after) = after {
+                    probe.insert("id", doc! { "$gt": after.to_string() });
+                }
+                let count = target
+                    .count_documents(probe)
+                    .hint(Hint::Name(EXACT_ARTICLES_INDEX.to_owned()))
+                    .collation(Store::binary_collation())
+                    .limit(EXACT_ANCHOR_PROBE_LIMIT)
+                    .max_time(DB_TIMEOUT)
+                    .await?;
+                if count < smallest {
+                    smallest = count;
+                    anchor = position;
+                }
+                if smallest == 0 {
+                    break;
+                }
+            }
+            predicates.swap(0, anchor);
+            selector.insert("$and", predicates);
+            EXACT_ARTICLES_INDEX
+        }
+    };
+    page(&target, selector, index, after, limit).await
 }
 
 async fn page<T: DeserializeOwned + Send + Sync>(
