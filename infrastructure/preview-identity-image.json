@@ -1,10 +1,10 @@
 {
-  "image": "ghcr.io/erp4us-org/preview-keycloak@sha256:6516ee25d7eb95cc6eaf222eace815333314d8f52ddae74fcbcaf7d6d1cd9520",
-  "source": "014ce2eae7cfba52aae415027e45597f6591be14",
+  "image": "ghcr.io/erp4us-org/preview-keycloak@sha256:0c3228b94be8606029b13584b1ac0c1d860b2fc6118ffb7eea6bafb601430370",
+  "source": "01506e08cb926c48c466e3a908a4a39c7012920f",
   "files": [
     {
       "path": "infrastructure/preview-identity/Dockerfile",
-      "sha": "923ebe35d32c24f675cd925786d00b49889d27e7"
+      "sha": "abb669793a41ca4248886770fa9affb33b9f6ad1"
     },
     {
       "path": "infrastructure/preview-identity/guava-dependency.patch",
