@@ -26,6 +26,7 @@ owner() {
 | Text such as `motor`, `servo mot` or `motro` | `POST /v1/articles:search` | 1–20 results (default 10); relevance then SKU, with a truncation flag and no continuation |
 | Known exact SKU | `GET /v1/articles:find-by-sku?sku=NM-MOTOR` | One result or 404; case-sensitive |
 | Published class revision, exact attributes or intervals | `GET /v1/classification/classes/{id}/revisions/{revision}/articles` | 1–50 rows (default 25); ascending Article UUID |
+| Partial SKU/name and typed facets together | `POST /v1/classification/classes/{id}/revisions/{revision}/articles:search` | 1–50 rows (default 25); exact SKU first, then relevance (default), name or SKU |
 
 ```sh
 owner "$API/v1/articles"
@@ -98,12 +99,69 @@ Article's classification; unassigned or unknown values do not become
 `Active` by default. This is a class-scoped lifecycle **facet**. The base
 Article has no global lifecycle field or blocked-use policy (see #436).
 
-Full text combined with classification, lifecycle on the base list, sorting
-classified results by name/SKU, and stock or price facets are unsupported.
-Do not silently forward these options or approximate them by filtering one
-page in the client. Unsupported parameters and malformed combinations
-return 400; validly shaped but incompatible classification values/types/units
-or reversed intervals return 422.
+The classification GET does not take text or sort parameters. Use the
+combined search below for text and facets. Stock, prices and a global
+lifecycle filter are outside these Article operations.
+
+## Find text within a class revision and its facets
+
+For example, find a bolt by a partial name and narrow by its M8 thread,
+stainless steel material and exact nominal mass. The IDs and enum spelling
+come from the selected published class revision; these are illustrative:
+
+```sh
+owner "$API/v1/classification/classes/$FASTENERS/revisions/1/articles:search" \
+  -H 'Content-Type: application/json' --data "{
+    \"query\":\"bol\",
+    \"criteria\":[
+      {\"attribute_id\":\"$THREAD\",\"type\":\"text\",\"value\":\"M8\"},
+      {\"attribute_id\":\"$MATERIAL\",\"type\":\"enum\",\"value\":\"Stainless steel\"},
+      {\"attribute_id\":\"$MASS\",\"type\":\"decimal_interval\",\"min\":\"8.5\",\"max\":\"10\",\"unit\":\"G\"}
+    ],
+    \"sort\":\"name\",\"limit\":25
+  }"
+```
+
+The request accepts 0–4 distinct attribute IDs and shares the existing
+classification GET's exact and inclusive interval semantics. Boolean
+criteria require `X-Erp4us-Classification-Types: boolean`. Single-choice
+containment for multi-select slots remains on the classification GET.
+Both Article and classification read grants are required. The exact
+published revision can be historical, but only current assignments pinned
+to it are eligible.
+
+The response contains `items` (each with `id`, `sku`, `name`, `revision`
+and `assignment_revision`), `next_after` (an object with `sku` and `name`,
+or `null`) and `truncated` (boolean). To continue, send `next_after` as
+`after` in the same request. Keep the scope, revision, text, facets and
+sort unchanged; restart at the first page when they change. An exact
+ASCII-case-insensitive SKU that satisfies the facets comes first for all
+sorts. Remaining results use ascending relevance rank then SKU, binary
+name then SKU, or binary SKU according to `sort`. These live reads
+are stable on an unchanged catalog; renames or assignment changes between
+requests can change the results.
+
+MongoDB first applies all facets. The owner evaluates text against up to
+128 of those assignments in Article UUID order and independently checks
+an eligible exact SKU when more assignments exist. The existing text and
+facet indexes are on separate collections; a complete relevance or name
+sort would require joining and ranking an unbounded set on every page.
+The owner uses the same
+candidate window on every page of an unchanged catalog. `truncated: true`
+means more than 128 assignments satisfied the facets; show that results
+may be incomplete and let the user refine the facets, including when
+`items` is empty or `next_after` is `null`. The normal page limit does not
+set `truncated`. An empty first page with `truncated: false` means no
+match; on a continuation it means no further matches.
+
+Malformed payloads, duplicate attribute IDs and invalid paging return 400.
+Missing or invalid identity returns 401, missing grants 403, and a class
+revision absent from the verified scope 404. Invalid text and incompatible
+criteria (including wrong types, wrong units and reversed intervals) return
+422. Storage failures or timeout return 503; show these as unavailable.
+Clients can continue using the existing browse, search and class GETs on
+deployments that do not yet have the combined operation. There is no data
+migration; rolling back simply removes the new endpoint.
 
 ## Create, read and edit
 

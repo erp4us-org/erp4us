@@ -346,6 +346,84 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/classification/classes/{id}/revisions/{revision}/articles:search:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationRevision'
+      - $ref: '#/components/parameters/ClassificationTypes'
+    post:
+      operationId: searchClassifiedArticles
+      description: >
+        Read-only Article search within current assignments pinned to one published class
+        revision. Requires master-data.article.read and master-data.classification.read.
+        All criteria must match their distinct named slots on the same assignment.
+        Unknown values do not match. Intervals are inclusive and decimals use the
+        exact registered unit, without conversion. Boolean criteria require the type opt-in header.
+        Uses the SKU/name ranking of searchArticles with exact SKU priority always enabled.
+        An ASCII-case-insensitive exact SKU that satisfies the facets comes first in every sort.
+        The rest are ordered by relevance then SKU, binary name then SKU, or binary SKU alone.
+        The owner evaluates text against up to the first 128 facet-matching assignments in
+        Article UUID order, with an independent check for an eligible exact SKU outside that set.
+        The bound is applied before text ranking and independently of page size and position.
+        Pages are live reads and responses are not cacheable.
+        Request bodies are limited to 8192 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [query]
+              properties:
+                query:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  description: Literal Article text with no controls and one to eight normalized tokens.
+                criteria:
+                  type: array
+                  maxItems: 4
+                  default: []
+                  items:
+                    oneOf:
+                      - $ref: '#/components/schemas/ClassificationExactCriterion'
+                      - $ref: '#/components/schemas/ClassificationIntervalCriterion'
+                sort: { type: string, enum: [relevance, name, sku], default: relevance }
+                limit: { type: integer, minimum: 1, maximum: 50, default: 25 }
+                after:
+                  description: Exclusive position. Send next_after unchanged with the same scope, class revision, query, criteria and sort.
+                  oneOf:
+                    - $ref: '#/components/schemas/ClassifiedSearchPosition'
+                    - type: 'null'
+      responses:
+        '200':
+          description: A page of results within the evaluated candidate set.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClassifiedSearchPage' }
+        '400':
+          description: Malformed request, invalid position or limit, or duplicate definition IDs.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: The class revision does not exist in scope.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422':
+          description: Invalid search text, incompatible slot/value/type/unit, noncanonical or reversed bounds, or missing boolean opt-in.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/classification:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -1483,7 +1561,7 @@ components:
         items:
           type: array
           maxItems: 50
-          items:
+          items: &classifiedArticle
             type: object
             additionalProperties: false
             required: [id, sku, name, revision, assignment_revision]
@@ -1494,6 +1572,33 @@ components:
               revision: { type: integer, minimum: 1 }
               assignment_revision: { $ref: '#/components/schemas/PackRevision' }
         next_after: *classificationNextAfter
+    ClassifiedSearchPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after, truncated]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items: *classifiedArticle
+        next_after:
+          description: Position of the final item when more matches were found in the candidate set, otherwise null.
+          oneOf:
+            - $ref: '#/components/schemas/ClassifiedSearchPosition'
+            - type: 'null'
+        truncated:
+          type: boolean
+          description: >
+            More than 128 assignments satisfied the facets. Other text matches may exist
+            outside the evaluated set, even if items is empty or next_after is null.
+            Refine the facets before interpreting an empty result as no match.
+    ClassifiedSearchPosition:
+      type: object
+      additionalProperties: false
+      required: [sku, name]
+      properties:
+        sku: { $ref: '../schemas/register-article-v1.json#/properties/sku' }
+        name: { $ref: '../schemas/register-article-v1.json#/properties/name' }
     ClassificationId:
       type: string
       format: uuid

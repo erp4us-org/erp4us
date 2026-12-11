@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 from uuid import UUID, uuid4
 from article_classification import exercise as exercise_classification, verify_persisted as verify_classification
+from classified_article_search import exercise as exercise_classified_search
 from identity_fixture import (ACTOR, EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION,
                               OTHER_TENANT, TENANT, token)
 
@@ -594,6 +595,7 @@ def main():
         verify_units()
     if "--restore" in sys.argv:
         verify_restore(compose, path, body, payload, classification)
+    exercise_classified_search(request)
     verify_rename(path, body, writer, reader)
     verify_supplier_catalog(compose, body, writer, reader, foreign_article_ids)
     print("Master Data HTTP smoke passed" + (" (including restart)" if "--restart" in sys.argv else ""))

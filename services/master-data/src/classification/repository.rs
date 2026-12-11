@@ -323,7 +323,7 @@ pub(super) async fn list<T: DeserializeOwned + Send + Sync>(
         }
         None => LIST_ID_INDEX,
     };
-    page(target, selector, index, after, limit).await
+    page(target, selector, index, after, limit.into()).await
 }
 
 pub(super) async fn resolve<T: DeserializeOwned + Send + Sync>(
@@ -364,11 +364,10 @@ pub(super) async fn list_assigned(
     class: (Uuid, i32),
     filters: &CatalogFilter,
     after: Option<Uuid>,
-    limit: u8,
+    limit: u16,
 ) -> Result<(Vec<Record<Assignment>>, Option<Uuid>)> {
     let target = collection(store.database(), CURRENT_ASSIGNMENTS);
-    let mut selector = Store::scope_selector(scope);
-    selector.extend(doc! { "body.class_id": class.0.to_string(), "body.class_revision": class.1 });
+    let mut selector = assignment_selector(scope, class);
     let criteria = match filters {
         CatalogFilter::Contains { attribute, choice } => {
             selector.insert("multi_select_terms", membership_key(*attribute, choice));
@@ -376,10 +375,7 @@ pub(super) async fn list_assigned(
         }
         CatalogFilter::Criteria(criteria) => criteria,
     };
-    let mut predicates = criteria
-        .iter()
-        .map(|(attribute, predicate)| catalog_predicate(*attribute, predicate))
-        .collect::<Result<Vec<_>>>()?;
+    let mut predicates = catalog_predicates(criteria)?;
     if criteria
         .iter()
         .any(|(_, predicate)| matches!(predicate, Predicate::Interval(_)))
@@ -428,6 +424,47 @@ pub(super) async fn list_assigned(
         }
     };
     page(&target, selector, index, after, limit).await
+}
+
+pub(super) async fn matching_assignment(
+    store: &Store,
+    scope: Scope,
+    class: (Uuid, i32),
+    id: Uuid,
+    filters: &CatalogFilter,
+) -> Result<Option<Record<Assignment>>> {
+    let mut selector = assignment_selector(scope, class);
+    selector.insert("id", id.to_string());
+    match filters {
+        CatalogFilter::Criteria(criteria) if !criteria.is_empty() => {
+            selector.insert("$and", catalog_predicates(criteria)?);
+        }
+        CatalogFilter::Contains { attribute, choice } => {
+            selector.insert("multi_select_terms", membership_key(*attribute, choice));
+        }
+        _ => {}
+    }
+    collection(store.database(), CURRENT_ASSIGNMENTS)
+        .find_one(selector)
+        .collation(Store::binary_collation())
+        .hint(Hint::Name(LIST_ID_INDEX.to_owned()))
+        .max_time(DB_TIMEOUT)
+        .await?
+        .map(Record::supported)
+        .transpose()
+}
+
+fn assignment_selector(scope: Scope, class: (Uuid, i32)) -> Document {
+    let mut selector = Store::scope_selector(scope);
+    selector.extend(doc! { "body.class_id": class.0.to_string(), "body.class_revision": class.1 });
+    selector
+}
+
+fn catalog_predicates(criteria: &[(Uuid, Predicate)]) -> Result<Vec<Document>> {
+    criteria
+        .iter()
+        .map(|(attribute, predicate)| catalog_predicate(*attribute, predicate))
+        .collect()
 }
 
 fn catalog_predicate(attribute: Uuid, predicate: &Predicate) -> Result<Document> {
@@ -497,7 +534,7 @@ async fn page<T: DeserializeOwned + Send + Sync>(
     mut selector: Document,
     index: &str,
     after: Option<Uuid>,
-    limit: u8,
+    limit: u16,
 ) -> Result<(Vec<Record<T>>, Option<Uuid>)> {
     if let Some(after) = after {
         selector.insert("id", doc! { "$gt": after.to_string() });
