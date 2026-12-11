@@ -106,16 +106,27 @@ describes the query and response.
 ]
 ```
 
-Use two to four distinct definitions, all from the class revision in the
-path. Each criterion must match an explicit value in the same current
-assignment. Their order does not affect the results. An unknown optional
-value can appear in the unfiltered list but never matches equality, even if
-another slot records that value. A recorded text value of `"0"` is explicit.
-There is no trimming, case folding, unit conversion or similarity inference.
-A missing class revision in scope returns 404; an incompatible definition or
-typed value returns 422. Partial or malformed filters, duplicate definition
-IDs, mixing `criteria` with the single-filter parameters, and a decoded
-`criteria` value exceeding 8192 bytes return 400.
+For a single numeric filter, encode a one-element `criteria` array, for
+example `[{"attribute_id":"<pole pairs UUID>","type":"integer","value":2}]`
+for a motor, or `[{"attribute_id":"<mass UUID>","type":"decimal","value":"8.5","unit":"G"}]`
+for a screw. Integers are JSON whole-number literals in the signed 32-bit
+range. Decimals use the same canonical strings as saved assignments: up to
+18 integer digits and six fractional digits, no sign, leading zeroes, exponent,
+or trailing fractional zeroes. The unit code must exactly equal the definition's
+unit. Use the existing single-filter parameters for one text or enum filter.
+
+To combine filters, use two to four distinct definition IDs from the class
+revision in the path. Numeric, text and enum filters can be combined in any
+order. Each criterion must match its named slot in the same current assignment.
+An unknown optional value can appear in the unfiltered list but never matches
+equality, even if another slot holds the requested value. An explicit integer
+`0` or decimal `"0"` in the definition's unit can match. There is no trimming,
+case folding, rounding, unit conversion, range or similarity inference.
+A missing class revision in scope returns 404. A well-formed criterion with
+an incompatible slot, type, value or unit returns 422. Partial or malformed
+filters (including invalid JSON value types or out-of-range integers),
+duplicate definition IDs, mixing `criteria` with the single-filter parameters,
+and a decoded `criteria` value exceeding 8192 bytes return 400.
 
 An Article appears only if its **current assignment** pins the requested class
 revision. Publishing a new class revision does not move existing assignments.
@@ -131,8 +142,13 @@ cursor range to prefer a rare or absent indexed value. The other predicates
 are checked against the selected current rows. If all criteria are common,
 MongoDB may still examine many entries in the selected exact index range;
 the existing database and operation deadlines apply (503 on timeout).
+The same exact index serves numeric equality: integers use the stored BSON
+Int32 and canonical decimals use exact string comparison under simple collation.
+The unit is checked by the definition and by a residual predicate within the
+same indexed slot; it does not need an additional index key. No data migration
+or reindex is needed, and rollback leaves all saved assignments readable.
 The owner reads Article summaries by scoped ID for the returned page.
-No storage migration is needed. The results carry no price or stock facts.
+The results carry no price or stock facts.
 
 The [disposable NovaMotion v1 rehearsal](../../tests/integration/novamotion_scenario.py)
 seeds the class and definitions through

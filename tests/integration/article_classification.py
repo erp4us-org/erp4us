@@ -92,12 +92,12 @@ def exercise(request):
                                     bearer=steward, scope=scope)
         assert status in (201, 409), (status, result)
 
-    material, mass, thread, poles, inspection = (str(uuid4()) for _ in range(5))
+    material, mass, thread, poles, inspection, packaging_mass = (str(uuid4()) for _ in range(6))
     screw_class, motor_class = str(uuid4()), str(uuid4())
     screw, legacy_screw = register_article("Stainless steel screw")
     second_screw, other_screw = register_article("Brass screw")
     unknown_screw, unknown_thread = register_article("Screw pending thread identification")
-    motor, _ = register_article("Motor")
+    motor, motor_article = register_article("Motor")
     service, _ = register_article("Engineering consultation")
     screw_current = f"{screw}/classification"
     screw_first = f"{screw_current}/revisions/1"
@@ -113,6 +113,7 @@ def exercise(request):
         thread: {"name": "Thread", "constraint": {"type": "text"}},
         poles: {"name": "Pole pairs", "constraint": {"type": "integer"}},
         inspection: {"name": "Inspection code", "constraint": {"type": "text"}},
+        packaging_mass: {"name": "Packaging mass", "constraint": {"type": "decimal", "unit": "G"}},
     }
     mass_path = attribute_path(mass)
     material_path = attribute_path(material)
@@ -131,8 +132,10 @@ def exercise(request):
 
     optional_slots = [slot(thread, False), slot(inspection, False)]
     screw_v1 = {"name": "Screw", "attributes": [slot(material, True), slot(mass, False), *optional_slots]}
-    screw_v2 = {**screw_v1, "attributes": [slot(material, True), slot(mass, True), slot(thread, False)]}
-    motor_v1 = {"name": "Motor", "attributes": [slot(poles, True), slot(material, False)]}
+    screw_v2 = {**screw_v1, "attributes": [
+        slot(material, True), slot(mass, True), slot(thread, False), slot(packaging_mass, False),
+    ]}
+    motor_v1 = {"name": "Motor", "attributes": [slot(poles, False), slot(material, False)]}
     put(class_path(screw_class, 2), screw_v2, 409)
     put(class_path(screw_class, 1), {**screw_v1, "attributes": [[material, True]]}, 422)
     put(class_path(screw_class, 1), {**screw_v1, "attributes": [slot(material, True), slot(material, False)]}, 422)
@@ -146,7 +149,7 @@ def exercise(request):
 
     # Competing publishers must leave exactly one matching immutable revision and list entry.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(publish_motor, (motor_v1, {**motor_v1, "attributes": [slot(poles, True)]})))
+        results = list(pool.map(publish_motor, (motor_v1, {**motor_v1, "attributes": [slot(poles, False)]})))
     assert sorted(result[0] for result in results) == [201, 409], results
     motor_v1 = next(result[2] for result in results if result[0] == 201)
 
@@ -192,6 +195,7 @@ def exercise(request):
     put(screw_first, without_mass)
     also_m8 = {**without_mass, "values": [
         value(material, "enum", "Brass"), value(thread, "text", "M8"), value(inspection, "text", "0"),
+        value(mass, "decimal", "0", unit="G"),
     ]}
     unresolved = {**without_mass, "values": [
         value(material, "enum", "Stainless steel"), value(inspection, "text", "M8"),
@@ -303,6 +307,68 @@ def exercise(request):
     retain(catalog_path(1, limit=1, after=by_id[0]["id"]), {"items": by_id[1:]}, bearer=catalog_reader)
     retain(catalog_path(1, limit=1, after=by_id[1]["id"]), {"items": []}, bearer=catalog_reader)
 
+    def exact_query(*criteria, **page):
+        return {"criteria": json.dumps(criteria), **page}
+
+    mass_filter = {"attribute_id": mass, "type": "decimal", "value": "8.5", "unit": "G"}
+    zero_mass = catalog_path(1, **exact_query({**mass_filter, "value": "0"}))
+    retain(zero_mass, {"items": [article_match(other_screw, 1)]}, bearer=catalog_reader)
+    retain(catalog_path(2, **exact_query(mass_filter)), {"items": pinned_matches}, bearer=catalog_reader)
+    retain(catalog_path(2, **exact_query(mass_filter, stainless, m8, limit=1)),
+           {"items": pinned_matches[:1], "next_after": pinned_matches[0]["id"]}, bearer=catalog_reader)
+    retain(catalog_path(2, **exact_query(m8, mass_filter, stainless, limit=1, after=pinned_matches[0]["id"])),
+           {"items": pinned_matches[1:]}, bearer=catalog_reader)
+
+    # These neighboring values cannot be distinguished by binary floating point.
+    # The exact target also appears in the decoy's packaging slot, not its nominal mass slot.
+    precise = "999999999999999999.999998"
+    neighbor = "999999999999999999.999999"
+    precision_matches = {}
+    for mass_value, packaging in ((precise, neighbor), (neighbor, precise)):
+        article_path, article = register_article("Screw with verified nominal mass")
+        put(f"{article_path}/classification/revisions/1", {**with_mass, "values": [
+            value(material, "enum", "Stainless steel"),
+            value(mass, "decimal", mass_value, unit="G"),
+            value(packaging_mass, "decimal", packaging, unit="G"),
+        ]})
+        precision_matches[mass_value] = article_match(article, 1)
+    for mass_value, match in precision_matches.items():
+        retain(catalog_path(2, **exact_query({**mass_filter, "value": mass_value}, stainless)),
+               {"items": [match]}, bearer=catalog_reader)
+    retain(catalog_path(2, **exact_query(
+        {**mass_filter, "value": precise}, {**mass_filter, "attribute_id": packaging_mass, "value": neighbor},
+    )), {"items": [precision_matches[precise]]}, bearer=catalog_reader)
+
+    integer_filter = {"attribute_id": poles, "type": "integer", "value": 0}
+    for criterion, expected in (
+        ({**mass_filter, "unit": "KG"}, 422),
+        ({**mass_filter, "unit": "g"}, 422),
+        ({**mass_filter, "value": "8.50"}, 422),
+        ({**mass_filter, "value": "0.0000001"}, 422),
+        ({**mass_filter, "value": "1000000000000000000"}, 422),
+        ({**mass_filter, "value": 8.5}, 400),
+        ({**mass_filter, "unit": None}, 400),
+        ({key: val for key, val in mass_filter.items() if key != "unit"}, 400),
+        ({**mass_filter, "minimum": "8"}, 400),
+        ({"attribute_id": mass, "type": "integer", "value": 8}, 422),
+        ({**mass_filter, "attribute_id": poles}, 422),
+        ({**integer_filter, "value": 2**31}, 400),
+        ({**integer_filter, "value": -2**31 - 1}, 400),
+        ({**integer_filter, "value": 0.0}, 400),
+        ({**integer_filter, "value": "0"}, 400),
+        ({**integer_filter, "unit": "G"}, 400),
+    ):
+        assert request(catalog_path(2, **exact_query(criterion)), bearer=catalog_reader)[0] == expected, criterion
+    for query in (
+        exact_query(mass_filter, {**mass_filter, "value": "0"}),
+        {"criteria": "[" + json.dumps(mass_filter).replace('"unit": "G"', '"unit": "G", "unit": "G"') + "]"},
+    ):
+        assert request(catalog_path(2, **query), bearer=catalog_reader)[0] == 400
+    assert request(zero_mass, bearer=None)[0] == 401
+    for ungranted in (legacy_reader, reader, steward, assigner):
+        assert request(zero_mass, bearer=ungranted)[0] == 403
+    assert request(zero_mass, bearer=catalog_reader, scope=(OTHER_TENANT, EXTERNAL_ORGANIZATION))[0] == 403
+
     # Competing writes of the same assignment revision cannot overwrite each other.
     motor_assignment = {"class_id": motor_class, "class_revision": 1, "values": [value(poles, "integer", 2)]}
     alternate = {**motor_assignment, "values": [value(poles, "integer", 4)]}
@@ -319,7 +385,20 @@ def exercise(request):
     known_zero = {**motor_assignment, "values": [value(poles, "integer", 0)]}
     motor_second = f"{motor}/classification/revisions/2"
     put(motor_second, known_zero)
+    put(motor_second, known_zero, 409)
     retain(motor_second, known_zero, location=motor_second)
+    unknown_motor, unknown_motor_row = register_article("Motor pending pole-pair identification")
+    put(f"{unknown_motor}/classification/revisions/1", {**motor_assignment, "values": []})
+    motor_catalog = f"{class_path(motor_class, 1)}/articles"
+    motor_row = article_match(motor_article, 2)
+    retain(motor_catalog, {"items": sorted(
+        [motor_row, article_match(unknown_motor_row, 1)], key=lambda row: row["id"],
+    )}, bearer=catalog_reader)
+    retain(f"{motor_catalog}?{urlencode(exact_query(integer_filter))}",
+           {"items": [motor_row]}, bearer=catalog_reader)
+    for absent in (2, 4, -(2**31), 2**31 - 1):
+        retain(f"{motor_catalog}?{urlencode(exact_query({**integer_filter, 'value': absent}))}",
+               {"items": []}, bearer=catalog_reader)
 
     foreign_writer = token(subject="synthetic-registration")
     for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
@@ -327,6 +406,7 @@ def exercise(request):
             assert request(path, bearer=reader, scope=scope)[0] == 404
         assert request(catalog, bearer=catalog_reader, scope=scope)[0] == 404
         assert request(multi, bearer=catalog_reader, scope=scope)[0] == 404
+        assert request(zero_mass, bearer=catalog_reader, scope=scope)[0] == 404
         for path in (ATTRIBUTES, CLASSES):
             assert request(path, bearer=reader, scope=scope)[2] == {"items": []}
         put(screw_first, without_mass, 404, scope=scope)
@@ -361,6 +441,20 @@ def exercise(request):
             name = foreign_class["name"] if path == CLASSES else foreign_definition["name"]
             retain(named(path, name), {"items": []})
         retain(material_path, definitions[material])
+        register_unit("G", scope)
+        put(mass_path, definitions[mass], scope=scope)
+        put(class_path(screw_class, 2), {**foreign_class, "attributes": [
+            *foreign_class["attributes"], slot(mass, False),
+        ]}, scope=scope)
+        put(f"{foreign_article}/classification/revisions/2", {
+            "class_id": screw_class, "class_revision": 2,
+            "values": [value(material, "enum", "Stainless steel"), value(mass, "decimal", "8.5", unit="G")],
+        }, scope=scope)
+        foreign_mass = catalog_path(2, **exact_query(mass_filter))
+        assert request(foreign_mass, bearer=catalog_reader, scope=scope)[2] == {
+            "items": [article_match(foreign_row, 2)],
+        }
+        retain(foreign_mass, {"items": pinned_matches}, bearer=catalog_reader)
     assert request(screw_current, bearer=legacy_reader)[0] == 403
     assert request(screw, bearer=legacy_reader)[2] == legacy_screw
     print("Typed Article classification, scoped discovery, validation and concurrency checks passed")

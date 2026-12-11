@@ -58,10 +58,12 @@ impl CatalogQuery {
                 let criteria: Vec<Object<Criterion>> =
                     serde_json::from_str(&json).map_err(|_| Rejection::BadQuery)?;
                 match criteria.as_slice() {
-                    [Object(Criterion {
-                        nominal: Nominal::Integer { .. } | Nominal::Decimal { .. },
-                        ..
-                    })] => {}
+                    [
+                        Object(Criterion {
+                            nominal: Nominal::Integer { .. } | Nominal::Decimal { .. },
+                            ..
+                        }),
+                    ] => {}
                     [_, _, ..] if criteria.len() <= 4 => {}
                     _ => return Err(Rejection::BadQuery),
                 }
@@ -103,7 +105,9 @@ async fn validate_filter(
     .await?
     .ok_or_else(|| mongodb::error::Error::custom("Missing published attribute"))?;
     if !definition.body.accepts(nominal) {
-        return Err(Rejection::Invalid("Incompatible nominal value, type or unit"));
+        return Err(Rejection::Invalid(
+            "Incompatible nominal value, type or unit",
+        ));
     }
     Ok(())
 }
