@@ -8,7 +8,7 @@ mod repository;
 pub(crate) use repository::ensure_indexes;
 
 use self::{
-    model::{Assignment, Attribute, Class, Object},
+    model::{Assignment, Attribute, Class, Object, SlotError},
     repository::{
         ASSIGNMENTS, ATTRIBUTES, AttributeVisibility, CLASSES, CURRENT_ASSIGNMENTS,
         CURRENT_CLASSES, Record, append_with_current, attributes, collection, read,
@@ -26,7 +26,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{get, post, put},
 };
 use erp4us_identity::Auth;
 use mongodb::Collection;
@@ -140,6 +140,10 @@ pub(crate) fn routes(auth: Auth) -> Router<Store> {
                 .layer(permit(READ))
                 .merge(put(assign).layer(permit(ASSIGN))),
         )
+        .route(
+            "/v1/articles/{id}/classification/revisions/{revision}/preview",
+            post(preview_assignment).layer(permit(ASSIGN)),
+        )
         .layer(middleware::from_fn(deadline))
 }
 
@@ -162,6 +166,7 @@ enum Rejection {
     BadQuery,
     Body(StatusCode),
     Invalid(&'static str),
+    InvalidSlot(SlotError),
     Missing,
     TypeNotAccepted,
     RangeNotAccepted,
@@ -180,6 +185,9 @@ impl IntoResponse for Rejection {
             ),
             Self::Body(status) => problem(status, "Invalid JSON request"),
             Self::Invalid(detail) => problem(StatusCode::UNPROCESSABLE_ENTITY, detail),
+            Self::InvalidSlot(error) => {
+                problem(StatusCode::UNPROCESSABLE_ENTITY, error.reason.detail())
+            }
             Self::Missing => problem(StatusCode::NOT_FOUND, "Classification resource not found"),
             Self::TypeNotAccepted => problem(
                 StatusCode::NOT_ACCEPTABLE,
@@ -445,6 +453,59 @@ async fn assign(
 ) -> Result<Response> {
     let (id, revision) = exact_path(path)?;
     let mut assignment = body(command)?;
+    validate_assignment(&store, scope, id, revision, &headers, &assignment).await?;
+    assignment.normalize();
+    let saved = append_with_current(
+        &store,
+        scope,
+        Record::new_assignment(scope, id, revision, assignment),
+        (ASSIGNMENTS, CURRENT_ASSIGNMENTS),
+    )
+    .await?;
+    Ok(assignment_response(
+        StatusCode::CREATED,
+        id,
+        revision,
+        saved,
+    ))
+}
+
+#[derive(Serialize)]
+struct AssignmentPreview {
+    valid: bool,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    error: Option<SlotError>,
+}
+
+async fn preview_assignment(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(path): Path<(String, String)>,
+    headers: HeaderMap,
+    command: std::result::Result<Json<Object<Assignment>>, JsonRejection>,
+) -> Result<Json<AssignmentPreview>> {
+    let (id, revision) = exact_path(path)?;
+    let assignment = body(command)?;
+    let error = match validate_assignment(&store, scope, id, revision, &headers, &assignment).await
+    {
+        Ok(()) => None,
+        Err(Rejection::InvalidSlot(error)) => Some(error),
+        Err(error) => return Err(error),
+    };
+    Ok(Json(AssignmentPreview {
+        valid: error.is_none(),
+        error,
+    }))
+}
+
+async fn validate_assignment(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    revision: i32,
+    headers: &HeaderMap,
+    assignment: &Assignment,
+) -> Result<()> {
     assignment
         .validate_reference()
         .map_err(Rejection::Invalid)?;
@@ -467,32 +528,18 @@ async fn assign(
     .ok_or(Rejection::Invalid(
         "Published class revision not found in scope",
     ))?;
-    let definitions = attributes(&store, scope, class.body.attribute_ids()).await?;
+    let definitions = attributes(store, scope, class.body.attribute_ids()).await?;
     if definitions.len() != class.body.attribute_ids().count() {
         return Err(Rejection::Database(mongodb::error::Error::custom(
             "Missing published attribute",
         )));
     }
-    require_boolean_opt_in(&headers, definitions.values().any(Attribute::is_boolean))?;
+    require_boolean_opt_in(headers, definitions.values().any(Attribute::is_boolean))?;
     require_multi_select_opt_in(
-        &headers,
+        headers,
         definitions.values().any(Attribute::is_multi_select),
     )?;
     assignment
         .validate_values(&class.body, &definitions)
-        .map_err(Rejection::Invalid)?;
-    assignment.normalize();
-    let saved = append_with_current(
-        &store,
-        scope,
-        Record::new_assignment(scope, id, revision, assignment),
-        (ASSIGNMENTS, CURRENT_ASSIGNMENTS),
-    )
-    .await?;
-    Ok(assignment_response(
-        StatusCode::CREATED,
-        id,
-        revision,
-        saved,
-    ))
+        .map_err(Rejection::InvalidSlot)
 }

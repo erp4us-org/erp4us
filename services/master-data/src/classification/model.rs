@@ -240,9 +240,9 @@ impl Attribute {
         }
     }
 
-    fn validate_nominal(&self, nominal: &Nominal) -> Result<(), &'static str> {
+    fn validate_nominal(&self, nominal: &Nominal) -> Result<(), SlotReason> {
         if !self.compatible_nominal(nominal) {
-            return Err("Incompatible nominal value, type or unit");
+            return Err(SlotReason::IncompatibleValue);
         }
         let in_range = match (&self.constraint, nominal) {
             (
@@ -264,7 +264,7 @@ impl Attribute {
             _ => true,
         };
         if !in_range {
-            return Err("Nominal value is outside the definition bounds");
+            return Err(SlotReason::OutsideBounds);
         }
         Ok(())
     }
@@ -345,6 +345,41 @@ pub(super) enum CatalogFilter {
     Contains { attribute: Uuid, choice: String },
 }
 
+#[derive(Serialize)]
+pub(super) struct SlotError {
+    pub(super) reason: SlotReason,
+    attribute_id: Uuid,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SlotReason {
+    DuplicateAttribute,
+    IncompatibleValue,
+    OutsideBounds,
+    RequiredMissing,
+    AttributeNotInClass,
+}
+
+impl SlotReason {
+    pub(super) fn detail(&self) -> &'static str {
+        match self {
+            Self::DuplicateAttribute => "Duplicate nominal attribute value",
+            Self::IncompatibleValue => "Incompatible nominal value, type or unit",
+            Self::OutsideBounds => "Nominal value is outside the definition bounds",
+            Self::RequiredMissing => "Required nominal attribute is missing",
+            Self::AttributeNotInClass => "Attribute does not belong to this class revision",
+        }
+    }
+
+    fn at(self, attribute_id: Uuid) -> SlotError {
+        SlotError {
+            reason: self,
+            attribute_id,
+        }
+    }
+}
+
 impl Assignment {
     pub(super) fn has_boolean(&self) -> bool {
         self.values
@@ -393,27 +428,27 @@ impl Assignment {
         &self,
         class: &Class,
         definitions: &BTreeMap<Uuid, Attribute>,
-    ) -> Result<(), &'static str> {
-        let mut values: BTreeMap<_, _> = self
-            .values
-            .iter()
-            .map(|value| (value.attribute_id, &value.nominal))
-            .collect();
-        if values.len() != self.values.len() {
-            return Err("Duplicate nominal attribute value");
+    ) -> Result<(), SlotError> {
+        let mut values = BTreeMap::new();
+        for value in &self.values {
+            if values.insert(value.attribute_id, &value.nominal).is_some() {
+                return Err(SlotReason::DuplicateAttribute.at(value.attribute_id));
+            }
         }
         for slot in &class.attributes {
-            match values.remove(&slot.attribute_id) {
+            let id = slot.attribute_id;
+            match values.remove(&id) {
                 Some(nominal) => definitions
-                    .get(&slot.attribute_id)
-                    .ok_or("Incompatible nominal value, type or unit")?
-                    .validate_nominal(nominal)?,
-                None if slot.required => return Err("Required nominal attribute is missing"),
+                    .get(&id)
+                    .ok_or(SlotReason::IncompatibleValue.at(id))?
+                    .validate_nominal(nominal)
+                    .map_err(|reason| reason.at(id))?,
+                None if slot.required => return Err(SlotReason::RequiredMissing.at(id)),
                 None => {}
             }
         }
-        if !values.is_empty() {
-            return Err("Attribute does not belong to this class revision");
+        if let Some((&id, _)) = values.first_key_value() {
+            return Err(SlotReason::AttributeNotInClass.at(id));
         }
         Ok(())
     }
