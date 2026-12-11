@@ -35,7 +35,6 @@ pub(crate) struct Query {
     normalized_name: String,
     normalized_sku: Option<String>,
     exact_sku_first: bool,
-    pub(crate) limit: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,14 +48,23 @@ pub(crate) enum Rank {
 }
 
 impl Query {
-    pub(crate) fn new(request: Request) -> Option<Self> {
-        if request.query.chars().count() > MAX_QUERY_CHARS
-            || request.query.chars().any(char::is_control)
-            || !(1..=MAX_RESULT_LIMIT).contains(&request.limit)
-        {
+    pub(crate) fn from_request(request: Request) -> Option<(Self, usize)> {
+        if !(1..=MAX_RESULT_LIMIT).contains(&request.limit) {
             return None;
         }
-        let text = request.query.trim().to_owned();
+        let query = Self::parse(&request.query, request.exact_sku_first)?;
+        Some((query, usize::from(request.limit)))
+    }
+
+    pub(crate) fn classified(text: &str) -> Option<Self> {
+        Self::parse(text, true)
+    }
+
+    fn parse(text: &str, exact_sku_first: bool) -> Option<Self> {
+        if text.chars().count() > MAX_QUERY_CHARS || text.chars().any(char::is_control) {
+            return None;
+        }
+        let text = text.trim().to_owned();
         let terms = tokenize(&text);
         if !(1..=MAX_TERMS).contains(&terms.len()) {
             return None;
@@ -65,10 +73,9 @@ impl Query {
         Some(Self {
             normalized_name: terms.join(" "),
             normalized_sku: validate_sku(&sku).is_ok().then(|| sku.to_ascii_lowercase()),
-            exact_sku_first: request.exact_sku_first,
+            exact_sku_first,
             text,
             terms,
-            limit: usize::from(request.limit),
         })
     }
 
@@ -97,8 +104,10 @@ impl Query {
     }
 
     pub(crate) fn rank(&self, article: &ArticleSummary) -> Option<Rank> {
-        let sku = &article.sku;
-        let name = &article.name;
+        self.rank_fields(&article.sku, &article.name)
+    }
+
+    pub(crate) fn rank_fields(&self, sku: &str, name: &str) -> Option<Rank> {
         let sku_exact = self
             .normalized_sku
             .as_deref()
@@ -106,7 +115,7 @@ impl Query {
         if self.exact_sku_first && sku_exact {
             return Some(Rank::ExactSku);
         }
-        if self.text == *name || self.text == *sku {
+        if self.text == name || self.text == sku {
             return Some(Rank::BinaryExact);
         }
         let name_terms = tokenize(name);
@@ -243,7 +252,7 @@ mod tests {
     fn query_keys_cover_german_case_normalization_and_sku_prefixes() {
         let keys = index_keys("NM-4812", "Großes Gehäuse");
         for query in ["GROSSES GEHÄUSE", "nm-48", "GEHA\u{0308}U"] {
-            let query = Query::new(Request {
+            let (query, _) = Query::from_request(Request {
                 query: query.to_owned(),
                 limit: 10,
                 exact_sku_first: false,

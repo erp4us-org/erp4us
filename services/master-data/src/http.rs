@@ -393,13 +393,18 @@ async fn search(
             return problem(status, "Invalid Article search request");
         }
     };
-    let Some(query) = article_search::Query::new(body) else {
+    let Some((query, limit)) = article_search::Query::from_request(body) else {
         return problem(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Invalid Article search query or limit",
         );
     };
-    match timeout(Duration::from_secs(5), store.search_articles(scope, query)).await {
+    match timeout(
+        Duration::from_secs(5),
+        store.search_articles(scope, query, limit),
+    )
+    .await
+    {
         Ok(Ok(results)) => Json(results).into_response(),
         Ok(Err(error)) => unavailable("search_articles", error),
         Err(error) => unavailable("search_articles", mongodb::error::Error::custom(error)),

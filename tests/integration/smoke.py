@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 from uuid import UUID, uuid4
 from article_classification import exercise as exercise_classification, verify_persisted as verify_classification
+from classified_article_search import exercise as exercise_classified_search
 from identity_fixture import (ACTOR, EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION,
                               OTHER_TENANT, TENANT, token)
 
@@ -580,6 +581,7 @@ def main():
     assert headers.get_content_type() == "application/problem+json"
     name_path, name_result = verify_name_lookup(reader, writer, separate_writer)
     classification = exercise_classification(request)
+    exercise_classified_search(request)
     if "--restart" in sys.argv:
         subprocess.run([*compose, "restart", "master-data"], check=True)
         wait_until_ready()

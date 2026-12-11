@@ -393,6 +393,7 @@ impl Store {
         &self,
         scope: Scope,
         query: Query,
+        limit: usize,
     ) -> mongodb::error::Result<Results> {
         let mut candidates = BTreeMap::new();
         if let Some(sku) = query.exact_sku()
@@ -437,11 +438,11 @@ impl Store {
                 .cmp(right_rank)
                 .then_with(|| left.sku.cmp(&right.sku))
         });
-        truncated |= ranked.len() > query.limit;
+        truncated |= ranked.len() > limit;
         Ok(Results {
             matches: ranked
                 .into_iter()
-                .take(query.limit)
+                .take(limit)
                 .map(|(_, article)| article)
                 .collect(),
             truncated,
