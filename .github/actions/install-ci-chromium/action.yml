@@ -15,7 +15,9 @@ runs:
         # dependencies, but its HTTP 403 can fail Playwright's apt-get update (#494).
         source=/etc/apt/sources.list.d/microsoft-prod.list
         if [[ -f "$source" ]]; then
-          sudo mv -- "$source" "$source.disabled"
-          trap 'sudo mv -- "$source.disabled" "$source"' EXIT
+          disabled_source="$source.playwright-$$.disabled"
+          echo "Temporarily disabling the runner Microsoft product APT source"
+          sudo mv -T -- "$source" "$disabled_source"
+          trap 'sudo mv -T -- "$disabled_source" "$source"' EXIT
         fi
         ./node_modules/.bin/playwright install --with-deps chromium
