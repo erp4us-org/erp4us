@@ -63,7 +63,8 @@ async fn main() -> io::Result<()> {
         .await;
     // A completed page may drop a live Mongo cursor after its lookahead.
     // Let the driver close cursors and sessions before Tokio stops its workers.
-    if timeout(Duration::from_secs(5), client.shutdown()).await.is_err() {
+    let shutdown = timeout(Duration::from_secs(5), client.shutdown()).await;
+    if shutdown.is_err() {
         tracing::warn!("MongoDB shutdown timed out");
     }
     result
