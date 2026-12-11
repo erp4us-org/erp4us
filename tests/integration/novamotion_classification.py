@@ -83,4 +83,9 @@ def seed(request):
 
     verify_filter(thread, "text", "M8", catalog[:2])
     verify_filter(material, "enum", "Stainless steel", [catalog[0], catalog[2]])
+    query = urlencode({"criteria": json.dumps([
+        {"attribute_id": thread, "type": "text", "value": "M8"},
+        {"attribute_id": material, "type": "enum", "value": "Stainless steel"},
+    ]), "limit": 1})
+    assert call(f"{published}/articles?{query}")[1] == {"items": [catalog[0]]}
     return {"class_id": screws, "revision": 1, "articles": catalog}

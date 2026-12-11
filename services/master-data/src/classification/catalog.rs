@@ -14,7 +14,11 @@ use axum::{
     Extension, Json,
     extract::{Path, Query, State, rejection::QueryRejection},
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
+use std::fmt;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -45,6 +49,31 @@ struct Criterion {
     value: String,
 }
 
+// Serde's derived struct decoder also accepts positional arrays. Force JSON
+// objects here so the query accepts only the documented named fields.
+#[derive(Deserialize)]
+struct CriterionObject(#[serde(deserialize_with = "criterion_object")] Criterion);
+
+fn criterion_object<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Criterion, D::Error> {
+    struct ObjectVisitor;
+
+    impl<'de> Visitor<'de> for ObjectVisitor {
+        type Value = Criterion;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an exact criterion object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> std::result::Result<Criterion, M::Error> {
+            Criterion::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectVisitor)
+}
+
 impl CatalogQuery {
     fn criteria(self) -> Result<Vec<Criterion>> {
         match (self.criteria, self.attribute_id, self.kind, self.value) {
@@ -55,12 +84,12 @@ impl CatalogQuery {
                 value,
             }]),
             (Some(json), None, None, None) if json.len() <= 8192 => {
-                let criteria: Vec<Criterion> =
+                let criteria: Vec<CriterionObject> =
                     serde_json::from_str(&json).map_err(|_| Rejection::BadQuery)?;
                 if !(2..=4).contains(&criteria.len()) {
                     return Err(Rejection::BadQuery);
                 }
-                Ok(criteria)
+                Ok(criteria.into_iter().map(|criterion| criterion.0).collect())
             }
             _ => Err(Rejection::BadQuery),
         }
@@ -135,6 +164,7 @@ pub(super) async fn list_articles(
         }
         filters.push((id, criterion));
     }
+    filters.sort_unstable_by_key(|(id, _)| *id);
     let class: Record<Class> = read(
         &collection(store.database(), CLASSES),
         scope,

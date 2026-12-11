@@ -190,7 +190,9 @@ def exercise(request):
         put(screw_first, {**without_mass, "values": invalid_values}, 422)
     assert request(screw_current, bearer=reader)[0] == 404
     put(screw_first, without_mass)
-    also_m8 = {**without_mass, "values": [value(material, "enum", "Brass"), value(thread, "text", "M8")]}
+    also_m8 = {**without_mass, "values": [
+        value(material, "enum", "Brass"), value(thread, "text", "M8"), value(inspection, "text", "0"),
+    ]}
     unresolved = {**without_mass, "values": [
         value(material, "enum", "Stainless steel"), value(inspection, "text", "M8"),
     ]}
@@ -201,6 +203,11 @@ def exercise(request):
 
     put(class_path(screw_class, 2), screw_v2)
     m8 = {"attribute_id": thread, "type": "text", "value": "M8"}
+    stainless = {"attribute_id": material, "type": "enum", "value": "Stainless steel"}
+    conjunction = {"criteria": json.dumps([m8, stainless])}
+    assert request(catalog_path(1, **conjunction), bearer=catalog_reader)[2] == {
+        "items": [article_match(legacy_screw, 1)],
+    }
     matches = sorted((article_match(legacy_screw, 1), article_match(other_screw, 1)), key=lambda row: row["id"])
     assert request(catalog_path(1, **m8), bearer=catalog_reader)[2] == {"items": matches}
     assert request(catalog_path(1, limit=1, **m8), bearer=catalog_reader)[2] == {
@@ -227,12 +234,54 @@ def exercise(request):
     retain(screw_current, with_mass, location=screw_second)
     retain(screw_second, with_mass, location=screw_second)
 
+    matching_screw, matching_article = register_article("Another stainless steel M8 screw")
+    put(f"{matching_screw}/classification/revisions/1", with_mass)
+    pinned_matches = sorted(
+        (article_match(legacy_screw, 2), article_match(matching_article, 1)), key=lambda row: row["id"],
+    )
+    multi = catalog_path(1, **conjunction)
+    retain(multi, {"items": []}, bearer=catalog_reader)
+    retain(catalog_path(2, **conjunction), {"items": pinned_matches}, bearer=catalog_reader)
+    retain(catalog_path(2, limit=1, **conjunction),
+           {"items": pinned_matches[:1], "next_after": pinned_matches[0]["id"]}, bearer=catalog_reader)
+    retain(catalog_path(2, limit=1, after=pinned_matches[0]["id"], criteria=json.dumps([stainless, m8])),
+           {"items": pinned_matches[1:]}, bearer=catalog_reader)
+    retain(catalog_path(2, limit=1, after=pinned_matches[1]["id"], **conjunction),
+           {"items": []}, bearer=catalog_reader)
+    retain(catalog_path(1, criteria=json.dumps([
+        stainless, m8, {"attribute_id": inspection, "type": "text", "value": "M8"},
+    ])), {"items": []}, bearer=catalog_reader)
+    retain(catalog_path(1, criteria=json.dumps([
+        {**stainless, "value": "Brass"}, m8, {"attribute_id": inspection, "type": "text", "value": "0"},
+    ])), {"items": [article_match(other_screw, 1)]}, bearer=catalog_reader)
+
+    for bad in (
+        "",
+        "{}",
+        " " * 8193 + conjunction["criteria"],
+        json.dumps([]),
+        json.dumps([m8]),
+        json.dumps([m8, stainless] * 2 + [m8]),
+        json.dumps([m8, {**m8, "attribute_id": thread.upper(), "value": "M10"}]),
+        json.dumps([list(m8.values()), stainless]),
+        json.dumps([m8, {**stainless, "organization_id": ORGANIZATION}]),
+        json.dumps([m8, {**stainless, "value": None}]),
+        json.dumps([m8, {**stainless, "value": "x" * 121}]),
+    ):
+        assert request(catalog_path(1, criteria=bad), bearer=catalog_reader)[0] == 400
+    for changes in ({"attribute_id": poles}, {"type": "text"}, {"value": "Copper"}):
+        wrong = json.dumps([m8, {**stainless, **changes}])
+        assert request(catalog_path(1, criteria=wrong), bearer=catalog_reader)[0] == 422
+    assert request(catalog_path(1, **m8, **conjunction), bearer=catalog_reader)[0] == 400
+    assert request(multi + "&" + urlencode(conjunction), bearer=catalog_reader)[0] == 400
+
     catalog = catalog_path(1, **m8)
-    assert request(catalog, bearer=None)[0] == 401
-    for ungranted in (legacy_reader, reader, steward, assigner):
-        assert request(catalog, bearer=ungranted)[0] == 403
-    for scope in ((TENANT, EXTERNAL_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
-        assert request(catalog, bearer=catalog_reader, scope=scope)[0] == 403
+    for path in (catalog, multi):
+        assert request(path, bearer=None)[0] == 401
+        for ungranted in (legacy_reader, reader, steward, assigner):
+            assert request(path, bearer=ungranted)[0] == 403
+        for scope in ((TENANT, EXTERNAL_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
+            assert request(path, bearer=catalog_reader, scope=scope)[0] == 403
     assert request(catalog_path(4, **m8), bearer=catalog_reader)[0] == 404
     for changes in ({"attribute_id": poles}, {"type": "enum"}, {"attribute_id": material}):
         assert request(catalog_path(1, **{**m8, **changes}), bearer=catalog_reader)[0] == 422
@@ -244,7 +293,7 @@ def exercise(request):
         retain(catalog_path(1, **{**m8, "value": value_that_does_not_match}), {"items": []},
                bearer=catalog_reader)
     retain(catalog, {"items": [article_match(other_screw, 1)]}, bearer=catalog_reader)
-    retain(catalog_path(2, **m8), {"items": [article_match(legacy_screw, 2)]}, bearer=catalog_reader)
+    retain(catalog_path(2, **m8), {"items": pinned_matches}, bearer=catalog_reader)
     retain(catalog_path(3, **m8), {"items": []}, bearer=catalog_reader)
     retain(catalog_path(1, attribute_id=material, type="enum", value="Stainless steel"),
            {"items": [article_match(unknown_thread, 1)]}, bearer=catalog_reader)
@@ -277,6 +326,7 @@ def exercise(request):
         for path in (material_path, class_path(screw_class, 1), screw_current, screw_first):
             assert request(path, bearer=reader, scope=scope)[0] == 404
         assert request(catalog, bearer=catalog_reader, scope=scope)[0] == 404
+        assert request(multi, bearer=catalog_reader, scope=scope)[0] == 404
         for path in (ATTRIBUTES, CLASSES):
             assert request(path, bearer=reader, scope=scope)[2] == {"items": []}
         put(screw_first, without_mass, 404, scope=scope)
@@ -285,14 +335,17 @@ def exercise(request):
         put(f"{foreign_article}/classification/revisions/1", without_mass, 422, scope=scope)
         # A caller-chosen UUID can exist independently in a different scope.
         foreign_definition = {**definitions[material], "name": "Foreign material"}
-        foreign_class = {"name": "Foreign screw", "attributes": [slot(material, True)]}
+        foreign_class = {"name": "Foreign screw", "attributes": [slot(material, True), slot(thread, False)]}
         put(material_path, foreign_definition, scope=scope)
+        foreign_thread = {**definitions[thread], "name": "Foreign thread"}
+        put(attribute_path(thread), foreign_thread, scope=scope)
         put(class_path(screw_class, 1), foreign_class, scope=scope)
         assert request(catalog_path(1), bearer=catalog_reader, scope=scope)[2] == {"items": []}
         put(f"{foreign_article}/classification/revisions/1", {
             "class_id": screw_class, "class_revision": 1,
-            "values": [value(material, "enum", "Stainless steel")],
+            "values": [value(material, "enum", "Stainless steel"), value(thread, "text", "M8")],
         }, scope=scope)
+        assert request(multi, bearer=catalog_reader, scope=scope)[2] == {"items": [article_match(foreign_row, 1)]}
         material_filter = catalog_path(1, attribute_id=material, type="enum", value="Stainless steel")
         assert request(material_filter, bearer=catalog_reader, scope=scope)[2] == {
             "items": [article_match(foreign_row, 1)],
@@ -300,7 +353,11 @@ def exercise(request):
         retain(material_filter, {"items": [article_match(unknown_thread, 1)]}, bearer=catalog_reader)
         for path, entry in ((ATTRIBUTES, attribute_entry(material, foreign_definition)),
                             (CLASSES, class_entry(screw_class, 1, foreign_class))):
-            assert request(path, bearer=reader, scope=scope)[2] == {"items": [entry]}
+            entries = [entry]
+            if path == ATTRIBUTES:
+                entries.append(attribute_entry(thread, foreign_thread))
+                entries.sort(key=lambda row: row["id"])
+            assert request(path, bearer=reader, scope=scope)[2] == {"items": entries}
             name = foreign_class["name"] if path == CLASSES else foreign_definition["name"]
             retain(named(path, name), {"items": []})
         retain(material_path, definitions[material])

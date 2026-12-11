@@ -92,12 +92,30 @@ call `GET /v1/classification/classes/{id}/revisions/{revision}/articles`.
 Use an exact published revision and a definition ID from one of its slots.
 For example, append `?attribute_id=<Thread ID>&type=text&value=M8`, or use
 the material definition with `type=enum&value=Stainless+steel`. If all three
-parameters are omitted the query lists by class revision alone. An unknown
-optional value can appear in that list but never matches an equality filter;
-it is not a recorded `0`. One text or enum predicate is supported per call.
+parameters and `criteria` are omitted, the query lists by class revision alone.
+
+To find stainless M8 screws, pass a single `criteria` query parameter whose
+value is the URL-encoded JSON array below (use the actual definition UUIDs).
+The [OpenAPI operation `listArticlesByClassification`](../../contracts/openapi/master-data-v1.yaml#L142)
+describes the query and response.
+
+```json
+[
+  {"attribute_id":"<thread UUID>","type":"text","value":"M8"},
+  {"attribute_id":"<material UUID>","type":"enum","value":"Stainless steel"}
+]
+```
+
+Use two to four distinct definitions, all from the class revision in the
+path. Each criterion must match an explicit value in the same current
+assignment. Their order does not affect the results. An unknown optional
+value can appear in the unfiltered list but never matches equality, even if
+another slot records that value. A recorded text value of `"0"` is explicit.
 There is no trimming, case folding, unit conversion or similarity inference.
 A missing class revision in scope returns 404; an incompatible definition or
-typed value returns 422. Partial or malformed filters return 400.
+typed value returns 422. Partial or malformed filters, duplicate definition
+IDs, mixing `criteria` with the single-filter parameters, and a decoded
+`criteria` value exceeding 8192 bytes return 400.
 
 An Article appears only if its **current assignment** pins the requested class
 revision. Publishing a new class revision does not move existing assignments.
@@ -106,9 +124,15 @@ exact revision but cannot match the catalog filter. Each result carries its
 Article summary and the `assignment_revision` observed by the lookup. The
 page follows the same UUID cursor rules as discovery, ordered by Article ID,
 with the same limits and no shared snapshot. The lookup uses scoped compound
-indexes on current assignments, with a same-slot typed equality predicate
-and at most one extra row for continuation. It reads Article summaries by
-scoped ID for the returned page; there are no prices or stock claims.
+indexes on current assignments, with one same-slot typed equality predicate
+per criterion and at most one extra match for continuation. For a conjunction,
+the owner probes at most 256 records per criterion in the remaining scoped
+cursor range to prefer a rare or absent indexed value. The other predicates
+are checked against the selected current rows. If all criteria are common,
+MongoDB may still examine many entries in the selected exact index range;
+the existing database and operation deadlines apply (503 on timeout).
+The owner reads Article summaries by scoped ID for the returned page.
+No storage migration is needed. The results carry no price or stock facts.
 
 The [disposable NovaMotion v1 rehearsal](../../tests/integration/novamotion_scenario.py)
 seeds the class and definitions through
@@ -117,13 +141,14 @@ without changing its Article, and registers `NM-CLASS-SCREW-BRASS` (M8, Brass)
 and `NM-CLASS-SCREW-UNKNOWN` (Stainless steel, thread unconfirmed). The
 fixture uses stable definition/class IDs and Article SKUs. A replay verifies
 the exact saved facts and reuses the same Article IDs; on a fresh stack the
-two new Articles receive new owner-assigned IDs. No additional inventory or
+two new Articles receive new owner-assigned IDs. The conjunction matches only
+`NM-SCREW`, including on replay. No additional inventory or
 pricing facts are seeded. Read-only UI discovery is tracked separately
 in [UI #202](https://github.com/erp4us-org/erp4us-ui/issues/202) against #466.
 
 Later #435 slices cover boolean, range and multi-select, cardinality beyond one,
-localized labels/synonyms and validation previews. Authorized facets
-including multi-attribute conjunctions, range filters and Article detail
+localized labels/synonyms and validation previews. Authorized facets,
+range filters and Article detail
 integration belong to #437. External taxonomy mapping and
 measured facts are separate. Before allowing reclassification or revisions of
 an attribute under the same ID: what compatibility and migration rules should
