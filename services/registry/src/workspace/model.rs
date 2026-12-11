@@ -1,4 +1,8 @@
-use super::intent::{Catalog, Clarification, Intent, validate_proposal};
+use super::{
+    assistant::{Assistant, Lane, Limits},
+    intent::{Catalog, Clarification, Intent, validate_proposal},
+    usage::{Cost, Ledger, PUBLIC_DEMO_CEILING_MICRO_EUR},
+};
 use erp4us_identity::Scope;
 use erp4us_model_adapter::v1::{
     CallBudget, FallbackReason, ModelAdapter, ModelError, ModelOutcome, ModelOutput, ModelProvider,
@@ -24,6 +28,7 @@ const BUDGET: CallBudget = CallBudget {
     max_input_tokens: 2048,
     max_output_tokens: 128,
 };
+const ASSISTANT_INPUT_TOKEN_CEILING: u32 = 131_072;
 const DEADLINE: Duration = Duration::from_secs(2);
 const WINDOW: Duration = Duration::from_secs(60);
 
@@ -60,15 +65,16 @@ enum Egress {
     TrustedHttps,
 }
 
-#[derive(Deserialize)]
+/// The single tenant and organization the operator permits to use a model.
+#[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AllowedScope {
+pub(super) struct AllowedScope {
     tenant: Uuid,
     organization: Uuid,
 }
 
 impl AllowedScope {
-    fn includes(&self, scope: Scope) -> bool {
+    pub(super) fn includes(&self, scope: Scope) -> bool {
         self.tenant == scope.tenant && self.organization == scope.organization
     }
 }
@@ -83,6 +89,28 @@ pub(super) struct Config {
     routes: BTreeMap<Role, String>,
     #[serde(default)]
     profiles: BTreeMap<String, Profile>,
+    assistant: Option<AssistantConfig>,
+}
+
+/// Enables the tool-using assistant on the `assistant` (and optional `reasoning`) route.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssistantConfig {
+    #[serde(default)]
+    limits: Limits,
+    budget: BudgetConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetConfig {
+    /// Hard monthly cap in micro-EUR (1 EUR = 1,000,000).
+    monthly_limit_micro_eur: u64,
+    /// Required for any metered profile so the cap survives restarts.
+    ledger_file: Option<PathBuf>,
+    /// The public demonstration environment: at most EUR 20 per calendar month.
+    #[serde(default)]
+    public_demo: bool,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +119,11 @@ struct Profile {
     capability: Capability,
     openai: Option<OpenAi>,
     embedding: Option<EmbeddingSettings>,
+    /// Ask the endpoint for a JSON object response (OpenAI-compatible `response_format`).
+    #[serde(default)]
+    json_mode: bool,
+    /// Required for the assistant routes; an unknown price is never assumed free.
+    cost: Option<Cost>,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +179,9 @@ pub(super) enum ConfigError {
     MissingEmbeddingSettings,
     InvalidEmbeddingSettings,
     IncompatibleIndex,
+    InvalidLimits,
+    InvalidBudget,
+    UnknownCost,
 }
 
 impl Config {
@@ -179,7 +215,7 @@ impl Config {
                     .openai
                     .as_ref()
                     .ok_or(ConfigError::InvalidProvider)?
-                    .provider(id, self.egress)
+                    .provider(id, self.egress, BUDGET.max_input_tokens)
             })
             .transpose()
         });
@@ -188,6 +224,7 @@ impl Config {
         });
         Configuration {
             chat_configured: self.routes.contains_key(&Role::Fast),
+            assistant: self.build_assistant(),
             fast: provider.map(|provider| Router::new(self.scope, provider, self.calls_per_minute)),
             embedding: CapabilityStatus::new(
                 self.routes.contains_key(&Role::Embedding),
@@ -197,6 +234,82 @@ impl Config {
                 }),
             ),
         }
+    }
+
+    fn build_assistant(&self) -> Option<Result<Assistant<OpenAiProvider>, ConfigError>> {
+        let settings = self.assistant.as_ref()?;
+        Some(self.try_build_assistant(settings))
+    }
+
+    fn try_build_assistant(
+        &self,
+        settings: &AssistantConfig,
+    ) -> Result<Assistant<OpenAiProvider>, ConfigError> {
+        self.validate_routes()?;
+        let budget = &settings.budget;
+        if !settings.limits.valid()
+            || budget.monthly_limit_micro_eur == 0
+            || (budget.public_demo
+                && budget.monthly_limit_micro_eur > PUBLIC_DEMO_CEILING_MICRO_EUR)
+            || budget
+                .ledger_file
+                .as_deref()
+                .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(if settings.limits.valid() {
+                ConfigError::InvalidBudget
+            } else {
+                ConfigError::InvalidLimits
+            });
+        }
+        let standard = self
+            .lane(Role::Assistant, &settings.limits)?
+            .ok_or(ConfigError::MissingProfile)?;
+        let deep = self.lane(Role::Reasoning, &settings.limits)?;
+        let lanes = [Some(&standard.1), deep.as_ref().map(|lane| &lane.1)];
+        let metered = lanes.iter().flatten().any(|cost| cost.is_metered());
+        let free = lanes.iter().flatten().any(|cost| !cost.is_metered());
+        // A hard monthly cap must survive restarts, and a "free" claim cannot be
+        // trusted for an upstream endpoint in the public demonstration.
+        if (metered && budget.ledger_file.is_none())
+            || (budget.public_demo && free && !matches!(self.egress, Egress::LoopbackNoUpstream))
+        {
+            return Err(ConfigError::InvalidBudget);
+        }
+        let ledger = Ledger::open(
+            budget.monthly_limit_micro_eur,
+            budget.ledger_file.as_deref(),
+        )
+        .map_err(|_| ConfigError::InvalidBudget)?;
+        Ok(Assistant::new(
+            self.scope,
+            settings.limits.clone(),
+            standard.0,
+            deep.map(|lane| lane.0),
+            ledger,
+        ))
+    }
+
+    fn lane(
+        &self,
+        role: Role,
+        limits: &Limits,
+    ) -> Result<Option<(Lane<OpenAiProvider>, Cost)>, ConfigError> {
+        let Some((id, profile)) = self.profile(role) else {
+            return Ok(None);
+        };
+        let openai = profile
+            .openai
+            .as_ref()
+            .ok_or(ConfigError::InvalidProvider)?;
+        let cost = profile.cost.ok_or(ConfigError::UnknownCost)?;
+        let mut provider = openai.provider(id, self.egress, ASSISTANT_INPUT_TOKEN_CEILING)?;
+        if profile.json_mode {
+            provider = provider.with_json_mode();
+        }
+        let lane = Lane::new(provider, limits, openai.max_input_tokens.get(), cost)
+            .ok_or(ConfigError::InvalidLimits)?;
+        Ok(Some((lane, cost)))
     }
 
     fn validate_embedding(&self, chat: Option<&OpenAi>) -> Result<(), ConfigError> {
@@ -235,18 +348,29 @@ impl Config {
         }
         // The chat-only adapter constructor checks the shared operator
         // boundary offline. Do not retain it or expose an embedding call path.
-        provider.provider(id, self.egress)?;
+        provider.provider(id, self.egress, BUDGET.max_input_tokens)?;
         Ok(())
     }
 }
 
 pub(super) struct Configuration {
     chat_configured: bool,
+    pub(super) assistant: Option<Result<Assistant<OpenAiProvider>, ConfigError>>,
     pub(super) fast: Result<Router<OpenAiProvider>, ConfigError>,
     pub(super) embedding: CapabilityStatus,
 }
 
 impl Configuration {
+    pub(super) fn assistant_status(&self) -> CapabilityStatus {
+        match &self.assistant {
+            None => CapabilityStatus::disabled(),
+            Some(Ok(_)) => CapabilityStatus::new(true, None),
+            Some(Err(error)) => {
+                CapabilityStatus::new(true, Some(CapabilityReason::Invalid(*error)))
+            }
+        }
+    }
+
     pub(super) fn chat_status(&self) -> CapabilityStatus {
         CapabilityStatus::new(
             self.chat_configured,
@@ -300,8 +424,13 @@ enum CapabilityReason {
 }
 
 impl OpenAi {
-    fn provider(&self, id: &str, egress: Egress) -> Result<OpenAiProvider, ConfigError> {
-        if self.max_input_tokens.get() > BUDGET.max_input_tokens {
+    fn provider(
+        &self,
+        id: &str,
+        egress: Egress,
+        ceiling: u32,
+    ) -> Result<OpenAiProvider, ConfigError> {
+        if self.max_input_tokens.get() > ceiling {
             return Err(ConfigError::InvalidProvider);
         }
         match (&self.endpoint, egress) {
