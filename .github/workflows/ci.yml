@@ -417,6 +417,8 @@ jobs:
             image=$(docker inspect --format '{{.Image}}' "$container")
             sh scripts/quality/scan-runtime-image.sh "$RUNNER_TEMP/tools/trivy" "$image"
           done
+      - name: Install Chromium for Article workspace tests
+        uses: ./.github/actions/install-ci-chromium
       - name: Exercise the Article workspace
         env:
           ERP4US_MANUFACTURING_E2E: '1'
@@ -425,9 +427,7 @@ jobs:
           ERP4US_PURCHASE_TERMS_E2E: '1'
           ERP4US_BUDGET_APPROVAL_E2E: '1'
         working-directory: ui
-        run: |
-          npx playwright install --with-deps chromium
-          npm run test:e2e
+        run: npm run test:e2e
       - name: Save trusted npm download cache
         if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -648,8 +648,7 @@ jobs:
           cache-from: type=gha,scope=preview-identity-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && format('type=gha,mode=max,ignore-error=true,scope=preview-identity-{0}', env.CACHE_NAMESPACE) || '' }}
       - name: Install Chromium for real OIDC tests
-        working-directory: ui
-        run: npx playwright install --with-deps chromium
+        uses: ./.github/actions/install-ci-chromium
       - name: Verify real preview login, receiving and supplier quote authorization
         env:
           ERP4US_PORT: '8180'
