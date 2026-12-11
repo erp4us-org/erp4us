@@ -229,7 +229,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: The definition is not a slot of the selected class revision, or the value, type or unit is incompatible.
+          description: The slot, value, type or unit is incompatible, or a boolean filter lacks type opt-in.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1080,7 +1080,7 @@ components:
       in: header
       name: X-Erp4us-Classification-Types
       description: >
-        Opt into the boolean v1 variant. Only the exact value boolean opts in;
+        Opt into the boolean v1 variant. One header with the exact value boolean opts in;
         absence or any other value retains legacy behavior. This is not a permission.
       schema: { type: string, const: boolean }
     ClassificationId:

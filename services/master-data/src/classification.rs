@@ -21,7 +21,7 @@ use crate::{
 use axum::{
     Extension, Json, Router,
     extract::{Path, Request, State, rejection::JsonRejection},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, put},
@@ -36,6 +36,22 @@ use uuid::Uuid;
 const READ: &str = "master-data.classification.read";
 const DEFINE: &str = "master-data.classification.define";
 const ASSIGN: &str = "master-data.classification.assign";
+const CLASSIFICATION_TYPES: &str = "x-erp4us-classification-types";
+
+fn accepts_boolean(headers: &HeaderMap) -> bool {
+    let values = headers.get_all(CLASSIFICATION_TYPES);
+    let mut values = values.iter();
+    matches!((values.next(), values.next()), (Some(value), None) if value == "boolean")
+}
+
+fn require_boolean_opt_in(headers: &HeaderMap, has_boolean: bool) -> Result<()> {
+    if has_boolean && !accepts_boolean(headers) {
+        return Err(Rejection::Invalid(
+            "Boolean classification requires type opt-in",
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) fn routes(auth: Auth) -> Router<Store> {
     let permit = |permission| middleware::from_fn_with_state((auth.clone(), permission), authorize);
@@ -99,6 +115,7 @@ enum Rejection {
     Body(StatusCode),
     Invalid(&'static str),
     Missing,
+    TypeNotAccepted,
     Conflict,
     Database(mongodb::error::Error),
 }
@@ -114,6 +131,10 @@ impl IntoResponse for Rejection {
             Self::Body(status) => problem(status, "Invalid JSON request"),
             Self::Invalid(detail) => problem(StatusCode::UNPROCESSABLE_ENTITY, detail),
             Self::Missing => problem(StatusCode::NOT_FOUND, "Classification resource not found"),
+            Self::TypeNotAccepted => problem(
+                StatusCode::NOT_ACCEPTABLE,
+                "Boolean classification requires type opt-in",
+            ),
             Self::Conflict => problem(StatusCode::CONFLICT, "Classification revision conflict"),
             Self::Database(error) => unavailable("article_classification", error),
         }
@@ -182,6 +203,7 @@ async fn get_attribute(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
     Path(key): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Attribute>> {
     let record = read(
         &collection(store.database(), ATTRIBUTES),
@@ -191,6 +213,9 @@ async fn get_attribute(
     )
     .await?
     .ok_or(Rejection::Missing)?;
+    if record.body.is_boolean() && !accepts_boolean(&headers) {
+        return Err(Rejection::TypeNotAccepted);
+    }
     Ok(Json(record.body))
 }
 
@@ -198,10 +223,12 @@ async fn create_attribute(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
     Path(key): Path<String>,
+    headers: HeaderMap,
     command: std::result::Result<Json<Object<Attribute>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Attribute>)> {
     let id = id(&key)?;
     let attribute = body(command)?;
+    require_boolean_opt_in(&headers, attribute.is_boolean())?;
     attribute.validate().map_err(Rejection::Invalid)?;
     if let Some(unit) = attribute.unit()
         && !store.unit_code_exists(scope, unit).await?
@@ -240,6 +267,7 @@ async fn publish_class(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
     Path(path): Path<(String, String)>,
+    headers: HeaderMap,
     command: std::result::Result<Json<Object<Class>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Class>)> {
     let (id, revision) = exact_path(path)?;
@@ -252,6 +280,7 @@ async fn publish_class(
     if definitions.len() != class.attribute_ids().count() {
         return Err(Rejection::Invalid("Class attributes must exist in scope"));
     }
+    require_boolean_opt_in(&headers, definitions.values().any(Attribute::is_boolean))?;
     let saved = append_with_current(
         &store,
         scope,
@@ -268,17 +297,19 @@ async fn get_current_assignment(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
     Path(key): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response> {
-    read_assignment(&store, scope, id(&key)?, None).await
+    read_assignment(&store, scope, id(&key)?, None, &headers).await
 }
 
 async fn get_assignment(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
     Path(path): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Response> {
     let (id, revision) = exact_path(path)?;
-    read_assignment(&store, scope, id, Some(revision)).await
+    read_assignment(&store, scope, id, Some(revision), &headers).await
 }
 
 async fn read_assignment(
@@ -286,6 +317,7 @@ async fn read_assignment(
     scope: Scope,
     id: Uuid,
     revision: Option<i32>,
+    headers: &HeaderMap,
 ) -> Result<Response> {
     let record = read(
         &collection(store.database(), ASSIGNMENTS),
@@ -295,6 +327,9 @@ async fn read_assignment(
     )
     .await?
     .ok_or(Rejection::Missing)?;
+    if record.body.has_boolean() && !accepts_boolean(headers) {
+        return Err(Rejection::TypeNotAccepted);
+    }
     Ok(assignment_response(
         StatusCode::OK,
         id,
@@ -322,6 +357,7 @@ async fn assign(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
     Path(path): Path<(String, String)>,
+    headers: HeaderMap,
     command: std::result::Result<Json<Object<Assignment>>, JsonRejection>,
 ) -> Result<Response> {
     let (id, revision) = exact_path(path)?;
@@ -354,6 +390,7 @@ async fn assign(
             "Missing published attribute",
         )));
     }
+    require_boolean_opt_in(&headers, definitions.values().any(Attribute::is_boolean))?;
     assignment
         .validate_values(&class.body, &definitions)
         .map_err(Rejection::Invalid)?;

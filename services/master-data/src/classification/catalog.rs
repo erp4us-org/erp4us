@@ -4,6 +4,7 @@ use super::{
     exact_path,
     model::{Attribute, Class, Nominal, Object},
     repository::{ATTRIBUTES, CLASSES, Record, collection, list_assigned, read},
+    require_boolean_opt_in,
 };
 use crate::{
     article_pack_rules::article_id,
@@ -13,6 +14,7 @@ use crate::{
 use axum::{
     Extension, Json,
     extract::{Path, Query, State, rejection::QueryRejection},
+    http::HeaderMap,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -60,7 +62,10 @@ impl CatalogQuery {
                 match criteria.as_slice() {
                     [
                         Object(Criterion {
-                            nominal: Nominal::Integer { .. } | Nominal::Decimal { .. },
+                            nominal:
+                                Nominal::Integer { .. }
+                                | Nominal::Decimal { .. }
+                                | Nominal::Boolean { .. },
                             ..
                         }),
                     ] => {}
@@ -116,6 +121,7 @@ pub(super) async fn list_articles(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
     Path(path): Path<(String, String)>,
+    headers: HeaderMap,
     query: std::result::Result<Query<CatalogQuery>, QueryRejection>,
 ) -> Result<Json<Page<Match>>> {
     let (class_id, revision) = exact_path(path)?;
@@ -146,6 +152,12 @@ pub(super) async fn list_articles(
     )
     .await?
     .ok_or(Rejection::Missing)?;
+    require_boolean_opt_in(
+        &headers,
+        filters
+            .iter()
+            .any(|(_, nominal)| matches!(nominal, Nominal::Boolean { .. })),
+    )?;
     for (id, nominal) in &filters {
         validate_filter(&store, scope, &class.body, *id, nominal).await?;
     }

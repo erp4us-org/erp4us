@@ -183,10 +183,10 @@ same-assignment AND semantics. The legacy single-filter parameters remain
 text/enum only. BSON stores and matches the boolean directly in the existing
 exact index; missing values never match either boolean.
 
-The [Workspace discovery decoder](https://github.com/erp4us-org/erp4us-ui/blob/main/src/article-classification-api.ts)
+The [Workspace discovery decoder](https://github.com/erp4us-org/erp4us-ui/blob/045decbdde2318370749560bbfba83295fe5b07f/src/article-classification-api.ts)
 accepts only text, integer, decimal and enum and rejects an entire attribute
 page if a single definition fails to decode. The
-[assignment client under review](https://github.com/erp4us-org/erp4us-ui/pull/216)
+[assignment client under review](https://github.com/erp4us-org/erp4us-ui/blob/98e4bfc481a87e1dd1660a6a6c76cc77efb91595/src/article-classification-api.ts)
 also rejects an unrecognized nominal type. Adding a variant unconditionally
 would break those readers. The optional header keeps existing v1 clients on
 their documented types:

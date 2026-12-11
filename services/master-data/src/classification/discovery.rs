@@ -1,5 +1,5 @@
 use super::{
-    Rejection, Result,
+    Rejection, Result, accepts_boolean,
     model::{Attribute, Class},
     repository::{ATTRIBUTES, CURRENT_CLASSES, collection, list},
 };
@@ -11,6 +11,7 @@ use crate::{
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
+    http::HeaderMap,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -72,6 +73,7 @@ pub(super) struct ClassEntry {
 pub(super) async fn list_attributes(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
     query: std::result::Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<Page<AttributeEntry>>> {
     let (name, after, limit) = page_query(query)?;
@@ -81,6 +83,7 @@ pub(super) async fn list_attributes(
         name.as_deref(),
         after,
         limit,
+        !accepts_boolean(&headers),
     )
     .await?;
     Ok(Json(Page {
@@ -107,6 +110,7 @@ pub(super) async fn list_classes(
         name.as_deref(),
         after,
         limit,
+        false,
     )
     .await?;
     Ok(Json(Page {
