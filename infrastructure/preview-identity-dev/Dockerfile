@@ -46,13 +46,24 @@ RUN git init --quiet \
 COPY guava-dependency.patch /tmp/guava-dependency.patch
 # Kiota generates the upstream TypeScript admin client and needs ICU at build time.
 RUN dnf install -y libicu && dnf clean all
-# Resolve Central dependencies through its other official HTTPS endpoint.
-# Apache's archive fallback supplies the Maven binary, not its dependencies.
+# Bootstrap the upstream Maven extension before starting the reactor build.
+# The Apache archive fallback supplies the Maven binary, not its dependencies.
 RUN printf '%s\n' \
         '<settings><mirrors><mirror>' \
-        '<id>central-repo1</id><mirrorOf>central</mirrorOf>' \
+        '<id>preview-central</id><mirrorOf>central</mirrorOf>' \
         '<url>https://repo1.maven.org/maven2</url>' \
-        '</mirror></mirrors></settings>' > /tmp/preview-maven-settings.xml
+        '</mirror></mirrors></settings>' > /tmp/preview-maven-settings.xml \
+    && bootstrap_maven() { \
+        timeout --kill-after=5s 120s /opt/apache-maven-3.9.16/bin/mvn \
+            --batch-mode --no-transfer-progress --errors --non-recursive --update-snapshots \
+            --settings /tmp/preview-maven-settings.xml \
+            -Daether.connector.http.retryHandler.intervalMax=15000 validate; \
+    } \
+    && if ! bootstrap_maven; then \
+        echo 'Maven bootstrap failed on repo1; retrying on the other official Central endpoint' >&2; \
+        sed -i 's|https://repo1.maven.org/maven2|https://repo.maven.apache.org/maven2|' \
+            /tmp/preview-maven-settings.xml && bootstrap_maven; \
+    fi
 RUN git apply --check /tmp/guava-dependency.patch \
     && git apply /tmp/guava-dependency.patch \
     && /opt/apache-maven-3.9.16/bin/mvn --batch-mode --no-transfer-progress -T1 \

@@ -103,12 +103,14 @@ class IdentityImageTests(unittest.TestCase):
         self.assertEqual(development_jdk, publisher_jdk)
         self.assertIn("|| { rm -f /tmp/maven.zip", download)
         self.assertIn("https://archive.apache.org/dist/maven/", download)
-        settings_comment = "# Resolve Central dependencies through its other official HTTPS endpoint.\n"
+        settings_comment = "# Bootstrap the upstream Maven extension before starting the reactor build.\n"
         before_settings, settings_and_build = development_build.split(settings_comment, 1)
         settings, build = settings_and_build.split("RUN git apply --check ", 1)
-        self.assertIn("<id>central-repo1</id><mirrorOf>central</mirrorOf>", settings)
+        self.assertIn("<id>preview-central</id><mirrorOf>central</mirrorOf>", settings)
         self.assertIn("<url>https://repo1.maven.org/maven2</url>", settings)
         self.assertIn("> /tmp/preview-maven-settings.xml", settings)
+        self.assertIn("https://repo.maven.apache.org/maven2", settings)
+        self.assertIn("timeout --kill-after=5s 120s", settings)
         settings_options = (
             "        --settings /tmp/preview-maven-settings.xml \\\n"
             "        -Daether.connector.http.retryHandler.intervalMax=15000 \\\n"
