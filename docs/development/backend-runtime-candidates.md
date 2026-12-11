@@ -58,9 +58,19 @@ conservatively hashes each root admitted by the audited `.dockerignore` plus
 the CI recipes. This covers the Dockerfiles and pinned Rust and Debian bases,
 the Rust toolchain, workspace/lockfile, pinned SDK revision, local transitive
 and patched crates, and CI's Buildx/BuildKit pins and build arguments.
-Documentation outside that context can match; even an isolated change to
-another service's source invalidates Diagnostics until the workspace inputs
-are narrowed and proven separately. Unknown context patterns fail closed.
+Documentation outside that context can match. The root Docker context
+excludes the standalone Identity and Messaging SDK snapshots; both are
+outside the workspace, and runtime manifests resolve the SDK from the pinned
+Git revision in `Cargo.toml` and `Cargo.lock`. The input comparison skips
+those two exact subtrees only when their audited rules are last in
+`.dockerignore`. Changing the context rules themselves invalidates reuse.
+Changing another service's source still invalidates Diagnostics: Cargo Chef
+discovers targets across the workspace, and both planner and build stages
+copy the workspace context. A future per-role split must account for all
+workspace manifests and target discovery, local/transitive and patched
+sources (including any compile-time file reads), and distinct proof build
+arguments; package names or the lockfile alone do not prove that closure.
+Unknown context patterns and Dockerfile-specific ignore files fail closed.
 The standard row uses no proof flags or `SOURCE_DATE_EPOCH`. The revision
 label stays on the original image, and its newer selection is recorded
 separately. Mutable upstream package indexes are not used to infer that a new
@@ -135,6 +145,12 @@ revision label, OCI archive and build attestations still identify the original
 build. The scan is from the current attempt. The promotion reader accepts
 both bundle versions and derives a reused image's development tag from its
 original build source.
+
+For schema 1 and schema 2 consumer coordination, see
+[Platform #185](https://github.com/erp4us-org/erp4us-platform/issues/185) and
+[Platform #186](https://github.com/erp4us-org/erp4us-platform/pull/186).
+The context reduction does not change receipt fields or attribution. A
+producer reuse rehearsal does not qualify a published receipt for Platform.
 
 For isolated inspection, a Docker Engine with a containerd image store can
 load `<role>/image.oci.tar` with `docker image load --platform linux/amd64

@@ -529,27 +529,46 @@ class RuntimeBuildInputsTest(unittest.TestCase):
                 return runtime_inputs.git("rev-parse", "HEAD").decode().strip()
 
             runtime_inputs.git("init", "-q")
+            context = "**\n!Cargo.lock\n!Cargo.toml\n!services/\n!crates/\n!third-party/\n"
             original = commit({
-                ".dockerignore": "**\n!Cargo.lock\n!Cargo.toml\n!services/\n!crates/\n!third-party/\n",
+                ".dockerignore": context,
                 "crates/transitive/src/lib.rs": "// transitive dependency",
+                "crates/erp4us-messaging/src/lib.rs": "// retained SDK snapshot",
                 "Cargo.lock": "locked crates",
+                "Cargo.toml": "# workspace manifest",
+                "services/diagnostics/Cargo.toml": "# role manifest",
                 "services/sales/src/main.rs": "// isolated service source",
                 "services/sales/Dockerfile": "FROM pinned-base\n",
                 "third-party/patch/lib.rs": "// local patch",
                 ".github/workflows/ci.yml": "# builder pin",
             })
+            exclusions = "crates/erp4us-identity\ncrates/erp4us-messaging\n"
+            narrowed = commit({".dockerignore": context + exclusions})
+            self.assertIsNone(runtime_inputs.matching_build_inputs(original, narrowed))
+            snapshot_only = commit({
+                "crates/erp4us-identity/Cargo.toml": "# retained SDK snapshot",
+                "crates/erp4us-messaging/src/lib.rs": "// changed retained SDK snapshot",
+            })
+            self.assertEqual(runtime_inputs.matching_build_inputs(narrowed, snapshot_only),
+                             runtime_inputs.backend_build_inputs(narrowed))
             docs_only = commit({"docs/notes.md": "notes"})
-            self.assertEqual(runtime_inputs.matching_build_inputs(original, docs_only),
-                             runtime_inputs.backend_build_inputs(original))
+            self.assertEqual(runtime_inputs.matching_build_inputs(snapshot_only, docs_only),
+                             runtime_inputs.backend_build_inputs(snapshot_only))
             self.assertIsNone(runtime_inputs.matching_build_inputs(docs_only, original))
             previous = docs_only
             for path in ("services/sales/src/main.rs", "crates/transitive/src/lib.rs",
-                         "Cargo.lock", "services/sales/Dockerfile",
+                         "Cargo.lock", "Cargo.toml", "services/diagnostics/Cargo.toml",
+                         "services/sales/Dockerfile", ".github/actions/runtime-image/action.yml",
                          "third-party/patch/lib.rs", ".github/workflows/ci.yml"):
                 selected = commit({path: "changed input"})
                 with self.subTest(path=path):
                     self.assertIsNone(runtime_inputs.matching_build_inputs(previous, selected))
                 previous = selected
+            reintroduced = commit({".dockerignore": context + exclusions + "!crates/erp4us-messaging/src/**\n"})
+            self.assertIsNone(runtime_inputs.backend_build_inputs(reintroduced))
+            recipe_ignore = commit({".dockerignore": context + exclusions,
+                                    "services/diagnostics/Dockerfile.dockerignore": "**\n"})
+            self.assertIsNone(runtime_inputs.backend_build_inputs(recipe_ignore))
             unknown = commit({".dockerignore": "**\n!*/extra/**\n"})
             later = commit({"docs/notes.md": "more notes"})
             self.assertIsNone(runtime_inputs.matching_build_inputs(unknown, later))
