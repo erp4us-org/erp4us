@@ -1,4 +1,4 @@
-# Independent loopback development recipe. Only the Maven download transport
+# Independent loopback development recipe. Only the Maven transport
 # differs from ../preview-identity/Dockerfile; this recipe is not attested by its pin.
 ARG IDENTITY_BUILDER=source-toolchain
 FROM registry.access.redhat.com/ubi9/ubi@sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd AS source-toolchain
@@ -46,9 +46,18 @@ RUN git init --quiet \
 COPY guava-dependency.patch /tmp/guava-dependency.patch
 # Kiota generates the upstream TypeScript admin client and needs ICU at build time.
 RUN dnf install -y libicu && dnf clean all
+# Resolve Central dependencies through its other official HTTPS endpoint.
+# Apache's archive fallback supplies the Maven binary, not its dependencies.
+RUN printf '%s\n' \
+        '<settings><mirrors><mirror>' \
+        '<id>central-repo1</id><mirrorOf>central</mirrorOf>' \
+        '<url>https://repo1.maven.org/maven2</url>' \
+        '</mirror></mirrors></settings>' > /tmp/preview-maven-settings.xml
 RUN git apply --check /tmp/guava-dependency.patch \
     && git apply /tmp/guava-dependency.patch \
     && /opt/apache-maven-3.9.16/bin/mvn --batch-mode --no-transfer-progress -T1 \
+        --settings /tmp/preview-maven-settings.xml \
+        -Daether.connector.http.retryHandler.intervalMax=15000 \
         -pl quarkus/deployment,quarkus/dist -am -DskipTests clean install
 
 # Require the reviewed Guava bytes in the archive and reject old/extra versions.
