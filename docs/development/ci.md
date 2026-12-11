@@ -110,6 +110,30 @@ The [read-only dispatch](https://github.com/erp4us-org/erp4us/actions/runs/48648
 
 Dispatch-time selection removes both pin-only CI runs from future candidate selection, without shortening required source CI or changing the scan and approval procedure. The 106:10 runner minutes for the historic pin PR and main runs illustrate the work avoided; the main run was concurrent and is not additive elapsed time. The first authorized use should record ZIP readiness, dispatches, approval waits and receipt times. To measure a complete development candidate, also record the later of Backend and Workspace qualification, the selected set, and Platform joint-verification completion. The 15–30 minute target from already qualified images is aspirational; there is no measured post-change publication or complete candidate yet.
 
+### Incremental publication (#496)
+
+Two successful canonical producer samples differed only in `ROADMAP.md`:
+[48691183079](https://github.com/erp4us-org/erp4us/actions/runs/48691183079/attempts/1)
+and [48698376397](https://github.com/erp4us-org/erp4us/actions/runs/48698376397/attempts/1).
+Elapsed from Actions run creation to the Backend ZIP was 12:34 and 13:04,
+respectively. The standard Sales build/scan jobs took 1:26 and 1:10; the final
+packaging jobs queued for two and one seconds and ran for 0:11 and 0:13.
+These are producer samples; neither includes dispatch, approval wait,
+promotion, or a Workspace/Platform install.
+
+The [incremental selector](promotion-301/README.md#incremental-selection-496)
+eliminates manual copying of Actions IDs and digest fields. Rehearsals can
+queue independently of the serialized publisher. The existing dry-run
+review, fresh scan and approved publication dispatch remain in place.
+On reuse the selector pays for the earlier archive download and can avoid
+registry copies when the original tags already match. Queue and publish
+savings cannot be measured without an authorized dispatch. The first
+authorized measurement should capture merge, CI start, ZIP readiness,
+selector, both dispatch queues, dry-run finish, approval, final readback,
+Workspace readiness, and exact-set pull-only verification. The 10–20 min
+individual-service and 30–45 min coherent-candidate targets are not
+verified.
+
 ### Historical baseline
 
 Times below exclude the wait before Actions starts. These are complete successful runs on GitHub-hosted runners before this change.

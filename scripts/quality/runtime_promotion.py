@@ -89,11 +89,18 @@ def validate_identity(reviewed):
 
 
 def verify_metadata(kind, reviewed, inputs, now):
+    return verify_attempt(
+        kind, reviewed, backend.read_json(inputs / f"{kind}-run.json"),
+        backend.read_json(inputs / f"{kind}-jobs.json"),
+        backend.read_json(inputs / f"{kind}-artifact.json"), now,
+    )
+
+
+def verify_attempt(kind, reviewed, run, jobs, artifact, now):
     validate_identity(reviewed)
     repository, workflow, job_names = PRODUCERS[kind]
     run_id, attempt, artifact_id = (reviewed[key] for key in ("run_id", "run_attempt", "artifact_id"))
     commit, event, digest = (reviewed[key] for key in ("commit", "event", "artifact_digest"))
-    run = backend.read_json(inputs / f"{kind}-run.json")
     successful = {"status": "completed", "conclusion": "success"}
     require_fields(run, successful | {
         "id": run_id, "run_attempt": attempt, "event": event, "path": workflow,
@@ -103,7 +110,6 @@ def verify_metadata(kind, reviewed, inputs, now):
     for key in ("repository", "head_repository"):
         require_fields(run[key], {"id": repo_id, "full_name": repository}, key)
 
-    jobs = backend.read_json(inputs / f"{kind}-jobs.json")
     qualified = {}
     for name in job_names:
         matches = [job for job in jobs if job["name"] == name]
@@ -115,7 +121,6 @@ def verify_metadata(kind, reviewed, inputs, now):
         }, name)
         qualified[name] = job
 
-    artifact = backend.read_json(inputs / f"{kind}-artifact.json")
     name = (f"ui-runtime-candidate-linux-amd64-{commit}" if kind == "ui"
             else f"{kind}-runtime-linux-amd64-{commit}-{attempt}")
     require_fields(artifact, {"id": artifact_id, "name": name, "digest": digest}, "Artifact")
