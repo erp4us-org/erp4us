@@ -377,3 +377,156 @@ async fn deadline_and_cancellation_close_in_flight_socket() {
         .expect("mock exchange hung");
     }
 }
+
+async fn exchange_with(
+    provider: impl FnOnce(SocketAddr) -> OpenAiProvider,
+    request: ModelRequest<'_>,
+    body: &str,
+) -> (Result<ModelOutcome, ModelError>, Value) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let adapter = ModelAdapter::Enabled(provider(listener.local_addr().unwrap()));
+    timeout(Duration::from_secs(6), async {
+        let (result, (_, sent)) = tokio::join!(
+            adapter.execute(request, BUDGET, deadline(), pending()),
+            async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                request
+            }
+        );
+        (result, sent)
+    })
+    .await
+    .expect("mock exchange hung")
+}
+
+#[tokio::test]
+async fn chat_sends_separate_system_and_user_roles_and_optional_json_mode() {
+    for json_mode in [false, true] {
+        let (result, sent) = exchange_with(
+            |endpoint| {
+                let provider = provider(endpoint, None).unwrap();
+                if json_mode {
+                    provider.with_json_mode()
+                } else {
+                    provider
+                }
+            },
+            ModelRequest::Chat {
+                system: "Follow the schema.",
+                user: "Untrusted question?",
+            },
+            COMPLETE,
+        )
+        .await;
+        assert!(matches!(result, Ok(ModelOutcome::Model(_))));
+        assert_eq!(
+            sent["messages"],
+            json!([
+                {"role": "system", "content": "Follow the schema."},
+                {"role": "user", "content": "Untrusted question?"}
+            ])
+        );
+        assert_eq!(
+            sent.get("response_format"),
+            json_mode.then(|| json!({"type": "json_object"})).as_ref()
+        );
+    }
+}
+
+#[tokio::test]
+async fn embedding_profile_posts_one_input_and_validates_dimension_and_usage() {
+    const DIMENSIONS: NonZeroU16 = NonZeroU16::new(3).unwrap();
+    let embedding = |endpoint| provider(endpoint, None).unwrap().into_embedding(DIMENSIONS);
+    let request = ModelRequest::Embed { text: "motor" };
+    let valid = json!({
+        "data": [{"index": 0, "embedding": [0.5, -1.0, 0.25]}],
+        "usage": {"prompt_tokens": 3, "total_tokens": 3}
+    })
+    .to_string();
+    let (result, sent) = exchange_with(embedding, request, &valid).await;
+    assert_eq!(
+        sent,
+        json!({"model": "fixture-model", "input": "motor", "encoding_format": "float"})
+    );
+    let Ok(ModelOutcome::Model(response)) = result else {
+        panic!("expected an embedding");
+    };
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 3,
+            output_tokens: 0
+        })
+    );
+    assert!(
+        matches!(response.output, ModelOutput::Embedding(values) if values == [0.5, -1.0, 0.25])
+    );
+    for malformed in [
+        json!({"data": [{"embedding": [0.5, -1.0]}]}),
+        json!({"data": [{"embedding": [0.5, -1.0, 0.25, 1.0]}]}),
+        json!({"data": [{"embedding": [0.5, -1.0, "x"]}]}),
+        json!({"data": [{"embedding": [0.5, -1.0, 1e60]}]}),
+        json!({"data": [{"embedding": [0.5, -1.0, 0.25]}, {"embedding": [0.5, -1.0, 0.25]}]}),
+        json!({"data": []}),
+        json!({"embedding": [0.5, -1.0, 0.25]}),
+    ] {
+        let (result, _) = exchange_with(embedding, request, &malformed.to_string()).await;
+        assert!(
+            matches!(result, Err(ModelError::MalformedResult)),
+            "{malformed}"
+        );
+    }
+    let excess = json!({
+        "data": [{"embedding": [0.5, -1.0, 0.25]}],
+        "usage": {"prompt_tokens": 33}
+    });
+    let (result, _) = exchange_with(embedding, request, &excess.to_string()).await;
+    assert!(matches!(result, Err(ModelError::BudgetExceeded)));
+}
+
+#[tokio::test]
+async fn embedding_and_chat_profiles_never_serve_each_others_operations() {
+    const DIMENSIONS: NonZeroU16 = NonZeroU16::new(3).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let adapter = ModelAdapter::Enabled(
+        provider(listener.local_addr().unwrap(), None)
+            .unwrap()
+            .into_embedding(DIMENSIONS),
+    );
+    for request in [
+        GENERATE,
+        ModelRequest::Chat {
+            system: "fixture",
+            user: "fixture",
+        },
+    ] {
+        assert!(matches!(
+            adapter
+                .execute(request, BUDGET, deadline(), pending())
+                .await,
+            Err(ModelError::UnsupportedCapability)
+        ));
+    }
+    // A 3-dimension vector does not fit a zero output allowance.
+    let tiny = CallBudget {
+        max_output_bytes: 8,
+        ..BUDGET
+    };
+    assert!(matches!(
+        adapter
+            .execute(
+                ModelRequest::Embed { text: "x" },
+                tiny,
+                deadline(),
+                pending()
+            )
+            .await,
+        Err(ModelError::BudgetExceeded)
+    ));
+}

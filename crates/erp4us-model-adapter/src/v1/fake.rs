@@ -29,7 +29,9 @@ impl ModelProvider for FakeProvider {
         budget: CallBudget,
     ) -> Result<ProviderResponse, ProviderError> {
         let output = match request {
-            ModelRequest::Generate { .. } if GENERATION.len() <= budget.max_output_bytes => {
+            ModelRequest::Generate { .. } | ModelRequest::Chat { .. }
+                if GENERATION.len() <= budget.max_output_bytes =>
+            {
                 ProviderOutput::Generation(GENERATION.into())
             }
             ModelRequest::Propose {
