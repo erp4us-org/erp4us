@@ -31,8 +31,8 @@ paths:
       description: >
         Requires master-data.classification.read. Lists reusable immutable definitions in the
         verified scope, ordered by canonical UUID text ascending. Pages are independent reads,
-        not a snapshot. An empty page is successful. Boolean and bounded definitions are excluded
-        before pagination unless opted into independently; keep the same opt-ins across pages.
+        not a snapshot. An empty page is successful. Boolean, bounded and multi-select definitions
+        are excluded before pagination unless opted into independently; keep the same opt-ins across pages.
       responses:
         '200':
           description: A page of attribute definitions.
@@ -173,7 +173,7 @@ paths:
       operationId: resolveClassificationAttribute
       description: >
         Requires master-data.classification.read. Resolves exact matches among immutable
-        definitions in the verified scope, excluding Boolean and bounded definitions unless
+        definitions in the verified scope, excluding Boolean, bounded and multi-select definitions unless
         opted into independently.
       responses: &classificationResolutionResponses
         '200':

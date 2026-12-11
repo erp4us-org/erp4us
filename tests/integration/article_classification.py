@@ -13,6 +13,7 @@ CLASSES = "/v1/classification/classes"
 CATALOG_READER = "synthetic-classified-catalog-reader"
 BOOLEAN_TYPES = {"X-Erp4us-Classification-Types": "boolean"}
 NUMERIC_RANGE = {"X-Erp4us-Classification-Constraints": "numeric-range"}
+MULTI_SELECT = {"X-Erp4us-Classification-Multi-Select": "true"}
 
 
 def exercise(request):
@@ -23,7 +24,7 @@ def exercise(request):
     catalog_reader = token(subject=CATALOG_READER)
     checkpoints = {}
 
-    def put(path, payload, expected=201, **options):
+    def put(path, payload, expected=201, *, canonical=None, **options):
         default = assigner if path.startswith("/v1/articles/") else steward
         bearer = options.pop("bearer", default)
         status, headers, result = request(path, json.dumps(payload).encode(), method="PUT",
@@ -31,7 +32,8 @@ def exercise(request):
         assert status == expected, (path, status, result)
         assert headers["Cache-Control"] == "no-store"
         if status == 201:
-            assert result == {key: value for key, value in payload.items() if key != "localizations"}
+            canonical = payload if canonical is None else canonical
+            assert result == {key: value for key, value in canonical.items() if key != "localizations"}
         else:
             assert result["status"] == expected
 
@@ -835,10 +837,146 @@ def exercise(request):
         put(class_path(board_class, 1), board_v1, 422, scope=scope)
         put(board_rev1, unknown_moisture, 404, scope=scope)
 
+    finish, sample_finish, finish_class = (str(uuid4()) for _ in range(3))
+    finish_path = attribute_path(finish)
+    membership_opt_in = {"extra_headers": MULTI_SELECT}
+    finish_definition = {"name": "Surface treatments", "constraint": {
+        "type": "multi_select", "allowed_ids": ["oiled", "sanded", "sealed"], "max_selections": 2,
+    }}
+    constraint = finish_definition["constraint"]
+    unsorted_finish = {**finish_definition, "constraint": {
+        **constraint, "allowed_ids": list(reversed(constraint["allowed_ids"])),
+    }}
+    put(finish_path, finish_definition, 422, extra_headers={**BOOLEAN_TYPES, **NUMERIC_RANGE})
+    put(finish_path, finish_definition, 403, bearer=reader, **membership_opt_in)
+    for fields in ({"allowed_ids": []}, {"allowed_ids": ["oiled", "oiled"]},
+                   {"allowed_ids": ["Oiled"]}, {"allowed_ids": ["oiled"]},
+                   {"allowed_ids": [f"id{i}" for i in range(17)]},
+                   {"max_selections": 0}, {"max_selections": 9}):
+        put(finish_path, {**finish_definition, "constraint": {**constraint, **fields}}, 422,
+            **membership_opt_in)
+    put(finish_path, {**unsorted_finish, "localizations": {"de": {"label": "Oberflächenbehandlung"}}},
+        canonical=finish_definition, **membership_opt_in)
+    put(finish_path, finish_definition, 409, **membership_opt_in)
+    sample_definition = {**finish_definition, "name": "Sample surface treatments"}
+    put(attribute_path(sample_finish), sample_definition, **membership_opt_in)
+    for path in (finish_path, localized(finish_path)):
+        assert request(path, bearer=reader)[0] == 406
+    retain(finish_path, finish_definition, opt_in=MULTI_SELECT)
+    retain(localized(finish_path), translated(finish_definition, "Oberflächenbehandlung"), opt_in=MULTI_SELECT)
+    finish_list = named(ATTRIBUTES, finish_definition["name"])
+    retain(f"{finish_list}&limit=1", {"items": []})
+    retain(f"{finish_list}&limit=1", {"items": [attribute_entry(finish, finish_definition)]}, opt_in=MULTI_SELECT)
+    finish_resolve = resolved(ATTRIBUTES, "Oberflächenbehandlung")
+    retain(finish_resolve, candidates())
+    retain(finish_resolve, candidates((finish, 1, "Oberflächenbehandlung")), opt_in=MULTI_SELECT)
+
+    finished_board = {"name": "Board surface specification",
+                      "attributes": [slot(finish, False), slot(sample_finish, True)]}
+    finish_class_path = class_path(finish_class, 1)
+    put(finish_class_path, finished_board, 422)
+    put(finish_class_path, finished_board, **membership_opt_in)
+    # Reuse the same immutable treatment definition in another class revision.
+    finish_class_v2 = class_path(finish_class, 2)
+    revised_board = {**finished_board, "attributes": [slot(sample_finish, True)]}
+    put(finish_class_v2, revised_board, **membership_opt_in)
+    surface_catalog = f"{finish_class_path}/articles"
+
+    def contains(path=surface_catalog, attribute=finish, choice="oiled", **query):
+        return f"{path}?{urlencode(dict(attribute_id=attribute, type='multi_select', value=choice, **query))}"
+
+    oiled_path, oiled_board = register_article("Oiled and sanded board")
+    plain_path, plain_board = register_article("Board with confirmed untreated surface")
+    unknown_path, unknown_board = register_article("Board with unknown surface treatments")
+    second_path, second_board = register_article("Oiled board")
+    oiled_current = f"{oiled_path}/classification"
+    oiled_rev1, oiled_rev2, oiled_rev3 = (f"{oiled_current}/revisions/{i}" for i in range(1, 4))
+
+    def select(*ids, attribute=finish):
+        return {"attribute_id": attribute, "nominal": {"type": "multi_select", "values": list(ids)}}
+
+    empty_sample = select(attribute=sample_finish)
+    base = {"class_id": finish_class, "class_revision": 1}
+    oiled = {**base, "values": [select("oiled", "sanded"), empty_sample]}
+    unsorted = {**base, "values": [select("sanded", "oiled"), empty_sample]}
+    put(oiled_rev1, oiled, 422)
+    put(oiled_rev1, oiled, 403, bearer=reader, **membership_opt_in)
+    for values in ([select("oiled")], [select("oiled", "oiled"), empty_sample],
+                   [select("Oiled"), empty_sample], [select("unknown"), empty_sample],
+                   [select("sealed", "oiled", "sanded"), empty_sample],
+                   [value(finish, "enum", "oiled"), empty_sample]):
+        put(oiled_rev1, {**base, "values": values}, 422, **membership_opt_in)
+    put(oiled_rev1, {**oiled, "class_revision": 2}, 422, **membership_opt_in)
+    put(oiled_rev1, {**oiled, "class_revision": 3}, 422, **membership_opt_in)
+    assert request(oiled_current, bearer=reader)[0] == 404
+    put(oiled_rev1, unsorted, canonical=oiled, **membership_opt_in)
+    put(oiled_rev1, unsorted, 409, **membership_opt_in)
+    retain(oiled_rev1, oiled, location=oiled_rev1, opt_in=MULTI_SELECT)
+    assert request(oiled_current, bearer=reader, extra_headers=BOOLEAN_TYPES)[0] == 406
+
+    plain = {**base, "values": [select(), select("oiled", attribute=sample_finish)]}
+    unknown = {**base, "values": [empty_sample]}
+    only_oiled = {**base, "values": [select("oiled"), empty_sample]}
+    for path, saved in ((plain_path, plain), (unknown_path, unknown), (second_path, only_oiled)):
+        revision = f"{path}/classification/revisions/1"
+        put(revision, saved, **membership_opt_in)
+        retain(revision, saved, location=revision, opt_in=MULTI_SELECT)
+    assert request(f"{plain_path}/classification", bearer=reader)[0] == 406
+
+    assert request(contains(), bearer=catalog_reader)[0] == 422
+    assert request(contains(), bearer=reader, **membership_opt_in)[0] == 403
+    assert request(contains(), bearer=legacy_reader, **membership_opt_in)[0] == 403
+    assert request(contains(choice="Oiled"), bearer=catalog_reader, **membership_opt_in)[0] == 400
+    assert request(contains(choice="unknown"), bearer=catalog_reader, **membership_opt_in)[0] == 422
+    assert request(contains(attribute=material), bearer=catalog_reader, **membership_opt_in)[0] == 422
+    assert request(contains(criteria="[]"), bearer=catalog_reader, **membership_opt_in)[0] == 400
+    unsupported_criterion = {"attribute_id": finish, "type": "multi_select", "values": ["oiled"]}
+    assert request(f"{surface_catalog}?{urlencode(exact_query(unsupported_criterion, unsupported_criterion))}",
+                   bearer=catalog_reader, **membership_opt_in)[0] == 400
+    assert request(f"{surface_catalog}?{urlencode({'attribute_id': finish, 'type': 'enum', 'value': 'oiled'})}",
+                   bearer=catalog_reader, **membership_opt_in)[0] == 422
+    exact_matches = sorted([article_match(oiled_board, 1), article_match(second_board, 1)], key=lambda row: row["id"])
+    cursor = exact_matches[0]["id"]
+    assert request(contains(limit=1), bearer=catalog_reader, **membership_opt_in)[2] == {
+        "items": exact_matches[:1], "next_after": cursor,
+    }
+    assert request(contains(limit=1, after=cursor), bearer=catalog_reader, **membership_opt_in)[2] == {
+        "items": exact_matches[1:],
+    }
+    retain(contains(attribute=sample_finish), {"items": [article_match(plain_board, 1)]},
+           bearer=catalog_reader, opt_in=MULTI_SELECT)
+    retain(contains(choice="sealed"), {"items": []}, bearer=catalog_reader, opt_in=MULTI_SELECT)
+    assert request(surface_catalog, bearer=catalog_reader)[2] == {"items": sorted(
+        [article_match(row, 1) for row in (oiled_board, plain_board, unknown_board, second_board)],
+        key=lambda row: row["id"],
+    )}
+
+    revision_two = {**base, "class_revision": 2, "values": [select("sanded", attribute=sample_finish)]}
+    put(oiled_rev2, revision_two, **membership_opt_in)
+    put(oiled_rev3, oiled, 422, **membership_opt_in)
+    retain(oiled_current, revision_two, location=oiled_rev2, opt_in=MULTI_SELECT)
+    retain(contains(), {"items": [article_match(second_board, 1)]}, bearer=catalog_reader, opt_in=MULTI_SELECT)
+    retain(contains(f"{finish_class_v2}/articles", sample_finish, "sanded"),
+           {"items": [article_match(oiled_board, 2)]}, bearer=catalog_reader, opt_in=MULTI_SELECT)
+    assert request(contains(f"{finish_class_v2}/articles"), bearer=catalog_reader, **membership_opt_in)[0] == 422
+    retain(finish_class_path, finished_board)
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
+        assert request(finish_path, bearer=reader, scope=scope, **membership_opt_in)[0] == 404
+        assert request(oiled_rev1, bearer=reader, scope=scope, **membership_opt_in)[0] == 404
+        assert request(contains(), bearer=catalog_reader, scope=scope, **membership_opt_in)[0] == 404
+        put(finish_class_path, finished_board, 422, scope=scope, **membership_opt_in)
+        put(oiled_rev1, oiled, 404, scope=scope, **membership_opt_in)
+        # A colliding class and choice ID in an authorized foreign scope still yields no local Articles.
+        put(finish_path, finish_definition, scope=scope, **membership_opt_in)
+        put(attribute_path(sample_finish), sample_definition, scope=scope, **membership_opt_in)
+        put(finish_class_path, finished_board, scope=scope, **membership_opt_in)
+        assert request(contains(), bearer=catalog_reader, scope=scope, **membership_opt_in)[2] == {"items": []}
+
     retain_pages(CLASSES, [
         class_entry(screw_class, 3, renamed_screw), class_entry(motor_class, 1, motor_v1),
         class_entry(bolt_class, 2, bolt_v2),
         class_entry(bounded_motor_class, 1, bounded_motor), class_entry(board_class, 2, board_v2),
+        class_entry(finish_class, 2, revised_board),
     ])
     retain_pages(ATTRIBUTES, [
         *(attribute_entry(key, definition) for key, definition in definitions.items()),

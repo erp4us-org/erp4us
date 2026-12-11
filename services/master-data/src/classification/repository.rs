@@ -1,6 +1,6 @@
 use super::{
     localization::{Locale, Localizations},
-    model::{Assignment, Attribute, Nominal},
+    model::{Assignment, Attribute, CatalogFilter},
 };
 use crate::{
     domain::Scope,
@@ -28,6 +28,7 @@ const LIST_NAME_INDEX: &str = "classification_scope_name_id_v1";
 const LOCALIZED_TERM_INDEX: &str = "classification_scope_localized_term_id_v1";
 const CLASS_ARTICLES_INDEX: &str = "classification_scope_class_revision_id_v1";
 const EXACT_ARTICLES_INDEX: &str = "classification_scope_class_revision_value_id_v1";
+const MEMBERSHIP_INDEX: &str = "classification_scope_class_revision_choice_id_v1";
 const EXACT_ANCHOR_PROBE_LIMIT: u64 = 256;
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +49,8 @@ pub(super) struct Record<T> {
     pub(super) localizations: Localizations,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     localized_terms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    multi_select_terms: Vec<String>,
 }
 
 impl<T> Record<T> {
@@ -63,6 +66,7 @@ impl<T> Record<T> {
             body,
             localizations: Localizations::default(),
             localized_terms: Vec::new(),
+            multi_select_terms: Vec::new(),
         }
     }
 
@@ -80,6 +84,24 @@ impl<T> Record<T> {
         }
         Ok(self)
     }
+}
+
+impl Record<Assignment> {
+    pub(super) fn new_assignment(scope: Scope, id: Uuid, revision: i32, body: Assignment) -> Self {
+        let mut record = Self::new(scope, id, revision, body);
+        record.multi_select_terms = record
+            .body
+            .selections()
+            .map(|(attribute, choice)| membership_key(attribute, choice))
+            .collect();
+        record.multi_select_terms.sort_unstable();
+        record
+    }
+}
+
+fn membership_key(attribute: Uuid, choice: &str) -> String {
+    // Neither a canonical UUID nor a validated choice ID can contain the separator.
+    format!("{attribute}:{choice}")
 }
 
 pub(super) fn collection<T: Send + Sync>(database: &Database, name: &str) -> Collection<Record<T>> {
@@ -156,9 +178,12 @@ pub(crate) async fn ensure_indexes(database: &Database) -> Result<()> {
     exact_key.extend(doc! {
         "body.values.attribute_id": 1, "body.values.nominal.type": 1, "body.values.nominal.value": 1,
     });
+    let mut membership = class_key.clone();
+    membership.insert("multi_select_terms", 1);
     for (mut keys, name) in [
         (class_key, CLASS_ARTICLES_INDEX),
         (exact_key, EXACT_ARTICLES_INDEX),
+        (membership, MEMBERSHIP_INDEX),
     ] {
         keys.insert("id", 1);
         collection::<Assignment>(database, CURRENT_ASSIGNMENTS)
@@ -254,17 +279,26 @@ pub(super) async fn append_with_current<T: Serialize + Send + Sync>(
 pub(super) struct AttributeVisibility {
     pub(super) include_boolean: bool,
     pub(super) include_ranges: bool,
+    pub(super) include_multi_select: bool,
 }
 
 impl AttributeVisibility {
     pub(super) const ALL: Self = Self {
         include_boolean: true,
         include_ranges: true,
+        include_multi_select: true,
     };
 
     fn apply(&self, selector: &mut Document) {
-        if !self.include_boolean {
-            selector.insert("body.constraint.type", doc! { "$ne": "boolean" });
+        let excluded: Vec<_> = [
+            (!self.include_boolean, "boolean"),
+            (!self.include_multi_select, "multi_select"),
+        ]
+        .into_iter()
+        .filter_map(|(exclude, kind)| exclude.then_some(kind))
+        .collect();
+        if !excluded.is_empty() {
+            selector.insert("body.constraint.type", doc! { "$nin": excluded });
         }
         if !self.include_ranges {
             selector.insert("body.constraint.range", doc! { "$exists": false });
@@ -328,13 +362,20 @@ pub(super) async fn list_assigned(
     store: &Store,
     scope: Scope,
     class: (Uuid, i32),
-    exact: &[(Uuid, Nominal)],
+    filters: &CatalogFilter,
     after: Option<Uuid>,
     limit: u8,
 ) -> Result<(Vec<Record<Assignment>>, Option<Uuid>)> {
     let target = collection(store.database(), CURRENT_ASSIGNMENTS);
     let mut selector = Store::scope_selector(scope);
     selector.extend(doc! { "body.class_id": class.0.to_string(), "body.class_revision": class.1 });
+    let exact = match filters {
+        CatalogFilter::Contains { attribute, choice } => {
+            selector.insert("multi_select_terms", membership_key(*attribute, choice));
+            return page(&target, selector, MEMBERSHIP_INDEX, after, limit).await;
+        }
+        CatalogFilter::Exact(criteria) => criteria,
+    };
     let mut predicates = Vec::with_capacity(exact.len());
     for (attribute_id, nominal) in exact {
         // Use the stored BSON representation and match every field in one slot.

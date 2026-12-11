@@ -40,6 +40,8 @@ const DEFINE: &str = "master-data.classification.define";
 const ASSIGN: &str = "master-data.classification.assign";
 const CLASSIFICATION_TYPES: &str = "x-erp4us-classification-types";
 const CLASSIFICATION_CONSTRAINTS: &str = "x-erp4us-classification-constraints";
+const CLASSIFICATION_MULTI_SELECT: &str = "x-erp4us-classification-multi-select";
+const MULTI_SELECT_OPT_IN: &str = "Multi-select classification requires multi-select opt-in";
 
 fn opted_in(headers: &HeaderMap, name: &'static str, feature: &str) -> bool {
     let values = headers.get_all(name);
@@ -55,10 +57,15 @@ fn accepts_range(headers: &HeaderMap) -> bool {
     opted_in(headers, CLASSIFICATION_CONSTRAINTS, "numeric-range")
 }
 
+fn accepts_multi_select(headers: &HeaderMap) -> bool {
+    opted_in(headers, CLASSIFICATION_MULTI_SELECT, "true")
+}
+
 fn attribute_visibility(headers: &HeaderMap) -> AttributeVisibility {
     AttributeVisibility {
         include_boolean: accepts_boolean(headers),
         include_ranges: accepts_range(headers),
+        include_multi_select: accepts_multi_select(headers),
     }
 }
 
@@ -67,6 +74,13 @@ fn require_boolean_opt_in(headers: &HeaderMap, has_boolean: bool) -> Result<()> 
         return Err(Rejection::Invalid(
             "Boolean classification requires type opt-in",
         ));
+    }
+    Ok(())
+}
+
+fn require_multi_select_opt_in(headers: &HeaderMap, has_multi_select: bool) -> Result<()> {
+    if has_multi_select && !accepts_multi_select(headers) {
+        return Err(Rejection::Invalid(MULTI_SELECT_OPT_IN));
     }
     Ok(())
 }
@@ -151,6 +165,7 @@ enum Rejection {
     Missing,
     TypeNotAccepted,
     RangeNotAccepted,
+    MultiSelectNotAccepted,
     Conflict,
     Database(mongodb::error::Error),
 }
@@ -174,6 +189,9 @@ impl IntoResponse for Rejection {
                 StatusCode::NOT_ACCEPTABLE,
                 "Numeric classification bounds require constraint opt-in",
             ),
+            Self::MultiSelectNotAccepted => {
+                problem(StatusCode::NOT_ACCEPTABLE, MULTI_SELECT_OPT_IN)
+            }
             Self::Conflict => problem(StatusCode::CONFLICT, "Classification revision conflict"),
             Self::Database(error) => unavailable("article_classification", error),
         }
@@ -267,6 +285,9 @@ async fn read_attribute(
     if record.body.has_range() && !accepts_range(headers) {
         return Err(Rejection::RangeNotAccepted);
     }
+    if record.body.is_multi_select() && !accepts_multi_select(headers) {
+        return Err(Rejection::MultiSelectNotAccepted);
+    }
     Ok(record)
 }
 
@@ -280,12 +301,14 @@ async fn create_attribute(
     let id = id(&key)?;
     let mut attribute = body(command)?;
     require_boolean_opt_in(&headers, attribute.is_boolean())?;
+    require_multi_select_opt_in(&headers, attribute.is_multi_select())?;
     if attribute.has_range() && !accepts_range(&headers) {
         return Err(Rejection::Invalid(
             "Numeric classification bounds require constraint opt-in",
         ));
     }
     attribute.validate().map_err(Rejection::Invalid)?;
+    attribute.normalize();
     if let Some(unit) = attribute.unit()
         && !store.unit_code_exists(scope, unit).await?
     {
@@ -340,6 +363,10 @@ async fn publish_class(
         return Err(Rejection::Invalid("Class attributes must exist in scope"));
     }
     require_boolean_opt_in(&headers, definitions.values().any(Attribute::is_boolean))?;
+    require_multi_select_opt_in(
+        &headers,
+        definitions.values().any(Attribute::is_multi_select),
+    )?;
     let localizations = std::mem::take(&mut class.localizations);
     let record = Record::new(scope, id, revision, class).with_localizations(localizations);
     let saved = append_with_current(&store, scope, record, (CLASSES, CURRENT_CLASSES)).await?;
@@ -383,6 +410,9 @@ async fn read_assignment(
     if record.body.has_boolean() && !accepts_boolean(headers) {
         return Err(Rejection::TypeNotAccepted);
     }
+    if record.body.has_multi_select() && !accepts_multi_select(headers) {
+        return Err(Rejection::MultiSelectNotAccepted);
+    }
     Ok(assignment_response(
         StatusCode::OK,
         id,
@@ -414,7 +444,7 @@ async fn assign(
     command: std::result::Result<Json<Object<Assignment>>, JsonRejection>,
 ) -> Result<Response> {
     let (id, revision) = exact_path(path)?;
-    let assignment = body(command)?;
+    let mut assignment = body(command)?;
     assignment
         .validate_reference()
         .map_err(Rejection::Invalid)?;
@@ -444,13 +474,18 @@ async fn assign(
         )));
     }
     require_boolean_opt_in(&headers, definitions.values().any(Attribute::is_boolean))?;
+    require_multi_select_opt_in(
+        &headers,
+        definitions.values().any(Attribute::is_multi_select),
+    )?;
     assignment
         .validate_values(&class.body, &definitions)
         .map_err(Rejection::Invalid)?;
+    assignment.normalize();
     let saved = append_with_current(
         &store,
         scope,
-        Record::new(scope, id, revision, assignment),
+        Record::new_assignment(scope, id, revision, assignment),
         (ASSIGNMENTS, CURRENT_ASSIGNMENTS),
     )
     .await?;
