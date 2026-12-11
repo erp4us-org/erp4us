@@ -123,6 +123,29 @@ def check_article_classification(api):
         assert not nominal.is_valid({"type": "multi_select", "values": selected})
     assert not nominal.is_valid({"type": "multi_select", "value": "oiled"})
 
+    revision_path = "/v1/articles/{id}/classification/revisions/{revision}"
+    preview_path = api["paths"][f"{revision_path}/preview"]
+    preview = preview_path["post"]
+    assert preview["operationId"] == "previewArticleClassification"
+    assert preview_path["parameters"] == api["paths"][revision_path]["parameters"]
+    assert preview["requestBody"] == api["paths"][revision_path]["put"]["requestBody"]
+    assert preview["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ArticleClassificationPreview",
+    }
+    result = api_validator(api, "ArticleClassificationPreview")
+    result.validate({"valid": True})
+    for reason in ("duplicate_attribute", "incompatible_value", "outside_bounds",
+                   "required_missing", "attribute_not_in_class"):
+        result.validate({"valid": False, "reason": reason, "attribute_id": mass})
+    for invalid in (
+        {"valid": False},
+        {"valid": True, "reason": "outside_bounds", "attribute_id": mass},
+        {"valid": False, "reason": "other", "attribute_id": mass},
+        {"valid": False, "reason": "outside_bounds", "attribute_id": "bad-id"},
+        {"valid": False, "reason": "outside_bounds", "attribute_id": mass, "values": values},
+    ):
+        assert not result.is_valid(invalid)
+
     for suffix, schema, item in (
         ("attributes", "ClassificationAttributePage", {
             "id": mass, "definition": {"name": "Mass", "constraint": {"type": "decimal", "unit": "G"}},

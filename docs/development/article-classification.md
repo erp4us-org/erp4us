@@ -379,8 +379,38 @@ current rows. Existing records need no backfill. Once multi-select records
 exist, retain a multi-select-aware owner for classification: older binaries
 cannot decode those records. Ordinary Article flows remain independent.
 
-Later #435 slices cover validation previews. Broader facets, range filters and
-Article detail integration belong to #437. External taxonomy mapping and
-measured facts are separate. Before allowing reclassification or revisions of
-an attribute under the same ID: what compatibility and migration rules should
-preserve the meaning of existing assignments and saved filters?
+## Preview a proposed nominal assignment
+
+For [#509](https://github.com/erp4us-org/erp4us/issues/509), use
+`master-data.classification.assign` to send the complete proposed assignment
+to `POST /v1/articles/{id}/classification/revisions/{revision}/preview`.
+Use the next assignment revision and the same body and opt-ins as the
+assignment PUT. The owner checks the existing scoped Article and resolves the
+exact published `class_id` and `class_revision`. A newer published class does
+not replace the requested revision. An existing assignment can stay on its
+class revision or move forward on the same class.
+
+A successful check returns `{"valid":true}`. A rejected slot returns HTTP
+200 with `valid: false`, a stable `reason` and the `attribute_id`. For example,
+`outside_bounds` identifies the pole-pair slot when a motor's count exceeds
+its definition; `incompatible_value` identifies a treatment slot when the
+proposed selection exceeds its limit. The result reports the first error
+only and returns no nominal values. A body with invalid fields, an incompatible
+class reference or a missing opt-in returns a 422 problem. A missing Article
+returns 404, a stale or skipped assignment revision returns 409, and callers
+without a grant in the selected scope receive 403.
+
+An omitted optional slot is unknown. A zero, `false`, or an explicit empty
+multi-select set is a known value. Required slots, type, unit, enum choices,
+numeric bounds and multi-select constraints are checked even on preview.
+Preview does not append history, update the current assignment or reserve
+a revision. PUT revalidates using the same rules and still handles competing
+writes. The assign grant does not authorize publishing definitions or classes.
+This additive endpoint needs no migration; rolling back removes the endpoint
+and leaves saved assignments intact.
+
+Broader facets, range filters and Article detail integration belong to #437.
+External taxonomy mapping and measured facts are separate. Before allowing
+reclassification or revisions of an attribute under the same ID: what
+compatibility and migration rules should preserve the meaning of existing
+assignments and saved filters?

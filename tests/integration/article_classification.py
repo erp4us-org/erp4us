@@ -37,6 +37,21 @@ def exercise(request):
         else:
             assert result["status"] == expected
 
+    def preview(path, payload, expected=200, *, failure=None, bearer=assigner, **options):
+        status, headers, result = request(f"{path}/preview", json.dumps(payload).encode(),
+                                          method="POST", bearer=bearer, **options)
+        assert status == expected, (path, status, result)
+        assert headers["Cache-Control"] == "no-store"
+        assert "Content-Location" not in headers and "Location" not in headers
+        if failure is not None:
+            reason, attribute = failure
+            assert result == {"valid": False, "reason": reason, "attribute_id": attribute}, result
+        elif status == 200:
+            assert result == {"valid": True}, result
+        else:
+            assert result["status"] == expected and "attribute_id" not in result, result
+        return result
+
     def retain(path, payload, *, location=None, bearer=reader, opt_in=None):
         status, headers, result = request(path, bearer=bearer, extra_headers=opt_in)
         assert (status, result) == (200, payload), (path, status, result)
@@ -244,24 +259,35 @@ def exercise(request):
                     "values": [value(material, "enum", "Stainless steel"), value(thread, "text", "M8")]}
     with_mass = {"class_id": screw_class, "class_revision": 2,
                  "values": [*without_mass["values"], value(mass, "decimal", "8.5", unit="G")]}
-    put(screw_first, without_mass, 403, bearer=reader)
-    put(screw_first, without_mass, 403, bearer=steward)
-    put(screw_first, without_mass, 403, bearer=legacy_reader)
+    preview(screw_first, without_mass, 401, bearer=None)
+    for ungranted in (reader, steward, legacy_reader):
+        preview(screw_first, without_mass, 403, bearer=ungranted)
+        put(screw_first, without_mass, 403, bearer=ungranted)
+    preview(screw_first, without_mass, 403, scope=(OTHER_TENANT, EXTERNAL_ORGANIZATION))
+    preview(screw_second, without_mass, 409)  # Cannot skip the first assignment.
+    preview(screw_first, with_mass, 422)
     put(screw_first, with_mass, 422)  # Revision 2 has not been published.
-    for invalid_values in (
-        [],
-        [value(material, "enum", "Copper")],
-        [value(material, "text", "Stainless steel")],
-        [*without_mass["values"], value(material, "enum", "Brass")],
-        [*without_mass["values"], value(poles, "integer", 2)],
-        [*without_mass["values"], value(mass, "decimal", "8.5", unit="KG")],
-        [*without_mass["values"], value(mass, "decimal", "8.0000001", unit="G")],
-        [*without_mass["values"], value(mass, "decimal", 8.5, unit="G")],
-        [*without_mass["values"], value(mass, "decimal", None, unit="G")],
-        [[material, {"type": "enum", "value": "Brass"}]],
+    for invalid_values, failure in (
+        ([], ("required_missing", material)),
+        ([value(material, "enum", "Copper")], ("incompatible_value", material)),
+        ([value(mass, "decimal", "8.5", unit="KG")], ("required_missing", material)),
+        ([value(material, "text", "Stainless steel")], ("incompatible_value", material)),
+        ([*without_mass["values"], value(material, "enum", "Brass")], ("duplicate_attribute", material)),
+        ([*without_mass["values"], value(poles, "integer", 2)], ("attribute_not_in_class", poles)),
+        ([*without_mass["values"], value(mass, "decimal", "8.5", unit="KG")], ("incompatible_value", mass)),
+        ([*without_mass["values"], value(mass, "decimal", "8.0000001", unit="G")], ("incompatible_value", mass)),
+        ([*without_mass["values"], value(mass, "decimal", 8.5, unit="G")], None),
+        ([*without_mass["values"], value(mass, "decimal", None, unit="G")], None),
+        ([[material, {"type": "enum", "value": "Brass"}]], None),
     ):
-        put(screw_first, {**without_mass, "values": invalid_values}, 422)
+        candidate = {**without_mass, "values": invalid_values}
+        preview(screw_first, candidate, 422 if failure is None else 200, failure=failure)
+        put(screw_first, candidate, 422)
+    preview(screw_first, without_mass)
+    preview(screw_first, without_mass)
+    assert request(screw_first, bearer=reader)[0] == 404
     assert request(screw_current, bearer=reader)[0] == 404
+    assert request(catalog_path(1), bearer=catalog_reader)[2] == {"items": []}
     put(screw_first, without_mass)
     also_m8 = {**without_mass, "values": [
         value(material, "enum", "Brass"), value(thread, "text", "M8"), value(inspection, "text", "0"),
@@ -305,10 +331,23 @@ def exercise(request):
     put(class_path(screw_class, 2), {**screw_v2, "localizations": screw_terms}, 409)
     retain(named(CLASSES, "Screw"), {"items": []})
     retain(named(CLASSES, renamed_screw["name"]), {"items": [class_entry(screw_class, 3, renamed_screw)]})
-    put(screw_second, {**without_mass, "class_revision": 2}, 422)
-    put(screw_second, {**without_mass, "class_id": motor_class}, 422)
+    # Revision 1 remains valid without mass; revision 2 requires it even though 3 is current.
+    preview(screw_second, without_mass)
+    needs_mass = {**without_mass, "class_revision": 2}
+    preview(screw_second, needs_mass, failure=("required_missing", mass))
+    put(screw_second, needs_mass, 422)
+    other_class = {**without_mass, "class_id": motor_class}
+    preview(screw_second, other_class, 422)
+    put(screw_second, other_class, 422)
+    preview(screw_second, with_mass)
+    assert request(screw_second, bearer=reader)[0] == 404
+    assert request(screw_first, bearer=reader)[2] == without_mass
+    assert request(screw_current, bearer=reader)[2] == without_mass
+    assert request(catalog_path(2), bearer=catalog_reader)[2] == {"items": []}
     put(screw_second, with_mass)
+    preview(screw_second, with_mass, 409)
     put(screw_second, with_mass, 409)  # Exact replay is recoverable by GET.
+    preview(f"{screw_current}/revisions/3", without_mass, 422)
     put(f"{screw_current}/revisions/3", without_mass, 422)  # Cannot downgrade the pinned revision.
     retain(screw_current, with_mass, location=screw_second)
     retain(screw_second, with_mass, location=screw_second)
@@ -447,6 +486,8 @@ def exercise(request):
     # Competing writes of the same assignment revision cannot overwrite each other.
     motor_assignment = {"class_id": motor_class, "class_revision": 1, "values": [value(poles, "integer", 2)]}
     alternate = {**motor_assignment, "values": [value(poles, "integer", 4)]}
+    for candidate in (motor_assignment, alternate):
+        preview(motor_first, candidate)
     barrier = Barrier(2, timeout=5)
 
     def compete(candidate):
@@ -459,6 +500,7 @@ def exercise(request):
     retain(motor_first, next(result[2] for result in results if result[0] == 201), location=motor_first)
     known_zero = {**motor_assignment, "values": [value(poles, "integer", 0)]}
     motor_second = f"{motor}/classification/revisions/2"
+    preview(motor_second, known_zero)
     put(motor_second, known_zero)
     put(motor_second, known_zero, 409)
     retain(motor_second, known_zero, location=motor_second)
@@ -484,10 +526,18 @@ def exercise(request):
         assert request(zero_mass, bearer=catalog_reader, scope=scope)[0] == 404
         for path in (ATTRIBUTES, CLASSES):
             assert request(path, bearer=reader, scope=scope)[2] == {"items": []}
+        missing_article = f"/v1/articles/{uuid4()}/classification/revisions/1"
+        assert preview(screw_first, without_mass, 404, scope=scope) == preview(
+            missing_article, without_mass, 404, scope=scope,
+        )
         put(screw_first, without_mass, 404, scope=scope)
         put(class_path(screw_class, 1), screw_v1, 422, scope=scope)
         foreign_article, foreign_row = register_article("Foreign screw", bearer=foreign_writer, scope=scope)
-        put(f"{foreign_article}/classification/revisions/1", without_mass, 422, scope=scope)
+        foreign_revision = f"{foreign_article}/classification/revisions/1"
+        assert preview(foreign_revision, without_mass, 422, scope=scope) == preview(
+            foreign_revision, {**without_mass, "class_id": str(uuid4())}, 422, scope=scope,
+        )
+        put(foreign_revision, without_mass, 422, scope=scope)
         # A caller-chosen UUID can exist independently in a different scope.
         foreign_definition = {**definitions[material], "name": "Foreign material"}
         foreign_class = {"name": "Foreign screw", "attributes": [slot(material, True), slot(thread, False)]}
@@ -601,6 +651,8 @@ def exercise(request):
     bolt_first = f"{bolt_current}/revisions/1"
     bolt_second = f"{bolt_current}/revisions/2"
     false_assignment = bolt_assignment(False)
+    preview(bolt_first, false_assignment, 422)
+    preview(bolt_first, {**false_assignment, "values": []}, 422)
     put(bolt_first, false_assignment, 422)
     put(bolt_first, {**false_assignment, "values": false_assignment["values"][1:]}, 422, **boolean_opt_in)
     put(bolt_first, false_assignment, 403, bearer=reader, **boolean_opt_in)
@@ -608,7 +660,10 @@ def exercise(request):
         put(bolt_first, bolt_assignment(invalid), 422, **boolean_opt_in)
     explicit_null = bolt_assignment(None)
     explicit_null["values"].append(value(galvanized, "boolean", None))
+    preview(bolt_first, explicit_null, 422, **boolean_opt_in)
     put(bolt_first, explicit_null, 422, **boolean_opt_in)
+    preview(bolt_first, false_assignment, **boolean_opt_in)
+    preview(bolt_first, bolt_assignment(None), **boolean_opt_in)
     put(bolt_first, false_assignment, **boolean_opt_in)
     put(bolt_second, bolt_assignment(True), **boolean_opt_in)
     put(bolt_second, false_assignment, 409, **boolean_opt_in)
@@ -780,10 +835,13 @@ def exercise(request):
     motor_nominal = {"class_id": bounded_motor_class, "class_revision": 1, "values": []}
     put(motor_rev1, motor_nominal, 422)  # Required even when the value is unknown.
     for count in (0, 9):
-        put(motor_rev1, {**motor_nominal, "values": [value(bounded_poles, "integer", count)]}, 422)
+        candidate = {**motor_nominal, "values": [value(bounded_poles, "integer", count)]}
+        preview(motor_rev1, candidate, failure=("outside_bounds", bounded_poles))
+        put(motor_rev1, candidate, 422)
     assert request(motor_current, bearer=reader)[0] == 404
     for count, path in ((1, motor_rev1), (8, motor_rev2)):
         saved = {**motor_nominal, "values": [value(bounded_poles, "integer", count)]}
+        preview(path, saved)
         put(path, saved)
         retain(path, saved, location=path)
 
@@ -802,10 +860,13 @@ def exercise(request):
     assert request(exact_moisture("0"), bearer=catalog_reader)[2] == {"items": []}
     for amount, unit in ((None, "PCT"), ("19.125002", "PCT"), ("0", "G"), ("0.0", "PCT")):
         put(board_rev2, {**unknown_moisture, "values": [value(moisture, "decimal", amount, unit=unit)]}, 422)
+    preview(board_rev2, {**unknown_moisture, "values": [value(moisture, "decimal", "19.125002", unit="PCT")]},
+            failure=("outside_bounds", moisture))
     assert request(board_rev2, bearer=reader)[0] == 404
     assert request(board_current, bearer=reader)[2] == unknown_moisture
     for revision, amount, path in ((2, "0", board_rev2), (3, "19.125001", board_rev3)):
         saved = {**unknown_moisture, "values": [value(moisture, "decimal", amount, unit="PCT")]}
+        preview(path, saved)
         put(path, saved)
         assert request(exact_moisture(amount), bearer=catalog_reader)[2] == {
             "items": [article_match(board_article, revision)],
@@ -899,6 +960,11 @@ def exercise(request):
     base = {"class_id": finish_class, "class_revision": 1}
     oiled = {**base, "values": [select("oiled", "sanded"), empty_sample]}
     unsorted = {**base, "values": [select("sanded", "oiled"), empty_sample]}
+    preview(oiled_rev1, oiled, 422)
+    preview(oiled_rev1, {**base, "values": []}, 422)
+    preview(oiled_rev1, {**base, "values": [select("sealed", "oiled", "sanded"), empty_sample]},
+            failure=("incompatible_value", finish), **membership_opt_in)
+    preview(oiled_rev1, unsorted, **membership_opt_in)
     put(oiled_rev1, oiled, 422)
     put(oiled_rev1, oiled, 403, bearer=reader, **membership_opt_in)
     for values in ([select("oiled")], [select("oiled", "oiled"), empty_sample],
@@ -919,6 +985,7 @@ def exercise(request):
     only_oiled = {**base, "values": [select("oiled"), empty_sample]}
     for path, saved in ((plain_path, plain), (unknown_path, unknown), (second_path, only_oiled)):
         revision = f"{path}/classification/revisions/1"
+        preview(revision, saved, **membership_opt_in)
         put(revision, saved, **membership_opt_in)
         retain(revision, saved, location=revision, opt_in=MULTI_SELECT)
     assert request(f"{plain_path}/classification", bearer=reader)[0] == 406
