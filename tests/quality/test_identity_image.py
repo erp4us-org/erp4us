@@ -90,7 +90,7 @@ class IdentityImageTests(unittest.TestCase):
                 self.assertEqual(build_step["context"], str(CONTEXT))
                 self.assertEqual(build_step.get("file", str(PUBLISHER)), str(PUBLISHER))
 
-    def test_development_recipe_differs_only_in_maven_download_transport(self):
+    def test_development_recipe_differs_only_in_maven_transport(self):
         def recipe_sections(path):
             recipe = (ROOT / path).read_text()
             recipe = recipe[recipe.index("ARG IDENTITY_BUILDER"):]
@@ -101,6 +101,20 @@ class IdentityImageTests(unittest.TestCase):
         publisher_jdk, _, publisher_build = recipe_sections(PUBLISHER)
         development_jdk, download, development_build = recipe_sections(DEVELOPMENT)
         self.assertEqual(development_jdk, publisher_jdk)
-        self.assertEqual(development_build, publisher_build)
         self.assertIn("|| { rm -f /tmp/maven.zip", download)
         self.assertIn("https://archive.apache.org/dist/maven/", download)
+        settings_comment = "# Bootstrap the upstream Maven extension before starting the reactor build.\n"
+        before_settings, settings_and_build = development_build.split(settings_comment, 1)
+        settings, build = settings_and_build.split("RUN git apply --check ", 1)
+        self.assertIn("<id>preview-central</id><mirrorOf>central</mirrorOf>", settings)
+        self.assertIn("<url>https://repo1.maven.org/maven2</url>", settings)
+        self.assertIn("> /tmp/preview-maven-settings.xml", settings)
+        self.assertIn("https://repo.maven.apache.org/maven2", settings)
+        self.assertIn("timeout --kill-after=5s 120s", settings)
+        settings_options = (
+            "        --settings /tmp/preview-maven-settings.xml \\\n"
+            "        -Daether.connector.http.retryHandler.intervalMax=15000 \\\n"
+        )
+        self.assertIn(settings_options, build)
+        self.assertEqual(before_settings + "RUN git apply --check " + build.replace(settings_options, "", 1),
+                         publisher_build)
