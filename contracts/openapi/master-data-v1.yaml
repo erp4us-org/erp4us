@@ -406,6 +406,59 @@ paths:
         '415': { $ref: '#/components/responses/Problem' }
         '422': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/classification/revisions/{revision}/preview:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationRevision'
+      - $ref: '#/components/parameters/ClassificationTypes'
+      - $ref: '#/components/parameters/ClassificationMultiSelect'
+    post:
+      operationId: previewArticleClassification
+      description: >
+        Requires master-data.classification.assign in the verified scope, just like the assignment
+        PUT. The Article must exist in scope. Use the same complete body (up to 4 KiB) and proposed
+        next assignment revision as for PUT. The class reference resolves to the exact published
+        revision in scope, including a historical revision when compatible with the Article's latest
+        assignment. Later assignments must retain the class ID and cannot go back to an older class
+        revision. Preview performs no writes, reserves no IDs or revisions and grants no publishing
+        permission. A valid result describes this check only; PUT revalidates and can still fail.
+        Omit unknown optional slots; null is invalid and explicit zero, false and empty multi-select
+        are known values. Required slots, type, exact unit (without conversion), enum membership,
+        inclusive numeric bounds and distinct allowed multi-select IDs within the selection limit
+        are checked exactly as for PUT. Boolean and multi-select class slots require their respective
+        opt-ins even when omitted. Numeric bounds are always enforced; the numeric-range opt-in
+        applies to definition operations, not assignment or preview.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ArticleClassification' }
+      responses:
+        '200':
+          description: >
+            Validation result with at most one slot error. Checks report the first duplicate
+            in request order, otherwise the first invalid or missing required slot in class
+            order, otherwise the first extra attribute in UUID order. Incompatible values include
+            wrong type or unit, disallowed enum or selection IDs, duplicate selections and
+            excess selections. The result contains no nominal values.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleClassificationPreview' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422':
+          description: Invalid body, invalid or incompatible class reference, missing published revision in scope, or missing feature opt-in.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/unit-roles:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -1561,6 +1614,25 @@ components:
         name: { $ref: '#/components/schemas/ClassificationText' }
         attributes: *classificationSlots
         localizations: { $ref: '#/components/schemas/ClassificationLocalizations' }
+    ArticleClassificationPreview:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [valid]
+          properties:
+            valid: { const: true }
+        - type: object
+          additionalProperties: false
+          required: [valid, reason, attribute_id]
+          properties:
+            valid: { const: false }
+            reason:
+              type: string
+              enum: [duplicate_attribute, incompatible_value, outside_bounds, required_missing, attribute_not_in_class]
+            attribute_id:
+              type: string
+              format: uuid
+              description: Attribute UUID for the first rejected slot or submitted value.
     ArticleClassification:
       type: object
       additionalProperties: false
