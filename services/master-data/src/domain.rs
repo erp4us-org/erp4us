@@ -67,6 +67,17 @@ pub(crate) struct ArticleSummary {
     revision: u32,
 }
 
+impl From<Article> for ArticleSummary {
+    fn from(article: Article) -> Self {
+        Self {
+            id: article.id,
+            sku: article.sku,
+            name: article.name,
+            revision: article.revision,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ArticleNameMatches {

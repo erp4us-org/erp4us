@@ -2,7 +2,7 @@ use crate::{
     article_pack_rules, article_search, article_unit_roles,
     domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name, validate_sku},
     partners, session,
-    store::{InsertError, Store},
+    store::{ArticleOrder, InsertError, Store},
     supplier_catalog, supplier_price_preview,
 };
 use axum::{
@@ -309,7 +309,16 @@ struct ArticleListQuery {
     sku_prefix: Option<String>,
     name: Option<String>,
     after: Option<String>,
+    after_name: Option<String>,
+    sort: Option<ArticleSort>,
     limit: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ArticleSort {
+    Sku,
+    Name,
 }
 
 async fn list(
@@ -338,9 +347,25 @@ async fn list(
     if name.is_some_and(|name| validate_article_name(name).is_err()) {
         return problem(StatusCode::BAD_REQUEST, "Invalid Article name");
     }
+    let order = match (query.sort, after, query.after_name.as_deref()) {
+        (None | Some(ArticleSort::Sku), after, None) => ArticleOrder::Sku(after),
+        (Some(ArticleSort::Name), None, None) => ArticleOrder::Name(None),
+        (Some(ArticleSort::Name), Some(sku), Some(after_name))
+            if validate_article_name(after_name).is_ok()
+                && name.is_none_or(|name| name == after_name) =>
+        {
+            ArticleOrder::Name(Some((after_name, sku)))
+        }
+        _ => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "Invalid Article page position for sort",
+            );
+        }
+    };
     let result = timeout(
         Duration::from_secs(5),
-        store.list_articles(scope, prefix, name, after, limit),
+        store.list_articles(scope, prefix, name, order, limit),
     )
     .await
     .map_err(mongodb::error::Error::custom)
