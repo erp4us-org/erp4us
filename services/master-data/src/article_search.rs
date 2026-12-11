@@ -128,7 +128,7 @@ impl Query {
     }
 
     pub(crate) fn exact_sku(&self) -> Option<String> {
-        self.normalized_sku.as_ref().map(String::to_ascii_uppercase)
+        self.normalized_sku.as_deref().map(str::to_ascii_uppercase)
     }
 }
 

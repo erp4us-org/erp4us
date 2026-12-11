@@ -347,7 +347,7 @@ impl Store {
                     } else {
                         selector.insert(
                             "$or",
-                            [
+                            vec![
                                 doc! { "name": after_name, "sku": { "$gt": after_sku } },
                                 doc! { "name": { "$gt": after_name } },
                             ],
