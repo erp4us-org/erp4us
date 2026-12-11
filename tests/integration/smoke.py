@@ -581,7 +581,6 @@ def main():
     assert headers.get_content_type() == "application/problem+json"
     name_path, name_result = verify_name_lookup(reader, writer, separate_writer)
     classification = exercise_classification(request)
-    exercise_classified_search(request)
     if "--restart" in sys.argv:
         subprocess.run([*compose, "restart", "master-data"], check=True)
         wait_until_ready()
@@ -596,6 +595,7 @@ def main():
         verify_units()
     if "--restore" in sys.argv:
         verify_restore(compose, path, body, payload, classification)
+    exercise_classified_search(request)
     verify_rename(path, body, writer, reader)
     verify_supplier_catalog(compose, body, writer, reader, foreign_article_ids)
     print("Master Data HTTP smoke passed" + (" (including restart)" if "--restart" in sys.argv else ""))

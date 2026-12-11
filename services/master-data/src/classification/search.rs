@@ -136,15 +136,17 @@ pub(super) async fn search(
             .cmp(&sort.key(*right_rank, &right.article.sku, &right.article.name))
     });
 
-    let limit = usize::from(limit);
-    let next_after = ranked.get(limit).map(|_| {
-        let article = &ranked[limit - 1].1.article;
-        Position {
-            sku: article.sku.clone(),
-            name: article.name.clone(),
-        }
-    });
-    let items = ranked.into_iter().take(limit).map(|(_, row)| row).collect();
+    let has_more = ranked.len() > usize::from(limit);
+    ranked.truncate(usize::from(limit));
+    let next_after = if has_more {
+        ranked.last().map(|(_, row)| Position {
+            sku: row.article.sku.clone(),
+            name: row.article.name.clone(),
+        })
+    } else {
+        None
+    };
+    let items = ranked.into_iter().map(|(_, row)| row).collect();
     Ok(Json(SearchPage {
         items,
         next_after,

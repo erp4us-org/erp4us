@@ -93,6 +93,8 @@ def exercise(request):
     search({**mixed, "after": {"name": alpha["name"]}}, expected=400)
     search({**mixed, "after": {"sku": non_text["sku"], "name": non_text["name"]}}, expected=400)
     search({**mixed, "query": " "}, expected=422)
+    for padding, expected in ((4096, 200), (8192, 413)):
+        assert request(search_path, json.dumps(mixed).encode() + b" " * padding, bearer=reader)[0] == expected
     search(mixed, bearer=None, expected=401)
     for subject in ("synthetic-reader", "synthetic-classification-reader", "synthetic-classification-assigner"):
         search(mixed, bearer=token(subject=subject), expected=403)

@@ -143,7 +143,10 @@ requests can change the results.
 
 MongoDB first applies all facets. The owner evaluates text against up to
 128 of those assignments in Article UUID order and independently checks
-an eligible exact SKU when the bound is reached. The owner uses the same
+an eligible exact SKU when more assignments exist. The existing text and
+facet indexes are on separate collections; a complete relevance or name
+sort would require joining and ranking an unbounded set on every page.
+The owner uses the same
 candidate window on every page of an unchanged catalog. `truncated: true`
 means more than 128 assignments satisfied the facets; show that results
 may be incomplete and let the user refine the facets, including when

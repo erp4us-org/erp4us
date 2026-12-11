@@ -368,6 +368,7 @@ paths:
         Article UUID order, with an independent check for an eligible exact SKU outside that set.
         The bound is applied before text ranking and independently of page size and position.
         Pages are live reads and responses are not cacheable.
+        Request bodies are limited to 8192 bytes.
       requestBody:
         required: true
         content:
