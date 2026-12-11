@@ -199,8 +199,14 @@ def check_article_classification(api):
     integer = {"attribute_id": str(uuid4()), "type": "integer", "value": 0}
     decimal = {"attribute_id": mass, "type": "decimal", "value": "999999999999999999.999999", "unit": "G"}
     boolean = {"attribute_id": str(uuid4()), "type": "boolean", "value": False}
+    integer_interval = {"attribute_id": integer["attribute_id"], "type": "integer_interval",
+                        "min": -(2**31), "max": 2**31 - 1}
+    decimal_interval = {"attribute_id": mass, "type": "decimal_interval",
+                        "min": "9.999999", "max": "999999999999999999.999999", "unit": "G"}
     for valid in ([text, enum], [integer], [decimal], [text, enum, integer, decimal],
-                  [boolean], [{**boolean, "value": True}], [boolean, enum, decimal]):
+                  [boolean], [{**boolean, "value": True}], [boolean, enum, decimal],
+                  [integer_interval], [decimal_interval],
+                  [text, enum, integer_interval, decimal_interval]):
         filters.validate(valid)
     for invalid in (
         [], [text], [enum], [text, enum, integer, decimal, text],
@@ -212,6 +218,12 @@ def check_article_classification(api):
         *([{**boolean, "value": value}] for value in (None, "unknown", "false", "true", 0, 1)),
         [{**boolean, "unit": "G"}], [{"attribute_id": boolean["attribute_id"], "type": "boolean"}],
         [text, {"attribute_id": mass, "type": "multi_select", "values": ["oiled"]}],
+        [{**integer_interval, "min": "-2"}], [{**integer_interval, "max": 2**31}],
+        [{**integer_interval, "unit": "G"}], [{**integer_interval, "value": 0}],
+        [{**decimal_interval, "min": 9.5}], [{**decimal_interval, "max": "10.0"}],
+        [{**decimal_interval, "unit": None}], [{**decimal_interval, "max": None}],
+        [{key: value for key, value in decimal_interval.items() if key != "unit"}],
+        [{key: value for key, value in decimal_interval.items() if key != "max"}],
     ):
         assert not filters.is_valid(invalid), invalid
     page = api_validator(api, "ClassifiedArticlePage", path=OPENAPI)
