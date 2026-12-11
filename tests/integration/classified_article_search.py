@@ -51,7 +51,7 @@ def exercise(request):
     alpha = article("B", "Alpha stainless bolt", grams="10")
     twin = article("C", alpha["name"])
     article("M10", alpha["name"], size="M10")
-    article("BRASS", alpha["name"], alloy="Brass")
+    brass_decoy = article("BRASS", alpha["name"], alloy="Brass")
     article("HIGH", alpha["name"], grams="10.000001")
     article("UNKNOWN", alpha["name"], grams=None)
     non_text = article("NUT", "Stainless nut")
@@ -76,9 +76,11 @@ def exercise(request):
             batch = expected[start:start + limit]
             cursor = ({key: batch[-1][key] for key in ("sku", "name")}
                       if start + limit < len(expected) else None)
-            assert search({**body, "limit": limit, "after": after}) == {
+            result = search({**body, "limit": limit, "after": after})
+            assert result == {
                 "items": batch, "next_after": cursor, "truncated": truncated,
-            }
+            }, (body, start, [row["sku"] for row in result["items"]],
+                [row["sku"] for row in batch], result["next_after"], result["truncated"])
             after = cursor
 
     assert_pages(mixed, [zeta, alpha, twin])
@@ -111,7 +113,8 @@ def exercise(request):
     exact = seeded[-1]  # 128 other brass assignments precede this Article.
     brass = {**criteria[1], "value": "Brass"}
     broad = {"query": "bol", "criteria": [brass]}
-    assert_pages(broad, sorted(seeded[:-1], key=lambda row: row["sku"]), truncated=True, limit=50)
+    window = sorted([*seeded, brass_decoy], key=lambda row: row["id"])[:128]
+    assert_pages(broad, sorted(window, key=lambda row: row["sku"]), truncated=True, limit=50)
     assert_pages({**mixed, "sort": "name"}, [alpha, twin, zeta])
     assert search({**broad, "query": "hydraulic pump"}) == {"items": [], "next_after": None, "truncated": True}
 
