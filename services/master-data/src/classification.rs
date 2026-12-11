@@ -205,7 +205,7 @@ async fn get_attribute(
     Path(key): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Attribute>> {
-    let record = read(
+    let record: Record<Attribute> = read(
         &collection(store.database(), ATTRIBUTES),
         scope,
         id(&key)?,
@@ -319,7 +319,7 @@ async fn read_assignment(
     revision: Option<i32>,
     headers: &HeaderMap,
 ) -> Result<Response> {
-    let record = read(
+    let record: Record<Assignment> = read(
         &collection(store.database(), ASSIGNMENTS),
         scope,
         id,

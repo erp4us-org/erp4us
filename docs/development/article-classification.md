@@ -145,8 +145,9 @@ the existing database and operation deadlines apply (503 on timeout).
 The same exact index serves numeric equality: integers use the stored BSON
 Int32 and canonical decimals use exact string comparison under simple collation.
 The unit is checked by the definition and by a residual predicate within the
-same indexed slot; it does not need an additional index key. No data migration
-or reindex is needed, and rollback leaves all saved assignments readable.
+same indexed slot; it does not need an additional index key. Numeric filtering
+requires no data migration or reindex; rolling back numeric filtering leaves
+numeric assignments readable.
 The owner reads Article summaries by scoped ID for the returned page.
 The results carry no price or stock facts.
 
@@ -205,8 +206,10 @@ their documented types:
 Do not add boolean to the shared demo seed or activate boolean classes in
 existing profiles until Workspace support is coordinated. No data migration
 or reindex is needed. If rolling back before boolean support, preserve the
-records; boolean definitions and assignments require a boolean-aware owner
-to read them. Legacy Article operations remain independent of classification.
+records. The earlier owner cannot decode boolean records, and attribute
+discovery in scopes containing them can fail when a page reaches one.
+Keep a boolean-aware owner in scopes using boolean classification. Legacy
+Article operations remain independent of classification.
 
 Later #435 slices cover range and multi-select, cardinality beyond one,
 localized labels/synonyms and validation previews. Authorized facets,
