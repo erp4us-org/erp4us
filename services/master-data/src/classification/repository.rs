@@ -1,4 +1,7 @@
-use super::model::{Assignment, Attribute, Nominal};
+use super::{
+    localization::{Locale, Localizations},
+    model::{Assignment, Attribute, Nominal},
+};
 use crate::{
     domain::Scope,
     store::{InsertError, Store},
@@ -22,6 +25,7 @@ const DB_TIMEOUT: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: i32 = 1;
 const LIST_ID_INDEX: &str = "classification_scope_id_v1";
 const LIST_NAME_INDEX: &str = "classification_scope_name_id_v1";
+const LOCALIZED_TERM_INDEX: &str = "classification_scope_localized_term_id_v1";
 const CLASS_ARTICLES_INDEX: &str = "classification_scope_class_revision_id_v1";
 const EXACT_ARTICLES_INDEX: &str = "classification_scope_class_revision_value_id_v1";
 const EXACT_ANCHOR_PROBE_LIMIT: u64 = 256;
@@ -40,6 +44,10 @@ pub(super) struct Record<T> {
     schema_version: i32,
     pub(super) revision: i32,
     pub(super) body: T,
+    #[serde(default, skip_serializing_if = "Localizations::is_empty")]
+    pub(super) localizations: Localizations,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    localized_terms: Vec<String>,
 }
 
 impl<T> Record<T> {
@@ -53,7 +61,15 @@ impl<T> Record<T> {
             schema_version: SCHEMA_VERSION,
             revision,
             body,
+            localizations: Localizations::default(),
+            localized_terms: Vec::new(),
         }
+    }
+
+    pub(super) fn with_localizations(mut self, localizations: Localizations) -> Self {
+        self.localized_terms = localizations.term_keys();
+        self.localizations = localizations;
+        self
     }
 
     fn supported(self) -> Result<Self> {
@@ -112,21 +128,26 @@ pub(crate) async fn ensure_indexes(database: &Database) -> Result<()> {
             .max_time(DB_TIMEOUT)
             .await?;
     }
-    for name in [ATTRIBUTES, CURRENT_CLASSES] {
-        collection::<Attribute>(database, name)
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "tenant_id": 1, "organization_id": 1, "body.name": 1, "id": 1 })
-                    .options(
-                        IndexOptions::builder()
-                            .name(LIST_NAME_INDEX.to_owned())
-                            .collation(Store::binary_collation())
-                            .build(),
-                    )
-                    .build(),
-            )
-            .max_time(DB_TIMEOUT)
-            .await?;
+    for collection_name in [ATTRIBUTES, CURRENT_CLASSES] {
+        for (field, index) in [
+            ("body.name", LIST_NAME_INDEX),
+            ("localized_terms", LOCALIZED_TERM_INDEX),
+        ] {
+            collection::<Attribute>(database, collection_name)
+                .create_index(
+                    IndexModel::builder()
+                        .keys(doc! { "tenant_id": 1, "organization_id": 1, (field): 1, "id": 1 })
+                        .options(
+                            IndexOptions::builder()
+                                .name(index.to_owned())
+                                .collation(Store::binary_collation())
+                                .build(),
+                        )
+                        .build(),
+                )
+                .max_time(DB_TIMEOUT)
+                .await?;
+        }
     }
     let class_key = doc! {
         "tenant_id": 1, "organization_id": 1, "body.class_id": 1, "body.class_revision": 1,
@@ -193,16 +214,13 @@ async fn reconcile_current(database: &Database, history: &str, current: &str) ->
 pub(super) async fn append_with_current<T: Serialize + Send + Sync>(
     store: &Store,
     scope: Scope,
-    id: Uuid,
-    revision: i32,
-    body: T,
+    record: Record<T>,
     (history, current): (&str, &str),
 ) -> std::result::Result<T, InsertError> {
-    let record = Record::new(scope, id, revision, body);
     let history = collection::<T>(store.database(), history);
     let current = collection::<T>(store.database(), current);
     let mut selector = Store::scope_selector(scope);
-    selector.insert("id", id.to_string());
+    selector.insert("id", record.id.to_string());
     let mut session = store
         .database()
         .client()
@@ -253,6 +271,40 @@ pub(super) async fn list<T: DeserializeOwned + Send + Sync>(
         None => LIST_ID_INDEX,
     };
     page(target, selector, index, after, limit).await
+}
+
+pub(super) async fn resolve<T: DeserializeOwned + Send + Sync>(
+    target: &Collection<Record<T>>,
+    scope: Scope,
+    locale: Locale,
+    term: &str,
+    legacy_attributes_only: bool,
+) -> Result<Vec<Record<T>>> {
+    let mut selector = Store::scope_selector(scope);
+    if legacy_attributes_only {
+        selector.insert("body.constraint.type", doc! { "$ne": "boolean" });
+    }
+    // A single query deduplicates entries matching both branches and observes
+    // each current class head in the same read.
+    selector.insert(
+        "$or",
+        vec![
+            doc! { "body.name": term },
+            doc! { "localized_terms": locale.term_key(term) },
+        ],
+    );
+    let mut cursor = target
+        .find(selector)
+        .sort(doc! { "id": 1 })
+        .collation(Store::binary_collation())
+        .max_time(DB_TIMEOUT)
+        .limit(2)
+        .await?;
+    let mut rows = Vec::with_capacity(2);
+    while cursor.advance().await? {
+        rows.push(cursor.deserialize_current()?.supported()?);
+    }
+    Ok(rows)
 }
 
 pub(super) async fn list_assigned(

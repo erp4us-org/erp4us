@@ -1,3 +1,4 @@
+use super::localization::{self, Localizations};
 use crate::{
     article_pack_rules::valid_positive_decimal, domain::validate_article_name, units::valid_code,
 };
@@ -49,8 +50,15 @@ fn object_items<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Attribute {
-    name: String,
+    pub(super) name: String,
     constraint: Constraint,
+    // The command accepts localization; Record stores it beside the legacy body.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "localization::deserialize"
+    )]
+    pub(super) localizations: Localizations,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -70,6 +78,7 @@ impl Attribute {
 
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         validate_article_name(&self.name)?;
+        self.localizations.validate()?;
         match &self.constraint {
             Constraint::Decimal { unit } if !valid_code(unit) => Err("Invalid unit code"),
             Constraint::Enum { allowed_values }
@@ -116,9 +125,15 @@ impl Attribute {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Class {
-    name: String,
+    pub(super) name: String,
     #[serde(deserialize_with = "object_items")]
     attributes: Vec<Slot>,
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "localization::deserialize"
+    )]
+    pub(super) localizations: Localizations,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -136,6 +151,7 @@ impl Class {
 
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         validate_article_name(&self.name)?;
+        self.localizations.validate()?;
         if !(1..=MAX_ATTRIBUTES).contains(&self.attributes.len()) {
             return Err("Class requires 1–16 attributes");
         }
@@ -234,6 +250,7 @@ mod tests {
         let definition = Attribute {
             name: "Galvanized".into(),
             constraint: Constraint::Boolean {},
+            localizations: Localizations::default(),
         };
         for value in [false, true] {
             let json = format!(r#"{{"type":"boolean","value":{value}}}"#);
@@ -256,6 +273,7 @@ mod tests {
         let attribute = Attribute {
             name: "Mass".into(),
             constraint: Constraint::Decimal { unit: "G".into() },
+            localizations: Localizations::default(),
         };
         let accepts = |value: &str, unit: &str| {
             attribute.accepts(&Nominal::Decimal {

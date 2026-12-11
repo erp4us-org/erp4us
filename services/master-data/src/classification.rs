@@ -1,5 +1,7 @@
 mod catalog;
 mod discovery;
+mod localization;
+mod localized_reads;
 mod model;
 mod repository;
 
@@ -63,6 +65,22 @@ pub(crate) fn routes(auth: Auth) -> Router<Store> {
         .route(
             "/v1/classification/classes",
             get(discovery::list_classes).layer(permit(READ)),
+        )
+        .route(
+            "/v1/classification/attributes/resolve",
+            get(localized_reads::resolve_attribute).layer(permit(READ)),
+        )
+        .route(
+            "/v1/classification/classes/resolve",
+            get(localized_reads::resolve_class).layer(permit(READ)),
+        )
+        .route(
+            "/v1/classification/attributes/{id}/localized",
+            get(localized_reads::get_attribute).layer(permit(READ)),
+        )
+        .route(
+            "/v1/classification/classes/{id}/revisions/{revision}/localized",
+            get(localized_reads::get_class).layer(permit(READ)),
         )
         .route(
             "/v1/classification/attributes/{id}",
@@ -179,12 +197,8 @@ fn body<T>(value: std::result::Result<Json<Object<T>>, JsonRejection>) -> Result
 
 async fn insert<T: Serialize + Send + Sync>(
     target: &Collection<Record<T>>,
-    scope: Scope,
-    id: Uuid,
-    revision: i32,
-    body: T,
+    record: Record<T>,
 ) -> Result<T> {
-    let record = Record::new(scope, id, revision, body);
     target
         .insert_one(&record)
         .await
@@ -205,18 +219,31 @@ async fn get_attribute(
     Path(key): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Attribute>> {
+    Ok(Json(
+        read_attribute(&store, scope, id(&key)?, &headers)
+            .await?
+            .body,
+    ))
+}
+
+async fn read_attribute(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    headers: &HeaderMap,
+) -> Result<Record<Attribute>> {
     let record: Record<Attribute> = read(
         &collection(store.database(), ATTRIBUTES),
         scope,
-        id(&key)?,
+        id,
         Some(1),
     )
     .await?
     .ok_or(Rejection::Missing)?;
-    if record.body.is_boolean() && !accepts_boolean(&headers) {
+    if record.body.is_boolean() && !accepts_boolean(headers) {
         return Err(Rejection::TypeNotAccepted);
     }
-    Ok(Json(record.body))
+    Ok(record)
 }
 
 async fn create_attribute(
@@ -227,7 +254,7 @@ async fn create_attribute(
     command: std::result::Result<Json<Object<Attribute>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Attribute>)> {
     let id = id(&key)?;
-    let attribute = body(command)?;
+    let mut attribute = body(command)?;
     require_boolean_opt_in(&headers, attribute.is_boolean())?;
     attribute.validate().map_err(Rejection::Invalid)?;
     if let Some(unit) = attribute.unit()
@@ -235,14 +262,9 @@ async fn create_attribute(
     {
         return Err(Rejection::Invalid("Unit not registered in scope"));
     }
-    let saved = insert(
-        &collection(store.database(), ATTRIBUTES),
-        scope,
-        id,
-        1,
-        attribute,
-    )
-    .await?;
+    let localizations = std::mem::take(&mut attribute.localizations);
+    let record = Record::new(scope, id, 1, attribute).with_localizations(localizations);
+    let saved = insert(&collection(store.database(), ATTRIBUTES), record).await?;
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
@@ -251,16 +273,24 @@ async fn get_class(
     Extension(scope): Extension<Scope>,
     Path(path): Path<(String, String)>,
 ) -> Result<Json<Class>> {
-    let (id, revision) = exact_path(path)?;
-    let record = read(
+    Ok(Json(
+        read_class(&store, scope, exact_path(path)?).await?.body,
+    ))
+}
+
+async fn read_class(
+    store: &Store,
+    scope: Scope,
+    (id, revision): (Uuid, i32),
+) -> Result<Record<Class>> {
+    read(
         &collection(store.database(), CLASSES),
         scope,
         id,
         Some(revision),
     )
     .await?
-    .ok_or(Rejection::Missing)?;
-    Ok(Json(record.body))
+    .ok_or(Rejection::Missing)
 }
 
 async fn publish_class(
@@ -271,7 +301,7 @@ async fn publish_class(
     command: std::result::Result<Json<Object<Class>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Class>)> {
     let (id, revision) = exact_path(path)?;
-    let class = body(command)?;
+    let mut class = body(command)?;
     class.validate().map_err(Rejection::Invalid)?;
     let target: Collection<Record<Class>> = collection(store.database(), CLASSES);
     let latest = read(&target, scope, id, None).await?;
@@ -281,15 +311,9 @@ async fn publish_class(
         return Err(Rejection::Invalid("Class attributes must exist in scope"));
     }
     require_boolean_opt_in(&headers, definitions.values().any(Attribute::is_boolean))?;
-    let saved = append_with_current(
-        &store,
-        scope,
-        id,
-        revision,
-        class,
-        (CLASSES, CURRENT_CLASSES),
-    )
-    .await?;
+    let localizations = std::mem::take(&mut class.localizations);
+    let record = Record::new(scope, id, revision, class).with_localizations(localizations);
+    let saved = append_with_current(&store, scope, record, (CLASSES, CURRENT_CLASSES)).await?;
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
@@ -397,9 +421,7 @@ async fn assign(
     let saved = append_with_current(
         &store,
         scope,
-        id,
-        revision,
-        assignment,
+        Record::new(scope, id, revision, assignment),
         (ASSIGNMENTS, CURRENT_ASSIGNMENTS),
     )
     .await?;

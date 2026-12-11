@@ -30,7 +30,7 @@ def exercise(request):
         assert status == expected, (path, status, result)
         assert headers["Cache-Control"] == "no-store"
         if status == 201:
-            assert result == payload
+            assert result == {key: value for key, value in payload.items() if key != "localizations"}
         else:
             assert result["status"] == expected
 
@@ -64,6 +64,21 @@ def exercise(request):
 
     def named(path, name):
         return f"{path}?{urlencode({'name': name})}"
+
+    def resolved(path, term, locale="de"):
+        return f"{path}/resolve?{urlencode({'locale': locale, 'term': term})}"
+
+    def localized(path, locale="de"):
+        return f"{path}/localized?locale={locale}"
+
+    def translated(body, label, *synonyms, locale="de"):
+        return {"locale": locale, "label": label, "synonyms": list(synonyms), "resource": body}
+
+    def candidates(*rows):
+        return {"outcome": ("none", "unique", "ambiguous")[min(len(rows), 2)], "matches": [
+            {"id": key, "revision": revision, "label": label}
+            for key, revision, label in sorted(rows)[:2]
+        ]}
 
     def class_entry(key, revision, body):
         return {"id": key, "revision": revision, "class": body}
@@ -116,6 +131,19 @@ def exercise(request):
         inspection: {"name": "Inspection code", "constraint": {"type": "text"}},
         packaging_mass: {"name": "Packaging mass", "constraint": {"type": "decimal", "unit": "G"}},
     }
+    localized_definitions = {
+        thread: {
+            "de": {"label": "Gewinde", "synonyms": ["Gewindebezeichnung", "Thread", "Gewindegröße"]},
+            "en": {"label": "Thread designation", "synonyms": ["Thread size", "Thread"]},
+        },
+        poles: {
+            "de": {"label": "Polpaarzahl", "synonyms": ["Polpaare"]},
+            "en": {"label": "Pole-pair count", "synonyms": ["Magnetic pole pairs"]},
+        },
+        # Two other attributes intentionally share a term. No priority by match type.
+        inspection: {"de": {"label": "Gewindebezeichnung", "synonyms": ["Thread"]}},
+        packaging_mass: {"de": {"label": "Gewindebezeichnung"}},
+    }
     mass_path = attribute_path(mass)
     material_path = attribute_path(material)
     put(mass_path, definitions[mass], 401, bearer=None)
@@ -126,9 +154,22 @@ def exercise(request):
     foreign_unit = f"X{uuid4().hex[:10].upper()}"
     register_unit(foreign_unit, (TENANT, OTHER_ORGANIZATION))
     put(mass_path, {"name": "Foreign mass", "constraint": {"type": "decimal", "unit": foreign_unit}}, 422)
+    thread_path = attribute_path(thread)
+    for invalid in (
+        None, [], {"fr": {"label": "Filetage"}}, {"de": None}, {"de": ["Gewinde", []]},
+        {"de": {"synonyms": ["Gewinde"]}}, {"de": {"label": "Gewinde", "extra": 1}},
+        {"de": {"label": " "}}, {"de": {"label": "x" * 121}}, {"de": {"label": "a\nb"}},
+        {"de": {"label": "Gewinde", "synonyms": ["Gewinde"]}},
+        {"de": {"label": "Gewinde", "synonyms": ["a", "a"]}},
+        {"de": {"label": "Gewinde", "synonyms": ["a", "b", "c", "d", "e"]}},
+        {"de": {"label": "Gewinde", "synonyms": [" "]}},
+    ):
+        put(thread_path, {**definitions[thread], "localizations": invalid}, 422)
     for key, definition in definitions.items():
-        put(attribute_path(key), definition)
+        command = {**definition, "localizations": localized_definitions[key]} if key in localized_definitions else definition
+        put(attribute_path(key), command)
         retain(attribute_path(key), definition)
+    put(thread_path, {**definitions[thread], "localizations": {"de": {"label": "Other thread"}}}, 409)
     put(material_path, {**definitions[material], "name": "Modified material"}, 409)
 
     optional_slots = [slot(thread, False), slot(inspection, False)]
@@ -137,22 +178,42 @@ def exercise(request):
         slot(material, True), slot(mass, True), slot(thread, False), slot(packaging_mass, False),
     ]}
     motor_v1 = {"name": "Motor", "attributes": [slot(poles, False), slot(material, False)]}
+    screw_terms = {
+        "de": {"label": "Schraube", "synonyms": ["Gewindeschraube"]},
+        "en": {"label": "Machine screw", "synonyms": ["Threaded fastener"]},
+    }
+    motor_terms = {
+        "de": {"label": "Elektromotor", "synonyms": ["Antriebsmotor", "Schraube"]},
+        "en": {"label": "Electric motor", "synonyms": ["Drive motor"]},
+    }
     put(class_path(screw_class, 2), screw_v2, 409)
     put(class_path(screw_class, 1), {**screw_v1, "attributes": [[material, True]]}, 422)
     put(class_path(screw_class, 1), {**screw_v1, "attributes": [slot(material, True), slot(material, False)]}, 422)
-    put(class_path(screw_class, 1), screw_v1)
+    put(class_path(screw_class, 1), {**screw_v1, "localizations": screw_terms})
     put(class_path(screw_class, 1), screw_v2, 409)
     class_barrier = Barrier(2, timeout=5)
 
     def publish_motor(body):
         class_barrier.wait()
-        return request(class_path(motor_class, 1), json.dumps(body).encode(), bearer=steward, method="PUT")
+        command = {**body, "localizations": motor_terms if len(body["attributes"]) == 2 else {
+            **motor_terms, "en": {"label": "Electric motor", "synonyms": ["Drive motor", "Motor"]},
+        }}
+        return request(class_path(motor_class, 1), json.dumps(command).encode(), bearer=steward, method="PUT")
 
     # Competing publishers must leave exactly one matching immutable revision and list entry.
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(publish_motor, (motor_v1, {**motor_v1, "attributes": [slot(poles, False)]})))
     assert sorted(result[0] for result in results) == [201, 409], results
     motor_v1 = next(result[2] for result in results if result[0] == 201)
+    motor_en_synonyms = ["Drive motor"] if len(motor_v1["attributes"]) == 2 else ["Drive motor", "Motor"]
+    retain(localized(class_path(motor_class, 1), "en"),
+           translated(motor_v1, "Electric motor", *motor_en_synonyms, locale="en"))
+    assert request(resolved(CLASSES, "Schraube"), bearer=reader)[2] == candidates(
+        (screw_class, 1, "Schraube"), (motor_class, 1, "Elektromotor"),
+    )
+    assert request(resolved(CLASSES, "Threaded fastener", "en"), bearer=reader)[2] == candidates(
+        (screw_class, 1, "Machine screw"),
+    )
 
     for path in (ATTRIBUTES, CLASSES):
         assert request(path, bearer=None)[0] == 401
@@ -206,7 +267,9 @@ def exercise(request):
     retain(screw_first, without_mass, location=screw_first)
     retain(screw_current, without_mass, location=screw_first)
 
-    put(class_path(screw_class, 2), screw_v2)
+    put(class_path(screw_class, 2), {**screw_v2, "localizations": {
+        "de": {"label": "Maschinenschraube", "synonyms": ["Befestigungsschraube"]},
+    }})
     m8 = {"attribute_id": thread, "type": "text", "value": "M8"}
     stainless = {"attribute_id": material, "type": "enum", "value": "Stainless steel"}
     conjunction = {"criteria": json.dumps([m8, stainless])}
@@ -227,6 +290,7 @@ def exercise(request):
     retain(named(CLASSES, "Screw"), {"items": [class_entry(screw_class, 2, screw_v2)]})
     renamed_screw = {**screw_v2, "name": "Machine screw"}
     put(class_path(screw_class, 3), renamed_screw)
+    put(class_path(screw_class, 2), {**screw_v2, "localizations": screw_terms}, 409)
     retain(named(CLASSES, "Screw"), {"items": []})
     retain(named(CLASSES, renamed_screw["name"]), {"items": [class_entry(screw_class, 3, renamed_screw)]})
     put(screw_second, {**without_mass, "class_revision": 2}, 422)
@@ -417,8 +481,22 @@ def exercise(request):
         foreign_class = {"name": "Foreign screw", "attributes": [slot(material, True), slot(thread, False)]}
         put(material_path, foreign_definition, scope=scope)
         foreign_thread = {**definitions[thread], "name": "Foreign thread"}
-        put(attribute_path(thread), foreign_thread, scope=scope)
-        put(class_path(screw_class, 1), foreign_class, scope=scope)
+        assert request(localized(thread_path), bearer=reader, scope=scope)[0] == 404
+        assert request(localized(class_path(screw_class, 1)), bearer=reader, scope=scope)[0] == 404
+        assert request(resolved(ATTRIBUTES, "Gewinde"), bearer=reader, scope=scope)[2] == candidates()
+        assert request(resolved(CLASSES, "Elektromotor"), bearer=reader, scope=scope)[2] == candidates()
+        put(thread_path, {**foreign_thread, "localizations": {"de": {
+            "label": "Fremdes Gewinde", "synonyms": ["Gewinde"],
+        }}}, scope=scope)
+        put(class_path(screw_class, 1), {**foreign_class, "localizations": {"de": {
+            "label": "Andere Schraube", "synonyms": ["Elektromotor"],
+        }}}, scope=scope)
+        assert request(resolved(ATTRIBUTES, "Gewinde"), bearer=reader, scope=scope)[2] == candidates(
+            (thread, 1, "Fremdes Gewinde"),
+        )
+        assert request(resolved(CLASSES, "Elektromotor"), bearer=reader, scope=scope)[2] == candidates(
+            (screw_class, 1, "Andere Schraube"),
+        )
         assert request(catalog_path(1), bearer=catalog_reader, scope=scope)[2] == {"items": []}
         put(f"{foreign_article}/classification/revisions/1", {
             "class_id": screw_class, "class_revision": 1,
@@ -463,7 +541,8 @@ def exercise(request):
     galvanized_definition = {"name": "Galvanized", "constraint": {"type": "boolean"}}
     put(galvanized_path, galvanized_definition, 422)
     put(galvanized_path, galvanized_definition, 403, bearer=reader, **boolean_opt_in)
-    put(galvanized_path, galvanized_definition, **boolean_opt_in)
+    put(galvanized_path, {**galvanized_definition, "localizations": {"de": {"label": "Verzinkt"}}},
+        **boolean_opt_in)
     put(galvanized_path, galvanized_definition, 409, **boolean_opt_in)
     put(attribute_path(coated), {"name": "Coated", "constraint": {"type": "boolean"}}, **boolean_opt_in)
     retain(galvanized_path, galvanized_definition, boolean=True)
@@ -588,6 +667,49 @@ def exercise(request):
             "items": [article_match(foreign_article, 1)],
         }
     retain(boolean_catalog(false_filter), {"items": matches_false}, bearer=catalog_reader, boolean=True)
+    retain(resolved(ATTRIBUTES, "Verzinkt"), candidates())
+    retain(resolved(ATTRIBUTES, "Verzinkt"), candidates((galvanized, 1, "Verzinkt")), boolean=True)
+    retain(localized(galvanized_path), translated(galvanized_definition, "Verzinkt"), boolean=True)
+    assert request(localized(galvanized_path), bearer=reader)[0] == 406
+    retain(localized(thread_path), translated(definitions[thread], "Gewinde", "Gewindebezeichnung", "Thread",
+                                              "Gewindegröße"))
+    retain(localized(thread_path, "en"),
+           translated(definitions[thread], "Thread designation", "Thread size", "Thread", locale="en"))
+    retain(localized(mass_path), translated(definitions[mass], "Nominal mass"))
+    retain(resolved(ATTRIBUTES, "Nominal mass"), candidates((mass, 1, "Nominal mass")))
+    retain(resolved(ATTRIBUTES, "Gewinde"), candidates((thread, 1, "Gewinde")))
+    retain(resolved(ATTRIBUTES, "Gewindegröße"), candidates((thread, 1, "Gewinde")))
+    retain(resolved(ATTRIBUTES, "Thread", "en"), candidates((thread, 1, "Thread designation")))
+    retain(resolved(ATTRIBUTES, "Thread"), candidates((thread, 1, "Gewinde"),
+                                                      (inspection, 1, "Gewindebezeichnung")))
+    retain(resolved(ATTRIBUTES, "Gewindebezeichnung"), candidates(
+        (thread, 1, "Gewinde"), (inspection, 1, "Gewindebezeichnung"), (packaging_mass, 1, "Gewindebezeichnung"),
+    ))
+    retain(resolved(ATTRIBUTES, "Magnetic pole pairs", "en"), candidates((poles, 1, "Pole-pair count")))
+    retain(resolved(CLASSES, "Elektromotor"), candidates((motor_class, 1, "Elektromotor")))
+    retain(resolved(CLASSES, "Drive motor", "en"), candidates((motor_class, 1, "Electric motor")))
+    retain(resolved(CLASSES, "Machine screw"), candidates((screw_class, 3, "Machine screw")))
+    retain(resolved(CLASSES, "Gewindeschraube"), candidates())
+    retain(resolved(CLASSES, "Befestigungsschraube"), candidates())
+    retain(localized(class_path(screw_class, 1)), translated(screw_v1, "Schraube", "Gewindeschraube"))
+    retain(localized(class_path(screw_class, 2)), translated(screw_v2, "Maschinenschraube", "Befestigungsschraube"))
+    retain(localized(class_path(screw_class, 2), "en"), translated(screw_v2, "Screw", locale="en"))
+    retain(localized(class_path(screw_class, 3)), translated(renamed_screw, "Machine screw"))
+    retain(named(ATTRIBUTES, "Gewinde"), {"items": []})  # v1 name still searches canonical names only.
+    retain(named(CLASSES, "Elektromotor"), {"items": []})
+    for exact_term in ("gewinde", "Gewinde ", "Gewin", "Gewindegro\u0308ße"):
+        retain(resolved(ATTRIBUTES, exact_term), candidates())
+    retain(resolved(ATTRIBUTES, "Gewinde", "en"), candidates())
+    for path in (localized(thread_path), localized(class_path(screw_class, 1)),
+                 resolved(CLASSES, "Elektromotor"), resolved(ATTRIBUTES, "Gewinde")):
+        assert request(path, bearer=None)[0] == 401
+        assert request(path, bearer=steward)[0] == 403
+        assert request(path, bearer=reader, scope=(TENANT, EXTERNAL_ORGANIZATION))[0] == 403
+        assert request(f"{path}&locale=en", bearer=reader)[0] == 400
+        assert request(f"{path}&organization_id={ORGANIZATION}", bearer=reader)[0] == 400
+    for term, locale in (("Gear", "fr"), (" ", "de"), ("x" * 121, "de")):
+        assert request(resolved(ATTRIBUTES, term, locale), bearer=reader)[0] == 400
+    assert request(f"{CLASSES}/resolve?locale=de", bearer=reader)[0] == 400
     retain_pages(CLASSES, [
         class_entry(screw_class, 3, renamed_screw), class_entry(motor_class, 1, motor_v1),
         class_entry(bolt_class, 2, bolt_v2),
