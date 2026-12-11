@@ -127,6 +127,7 @@ def exercise(request):
         assert status in (201, 409), (status, result)
 
     material, mass, thread, poles, inspection, packaging_mass = (str(uuid4()) for _ in range(6))
+    lifecycle = str(uuid4())
     screw_class, motor_class = str(uuid4()), str(uuid4())
     screw, legacy_screw = register_article("Stainless steel screw")
     second_screw, other_screw = register_article("Brass screw")
@@ -146,6 +147,8 @@ def exercise(request):
         mass: {"name": "Nominal mass", "constraint": {"type": "decimal", "unit": "G"}},
         thread: {"name": "Thread", "constraint": {"type": "text"}},
         poles: {"name": "Pole pairs", "constraint": {"type": "integer"}},
+        lifecycle: {"name": "Catalog lifecycle", "constraint": {"type": "enum",
+                    "allowed_values": ["Active", "Phase-out"]}},
         inspection: {"name": "Inspection code", "constraint": {"type": "text"}},
         packaging_mass: {"name": "Packaging mass", "constraint": {"type": "decimal", "unit": "G"}},
     }
@@ -198,7 +201,8 @@ def exercise(request):
     screw_v2 = {**screw_v1, "attributes": [
         slot(material, True), slot(mass, True), slot(thread, False), slot(packaging_mass, False),
     ]}
-    motor_v1 = {"name": "Motor", "attributes": [slot(poles, False), slot(material, False)]}
+    motor_slots = [slot(poles, False), slot(lifecycle, False)]
+    motor_v1 = {"name": "Motor", "attributes": [*motor_slots, slot(material, False)]}
     screw_terms = {
         "de": {"label": "Schraube", "synonyms": ["Gewindeschraube"]},
         "en": {"label": "Machine screw", "synonyms": ["Threaded fastener"]},
@@ -218,17 +222,17 @@ def exercise(request):
 
     def publish_motor(body):
         class_barrier.wait()
-        command = {**body, "localizations": motor_terms if len(body["attributes"]) == 2 else {
+        command = {**body, "localizations": motor_terms if len(body["attributes"]) == 3 else {
             **motor_terms, "en": {"label": "Electric motor", "synonyms": ["Drive motor", "Motor"]},
         }}
         return request(class_path(motor_class, 1), json.dumps(command).encode(), bearer=steward, method="PUT")
 
     # Competing publishers must leave exactly one matching immutable revision and list entry.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(publish_motor, (motor_v1, {**motor_v1, "attributes": [slot(poles, False)]})))
+        results = list(pool.map(publish_motor, (motor_v1, {**motor_v1, "attributes": motor_slots})))
     assert sorted(result[0] for result in results) == [201, 409], results
     motor_v1 = next(result[2] for result in results if result[0] == 201)
-    motor_en_synonyms = ["Drive motor"] if len(motor_v1["attributes"]) == 2 else ["Drive motor", "Motor"]
+    motor_en_synonyms = ["Drive motor"] if len(motor_v1["attributes"]) == 3 else ["Drive motor", "Motor"]
     retain(localized(class_path(motor_class, 1), "en"),
            translated(motor_v1, "Electric motor", *motor_en_synonyms, locale="en"))
     assert request(resolved(CLASSES, "Schraube"), bearer=reader)[2] == candidates(
@@ -545,8 +549,11 @@ def exercise(request):
     assert request(zero_mass, bearer=catalog_reader, scope=(OTHER_TENANT, EXTERNAL_ORGANIZATION))[0] == 403
 
     # Competing writes of the same assignment revision cannot overwrite each other.
-    motor_assignment = {"class_id": motor_class, "class_revision": 1, "values": [value(poles, "integer", 2)]}
-    alternate = {**motor_assignment, "values": [value(poles, "integer", 4)]}
+    active = value(lifecycle, "enum", "Active")
+    phase_out = value(lifecycle, "enum", "Phase-out")
+    motor_assignment = {"class_id": motor_class, "class_revision": 1,
+                        "values": [value(poles, "integer", 2), active]}
+    alternate = {**motor_assignment, "values": [value(poles, "integer", 4), active]}
     for candidate in (motor_assignment, alternate):
         preview(motor_first, candidate)
     barrier = Barrier(2, timeout=5)
@@ -559,7 +566,7 @@ def exercise(request):
         results = list(pool.map(compete, (motor_assignment, alternate)))
     assert sorted(result[0] for result in results) == [201, 409], results
     retain(motor_first, next(result[2] for result in results if result[0] == 201), location=motor_first)
-    known_zero = {**motor_assignment, "values": [value(poles, "integer", 0)]}
+    known_zero = {**motor_assignment, "values": [value(poles, "integer", 0), phase_out]}
     motor_second = f"{motor}/classification/revisions/2"
     preview(motor_second, known_zero)
     put(motor_second, known_zero)
@@ -579,6 +586,11 @@ def exercise(request):
                {"items": []}, bearer=catalog_reader)
     pole_interval = {"attribute_id": poles, "type": "integer_interval", "min": -(2**31), "max": 0}
     retain(f"{motor_catalog}?{urlencode(exact_query(pole_interval))}", {"items": [motor_row]}, bearer=catalog_reader)
+    lifecycle_filter = {"attribute_id": lifecycle, "type": "enum", "value": "Phase-out"}
+    for query in (lifecycle_filter, exact_query(pole_interval, lifecycle_filter)):
+        retain(f"{motor_catalog}?{urlencode(query)}", {"items": [motor_row]}, bearer=catalog_reader)
+    retain(f"{motor_catalog}?{urlencode({**lifecycle_filter, 'value': 'Active'})}",
+           {"items": []}, bearer=catalog_reader)
     retain(f"{motor_catalog}?{urlencode(exact_query({**pole_interval, 'min': 1, 'max': 4}))}",
            {"items": []}, bearer=catalog_reader)  # Previous assignments cannot match.
     for changes, expected in (

@@ -43,6 +43,85 @@ def verify_pages(reader, expected):
     assert catalog(reader, sku_prefix="NM-", after="NM-Z") == EMPTY
 
 
+def search(bearer, query, *, limit=10, expected=200, **options):
+    status, headers, body = request(
+        "/v1/articles:search", json.dumps({"query": query, "limit": limit}).encode(),
+        bearer=bearer, **options,
+    )
+    assert status == expected, (query, expected, status, body)
+    assert headers["Cache-Control"] == "no-store"
+    return body
+
+
+def verify_motor_catalog(reader, expected):
+    writer = token()
+    editor = token(subject="synthetic-editor")
+    register = "/v1/articles:register"
+
+    def create(sku, name):
+        body = json.dumps({"sku": sku, "name": name}).encode()
+        status, headers, article = request(register, body, bearer=writer)
+        assert status == 201, (status, article)
+        assert headers["Location"] == f"/v1/articles/{article['id']}"
+        return article
+
+    def summary(article):
+        return {key: article[key] for key in ("id", "sku", "name", "revision")}
+
+    seeded = next(row for row in expected if row["sku"] == "NM-MOTOR")
+    assert seeded in search(reader, "motor")["matches"]
+    assert seeded in search(reader, "SERVO MOT")["matches"]
+    german = create("A518-DE", "Großer Motor für Förderanlage")
+    english = create("A518-EN", "Motor for conveyor")
+    twin = create("A518-TWIN", english["name"])
+    german_summary = summary(german)
+    assert german_summary in search(reader, "MOTOR GROSSER")["matches"]
+    assert german_summary in search(reader, "fo\u0308rder")["matches"]
+    assert {row["sku"] for row in search(reader, "motro")["matches"]} >= {
+        german["sku"], english["sku"], seeded["sku"],
+    }
+
+    ordered = [german_summary, summary(english), summary(twin)]
+    params = {"sort": "name", "sku_prefix": "A518-", "limit": 1}
+    for index, row in enumerate(ordered):
+        assert catalog(reader, **params) == {
+            "items": [row], "next_after": row["sku"] if index < len(ordered) - 1 else None,
+        }
+        params.update(after=row["sku"], after_name=row["name"])
+    assert catalog(reader, **params) == EMPTY
+    assert catalog(reader, sort="name", name=english["name"], after=english["sku"],
+                   after_name=english["name"]) == {"items": [summary(twin)], "next_after": None}
+
+    search(reader, "   ", expected=422)
+    assert search(reader, "zzzzzzzzzzzz") == {"matches": [], "truncated": False}
+    for scope in FOREIGN_ARTICLE_SCOPES:
+        search(reader, "motor", expected=403, scope=scope)
+        assert search(writer, "förderanlage", scope=scope) == {"matches": [], "truncated": False}
+        assert request(f"/v1/articles/{german['id']}", bearer=writer, scope=scope)[0] == 404
+    assert request(register, b'{"sku":"A518-MISSING","name":" "}', bearer=writer)[0] == 422
+    assert request(register, b'{"sku":"A518-DE","name":"Duplicate"}', bearer=writer)[0] == 409
+    assert request(register, b'{"sku":"A518-DENIED","name":"Denied"}', bearer=reader)[0] == 403
+    detail = f"/v1/articles/{german['id']}"
+    edit = b'{"name":"Kompakter Stellantrieb","expectedRevision":1}'
+    assert request(detail + "/rename", edit, bearer=reader)[0] == 403
+    status, _, revised = request(detail + "/rename", edit, bearer=editor)
+    assert (status, revised) == (200, {**german, "revision": 2, "name": "Kompakter Stellantrieb"})
+    assert request(detail + "/rename", edit, bearer=editor)[0] == 409
+    assert request(detail, bearer=reader)[2] == revised
+    assert search(reader, "förderanlage") == {"matches": [], "truncated": False}
+    assert search(reader, "stellantr") == {"matches": [summary(revised)], "truncated": False}
+
+    # More exact name hits than a candidate lane can hold must not evict SKU=MOTOR.
+    first_hit = create("A518-HIT-00", "motor")
+    for index in range(1, 65):
+        create(f"A518-HIT-{index:02d}", "motor")
+    exact = create("MOTOR", "Spare drive")
+    assert search(reader, "motor", limit=2) == {
+        "matches": [summary(exact), summary(first_hit)],
+        "truncated": True,
+    }
+
+
 def verify_isolation(reader):
     register = token(subject="synthetic-registration")
     for scope in FOREIGN_ARTICLE_SCOPES:
@@ -62,7 +141,10 @@ def verify_isolation(reader):
     assert request("/v1/articles", bearer=reader, scope=None)[0] == 400
     for query in ("limit=0", "limit=51", "limit=1&limit=2", "sku_prefix=nm",
                   "sku_prefix=", "sku_prefix=NM-&after=X", "after=", "name=%20",
-                  "name%5B%24regex%5D=.", "name=x&name=y", "tenant_id=other"):
+                  "name%5B%24regex%5D=.", "name=x&name=y", "tenant_id=other",
+                  "sort=name&after=NM-1000", "sort=name&after_name=x", "sort=sku&after_name=x",
+                  "sort=name&name=x&after_name=y&after=NM-1000", "sort=price", "q=motor",
+                  "lifecycle=blocked", "criteria=%5B%5D"):
         assert request("/v1/articles?" + query, bearer=reader)[0] == 400
 
 
@@ -102,6 +184,7 @@ def verify_unavailable(compose, reader, row):
         assert status == 503 and problem == {"status": 503, "detail": "Persistence unavailable"}
         assert headers.get_content_type() == "application/problem+json"
         assert headers["Cache-Control"] == "no-store"
+        assert search(reader, row["sku"], expected=503) == problem
     finally:
         assert mongo_eval(
             compose, f"print(db.articles.updateOne({{_id: {identifier}}}, "
@@ -154,8 +237,9 @@ def main():
     verify_manufacturing(expected)
     verify_isolation(reader)
     verify_unavailable(compose, reader, expected[0])
+    verify_motor_catalog(reader, expected)
     assert catalog(reader, sku_prefix="NM-") == seeded
-    print("Catalog seed replay, scoped pagination, owner BOM links and unavailable evidence passed")
+    print("Catalog seed replay, scoped pagination, motor search/edit, owner BOM links and unavailable evidence passed")
 
 
 if __name__ == "__main__":
