@@ -240,7 +240,14 @@ jobs:
             ${{ matrix.service == 'inventory' && format('type=gha,scope=inventory-receiving-proof-{0}', env.CACHE_NAMESPACE) || '' }}
             type=gha,scope=${{ matrix.service }}-${{ env.CACHE_NAMESPACE }}
       - name: Save exact image for same-run Compose jobs
-        run: bash scripts/quality/compose-image-artifact.sh save "$RUNNER_TEMP/$TRANSFER" "$IMAGE"
+        env:
+          STANDARD_DIAGNOSTICS: ${{ matrix.image == 'diagnostics' && !matrix.proof-args }}
+        run: |
+          if [[ "$STANDARD_DIAGNOSTICS" == true ]]; then
+            cp -al -- "$RUNNER_TEMP/backend-runtime-input-$GITHUB_RUN_ATTEMPT-$IMAGE" "$RUNNER_TEMP/$TRANSFER"
+          else
+            bash scripts/quality/compose-image-artifact.sh save "$RUNNER_TEMP/$TRANSFER" "$IMAGE"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.TRANSFER }}

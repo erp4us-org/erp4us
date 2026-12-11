@@ -46,6 +46,16 @@ case "$#:${1:-}" in
         esac
         for service in "${services[@]}"; do
             dir="$root/$prefix-$service-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
+            image="erp4us-ci-$service:latest"
+            if [[ "$prefix" == compose-image && "$service" == diagnostics ]]; then
+                python3 scripts/quality/runtime-candidate.py verify-compose "$dir" "$service"
+                docker image load --input "$dir/image.oci.tar"
+                test "$(docker image inspect --platform linux/amd64 --format '{{.Id}}' "$image")" \
+                    = "$(cat "$dir/image-digest.txt")"
+                docker tag "$image" "${COMPOSE_PROJECT_NAME:?Expected isolated project}-$service:latest"
+                printf 'Verified OCI platform manifest for %s\n' "$service"
+                continue
+            fi
             if [[ $(cat "$dir/source-commit.txt") != "$GITHUB_SHA" ||
                   $(cat "$dir/run-attempt.txt") != "$GITHUB_RUN_ATTEMPT" ]]; then
                 echo "Missing or mismatched run evidence for $service; re-run all jobs" >&2
@@ -59,7 +69,6 @@ case "$#:${1:-}" in
             check_image "$service"
             # The containerd image/index ID can change when saving a single platform.
             # Compare the runtime configuration and uncompressed layer identities instead.
-            image="erp4us-ci-$service:latest"
             docker image inspect --format '{{json .Config}}' "$image" > "$dir/loaded-config.json"
             docker image inspect --format '{{json .RootFS.Layers}}' "$image" > "$dir/loaded-layers.json"
             python3 - "$dir" <<'PY'

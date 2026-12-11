@@ -178,6 +178,9 @@ def main():
     check_role = commands.add_parser("verify-optional")
     check_role.add_argument("directory", type=Path)
     check_role.add_argument("role", choices=optional_roles)
+    compose_role = commands.add_parser("verify-compose")
+    compose_role.add_argument("directory", type=Path)
+    compose_role.add_argument("role", choices=roles)
     args = parser.parse_args()
     try:
         source = source_context()
@@ -187,6 +190,8 @@ def main():
             package(args.inputs, args.output, roles, source)
         elif args.command == "verify-optional":
             require_main(source)
+            verify_role(args.directory, args.role, source)
+        elif args.command == "verify-compose":
             verify_role(args.directory, args.role, source)
         else:
             verify(args.bundle, roles, source)
