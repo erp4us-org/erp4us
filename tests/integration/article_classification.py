@@ -931,7 +931,8 @@ def exercise(request):
     assert request(contains(attribute=material), bearer=catalog_reader, **membership_opt_in)[0] == 422
     assert request(contains(criteria="[]"), bearer=catalog_reader, **membership_opt_in)[0] == 400
     unsupported_criterion = {"attribute_id": finish, "type": "multi_select", "values": ["oiled"]}
-    assert request(f"{surface_catalog}?{urlencode(exact_query(unsupported_criterion, unsupported_criterion))}",
+    other_criterion = {"attribute_id": sample_finish, "type": "text", "value": "oiled"}
+    assert request(f"{surface_catalog}?{urlencode(exact_query(unsupported_criterion, other_criterion))}",
                    bearer=catalog_reader, **membership_opt_in)[0] == 400
     assert request(f"{surface_catalog}?{urlencode({'attribute_id': finish, 'type': 'enum', 'value': 'oiled'})}",
                    bearer=catalog_reader, **membership_opt_in)[0] == 422
@@ -945,11 +946,19 @@ def exercise(request):
     }
     retain(contains(attribute=sample_finish), {"items": [article_match(plain_board, 1)]},
            bearer=catalog_reader, opt_in=MULTI_SELECT)
-    retain(contains(choice="sealed"), {"items": []}, bearer=catalog_reader, opt_in=MULTI_SELECT)
     assert request(surface_catalog, bearer=catalog_reader)[2] == {"items": sorted(
         [article_match(row, 1) for row in (oiled_board, plain_board, unknown_board, second_board)],
         key=lambda row: row["id"],
     )}
+
+    # Adding a selection in the same class revision updates the current facet result.
+    plain_revision_two = f"{plain_path}/classification/revisions/2"
+    sealed = {**base, "values": [select("sealed"), select("oiled", attribute=sample_finish)]}
+    put(plain_revision_two, sealed, **membership_opt_in)
+    retain(contains(choice="sealed"), {"items": [article_match(plain_board, 2)]},
+           bearer=catalog_reader, opt_in=MULTI_SELECT)
+    retain(contains(attribute=sample_finish), {"items": [article_match(plain_board, 2)]},
+           bearer=catalog_reader, opt_in=MULTI_SELECT)
 
     revision_two = {**base, "class_revision": 2, "values": [select("sanded", attribute=sample_finish)]}
     put(oiled_rev2, revision_two, **membership_opt_in)
