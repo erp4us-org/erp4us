@@ -1,0 +1,853 @@
+//! Authoring: drafts are editable under optimistic concurrency; release makes a revision immutable.
+use super::{
+    ARTICLE_READ, Api, DRAFT, Detail, Issue, RELEASE, Reply, bearer, body,
+    engine::{ExplodeError, Recipes, Total, explode},
+    model::{BomDoc, Key, Line, MAX_LINES, MAX_PIECES, Source, Status, UNIT, valid_date},
+    path_key, query, recipes, require, store, valid_note, within,
+};
+use crate::{
+    App,
+    bom::{
+        article::{self, Facts, Lifecycle, NewDocumentUse},
+        valid_revision, valid_sku,
+    },
+    load_catalog, load_record,
+};
+use axum::{
+    Json,
+    extract::{Path, Request, State},
+    http::{StatusCode, Uri},
+};
+use mongodb::bson::{Bson, DateTime, Document, Uuid as BsonUuid, doc};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeSet;
+
+/// The largest demand the legacy preview accepts; a structure must explode at it.
+const CHECK_QUANTITY: u64 = 1000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Candidate {
+    sku: String,
+    pieces: u32,
+    revision: Option<String>,
+    unit: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Create {
+    sku: String,
+    revision: String,
+    based_on: Option<String>,
+    lines: Option<Vec<Candidate>>,
+    valid_from: Option<String>,
+    valid_to: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LineChange {
+    expected_version: i64,
+    pieces: u32,
+    revision: Option<String>,
+    unit: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Properties {
+    expected_version: i64,
+    #[serde(default, deserialize_with = "present")]
+    valid_from: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    valid_to: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    note: Option<Option<String>>,
+}
+
+/// Distinguishes an absent field (keep) from an explicit `null` (clear).
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Expected {
+    expected_version: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExpectedQuery {
+    expected_version: i64,
+}
+
+fn window(from: Option<&str>, to: Option<&str>) -> Reply<()> {
+    if from.is_some_and(|date| !valid_date(date))
+        || to.is_some_and(|date| !valid_date(date))
+        || matches!((from, to), (Some(from), Some(to)) if from > to)
+    {
+        return Err(Api::invalid(
+            "invalid_effectivity",
+            "valid_from and valid_to must be YYYY-MM-DD dates with valid_from <= valid_to",
+        ));
+    }
+    Ok(())
+}
+
+fn check_candidate(root: &str, candidate: &Candidate) -> Reply<()> {
+    if !valid_sku(&candidate.sku)
+        || !candidate.revision.as_deref().is_none_or(valid_revision)
+        || !(1..=MAX_PIECES).contains(&candidate.pieces)
+    {
+        return Err(Api::invalid(
+            "invalid_line",
+            "A line needs a valid component SKU, an optional pinned revision and 1 to 1000000 whole pieces",
+        ));
+    }
+    if candidate.unit.as_deref().is_some_and(|unit| unit != UNIT) {
+        return Err(Api::invalid(
+            "unsupported_unit",
+            "Only whole pieces (unit EA) are supported by Manufacturing planning",
+        ));
+    }
+    if candidate.sku == root {
+        return Err(Api::invalid(
+            "self_reference",
+            "A structure cannot contain its own article",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn describe(error: &ExplodeError) -> (&'static str, Option<String>, String) {
+    match error {
+        ExplodeError::Cycle(path) => (
+            "cycle",
+            None,
+            format!("The structure contains itself: {path}"),
+        ),
+        ExplodeError::Missing((sku, revision)) => (
+            "missing_assembly",
+            Some(sku.clone()),
+            format!("Subassembly {sku}/{revision} is not a released revision"),
+        ),
+        ExplodeError::Empty((sku, revision)) => (
+            "empty_assembly",
+            Some(sku.clone()),
+            format!("Subassembly {sku}/{revision} has no components"),
+        ),
+        ExplodeError::Depth => (
+            "structure_limit_exceeded",
+            None,
+            "The structure is nested deeper than 16 levels".into(),
+        ),
+        ExplodeError::Edges => (
+            "structure_limit_exceeded",
+            None,
+            "The structure has more than 1024 component relationships".into(),
+        ),
+        ExplodeError::Overflow => (
+            "quantity_overflow",
+            None,
+            "Quantities exceed the supported range".into(),
+        ),
+        ExplodeError::Unit(sku) => (
+            "unit_mismatch",
+            Some(sku.clone()),
+            format!("Component {sku} is used with incompatible units"),
+        ),
+    }
+}
+
+impl From<ExplodeError> for Api {
+    fn from(error: ExplodeError) -> Self {
+        let (code, _, detail) = describe(&error);
+        Api::invalid(code, detail)
+    }
+}
+
+fn usable(facts: Option<&Facts>, sku: &str) -> Reply<Facts> {
+    let facts = facts.ok_or_else(|| {
+        Api::invalid(
+            "article_missing",
+            format!("Article {sku} does not exist in this scope"),
+        )
+    })?;
+    if facts.new_document_use == NewDocumentUse::Denied {
+        return Err(Api::invalid(
+            "article_not_usable",
+            format!(
+                "Article {sku} is {:?} and cannot be used in new structures",
+                facts.lifecycle
+            ),
+        ));
+    }
+    Ok(facts.clone())
+}
+
+fn line(position: usize, candidate: &Candidate, facts: &Facts) -> Line {
+    Line {
+        position: u32::try_from(position).unwrap_or(u32::MAX),
+        sku: candidate.sku.clone(),
+        name: facts.name.clone(),
+        pieces: candidate.pieces,
+        revision: candidate.revision.clone(),
+        unit: UNIT.into(),
+        article_id: Some(BsonUuid::from_bytes(*facts.id.as_bytes())),
+    }
+}
+
+fn renumber(lines: &mut [Line]) {
+    for (index, line) in lines.iter_mut().enumerate() {
+        line.position = u32::try_from(index + 1).unwrap_or(u32::MAX);
+    }
+}
+
+fn lines_bson(lines: &[Line]) -> Reply<Bson> {
+    mongodb::bson::to_bson(lines).map_err(|_| {
+        Api::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Manufacturing storage is unavailable",
+        )
+    })
+}
+
+async fn load_draft(app: &App, scope: erp4us_identity::Scope, key: &Key) -> Reply<BomDoc> {
+    match store::get(&app.boms, scope, &key.0, &key.1).await? {
+        None => Err(Api::not_found("No such BOM revision")),
+        Some(document) if document.status == Status::Released => Err(Api::conflict(
+            "revision_released",
+            "A released revision is immutable; create a new revision instead",
+        )),
+        Some(document) => Ok(document),
+    }
+}
+
+fn check_version(document: &BomDoc, expected: i64) -> Reply<()> {
+    if document.version == expected {
+        return Ok(());
+    }
+    Err(Api::conflict(
+        "stale_revision",
+        format!(
+            "The draft changed; its current version is {}",
+            document.version
+        ),
+    ))
+}
+
+/// After a conditional update matched nothing, say why.
+async fn why_not_updated(app: &App, scope: erp4us_identity::Scope, key: &Key) -> Api {
+    match store::get(&app.boms, scope, &key.0, &key.1).await {
+        Ok(None) => Api::not_found("No such BOM revision"),
+        Ok(Some(document)) if document.status == Status::Released => Api::conflict(
+            "revision_released",
+            "A released revision is immutable; create a new revision instead",
+        ),
+        Ok(Some(document)) => Api::conflict(
+            "stale_revision",
+            format!(
+                "The draft changed; its current version is {}",
+                document.version
+            ),
+        ),
+        Err(error) => error.into(),
+    }
+}
+
+/// Resolves facts for `skus` and the released pins; checks pins and cycles of the result.
+async fn admit(
+    app: &App,
+    scope: erp4us_identity::Scope,
+    bearer: &axum::http::HeaderValue,
+    root: &BomDoc,
+    candidates: &[Candidate],
+) -> Reply<Vec<Line>> {
+    let skus: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.sku.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let found = article::facts_many(bearer, scope, &skus).await?;
+    let mut lines = Vec::with_capacity(candidates.len());
+    for (index, candidate) in candidates.iter().enumerate() {
+        let facts = usable(
+            found.get(&candidate.sku).and_then(Option::as_ref),
+            &candidate.sku,
+        )?;
+        lines.push(line(index + 1, candidate, &facts));
+    }
+    let mut candidate = root.clone();
+    candidate.lines = lines;
+    structure_check(app, scope, &candidate).await?;
+    Ok(candidate.lines)
+}
+
+async fn structure_check(
+    app: &App,
+    scope: erp4us_identity::Scope,
+    document: &BomDoc,
+) -> Reply<Recipes> {
+    let recipes = recipes(app, scope, document.pinned().collect()).await?;
+    if !document.lines.is_empty() {
+        explode(&recipes, document, CHECK_QUANTITY, None)?;
+    }
+    Ok(recipes)
+}
+
+fn new_document(scope: erp4us_identity::Scope, key: Key, name: String, facts: &Facts) -> BomDoc {
+    let now = DateTime::now();
+    BomDoc {
+        id: None,
+        tenant: scope.tenant.to_string(),
+        organization: scope.organization.to_string(),
+        sku: key.0,
+        revision: key.1,
+        name,
+        article_id: Some(BsonUuid::from_bytes(*facts.id.as_bytes())),
+        status: Status::Draft,
+        source: Source::Authored,
+        version: 1,
+        line_count: 0,
+        lines: Vec::new(),
+        valid_from: None,
+        valid_to: None,
+        note: None,
+        based_on_revision: None,
+        created_by: Some(BsonUuid::from_bytes(*scope.actor.as_bytes())),
+        created_at: Some(now),
+        updated_at: Some(now),
+        released_by: None,
+        released_at: None,
+    }
+}
+
+pub(super) async fn create(
+    State(app): State<App>,
+    request: Request,
+) -> Reply<(StatusCode, Json<Detail>)> {
+    let headers = request.headers().clone();
+    let scope = require(&app, &headers, DRAFT)?;
+    require(&app, &headers, ARTICLE_READ)?;
+    let bearer = bearer(&headers)?;
+    let command: Create = body(request).await?;
+    if !valid_sku(&command.sku)
+        || !valid_revision(&command.revision)
+        || command
+            .based_on
+            .as_deref()
+            .is_some_and(|revision| !valid_revision(revision))
+        || command
+            .note
+            .as_deref()
+            .is_some_and(|note| !valid_note(note))
+    {
+        return Err(Api::invalid(
+            "invalid_identifier",
+            "Invalid SKU, revision or note",
+        ));
+    }
+    window(command.valid_from.as_deref(), command.valid_to.as_deref())?;
+    if command.based_on.is_some() && command.lines.is_some() {
+        return Err(Api::invalid(
+            "ambiguous_source",
+            "Give either based_on or lines, not both",
+        ));
+    }
+    let candidates = command.lines.unwrap_or_default();
+    if candidates.len() > MAX_LINES {
+        return Err(Api::invalid(
+            "too_many_lines",
+            "A revision has at most 100 lines",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for candidate in &candidates {
+        check_candidate(&command.sku, candidate)?;
+        if !seen.insert(&candidate.sku) {
+            return Err(Api::invalid(
+                "duplicate_line",
+                "A component appears at most once per revision",
+            ));
+        }
+    }
+    let key = (command.sku.clone(), command.revision.clone());
+    within(async {
+        if legacy_pin_taken(&app, scope, &key).await? {
+            return Err(Api::conflict(
+                "pin_exists",
+                "This SKU and revision already exists",
+            ));
+        }
+        let facts = article::facts(&bearer, scope, &key.0).await?;
+        let facts = usable(facts.as_ref(), &key.0)?;
+        let mut document = new_document(scope, key.clone(), facts.name.clone(), &facts);
+        document.valid_from = command.valid_from.clone();
+        document.valid_to = command.valid_to.clone();
+        document.note = command.note.clone();
+        if let Some(basis) = &command.based_on {
+            let source = existing(&app, scope, &(key.0.clone(), basis.clone())).await?;
+            document.lines = source.lines;
+            document.based_on_revision = Some(basis.clone());
+        } else if !candidates.is_empty() {
+            document.lines = admit(&app, scope, &bearer, &document, &candidates).await?;
+        }
+        document.line_count = u32::try_from(document.lines.len()).unwrap_or(u32::MAX);
+        if document.based_on_revision.is_some() {
+            structure_check(&app, scope, &document).await?;
+        }
+        if !store::insert(&app.boms, &document).await? {
+            return Err(Api::conflict(
+                "pin_exists",
+                "This SKU and revision already exists",
+            ));
+        }
+        Ok((StatusCode::CREATED, Json(Detail::plain(&document))))
+    })
+    .await
+}
+
+async fn existing(app: &App, scope: erp4us_identity::Scope, key: &Key) -> Reply<BomDoc> {
+    if let Some(document) = store::get(&app.boms, scope, &key.0, &key.1).await? {
+        return Ok(document);
+    }
+    recipes(app, scope, Vec::new())
+        .await?
+        .remove(key)
+        .ok_or_else(|| Api::not_found("The based_on revision does not exist"))
+}
+
+pub(super) async fn legacy_pin_taken(
+    app: &App,
+    scope: erp4us_identity::Scope,
+    (sku, revision): &Key,
+) -> Reply<bool> {
+    let Some(record) = load_record(app, scope).await? else {
+        return Ok(false);
+    };
+    Ok(record.catalog.has_pin(sku, revision)
+        || record
+            .authored_recipes
+            .iter()
+            .any(|recipe| recipe.sku == *sku && recipe.revision == *revision))
+}
+
+pub(super) async fn set_line(
+    State(app): State<App>,
+    Path((sku, revision, component)): Path<(String, String, String)>,
+    request: Request,
+) -> Reply<Json<Detail>> {
+    let headers = request.headers().clone();
+    let scope = require(&app, &headers, DRAFT)?;
+    require(&app, &headers, ARTICLE_READ)?;
+    let bearer = bearer(&headers)?;
+    let key = path_key(&sku, &revision)?;
+    let change: LineChange = body(request).await?;
+    let candidate = Candidate {
+        sku: component,
+        pieces: change.pieces,
+        revision: change.revision,
+        unit: change.unit,
+    };
+    check_candidate(&key.0, &candidate)?;
+    within(async {
+        let mut draft = load_draft(&app, scope, &key).await?;
+        check_version(&draft, change.expected_version)?;
+        let replacing = draft.lines.iter().any(|line| line.sku == candidate.sku);
+        if !replacing && draft.lines.len() >= MAX_LINES {
+            return Err(Api::invalid(
+                "too_many_lines",
+                "A revision has at most 100 lines",
+            ));
+        }
+        // Only the changed line is looked up again; the others keep their snapshots.
+        let facts = article::facts(&bearer, scope, &candidate.sku).await?;
+        let facts = usable(facts.as_ref(), &candidate.sku)?;
+        let changed = line(0, &candidate, &facts);
+        match draft
+            .lines
+            .iter_mut()
+            .find(|line| line.sku == candidate.sku)
+        {
+            Some(slot) => {
+                *slot = Line {
+                    position: slot.position,
+                    ..changed
+                }
+            }
+            None => draft.lines.push(changed),
+        }
+        renumber(&mut draft.lines);
+        structure_check(&app, scope, &draft).await?;
+        save_lines(&app, scope, &key, &mut draft).await
+    })
+    .await
+}
+
+async fn save_lines(
+    app: &App,
+    scope: erp4us_identity::Scope,
+    key: &Key,
+    draft: &mut BomDoc,
+) -> Reply<Json<Detail>> {
+    let count = i64::try_from(draft.lines.len()).unwrap_or(i64::MAX);
+    let now = DateTime::now();
+    let set = doc! { "lines": lines_bson(&draft.lines)?, "line_count": count, "updated_at": now };
+    if !store::update_draft(&app.boms, scope, key, draft.version, set).await? {
+        return Err(why_not_updated(app, scope, key).await);
+    }
+    draft.version += 1;
+    draft.line_count = u32::try_from(draft.lines.len()).unwrap_or(u32::MAX);
+    draft.updated_at = Some(now);
+    Ok(Json(Detail::plain(draft)))
+}
+
+pub(super) async fn remove_line(
+    State(app): State<App>,
+    Path((sku, revision, component)): Path<(String, String, String)>,
+    uri: Uri,
+    request: Request,
+) -> Reply<Json<Detail>> {
+    let scope = require(&app, request.headers(), DRAFT)?;
+    let key = path_key(&sku, &revision)?;
+    let expected: ExpectedQuery = query(&uri)?;
+    within(async {
+        let mut draft = load_draft(&app, scope, &key).await?;
+        check_version(&draft, expected.expected_version)?;
+        let before = draft.lines.len();
+        draft.lines.retain(|line| line.sku != component);
+        if draft.lines.len() == before {
+            return Err(Api::not_found("The draft has no such component line"));
+        }
+        renumber(&mut draft.lines);
+        save_lines(&app, scope, &key, &mut draft).await
+    })
+    .await
+}
+
+pub(super) async fn properties(
+    State(app): State<App>,
+    Path((sku, revision)): Path<(String, String)>,
+    request: Request,
+) -> Reply<Json<Detail>> {
+    let scope = require(&app, request.headers(), DRAFT)?;
+    let key = path_key(&sku, &revision)?;
+    let change: Properties = body(request).await?;
+    within(async {
+        let mut draft = load_draft(&app, scope, &key).await?;
+        check_version(&draft, change.expected_version)?;
+        if let Some(value) = change.valid_from {
+            draft.valid_from = value;
+        }
+        if let Some(value) = change.valid_to {
+            draft.valid_to = value;
+        }
+        if let Some(value) = change.note {
+            draft.note = value;
+        }
+        if draft.note.as_deref().is_some_and(|note| !valid_note(note)) {
+            return Err(Api::invalid(
+                "invalid_note",
+                "A note has 1 to 500 characters without control characters",
+            ));
+        }
+        window(draft.valid_from.as_deref(), draft.valid_to.as_deref())?;
+        let now = DateTime::now();
+        let text = |value: &Option<String>| value.clone().map_or(Bson::Null, Bson::String);
+        let set = doc! {
+            "valid_from": text(&draft.valid_from), "valid_to": text(&draft.valid_to),
+            "note": text(&draft.note), "updated_at": now,
+        };
+        if !store::update_draft(&app.boms, scope, &key, draft.version, set).await? {
+            return Err(why_not_updated(&app, scope, &key).await);
+        }
+        draft.version += 1;
+        draft.updated_at = Some(now);
+        Ok(Json(Detail::plain(&draft)))
+    })
+    .await
+}
+
+pub(super) async fn discard(
+    State(app): State<App>,
+    Path((sku, revision)): Path<(String, String)>,
+    uri: Uri,
+    request: Request,
+) -> Reply<StatusCode> {
+    let scope = require(&app, request.headers(), DRAFT)?;
+    let key = path_key(&sku, &revision)?;
+    let expected: ExpectedQuery = query(&uri)?;
+    if !store::delete_draft(&app.boms, scope, &key.0, &key.1, expected.expected_version).await? {
+        return Err(why_not_updated(&app, scope, &key).await);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+pub(super) struct Report {
+    valid: bool,
+    version: i64,
+    issues: Vec<Issue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gross_requirement_for_1000: Option<Gross>,
+}
+
+#[derive(Serialize)]
+struct Gross {
+    materials: Vec<Total>,
+    assemblies: Vec<Total>,
+}
+
+struct Assessment {
+    issues: Vec<Issue>,
+    refreshed: BomDoc,
+    gross: Option<Gross>,
+}
+
+impl Assessment {
+    fn failed(&self) -> bool {
+        self.issues.iter().any(|issue| issue.severity == "error")
+    }
+}
+
+/// Checks a draft against the Article owner and the released structures it depends on.
+async fn assess(
+    app: &App,
+    scope: erp4us_identity::Scope,
+    bearer: &axum::http::HeaderValue,
+    draft: &BomDoc,
+) -> Reply<Assessment> {
+    let mut issues = Vec::new();
+    let mut refreshed = draft.clone();
+    if draft.lines.is_empty() {
+        issues.push(Issue::error(
+            "no_lines",
+            None,
+            "A released revision needs at least one component line",
+        ));
+    }
+    if legacy_pin_taken(app, scope, &draft.key()).await? {
+        issues.push(Issue::error(
+            "pin_exists",
+            Some(&draft.sku),
+            "This SKU and revision already exists in the legacy catalog",
+        ));
+    }
+    let skus: Vec<String> = std::iter::once(draft.sku.clone())
+        .chain(draft.lines.iter().map(|line| line.sku.clone()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let found = article::facts_many(bearer, scope, &skus).await?;
+    for sku in &skus {
+        match found.get(sku).and_then(Option::as_ref) {
+            None => issues.push(Issue::error(
+                "article_missing",
+                Some(sku),
+                format!("Article {sku} does not exist in this scope"),
+            )),
+            Some(facts) => article_issues(&mut issues, sku, facts),
+        }
+    }
+    for line in &mut refreshed.lines {
+        if let Some(Some(facts)) = found.get(&line.sku) {
+            line.name.clone_from(&facts.name);
+            line.article_id = Some(BsonUuid::from_bytes(*facts.id.as_bytes()));
+        }
+    }
+    if let Some(Some(facts)) = found.get(&draft.sku) {
+        refreshed.name.clone_from(&facts.name);
+        refreshed.article_id = Some(BsonUuid::from_bytes(*facts.id.as_bytes()));
+    }
+    let recipes = recipes(app, scope, draft.pinned().collect()).await?;
+    let mut gross = None;
+    if !draft.lines.is_empty() {
+        match explode(&recipes, &refreshed, CHECK_QUANTITY, None) {
+            Ok(result) => {
+                gross = Some(Gross {
+                    materials: result.materials,
+                    assemblies: result.assemblies,
+                });
+            }
+            Err(error) => {
+                let (code, sku, detail) = describe(&error);
+                issues.push(Issue::error(code, sku.as_deref(), detail));
+            }
+        }
+    }
+    let unpinned: Vec<String> = draft
+        .lines
+        .iter()
+        .filter(|line| line.revision.is_none())
+        .map(|line| line.sku.clone())
+        .collect();
+    if !unpinned.is_empty() {
+        let with_bom = store::skus_with_boms(&app.boms, scope, &unpinned).await?;
+        let legacy = recipes
+            .keys()
+            .map(|(sku, _)| sku.as_str())
+            .collect::<BTreeSet<_>>();
+        for sku in unpinned
+            .iter()
+            .filter(|sku| with_bom.contains(*sku) || legacy.contains(sku.as_str()))
+        {
+            issues.push(Issue::warning(
+                "component_has_bom_without_pin",
+                Some(sku),
+                format!("{sku} has a BOM but this line is not pinned to a revision, so it is treated as a purchased component"),
+            ));
+        }
+    }
+    let mut assessment = Assessment {
+        issues,
+        refreshed,
+        gross,
+    };
+    if !assessment.failed() {
+        compatibility(app, scope, &assessment.refreshed)
+            .await
+            .unwrap_or_else(|issue| assessment.issues.push(issue));
+    }
+    Ok(assessment)
+}
+
+fn article_issues(issues: &mut Vec<Issue>, sku: &str, facts: &Facts) {
+    match facts.new_document_use {
+        NewDocumentUse::Denied => issues.push(Issue::error(
+            "article_not_usable",
+            Some(sku),
+            format!(
+                "Article {sku} is {} and cannot be used in a released structure",
+                ArticleLifecycle(facts.lifecycle)
+            ),
+        )),
+        NewDocumentUse::Discouraged => issues.push(Issue::warning(
+            "article_discouraged",
+            Some(sku),
+            format!("Article {sku} is being phased out; avoid new use"),
+        )),
+        NewDocumentUse::Allowed => {}
+    }
+    if facts.new_document_use != NewDocumentUse::Allowed && facts.replacement_count > 0 {
+        issues.push(Issue::warning(
+            "replacement_available",
+            Some(sku),
+            format!(
+                "{} approved replacement(s) exist for {sku}",
+                facts.replacement_count
+            ),
+        ));
+    }
+}
+
+struct ArticleLifecycle(Lifecycle);
+
+impl std::fmt::Display for ArticleLifecycle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self.0 {
+            Lifecycle::Draft => "a draft Article",
+            Lifecycle::Active => "active",
+            Lifecycle::PhaseOut => "phasing out",
+            Lifecycle::Obsolete => "obsolete",
+            Lifecycle::Blocked => "blocked",
+        })
+    }
+}
+
+/// The released revision must also be explodable by the legacy requirements preview.
+async fn compatibility(
+    app: &App,
+    scope: erp4us_identity::Scope,
+    document: &BomDoc,
+) -> Result<(), Issue> {
+    let unavailable = || {
+        Issue::error(
+            "preview_unavailable",
+            None,
+            "The planning catalog could not be checked",
+        )
+    };
+    let mut catalog = load_catalog(app, scope, document.pinned().collect())
+        .await
+        .map_err(|_| unavailable())?
+        .unwrap_or_default();
+    let recipe = document.to_recipe().ok_or_else(unavailable)?;
+    catalog.append(recipe).map(|_| ()).map_err(|_| {
+        Issue::error(
+            "preview_incompatible",
+            None,
+            "Requirements preview cannot explode this structure, for example because one component has different names in different revisions",
+        )
+    })
+}
+
+pub(super) async fn validate(
+    State(app): State<App>,
+    Path((sku, revision)): Path<(String, String)>,
+    request: Request,
+) -> Reply<Json<Report>> {
+    let headers = request.headers();
+    let scope = require(&app, headers, DRAFT)?;
+    require(&app, headers, ARTICLE_READ)?;
+    let bearer = bearer(headers)?;
+    let key = path_key(&sku, &revision)?;
+    within(async {
+        let draft = load_draft(&app, scope, &key).await?;
+        let assessment = assess(&app, scope, &bearer, &draft).await?;
+        Ok(Json(Report {
+            valid: !assessment.failed(),
+            version: draft.version,
+            issues: assessment.issues,
+            gross_requirement_for_1000: assessment.gross,
+        }))
+    })
+    .await
+}
+
+pub(super) async fn release(
+    State(app): State<App>,
+    Path((sku, revision)): Path<(String, String)>,
+    request: Request,
+) -> Reply<Json<Detail>> {
+    let headers = request.headers().clone();
+    let scope = require(&app, &headers, RELEASE)?;
+    require(&app, &headers, ARTICLE_READ)?;
+    let bearer = bearer(&headers)?;
+    let key = path_key(&sku, &revision)?;
+    let command: Expected = body(request).await?;
+    within(async {
+        let draft = load_draft(&app, scope, &key).await?;
+        check_version(&draft, command.expected_version)?;
+        let assessment = assess(&app, scope, &bearer, &draft).await?;
+        if assessment.failed() {
+            return Err(
+                Api::invalid("release_blocked", "The draft has blocking issues")
+                    .with_issues(assessment.issues),
+            );
+        }
+        let mut released = assessment.refreshed;
+        let now = DateTime::now();
+        let actor = BsonUuid::from_bytes(*scope.actor.as_bytes());
+        let set: Document = doc! {
+            "status": Status::Released.name(), "name": &released.name,
+            "article_id": released.article_id, "lines": lines_bson(&released.lines)?,
+            "released_by": actor, "released_at": now, "updated_at": now,
+        };
+        if !store::update_draft(&app.boms, scope, &key, draft.version, set).await? {
+            return Err(why_not_updated(&app, scope, &key).await);
+        }
+        released.status = Status::Released;
+        released.version = draft.version + 1;
+        released.released_at = Some(now);
+        released.updated_at = Some(now);
+        let mut detail = Detail::plain(&released);
+        detail.set_warnings(assessment.issues);
+        Ok(Json(detail))
+    })
+    .await
+}

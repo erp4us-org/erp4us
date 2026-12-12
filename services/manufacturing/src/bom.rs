@@ -1,4 +1,4 @@
-mod article;
+pub(crate) mod article;
 
 use crate::{
     App, PLAN_READ, authorize,
@@ -95,14 +95,14 @@ impl Revision {
     }
 }
 
-fn valid_sku(sku: &str) -> bool {
+pub(crate) fn valid_sku(sku: &str) -> bool {
     (1..=32).contains(&sku.len())
         && sku
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn valid_revision(revision: &str) -> bool {
+pub(crate) fn valid_revision(revision: &str) -> bool {
     (1..=32).contains(&revision.len())
         && !matches!(revision, "." | "..")
         && revision
@@ -171,8 +171,18 @@ async fn create(
         .await
         .map_err(|error| error.status())?;
     command.validate()?;
-    let mut catalog = load_catalog(&app, scope).await?.unwrap_or_default();
-    if catalog.has_pin(&command.sku, &command.revision) {
+    let roots = command
+        .components
+        .iter()
+        .filter_map(|pin| Some((pin.sku.clone(), pin.revision.clone()?)))
+        .collect();
+    let mut catalog = load_catalog(&app, scope, roots).await?.unwrap_or_default();
+    if catalog.has_pin(&command.sku, &command.revision)
+        || crate::structure::store::get(&app.boms, scope, &command.sku, &command.revision)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .is_some()
+    {
         return Err(StatusCode::CONFLICT);
     }
     let recipe = tokio::time::timeout(Duration::from_secs(3), command.resolve(&bearer, scope))
@@ -231,7 +241,7 @@ async fn read(
     if !valid_sku(&sku) || !valid_revision(&revision) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let catalog = load_catalog(&app, scope)
+    let catalog = load_catalog(&app, scope, vec![(sku.clone(), revision.clone())])
         .await?
         .ok_or(StatusCode::NOT_FOUND)?;
     let recipe = catalog
