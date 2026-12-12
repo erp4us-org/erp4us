@@ -107,11 +107,11 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OrderWarehouseSettlement' }
         '201': { $ref: '#/components/responses/OrderWarehouseSettlement' }
-        '400': { description: Invalid scope, identifier or command. }
+        '400': { description: 'Invalid scope, identifier or command.' }
         '401': { description: Missing or invalid bearer token. }
         '403': { description: Missing permission in the verified scope. }
         '404': { description: No scoped commitment for this line. }
-        '409': { description: Legacy claim, stale layout, changed references or quantities, zero consumption, or conflicting terminal command. }
+        '409': { description: 'Legacy claim, stale layout, changed references or quantities, zero consumption, or conflicting terminal command.' }
         '413': { description: Command exceeds the body limit. }
         '415': { description: JSON content type required. }
         '503': { description: Settlement not enabled or storage outcome unavailable. Read status or retry exactly. }

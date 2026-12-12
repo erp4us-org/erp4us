@@ -9,7 +9,7 @@ from uuid import uuid4
 from delivery import broker_probe, eventually
 from identity_fixture import ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
 from sales_confirmation import STREAM, SUBJECT, js_query
-from sales_drafts import post
+from sales_drafts import ORDERS, ORIGIN as SALES, post
 from sales_inventory import (
     COMPOSE, INVENTORY, WAREHOUSE, broker_request, by_event, confirmed, lookup, manage,
     replay_confirmation,
@@ -19,6 +19,7 @@ from smoke import env, mongo_eval, request, wait_until_ready
 SKU = "NM-1000"
 WAREHOUSES = "/warehouses"
 WRITER = "synthetic-admission-operator"
+SETTLER = "synthetic-order-settlement-operator"
 
 
 def inventory(path, expected, *, method="GET", body=None, subject=WRITER, **kwargs):
@@ -118,6 +119,156 @@ def check_altered_replay(order, sequence):
     )), "changed confirmation rejected")
 
 
+def settle(order, expected, command, **kwargs):
+    return inventory(path(order) + "/settlement", expected, method="PUT", body=command, **kwargs)
+
+
+def review(order, admission, action):
+    _, lifecycle = inventory(path(order) + "/settlement", 200)
+    assert lifecycle["admission"] == admission
+    assert lifecycle["settlement"] is None
+    return {
+        "action": action,
+        "reason": "Reviewed Inventory commitment",
+        "warehouse_id": admission["warehouse_id"],
+        "expected_warehouse_revision": lifecycle["current_warehouse_revision"],
+        "expected_order_revision": admission["order_revision"],
+        "confirmation_event_id": admission["confirmation_event_id"],
+        "commitments": admission["commitments"],
+    }
+
+
+def settlement_count(order):
+    selector = {
+        "_id.kind": "located-order-settlement", "_id.line.tenantId": TENANT,
+        "_id.line.organizationId": ORGANIZATION, "_id.line.orderId": order["id"],
+        "_id.line.lineId": order["line"]["id"],
+    }
+    return mongo_eval(COMPOSE, (
+        "print(db.getSiblingDB('inventory').stock_movements.countDocuments("
+        f"{json.dumps(selector)}))"
+    ))
+
+
+def settle_commitments(main_outcomes, west, west_outcome, legacy, main_bins,
+                       main_command, west_command, hold, root):
+    allocated, original = next(row for row in main_outcomes if row[1]["allocated"] == "7")
+    zero, zero_original = next(row for row in main_outcomes if row[1]["allocated"] == "0")
+    consume = review(allocated, original, "consume")
+    inventory(path(legacy) + "/settlement", 409)
+    settle(legacy, 409, consume)
+    settle(allocated, 401, consume, subject=None)
+    settle(allocated, 403, consume, subject="synthetic-reader")
+    inventory(path(allocated) + "/settlement", 403, subject=SETTLER)
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
+        inventory(path(allocated) + "/settlement", 404, scope=scope)
+        settle(allocated, 404, consume, scope=scope)
+    large_review = [{"location_id": str(uuid4()), "quantity": "1"} for _ in range(256)]
+    settle(allocated, 409, dict(consume, commitments=large_review))
+    settle(allocated, 413, dict(consume, reason="x" * (32 * 1024)))
+    for changed in (
+        {"confirmation_event_id": west_outcome["confirmation_event_id"]},
+        {"warehouse_id": west_command["warehouse_id"]},
+        {"expected_order_revision": 1},
+        {"commitments": consume["commitments"][:-1]},
+        {"commitments": list(reversed(consume["commitments"]))},
+        {"commitments": [dict(consume["commitments"][0], quantity="5"), consume["commitments"][1]]},
+    ):
+        settle(allocated, 409, dict(consume, **changed))
+    wrong_line = f"/order-admissions/{allocated['id']}/{west['line']['id']}/settlement"
+    inventory(wrong_line, 404, method="PUT", body=consume)
+
+    start_revision = consume["expected_warehouse_revision"]
+    inventory(root, 200, method="PUT", body={
+        "expected_revision": start_revision, "name": "Reviewed East warehouse", "active": True,
+    })
+    settle(allocated, 409, consume)
+    assert settlement_count(allocated) == 0
+    consume = review(allocated, original, "consume")
+    assert consume["expected_warehouse_revision"] == start_revision + 1
+    assert observe(main_command)["total"] == {"physical": "11", "available": "2", "reserved": "9"}
+
+    barrier = Barrier(2, timeout=15)
+    def consume_once(_):
+        barrier.wait()
+        return settle(allocated, (200, 201), consume)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, retry = pool.map(consume_once, range(2))
+    assert sorted((first[0], retry[0])) == [200, 201]
+    consumed = first[1]
+    assert consumed == retry[1]
+    assert consumed["intent"] == consume
+    assert consumed["quantity"] == "7" and consumed["physical_delta"] == "-7"
+    assert consumed["effects"] == [
+        {"location_id": main_bins["A"], "physical_delta": "-4", "held_delta": "-4", "free_delta": "0"},
+        {"location_id": main_bins["B"], "physical_delta": "-3", "held_delta": "-3", "free_delta": "0"},
+    ]
+    assert observe(main_command, main_bins["A"])["total"] == {
+        "physical": "0", "available": "0", "reserved": "0",
+    }
+    assert observe(main_command, main_bins["B"])["total"] == {
+        "physical": "2", "available": "0", "reserved": "2",
+    }
+    assert observe(main_command)["total"] == {"physical": "4", "available": "2", "reserved": "2"}
+    settle(allocated, 409, dict(consume, action="release"))
+    settle(allocated, 409, consume, subject=SETTLER)
+
+    zero_command = review(zero, zero_original, "consume")
+    settle(zero, 409, zero_command)
+    zero_release = dict(zero_command, action="release")
+    _, closed_zero = settle(zero, 201, zero_release)
+    assert closed_zero["quantity"] == closed_zero["physical_delta"] == "0"
+    assert closed_zero["effects"] == []
+
+    release = review(west, west_outcome, "release")
+    _, released = settle(west, 201, release, subject=SETTLER)
+    assert (released["quantity"], released["physical_delta"]) == ("7", "0")
+    assert released["effects"] == [{
+        "location_id": west_outcome["commitments"][0]["location_id"],
+        "physical_delta": "0", "held_delta": "-7", "free_delta": "7",
+    }]
+    assert observe(west_command)["total"] == {"physical": "9", "available": "9", "reserved": "0"}
+    inventory(root + f"/stock-reservations/{hold}/settlement", 201, method="PUT",
+              body={"action": "release", "reason": "Independent hold released"})
+    assert observe(main_command)["total"] == {"physical": "4", "available": "4", "reserved": "0"}
+
+    # Replay still returns the exact prior outcome after a subsequent layout edit and restart.
+    inventory(root, 200, method="PUT", body={
+        "expected_revision": start_revision + 1, "name": "East after posting", "active": True,
+    })
+    manage("restart", "inventory", "inventory-worker")
+    wait_until_ready(INVENTORY)
+    for order, outcome, command, saved, actor in (
+        (allocated, original, consume, consumed, WRITER),
+        (zero, zero_original, zero_release, closed_zero, WRITER),
+        (west, west_outcome, release, released, SETTLER),
+    ):
+        assert settle(order, 200, command, subject=actor)[1] == saved
+        _, lifecycle = inventory(path(order) + "/settlement", 200)
+        assert lifecycle["admission"] == outcome and lifecycle["settlement"] == saved
+        assert inventory(path(order), 200)[1] == outcome
+        admission_command = (west_command if order == west else main_command)
+        assert inventory(path(order), 200, method="PUT", body=admission_command)[1] == outcome
+        assert lookup(order)[0] == 404
+        assert settlement_count(order) == 1
+        status, _, sales = request(f"{ORDERS}/{order['id']}", origin=SALES)
+        assert status == 200 and sales["status"] == "confirmed" and sales["revision"] == 2
+    assert settlement_count(legacy) == 0
+    replayed = replay_confirmation(west)
+    eventually(lambda: broker_request(f"$JS.API.CONSUMER.INFO.{STREAM}.inventory-sales-v1", {})
+               ["ack_floor"]["stream_seq"] >= replayed, "confirmation replay after settlement")
+    assert by_event(west, "sales_inbox") == 1
+    assert inventory(path(west) + "/settlement", 200)[1]["settlement"] == released
+
+    # The standard Inventory service can read retained evidence with the
+    # peer disabled; it cannot start or replay the proof's write command.
+    manage("up", "--no-build", "-d", "--no-deps", "--force-recreate", "inventory")
+    wait_until_ready(INVENTORY)
+    settle(west, 503, release, subject=SETTLER)
+    assert inventory(path(west) + "/settlement", 200)[1]["settlement"] == released
+
+
 def main():
     if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         raise RuntimeError("Run against a fresh, explicitly named test stack")
@@ -198,12 +349,12 @@ def main():
     assert lookup(legacy)[2] == legacy_before
     assert observe(main_command)["total"] == {"physical": "11", "available": "2", "reserved": "9"}
     assert observe(west_command)["total"] == {"physical": "9", "available": "2", "reserved": "7"}
-    inventory(root + f"/stock-reservations/{hold}/settlement", 201, method="PUT",
-              body={"action": "release", "reason": "Independent hold released"})
-    assert observe(main_command, main_bins["B"])["total"] == {
-        "physical": "5", "available": "2", "reserved": "3",
-    }
-    print("Scoped located admissions, independent commitments, concurrent retries and durable replay passed")
+    settle_commitments(main_outcomes, west, west_outcome, legacy, main_bins,
+                       main_command, west_command, hold, root)
+    assert lookup(legacy)[2] == legacy_before
+    assert observe(main_command)["total"] == {"physical": "4", "available": "4", "reserved": "0"}
+    assert observe(west_command)["total"] == {"physical": "9", "available": "9", "reserved": "0"}
+    print("Scoped admission and terminal settlement, stock reconciliation and durable replay passed")
 
 
 if __name__ == "__main__":
