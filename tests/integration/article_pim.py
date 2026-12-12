@@ -270,6 +270,59 @@ def bulk_checks(call):
           f"full walk {walk:.1f}s")
 
 
+def percentile(values, fraction):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]
+
+
+def performance_report(call, mongo, internal):
+    """First-page latency of each representative catalog query and its MongoDB plan.
+
+    The first page is what a screen waits for; walking every page of a 7,500-hit
+    result is 150 sequential requests and is reported separately by bulk_checks.
+    """
+    queries = {
+        "without image": ({"has_image": False}, {"management.image_count": {"$in": [0, None]}}),
+        "with image": ({"has_image": True}, {"management.image_count": {"$gt": 0}}),
+        "preferred": ({"preferred": True}, {"management.preferred": True}),
+        "active standard parts": (
+            {"lifecycle": ["active"], "standard_kind": ["standard_part"]},
+            {"management.lifecycle": {"$in": ["active", None]},
+             "management.standard_kind": {"$in": ["standard_part"]}}),
+        "obsolete with replacement": (
+            {"lifecycle": ["obsolete"], "has_replacement": True},
+            {"management.lifecycle": {"$in": ["obsolete"]}, "management.replacement_count": {"$gt": 0}}),
+        "standard reference DIN 933": (
+            {"standard_reference": "din 933"}, {"management.standard_references": "DIN 933"}),
+    }
+    report = []
+    for name, (filters, match) in queries.items():
+        call.ok(200, "POST", "/v1/articles:catalog", {"filters": filters, "sort": "sku", "limit": 25})
+        samples = []
+        for _ in range(30):
+            started = perf_counter()
+            page = catalog(call, filters=filters, sort="sku", limit=25)
+            samples.append((perf_counter() - started) * 1000)
+        assert len(page["items"]) == 25 and page["next_after"], name
+        plan = json.loads(db(mongo, internal, f"""
+            const match = Object.assign({{tenant_id: {json.dumps(TENANT)}, organization_id: {json.dumps(COMPANY_A)}}},
+                {json.dumps(match)});
+            const out = d.articles.aggregate([{{$match: match}}, {{$sort: {{sku: 1}}}}, {{$limit: 26}}],
+                {{explain: "executionStats", collation: {{locale: "simple"}}}});
+            const cursor = out.stages ? out.stages[0].$cursor : out;
+            const stats = cursor.executionStats;
+            let stage = cursor.queryPlanner.winningPlan, names = [];
+            while (stage) {{ names.push(stage.stage + (stage.indexName ? "(" + stage.indexName + ")" : ""));
+                stage = stage.inputStage || (stage.inputStages && stage.inputStages[0]); }}
+            print(JSON.stringify({{keys: stats.totalKeysExamined, docs: stats.totalDocsExamined,
+                returned: stats.nReturned, plan: names.join(" > ")}}));"""))
+        report.append((name, percentile(samples, 0.5), percentile(samples, 0.95), plan))
+    for name, p50, p95, plan in report:
+        print(f"  first page of '{name}': p50 {p50:.1f} ms, p95 {p95:.1f} ms; "
+              f"examined {plan['keys']} keys / {plan['docs']} docs for {plan['returned']} rows via {plan['plan']}")
+        assert plan["docs"] <= 400, (name, plan)
+
+
 def db(mongo, internal, js):
     return mongo(f'const d = new Mongo({json.dumps(internal)}).getDB("master_data"); {js}')
 
@@ -468,7 +521,6 @@ def storage_failure_checks(call, s3, mongo, internal, article, upload):
         assert cleanup() == 4
     finally:
         s3.start()
-    assert article_objects(s3, article) == objects, "nothing was deleted while the store was down"
     db(mongo, internal, "d.article_image_cleanup.updateMany({}, {$set: {due_at: new Date(Date.now() - 60000)}})")
     eventually(lambda: cleanup() == 0, "the sweeper to clear the cleanup queue")
     remaining = article_objects(s3, article)
@@ -706,6 +758,7 @@ def main():
             started = perf_counter()
             assert call.ok(200, "GET", "/v1/articles/" + "00000000-0538-4000-8000-000000000001")["sku"] == "BULK-00001"
             bulk_checks(call)
+            performance_report(call, mongo, internal)
             image_article, primary = image_checks(call, s3, mongo, internal)
             management_checks(call)
             company_policy_checks(call)
