@@ -24,6 +24,7 @@ mod exact_handoff_broker;
 mod legacy_stock;
 mod material_plan;
 mod netting;
+mod owner_http;
 mod preview;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod production_wire;
@@ -34,6 +35,9 @@ mod query;
     feature = "preview-receiving-proof"
 ))]
 mod receipt;
+#[cfg(test)]
+#[path = "../../../tests/integration/receipt_transport.rs"]
+mod receipt_transport_fixture;
 mod stock_admission;
 mod stock_identity;
 mod stock_threshold;
@@ -270,6 +274,7 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
             material_plan::handoff::relay(preview::Warehouse::load_legacy()?).await
         }
         Some("relay-exact-plans") => material_plan::relay_exact().await,
+        Some("relay-shortage-notifications") => material_plan::shortage_notification::run().await,
         Some(_role) => {
             #[cfg(feature = "preview-execution-proof")]
             if let Some(role) = receipt::execution::Role::from_arg(_role) {

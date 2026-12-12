@@ -13,8 +13,11 @@ preview-receiving-proof = []
 [dependencies]
 axum = "=0.8.9"
 erp4us-identity.workspace = true
+erp4us-manufacturing.workspace = true
 erp4us-messaging.workspace = true
+erp4us-notifications.workspace = true
 erp4us-owner-http.workspace = true
+erp4us-procurement.workspace = true
 erp4us-sales.workspace = true
 erp4us-service-runtime.workspace = true
 futures-util = "=0.3.32"

@@ -1099,7 +1099,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "erp4us-identity"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ceff81c6876fbcd6949487d1a2e339917528fa99#ceff81c6876fbcd6949487d1a2e339917528fa99"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
 dependencies = [
  "axum",
  "jsonwebtoken",
@@ -1109,9 +1109,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp4us-manufacturing"
+version = "0.1.0"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
+dependencies = [
+ "erp4us-owner-http",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "erp4us-messaging"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ceff81c6876fbcd6949487d1a2e339917528fa99#ceff81c6876fbcd6949487d1a2e339917528fa99"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
 dependencies = [
  "async-nats",
  "semver",
@@ -1136,9 +1146,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp4us-notifications"
+version = "0.1.0"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
+dependencies = [
+ "erp4us-identity",
+ "erp4us-messaging",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "uuid",
+]
+
+[[package]]
 name = "erp4us-owner-http"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ceff81c6876fbcd6949487d1a2e339917528fa99#ceff81c6876fbcd6949487d1a2e339917528fa99"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
 dependencies = [
  "serde",
  "serde_json",
@@ -1148,7 +1172,7 @@ dependencies = [
 [[package]]
 name = "erp4us-partner-catalog"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ceff81c6876fbcd6949487d1a2e339917528fa99#ceff81c6876fbcd6949487d1a2e339917528fa99"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
 dependencies = [
  "erp4us-owner-http",
  "serde",
@@ -1157,9 +1181,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp4us-procurement"
+version = "0.1.0"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
+dependencies = [
+ "erp4us-owner-http",
+ "serde",
+ "time",
+ "uuid",
+]
+
+[[package]]
 name = "erp4us-sales"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ceff81c6876fbcd6949487d1a2e339917528fa99#ceff81c6876fbcd6949487d1a2e339917528fa99"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
 dependencies = [
  "erp4us-owner-http",
  "erp4us-partner-catalog",
@@ -1171,7 +1206,7 @@ dependencies = [
 [[package]]
 name = "erp4us-service-runtime"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ceff81c6876fbcd6949487d1a2e339917528fa99#ceff81c6876fbcd6949487d1a2e339917528fa99"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
 dependencies = [
  "mongodb",
  "thiserror",
@@ -1774,8 +1809,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "erp4us-identity",
+ "erp4us-manufacturing",
  "erp4us-messaging",
+ "erp4us-notifications",
  "erp4us-owner-http",
+ "erp4us-procurement",
  "erp4us-sales",
  "erp4us-service-runtime",
  "futures-util",

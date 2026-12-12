@@ -1,17 +1,11 @@
 use super::ConfirmedLine;
-use crate::netting;
-use axum::{
-    body::Bytes,
-    http::{HeaderValue, Request, StatusCode, header, uri::Authority},
-};
+use crate::{netting, owner_http};
+use axum::http::{HeaderValue, StatusCode, uri::Authority};
 use erp4us_identity::Scope;
-use erp4us_owner_http::{Response as OwnerResponse, Scope as OwnerScope};
-use erp4us_sales::{ORDERS_PATH, Order, OrderState};
+use erp4us_owner_http::{AsyncScopedTransport, Scope as OwnerScope};
+use erp4us_sales::{AsyncClient, Error, Order, OrderState};
 use erp4us_service_runtime::config::{self, ConfigError};
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper_util::rt::TokioIo;
-use std::{io, time::Duration};
-use tokio::{net::TcpStream, task::JoinSet, time::timeout};
+use std::io;
 use uuid::Uuid;
 
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -77,63 +71,32 @@ fn eligible(
 pub(crate) async fn read_confirmed(
     peer: &Authority,
     scope: Scope,
-    mut bearer: HeaderValue,
+    bearer: HeaderValue,
     order: Uuid,
     line: Uuid,
     revision: u32,
 ) -> Result<ConfirmedLine, StatusCode> {
-    bearer.set_sensitive(true);
     let scope = OwnerScope {
         tenant_id: scope.tenant,
         organization_id: scope.organization,
     };
-    let mut request = Request::get(format!("{ORDERS_PATH}/{order}"))
-        .header(header::HOST, peer.as_str())
-        .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, bearer);
-    for (name, value) in scope.headers() {
-        request = request.header(name, value);
-    }
-    let request = request
-        .body(Empty::<Bytes>::new())
-        .map_err(|_| UNAVAILABLE)?;
-    // Keep the async transport: the SDK Sales client takes a synchronous adapter.
-    // Only the operator's peer can receive the caller's bearer; redirects fail closed.
-    let snapshot = timeout(Duration::from_secs(3), async {
-        let socket = TcpStream::connect(peer.as_str())
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        let mut connection_task = JoinSet::new();
-        connection_task.spawn(connection);
-        let response = client
-            .send_request(request)
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        match response.status() {
-            StatusCode::OK
-                if response.headers().get(header::CONTENT_TYPE)
-                    == Some(&HeaderValue::from_static("application/json")) => {}
-            status @ (StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => return Err(status),
-            _ => return Err(UNAVAILABLE),
-        }
-        let status = response.status().as_u16();
-        let body = Limited::new(response.into_body(), 32 * 1024)
-            .collect()
-            .await
-            .map_err(|_| UNAVAILABLE)?
-            .to_bytes();
-        OwnerResponse {
-            status,
-            location: None,
-            body: body.to_vec(),
-        }
-        .decode()
-        .map_err(|_| UNAVAILABLE)
-    })
-    .await
-    .map_err(|_| UNAVAILABLE)??;
+    let transport = AsyncScopedTransport::new(scope, |scope, request, max_bytes| {
+        owner_http::get(
+            peer.as_str(),
+            peer.as_str(),
+            &bearer,
+            scope,
+            request,
+            max_bytes,
+        )
+    });
+    let snapshot = AsyncClient::with_transport(transport)
+        .order(order)
+        .await
+        .map_err(|error| match error {
+            Error::Forbidden => StatusCode::FORBIDDEN,
+            Error::NotFound => StatusCode::NOT_FOUND,
+            _ => UNAVAILABLE,
+        })?;
     eligible(snapshot, order, line, revision)
 }

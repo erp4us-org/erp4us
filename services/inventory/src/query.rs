@@ -196,6 +196,11 @@ pub(super) async fn serve(
     let lifecycle = Lifecycle::default();
     let probe_lifecycle = lifecycle.clone();
     let ping = Arc::new(Ping::new(db.clone()));
+    let shortage_notifications = if automation.is_none() {
+        material_plan::shortage_notification::configured_scope()?
+    } else {
+        None
+    };
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route(
@@ -219,7 +224,9 @@ pub(super) async fn serve(
         .route(stock_threshold::PATH, get(stock_threshold::get))
         .route(
             "/v1/inventory/reservations/{order_id}/{line_id}/material-plan",
-            get(material_plan::get).post(material_plan::create),
+            get(material_plan::get)
+                .post(material_plan::create)
+                .layer(Extension(shortage_notifications)),
         );
     let router = router.route(
         "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff",

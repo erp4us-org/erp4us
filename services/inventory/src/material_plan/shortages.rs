@@ -265,30 +265,29 @@ fn shortage_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::netting::GrossPlan;
     use mongodb::bson;
     use serde_json::{json, to_value};
 
     fn plan(available: i32) -> Document {
         let branches = ["FIRST", "SECOND", "STOCKED"].map(|sku| {
             json!({
-                "sku": sku, "revision": "A", "pieces": "10",
-                "children": [{"sku": "LEAF", "revision": null, "pieces": "20", "children": []}]
+                "sku": sku, "name": sku, "revision": "A", "pieces": "10",
+                "children": [{"sku": "LEAF", "name": "Leaf", "revision": null, "pieces": "20", "children": []}]
             })
         });
-        let gross: GrossPlan = serde_json::from_value(json!({
-            "sku": "ROOT", "revision": "A", "pieces": "10", "tree": branches,
+        let gross = serde_json::from_value(json!({
+            "sku": "ROOT", "revision": "A", "pieces": "10", "tree": branches, "materials": [],
         }))
         .unwrap();
-        let tree = gross
-            .checked(
-                &Item {
-                    sku: "ROOT".into(),
-                    revision: Some("A".into()),
-                },
-                10,
-            )
-            .unwrap();
+        let tree = netting::checked(
+            gross,
+            &Item {
+                sku: "ROOT".into(),
+                revision: Some("A".into()),
+            },
+            10,
+        )
+        .unwrap();
         let available = netting::items(&tree)
             .into_iter()
             .map(|item| {

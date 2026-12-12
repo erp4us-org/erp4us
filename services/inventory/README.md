@@ -31,16 +31,41 @@ are emitted as JSON on stderr.
 
 **Procurement handoff.** An explicitly authorized command captures positive leaf shortages in one [versioned event](../../contracts/schemas/nats-inventory-material-plan-netted-v1.json) on the stored plan. The separate NATS relay marks it published only after a broker acknowledgement. Procurement alone records its proposal. There is no supplier selection, purchase approval or order issuance in this handoff.
 
-**Shortage notification follow-up.** The handoff grant covers its procurement
-subject only. Before enabling the [SDK shortage alert](https://github.com/erp4us-org/erp4us-sdk/blob/ceff81c6876fbcd6949487d1a2e339917528fa99/crates/erp4us-notifications/README.md#first-backend-integration-inventory-shortage),
-review a dedicated opt-in relay grant for
-`v1.business.<tenant>.inventory.event.notification.raised.v1`, the stream's
-retention, and the receiving principal's organization isolation. Then persist
-one alert per frozen plan with uncovered leaf rows in the plan's MongoDB
-transaction. Relay the same envelope on retry and mark it published only on
-broker acknowledgment. Prove outage recovery, replay deduplication and denial
-across scope and either missing read permission before exposing it through an
-authorized projection. The existing handoff and shortage read continue unchanged.
+**Opt-in shortage notification producer.** For a new, frozen legacy-v1 plan with
+uncovered material rows, Inventory can commit one scoped [SDK business alert](https://github.com/erp4us-org/erp4us-sdk/blob/d58b111ec1472ccab4fb699af68789bdf0b74dc9/crates/erp4us-notifications/README.md#first-backend-integration-inventory-shortage)
+in the existing plan transaction. It uses `inventory.material-shortage` (warning),
+`material-plan` with ordered IDs `[orderId, lineId, planId]`, and one
+`uncovered-materials` count (1–256 distinct leaf rows with positive shortage).
+The deduplication key is the plan ID; the timestamp is the frozen plan's
+creation time. Where the scoped Sales confirmation inbox is present, use its
+correlation and confirmation message ID; historical reservations without the
+inbox evidence start a new correlation. The alert links historical netting
+evidence; it does not report current stock or start purchasing.
+
+On the regular Inventory `serve` role, set `INVENTORY_SHORTAGE_NOTIFICATION_ACTOR_ID`
+to the configured service actor UUID and use `INVENTORY_TENANT_ID` and
+`INVENTORY_ORGANIZATION_ID` for its one authorized scope. This applies only to
+new legacy-v1 plans in that scope; existing plans are not backfilled. Run the
+separate `relay-shortage-notifications` Inventory role with the same scope,
+actor and Inventory database; give only that role its `NATS_URL` and dedicated
+`NATS_PASSWORD` for `inventory_shortage_relay`. The exact publish subject is
+`v1.business.<tenant>.inventory.event.notification.raised.v1` on
+`ERP4US_BUSINESS_EVENTS_V1` (protocol and schema `1.0.0` only). Use a separately
+reviewed grant for that subject and `_INBOX.inventory_shortage_relay.>` for
+PubAck replies; the procurement handoff grant does not cover it. Run one
+relay for the scope. It retains pending state on failure or timeout and retries
+the same envelope with bounded backoff, marking publication only after the
+broker confirms it. Broker deduplication is time-bounded; consumers must
+deduplicate by scoped occurrence and message identity. HTTP health and plan
+readback remain independent of broker connectivity.
+
+No default deployment provisions the grant, stream subject, or an authorized
+notification projection. Review retention and isolate organization access
+before enabling the publisher. A future receiving owner must persist
+deduplication and handle replay, and recheck both `inventory.material-plan.read`
+and `manufacturing.plan.read` before showing the alert or its link. Stop the
+relay and remove the opt-in from `serve` to roll back; retained plan/outbox
+records are readable and do not require a migration.
 
 **Warehouse configuration and stock.** The [warehouse API guide](warehouses-v1.md) covers scoped layout administration, stock evidence, a scope-wide stock directory, free stock placement, location transfers within and between warehouses, compensating reversals and the movement journal.
 
