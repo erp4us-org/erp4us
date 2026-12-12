@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use unicode_normalization::UnicodeNormalization;
 
+pub(crate) mod page;
+
 const MAX_TERMS: usize = 8;
 const MAX_QUERY_CHARS: usize = 120;
 pub(crate) const MAX_RESULT_LIMIT: u8 = 20;
@@ -15,6 +17,8 @@ pub(crate) struct Request {
     query: String,
     #[serde(default = "default_limit")]
     limit: u8,
+    #[serde(default)]
+    exact_sku_first: bool,
 }
 
 const fn default_limit() -> u8 {
@@ -32,11 +36,12 @@ pub(crate) struct Query {
     terms: Vec<String>,
     normalized_name: String,
     normalized_sku: Option<String>,
-    pub(crate) limit: usize,
+    exact_sku_first: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Rank {
+    ExactSku,
     BinaryExact,
     NormalizedExact,
     Token,
@@ -45,14 +50,23 @@ pub(crate) enum Rank {
 }
 
 impl Query {
-    pub(crate) fn new(request: Request) -> Option<Self> {
-        if request.query.chars().count() > MAX_QUERY_CHARS
-            || request.query.chars().any(char::is_control)
-            || !(1..=MAX_RESULT_LIMIT).contains(&request.limit)
-        {
+    pub(crate) fn from_request(request: Request) -> Option<(Self, usize)> {
+        if !(1..=MAX_RESULT_LIMIT).contains(&request.limit) {
             return None;
         }
-        let text = request.query.trim().to_owned();
+        let query = Self::parse(&request.query, request.exact_sku_first)?;
+        Some((query, usize::from(request.limit)))
+    }
+
+    fn pageable(text: &str) -> Option<Self> {
+        Self::parse(text, true)
+    }
+
+    fn parse(text: &str, exact_sku_first: bool) -> Option<Self> {
+        if text.chars().count() > MAX_QUERY_CHARS || text.chars().any(char::is_control) {
+            return None;
+        }
+        let text = text.trim().to_owned();
         let terms = tokenize(&text);
         if !(1..=MAX_TERMS).contains(&terms.len()) {
             return None;
@@ -61,9 +75,9 @@ impl Query {
         Some(Self {
             normalized_name: terms.join(" "),
             normalized_sku: validate_sku(&sku).is_ok().then(|| sku.to_ascii_lowercase()),
+            exact_sku_first,
             text,
             terms,
-            limit: usize::from(request.limit),
         })
     }
 
@@ -92,16 +106,23 @@ impl Query {
     }
 
     pub(crate) fn rank(&self, article: &ArticleSummary) -> Option<Rank> {
-        let sku = &article.sku;
-        let name = &article.name;
-        if self.text == *sku || self.text == *name {
+        self.rank_fields(&article.sku, &article.name)
+    }
+
+    pub(crate) fn rank_fields(&self, sku: &str, name: &str) -> Option<Rank> {
+        let sku_exact = self
+            .normalized_sku
+            .as_deref()
+            .is_some_and(|query| sku.eq_ignore_ascii_case(query));
+        if self.exact_sku_first && sku_exact {
+            return Some(Rank::ExactSku);
+        }
+        if self.text == name || self.text == sku {
             return Some(Rank::BinaryExact);
         }
         let name_terms = tokenize(name);
         let article_sku = sku.to_ascii_lowercase();
-        if self.normalized_name == name_terms.join(" ")
-            || self.normalized_sku.as_ref() == Some(&article_sku)
-        {
+        if self.normalized_name == name_terms.join(" ") || sku_exact {
             return Some(Rank::NormalizedExact);
         }
         let name_rank = self
@@ -119,6 +140,62 @@ impl Query {
             .as_deref()
             .and_then(|query| term_rank(query, &article_sku));
         name_rank.into_iter().chain(sku_rank).min()
+    }
+
+    pub(crate) fn exact_sku(&self) -> Option<String> {
+        if self.exact_sku_first {
+            self.normalized_sku.as_deref().map(str::to_ascii_uppercase)
+        } else {
+            None
+        }
+    }
+
+    fn page_keys(&self, rank: Option<Rank>) -> Vec<String> {
+        let strict_prefix = self.single_sku_term() && rank == Some(Rank::Prefix);
+        let fuzzy_only = self.terms.len() == 1 && rank == Some(Rank::Fuzzy);
+        let mut keys = BTreeSet::new();
+        if matches!(rank, None | Some(Rank::BinaryExact)) {
+            keys.insert(key('b', &self.text));
+        }
+        if matches!(rank, None | Some(Rank::NormalizedExact)) {
+            keys.insert(key('e', &self.normalized_name));
+            if let Some(sku) = &self.normalized_sku {
+                keys.insert(key('e', sku));
+            }
+        }
+        if matches!(rank, None | Some(Rank::Token | Rank::Prefix | Rank::Fuzzy)) {
+            // Every name match must satisfy this term. The whole-SKU lane is
+            // independent, including when its punctuation produced multiple terms.
+            let anchor = self.terms.iter().max_by_key(|term| term.len());
+            for term in anchor.into_iter().chain(self.normalized_sku.iter()) {
+                if !strict_prefix && !fuzzy_only {
+                    keys.insert(key('t', term));
+                }
+                if rank != Some(Rank::Token) && !fuzzy_only {
+                    keys.insert(key('p', term));
+                }
+                if matches!(rank, None | Some(Rank::Fuzzy)) {
+                    keys.extend(deletion_keys(term));
+                }
+            }
+        }
+        keys.into_iter().collect()
+    }
+
+    fn single_sku_term(&self) -> bool {
+        matches!((self.terms.as_slice(), &self.normalized_sku), ([term], Some(sku)) if term == sku)
+    }
+
+    fn fuzzy_exclusions(&self) -> Vec<String> {
+        // When name and SKU use the same single term, either field's token
+        // or prefix key proves a better rank. The keys do not identify a field.
+        if self.single_sku_term() {
+            return vec![
+                key('t', &self.normalized_name),
+                key('p', &self.normalized_name),
+            ];
+        }
+        Vec::new()
     }
 }
 
@@ -225,12 +302,57 @@ mod tests {
     fn query_keys_cover_german_case_normalization_and_sku_prefixes() {
         let keys = index_keys("NM-4812", "Großes Gehäuse");
         for query in ["GROSSES GEHÄUSE", "nm-48", "GEHA\u{0308}U"] {
-            let query = Query::new(Request {
+            let (query, _) = Query::from_request(Request {
                 query: query.to_owned(),
                 limit: 10,
+                exact_sku_first: false,
             })
             .unwrap();
             assert!(query.lanes().flatten().any(|key| keys.contains(&key)));
+        }
+    }
+
+    #[test]
+    fn pageable_candidate_lanes_cover_the_verified_ranks() {
+        for (text, sku, name, expected) in [
+            ("motor", "MOTOR", "Pump", Rank::ExactSku),
+            ("Motor", "A", "Motor", Rank::BinaryExact),
+            (
+                "grosses gehäuse",
+                "A",
+                "Großes Gehäuse",
+                Rank::NormalizedExact,
+            ),
+            ("M8 bolt", "A", "Bolt Steel M8", Rank::Token),
+            ("m8 bol", "A", "Bolt M8", Rank::Prefix),
+            ("mot", "A", "A motor", Rank::Prefix),
+            ("nm-48", "NM-4812", "Pump", Rank::Prefix),
+            ("m8 blot", "A", "Bolt M8", Rank::Fuzzy),
+            ("motro", "A", "Motor", Rank::Fuzzy),
+            ("nm-4813", "NM-4812", "Pump", Rank::Fuzzy),
+            ("motor!", "MOTOR", "Motro", Rank::Fuzzy),
+            ("bolt motor", "MOTOR", "Bolt Motro", Rank::Fuzzy),
+        ] {
+            let query = Query::pageable(text).unwrap();
+            let keys = index_keys(sku, name);
+            assert_eq!(query.rank_fields(sku, name), Some(expected), "{text}");
+            assert!(query.page_keys(None).iter().any(|key| keys.contains(key)));
+            if expected != Rank::ExactSku {
+                assert!(
+                    query
+                        .page_keys(Some(expected))
+                        .iter()
+                        .any(|key| keys.contains(key))
+                );
+            }
+            if expected == Rank::Fuzzy {
+                assert!(
+                    query
+                        .fuzzy_exclusions()
+                        .iter()
+                        .all(|key| !keys.contains(key))
+                );
+            }
         }
     }
 }

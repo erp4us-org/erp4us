@@ -12,8 +12,8 @@ mod supplier_catalog;
 mod supplier_price_preview;
 mod units;
 
-use std::{env, io, net::SocketAddr};
-use tokio::{net::TcpListener, signal};
+use std::{env, io, net::SocketAddr, time::Duration};
+use tokio::{net::TcpListener, signal, time::timeout};
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -57,9 +57,17 @@ async fn main() -> io::Result<()> {
         .map_err(|_| io::Error::other("ERP4US_BIND must be a socket address"))?;
     let listener = TcpListener::bind(address).await?;
     tracing::info!(address = %listener.local_addr()?, "Master Data listening");
-    axum::serve(listener, http::router(store, auth, session))
+    let client = store.database().client().clone();
+    let result = axum::serve(listener, http::router(store, auth, session))
         .with_graceful_shutdown(shutdown())
-        .await
+        .await;
+    // A completed page may drop a live Mongo cursor after its lookahead.
+    // Let the driver close cursors and sessions before Tokio stops its workers.
+    let shutdown = timeout(Duration::from_secs(5), client.shutdown()).await;
+    if shutdown.is_err() {
+        tracing::warn!("MongoDB shutdown timed out");
+    }
+    result
 }
 
 async fn open_store(uri: &str) -> io::Result<store::Store> {

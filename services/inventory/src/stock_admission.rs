@@ -26,12 +26,13 @@ pub(crate) fn guards(db: &Database) -> Collection<Document> {
 }
 
 pub(crate) async fn legacy(
-    guards: &Collection<Document>,
+    db: &Database,
     balance_id: &Document,
     session: &mut ClientSession,
 ) -> Result<()> {
     let key = canonical_id(balance_id).ok_or_else(|| Error::custom(Denied::InvalidIdentity))?;
-    touch(guards, &key, LEGACY, session).await.map(|_| ())
+    crate::warehouse::lock_for_stock(db, &key, session).await?;
+    touch(&guards(db), &key, LEGACY, session).await.map(|_| ())
 }
 
 async fn touch(
@@ -53,22 +54,24 @@ async fn touch(
         .return_document(ReturnDocument::Before)
         .session(session)
         .await
-        .map_err(|error| {
-            let duplicate = match &*error.kind {
-                ErrorKind::Command(error) => error.code == 11000,
-                ErrorKind::Write(WriteFailure::WriteError(error)) => error.code == 11000,
-                _ => false,
-            };
-            if duplicate && !error.contains_label("TransientTransactionError") {
-                Error::custom(Denied::ConcurrentFirstWrite)
-            } else {
-                error
-            }
-        })?;
+        .map_err(retry_first_write)?;
     match guard {
         None => Ok(true),
         Some(row) if row.get_str("representation") == Ok(representation) => Ok(false),
         Some(_) => Err(Error::custom(Denied::IncompatibleRepresentation)),
+    }
+}
+
+pub(crate) fn retry_first_write(error: Error) -> Error {
+    let duplicate = match &*error.kind {
+        ErrorKind::Command(error) => error.code == 11000,
+        ErrorKind::Write(WriteFailure::WriteError(error)) => error.code == 11000,
+        _ => false,
+    };
+    if duplicate && !error.contains_label("TransientTransactionError") {
+        Error::custom(Denied::ConcurrentFirstWrite)
+    } else {
+        error
     }
 }
 
@@ -83,7 +86,7 @@ pub(crate) async fn transaction<T, C>(
 ) -> Result<T> {
     let mut session = db.client().start_session().await?;
     // The driver handles transient transactions and uncertain commits.
-    // Retry an unlabelled duplicate only from the guard's first upsert,
+    // Retry an unlabelled duplicate only from a named first-write claim,
     // after and_run has aborted the attempt. No commit was attempted.
     for _ in 0..2 {
         match session

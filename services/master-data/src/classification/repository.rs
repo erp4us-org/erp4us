@@ -1,6 +1,6 @@
 use super::{
     localization::{Locale, Localizations},
-    model::{Assignment, Attribute, CatalogFilter},
+    model::{Assignment, Attribute, CatalogFilter, Interval, Predicate},
 };
 use crate::{
     domain::Scope,
@@ -8,7 +8,7 @@ use crate::{
 };
 use mongodb::{
     Collection, Database, IndexModel,
-    bson::{DateTime, Document, doc, to_document},
+    bson::{DateTime, Decimal128, Document, doc, to_document},
     error::Result,
     options::{Acknowledgment, CollectionOptions, Hint, IndexOptions, ReadConcern, WriteConcern},
 };
@@ -323,7 +323,7 @@ pub(super) async fn list<T: DeserializeOwned + Send + Sync>(
         }
         None => LIST_ID_INDEX,
     };
-    page(target, selector, index, after, limit).await
+    page(target, selector, index, after, limit.into()).await
 }
 
 pub(super) async fn resolve<T: DeserializeOwned + Send + Sync>(
@@ -364,26 +364,26 @@ pub(super) async fn list_assigned(
     class: (Uuid, i32),
     filters: &CatalogFilter,
     after: Option<Uuid>,
-    limit: u8,
+    limit: u16,
 ) -> Result<(Vec<Record<Assignment>>, Option<Uuid>)> {
     let target = collection(store.database(), CURRENT_ASSIGNMENTS);
-    let mut selector = Store::scope_selector(scope);
-    selector.extend(doc! { "body.class_id": class.0.to_string(), "body.class_revision": class.1 });
-    let exact = match filters {
+    let mut selector = assignment_selector(scope, class);
+    let criteria = match filters {
         CatalogFilter::Contains { attribute, choice } => {
             selector.insert("multi_select_terms", membership_key(*attribute, choice));
             return page(&target, selector, MEMBERSHIP_INDEX, after, limit).await;
         }
-        CatalogFilter::Exact(criteria) => criteria,
+        CatalogFilter::Criteria(criteria) => criteria,
     };
-    let mut predicates = Vec::with_capacity(exact.len());
-    for (attribute_id, nominal) in exact {
-        // Use the stored BSON representation and match every field in one slot.
-        let mut slot = doc! { "attribute_id": attribute_id.to_string() };
-        for (field, value) in to_document(nominal)? {
-            slot.insert(format!("nominal.{field}"), value);
-        }
-        predicates.push(doc! { "body.values": { "$elemMatch": slot } });
+    let mut predicates = catalog_predicates(criteria)?;
+    if criteria
+        .iter()
+        .any(|(_, predicate)| matches!(predicate, Predicate::Interval(_)))
+    {
+        // Walk only the scoped class revision in cursor order. Interval scans
+        // can stop after limit + 1 matches without a blocking sort.
+        selector.insert("$and", predicates);
+        return page(&target, selector, CLASS_ARTICLES_INDEX, after, limit).await;
     }
     let index = match predicates.as_slice() {
         [] => CLASS_ARTICLES_INDEX,
@@ -426,12 +426,133 @@ pub(super) async fn list_assigned(
     page(&target, selector, index, after, limit).await
 }
 
+#[derive(Deserialize)]
+pub(crate) struct AssignedRevision {
+    revision: i32,
+    schema_version: i32,
+}
+
+impl AssignedRevision {
+    pub(super) fn supported_revision(self) -> Result<i32> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(mongodb::error::Error::custom(
+                "Unsupported classification schema",
+            ));
+        }
+        Ok(self.revision)
+    }
+}
+
+pub(super) fn assignment_lookup(
+    scope: Scope,
+    class: (Uuid, i32),
+    filters: &CatalogFilter,
+) -> Result<Document> {
+    let mut selector = assignment_selector(scope, class);
+    match filters {
+        CatalogFilter::Criteria(criteria) if !criteria.is_empty() => {
+            selector.insert("$and", catalog_predicates(criteria)?);
+        }
+        CatalogFilter::Contains { attribute, choice } => {
+            selector.insert("multi_select_terms", membership_key(*attribute, choice));
+        }
+        _ => {}
+    }
+    // At most one head from the unique (scope, id) index. Apply all
+    // facets to that same head before returning it to the search cursor.
+    Ok(doc! { "$lookup": {
+        "from": CURRENT_ASSIGNMENTS,
+        "localField": "_id",
+        "foreignField": "id",
+        "pipeline": [
+            doc! { "$match": selector },
+            doc! { "$project": { "_id": 0, "revision": 1, "schema_version": 1 } },
+        ],
+        "as": "assignment",
+    }})
+}
+
+fn assignment_selector(scope: Scope, class: (Uuid, i32)) -> Document {
+    let mut selector = Store::scope_selector(scope);
+    selector.extend(doc! { "body.class_id": class.0.to_string(), "body.class_revision": class.1 });
+    selector
+}
+
+fn catalog_predicates(criteria: &[(Uuid, Predicate)]) -> Result<Vec<Document>> {
+    criteria
+        .iter()
+        .map(|(attribute, predicate)| catalog_predicate(*attribute, predicate))
+        .collect()
+}
+
+fn catalog_predicate(attribute: Uuid, predicate: &Predicate) -> Result<Document> {
+    let mut slot = doc! { "attribute_id": attribute.to_string() };
+    match predicate {
+        Predicate::Exact(nominal) => {
+            // Use the stored BSON representation and match every field in one slot.
+            for (field, value) in to_document(nominal)? {
+                slot.insert(format!("nominal.{field}"), value);
+            }
+        }
+        Predicate::Interval(Interval::Integer { min, max }) => {
+            slot.extend(doc! {
+                "nominal.type": "integer",
+                "nominal.value": { "$gte": min, "$lte": max },
+            });
+        }
+        Predicate::Interval(Interval::Decimal { min, max, unit }) => {
+            return decimal_interval_predicate(attribute, min, max, unit);
+        }
+    }
+    Ok(doc! { "body.values": { "$elemMatch": slot } })
+}
+
+fn decimal_interval_predicate(
+    attribute: Uuid,
+    min: &str,
+    max: &str,
+    unit: &str,
+) -> Result<Document> {
+    // At most 18 whole and 6 fractional digits fit exactly in Decimal128.
+    // Convert only the matching slot; the stored strings and equality index stay intact.
+    let bound = |value: &str| {
+        value
+            .parse::<Decimal128>()
+            .map_err(|_| mongodb::error::Error::custom("Invalid catalog interval bound"))
+    };
+    Ok(doc! { "$expr": { "$anyElementTrue": [{ "$map": {
+        "input": "$body.values",
+        "as": "slot",
+        "in": { "$cond": [
+            { "$and": [
+                { "$eq": ["$$slot.attribute_id", attribute.to_string()] },
+                { "$eq": ["$$slot.nominal.type", "decimal"] },
+                { "$eq": ["$$slot.nominal.unit", { "$literal": unit }] },
+            ] },
+            { "$let": {
+                "vars": { "value": { "$convert": {
+                    "input": "$$slot.nominal.value",
+                    "to": "decimal",
+                    "onError": null,
+                    "onNull": null,
+                } } },
+                "in": { "$and": [
+                    { "$ne": ["$$value", null] },
+                    { "$gte": ["$$value", bound(min)?] },
+                    { "$lte": ["$$value", bound(max)?] },
+                ] },
+            } },
+            false,
+        ] },
+    } }] } })
+}
+
 async fn page<T: DeserializeOwned + Send + Sync>(
     target: &Collection<Record<T>>,
     mut selector: Document,
     index: &str,
     after: Option<Uuid>,
-    limit: u8,
+    limit: u16,
 ) -> Result<(Vec<Record<T>>, Option<Uuid>)> {
     if let Some(after) = after {
         selector.insert("id", doc! { "$gt": after.to_string() });

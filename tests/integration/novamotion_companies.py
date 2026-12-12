@@ -19,20 +19,23 @@ def get(path, bearer, scope, expected=200):
 def pages(path, bearer, scope, key, *, limit=7, **filters):
     """Bound the walk and verify ordered, advancing cursors."""
     after = None
+    by_name = filters.get("sort") == "name"
     for _ in range(250):
         query = {"limit": limit, **filters}
         if after is not None:
-            query["after"] = after
+            query["after"] = after[-1]
+            if by_name:
+                query["after_name"] = after[0]
         page = get(f"{path}?{urlencode(query)}", bearer, scope)
         items = page["items"]
-        keys = [item[key] for item in items]
+        keys = [(item["name"], item[key]) if by_name else (item[key],) for item in items]
         assert keys == sorted(set(keys)) and len(items) <= limit
-        assert after is None or all(key > after for key in keys)
+        assert after is None or all(position > after for position in keys)
         yield from items
-        after = page["next_after"]
-        if after is None:
+        if page["next_after"] is None:
             return
-        assert len(items) == limit and after == keys[-1]
+        after = keys[-1]
+        assert len(items) == limit and page["next_after"] == after[-1]
     raise AssertionError(f"Too many pages for {path}")
 
 
@@ -123,6 +126,9 @@ def snapshot(profile, company, bearer, scope, count, customers, suppliers):
     limit = 7 if count <= 20 else 50
     articles = list(pages("/v1/articles", bearer, scope, "sku", limit=limit))
     assert len(articles) == count
+    assert list(pages("/v1/articles", bearer, scope, "sku", sort="name", limit=limit)) == sorted(
+        articles, key=lambda row: (row["name"], row["sku"]),
+    )
     assert [row["sku"] for row in articles] == [
         f"{prefix}-{ordinal:05}" for ordinal in range(1, count + 1)
     ]
@@ -130,6 +136,12 @@ def snapshot(profile, company, bearer, scope, count, customers, suppliers):
     for index, row in enumerate(articles):
         assert row["name"] == f"{families[index % len(families)]} — Series {index // len(families) + 1:03}"
         assert row["revision"] == 1
+    last_series = (count - 1) // len(families) + 1
+    expected_matches = articles[(last_series - 1) * len(families):]
+    status, _, search = request("/v1/articles:search", json.dumps({
+        "query": f"sErIeS {last_series:03}", "limit": 10,
+    }).encode(), bearer=bearer, scope=scope)
+    assert status == 200 and search["matches"] == expected_matches, (company["prefix"], status, search)
     first = articles[0]
     article_path = f"/v1/articles/{first['id']}"
     detail = get(article_path, bearer, scope)

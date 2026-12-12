@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Update partner details command v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["expected_revision", "name"],
+  "properties": {
+    "expected_revision": { "$ref": "set-partner-addresses-v1.json#/properties/expected_revision" },
+    "name": { "$ref": "register-partner-v1.json#/properties/name" },
+    "profile_details": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["contact", "payment_days", "currency", "language"],
+          "properties": {
+            "contact": { "$ref": "register-partner-v1.json#/properties/name" },
+            "payment_days": { "$ref": "partner-profile-v1.json#/properties/payment_days" },
+            "currency": { "$ref": "partner-profile-v1.json#/properties/currency" },
+            "language": { "$ref": "partner-profile-v1.json#/properties/language" }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -16,7 +16,9 @@ pub(crate) async fn lock(
     session: &mut ClientSession,
 ) -> Result<bool> {
     let representation = format!("exact-v2:{unit}");
-    touch(&guards(db), &stock.key(), &representation, session).await
+    let key = stock.key();
+    crate::warehouse::lock_for_stock(db, &key, session).await?;
+    touch(&guards(db), &key, &representation, session).await
 }
 
 /// Run under the admission write, before the first exact balance is written.

@@ -199,8 +199,14 @@ def check_article_classification(api):
     integer = {"attribute_id": str(uuid4()), "type": "integer", "value": 0}
     decimal = {"attribute_id": mass, "type": "decimal", "value": "999999999999999999.999999", "unit": "G"}
     boolean = {"attribute_id": str(uuid4()), "type": "boolean", "value": False}
+    integer_interval = {"attribute_id": integer["attribute_id"], "type": "integer_interval",
+                        "min": -(2**31), "max": 2**31 - 1}
+    decimal_interval = {"attribute_id": mass, "type": "decimal_interval",
+                        "min": "9.999999", "max": "999999999999999999.999999", "unit": "G"}
     for valid in ([text, enum], [integer], [decimal], [text, enum, integer, decimal],
-                  [boolean], [{**boolean, "value": True}], [boolean, enum, decimal]):
+                  [boolean], [{**boolean, "value": True}], [boolean, enum, decimal],
+                  [integer_interval], [decimal_interval],
+                  [text, enum, integer_interval, decimal_interval]):
         filters.validate(valid)
     for invalid in (
         [], [text], [enum], [text, enum, integer, decimal, text],
@@ -212,6 +218,12 @@ def check_article_classification(api):
         *([{**boolean, "value": value}] for value in (None, "unknown", "false", "true", 0, 1)),
         [{**boolean, "unit": "G"}], [{"attribute_id": boolean["attribute_id"], "type": "boolean"}],
         [text, {"attribute_id": mass, "type": "multi_select", "values": ["oiled"]}],
+        [{**integer_interval, "min": "-2"}], [{**integer_interval, "max": 2**31}],
+        [{**integer_interval, "unit": "G"}], [{**integer_interval, "value": 0}],
+        [{**decimal_interval, "min": 9.5}], [{**decimal_interval, "max": "10.0"}],
+        [{**decimal_interval, "unit": None}], [{**decimal_interval, "max": None}],
+        [{key: value for key, value in decimal_interval.items() if key != "unit"}],
+        [{key: value for key, value in decimal_interval.items() if key != "max"}],
     ):
         assert not filters.is_valid(invalid), invalid
     page = api_validator(api, "ClassifiedArticlePage", path=OPENAPI)
@@ -352,6 +364,54 @@ def check_stock_threshold_api(inventory):
         assert not schema.is_valid({**answer, "rows": [row]})
     for invalid in ("0", "010", "10.0", "10\n", "1000001"):
         assert not schema.is_valid({**answer, "threshold": invalid})
+
+
+def check_warehouse_stock_api(inventory):
+    schema = api_validator(inventory, "WarehouseStock")
+    answer = load(ROOT / "examples/inventory/warehouse-stock-v1.json")
+    schema.validate(answer)
+    schema.validate({**answer, "buckets": [], "total": None})
+    for physical in (10, "-1", "0.5"):
+        assert not schema.is_valid({**answer, "total": {**answer["total"], "physical": physical}})
+
+    placement = api_validator(inventory, "PlaceWarehouseStock")
+    command = {"movement_id": answer["warehouse_id"], "location_id": answer["buckets"][1]["location_id"],
+               "expected_revision": 1, "sku": answer["sku"], "revision": answer["revision"],
+               "direction": "put_away", "quantity": "6"}
+    placement.validate(command)
+    for invalid in ({"quantity": "0"}, {"expected_revision": 0}, {"direction": "receive"},
+                    {"organization_id": answer["warehouse_id"]}):
+        assert not placement.is_valid({**command, **invalid})
+
+    transfer = api_validator(inventory, "TransferWarehouseStock")
+    destination = str(uuid4())
+    move = {name: value for name, value in command.items() if name not in ("direction", "location_id")}
+    move.update(source_location_id=command["location_id"], destination_location_id=destination,
+                business_reference="MOVE-14")
+    transfer.validate(move)
+    for invalid in ({"quantity": "-1"}, {"business_reference": " MOVE-14"},
+                    {"business_reference": "MOVE-14\n"}, {"destination_warehouse_id": str(uuid4())}):
+        assert not transfer.is_valid({**move, **invalid})
+    reversal = api_validator(inventory, "ReverseWarehouseStockTransfer")
+    correction = {"movement_id": str(uuid4()), "expected_revision": 2, "reason": "Wrong bin"}
+    reversal.validate(correction)
+    assert not reversal.is_valid({**correction, "quantity": "1"})
+
+    journal = api_validator(inventory, "WarehouseStockMovementPage")
+    row = {
+        "kind": "location-transfer-reversal", "recorded_at": "2026-12-01T10:00:00Z",
+        "actor": str(uuid4()), "item": {"sku": move["sku"], "revision": move["revision"]},
+        "unit": "EA", "quantity": move["quantity"], "warehouse_delta": "0",
+        "source": {"location_id": destination}, "destination": {"location_id": move["source_location_id"]},
+        "references": {"movement_id": correction["movement_id"], "reverses": move["movement_id"],
+                       "business_reference": move["business_reference"], "reason": correction["reason"]},
+    }
+    journal.validate({"rows": [row], "next_after": None})
+    journal.validate({"rows": [], "next_after": None})
+    for invalid in ({"quantity": -6}, {"warehouse_delta": "6"}, {"source": None},
+                    {"references": {"movement_id": correction["movement_id"]}}):
+        assert not journal.is_valid({"rows": [{**row, **invalid}], "next_after": None})
+    assert not journal.is_valid({"rows": [row], "next_after": "not-an-owner-cursor"})
 
 
 def check_current_leaf_allocation_api(inventory):
@@ -920,6 +980,7 @@ inventory_api = yaml.safe_load((ROOT / "openapi/inventory-v1.yaml").read_text())
 check_execution_readiness_api(inventory_api)
 check_current_leaf_allocation_api(inventory_api)
 check_stock_threshold_api(inventory_api)
+check_warehouse_stock_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)
@@ -1535,13 +1596,25 @@ billing = {"street": "Market Street 1", "postal_code": "01067", "city": "Dresden
 addresses = {"billing": billing, "delivery": {**billing, "street": "Industrial Road 2"}}
 set_addresses = validator("set-partner-addresses-v1.json")
 assign_role = validator("assign-partner-role-v1.json")
+update_details = validator("update-partner-details-v1.json")
 set_addresses.validate({"expected_revision": 1, "addresses": addresses})
 assign_role.validate({"expected_revision": 1, "role": "supplier"})
+partner_edit = {"expected_revision": 1, "name": "Example Trading & Service"}
+profile_details = {"contact": "Dispatch", "payment_days": 30, "currency": "EUR", "language": "de"}
+update_details.validate(partner_edit)
+update_details.validate({**partner_edit, "profile_details": None})
+update_details.validate({**partner_edit, "profile_details": profile_details})
+for invalid in ({"code": "NEW"}, {"roles": ["supplier"]}, {"tenant_id": str(uuid4())}, {"name": "\u2000"},
+                {"profile_details": {**profile_details, "address": billing}},
+                {"profile_details": {**profile_details, "payment_days": 366}},
+                {"profile_details": {"contact": "Dispatch"}}):
+    assert not update_details.is_valid({**partner_edit, **invalid})
 assert not set_addresses.is_valid({"expected_revision": 1, "addresses": {"billing": billing}})
 assert not assign_role.is_valid({"expected_revision": 1, "role": "carrier"})
 for revision in (0, 4294967295, "1"):
     assert not set_addresses.is_valid({"expected_revision": revision, "addresses": addresses})
     assert not assign_role.is_valid({"expected_revision": revision, "role": "supplier"})
+    assert not update_details.is_valid({**partner_edit, "expected_revision": revision})
 assert not set_addresses.is_valid({"expected_revision": 1, "addresses": addresses, "tenant_id": str(uuid4())})
 partner_view = {key: str(uuid4()) for key in ("id", "tenant_id", "organization_id", "created_by")}
 partner_view.update(schema_version=1, revision=1, code="P-1", name="Example Trading", roles=["customer"])

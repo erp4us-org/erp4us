@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 from identity_fixture import ACTOR, ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, PARTNER_STEWARD, TENANT, token
+from partner_catalog import verify_catalog
 from smoke import DEFAULT_BEARER, request, wait_until_ready
 
 
@@ -110,6 +111,7 @@ def main():
     supplier_page = request(f"/v1/partners?role=supplier&after={code[:-1]}")[2]
     assert changed in supplier_page["items"]
     print("Master Data business partner and scope checks passed")
+    verify_catalog()
 
 
 if __name__ == "__main__":

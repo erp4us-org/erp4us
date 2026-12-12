@@ -1,6 +1,6 @@
 use crate::{line_key, material_plan, preview, stock_threshold};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -226,10 +226,12 @@ pub(super) async fn serve(
     let router = if automation.is_some() {
         router
     } else {
-        router.route(
-            material_plan::shortages::PATH,
-            get(material_plan::shortages::get),
-        )
+        crate::warehouse::routes(router)
+            .layer(Extension(crate::warehouse::order_admission::sales_peer()?))
+            .route(
+                material_plan::shortages::PATH,
+                get(material_plan::shortages::get),
+            )
     };
     let router = router
         .layer(DefaultBodyLimit::max(1024))

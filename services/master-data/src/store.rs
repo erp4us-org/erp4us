@@ -11,9 +11,10 @@ use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
 const ARTICLE_NAME_INDEX: &str = "article_scope_name_sku_v1";
-const ARTICLE_SKU_INDEX: &str = "article_scope_sku_v1";
-const SEARCH_KEYS: &str = "search_keys_v1";
-const SEARCH_INDEX: &str = "article_search_keys_scope_sku_v1";
+pub(crate) const ARTICLE_SKU_INDEX: &str = "article_scope_sku_v1";
+pub(crate) const SEARCH_KEYS: &str = "search_keys_v1";
+pub(crate) const SEARCH_INDEX: &str = "article_search_keys_scope_sku_v1";
+pub(crate) const SEARCH_NAME_INDEX: &str = "article_search_keys_scope_name_sku_v1";
 const SEARCH_LANE_LIMIT: usize = 64;
 const ARTICLE_NAME_MATCH_LIMIT: usize = 5;
 const ARTICLE_LOOKUP_MAX_TIME: Duration = Duration::from_secs(2);
@@ -30,9 +31,18 @@ pub(crate) enum InsertError {
     Database(Error),
 }
 
+pub(crate) enum ArticleOrder<'a> {
+    Sku(Option<&'a str>),
+    Name(Option<(&'a str, &'a str)>),
+}
+
 impl Store {
     pub(crate) fn database(&self) -> &Database {
         &self.database
+    }
+
+    pub(crate) fn articles(&self) -> &Collection<Article> {
+        &self.articles
     }
 
     pub(crate) async fn open(uri: &str) -> mongodb::error::Result<Self> {
@@ -86,19 +96,26 @@ impl Store {
                     .build(),
             )
             .await?;
-        articles
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { SEARCH_KEYS: 1, "tenant_id": 1, "organization_id": 1, "sku": 1 })
-                    .options(
-                        IndexOptions::builder()
-                            .name(SEARCH_INDEX.to_owned())
-                            .collation(Self::binary_collation())
-                            .build(),
-                    )
-                    .build(),
-            )
-            .await?;
+        for (index, sort) in [
+            (SEARCH_INDEX, doc! { "sku": 1 }),
+            (SEARCH_NAME_INDEX, doc! { "name": 1, "sku": 1 }),
+        ] {
+            let mut keys = doc! { SEARCH_KEYS: 1, "tenant_id": 1, "organization_id": 1 };
+            keys.extend(sort);
+            articles
+                .create_index(
+                    IndexModel::builder()
+                        .keys(keys)
+                        .options(
+                            IndexOptions::builder()
+                                .name(index.to_owned())
+                                .collation(Self::binary_collation())
+                                .build(),
+                        )
+                        .build(),
+                )
+                .await?;
+        }
         let store = Self {
             database,
             articles,
@@ -313,36 +330,59 @@ impl Store {
         scope: Scope,
         prefix: Option<&str>,
         name: Option<&str>,
-        after: Option<&str>,
+        order: ArticleOrder<'_>,
         limit: u8,
     ) -> mongodb::error::Result<ArticlePage> {
         let mut selector = Self::scope_selector(scope);
-        let index = match name {
-            Some(name) => {
-                selector.insert("name", name);
-                ARTICLE_NAME_INDEX
-            }
-            None => ARTICLE_SKU_INDEX,
-        };
-        let mut sku = Document::new();
+        if let Some(name) = name {
+            selector.insert("name", name);
+        }
+        let mut sku_range = Document::new();
         if let Some(prefix) = prefix {
             // Every allowed SKU byte sorts before DEL in the simple collation.
-            sku.insert("$lt", format!("{prefix}\x7f"));
+            sku_range.insert("$gte", prefix);
+            sku_range.insert("$lt", format!("{prefix}\x7f"));
         }
-        match (after, prefix) {
-            (Some(after), _) => sku.insert("$gt", after),
-            (None, Some(prefix)) => sku.insert("$gte", prefix),
-            (None, None) => None,
+        let sort = match order {
+            ArticleOrder::Sku(after) => {
+                if let Some(after) = after {
+                    sku_range.remove("$gte");
+                    sku_range.insert("$gt", after);
+                }
+                doc! { "sku": 1 }
+            }
+            ArticleOrder::Name(after) => {
+                if let Some((after_name, after_sku)) = after {
+                    if name.is_some() {
+                        sku_range.remove("$gte");
+                        sku_range.insert("$gt", after_sku);
+                    } else {
+                        selector.insert(
+                            "$or",
+                            vec![
+                                doc! { "name": after_name, "sku": { "$gt": after_sku } },
+                                doc! { "name": { "$gt": after_name } },
+                            ],
+                        );
+                    }
+                }
+                doc! { "name": 1, "sku": 1 }
+            }
         };
-        if !sku.is_empty() {
-            selector.insert("sku", sku);
+        if !sku_range.is_empty() {
+            selector.insert("sku", sku_range);
         }
+        let index = if matches!(order, ArticleOrder::Name(_)) || name.is_some() {
+            ARTICLE_NAME_INDEX
+        } else {
+            ARTICLE_SKU_INDEX
+        };
         let mut cursor = self
             .articles
             .clone_with_type::<ArticleSummary>()
             .find(selector)
             .projection(Self::article_summary_projection())
-            .sort(doc! { "sku": 1 })
+            .sort(sort)
             .collation(Self::binary_collation())
             .hint(Hint::Name(index.to_owned()))
             .max_time(ARTICLE_LOOKUP_MAX_TIME)
@@ -365,8 +405,15 @@ impl Store {
         &self,
         scope: Scope,
         query: Query,
+        limit: usize,
     ) -> mongodb::error::Result<Results> {
         let mut candidates = BTreeMap::new();
+        if let Some(sku) = query.exact_sku()
+            && let Some(article) = self.find_by_sku(scope, &sku).await?
+        {
+            // Whole-name collisions can fill every bounded search lane.
+            candidates.insert(sku, ArticleSummary::from(article));
+        }
         let mut truncated = false;
         for lane in query.lanes() {
             let mut filter = Self::scope_selector(scope);
@@ -403,11 +450,11 @@ impl Store {
                 .cmp(right_rank)
                 .then_with(|| left.sku.cmp(&right.sku))
         });
-        truncated |= ranked.len() > query.limit;
+        truncated |= ranked.len() > limit;
         Ok(Results {
             matches: ranked
                 .into_iter()
-                .take(query.limit)
+                .take(limit)
                 .map(|(_, article)| article)
                 .collect(),
             truncated,

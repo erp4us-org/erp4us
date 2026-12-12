@@ -4,8 +4,9 @@ mod localization;
 mod localized_reads;
 mod model;
 mod repository;
+mod search;
 
-pub(crate) use repository::ensure_indexes;
+pub(crate) use repository::{AssignedRevision, ensure_indexes};
 
 use self::{
     model::{Assignment, Attribute, Class, Object, SlotError},
@@ -22,7 +23,7 @@ use crate::{
 };
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Request, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -127,6 +128,13 @@ pub(crate) fn routes(auth: Auth) -> Router<Store> {
         .route(
             "/v1/classification/classes/{id}/revisions/{revision}/articles",
             get(catalog::list_articles)
+                .layer(permit("master-data.article.read"))
+                .layer(permit(READ)),
+        )
+        .route(
+            "/v1/classification/classes/{id}/revisions/{revision}/articles:search",
+            post(search::search)
+                .layer(DefaultBodyLimit::max(8192))
                 .layer(permit("master-data.article.read"))
                 .layer(permit(READ)),
         )

@@ -271,9 +271,10 @@ paths:
           Do not combine with attribute_id, type or value. Each definition ID
           must be distinct and belong to the selected class revision. All
           criteria must match the named slots of the same assignment, regardless of order.
-          A single criterion is supported for integer, decimal or boolean filters; use
-          the legacy parameters for a single text or enum filter. Boolean criteria
-          require the type opt-in header (422 otherwise).
+          A single criterion is supported for integer, decimal, boolean or interval filters;
+          use the legacy parameters for a single text or enum filter. Boolean criteria
+          require the type opt-in header (422 otherwise). Explicit interval criterion types
+          opt into interval matching.
         content:
           application/json:
             schema:
@@ -284,9 +285,11 @@ paths:
               then:
                 items:
                   properties:
-                    type: { enum: [integer, decimal, boolean] }
+                    type: { enum: [integer, decimal, boolean, integer_interval, decimal_interval] }
               items:
-                $ref: '#/components/schemas/ClassificationExactCriterion'
+                oneOf:
+                  - $ref: '#/components/schemas/ClassificationExactCriterion'
+                  - $ref: '#/components/schemas/ClassificationIntervalCriterion'
       - in: query
         name: after
         description: Exclusive Article ID position; reuse the same scope, class revision and filter.
@@ -303,13 +306,20 @@ paths:
         Omit criteria and all three legacy attribute parameters to list by class revision alone, including
         assignments where an optional value is unknown. A value filter matches only an explicitly
         recorded text, enum, signed 32-bit integer, canonical decimal or boolean value. Decimals require
-        the exact unit code of the definition. No rounding, conversion, range, similarity or
-        substitution inference. An unknown value never matches, including when filtering for zero or false.
+        the exact registered unit code of the definition. Integer and decimal interval criteria
+        match when the named slot's value is between min and max inclusive. Both endpoints
+        are required and min must be less than or equal to max. No rounding, unit conversion,
+        similarity or substitution inference. An unknown value never matches, even for zero
+        or false or an interval containing zero.
         For a multi-select slot, use attribute_id, type=multi_select and value (one allowed choice ID)
         with the multi-select opt-in header. Match when the named slot contains that exact ID,
         even if it also contains other IDs. Omitted slots and recorded empty selections never match.
         Multi-select containment is available only as a single filter, not in criteria.
-        An otherwise compatible exact value outside definition bounds matches no assignments.
+        Definition bounds restrict recorded values. Exact filters and intervals need not lie
+        within those bounds; only recorded values can match.
+        A company-defined lifecycle enum can be filtered like any other enum on the class.
+        This does not imply a base Article lifecycle or enforce a blocked-use policy.
+        Full-text search, SKU/name sorting and stock or price facets are not supported here.
         Results are ordered by canonical Article UUID text ascending. Pages are
         independent reads, not a snapshot. An empty page is successful.
       responses:
@@ -331,7 +341,87 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: The slot, value, type or unit is incompatible, or the required opt-in is missing.
+          description: The slot, value, type or unit is incompatible, interval bounds are noncanonical or reversed, or the required opt-in is missing.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/classification/classes/{id}/revisions/{revision}/articles:search:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationRevision'
+      - $ref: '#/components/parameters/ClassificationTypes'
+    post:
+      operationId: searchClassifiedArticles
+      description: >
+        Read-only Article search within current assignments pinned to one published class
+        revision. Requires master-data.article.read and master-data.classification.read.
+        All criteria must match their distinct named slots on the same assignment.
+        Unknown values do not match. Intervals are inclusive and decimals use the
+        exact registered unit, without conversion. Boolean criteria require the type opt-in header.
+        Uses the SKU/name ranking of searchArticles with exact SKU priority always enabled.
+        An ASCII-case-insensitive exact SKU that satisfies the facets comes first in every sort.
+        The rest are ordered by relevance then SKU, binary name then SKU, or binary SKU alone.
+        There is no candidate cap. A successful response covers all eligible
+        matches for the requested search semantics; inability to complete a
+        page within the owner deadline returns 503, never partial results.
+        Pages are live reads, not a catalog snapshot across requests. A concurrent
+        rename, registration or reassignment can move results across the position.
+        Responses are not cacheable.
+        Request bodies are limited to 8192 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [query]
+              properties:
+                query:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  description: Literal Article text with no controls and one to eight normalized tokens.
+                criteria:
+                  type: array
+                  maxItems: 4
+                  default: []
+                  items:
+                    oneOf:
+                      - $ref: '#/components/schemas/ClassificationExactCriterion'
+                      - $ref: '#/components/schemas/ClassificationIntervalCriterion'
+                sort: { type: string, enum: [relevance, name, sku], default: relevance }
+                limit: { type: integer, minimum: 1, maximum: 50, default: 25 }
+                after:
+                  description: Exclusive position. Send next_after unchanged with the same scope, class revision, query, criteria and sort.
+                  oneOf:
+                    - $ref: '#/components/schemas/ClassifiedSearchPosition'
+                    - type: 'null'
+      responses:
+        '200':
+          description: A complete page of matching Articles and their current assignment revisions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClassifiedSearchPage' }
+        '400':
+          description: Malformed request, invalid position or limit, or duplicate definition IDs.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: The class revision does not exist in scope.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422':
+          description: Invalid search text, incompatible slot/value/type/unit, noncanonical or reversed bounds, or missing boolean opt-in.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -611,10 +701,15 @@ paths:
     get:
       operationId: listArticles
       description: >
-        Requires `master-data.article.read`. Lists current Article master records in ascending
-        binary SKU order. Filters are combined with AND. Query parameters may occur once each;
-        unknown parameters are rejected. Pass `next_after` as `after` with the same scope and
-        filters to continue. Pages are live reads, not a snapshot. Article `revision` is the
+        Requires `master-data.article.read`. Lists current Article master records without
+        requiring a search term or ID. The default is ascending binary SKU order; `sort=name`
+        orders by ascending binary name then SKU. Filters are combined with AND.
+        Query parameters may occur once each; unknown parameters are rejected.
+        Pass `next_after` as `after` with the same scope, sort and filters to continue.
+        With `sort=name`, also pass the last returned item's `name` as `after_name`.
+        Use the separate text-search and classification operations for those views;
+        this operation does not accept free text, class criteria or a lifecycle filter.
+        Pages are live reads, not a snapshot. Article `revision` is the
         master-record edit revision; Manufacturing owns product revisions and BOM evidence.
         No total count is provided. Responses are not cacheable.
       parameters:
@@ -630,9 +725,17 @@ paths:
           name: limit
           schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
         - in: query
+          name: sort
+          description: Ascending binary order, with SKU breaking ties for equal names.
+          schema: { type: string, enum: [sku, name], default: sku }
+        - in: query
           name: after
-          description: Exclusive SKU position. If a prefix is supplied, the position must start with it.
+          description: SKU part of the exclusive position. If a prefix is supplied, this value must start with it.
           schema: { $ref: '../schemas/register-article-v1.json#/properties/sku' }
+        - in: query
+          name: after_name
+          description: Name part of the exclusive position. Required alongside `after` for `sort=name`, forbidden for SKU order. Must equal the exact `name` filter if one is set.
+          schema: { $ref: '../schemas/register-article-v1.json#/properties/name' }
       responses:
         '200':
           description: Scoped page. Empty items mean no matches at this position; null next_after means no further matches.
@@ -651,9 +754,12 @@ paths:
       operationId: searchArticles
       description: >
         Read-only, deterministic Article SKU/name search. Requires `master-data.article.read`.
-        Binary whole-field matches rank first, followed by normalized whole-field matches,
-        token matches, prefixes and one-edit matches. Results within a rank are ordered by
-        ascending SKU. Multi-token matches require every term in the same Article field.
+        With `exact_sku_first: true`, an exact SKU (ignoring ASCII case) ranks ahead of
+        all name hits. The default ranks binary whole-field matches first, then normalized
+        whole-field matches, token matches, token prefixes (two or more characters)
+        and one-edit matches (terms with a letter and 4–32 characters).
+        Results within a rank are ordered by ascending SKU.
+        Multi-token matches require every term in the same Article field.
         No pagination, total, model, or search across other record types or scopes.
         An empty non-truncated result means no match; a truncated result may be incomplete.
         The query is carried in the body and responses are not cacheable.
@@ -672,12 +778,74 @@ paths:
                   maxLength: 120
                   description: Literal Article text, with at least one alphanumeric character, no controls, and at most eight normalized tokens.
                 limit: { type: integer, minimum: 1, maximum: 20, default: 10 }
+                exact_sku_first:
+                  description: Look up a possible exact SKU independently of the bounded text candidates and rank it first if found.
+                  type: boolean
+                  default: false
       responses:
         '200':
           description: Scoped ranked Article summaries.
           content:
             application/json:
               schema: { $ref: ../schemas/article-search-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles:search-page:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: pageArticleSearch
+      description: >
+        Read-only, exhaustive pageable SKU/name search in the verified scope.
+        Requires master-data.article.read. Uses the matching semantics of searchArticles.
+        Exact ASCII-case-insensitive SKU always comes first, followed by relevance
+        then binary SKU, binary name then SKU, or binary SKU according to sort.
+        There are no candidate caps or totals. An empty first page means no match;
+        if the owner cannot complete a page within its deadline it returns 503.
+        Pages are live reads and responses are not cacheable. Body limit is 8192 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [query]
+              properties:
+                query:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  description: Literal Article text with no controls and one to eight normalized tokens.
+                sort: { type: string, enum: [relevance, name, sku], default: relevance }
+                limit: { type: integer, minimum: 1, maximum: 50, default: 25 }
+                after: &searchAfter
+                  description: Exclusive position. Send next_after unchanged with the same scope, query and sort.
+                  oneOf:
+                    - $ref: '#/components/schemas/ClassifiedSearchPosition'
+                    - type: 'null'
+      responses:
+        '200':
+          description: A complete page of matching Articles.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, next_after, truncated]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 50
+                    items: { $ref: '../schemas/article-name-matches-v1.json#/properties/matches/items' }
+                  next_after: *searchAfter
+                  truncated: { const: false }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1015,7 +1183,13 @@ paths:
   /v1/partners:
     get:
       operationId: listPartners
-      description: List partners in the authorized organization ordered by code. The cursor is exclusive and scoped by the same filters.
+      description: >
+        Requires `master-data.partner.read`. Lists partners in the verified tenant and
+        organization, optionally filtered by role and literal business code or name.
+        Text uses the same eligibility rules as searchPartners, without relevance
+        ranking or a candidate cap. Sorting applies to the whole filtered result in
+        ascending binary order. These are live pages, not a snapshot. Keep the scope,
+        filters and sort fixed across page requests.
       parameters:
         - $ref: '#/components/parameters/Tenant'
         - $ref: '#/components/parameters/Organization'
@@ -1023,8 +1197,21 @@ paths:
           name: role
           schema: { type: string, enum: [customer, supplier] }
         - in: query
+          name: query
+          description: Case-insensitive whole code or code prefix, normalized whole name, or all name tokens/token prefixes. Partial prefixes require at least two characters. Leading and trailing whitespace is ignored; blank text and control characters are rejected.
+          schema: { type: string, minLength: 1, maxLength: 120 }
+        - in: query
+          name: sort
+          description: Business code, or name with business code as the unique tie-breaker.
+          schema: { type: string, enum: [code, name], default: code }
+        - in: query
           name: after
+          description: Exclusive business code from next_after. For name order, also send after_name.
           schema: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+        - in: query
+          name: after_name
+          description: Exact name of the final item on the previous page. Required with after in name order and invalid otherwise.
+          schema: { $ref: '../schemas/register-partner-v1.json#/properties/name' }
         - in: query
           name: limit
           schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
@@ -1164,6 +1351,37 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/partners/{id}/update-details:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/PartnerId'
+    post:
+      operationId: updatePartnerDetails
+      description: >
+        Replace the name and optionally the non-address fields of an existing
+        profile at the expected partner revision. Requires `master-data.partner.details.write`.
+        Code, identity, roles and addresses are unchanged. Omitting profile_details
+        or sending null preserves all profile fields. A stale revision or an
+        attempt to edit profile fields on a partner without a profile returns 409
+        and makes no change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: ../schemas/update-partner-details-v1.json }
+      responses:
+        '204': { description: Details updated and revision incremented. Read the updated partner using getPartner. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/partners/{id}/set-addresses:
     parameters:
@@ -1453,7 +1671,7 @@ components:
         items:
           type: array
           maxItems: 50
-          items:
+          items: &classifiedArticle
             type: object
             additionalProperties: false
             required: [id, sku, name, revision, assignment_revision]
@@ -1464,6 +1682,32 @@ components:
               revision: { type: integer, minimum: 1 }
               assignment_revision: { $ref: '#/components/schemas/PackRevision' }
         next_after: *classificationNextAfter
+    ClassifiedSearchPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after, truncated]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items: *classifiedArticle
+        next_after:
+          description: Position of the final item when there are more matches, otherwise null.
+          oneOf:
+            - $ref: '#/components/schemas/ClassifiedSearchPosition'
+            - type: 'null'
+        truncated:
+          type: boolean
+          description: >
+            False for the exhaustive implementation. Older owners can return true;
+            in that case even an empty page or null next_after is not proof of no further matches.
+    ClassifiedSearchPosition:
+      type: object
+      additionalProperties: false
+      required: [sku, name]
+      properties:
+        sku: { $ref: '../schemas/register-article-v1.json#/properties/sku' }
+        name: { $ref: '../schemas/register-article-v1.json#/properties/name' }
     ClassificationId:
       type: string
       format: uuid
@@ -1512,6 +1756,25 @@ components:
             attribute_id: { $ref: '#/components/schemas/ClassificationId' }
             type: { const: decimal }
             value: { $ref: '#/components/schemas/ClassificationDecimal' }
+            unit: { $ref: '#/components/schemas/PackUnitCode' }
+    ClassificationIntervalCriterion:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [attribute_id, type, min, max]
+          properties:
+            attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+            type: { const: integer_interval }
+            min: { type: integer, minimum: -2147483648, maximum: 2147483647 }
+            max: { type: integer, minimum: -2147483648, maximum: 2147483647 }
+        - type: object
+          additionalProperties: false
+          required: [attribute_id, type, min, max, unit]
+          properties:
+            attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+            type: { const: decimal_interval }
+            min: { $ref: '#/components/schemas/ClassificationDecimal' }
+            max: { $ref: '#/components/schemas/ClassificationDecimal' }
             unit: { $ref: '#/components/schemas/PackUnitCode' }
     ClassificationAttribute:
       type: object

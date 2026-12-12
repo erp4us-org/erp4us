@@ -261,7 +261,7 @@ pub(super) async fn seed_balance(
         if balances.find_one(doc! {"_id": key}).session(&mut *session).await?.is_some() {
             return Ok(());
         }
-        stock_admission::legacy(&stock_admission::guards(db), key, session).await?;
+        stock_admission::legacy(db, key, session).await?;
         let mut balance = doc! {"_id": key, "available": opening, "expected": 0, "schemaVersion": 1};
         // Initialize only alongside the opening movement, never on a re-seed
         // of a legacy row. Default builds still create the existing shape.
@@ -304,19 +304,30 @@ pub(super) async fn reserve_confirmed(
             }
             return Ok(());
         }
-        if db.collection::<Document>("balances").find_one(doc! {"_id": stock}).session(&mut *session).await?.is_none() {
-            return Err(Error::custom(Rule::UnconfiguredStock));
+        let existing = reservations(db).find_one(doc! {"_id": line}).session(&mut *session).await?;
+        let located = existing.as_ref()
+            .map(|row| crate::warehouse::order_admission::matches_confirmation(row, event))
+            .transpose()?
+            .flatten();
+        match located {
+            Some(false) => return Err(Error::custom(Rule::ConflictingLine)),
+            Some(true) => (),
+            None => {
+                if db.collection::<Document>("balances").find_one(doc! {"_id": stock}).session(&mut *session).await?.is_none() {
+                    return Err(Error::custom(Rule::UnconfiguredStock));
+                }
+                allocate(session, db, stock, line, requested).await?;
+                // Preserve the first source even if the producer redelivers the same
+                // commercial line under another message ID.
+                reservations(db).update_one(doc! {"_id": line, "sourceEventId": {"$exists": false}}, doc! {"$set": {
+                    "sourceEventId": event.message_id.to_string(), "actor": "inventory.sales-confirmed",
+                }}).session(&mut *session).await?;
+            }
         }
-        allocate(session, db, stock, line, requested).await?;
-        // Preserve the first source even if the producer redelivers the same
-        // commercial line under another message ID.
-        reservations(db).update_one(doc! {"_id": line, "sourceEventId": {"$exists": false}}, doc! {"$set": {
-            "sourceEventId": event.message_id.to_string(), "actor": "inventory.sales-confirmed",
-        }}).session(&mut *session).await?;
         inbox.insert_one(doc! {
             "_id": inbox_key, "intent": &intent, "correlationId": event.correlation_id.to_string(),
             "processedAt": DateTime::now(), "schemaVersion": 1,
-        }).session(session).await?;
+        }).session(session).await.map_err(stock_admission::retry_first_write)?;
         Ok(())
     }.boxed()).await
 }

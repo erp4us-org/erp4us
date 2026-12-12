@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 from uuid import UUID, uuid4
 from article_classification import exercise as exercise_classification, verify_persisted as verify_classification
+from classified_article_search import exercise as exercise_classified_search
 from identity_fixture import (ACTOR, EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION,
                               OTHER_TENANT, TENANT, token)
 
@@ -46,8 +47,8 @@ def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION)
         return response.status, response.headers, json.loads(body) if body else None
 
 
-def wait_until_ready(origin=base):
-    deadline = time.monotonic() + 60
+def wait_until_ready(origin=base, *, timeout=60):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             if request("/health/ready", bearer=None, origin=origin)[0] == 204:
@@ -508,6 +509,11 @@ def verify_session_names():
 
 def main():
     compose = [os.environ["COMPOSE_BIN"]] if "COMPOSE_BIN" in os.environ else ["docker", "compose"]
+
+    def restart(*, timeout=60):
+        subprocess.run([*compose, "restart", "master-data"], check=True)
+        wait_until_ready(timeout=timeout)
+
     wait_until_ready()
     assert request("/health/live", bearer=None)[0] == 204
     collection = "/v1/articles:register"
@@ -581,8 +587,7 @@ def main():
     name_path, name_result = verify_name_lookup(reader, writer, separate_writer)
     classification = exercise_classification(request)
     if "--restart" in sys.argv:
-        subprocess.run([*compose, "restart", "master-data"], check=True)
-        wait_until_ready()
+        restart()
         assert request(path, bearer=token())[2] == body
         assert request(sku_path, bearer=token(subject="synthetic-reader"))[2] == body
         assert request(name_path, bearer=token(subject="synthetic-reader"))[2] == name_result
@@ -594,6 +599,10 @@ def main():
         verify_units()
     if "--restore" in sys.argv:
         verify_restore(compose, path, body, payload, classification)
+    exercise_classified_search(
+        request, mongo=lambda code: mongo_eval(compose, code),
+        restart=(lambda: restart(timeout=120)) if "--restart" in sys.argv else None,
+    )
     verify_rename(path, body, writer, reader)
     verify_supplier_catalog(compose, body, writer, reader, foreign_article_ids)
     print("Master Data HTTP smoke passed" + (" (including restart)" if "--restart" in sys.argv else ""))

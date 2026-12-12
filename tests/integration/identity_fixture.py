@@ -104,6 +104,7 @@ def initialize():
                                 for action in ("read", "register")] + [
                     "master-data.article.rename", *CATALOG_PERMISSIONS,
                     "master-data.partner.addresses.write", "master-data.partner.roles.assign",
+                    "master-data.partner.details.write",
                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
                     "sales.order.confirm", "inventory.reservation.read",
                     "inventory.material-plan.read", "inventory.material-plan.create",
@@ -121,6 +122,29 @@ def initialize():
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
+        "synthetic-admission-operator": {
+            "actor_id": "2e9fd52c-ece3-4f5c-b605-ad659bbd4ed7",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization, "permissions": [
+                    "sales.order.read", "inventory.reservation.read", "inventory.warehouse.read",
+                    "inventory.warehouse.write", "inventory.warehouse-stock.read",
+                    "inventory.warehouse-stock.place", "inventory.warehouse-stock.reserve",
+                    "inventory.warehouse-stock.settle",
+                ]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
+        "synthetic-admission-no-sales": {
+            "actor_id": "676a2371-a3e0-4067-a989-f59c6a9c047d",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["inventory.warehouse-stock.reserve"]}],
+        },
+        "synthetic-order-settlement-operator": {
+            "actor_id": "678c5499-ffd0-42dd-9ace-cfd5330a1886",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["inventory.warehouse-stock.settle"]}],
+        },
         "synthetic-classification-reader": {
             "actor_id": "ad4009d3-a482-4849-b1fb-818678297f72",
             "grants": [
@@ -266,6 +290,7 @@ def initialize():
                 {"tenant_id": tenant, "organization_id": organization,
                  "permissions": ["master-data.partner.read", "master-data.partner.register",
                                  "master-data.partner.addresses.write", "master-data.partner.roles.assign",
+                                 "master-data.partner.details.write",
                                  "master-data.unit.read", "master-data.unit.register"]}
                 for tenant, organization in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION))
             ],
