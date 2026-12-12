@@ -1,5 +1,6 @@
 mod catalog;
 mod discovery;
+mod facets;
 mod localization;
 mod localized_reads;
 mod model;
@@ -129,6 +130,12 @@ pub(crate) fn routes(auth: Auth) -> Router<Store> {
         .route(
             "/v1/classification/classes/{id}/revisions/{revision}/articles",
             get(catalog::list_articles)
+                .layer(permit("master-data.article.read"))
+                .layer(permit(READ)),
+        )
+        .route(
+            "/v1/classification/classes/{id}/revisions/{revision}/facets",
+            get(facets::facets)
                 .layer(permit("master-data.article.read"))
                 .layer(permit(READ)),
         )

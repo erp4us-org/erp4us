@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a facet summary for Article classes (`GET /v1/classification/classes/{id}/revisions/{revision}/facets`) in Master Data: exact per-attribute value counts, numeric minimum and maximum, recorded and unknown totals, optionally narrowed by the same typed criteria as the class article list. Additive v1 read; existing classification, catalog and article routes are unchanged. A real-MongoDB proof defines screws, motors and timber purely through the API.
+
 - Added a scoped, paginated Inventory stock directory (`GET /v1/inventory/stock`) with article, warehouse, location and pool filters and sorting, and atomic, replay-safe stock transfers between warehouses with linked issue and receipt journal rows. Additive v1 API with the new `inventory.warehouse-stock.directory.read` grant; existing Inventory routes, holds and other services are unchanged.
 
 - Added revision-aware BOM management to Manufacturing: a searchable directory, draft authoring with optimistic concurrency, validation against Article lifecycle, immutable release, exact multi-level explosion with extended and aggregated quantities, and bounded where-used paths with explicit incompleteness. Additive v1.1.0 API with new `bom-revision.draft` and `bom-revision.release` grants; legacy BOM routes, planning and other services are unchanged.
