@@ -31,7 +31,7 @@ impl Balance {
                     .ok_or_else(invalid)
             })
             .transpose()?;
-        if located && (row.get_i32("schemaVersion") != Ok(SCHEMA) || physical != Some(available)) {
+        if located && (row.get_i32("schemaVersion") != Ok(SCHEMA) || physical.is_none()) {
             return Err(invalid());
         }
         Ok(Self {
@@ -40,14 +40,22 @@ impl Balance {
         })
     }
 
-    fn change(self, delta: i32) -> Result<(i32, i32)> {
+    fn change(self, available_delta: i32, physical_delta: i32) -> Result<Balance> {
         let conflict = || Error::custom(Reject::Conflict);
-        let physical = self.physical.ok_or_else(conflict)?;
-        let available = self.available.checked_add(delta).filter(|n| *n >= 0);
-        match (available, physical.checked_add(delta)) {
-            (Some(available), Some(physical)) => Ok((available, physical)),
-            _ => Err(conflict()),
-        }
+        let available = self
+            .available
+            .checked_add(available_delta)
+            .filter(|n| *n >= 0)
+            .ok_or_else(conflict)?;
+        let physical = self
+            .physical
+            .and_then(|n| n.checked_add(physical_delta))
+            .filter(|n| *n >= available)
+            .ok_or_else(conflict)?;
+        Ok(Balance {
+            available,
+            physical: Some(physical),
+        })
     }
 }
 
@@ -286,21 +294,63 @@ pub(super) async fn shift(
         .find_one(selector.clone())
         .session(&mut *session)
         .await?;
-    let (available, on_hand) = match current {
-        Some(row) => Balance::read(&row, located)?.change(delta)?,
-        None if located && delta > 0 => (delta, delta),
+    let updated = match current {
+        Some(row) => Balance::read(&row, located)?.change(delta, delta)?,
+        None if located && delta > 0 => Balance {
+            available: delta,
+            physical: Some(delta),
+        },
         None => return Err(Error::custom(Reject::Conflict)),
     };
-    let counters = doc! {"available": available, "onHand": on_hand};
-    balances
+    write_balance(&balances, session, selector, updated, located).await
+}
+
+async fn write_balance(
+    balances: &mongodb::Collection<Document>,
+    session: &mut ClientSession,
+    selector: Document,
+    balance: Balance,
+    upsert: bool,
+) -> Result<()> {
+    let physical = balance
+        .physical
+        .ok_or_else(|| Error::custom(Reject::Conflict))?;
+    let counters = doc! {"available": balance.available, "onHand": physical};
+    let result = balances
         .update_one(
             selector,
             doc! {
                 "$set": counters, "$setOnInsert": {"schemaVersion": SCHEMA},
             },
         )
-        .upsert(located)
+        .upsert(upsert)
         .session(session)
         .await?;
+    if result.matched_count == 0 && result.upserted_id.is_none() {
+        return Err(Error::custom(Reject::Conflict));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn located_movements_preserve_holds_and_cannot_take_held_stock() {
+        let row = doc! {"available": 3, "onHand": 10, "schemaVersion": SCHEMA};
+        let remaining = Balance::read(&row, true).unwrap().change(-3, -3).unwrap();
+        assert_eq!((remaining.available, remaining.physical), (0, Some(7)));
+        assert!(remaining.change(-1, -1).is_err());
+        assert!(
+            Balance::read(
+                &doc! {"available": 3, "onHand": 2, "schemaVersion": SCHEMA},
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            Balance::read(&doc! {"available": 3, "schemaVersion": SCHEMA}, true).is_err()
+        );
+    }
 }
