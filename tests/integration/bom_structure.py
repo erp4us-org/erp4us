@@ -280,62 +280,148 @@ def authoring_checks(call, md):
     return old
 
 
+LEGACY_PLANNER = "synthetic-bom-planner"
+LEGACY = "/v1/manufacturing/bom-revisions"
+
+
+def race_once(call, sku, lag=0):
+    """Creates one scoped pin through the legacy and the draft API at once, with different content."""
+    gate = Barrier(2)
+
+    def legacy():
+        gate.wait()
+        sleep(lag)
+        return call("POST", LEGACY, {"sku": sku, "revision": "A", "components": [{"sku": "RACE-C1", "pieces": 3}]},
+                    subject=LEGACY_PLANNER, scope=A)
+
+    def draft():
+        gate.wait()
+        return call("POST", BOMS, {"sku": sku, "revision": "A", "lines": lines(("RACE-C2", 5, None))},
+                    subject=RELEASER, scope=A)
+
+    with ThreadPoolExecutor(2) as pool:
+        first, second = pool.submit(legacy), pool.submit(draft)
+        return first.result(), second.result()
+
+
+def one_identity(call, sku, legacy_result, draft_result):
+    """Exactly one create won; the detail, the legacy read, the directory and the explosion show only it."""
+    assert sorted([legacy_result[0], draft_result[0]]) == [201, 409], (sku, legacy_result, draft_result)
+    legacy_won = legacy_result[0] == 201
+    component, pieces = ("RACE-C1", 3) if legacy_won else ("RACE-C2", 5)
+    if legacy_won:
+        assert code(draft_result[2]) == "pin_exists", draft_result
+    else:
+        expect(call, 404, "GET", f"{LEGACY}/{sku}/A", subject=LEGACY_PLANNER)
+    detail = expect(call, 200, "GET", f"{BOMS}/{sku}/A", subject=RELEASER)
+    assert [(l["sku"], l["pieces"]) for l in detail["lines"]] == [(component, pieces)], (sku, detail)
+    if not legacy_won:
+        expect(call, 200, "POST", f"{BOMS}/{sku}/A/release", {"expected_version": detail["version"]})
+    legacy_read = expect(call, 200, "GET", f"{LEGACY}/{sku}/A", subject=LEGACY_PLANNER)
+    assert [(c["sku"], c["pieces"]) for c in legacy_read["components"]] == [(component, pieces)]
+    assert totals(expect(call, 200, "GET", f"/v1/manufacturing/explosions?sku={sku}&revision=A&quantity=2",
+                         subject=READER)) == {component: str(pieces * 2)}
+    listed = expect(call, 200, "GET", f"{BOMS}?sku={sku}&revision=A", subject=READER)["items"]
+    assert [i["identifier"] for i in listed] == [f"{sku}/A"], listed
+    return legacy_won
+
+
 def pin_race_checks(call, md, rounds=20):
     """Legacy and draft creation of one scoped pin race: exactly one wins and every read agrees with it."""
-    legacy_planner = "synthetic-bom-planner"
     register_articles(md, A, {"RACE-C1": "Race one", "RACE-C2": "Race two"})
     winners = set()
     for n in range(rounds):
         sku = f"RACE-{n:02d}"
         register_articles(md, A, {sku: f"Race {n}"})
+        lag = (0, 0.01, 0.03, 0.06, 0.1)[n % 5]  # shifts the overlap so either API can win
+        legacy_result, draft_result = race_once(call, sku, lag)
+        winners.add("legacy" if one_identity(call, sku, legacy_result, draft_result) else "draft")
+    print(f"Pin race: {rounds} rounds, winners seen: {sorted(winners)}")
+
+
+def hold_claim(mongo, uri, sku, hold, outcome):
+    """A writer whose transaction holds the pin claim for `hold` seconds before it commits or aborts."""
+    js = f"""
+        const c = new Mongo({json.dumps(uri)});
+        const s = c.startSession();
+        s.startTransaction({{readConcern: {{level: "snapshot"}}, writeConcern: {{w: "majority"}}}});
+        s.getDatabase("manufacturing").bom_pin_claims.insertOne(
+            {{tenant: {json.dumps(TENANT)}, organization: {json.dumps(COMPANY_A)}, sku: {json.dumps(sku)}, revision: "A"}});
+        c.getDB("manufacturing").hold_marker.insertOne({{sku: {json.dumps(sku)}}});
+        sleep({int(hold * 1000)});
+        s.{outcome}Transaction();
+    """
+    pool = ThreadPoolExecutor(1)
+    held = pool.submit(mongo, js)
+    deadline = monotonic() + 60
+    while mongo(f'print(new Mongo({json.dumps(uri)}).getDB("manufacturing").hold_marker.countDocuments({{sku: {json.dumps(sku)}}}))').strip() != "1":
+        assert monotonic() < deadline, "the claim holder never started"
+    return held
+
+
+def slow_write_checks(call, md, mongo, uri):
+    """Delayed or uncertain writers: a claim is never taken over or freed by time, only by its own transaction."""
+    register_articles(md, A, {"SLOW-A": "Slow A", "SLOW-B": "Slow B", "SLOW-C": "Slow C"})
+
+    # A delayed writer that rolls back: both creates wait for it, then exactly one wins.
+    held = hold_claim(mongo, uri, "SLOW-A", 4, "abort")
+    started = monotonic()
+    legacy_result, draft_result = race_once(call, "SLOW-A")
+    assert monotonic() - started >= 0.5, "the creates did not wait for the claim holder"
+    held.result()
+    one_identity(call, "SLOW-A", legacy_result, draft_result)
+
+    # A delayed writer that commits: neither API may create the pin, now or later.
+    held = hold_claim(mongo, uri, "SLOW-B", 4, "commit")
+    legacy_result, draft_result = race_once(call, "SLOW-B")
+    held.result()
+    assert (legacy_result[0], draft_result[0]) == (409, 409), (legacy_result, draft_result)
+    assert code(draft_result[2]) == "pin_exists"
+    # The claim holder wrote no record: the pin stays unusable and nothing half-exists.
+    for _ in range(2):
+        legacy_result, draft_result = race_once(call, "SLOW-B")
+        assert (legacy_result[0], draft_result[0]) == (409, 409), (legacy_result, draft_result)
+    expect(call, 404, "GET", f"{BOMS}/SLOW-B/A", subject=RELEASER)
+    expect(call, 404, "GET", f"{LEGACY}/SLOW-B/A", subject=LEGACY_PLANNER)
+
+    # A writer slower than the request limit: the creates fail closed with 503 and the late commit wins.
+    held = hold_claim(mongo, uri, "SLOW-C", 16, "commit")
+    legacy_result, draft_result = race_once(call, "SLOW-C")
+    assert (legacy_result[0], draft_result[0]) == (503, 503), (legacy_result, draft_result)
+    held.result()
+    legacy_result, draft_result = race_once(call, "SLOW-C")
+    assert (legacy_result[0], draft_result[0]) == (409, 409), (legacy_result, draft_result)
+    expect(call, 404, "GET", f"{BOMS}/SLOW-C/A", subject=RELEASER)
+
+    # Discard and a legacy create of the same pin never leave a draft next to a legacy revision.
+    register_articles(md, A, {f"DISC-{n}": f"Discard {n}" for n in range(8)})
+    outcomes = set()
+    for n in range(8):
+        sku = f"DISC-{n}"
+        draft = expect(call, 201, "POST", BOMS, {"sku": sku, "revision": "A"})
         gate = Barrier(2)
 
-        lag = (0, 0.01, 0.03, 0.06, 0.1)[n % 5]  # shifts the overlap so either API can win
+        def discard():
+            gate.wait()
+            return call("DELETE", f"{BOMS}/{sku}/A?expected_version={draft['version']}", subject=RELEASER, scope=A)
 
         def legacy():
             gate.wait()
-            sleep(lag)
-            return call("POST", "/v1/manufacturing/bom-revisions",
-                        {"sku": sku, "revision": "A", "components": [{"sku": "RACE-C1", "pieces": 3}]},
-                        subject=legacy_planner, scope=A)
-
-        def draft():
-            gate.wait()
-            return call("POST", BOMS, {"sku": sku, "revision": "A", "lines": lines(("RACE-C2", 5, None))},
-                        subject=RELEASER, scope=A)
+            sleep((0, 0.01, 0.03, 0.06)[n % 4])
+            return call("POST", LEGACY, {"sku": sku, "revision": "A", "components": [{"sku": "RACE-C1", "pieces": 1}]},
+                        subject=LEGACY_PLANNER, scope=A)
 
         with ThreadPoolExecutor(2) as pool:
-            first, second = pool.submit(legacy), pool.submit(draft)
-            legacy_result, draft_result = first.result(), second.result()
-        assert sorted([legacy_result[0], draft_result[0]]) == [201, 409], (sku, legacy_result, draft_result)
-        legacy_won = legacy_result[0] == 201
-        winners.add("legacy" if legacy_won else "draft")
-        component, pieces = ("RACE-C1", 3) if legacy_won else ("RACE-C2", 5)
-        if not legacy_won:
-            assert legacy_result[0] == 409
-            expect(call, 404, "GET", f"/v1/manufacturing/bom-revisions/{sku}/A", subject="synthetic-bom-planner")
-        else:
-            assert code(draft_result[2]) == "pin_exists", draft_result
-        # One identity, one content, through the new detail, the legacy read and the explosion.
-        detail = expect(call, 200, "GET", f"{BOMS}/{sku}/A", subject=RELEASER)
-        assert [(l["sku"], l["pieces"]) for l in detail["lines"]] == [(component, pieces)], (sku, detail)
-        if not legacy_won:
-            expect(call, 200, "POST", f"{BOMS}/{sku}/A/release", {"expected_version": detail["version"]})
-        legacy_read = expect(call, 200, "GET", f"/v1/manufacturing/bom-revisions/{sku}/A", subject=legacy_planner)
-        assert [(c["sku"], c["pieces"]) for c in legacy_read["components"]] == [(component, pieces)]
-        assert totals(expect(call, 200, "GET", f"/v1/manufacturing/explosions?sku={sku}&revision=A&quantity=2",
-                             subject=READER)) == {component: str(pieces * 2)}
-        listed = expect(call, 200, "GET", f"{BOMS}?sku={sku}&revision=A", subject=READER)["items"]
-        assert [i["identifier"] for i in listed] == [f"{sku}/A"], listed
-    # Either API may win, and a discarded draft frees the pin for the other API.
-    register_articles(md, A, {"RACE-FREE": "Race free"})
-    freed = expect(call, 201, "POST", BOMS, {"sku": "RACE-FREE", "revision": "A"})
-    expect(call, 204, "DELETE", f"{BOMS}/RACE-FREE/A?expected_version={freed['version']}")
-    expect(call, 201, "POST", "/v1/manufacturing/bom-revisions",
-           {"sku": "RACE-FREE", "revision": "A", "components": [{"sku": "RACE-C1", "pieces": 1}]},
-           subject=legacy_planner)
-    expect(call, 409, "POST", BOMS, {"sku": "RACE-FREE", "revision": "A"}, error="pin_exists")
-    print(f"Pin race: {rounds} rounds, winners seen: {sorted(winners)}")
+            first, second = pool.submit(discard), pool.submit(legacy)
+            discarded, created = first.result(), second.result()
+        assert discarded[0] == 204 and created[0] in (201, 409), (sku, discarded, created)
+        # The pin is free exactly when the legacy create did not take it.
+        again = call("POST", BOMS, {"sku": sku, "revision": "A"}, subject=RELEASER, scope=A)
+        assert again[0] == (409 if created[0] == 201 else 201), (sku, again)
+        if again[0] == 201:
+            expect(call, 204, "DELETE", f"{BOMS}/{sku}/A?expected_version={again[2]['version']}")
+        outcomes.add((discarded[0], created[0]))
+    print(f"Slow writers: claim never taken over; discard/legacy outcomes: {sorted(outcomes)}")
 
 
 def revision_checks(call, md):
@@ -543,6 +629,7 @@ def main():
                 where_used_checks(call)
                 authoring_checks(call, md)
                 pin_race_checks(call, md)
+                slow_write_checks(call, md, mongo, internal["manufacturing"])
                 revision_checks(call, md)
                 access_checks(call)
                 directory_checks(call)

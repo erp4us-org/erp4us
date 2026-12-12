@@ -12,10 +12,7 @@ use axum::{
     routing::{get, post},
 };
 use erp4us_identity::Scope;
-use mongodb::{
-    bson::{self, DateTime, Uuid as BsonUuid, doc},
-    error::{ErrorKind, WriteFailure},
-};
+use mongodb::bson::{self, DateTime, Document, Uuid as BsonUuid, doc};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 use uuid::Uuid;
@@ -193,21 +190,21 @@ async fn create(
         .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     let response = Revision::from_recipe(recipe)?;
     let key = (recipe.sku.clone(), recipe.revision.clone());
-    // One claim per scoped pin is shared with the draft API; it decides a concurrent create.
-    if !crate::structure::claim_pin(&app, scope, &key)
+    // The claim shared with the draft API and the catalog write commit in one transaction.
+    let (filter, update) = catalog_append(scope, recipe)?;
+    let write = crate::structure::store::Write::Legacy(&app.catalogs, filter, update);
+    let created = crate::structure::store::create_claimed(&app.claims, scope, &key, write)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    {
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if !created {
         return Err(StatusCode::CONFLICT);
-    }
-    if let Err(status) = save(&app, scope, recipe).await {
-        crate::structure::store::release(&app.claims, scope, &key).await;
-        return Err(status);
     }
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-async fn save(app: &App, scope: Scope, recipe: &Recipe) -> Result<(), StatusCode> {
+/// Appends only while the pin is free. A pin already in this scope's catalog fails the filter, so the
+/// upsert hits the scope's unique index and reports a duplicate, which the caller maps to a conflict.
+fn catalog_append(scope: Scope, recipe: &Recipe) -> Result<(Document, Document), StatusCode> {
     let pin = doc! { "sku": &recipe.sku, "revision": &recipe.revision };
     let mut filter = scope_filter(scope.tenant, scope.organization);
     for field in ["catalog.recipes", "catalog.products", "authoredRecipes"] {
@@ -218,29 +215,7 @@ async fn save(app: &App, scope: Scope, recipe: &Recipe) -> Result<(), StatusCode
         "$push": { "authoredRecipes": payload },
         "$setOnInsert": { "catalog": { "products": [], "recipes": [] }, "schemaVersion": 1 },
     };
-    match app
-        .catalogs
-        .update_one(filter.clone(), update.clone())
-        .upsert(true)
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(error) if matches!(&*error.kind, ErrorKind::Write(WriteFailure::WriteError(write)) if write.code == 11000) =>
-        {
-            // A concurrent first write may have initialized this scope. Append only if
-            // the pin is still free. Validated dependencies cannot change or disappear.
-            let result = app
-                .catalogs
-                .update_one(filter, update)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if result.matched_count == 0 {
-                return Err(StatusCode::CONFLICT);
-            }
-            Ok(())
-        }
-        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
-    }
+    Ok((filter, update))
 }
 
 async fn read(

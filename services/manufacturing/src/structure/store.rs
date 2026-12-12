@@ -7,11 +7,14 @@ use crate::Record;
 use erp4us_identity::Scope;
 use mongodb::{
     Collection, IndexModel,
-    bson::{Bson, DateTime, Document, doc},
-    error::{ErrorKind, Result, WriteFailure},
+    bson::{Bson, Document, doc},
+    error::{Error, ErrorKind, Result, WriteFailure},
     options::IndexOptions,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 const CHUNK: usize = 100;
 
@@ -69,41 +72,94 @@ pub(crate) async fn ensure_claim_index(claims: &Collection<Document>) -> Result<
     Ok(())
 }
 
-pub(crate) async fn claim(
+const TRANSACTION_LIMIT: Duration = Duration::from_secs(10);
+
+fn duplicate(error: &Error) -> bool {
+    matches!(&*error.kind, ErrorKind::Write(WriteFailure::WriteError(write)) if write.code == 11000)
+}
+
+/// The record a create writes next to its pin claim.
+pub(crate) enum Write<'a> {
+    Draft(&'a Collection<BomDoc>, &'a BomDoc),
+    /// Appends to the legacy per-scope catalog; a pin already there fails the filter.
+    Legacy(&'a Collection<Record>, Document, Document),
+}
+
+/// Writes the pin claim and `write` in one transaction. They commit or roll back together, so a
+/// failed or uncertain write can never free a claim that a committed write holds, and no claim
+/// needs time-based recovery. `false` means the pin is already taken.
+pub(crate) async fn create_claimed(
     claims: &Collection<Document>,
     scope: Scope,
     (sku, revision): &Key,
+    write: Write<'_>,
 ) -> Result<bool> {
-    let mut claimed = pin(scope, sku, revision);
-    claimed.insert("claimed_at", DateTime::now());
-    match claims.insert_one(claimed).await {
-        Ok(_) => Ok(true),
-        Err(error)
-            if matches!(&*error.kind,
-                ErrorKind::Write(WriteFailure::WriteError(write)) if write.code == 11000) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
+    let claim = pin(scope, sku, revision);
+    let mut session = claims.client().start_session().await?;
+    let run = session.start_transaction().and_run(
+        (claims, claim, write),
+        |session, (claims, claim, write)| {
+            Box::pin(async move {
+                claims
+                    .insert_one(claim.clone())
+                    .session(&mut *session)
+                    .await?;
+                match write {
+                    Write::Draft(boms, document) => {
+                        boms.insert_one(*document).session(session).await?;
+                    }
+                    Write::Legacy(catalogs, filter, update) => {
+                        catalogs
+                            .update_one(filter.clone(), update.clone())
+                            .upsert(true)
+                            .session(session)
+                            .await?;
+                    }
+                }
+                Ok(())
+            })
+        },
+    );
+    match tokio::time::timeout(TRANSACTION_LIMIT, run).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(error)) if duplicate(&error) => Ok(false),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(Error::custom("BOM write timed out")),
     }
 }
 
-/// Takes over a claim whose creator never finished, for example after a crash between claim and write.
-pub(crate) async fn take_over_stale(
+/// Deletes the draft at exactly `expected` and its pin claim together; `false` means no match.
+pub(crate) async fn discard_claimed(
+    boms: &Collection<BomDoc>,
     claims: &Collection<Document>,
     scope: Scope,
     (sku, revision): &Key,
-    older_than: DateTime,
+    expected: i64,
 ) -> Result<bool> {
     let mut filter = pin(scope, sku, revision);
-    filter.insert("claimed_at", doc! { "$lt": older_than });
-    let update = doc! { "$set": { "claimed_at": DateTime::now() } };
-    Ok(claims.update_one(filter, update).await?.matched_count == 1)
-}
-
-pub(crate) async fn release(claims: &Collection<Document>, scope: Scope, (sku, revision): &Key) {
-    // Best effort: a claim left behind expires through `take_over_stale`.
-    let _ = claims.delete_one(pin(scope, sku, revision)).await;
+    filter.insert("status", Status::Draft.name());
+    filter.insert("version", expected);
+    let claim = pin(scope, sku, revision);
+    let mut session = claims.client().start_session().await?;
+    let run = session.start_transaction().and_run(
+        (boms, claims, filter, claim),
+        |session, (boms, claims, filter, claim)| {
+            Box::pin(async move {
+                let deleted = boms
+                    .delete_one(filter.clone())
+                    .session(&mut *session)
+                    .await?
+                    .deleted_count;
+                if deleted == 1 {
+                    claims.delete_one(claim.clone()).session(session).await?;
+                }
+                Ok(deleted == 1)
+            })
+        },
+    );
+    tokio::time::timeout(TRANSACTION_LIMIT, run)
+        .await
+        .unwrap_or_else(|_| Err(Error::custom("BOM discard timed out")))
 }
 
 pub(crate) fn base(scope: Scope) -> Document {
@@ -153,19 +209,6 @@ pub(crate) async fn get(
 }
 
 /// `false` means the pin already exists.
-pub(crate) async fn insert(boms: &Collection<BomDoc>, document: &BomDoc) -> Result<bool> {
-    match boms.insert_one(document).await {
-        Ok(_) => Ok(true),
-        Err(error)
-            if matches!(&*error.kind,
-                ErrorKind::Write(WriteFailure::WriteError(write)) if write.code == 11000) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// Applies `set` only to the draft at exactly `expected`; `false` means it no longer matches.
 pub(crate) async fn update_draft(
     boms: &Collection<BomDoc>,
@@ -179,19 +222,6 @@ pub(crate) async fn update_draft(
     filter.insert("version", expected);
     let update = doc! { "$set": set, "$inc": { "version": 1_i64 } };
     Ok(boms.update_one(filter, update).await?.matched_count == 1)
-}
-
-pub(crate) async fn delete_draft(
-    boms: &Collection<BomDoc>,
-    scope: Scope,
-    sku: &str,
-    revision: &str,
-    expected: i64,
-) -> Result<bool> {
-    let mut filter = pin(scope, sku, revision);
-    filter.insert("status", Status::Draft.name());
-    filter.insert("version", expected);
-    Ok(boms.delete_one(filter).await?.deleted_count == 1)
 }
 
 pub(crate) async fn released_pins(
