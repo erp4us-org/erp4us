@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: erp4us Manufacturing planning
-  version: 1.0.0
-  description: Gross planning against a stored, revisioned manufacturing structure, plus proposed synthetic run release and measurement contracts. Manufacturing does not post stock.
+  version: 1.1.0
+  description: Gross planning against a stored, revisioned manufacturing structure, plus proposed synthetic run release and measurement contracts, plus revision-aware BOM authoring, multi-level explosion and where-used navigation (additive in 1.1.0). Manufacturing does not post stock.
 security:
   - AccessToken: []
 paths:
@@ -225,6 +225,303 @@ paths:
               schema: { $ref: '#/components/schemas/RunCompletionConflict' }
         '413': { description: Command exceeds the 7168 byte limit }
         '503': { description: Safe validation or a confirmed write outcome is unavailable; reopen or retry exactly }
+  /v1/manufacturing/boms:
+    get:
+      operationId: listBoms
+      description: >
+        Requires manufacturing.plan.read (status draft or all also needs manufacturing.bom-revision.draft).
+        Searchable BOM directory over seeded, legacy and authored revisions in the verified scope.
+        q is a case-insensitive text over SKU, name and revision; SKU/REVISION searches both parts.
+        Ordering is stable by (sort key, SKU, revision); continue with the returned next_after values.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: query, name: q, schema: { type: string, minLength: 1, maxLength: 64 } }
+        - { in: query, name: sku, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: query, name: revision, schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+        - { in: query, name: status, schema: { type: string, enum: [released, draft, all], default: released } }
+        - { in: query, name: as_of, description: 'Marks each item effective or not on this date', schema: { type: string, format: date } }
+        - { in: query, name: sort, schema: { type: string, enum: [sku, name], default: sku } }
+        - { in: query, name: order, schema: { type: string, enum: [asc, desc], default: asc } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+        - { in: query, name: after_key, schema: { type: string } }
+        - { in: query, name: after_sku, schema: { type: string } }
+        - { in: query, name: after_revision, schema: { type: string } }
+      responses:
+        '200':
+          description: One page; next_after is null on the last page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BomListing' }
+              example:
+                items:
+                  - { sku: MACHINE-A, revision: A, identifier: MACHINE-A/A, name: Machine A, status: released, source: authored, version: 2, line_count: 3, usage: top_level }
+                next_after: null
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+    post:
+      operationId: createBomDraft
+      description: >
+        Requires manufacturing.bom-revision.draft and master-data.article.read. Creates a mutable draft,
+        optionally copying the lines of an existing revision with based_on. Give either based_on or lines.
+        The pin must not exist in the legacy catalog or in the new BOM store. Body limit 32 KiB.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateBomDraft' }
+            example:
+              sku: MACHINE-A
+              revision: B
+              based_on: A
+              valid_from: '2026-01-01'
+      responses:
+        '201': { $ref: '#/components/responses/BomDetail' }
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '409': { $ref: '#/components/responses/StructureProblem' }
+        '413': { description: Body exceeds 32768 bytes }
+        '422': { $ref: '#/components/responses/StructureProblem' }
+        '503': { description: Article owner or storage unavailable }
+  /v1/manufacturing/boms/{sku}/{revision}:
+    get:
+      operationId: getBom
+      description: >
+        Requires manufacturing.plan.read (a draft also needs manufacturing.bom-revision.draft).
+        Lines carry kind assembly (pinned revision) or component. include=article-status adds the
+        current Article lifecycle for each line and needs master-data.article.read; it degrades to
+        article_status unavailable when Master Data is down. Released revisions never change.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+        - { in: query, name: include, schema: { type: string, enum: [article-status] } }
+      responses:
+        '200': { $ref: '#/components/responses/BomDetail' }
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '404': { description: No such revision in the authorized scope }
+    patch:
+      operationId: updateBomDraftProperties
+      description: Requires manufacturing.bom-revision.draft. Changes validity dates and note of a draft; null clears a value.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DraftProperties' }
+      responses:
+        '200': { $ref: '#/components/responses/BomDetail' }
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '404': { description: No such draft }
+        '409': { $ref: '#/components/responses/StructureProblem' }
+        '422': { $ref: '#/components/responses/StructureProblem' }
+    delete:
+      operationId: discardBomDraft
+      description: Requires manufacturing.bom-revision.draft. Discards a draft; released revisions cannot be deleted (409 revision_released).
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+        - { in: query, name: expected_version, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '204': { description: Draft discarded }
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '404': { description: No such draft }
+        '409': { $ref: '#/components/responses/StructureProblem' }
+  /v1/manufacturing/boms/{sku}/{revision}/lines/{component}:
+    put:
+      operationId: setBomDraftLine
+      description: >
+        Requires manufacturing.bom-revision.draft and master-data.article.read. Adds or changes one component
+        line of a draft. A supplied revision pins an existing assembly; omit it for a purchased or raw component.
+        Quantities are whole EA. Self reference and cycles are rejected.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+        - { in: path, name: component, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LineChange' }
+            example: { expected_version: 3, pieces: 8 }
+      responses:
+        '200': { $ref: '#/components/responses/BomDetail' }
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '404': { description: No such draft }
+        '409': { $ref: '#/components/responses/StructureProblem' }
+        '413': { description: Body exceeds 32768 bytes }
+        '422': { $ref: '#/components/responses/StructureProblem' }
+        '503': { description: Article owner unavailable }
+    delete:
+      operationId: removeBomDraftLine
+      description: Requires manufacturing.bom-revision.draft. Removes one component line of a draft.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+        - { in: path, name: component, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: query, name: expected_version, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200': { $ref: '#/components/responses/BomDetail' }
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '404': { description: No such draft or line }
+        '409': { $ref: '#/components/responses/StructureProblem' }
+  /v1/manufacturing/boms/{sku}/{revision}/validate:
+    post:
+      operationId: validateBomDraft
+      description: >
+        Requires manufacturing.bom-revision.draft and master-data.article.read. Reports blocking errors and
+        warnings (Article lifecycle, new-document use, missing components, cycles) without changing anything.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VersionToken' }
+      responses:
+        '200':
+          description: Validation report; valid is false when any issue has severity error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ValidationReport' }
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '404': { description: No such draft }
+        '503': { description: Article owner unavailable }
+  /v1/manufacturing/boms/{sku}/{revision}/release:
+    post:
+      operationId: releaseBomRevision
+      description: >
+        Requires manufacturing.bom-revision.release and master-data.article.read. Releases a valid draft at the
+        expected_version. The revision then becomes immutable and is visible to requirements:preview and Inventory
+        planning. A blocking issue returns 409 release_blocked with the issues.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VersionToken' }
+      responses:
+        '200': { $ref: '#/components/responses/BomDetail' }
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '404': { description: No such draft }
+        '409': { $ref: '#/components/responses/StructureProblem' }
+        '422': { $ref: '#/components/responses/StructureProblem' }
+        '503': { description: Article owner unavailable }
+  /v1/manufacturing/explosions:
+    get:
+      operationId: explodeBom
+      description: >
+        Requires manufacturing.plan.read. Deterministic multi-level explosion of one released revision with exact
+        integer arithmetic. This is a gross BOM requirement; it considers no stock, reservation or purchasing.
+        Without revision exactly one revision effective on as_of must exist, otherwise 409 ambiguous_revision
+        lists the candidates; the newest revision is never chosen silently. Limits: depth 16, 1024 edges.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: query, name: revision, schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+        - { in: query, name: quantity, schema: { type: string, pattern: '^[1-9][0-9]*$', default: '1' }, description: 'Pieces of the root, 1 to 1000000' }
+        - { in: query, name: view, schema: { type: string, enum: [full, tree, summary], default: full } }
+        - { in: query, name: as_of, schema: { type: string, format: date } }
+      responses:
+        '200':
+          description: Hierarchy with per-parent and extended quantities plus aggregated totals.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Explosion' }
+              example:
+                basis: gross
+                root: { sku: MACHINE-A, revision: A, identifier: MACHINE-A/A, name: Machine A, source: authored }
+                quantity: '10'
+                unit: EA
+                edges: 9
+                depth: 3
+                materials:
+                  - { sku: MOTOR, name: Motor, quantity: '20', unit: EA }
+                  - { sku: SCREW-M8, name: Screw M8, quantity: '360', unit: EA }
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '404': { description: No such released revision }
+        '409': { $ref: '#/components/responses/StructureProblem' }
+        '422': { $ref: '#/components/responses/StructureProblem' }
+  /v1/manufacturing/where-used/{sku}:
+    get:
+      operationId: whereUsed
+      description: >
+        Requires manufacturing.plan.read. Reverse traversal over released revisions through indexed level-wise
+        queries. mode paths (default) returns every maximal top-level to component path with its quantity per
+        top-level piece; direct lists parents only; top-level groups paths by finished product. Results are
+        ordered by cursor and paged with after. complete false states that a limit (depth 16, 5000 paths,
+        20000 documents) stopped the search; it is never silently truncated.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ArticleSku' } }
+        - { in: query, name: revision, description: 'Only lines pinning this revision of the SKU', schema: { $ref: '#/components/schemas/BomRevisionCode' } }
+        - { in: query, name: mode, schema: { type: string, enum: [paths, direct, top-level], default: paths } }
+        - { in: query, name: as_of, schema: { type: string, format: date } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+        - { in: query, name: after, schema: { type: string } }
+      responses:
+        '200':
+          description: Usage items for the component.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WhereUsed' }
+              example:
+                component: SCREW-M8
+                mode: paths
+                items:
+                  - cursor: 'MACHINE-A/A>DRIVE/A'
+                    relation: indirect
+                    top_level: { sku: MACHINE-A, revision: A, identifier: MACHINE-A/A, name: Machine A }
+                    steps:
+                      - { sku: MACHINE-A, revision: A, identifier: MACHINE-A/A, name: Machine A, pieces: 2 }
+                      - { sku: DRIVE, revision: A, identifier: DRIVE/A, name: Drive module, pieces: 8 }
+                    quantity_per_top_level_piece: '16'
+                next_after: null
+                complete: true
+        '400': { $ref: '#/components/responses/StructureProblem' }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing required grant or scope membership }
+        '422': { $ref: '#/components/responses/StructureProblem' }
 components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -254,6 +551,16 @@ components:
                       properties:
                         article_id: { type: string, format: uuid }
                         name: { type: string }
+    StructureProblem:
+      description: Problem document with a stable code and optional per-line issues.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/StructureProblem' }
+    BomDetail:
+      description: One BOM revision with its component lines and, for authored revisions, its revision history.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/BomDetail' }
     RunRelease:
       description: Immutable Manufacturing instructions; not evidence of posted stock or current readiness.
       headers:
@@ -423,3 +730,233 @@ components:
         pieces: { type: string, pattern: '^[1-9][0-9]*$' }
         revision: { type: [string, 'null'] }
         children: { type: array, items: { $ref: '#/components/schemas/Node' } }
+    BomStatus: { type: string, enum: [draft, released] }
+    BomSummary:
+      type: object
+      required: [sku, revision, identifier, name, status, source, version, line_count]
+      properties:
+        sku: { $ref: '#/components/schemas/ArticleSku' }
+        revision: { $ref: '#/components/schemas/BomRevisionCode' }
+        identifier: { type: string, description: SKU/REVISION for display }
+        name: { type: string }
+        status: { $ref: '#/components/schemas/BomStatus' }
+        source: { type: string, enum: [authored, seeded] }
+        version: { type: integer, description: Optimistic concurrency token }
+        line_count: { type: integer }
+        valid_from: { type: string, format: date }
+        valid_to: { type: string, format: date }
+        effective: { type: boolean, description: Present when as_of was supplied }
+        released_at: { type: string, format: date-time }
+    BomListing:
+      type: object
+      required: [items, next_after]
+      properties:
+        items:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/BomSummary'
+              - type: object
+                required: [usage]
+                properties:
+                  usage: { type: string, enum: [subassembly, top_level] }
+        next_after:
+          oneOf:
+            - { type: 'null' }
+            - type: object
+              required: [key, sku, revision]
+              properties:
+                key: { type: string }
+                sku: { type: string }
+                revision: { type: string }
+    BomLine:
+      type: object
+      required: [position, sku, name, pieces, unit, kind]
+      properties:
+        position: { type: integer }
+        sku: { $ref: '#/components/schemas/ArticleSku' }
+        name: { type: string }
+        revision: { $ref: '#/components/schemas/BomRevisionCode' }
+        pieces: { type: integer, minimum: 1, maximum: 1000000 }
+        unit: { type: string, const: EA }
+        kind: { type: string, enum: [assembly, component] }
+        article:
+          type: object
+          properties:
+            lifecycle: { type: string, enum: [draft, active, phase_out, obsolete, blocked] }
+            new_document_use: { type: string, enum: [allowed, discouraged, denied] }
+            replacement_count: { type: integer }
+    StructureIssue:
+      type: object
+      required: [severity, code, detail]
+      properties:
+        severity: { type: string, enum: [error, warning] }
+        code: { type: string }
+        sku: { type: string }
+        revision: { type: string }
+        detail: { type: string }
+    BomDetail:
+      allOf:
+        - $ref: '#/components/schemas/BomSummary'
+        - type: object
+          required: [lines]
+          properties:
+            usage: { type: string, enum: [subassembly, top_level] }
+            note: { type: string }
+            based_on_revision: { type: string }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+            lines: { type: array, items: { $ref: '#/components/schemas/BomLine' } }
+            revisions: { type: array, items: { $ref: '#/components/schemas/BomSummary' } }
+            article_status: { type: string, const: unavailable }
+            warnings: { type: array, items: { $ref: '#/components/schemas/StructureIssue' } }
+    CreateBomDraft:
+      type: object
+      additionalProperties: false
+      required: [sku, revision]
+      properties:
+        sku: { $ref: '#/components/schemas/ArticleSku' }
+        revision: { $ref: '#/components/schemas/BomRevisionCode' }
+        based_on: { $ref: '#/components/schemas/BomRevisionCode' }
+        lines:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/BomComponentPin' }
+        valid_from: { type: string, format: date }
+        valid_to: { type: string, format: date }
+        note: { type: string }
+    LineChange:
+      type: object
+      additionalProperties: false
+      required: [expected_version, pieces]
+      properties:
+        expected_version: { type: integer, minimum: 1 }
+        pieces: { type: integer, minimum: 1, maximum: 1000000 }
+        revision: { $ref: '#/components/schemas/BomRevisionCode' }
+        unit: { type: string, const: EA }
+    DraftProperties:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: { type: integer, minimum: 1 }
+        valid_from: { type: [string, 'null'], format: date }
+        valid_to: { type: [string, 'null'], format: date }
+        note: { type: [string, 'null'] }
+    VersionToken:
+      type: object
+      properties:
+        expected_version: { type: integer, minimum: 1 }
+    ValidationReport:
+      type: object
+      required: [valid, version, issues]
+      properties:
+        valid: { type: boolean }
+        version: { type: integer }
+        issues: { type: array, items: { $ref: '#/components/schemas/StructureIssue' } }
+        gross_requirement_for_1000:
+          type: object
+          description: Gross requirement for 1000 pieces, present when the draft is structurally valid.
+          properties:
+            materials: { type: array, items: { $ref: '#/components/schemas/StructureTotal' } }
+            assemblies: { type: array, items: { $ref: '#/components/schemas/StructureTotal' } }
+    StructureProblem:
+      type: object
+      required: [status, code, detail]
+      properties:
+        status: { type: integer }
+        code:
+          type: string
+          description: >
+            Examples: stale_revision, revision_released, pin_exists, release_blocked, ambiguous_revision (409);
+            cycle, self_reference, article_missing, article_not_usable, missing_assembly, empty_assembly,
+            unsupported_unit, invalid_line, quantity_overflow, structure_limit_exceeded, invalid_effectivity (422);
+            invalid_query, invalid_body, invalid_identifier (400).
+        detail: { type: string }
+        issues: { type: array, items: { $ref: '#/components/schemas/StructureIssue' } }
+    StructureTotal:
+      type: object
+      required: [sku, name, quantity, unit]
+      properties:
+        sku: { type: string }
+        name: { type: string }
+        revision: { type: string }
+        quantity: { type: string, pattern: '^[1-9][0-9]*$' }
+        unit: { type: string, const: EA }
+    StructureNode:
+      type: object
+      required: [sku, name, kind, level, path, pieces_per_parent, quantity, unit, children]
+      properties:
+        sku: { type: string }
+        name: { type: string }
+        revision: { type: string }
+        kind: { type: string, enum: [assembly, component] }
+        level: { type: integer }
+        path: { type: string }
+        pieces_per_parent: { type: integer }
+        quantity: { type: string, description: Extended quantity for the requested root quantity }
+        unit: { type: string }
+        effective: { type: boolean }
+        children: { type: array, items: { $ref: '#/components/schemas/StructureNode' } }
+    Explosion:
+      type: object
+      required: [basis, root, quantity, unit, edges, depth]
+      properties:
+        basis: { type: string, const: gross }
+        root:
+          type: object
+          required: [sku, revision, identifier, name, source]
+          properties:
+            sku: { type: string }
+            revision: { type: string }
+            identifier: { type: string }
+            name: { type: string }
+            source: { type: string, enum: [authored, seeded] }
+        quantity: { type: string }
+        unit: { type: string, const: EA }
+        as_of: { type: string, format: date }
+        edges: { type: integer }
+        depth: { type: integer }
+        tree: { type: array, items: { $ref: '#/components/schemas/StructureNode' } }
+        materials: { type: array, items: { $ref: '#/components/schemas/StructureTotal' } }
+        assemblies: { type: array, items: { $ref: '#/components/schemas/StructureTotal' } }
+    UsageAssembly:
+      type: object
+      required: [sku, revision, identifier, name]
+      properties:
+        sku: { type: string }
+        revision: { type: string }
+        identifier: { type: string }
+        name: { type: string }
+    WhereUsed:
+      type: object
+      required: [component, mode, items, next_after, complete]
+      properties:
+        component: { type: string }
+        mode: { type: string, enum: [paths, direct, top-level] }
+        as_of: { type: string, format: date }
+        items:
+          type: array
+          items:
+            type: object
+            required: [cursor]
+            properties:
+              cursor: { type: string }
+              relation: { type: string, enum: [direct, indirect] }
+              parent: { $ref: '#/components/schemas/UsageAssembly' }
+              pieces: { type: integer }
+              top_level: { $ref: '#/components/schemas/UsageAssembly' }
+              steps:
+                type: array
+                items:
+                  allOf:
+                    - $ref: '#/components/schemas/UsageAssembly'
+                    - type: object
+                      required: [pieces]
+                      properties:
+                        pieces: { type: integer, description: Pieces of the next element on the path per one piece of this assembly }
+              path_count: { type: integer }
+              quantity_per_top_level_piece: { type: string }
+        next_after: { type: [string, 'null'] }
+        complete: { type: boolean }
+        incomplete_reason: { type: string }

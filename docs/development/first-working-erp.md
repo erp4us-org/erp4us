@@ -22,6 +22,10 @@ python3 tests/integration/manufacturing.py
 
 The synthetic issuer is only for automated fixture tests, not user authentication. Run `npm ci` then `npm start` from `ui/`; `ERP4US_MANUFACTURING_E2E=1 npm run test:e2e` exercises the planning view through the running API. Stop the isolated project with its same Compose files and project name.
 
+### Author, explode and trace BOM structures
+
+Revision-aware drafts, release, a BOM directory, multi-level explosion and where-used paths are described in [BOM structures](bom-structure.md). The simple write below remains supported.
+
 ### Author a planning BOM without seed data
 
 In the [Manufacturing v1 API](../../contracts/openapi/manufacturing-v1.yaml), a planner with `manufacturing.bom-revision.create` and `master-data.article.read` in the same scope can `POST /v1/manufacturing/bom-revisions`. For example, register `FIELD-KIT` and `FIELD-CLIP` in Master Data, then send `{"sku":"FIELD-KIT","revision":"A","components":[{"sku":"FIELD-CLIP","pieces":4}]}`. With `manufacturing.plan.read`, read `/v1/manufacturing/bom-revisions/FIELD-KIT/A` and preview three kits with `{"sku":"FIELD-KIT","revision":"A","pieces":"3"}` to obtain 12 clips. Supply a component revision to pin an existing recipe in the same scope. A service-only Article needs no BOM; no definitions are created from the Article catalog automatically.
