@@ -16,6 +16,7 @@ use uuid::Uuid;
 pub(crate) mod directory;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod dispatch;
+mod quotation;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct SavedOrder {
@@ -132,7 +133,7 @@ impl SavedOrder {
     }
 
     pub(crate) fn is_retry(&self, scope: Scope, input: &CreateDraft) -> bool {
-        if self.created_by != scope.actor.to_string() {
+        if self.draft.has_quotation_source() || self.created_by != scope.actor.to_string() {
             return false;
         }
         let original = CreateDraft {
@@ -143,7 +144,8 @@ impl SavedOrder {
     }
 
     pub(crate) fn is_same_command_as(&self, other: &Self) -> bool {
-        self.created_by == other.created_by
+        !other.draft.has_quotation_source()
+            && self.created_by == other.created_by
             && self.input == other.input
             && self.shipment_terms == other.shipment_terms
     }
@@ -180,6 +182,8 @@ pub(crate) struct Store {
     db: Database,
     orders: Collection<SavedOrder>,
     sequences: Collection<Sequence>,
+    quotations: Collection<quotation::SavedQuotation>,
+    quotation_sequences: Collection<Sequence>,
 }
 
 #[derive(Deserialize)]
@@ -237,10 +241,13 @@ impl Store {
                 .write_concern(WriteConcern::majority())
                 .build(),
         );
+        let (quotations, quotation_sequences) = quotation::open(&db).await?;
         Ok(Self {
             db,
             orders,
             sequences,
+            quotations,
+            quotation_sequences,
         })
     }
 
@@ -251,12 +258,8 @@ impl Store {
     pub(crate) async fn insert(&self, order: &SavedOrder) -> Result<Insert, Error> {
         match self.orders.insert_one(order).await {
             Ok(_) => Ok(Insert::Created),
-            Err(error) => match error.kind.as_ref() {
-                ErrorKind::Write(WriteFailure::WriteError(error)) if error.code == 11000 => {
-                    Ok(Insert::AlreadyExists)
-                }
-                _ => Err(error),
-            },
+            Err(error) if duplicate_key(&error) => Ok(Insert::AlreadyExists),
+            Err(error) => Err(error),
         }
     }
 
@@ -432,4 +435,8 @@ fn order_filter(scope: Scope, id: Uuid) -> Document {
     let mut filter = scoped(scope);
     filter.insert("draft.id", id.to_string());
     filter
+}
+
+fn duplicate_key(error: &Error) -> bool {
+    matches!(error.kind.as_ref(), ErrorKind::Write(WriteFailure::WriteError(error)) if error.code == 11000)
 }

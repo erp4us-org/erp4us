@@ -1,11 +1,146 @@
 openapi: 3.1.0
 info:
-  title: erp4us Sales orders
+  title: erp4us Sales
   version: 1.0.0
-  description: Scoped order with one whole-piece, EUR-priced catalog line in this preview. Confirmation commits the commercial snapshot and a pending event, not an inventory reservation. Ship-complete dispatch is a separate proposed operation.
+  description: Scoped quotations and orders with one whole-piece, EUR-priced catalog line. Order confirmation commits the commercial snapshot and a pending event, not an inventory reservation. Ship-complete dispatch is a separate proposed operation.
 security:
   - AccessToken: []
 paths:
+  /v1/sales/quotations:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: createSalesQuotation
+      description: Requires sales.quotation.draft.write and upstream customer and product read grants. The creator can retry the identical command to recover the original draft.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateQuotation' }
+      responses:
+        '201': { $ref: '#/components/responses/Quotation' }
+        '200': { $ref: '#/components/responses/Quotation' }
+        '409': { description: Quotation ID in use by another actor or command }
+        '422': { description: 'Invalid customer, product revision or quantity' }
+        default: { $ref: '#/components/responses/QuotationFailure' }
+    get:
+      operationId: listSalesQuotations
+      description: Requires sales.quotation.read. The exclusive cursor sorts by quotation UUID within the verified scope.
+      parameters:
+        - in: query
+          name: after
+          schema: { $ref: '#/components/schemas/DirectoryUuid' }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+      responses:
+        '200':
+          description: A scoped page of quotations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_after]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Quotation' } }
+                  next_after:
+                    oneOf:
+                      - $ref: '#/components/schemas/DirectoryUuid'
+                      - type: 'null'
+        default: { $ref: '#/components/responses/QuotationFailure' }
+  /v1/sales/quotations/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/QuotationId'
+    get:
+      operationId: getSalesQuotation
+      description: Requires sales.quotation.read.
+      responses:
+        '200': { $ref: '#/components/responses/Quotation' }
+        '404': { $ref: '#/components/responses/QuotationMissing' }
+        default: { $ref: '#/components/responses/QuotationFailure' }
+    put:
+      operationId: updateSalesQuotationDraft
+      description: Requires sales.quotation.draft.write and upstream customer and product read grants. Replaces the offer and resolves fresh snapshots at the expected draft revision.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateQuotation' }
+      responses:
+        '200': { $ref: '#/components/responses/Quotation' }
+        '404': { $ref: '#/components/responses/QuotationMissing' }
+        '409': { $ref: '#/components/responses/QuotationConflict' }
+        '422': { description: 'Invalid customer, product revision or quantity' }
+        default: { $ref: '#/components/responses/QuotationFailure' }
+  /v1/sales/quotations/{id}/issue:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/QuotationId'
+    post:
+      operationId: issueSalesQuotation
+      description: Requires sales.quotation.issue. Freezes the draft, assigns a number and records the exclusive validity deadline. Does not deliver the quotation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IssueQuotation' }
+      responses:
+        '200': { $ref: '#/components/responses/Quotation' }
+        '404': { $ref: '#/components/responses/QuotationMissing' }
+        '409': { $ref: '#/components/responses/QuotationConflict' }
+        '422': { description: Validity instant is malformed or is not in the future }
+        default: { $ref: '#/components/responses/QuotationFailure' }
+  /v1/sales/quotations/{id}/accept:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/QuotationId'
+    post:
+      operationId: acceptSalesQuotation
+      description: Requires sales.quotation.record-decision. Records customer acceptance of the effective issued revision.
+      requestBody: { $ref: '#/components/requestBodies/QuotationDecision' }
+      responses:
+        '200': { $ref: '#/components/responses/Quotation' }
+        '404': { $ref: '#/components/responses/QuotationMissing' }
+        '409': { $ref: '#/components/responses/QuotationConflict' }
+        default: { $ref: '#/components/responses/QuotationFailure' }
+  /v1/sales/quotations/{id}/decline:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/QuotationId'
+    post:
+      operationId: declineSalesQuotation
+      description: Requires sales.quotation.record-decision. Records customer refusal of the effective issued revision.
+      requestBody: { $ref: '#/components/requestBodies/QuotationDecision' }
+      responses:
+        '200': { $ref: '#/components/responses/Quotation' }
+        '404': { $ref: '#/components/responses/QuotationMissing' }
+        '409': { $ref: '#/components/responses/QuotationConflict' }
+        default: { $ref: '#/components/responses/QuotationFailure' }
+  /v1/sales/quotations/{id}/conversion:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/QuotationId'
+    post:
+      operationId: convertSalesQuotation
+      description: Requires sales.quotation.convert and sales.order.draft.create. Stores one linked order draft from the accepted revision. No order confirmation, order number or event is produced.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConvertQuotation' }
+      responses:
+        '201': { $ref: '#/components/responses/Draft' }
+        '200': { $ref: '#/components/responses/Draft' }
+        '404': { $ref: '#/components/responses/QuotationMissing' }
+        '409': { description: 'Stale revision, invalid state, reused order ID or non-matching conversion retry' }
+        default: { $ref: '#/components/responses/QuotationFailure' }
   /v1/sales/orders:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -233,9 +368,24 @@ components:
   parameters:
     Tenant: { name: X-Erp4us-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
     Organization: { name: X-Erp4us-Organization, in: header, required: true, schema: { type: string, format: uuid } }
+    QuotationId: { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
+  requestBodies:
+    QuotationDecision:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/QuotationDecisionCommand' }
   headers:
     DispatchNoStore: { required: true, schema: { type: string, const: no-store } }
   responses:
+    Quotation:
+      description: Saved offer snapshot and lifecycle evidence
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Quotation' }
+    QuotationMissing: { description: No matching quotation in the authorized scope }
+    QuotationConflict: { description: Stale revision or lifecycle transition not permitted }
+    QuotationFailure: { description: 'Invalid request (400), identity or permission denied (401 or 403), body too large (413), wrong media type (415), or storage or owner unavailable (503)' }
     Draft:
       description: Saved draft with captured references
       content:
@@ -261,6 +411,91 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Dispatch' }
   schemas:
+    QuotationNumber:
+      type: string
+      pattern: '^SQ-(?!00000000(?![\s\S]))(?:[0-9]{8}|[1-9][0-9]{8,18})(?![\s\S])'
+    ExpectedQuotationRevision: { type: integer, minimum: 1, maximum: 4294967295 }
+    QuotationOfferInput:
+      type: object
+      additionalProperties: false
+      required: [customer_id, sku, product_revision, pieces]
+      properties:
+        customer_id: { $ref: '#/components/schemas/DirectoryUuid' }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+        product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
+        pieces: { $ref: '#/components/schemas/DispatchPieces' }
+    CreateQuotation:
+      type: object
+      additionalProperties: false
+      required: [id, offer]
+      properties:
+        id: { $ref: '#/components/schemas/DirectoryUuid' }
+        offer: { $ref: '#/components/schemas/QuotationOfferInput' }
+    UpdateQuotation:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, offer]
+      properties:
+        expected_revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
+        offer: { $ref: '#/components/schemas/QuotationOfferInput' }
+    IssueQuotation:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, valid_until]
+      properties:
+        expected_revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
+        valid_until: { type: string, format: date-time }
+    QuotationDecisionCommand:
+      type: object
+      additionalProperties: false
+      required: [expected_revision]
+      properties:
+        expected_revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
+    ConvertQuotation:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, command_id, order_id]
+      properties:
+        expected_revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
+        command_id: { $ref: '#/components/schemas/DirectoryUuid' }
+        order_id: { $ref: '#/components/schemas/DirectoryUuid' }
+    QuotationSource:
+      type: object
+      required: [id, quotation_number, accepted_revision]
+      properties:
+        id: { $ref: '#/components/schemas/DirectoryUuid' }
+        quotation_number: { $ref: '#/components/schemas/QuotationNumber' }
+        accepted_revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
+    Quotation:
+      type: object
+      required: [id, revision, status, created_at, updated_at, offer]
+      properties:
+        id: { $ref: '#/components/schemas/DirectoryUuid' }
+        revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
+        status: { enum: [draft, issued, accepted, declined, expired] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        offer: { $ref: '#/components/schemas/CommercialSnapshot' }
+        quotation_number: { $ref: '#/components/schemas/QuotationNumber' }
+        issued_at: { type: string, format: date-time }
+        issued_by: { $ref: '#/components/schemas/DirectoryUuid' }
+        issued_revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
+        valid_until: { type: string, format: date-time, description: Exclusive cutoff for an undecided offer }
+        decision:
+          type: object
+          required: [outcome, decided_at, recorded_by, revision]
+          properties:
+            outcome: { enum: [accepted, declined] }
+            decided_at: { type: string, format: date-time }
+            recorded_by: { $ref: '#/components/schemas/DirectoryUuid' }
+            revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
+        conversion:
+          type: object
+          required: [order_id, converted_at, converted_by]
+          properties:
+            order_id: { $ref: '#/components/schemas/DirectoryUuid' }
+            converted_at: { type: string, format: date-time }
+            converted_by: { $ref: '#/components/schemas/DirectoryUuid' }
     DirectoryUuid:
       type: string
       format: uuid
@@ -379,12 +614,19 @@ components:
                 confirmation_event_id: { type: string, format: uuid }
     Snapshot:
       type: object
-      required: [id, status, revision, created_at, customer, line, currency, total]
+      allOf:
+        - $ref: '#/components/schemas/CommercialSnapshot'
+      required: [id, status, revision, created_at]
       properties:
         id: { type: string, format: uuid }
         status: { enum: [draft, confirmed] }
         revision: { type: integer, minimum: 1 }
         created_at: { type: string, format: date-time }
+        source_quotation: { $ref: '#/components/schemas/QuotationSource' }
+    CommercialSnapshot:
+      type: object
+      required: [customer, line, currency, total]
+      properties:
         customer:
           type: object
           required: [id, revision, code, name, profile]
