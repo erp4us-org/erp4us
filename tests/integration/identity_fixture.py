@@ -140,6 +140,11 @@ def initialize():
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                         "permissions": ["inventory.warehouse-stock.reserve"]}],
         },
+        "synthetic-order-settlement-operator": {
+            "actor_id": "678c5499-ffd0-42dd-9ace-cfd5330a1886",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["inventory.warehouse-stock.settle"]}],
+        },
         "synthetic-classification-reader": {
             "actor_id": "ad4009d3-a482-4849-b1fb-818678297f72",
             "grants": [

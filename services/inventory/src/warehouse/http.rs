@@ -1,6 +1,7 @@
 use super::{
-    Layout, Location, MAX_PAGE, Reject, Warehouse, journal, order_admission, reservation, stock,
-    store, transfer, valid_code, valid_name,
+    Layout, Location, MAX_PAGE, Reject, Warehouse, journal,
+    order_admission::{self, settlement},
+    reservation, stock, store, transfer, valid_code, valid_name,
 };
 use crate::{
     netting,
@@ -8,7 +9,7 @@ use crate::{
 };
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header, uri::Authority},
     routing::{get, post},
 };
@@ -33,6 +34,13 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
         .route(
             "/v1/inventory/order-admissions/{order_id}/{line_id}",
             get(get_order_admission).put(admit_order),
+        )
+        .route(
+            "/v1/inventory/order-admissions/{order_id}/{line_id}/settlement",
+            get(get_order_settlement)
+                .put(settle_order)
+                // This command echoes up to 256 exact bin commitments.
+                .layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/v1/inventory/warehouses", get(warehouses).post(create))
         .route(
@@ -685,6 +693,38 @@ async fn reserve_stock(
     ))
     .await
     .map(acknowledge)
+}
+
+async fn get_order_settlement(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path((order, line)): Path<(Uuid, Uuid)>,
+) -> Result<Json<settlement::Lifecycle>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, "inventory.reservation.read")?;
+    bounded(settlement::get(&state.db, scope, id(order)?, id(line)?))
+        .await
+        .map(Json)
+}
+
+async fn settle_order(
+    State(state): State<Inventory>,
+    Extension(peer): Extension<Option<Authority>>,
+    headers: HeaderMap,
+    Path((order, line)): Path<(Uuid, Uuid)>,
+    payload: Result<Json<settlement::Command>, JsonRejection>,
+) -> Result<(StatusCode, Json<settlement::Settlement>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, SETTLE_RESERVATION)?;
+    let (order, line) = (id(order)?, id(line)?);
+    let command = body(payload)?;
+    if !command.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if peer.is_none() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    bounded(settlement::close(&state.db, scope, order, line, command))
+        .await
+        .map(acknowledge)
 }
 
 async fn get_reservation(

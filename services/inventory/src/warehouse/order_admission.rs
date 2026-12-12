@@ -1,6 +1,7 @@
 //! A located admission owns the same scoped Sales line key as a legacy
 //! reservation. Only one representation can claim that line.
 mod sales;
+pub(super) mod settlement;
 
 use super::{Reject, stock, store};
 use crate::{consumer::ConfirmedOrder, line_key, netting::Item, preview, stock_admission};
@@ -51,7 +52,8 @@ pub(super) struct Admission {
     commitments: Vec<Commitment>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Commitment {
     location_id: Uuid,
     quantity: String,

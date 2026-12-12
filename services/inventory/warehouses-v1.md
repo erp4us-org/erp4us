@@ -227,15 +227,12 @@ flows pin their stock or holds to a warehouse and have no cross-warehouse
 handoff. Cross-warehouse movement is deferred until the owner can establish
 destination eligibility and journal a linked issue and receipt without
 changing those holds or implying an ownership or valuation change.
-General bin-aware Sales reservation and replenishment require a versioned
-commitment with per-bin allocation identities and an explicit destination
-policy for posting or assigning later receipts. Today v1 cancellation,
-production input/output and ship-complete posting identify holds by their
-original pool stock key; their current contracts cannot identify or settle
-a bin hold. They must adopt the same versioned commitment before located
-stock can satisfy those workflows. Until then keep the two kinds of demand
-separate; do not make a located reservation on behalf of an existing
-unlocated hold or use the settlement to post a v1 production/dispatch effect.
+The [located order lifecycle](README.md#review-and-settle-a-located-order-commitment)
+records verified Sales line commitments and their Inventory-only terminal
+settlement separately from individual bin reservations. The existing v1
+cancellation, production and ship-complete contracts address unlocated pool
+holds. Keep those claims separate. Later receipt assignment to located
+shortages requires an explicit destination and commitment reference.
 Fixed receipt locations, automatic picking, special stocks, lot/serial
 tracking, Kanban and negative-stock exceptions remain separate.
 The legacy local `articleId` fixture and isolated exact-decimal rehearsal are

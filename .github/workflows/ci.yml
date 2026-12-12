@@ -430,7 +430,7 @@ jobs:
           compose run --rm -T inventory-seed
           compose up --no-build -d inventory-worker
           python3 tests/integration/sales_inventory.py
-      - name: Admit confirmed Sales lines to configured warehouses and replay located commitments
+      - name: Admit and settle located Sales order commitments against live owners
         run: |
           docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f tests/integration/compose.order-admission.yaml up --no-build -d inventory
           python3 tests/integration/inventory_order_admission.py
