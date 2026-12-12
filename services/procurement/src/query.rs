@@ -58,6 +58,7 @@ const READ_PARTNERS_PERMISSION: &str = "master-data.partner.read";
 const READ_PURCHASE_PERMISSION: &str = "procurement.purchase-order.read";
 const ISSUE_PURCHASE_PERMISSION: &str = "procurement.purchase-order.issue";
 const READ_RECEIPT_SOURCE_PERMISSION: &str = "procurement.purchase-order.receipt-source.read";
+const PURCHASE_ORDER_NUMBERS_HEADER: &str = "purchase-order-numbers";
 
 #[derive(Clone)]
 struct Api {
@@ -515,7 +516,7 @@ async fn issue_purchase_batch(
     State(api): State<Api>,
     Path(plan): Path<String>,
     request: Request,
-) -> Result<(StatusCode, Json<IssuedBatch>), StatusCode> {
+) -> Result<(StatusCode, HeaderMap, Json<IssuedBatch>), StatusCode> {
     let identity = purchase_identity(&api.auth, request.headers(), true)?;
     let plan_id = canonical_uuid(&plan).ok_or(StatusCode::BAD_REQUEST)?;
     let Json(JsonObject(intent)) = Json::<JsonObject<IssueIntent>>::from_request(request, &api)
@@ -544,7 +545,21 @@ async fn issue_purchase_batch(
             purchase_store::Saved::Created(batch) => (StatusCode::CREATED, batch),
             purchase_store::Saved::Replay(batch) => (StatusCode::OK, batch),
         };
-        Ok((status, Json(batch.try_into()?)))
+        let body = IssuedBatch::try_from(batch)?;
+        let mut headers = HeaderMap::new();
+        if let Some(numbers) = body
+            .purchase_orders
+            .iter()
+            .map(|order| order.purchase_order_number.as_deref())
+            .collect::<Option<Vec<_>>>()
+        {
+            headers.insert(
+                PURCHASE_ORDER_NUMBERS_HEADER,
+                HeaderValue::from_str(&numbers.join(","))
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            );
+        }
+        Ok((status, headers, Json(body)))
     })
     .await
 }

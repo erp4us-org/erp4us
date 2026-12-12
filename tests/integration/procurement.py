@@ -79,9 +79,9 @@ ignored = subprocess.check_output([*cargo, '--', '--ignored', '--list'], text=Tr
 for owner_test in owner_tests:
     if f'{owner_test}: test' not in ignored.splitlines():
         raise RuntimeError(f'expected ignored Procurement test not found: {owner_test}')
-with fixture_replica_set('procurement_lifecycle_test') as (uri, _, _):
-    scoped_uri = urlsplit(uri)._replace(path='/procurement_lifecycle_test').geturl()
-    for owner_test in owner_tests:
+for owner_test in owner_tests:
+    with fixture_replica_set('procurement_lifecycle_test') as (uri, _, _):
+        scoped_uri = urlsplit(uri)._replace(path='/procurement_lifecycle_test').geturl()
         subprocess.run(
             [*cargo, '--', '--ignored', '--exact', owner_test],
             env=dict(os.environ, PROCUREMENT_LIFECYCLE_TEST_MONGO_URI=scoped_uri),

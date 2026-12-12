@@ -118,15 +118,23 @@ async fn start(
     (address, server)
 }
 
-async fn post(address: SocketAddr, path: &str, body: &Value) -> (StatusCode, Value) {
-    request_json(
+async fn post(
+    address: SocketAddr,
+    path: &str,
+    body: &Value,
+) -> (StatusCode, Value, Option<String>) {
+    let (status, body, headers) = request_json(
         address,
         path,
         Method::POST,
         headers(TENANT, ORG),
         Some(body),
     )
-    .await
+    .await;
+    let numbers = headers
+        .get(PURCHASE_ORDER_NUMBERS_HEADER)
+        .map(|value| value.to_str().unwrap().to_owned());
+    (status, body, numbers)
 }
 
 async fn get_local(address: SocketAddr, path: &str) -> Value {
@@ -159,10 +167,11 @@ async fn send_issue_without_reading_reply(
 #[ignore = "requires PROCUREMENT_LIFECYCLE_TEST_MONGO_URI for a dedicated disposable replica set"]
 async fn mongo_numbers_and_lists_issued_orders_over_http() {
     let uri = env::var("PROCUREMENT_LIFECYCLE_TEST_MONGO_URI").expect("dedicated Mongo URI");
-    let db = Client::with_uri_str(uri).await.unwrap().database(&format!(
-        "procurement_directory_{}",
-        Uuid::new_v4().simple()
-    ));
+    let db = Client::with_uri_str(uri)
+        .await
+        .unwrap()
+        .default_database()
+        .expect("dedicated fixture database");
     let (_, legacy_plan, legacy) = receipt_fixture();
     let batches = db.collection::<Document>(BATCHES);
     batches.insert_one(&legacy).await.unwrap();
@@ -241,6 +250,7 @@ async fn mongo_numbers_and_lists_issued_orders_over_http() {
         (StatusCode::CREATED, StatusCode::OK) | (StatusCode::OK, StatusCode::CREATED)
     ));
     assert_eq!(first.1, replay.1);
+    assert_eq!(first.2, replay.2);
     assert_eq!(second.0, StatusCode::CREATED);
     assert_eq!(
         post(
@@ -326,7 +336,18 @@ async fn mongo_numbers_and_lists_issued_orders_over_http() {
     );
 
     let source = get_local(address, &format!("/receiver{first_path}/receipt-source")).await;
-    for issued in first.1["purchase_orders"].as_array().unwrap() {
+    let issued_orders = first.1["purchase_orders"].as_array().unwrap();
+    let header = issued_orders
+        .iter()
+        .map(|order| {
+            items.iter().find(|row| row["order"] == *order).unwrap()["purchase_order_number"]
+                .as_str()
+                .unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(first.2.as_deref(), Some(header.as_str()));
+    for issued in issued_orders {
         assert!(issued.get("purchase_order_number").is_none());
         for line in issued["lines"].as_array().unwrap() {
             assert!(source["lines"].as_array().unwrap().contains(&json!({
@@ -395,7 +416,11 @@ async fn mongo_numbers_and_lists_issued_orders_over_http() {
     let (reopened, server) = start(&db, None).await;
     assert_eq!(
         post(reopened, &collision_path, &collision_intent).await,
-        (StatusCode::OK, original)
+        (
+            StatusCode::OK,
+            original,
+            Some("PO-00000005,PO-00000006".into())
+        )
     );
     let old_path = format!("/v1/procurement/proposals/by-plan/{legacy_plan}/purchase-orders");
     let old_intent = legacy
@@ -412,7 +437,7 @@ async fn mongo_numbers_and_lists_issued_orders_over_http() {
             &serde_json::to_value(old_intent).unwrap()
         )
         .await,
-        (StatusCode::OK, get_local(reopened, &old_path).await)
+        (StatusCode::OK, get_local(reopened, &old_path).await, None)
     );
     assert_eq!(get_local(reopened, DIRECTORY).await, with_repaired_issue);
     assert_eq!(counter().await, 6);
@@ -425,5 +450,4 @@ async fn mongo_numbers_and_lists_issued_orders_over_http() {
         Some(legacy)
     );
     server.abort();
-    db.drop().await.unwrap();
 }

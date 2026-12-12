@@ -24,7 +24,8 @@ pub(super) async fn request(
     method: Method,
     headers: HeaderMap,
 ) -> (StatusCode, Value) {
-    request_json(address, path, method, headers, None).await
+    let (status, body, _) = request_json(address, path, method, headers, None).await;
+    (status, body)
 }
 
 pub(super) async fn request_json(
@@ -33,7 +34,7 @@ pub(super) async fn request_json(
     method: Method,
     mut headers: HeaderMap,
     body: Option<&Value>,
-) -> (StatusCode, Value) {
+) -> (StatusCode, Value, HeaderMap) {
     timeout(Duration::from_secs(8), async {
         let socket = TcpStream::connect(address).await.unwrap();
         let (mut client, connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
@@ -52,15 +53,16 @@ pub(super) async fn request_json(
             .unwrap();
         *request.headers_mut() = headers;
         let response = client.send_request(request).await.unwrap();
-        let status = response.status();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let (response, body) = response.into_parts();
+        let status = response.status;
+        let bytes = body.collect().await.unwrap().to_bytes();
         let value = if matches!(status, StatusCode::OK | StatusCode::CREATED) {
             serde_json::from_slice(&bytes).unwrap()
         } else {
             assert!(bytes.is_empty());
             Value::Null
         };
-        (status, value)
+        (status, value, response.headers)
     })
     .await
     .unwrap()

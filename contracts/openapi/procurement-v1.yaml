@@ -712,8 +712,8 @@ paths:
         for the complete draft total before grouping by verified supplier. At most one immutable
         batch per scoped plan. The same authorized actor and identical command replay the original
         batch; changed intent or another issue attempt conflicts. Each supplier order
-        in a new batch gets an immutable Procurement number in the same commit, visible
-        in the purchase order directory. Existing batches are not renumbered. A compatible selected
+        in a new batch gets an immutable Procurement number in the same commit, returned
+        in Purchase-Order-Numbers on issue and replay. Existing batches are not renumbered. A compatible selected
         quote is frozen on the issued line; the v1 response and receipt-source projection
         retain their existing fields and meaning. Review-only price evidence blocks issuance.
         This does not transmit to a supplier,
@@ -730,6 +730,7 @@ paths:
             Cache-Control:
               required: true
               schema: { type: string, const: no-store }
+            Purchase-Order-Numbers: { $ref: '#/components/headers/PurchaseOrderNumbers' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/IssuedPurchaseBatch' }
@@ -1008,6 +1009,12 @@ components:
       required: true
       schema: { $ref: '#/components/schemas/CanonicalId' }
   headers:
+    PurchaseOrderNumbers:
+      description: >
+        Comma-separated numbers in the same order as the purchase_orders array.
+        Returned by POST on first issue and exact replay of a numbered batch.
+        Omitted for historical unnumbered batches and on GET.
+      schema: { type: string, pattern: '^PO-[0-9]{8,19}(,PO-[0-9]{8,19}){0,31}$' }
     ReceiptNoStore:
       required: true
       schema: { type: string, const: no-store }
@@ -1067,6 +1074,7 @@ components:
     IssuedPurchaseBatch:
       description: Persisted local purchase order batch and original exact commercial snapshots
       headers:
+        Purchase-Order-Numbers: { $ref: '#/components/headers/PurchaseOrderNumbers' }
         Cache-Control:
           required: true
           schema: { type: string, const: no-store }

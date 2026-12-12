@@ -15,8 +15,10 @@ decimal sequence has at least eight digits, grows as needed, and does not reset
 or recycle. It is not a fiscal numbering scheme. The counter advance and batch
 are committed together on the Procurement MongoDB replica set. On an uncertain
 response, retry the same issue command as the same actor; no second assignment
-is made. Existing issue and batch responses, events and receipt source keys
-retain their UUID-based contracts.
+is made. Issue and exact replay of numbered batches return `Purchase-Order-Numbers`,
+a comma-separated list in the same order as the `purchase_orders` response array.
+The existing JSON bodies, events and receipt source keys retain their UUID-based
+contracts.
 
 The directory returns `purchase_order_number: null` for pre-existing issued
 orders. Show an unnumbered label and use the UUIDs for links and actions. Those
@@ -27,9 +29,9 @@ replay does not retrofit a number.
 
 Use `GET /v1/procurement/purchase-orders` with the authorized scope, exact
 filters and the returned `next_cursor`. Reset pagination when filters or scope
-change. After issue or replay, look up each returned `purchase_order_id` in
-the directory to retrieve its display number. Keep decimal strings exact; do not convert them to floating point for
-totals. Use `plan_id`, `order.purchase_order_id` and `purchase_line_id` to open
+change. Read the issue response header where available, or look up a returned
+`purchase_order_id` in the directory to retrieve its display number. Keep decimal
+strings exact for totals. Use `plan_id`, `order.purchase_order_id` and `purchase_line_id` to open
 the existing batch, supplier confirmation and receipt detail routes. The
 directory reports observed receipt facts with their sequence and timestamp where
 supported; `unknown` with null values means evidence is unavailable, including
