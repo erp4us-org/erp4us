@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.8.0
+  version: 0.9.0
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -1257,10 +1257,15 @@ paths:
       operationId: uploadArticleImage
       description: >
         Requires master-data.article-image.write. The body is the raw image (PNG, JPEG or WebP) with a matching
-        Content-Type. Content is validated structurally, not trusted from the header, and is limited by the
-        configured size (default 5 MiB) and 16384 pixels per side. The bytes are stored in private S3-compatible
+        Content-Type. The image is fully decoded, not trusted from the header or its signature: truncated, corrupt or
+        pixel-less files are rejected with 422, an unsupported type or content that differs from the declared type
+        with 415, an empty or oversized body with 413, and dimensions above 12000 pixels per side or 16 megapixels
+        with 422. Decoding runs under a memory and time bound; when the decoder is busy the response is 503. A thumbnail of at most 256 pixels
+        is generated with the upload. The size limit defaults to 5 MiB. The bytes are stored in private S3-compatible
         storage under a tenant and company prefix; MongoDB keeps metadata only. expected_images_revision must match
-        the current images_revision. At most 12 images per Article. 503 when no storage is configured.
+        the current images_revision. At most 12 images per Article. 503 when no storage is configured or the store is
+        unavailable; a failed upload leaves no image record, and any object already written is deleted or queued for
+        recovery.
       parameters:
         - in: query
           name: alt_text
@@ -1367,6 +1372,30 @@ paths:
             image/png: { schema: { type: string, format: binary } }
             image/jpeg: { schema: { type: string, format: binary } }
             image/webp: { schema: { type: string, format: binary } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '502': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/images/{imageId}/thumbnail:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+      - $ref: '#/components/parameters/ImageId'
+    get:
+      operationId: getArticleImageThumbnail
+      description: >
+        Requires master-data.article-image.read. Streams the generated thumbnail (at most 256 pixels on the longer
+        side, PNG when the image has transparency, otherwise JPEG) with the same authorization, 404 behaviour and
+        headers as the original. Images uploaded before thumbnails existed have no thumbnail object and answer 404.
+      responses:
+        '200':
+          description: The thumbnail bytes.
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -2626,12 +2655,19 @@ components:
               sku: { type: string }
               name: { type: string }
               revision: { type: integer, minimum: 1 }
+              primary_image:
+                oneOf:
+                  - $ref: '#/components/schemas/ArticleCatalogPrimaryImage'
+                  - type: 'null'
               management:
                 type: object
-                required: [lifecycle, new_document_use, standard_kind, standard_references, preferred, has_image, replacement_count]
+                required: [lifecycle, new_document_use, standard_kind, standard_references, preferred, has_image, image_count, replacement_count]
                 properties:
                   lifecycle: { $ref: '#/components/schemas/ArticleLifecycle' }
+                  lifecycle_reason: { type: string, description: Why the Article is in this state; present after a transition. }
+                  lifecycle_changed_at: { type: string, format: date-time }
                   new_document_use: { $ref: '#/components/schemas/ArticleNewDocumentUse' }
+                  image_count: { type: integer, minimum: 0, maximum: 12 }
                   standard_kind: { $ref: '#/components/schemas/ArticleStandardKind' }
                   standard_references:
                     type: array
@@ -2731,6 +2767,26 @@ components:
         uploaded_by: { type: string, format: uuid }
         uploaded_at: { type: string, format: date-time }
         content_url: { type: string, format: uri-reference }
+        thumbnail: { $ref: '#/components/schemas/ArticleImageThumbnail' }
+    ArticleImageThumbnail:
+      type: object
+      required: [url, content_type, width, height]
+      properties:
+        url: { type: string, format: uri-reference }
+        content_type: { type: string, enum: [image/png, image/jpeg] }
+        width: { type: integer, minimum: 1, maximum: 256 }
+        height: { type: integer, minimum: 1, maximum: 256 }
+    ArticleCatalogPrimaryImage:
+      type: object
+      description: Display data of the primary image, resolved with one batched query per page.
+      required: [id, alt_text, width, height, content_url]
+      properties:
+        id: { type: string, format: uuid }
+        alt_text: { type: string }
+        width: { type: integer, minimum: 1 }
+        height: { type: integer, minimum: 1 }
+        content_url: { type: string, format: uri-reference }
+        thumbnail: { $ref: '#/components/schemas/ArticleImageThumbnail' }
     ArticleImageList:
       type: object
       required: [article_id, images_revision, items, storage]
