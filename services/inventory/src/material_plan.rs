@@ -1,6 +1,7 @@
 use crate::{
     line_key,
-    netting::{self, GrossPlan, Item, NetError, NetRow, Node},
+    netting::{self, Item, NetError, NetRow, Node},
+    owner_http,
     preview::{self, Warehouse},
     query::{Inventory, authorize},
     stock_admission,
@@ -12,19 +13,21 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
 };
 use erp4us_identity::Scope;
+use erp4us_manufacturing::{
+    GROSS_REQUIREMENTS_PATH, GrossRequirements, GrossRequirementsDemand, WholeEa,
+};
+use erp4us_owner_http::Scope as OwnerScope;
 use futures_util::FutureExt;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::Request;
-use hyper_util::rt::TokioIo;
 use mongodb::{
     ClientSession, Collection, Database,
     bson::{self, Bson, Document, doc},
     error::{Error, Result as MongoResult},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
 mod exact;
@@ -356,55 +359,36 @@ async fn fetch_pinned(
     let bearer = headers
         .get(header::AUTHORIZATION)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let document = serde_json::to_vec(&serde_json::json!({
-        "sku": &demand.root.sku, "revision": &demand.root.revision, "pieces": demand.pieces.to_string(),
-    })).map_err(|_| UNAVAILABLE)?;
-    let request = Request::post("/v1/manufacturing/requirements:preview")
-        .header(header::HOST, "manufacturing")
-        .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, bearer)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(erp4us_identity::TENANT_HEADER, scope.tenant.to_string())
-        .header(
-            erp4us_identity::ORGANIZATION_HEADER,
-            scope.organization.to_string(),
-        )
-        .body(Full::new(Bytes::from(document)))
+    let revision = demand.root.revision.as_deref().ok_or(UNAVAILABLE)?;
+    let pieces = NonZeroU64::try_from(u64::try_from(demand.pieces).map_err(|_| UNAVAILABLE)?)
         .map_err(|_| UNAVAILABLE)?;
-    timeout(Duration::from_secs(3), async move {
-        // Fixed Compose peer and path; there is no browser-provided destination or redirect.
-        let socket = TcpStream::connect(("manufacturing", 8090))
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        let mut task = JoinSet::new();
-        task.spawn(connection);
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        match response.status() {
-            StatusCode::OK => {
-                let body = Limited::new(response.into_body(), 262_144)
-                    .collect()
-                    .await
-                    .map_err(|_| UNAVAILABLE)?;
-                let plan: GrossPlan =
-                    serde_json::from_slice(&body.to_bytes()).map_err(|_| UNAVAILABLE)?;
-                plan.checked(&demand.root, demand.pieces)
-                    .map_err(|_| CONFLICT)
-            }
-            StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => {
-                Err(CONFLICT)
-            }
-            status @ (StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => Err(status),
-            _ => Err(UNAVAILABLE),
+    let preview = GrossRequirementsDemand::new(&demand.root.sku, revision, WholeEa::new(pieces))
+        .map_err(|_| UNAVAILABLE)?;
+    let document = serde_json::to_vec(&preview).map_err(|_| UNAVAILABLE)?;
+    let request = owner_http::scoped_request(
+        Request::post(GROSS_REQUIREMENTS_PATH),
+        OwnerScope {
+            tenant_id: scope.tenant,
+            organization_id: scope.organization,
+        },
+        "manufacturing",
+        bearer,
+    )
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(Full::new(Bytes::from(document)))
+    .map_err(|_| UNAVAILABLE)?;
+    let reply = owner_http::exchange(("manufacturing", 8090), request, 256 * 1024).await?;
+    match StatusCode::from_u16(reply.response.status).map_err(|_| UNAVAILABLE)? {
+        StatusCode::OK => {
+            let plan: GrossRequirements = reply.response.decode().map_err(|_| UNAVAILABLE)?;
+            netting::checked(plan, &demand.root, demand.pieces).map_err(|_| CONFLICT)
         }
-    })
-    .await
-    .map_err(|_| UNAVAILABLE)?
+        StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => {
+            Err(CONFLICT)
+        }
+        status @ (StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => Err(status),
+        _ => Err(UNAVAILABLE),
+    }
 }
 
 async fn persist(
@@ -466,7 +450,7 @@ pub(crate) async fn plan_for_execution_fixture(
     scope: Scope,
     order: Uuid,
     line: Uuid,
-    gross: GrossPlan,
+    gross: GrossRequirements,
 ) -> Uuid {
     let id = key(scope, order, line).unwrap();
     let row = preview::reservations(db)
@@ -475,7 +459,7 @@ pub(crate) async fn plan_for_execution_fixture(
         .unwrap()
         .unwrap();
     let demand = Demand::read(scope, order, line, &row).unwrap();
-    let tree = gross.checked(&demand.root, demand.pieces).unwrap();
+    let tree = netting::checked(gross, &demand.root, demand.pieces).unwrap();
     let (plan, created) = persist(db, scope, id, &demand, &tree).await.unwrap();
     assert!(created);
     plan.id

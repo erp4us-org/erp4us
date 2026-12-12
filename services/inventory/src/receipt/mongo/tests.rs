@@ -2174,13 +2174,16 @@ async fn mongo_application_replays_before_contacting_the_owner() {
                 if !online.load(Ordering::Relaxed) {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
-                Ok(Json(json!({
-                    "plan_id": PLAN,
-                    "lines": [{
-                        "purchase_order_id": PURCHASE.order, "purchase_line_id": PURCHASE.line,
-                        "sku":"NM-ENDPLATE","revision":null,"unit":"EA","ordered_pieces":"10"
-                    }]
-                })))
+                Ok((
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "plan_id": PLAN,
+                        "lines": [{
+                            "purchase_order_id": PURCHASE.order, "purchase_line_id": PURCHASE.line,
+                            "sku":"NM-ENDPLATE","revision":null,"unit":"EA","ordered_pieces":"10"
+                        }]
+                    })),
+                ))
             }
         }),
     );

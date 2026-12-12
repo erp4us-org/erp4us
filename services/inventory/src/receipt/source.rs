@@ -2,9 +2,9 @@
 //! This test-gated boundary does not register a runtime route or a receiver grant.
 
 use super::{IssuedLine, Organization, PurchaseLine, Reject};
-use crate::netting::{Item, positive};
+use crate::netting::Item;
 use erp4us_identity::Scope;
-use serde::{Deserialize, Deserializer, de};
+use erp4us_procurement::{PurchaseLineKey, PurchaseReceiptSource};
 use uuid::Uuid;
 
 pub(crate) use owner::Receiver;
@@ -12,49 +12,6 @@ pub(crate) use owner::Receiver;
 pub(crate) use owner::tests::{fixture_auth, fixture_headers};
 pub(super) use owner::{READ_PERMISSION, verified_scope};
 mod owner;
-
-const MAX_LINES: usize = 32;
-const MAX_SOURCE_BYTES: usize = 16 * 1024;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Source {
-    #[serde(deserialize_with = "canonical_id")]
-    plan_id: Uuid,
-    lines: Vec<Line>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Line {
-    #[serde(deserialize_with = "canonical_id")]
-    purchase_order_id: Uuid,
-    #[serde(deserialize_with = "canonical_id")]
-    purchase_line_id: Uuid,
-    sku: String,
-    #[serde(deserialize_with = "explicit_revision")]
-    revision: Option<String>,
-    unit: Each,
-    ordered_pieces: String,
-}
-
-#[derive(Deserialize)]
-enum Each {
-    #[serde(rename = "EA")]
-    Unit,
-}
-
-fn canonical_id<'de, D: Deserializer<'de>>(input: D) -> Result<Uuid, D::Error> {
-    let text = String::deserialize(input)?;
-    Uuid::try_parse(&text)
-        .ok()
-        .filter(|id| !id.is_nil() && id.hyphenated().to_string() == text)
-        .ok_or_else(|| de::Error::custom("expected a nonzero canonical UUID"))
-}
-
-fn explicit_revision<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
-    Option::deserialize(input)
-}
 
 #[derive(Debug)]
 pub(super) struct Selected {
@@ -84,59 +41,36 @@ impl Selected {
 /// same verified actor and organization. Shape is not proof of origin.
 fn select(
     scope: Scope,
-    plan: Uuid,
     requested: PurchaseLine,
-    bytes: &[u8],
+    source: &PurchaseReceiptSource,
 ) -> Result<Selected, Reject> {
-    if bytes.len() > MAX_SOURCE_BYTES
-        || [scope.tenant, scope.organization, scope.actor, plan]
-            .into_iter()
-            .any(|id| id.is_nil())
-    {
-        return Err(Reject::InvalidSource);
-    }
-    let source: Source = serde_json::from_slice(bytes).map_err(|_| Reject::InvalidSource)?;
-    if source.plan_id != plan || !(1..=MAX_LINES).contains(&source.lines.len()) {
-        return Err(Reject::InvalidSource);
-    }
-
-    let mut previous = None;
-    let mut selected = None;
-    for line in source.lines {
-        let pair = (line.purchase_order_id, line.purchase_line_id);
-        if previous.is_some_and(|prior| prior >= pair) {
-            return Err(Reject::InvalidSource);
-        }
-        previous = Some(pair);
-        let item = Item {
-            sku: line.sku,
-            revision: line.revision,
-        };
-        let ordered = positive(&line.ordered_pieces).ok_or(Reject::InvalidSource)?;
-        let Each::Unit = line.unit;
-        if !item.valid() {
-            return Err(Reject::InvalidSource);
-        }
-        if pair == (requested.order, requested.line) {
-            selected = Some(Selected {
-                scope: Organization {
-                    tenant: scope.tenant,
-                    organization: scope.organization,
-                },
-                actor: scope.actor,
-                plan,
-                purchase: requested,
-                item,
-                ordered,
-            });
-        }
-    }
-    selected.ok_or(Reject::NotFound)
+    let line = source
+        .line(PurchaseLineKey {
+            purchase_order_id: requested.order,
+            purchase_line_id: requested.line,
+        })
+        .ok_or(Reject::NotFound)?;
+    let ordered = i32::try_from(line.ordered_pieces.get()).map_err(|_| Reject::InvalidSource)?;
+    Ok(Selected {
+        scope: Organization {
+            tenant: scope.tenant,
+            organization: scope.organization,
+        },
+        actor: scope.actor,
+        plan: source.plan_id(),
+        purchase: requested,
+        item: Item {
+            sku: line.sku.clone(),
+            revision: line.revision.clone(),
+        },
+        ordered,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erp4us_procurement::{RECEIPT_SOURCE_MAX_BYTES, Response};
     use serde_json::{Value, json};
 
     const SCOPE: Scope = Scope {
@@ -163,7 +97,20 @@ mod tests {
     }
 
     fn read(body: &Value, line: PurchaseLine) -> Result<Selected, Reject> {
-        select(SCOPE, PLAN, line, &serde_json::to_vec(body).unwrap())
+        let source = decode(serde_json::to_vec(body).unwrap())?;
+        select(SCOPE, line, &source)
+    }
+
+    fn decode(body: Vec<u8>) -> Result<PurchaseReceiptSource, Reject> {
+        PurchaseReceiptSource::decode(
+            PLAN,
+            &Response {
+                status: 200,
+                location: None,
+                body,
+            },
+        )
+        .map_err(|_| Reject::InvalidSource)
     }
 
     #[test]
@@ -223,10 +170,7 @@ mod tests {
         invalid["plan_id"] = json!(Uuid::from_u128(9));
         assert_eq!(read(&invalid, PURCHASE).unwrap_err(), Reject::InvalidSource);
         let mut invalid = serde_json::to_vec(&source()).unwrap();
-        invalid.resize(MAX_SOURCE_BYTES + 1, b' ');
-        assert_eq!(
-            select(SCOPE, PLAN, PURCHASE, &invalid).unwrap_err(),
-            Reject::InvalidSource
-        );
+        invalid.resize(RECEIPT_SOURCE_MAX_BYTES + 1, b' ');
+        assert_eq!(decode(invalid).unwrap_err(), Reject::InvalidSource);
     }
 }

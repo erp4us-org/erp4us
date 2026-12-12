@@ -2,7 +2,6 @@ use super::*;
 use crate::material_plan::exact::saved::{Pack, Quantity, frozen_stock};
 use crate::{
     material_plan::{self, READ, exact::saved, handoff},
-    netting::GrossPlan,
     preview::Warehouse,
     receipt::{fixture_auth, fixture_headers},
 };
@@ -152,12 +151,12 @@ async fn legacy(state: &Inventory, scope: Scope, line: Line) -> Result<Uuid, Sta
         .unwrap()
         .unwrap();
     let demand = Demand::read(scope, line.order, line.line, &row).unwrap();
-    let gross: GrossPlan = serde_json::from_value(json!({
-        "sku": "ROOT", "revision": "A", "pieces": "10", "tree":
-        [{"sku": "COUNT", "revision": null, "pieces": "100", "children": []}]
+    let gross = serde_json::from_value(json!({
+        "sku": "ROOT", "revision": "A", "pieces": "10", "materials": [], "tree":
+        [{"sku": "COUNT", "name": "Count", "revision": null, "pieces": "100", "children": []}]
     }))
     .unwrap();
-    let tree = gross.checked(&demand.root, demand.pieces).unwrap();
+    let tree = crate::netting::checked(gross, &demand.root, demand.pieces).unwrap();
     material_plan::persist(&state.db, scope, id, &demand, &tree)
         .await
         .map(|(plan, _)| plan.id)

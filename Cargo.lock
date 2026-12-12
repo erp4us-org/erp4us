@@ -1109,6 +1109,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp4us-manufacturing"
+version = "0.1.0"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
+dependencies = [
+ "erp4us-owner-http",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "erp4us-messaging"
 version = "0.1.0"
 source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
@@ -1153,6 +1163,17 @@ dependencies = [
  "erp4us-owner-http",
  "serde",
  "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "erp4us-procurement"
+version = "0.1.0"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
+dependencies = [
+ "erp4us-owner-http",
+ "serde",
+ "time",
  "uuid",
 ]
 
@@ -1774,8 +1795,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "erp4us-identity",
+ "erp4us-manufacturing",
  "erp4us-messaging",
  "erp4us-owner-http",
+ "erp4us-procurement",
  "erp4us-sales",
  "erp4us-service-runtime",
  "futures-util",

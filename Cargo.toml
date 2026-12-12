@@ -21,8 +21,10 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 erp4us-identity = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "d58b111ec1472ccab4fb699af68789bdf0b74dc9", version = "0.1.0" }
+erp4us-manufacturing = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "d58b111ec1472ccab4fb699af68789bdf0b74dc9", version = "0.1.0" }
 erp4us-messaging = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "d58b111ec1472ccab4fb699af68789bdf0b74dc9", version = "0.1.0" }
 erp4us-owner-http = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "d58b111ec1472ccab4fb699af68789bdf0b74dc9", version = "0.1.0" }
+erp4us-procurement = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "d58b111ec1472ccab4fb699af68789bdf0b74dc9", version = "0.1.0" }
 erp4us-sales = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "d58b111ec1472ccab4fb699af68789bdf0b74dc9", version = "0.1.0" }
 erp4us-service-runtime = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "d58b111ec1472ccab4fb699af68789bdf0b74dc9", version = "0.1.0", features = ["json-tracing", "mongo"] }
 serde = { version = "=1.0.228", features = ["derive"] }

@@ -4,26 +4,18 @@
 //! Procurement owner. The preview owners must use the same issuer-to-actor
 //! binding. A syntactically valid owner response is not proof of that binding.
 
-use super::{MAX_SOURCE_BYTES, PurchaseLine, Reject, Selected, select};
-use axum::{
-    body::{Body, Bytes},
-    http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header},
-};
+use super::{PurchaseLine, Reject, Selected, select};
+use crate::owner_http;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use erp4us_identity::{Auth, ORGANIZATION_HEADER, Scope, TENANT_HEADER};
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper_util::rt::TokioIo;
-use std::time::Duration;
-use tokio::{
-    net::{TcpStream, ToSocketAddrs},
-    task::JoinSet,
-    time::timeout,
-};
+use erp4us_owner_http::{AsyncScopedTransport, Scope as OwnerScope};
+use erp4us_procurement::{AsyncClient, Error, OwnerError, ReadError};
+use tokio::net::ToSocketAddrs;
 use uuid::Uuid;
 
 const POST_PERMISSION: &str = "inventory.purchase-receipt.post";
 pub(in crate::receipt) const READ_PERMISSION: &str = "inventory.purchase-receipt.read";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
-const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) struct Receiver {
     identity: Scope,
@@ -83,112 +75,84 @@ impl Receiver {
         self.identity
     }
 
-    /// Only fixed, origin-form requests; no browser destination or headers are copied.
-    fn request(&self, plan: Uuid) -> Result<Request<()>, StatusCode> {
-        if plan.is_nil() {
-            return Err(StatusCode::BAD_REQUEST);
+    fn owner_scope(&self) -> OwnerScope {
+        OwnerScope {
+            tenant_id: self.identity.tenant,
+            organization_id: self.identity.organization,
         }
-        self.owner_request(format!(
-            "/v1/procurement/proposals/by-plan/{plan}/purchase-orders/receipt-source"
-        ))
-    }
-
-    fn owner_request(&self, path: String) -> Result<Request<()>, StatusCode> {
-        Request::get(path)
-            .header(header::AUTHORIZATION, &self.bearer)
-            .header(TENANT_HEADER, self.identity.tenant.to_string())
-            .header(ORGANIZATION_HEADER, self.identity.organization.to_string())
-            .header(header::ACCEPT, "application/json")
-            .body(())
-            .map_err(|_| UNAVAILABLE)
     }
 
     /// The future runtime caller must pass the fixed Compose peer selected by
     /// the operator, never an origin from the request. There is no redirect.
     pub(in crate::receipt) async fn fetch(
         &self,
-        peer: impl ToSocketAddrs,
+        peer: impl ToSocketAddrs + Copy,
         plan: Uuid,
         purchase: PurchaseLine,
     ) -> Result<Selected, StatusCode> {
-        let data = self.send(peer, self.request(plan)?, false).await?;
-        self.decode(plan, purchase, &data)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn fetch_exact(&self, port: u16, order: Uuid) -> Result<Bytes, StatusCode> {
-        if order.is_nil() {
+        if plan.is_nil() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let request = self.owner_request(format!(
-            "/v3/procurement/purchase-orders/{order}/receipt-source"
-        ))?;
-        self.send(("127.0.0.1", port), request, true).await
-    }
-
-    async fn send(
-        &self,
-        peer: impl ToSocketAddrs,
-        request: Request<()>,
-        require_no_store: bool,
-    ) -> Result<Bytes, StatusCode> {
-        let mut request = request.map(|()| Empty::<Bytes>::new());
-        request
-            .headers_mut()
-            .insert(header::HOST, HeaderValue::from_static("procurement"));
-        request
-            .headers_mut()
-            .insert(header::CONNECTION, HeaderValue::from_static("close"));
-        timeout(OWNER_TIMEOUT, async {
-            let stream = TcpStream::connect(peer).await.map_err(|_| UNAVAILABLE)?;
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                    .await
-                    .map_err(|_| UNAVAILABLE)?;
-            let mut connection_task = JoinSet::new();
-            connection_task.spawn(connection);
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|_| UNAVAILABLE)?;
-            read_owner(response.map(Body::new), require_no_store).await
-        })
-        .await
-        .map_err(|_| UNAVAILABLE)?
-    }
-
-    fn decode(
-        &self,
-        plan: Uuid,
-        purchase: PurchaseLine,
-        data: &[u8],
-    ) -> Result<Selected, StatusCode> {
-        select(self.identity, plan, purchase, data).map_err(|reject| match reject {
+        let transport = AsyncScopedTransport::new(self.owner_scope(), |scope, request, cap| {
+            owner_http::get(peer, "procurement", &self.bearer, scope, request, cap)
+        });
+        let source = AsyncClient::with_transport(transport)
+            .receipt_source(plan)
+            .await
+            .map_err(|error| match error {
+                Error::Read(ReadError::Owner(OwnerError::Forbidden)) => StatusCode::FORBIDDEN,
+                Error::Read(ReadError::Owner(OwnerError::NotFound)) => StatusCode::NOT_FOUND,
+                // Inventory already authenticated the bearer. An owner 401 is a dependency failure.
+                _ => UNAVAILABLE,
+            })?;
+        select(self.identity, purchase, &source).map_err(|reject| match reject {
             Reject::NotFound => StatusCode::NOT_FOUND,
             _ => UNAVAILABLE,
         })
     }
-}
 
-async fn read_owner(response: Response<Body>, require_no_store: bool) -> Result<Bytes, StatusCode> {
-    match response.status() {
-        StatusCode::OK
-            if response.headers().get(header::CONTENT_TYPE)
-                == Some(&HeaderValue::from_static("application/json"))
-                && (!require_no_store
-                    || response.headers().get(header::CACHE_CONTROL)
-                        == Some(&HeaderValue::from_static("no-store"))) =>
-        {
-            Limited::new(response.into_body(), MAX_SOURCE_BYTES)
-                .collect()
-                .await
-                .map(|body| body.to_bytes())
-                .map_err(|_| UNAVAILABLE)
+    #[cfg(test)]
+    pub(crate) async fn fetch_exact(
+        &self,
+        port: u16,
+        order: Uuid,
+    ) -> Result<axum::body::Bytes, StatusCode> {
+        use erp4us_owner_http::{Method, Request};
+        if order.is_nil() {
+            return Err(StatusCode::BAD_REQUEST);
         }
-        status @ (StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => Err(status),
-        // Inventory already authenticated this token; an owner-side 401 is
-        // a failed credential binding or expiry during the call, not permission.
-        _ => Err(UNAVAILABLE),
+        let reply = owner_http::get(
+            ("127.0.0.1", port),
+            "procurement",
+            &self.bearer,
+            self.owner_scope(),
+            Request {
+                method: Method::Get,
+                path: format!("/v3/procurement/purchase-orders/{order}/receipt-source"),
+                query: None,
+                body: None,
+            },
+            16 * 1024,
+        )
+        .await?;
+        match reply.response.status {
+            200 if reply
+                .metadata
+                .content_type
+                .first()
+                .is_some_and(|value| value == b"application/json")
+                && reply
+                    .metadata
+                    .cache_control
+                    .first()
+                    .is_some_and(|value| value == b"no-store") =>
+            {
+                Ok(reply.response.body.into())
+            }
+            403 => Err(StatusCode::FORBIDDEN),
+            404 => Err(StatusCode::NOT_FOUND),
+            _ => Err(UNAVAILABLE),
+        }
     }
 }
 
@@ -199,10 +163,10 @@ mod receipt_identity;
 #[cfg(test)]
 pub(in crate::receipt) mod tests {
     use super::{receipt_identity::*, *};
-    use axum::{Json, Router, routing::get};
+    use axum::{Json, Router, body::Body, http::Response, routing::get};
     use serde_json::json;
     use std::fs;
-    use tokio::net::TcpListener;
+    use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
     const TENANT: Uuid = Uuid::from_u128(101);
     const ORG: Uuid = Uuid::from_u128(102);
@@ -265,42 +229,6 @@ pub(in crate::receipt) mod tests {
     }
 
     #[test]
-    fn forwards_only_verified_context_and_the_original_token() {
-        let inventory = owner_auth(AUDIENCE, &[POST_PERMISSION]);
-        let procurement = owner_auth(AUDIENCE, &[SOURCE_PERMISSION]);
-        let procurement_wrong_audience = owner_auth("other-service", &[SOURCE_PERMISSION]);
-        let mut incoming = headers();
-        incoming.insert("x-actor-id", HeaderValue::from_static("untrusted"));
-        incoming.insert(header::HOST, HeaderValue::from_static("untrusted.invalid"));
-        incoming.insert(header::COOKIE, HeaderValue::from_static("untrusted"));
-        let receiver = Receiver::verify(&inventory, &incoming).unwrap();
-        let request = receiver.request(PLAN).unwrap();
-        assert_eq!(request.method(), "GET");
-        assert_eq!(
-            request.uri().to_string(),
-            format!("/v1/procurement/proposals/by-plan/{PLAN}/purchase-orders/receipt-source")
-        );
-        assert_eq!(request.uri().authority(), None);
-        let sent = request.headers();
-        assert_eq!(sent.len(), 4);
-        assert_eq!(sent.get(header::AUTHORIZATION).unwrap(), BEARER);
-        assert!(sent.get(header::AUTHORIZATION).unwrap().is_sensitive());
-        let identity = crate::query::authorize(&procurement, sent, SOURCE_PERMISSION).unwrap();
-        assert_eq!(identity.actor, receiver.identity.actor);
-        assert_eq!(identity.tenant, receiver.identity.tenant);
-        assert_eq!(identity.organization, receiver.identity.organization);
-        assert_eq!(
-            crate::query::authorize(&procurement_wrong_audience, sent, SOURCE_PERMISSION)
-                .unwrap_err(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            crate::query::authorize(&inventory, sent, SOURCE_PERMISSION).unwrap_err(),
-            StatusCode::FORBIDDEN
-        );
-    }
-
-    #[test]
     fn does_not_prepare_an_owner_request_without_current_inventory_permission() {
         let inventory = owner_auth(AUDIENCE, &[POST_PERMISSION]);
         let no_post = owner_auth(AUDIENCE, &[SOURCE_PERMISSION]);
@@ -341,19 +269,8 @@ pub(in crate::receipt) mod tests {
         );
     }
 
-    fn response(status: StatusCode, content_type: &'static str, body: Vec<u8>) -> Response<Body> {
-        Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(Body::from(body))
-            .unwrap()
-    }
-
-    async fn decode_response(
-        receiver: &Receiver,
-        response: Response<Body>,
-    ) -> Result<Selected, StatusCode> {
-        receiver.decode(PLAN, PAIR, &read_owner(response, false).await?)
+    fn source_path() -> String {
+        format!("/v1/procurement/proposals/by-plan/{PLAN}/purchase-orders/receipt-source")
     }
 
     fn source_document() -> serde_json::Value {
@@ -366,64 +283,108 @@ pub(in crate::receipt) mod tests {
     }
 
     #[tokio::test]
-    async fn accepts_a_bounded_exact_source_and_fails_closed_on_owner_errors() {
+    async fn fails_closed_on_invalid_v1_metadata_body_or_owner_status() {
+        use erp4us_procurement::RECEIPT_SOURCE_MAX_BYTES;
+
         let auth = owner_auth(AUDIENCE, &[POST_PERMISSION]);
         let receiver = Receiver::verify(&auth, &headers()).unwrap();
         let data = serde_json::to_vec(&source_document()).unwrap();
-        let selected = decode_response(
-            &receiver,
-            response(StatusCode::OK, "application/json", data.clone()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(selected.as_issued().actor, ACTOR);
-        assert_eq!(selected.as_issued().purchase, PAIR);
-        assert_eq!(selected.as_issued().ordered, 12);
-        for (status, mime, body, expected) in [
-            (StatusCode::OK, "text/html", data.clone(), UNAVAILABLE),
+        for (status, mime, cache, body, expected) in [
             (
                 StatusCode::OK,
-                "application/json",
-                vec![0; MAX_SOURCE_BYTES + 1],
+                "text/html",
+                &["no-store"][..],
+                data.clone(),
                 UNAVAILABLE,
             ),
             (
                 StatusCode::OK,
                 "application/json",
+                &[],
+                data.clone(),
+                UNAVAILABLE,
+            ),
+            (
+                StatusCode::OK,
+                "application/json",
+                &["private"],
+                data.clone(),
+                UNAVAILABLE,
+            ),
+            (
+                StatusCode::OK,
+                "application/json",
+                &["no-store", "no-store"],
+                data.clone(),
+                UNAVAILABLE,
+            ),
+            (
+                StatusCode::OK,
+                "application/json",
+                &["no-store"],
+                vec![0; RECEIPT_SOURCE_MAX_BYTES + 1],
+                UNAVAILABLE,
+            ),
+            (
+                StatusCode::OK,
+                "application/json",
+                &["no-store"],
                 b"{}".to_vec(),
                 UNAVAILABLE,
             ),
             (
                 StatusCode::TEMPORARY_REDIRECT,
                 "application/json",
+                &[],
                 data,
                 UNAVAILABLE,
             ),
             (
                 StatusCode::UNAUTHORIZED,
                 "application/json",
+                &[],
                 vec![],
                 UNAVAILABLE,
             ),
             (
                 StatusCode::FORBIDDEN,
                 "application/json",
+                &[],
                 vec![],
                 StatusCode::FORBIDDEN,
             ),
             (
                 StatusCode::NOT_FOUND,
                 "application/json",
+                &[],
                 vec![],
                 StatusCode::NOT_FOUND,
             ),
         ] {
+            let app = Router::new().route(
+                &source_path(),
+                get(move || {
+                    let body = body.clone();
+                    async move {
+                        let mut reply = Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, mime);
+                        for value in cache {
+                            reply = reply.header(header::CACHE_CONTROL, *value);
+                        }
+                        reply.body(Body::from(body)).unwrap()
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async { axum::serve(listener, app).await });
             assert_eq!(
-                decode_response(&receiver, response(status, mime, body))
-                    .await
-                    .unwrap_err(),
+                receiver.fetch(address, PLAN, PAIR).await.unwrap_err(),
                 expected
             );
+            tasks.shutdown().await;
         }
     }
 
@@ -431,11 +392,18 @@ pub(in crate::receipt) mod tests {
     async fn exchanges_only_the_receipt_source_over_http_and_fails_closed_on_disconnect() {
         let inventory = owner_auth(AUDIENCE, &[POST_PERMISSION]);
         let procurement = owner_auth(AUDIENCE, &[SOURCE_PERMISSION]);
-        let receiver = Receiver::verify(&inventory, &headers()).unwrap();
+        let mut incoming = headers();
+        incoming.insert("x-actor-id", HeaderValue::from_static("untrusted"));
+        incoming.insert(header::HOST, HeaderValue::from_static("untrusted.invalid"));
+        incoming.insert(header::COOKIE, HeaderValue::from_static("untrusted"));
+        let receiver = Receiver::verify(&inventory, &incoming).unwrap();
         let expected = receiver.identity;
         let app = Router::new().route(
-            &format!("/v1/procurement/proposals/by-plan/{PLAN}/purchase-orders/receipt-source"),
+            &source_path(),
             get(move |headers: HeaderMap| async move {
+                assert_eq!(headers.get(header::AUTHORIZATION).unwrap(), BEARER);
+                assert!(!headers.contains_key("x-actor-id"));
+                assert!(!headers.contains_key(header::COOKIE));
                 let actor = crate::query::authorize(&procurement, &headers, SOURCE_PERMISSION)?;
                 if actor.actor != expected.actor
                     || actor.tenant != expected.tenant
@@ -444,7 +412,10 @@ pub(in crate::receipt) mod tests {
                 {
                     return Err(StatusCode::FORBIDDEN);
                 }
-                Ok(Json(source_document()))
+                Ok((
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(source_document()),
+                ))
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -462,7 +433,7 @@ pub(in crate::receipt) mod tests {
         let address = disconnected.local_addr().unwrap();
         let owner = async {
             drop(
-                timeout(OWNER_TIMEOUT, disconnected.accept())
+                timeout(owner_http::OWNER_TIMEOUT, disconnected.accept())
                     .await
                     .unwrap()
                     .unwrap(),
