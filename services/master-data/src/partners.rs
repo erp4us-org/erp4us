@@ -279,8 +279,20 @@ pub(crate) async fn seed_company(
 #[serde(deny_unknown_fields)]
 pub(crate) struct PartnersQuery {
     role: Option<Role>,
+    query: Option<String>,
+    #[serde(default)]
+    sort: PartnerSort,
     after: Option<String>,
+    after_name: Option<String>,
     limit: Option<u8>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PartnerSort {
+    #[default]
+    Code,
+    Name,
 }
 
 #[derive(Serialize)]
@@ -305,17 +317,42 @@ pub(crate) async fn list(
     if let Some(role) = query.role {
         filter.insert("roles", role.as_str());
     }
-    if let Some(after) = query.after {
-        if !valid_code(&after) {
-            return problem(StatusCode::BAD_REQUEST, "Invalid partner page cursor");
+    if let Some(term) = query.query {
+        if !text(&term) {
+            return problem(StatusCode::BAD_REQUEST, "Invalid partner search query");
         }
-        filter.insert("code", doc! {"$gt": after});
+        let matches = search::lanes(term.trim())
+            .into_iter()
+            .map(|lane| doc! {search::KEY_FIELD: lane})
+            .collect::<Vec<_>>();
+        filter.insert("$and", vec![doc! {"$or": matches}]);
     }
+    let order = match (&query.sort, query.after, query.after_name) {
+        (PartnerSort::Code, Some(code), None) if valid_code(&code) => {
+            filter.insert("code", doc! {"$gt": code});
+            doc! {"code": 1}
+        }
+        (PartnerSort::Name, Some(code), Some(name)) if valid_code(&code) && text(&name) => {
+            filter.insert(
+                "$or",
+                vec![
+                    doc! {"name": {"$gt": &name}},
+                    doc! {"name": name, "code": {"$gt": code}},
+                ],
+            );
+            doc! {"name": 1, "code": 1}
+        }
+        (PartnerSort::Code, None, None) => doc! {"code": 1},
+        (PartnerSort::Name, None, None) => doc! {"name": 1, "code": 1},
+        _ => return problem(StatusCode::BAD_REQUEST, "Invalid partner page cursor"),
+    };
     let limit = usize::from(limit);
     let result = async {
         let mut cursor = collection(store.database())
             .find(filter)
-            .sort(doc! {"code":1})
+            .sort(order)
+            .collation(search::binary_collation())
+            .max_time(search::MAX_TIME)
             .limit(limit as i64 + 1)
             .await?;
         let mut items = Vec::with_capacity(limit);
@@ -362,6 +399,19 @@ pub(crate) async fn ensure_index(database: &Database) -> mongodb::error::Result<
                     IndexOptions::builder()
                         .name("partner_scope_code_v1".to_owned())
                         .unique(true)
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    collection(database)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"tenant_id": 1, "organization_id": 1, "name": 1, "code": 1})
+                .options(
+                    IndexOptions::builder()
+                        .name("partner_scope_name_code_v1".to_owned())
+                        .collation(search::binary_collation())
                         .build(),
                 )
                 .build(),

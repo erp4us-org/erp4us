@@ -22,9 +22,9 @@ use std::{collections::BTreeSet, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-const KEY_FIELD: &str = "search_keys_v1";
+pub(super) const KEY_FIELD: &str = "search_keys_v1";
 const INDEX: &str = "partner_search_keys_scope_code_v1";
-const MAX_TIME: Duration = Duration::from_secs(2);
+pub(super) const MAX_TIME: Duration = Duration::from_secs(2);
 const MAX_RESULTS: u8 = 20;
 
 #[derive(Deserialize)]
@@ -78,7 +78,7 @@ pub(super) fn index_keys(code: &str, name: &str) -> Vec<String> {
     keys.into_iter().collect()
 }
 
-fn lanes(query: &str) -> Vec<Bson> {
+pub(super) fn lanes(query: &str) -> Vec<Bson> {
     let code = query.to_ascii_uppercase();
     let mut lanes = Vec::with_capacity(4);
     if valid_code(&code) {
@@ -95,7 +95,7 @@ fn lanes(query: &str) -> Vec<Bson> {
     lanes
 }
 
-fn binary_collation() -> Collation {
+pub(super) fn binary_collation() -> Collation {
     Collation::builder().locale("simple").build()
 }
 
@@ -115,7 +115,7 @@ pub(super) async fn prepare(database: &Database) -> mongodb::error::Result<()> {
         )
         .await?;
     // Populate derived keys for existing v1 records before accepting traffic.
-    // Role and address changes do not modify the source fields.
+    // Older v1 records can lack keys; newer writes maintain them with the name.
     loop {
         let mut cursor = partners
             .find(doc! { KEY_FIELD: Bson::Null })
