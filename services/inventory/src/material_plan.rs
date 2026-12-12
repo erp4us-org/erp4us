@@ -7,7 +7,7 @@ use crate::{
     stock_admission,
 };
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
@@ -33,6 +33,7 @@ use uuid::Uuid;
 mod exact;
 pub(crate) use exact::saved::relay::run as relay_exact;
 pub(super) mod handoff;
+pub(super) mod shortage_notification;
 pub(super) mod shortages;
 
 #[cfg(any(test, feature = "preview-execution-proof"))]
@@ -293,6 +294,7 @@ pub(super) async fn create(
     State(state): State<Inventory>,
     headers: HeaderMap,
     Path((order, line)): Path<(Uuid, Uuid)>,
+    Extension(notification_scope): Extension<Option<Scope>>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Plan>), StatusCode> {
     let scope = authorize(&state.auth, &headers, CREATE)?;
@@ -325,7 +327,7 @@ pub(super) async fn create(
         return Err(CONFLICT);
     }
     let tree = fetch_pinned(&headers, scope, &demand).await?;
-    let (plan, created) = persist(&state.db, scope, id, &demand, &tree)
+    let (plan, created) = persist(&state.db, scope, id, &demand, &tree, notification_scope)
         .await
         .map_err(planning_status)?;
     Ok((
@@ -397,6 +399,7 @@ async fn persist(
     id: Document,
     demand: &Demand,
     tree: &[Node],
+    notification_scope: Option<Scope>,
 ) -> mongodb::error::Result<(Plan, bool)> {
     let plan_id = Uuid::new_v4();
     let created_at = OffsetDateTime::now_utc()
@@ -425,6 +428,7 @@ async fn persist(
         plan_id,
         created_at,
         actor: scope.actor,
+        notification_scope,
     };
     stock_admission::transaction(db, ctx, |session, ctx| commit_plan(session, ctx).boxed()).await
 }
@@ -442,6 +446,7 @@ struct PlanTransaction<'a> {
     plan_id: Uuid,
     created_at: String,
     actor: Uuid,
+    notification_scope: Option<Scope>,
 }
 
 #[cfg(test)]
@@ -460,7 +465,7 @@ pub(crate) async fn plan_for_execution_fixture(
         .unwrap();
     let demand = Demand::read(scope, order, line, &row).unwrap();
     let tree = netting::checked(gross, &demand.root, demand.pieces).unwrap();
-    let (plan, created) = persist(db, scope, id, &demand, &tree).await.unwrap();
+    let (plan, created) = persist(db, scope, id, &demand, &tree, None).await.unwrap();
     assert!(created);
     plan.id
 }
@@ -508,6 +513,7 @@ async fn commit_plan(
         plan_id,
         created_at,
         actor,
+        notification_scope,
     } = ctx;
     if let Some(existing) = plans
         .find_one(doc! {"_id": id})
@@ -602,14 +608,22 @@ async fn commit_plan(
         production,
         materials,
     };
-    plans
-        .insert_one(doc! {
-            "_id": id, "schemaVersion": 1, "planningPath": "legacy-v1", "createdBy": actor.to_string(),
-            "structure": bson::to_bson(tree).map_err(Error::custom)?,
-            "plan": bson::to_document(&plan).map_err(Error::custom)?,
-        })
-        .session(session)
-        .await?;
+    let mut record = doc! {
+        "_id": id, "schemaVersion": 1, "planningPath": "legacy-v1", "createdBy": actor.to_string(),
+        "structure": bson::to_bson(tree).map_err(Error::custom)?,
+        "plan": bson::to_document(&plan).map_err(Error::custom)?,
+    };
+    if let Some(scope) = notification_scope
+        && scope.tenant == demand.warehouse.tenant
+        && scope.organization == demand.warehouse.organization
+        && let Some(pending) = shortage_notification::prepare(db, session, *scope, &plan).await?
+    {
+        record.insert(
+            "shortageNotification",
+            bson::to_document(&pending).map_err(Error::custom)?,
+        );
+    }
+    plans.insert_one(record).session(session).await?;
     Ok((plan, true))
 }
 

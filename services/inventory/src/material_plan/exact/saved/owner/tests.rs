@@ -157,7 +157,7 @@ async fn legacy(state: &Inventory, scope: Scope, line: Line) -> Result<Uuid, Sta
     }))
     .unwrap();
     let tree = crate::netting::checked(gross, &demand.root, demand.pieces).unwrap();
-    material_plan::persist(&state.db, scope, id, &demand, &tree)
+    material_plan::persist(&state.db, scope, id, &demand, &tree, None)
         .await
         .map(|(plan, _)| plan.id)
         .map_err(planning_status)
@@ -367,6 +367,7 @@ async fn mongo_admits_exact_plans_and_replays_allocations() {
             State(owner.clone()),
             headers.clone(),
             Path((exact.order, exact.line)),
+            axum::Extension(None),
             Bytes::new()
         )
         .await

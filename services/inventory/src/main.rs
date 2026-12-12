@@ -271,6 +271,7 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
             material_plan::handoff::relay(preview::Warehouse::load_legacy()?).await
         }
         Some("relay-exact-plans") => material_plan::relay_exact().await,
+        Some("relay-shortage-notifications") => material_plan::shortage_notification::run().await,
         Some(_role) => {
             #[cfg(feature = "preview-execution-proof")]
             if let Some(role) = receipt::execution::Role::from_arg(_role) {

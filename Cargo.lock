@@ -1146,6 +1146,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp4us-notifications"
+version = "0.1.0"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
+dependencies = [
+ "erp4us-identity",
+ "erp4us-messaging",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "uuid",
+]
+
+[[package]]
 name = "erp4us-owner-http"
 version = "0.1.0"
 source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=d58b111ec1472ccab4fb699af68789bdf0b74dc9#d58b111ec1472ccab4fb699af68789bdf0b74dc9"
@@ -1797,6 +1811,7 @@ dependencies = [
  "erp4us-identity",
  "erp4us-manufacturing",
  "erp4us-messaging",
+ "erp4us-notifications",
  "erp4us-owner-http",
  "erp4us-procurement",
  "erp4us-sales",
