@@ -26,6 +26,7 @@ authorize the inbox. There is no browser NATS access or new service.
   configured company a service-only order with no frozen material plan produces no alert.
 - Empty results describe retained alerts already projected from the broker. They make no claim
   about publisher outbox delay, legacy plans created before opt-in or current build readiness.
+  Registry requires an idle, caught-up broker observation less than four seconds old.
   Disabled, unverified, or catching-up projections return `503`, without a count or partial list.
 
 ## Opt-in boundary for Platform

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
@@ -73,7 +74,10 @@ def configure_broker(path, passwords, *, acknowledge):
     ]
     if path.exists():
         path.chmod(0o644)
-    path.write_text("authorization {users: " + json.dumps(users) + "}\n")
+    path.write_text(
+        'jetstream { store_dir: "/tmp/erp4us-workspace-shortages" }\n'
+        "authorization {users: " + json.dumps(users) + "}\n"
+    )
     path.chmod(0o444)  # The disposable NATS container reads this file; parent is private.
 
 
@@ -173,12 +177,14 @@ async def commit_without_ack(url, passwords, env, inventory_env, count_rows):
 
 
 async def send(js, body, original_headers, *, key, raw=None):
-    headers = dict(original_headers)
-    headers.update({
+    overrides = {
         "Erp4us-Message-Id": body["messageId"],
         "Erp4us-Organization-Id": body["organizationId"],
         "Nats-Msg-Id": key,
-    })
+    }
+    replaced = {name.lower() for name in overrides}
+    headers = {name: value for name, value in original_headers.items() if name.lower() not in replaced}
+    headers.update(overrides)
     ack = await js.publish(SUBJECT, raw if raw is not None else json.dumps(body).encode(), headers=headers)
     return ack.seq
 
@@ -286,7 +292,9 @@ def main():
         actor = str(uuid4())
         with restartable_jetstream(config) as (port, restart):
             url = f"nats://127.0.0.1:{port}"
-            inventory_env = env | {
+            inventory_env = os.environ | {
+                "ERP4US_IDENTITY_POLICY": env["ERP4US_IDENTITY_POLICY"],
+                "ERP4US_ISSUER_JWKS": env["ERP4US_ISSUER_JWKS"],
                 "INVENTORY_MONGO_URI": uris["inventory_fixture"],
                 "INVENTORY_TENANT_ID": identity.TENANT,
                 "INVENTORY_ORGANIZATION_ID": identity.ORGANIZATION,
