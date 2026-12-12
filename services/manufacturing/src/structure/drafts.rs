@@ -401,11 +401,16 @@ pub(super) async fn create(
         if document.based_on_revision.is_some() {
             structure_check(&app, scope, &document).await?;
         }
-        if !store::insert(&app.boms, &document).await? {
-            return Err(Api::conflict(
-                "pin_exists",
-                "This SKU and revision already exists",
-            ));
+        let conflict = || Api::conflict("pin_exists", "This SKU and revision already exists");
+        if !claim_pin(&app, scope, &key).await? {
+            return Err(conflict());
+        }
+        match store::insert(&app.boms, &document).await {
+            Ok(true) => {}
+            outcome => {
+                store::release(&app.claims, scope, &key).await;
+                return Err(outcome.map_or_else(Api::from, |_| conflict()));
+            }
         }
         Ok((StatusCode::CREATED, Json(Detail::plain(&document))))
     })
@@ -420,6 +425,24 @@ async fn existing(app: &App, scope: erp4us_identity::Scope, key: &Key) -> Reply<
         .await?
         .remove(key)
         .ok_or_else(|| Api::not_found("The based_on revision does not exist"))
+}
+
+/// Claims a scoped SKU/revision for the caller's write. Both authoring APIs call this immediately
+/// before writing, so concurrent creates of one pin cannot both succeed. `false` means taken.
+pub(crate) async fn claim_pin(app: &App, scope: erp4us_identity::Scope, key: &Key) -> Reply<bool> {
+    const STALE: i64 = 30_000;
+    if store::claim(&app.claims, scope, key).await? {
+        return Ok(true);
+    }
+    if store::get(&app.boms, scope, &key.0, &key.1)
+        .await?
+        .is_some()
+        || legacy_pin_taken(app, scope, key).await?
+    {
+        return Ok(false);
+    }
+    let cutoff = DateTime::from_millis(DateTime::now().timestamp_millis() - STALE);
+    Ok(store::take_over_stale(&app.claims, scope, key, cutoff).await?)
 }
 
 pub(super) async fn legacy_pin_taken(
@@ -585,6 +608,7 @@ pub(super) async fn discard(
     if !store::delete_draft(&app.boms, scope, &key.0, &key.1, expected.expected_version).await? {
         return Err(why_not_updated(&app, scope, &key).await);
     }
+    store::release(&app.claims, scope, &key).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

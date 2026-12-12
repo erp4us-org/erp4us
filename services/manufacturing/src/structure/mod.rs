@@ -5,6 +5,7 @@
 //! so `requirements:preview` and Inventory's material plans keep working unchanged.
 mod directory;
 mod drafts;
+pub(crate) use drafts::claim_pin;
 pub(crate) mod engine;
 mod explosion;
 mod graph;

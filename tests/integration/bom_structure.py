@@ -8,6 +8,7 @@ carries a real signed token. Usage, from the repository root:
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from contextlib import contextmanager
 import json
 import os
@@ -279,6 +280,64 @@ def authoring_checks(call, md):
     return old
 
 
+def pin_race_checks(call, md, rounds=20):
+    """Legacy and draft creation of one scoped pin race: exactly one wins and every read agrees with it."""
+    legacy_planner = "synthetic-bom-planner"
+    register_articles(md, A, {"RACE-C1": "Race one", "RACE-C2": "Race two"})
+    winners = set()
+    for n in range(rounds):
+        sku = f"RACE-{n:02d}"
+        register_articles(md, A, {sku: f"Race {n}"})
+        gate = Barrier(2)
+
+        lag = (0, 0.01, 0.03, 0.06, 0.1)[n % 5]  # shifts the overlap so either API can win
+
+        def legacy():
+            gate.wait()
+            sleep(lag)
+            return call("POST", "/v1/manufacturing/bom-revisions",
+                        {"sku": sku, "revision": "A", "components": [{"sku": "RACE-C1", "pieces": 3}]},
+                        subject=legacy_planner, scope=A)
+
+        def draft():
+            gate.wait()
+            return call("POST", BOMS, {"sku": sku, "revision": "A", "lines": lines(("RACE-C2", 5, None))},
+                        subject=RELEASER, scope=A)
+
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.submit(legacy), pool.submit(draft)
+            legacy_result, draft_result = first.result(), second.result()
+        assert sorted([legacy_result[0], draft_result[0]]) == [201, 409], (sku, legacy_result, draft_result)
+        legacy_won = legacy_result[0] == 201
+        winners.add("legacy" if legacy_won else "draft")
+        component, pieces = ("RACE-C1", 3) if legacy_won else ("RACE-C2", 5)
+        if not legacy_won:
+            assert legacy_result[0] == 409
+            expect(call, 404, "GET", f"/v1/manufacturing/bom-revisions/{sku}/A", subject="synthetic-bom-planner")
+        else:
+            assert code(draft_result[2]) == "pin_exists", draft_result
+        # One identity, one content, through the new detail, the legacy read and the explosion.
+        detail = expect(call, 200, "GET", f"{BOMS}/{sku}/A", subject=RELEASER)
+        assert [(l["sku"], l["pieces"]) for l in detail["lines"]] == [(component, pieces)], (sku, detail)
+        if not legacy_won:
+            expect(call, 200, "POST", f"{BOMS}/{sku}/A/release", {"expected_version": detail["version"]})
+        legacy_read = expect(call, 200, "GET", f"/v1/manufacturing/bom-revisions/{sku}/A", subject=legacy_planner)
+        assert [(c["sku"], c["pieces"]) for c in legacy_read["components"]] == [(component, pieces)]
+        assert totals(expect(call, 200, "GET", f"/v1/manufacturing/explosions?sku={sku}&revision=A&quantity=2",
+                             subject=READER)) == {component: str(pieces * 2)}
+        listed = expect(call, 200, "GET", f"{BOMS}?sku={sku}&revision=A", subject=READER)["items"]
+        assert [i["identifier"] for i in listed] == [f"{sku}/A"], listed
+    # Either API may win, and a discarded draft frees the pin for the other API.
+    register_articles(md, A, {"RACE-FREE": "Race free"})
+    freed = expect(call, 201, "POST", BOMS, {"sku": "RACE-FREE", "revision": "A"})
+    expect(call, 204, "DELETE", f"{BOMS}/RACE-FREE/A?expected_version={freed['version']}")
+    expect(call, 201, "POST", "/v1/manufacturing/bom-revisions",
+           {"sku": "RACE-FREE", "revision": "A", "components": [{"sku": "RACE-C1", "pieces": 1}]},
+           subject=legacy_planner)
+    expect(call, 409, "POST", BOMS, {"sku": "RACE-FREE", "revision": "A"}, error="pin_exists")
+    print(f"Pin race: {rounds} rounds, winners seen: {sorted(winners)}")
+
+
 def revision_checks(call, md):
     # Cycle: DRIVE revision B would contain a machine that contains DRIVE.
     draft = expect(call, 201, "POST", BOMS, {"sku": "DRIVE", "revision": "B"})
@@ -483,6 +542,7 @@ def main():
                 explosion_checks(call)
                 where_used_checks(call)
                 authoring_checks(call, md)
+                pin_race_checks(call, md)
                 revision_checks(call, md)
                 access_checks(call)
                 directory_checks(call)

@@ -37,6 +37,7 @@ struct App {
     auth: Auth,
     catalogs: Collection<Record>,
     boms: Collection<structure::model::BomDoc>,
+    claims: Collection<Document>,
 }
 
 #[tokio::main]
@@ -115,7 +116,11 @@ async fn serve(database: Database) -> io::Result<()> {
 
     let catalogs = database.collection("catalogs");
     let boms = database.collection("bom_revisions");
+    let claims = database.collection("bom_pin_claims");
     structure::store::ensure_indexes(&boms)
+        .await
+        .map_err(storage_failure)?;
+    structure::store::ensure_claim_index(&claims)
         .await
         .map_err(storage_failure)?;
     let router = Router::new()
@@ -152,6 +157,7 @@ async fn serve(database: Database) -> io::Result<()> {
             auth,
             catalogs,
             boms,
+            claims,
         });
     #[cfg(feature = "preview-execution-proof")]
     let router = match execution_routes {

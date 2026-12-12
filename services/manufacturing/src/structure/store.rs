@@ -7,7 +7,7 @@ use crate::Record;
 use erp4us_identity::Scope;
 use mongodb::{
     Collection, IndexModel,
-    bson::{Bson, Document, doc},
+    bson::{Bson, DateTime, Document, doc},
     error::{ErrorKind, Result, WriteFailure},
     options::IndexOptions,
 };
@@ -48,6 +48,62 @@ pub(crate) async fn ensure_indexes(boms: &Collection<BomDoc>) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+/// A scoped SKU/revision is claimed once, whichever authoring API creates it first.
+/// The unique index on this collection is the atomic exclusion across `catalogs` and `bom_revisions`.
+pub(crate) async fn ensure_claim_index(claims: &Collection<Document>) -> Result<()> {
+    claims
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "tenant": 1, "organization": 1, "sku": 1, "revision": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("bom_pin_claim_v1".to_owned())
+                        .unique(true)
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn claim(
+    claims: &Collection<Document>,
+    scope: Scope,
+    (sku, revision): &Key,
+) -> Result<bool> {
+    let mut claimed = pin(scope, sku, revision);
+    claimed.insert("claimed_at", DateTime::now());
+    match claims.insert_one(claimed).await {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(&*error.kind,
+                ErrorKind::Write(WriteFailure::WriteError(write)) if write.code == 11000) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Takes over a claim whose creator never finished, for example after a crash between claim and write.
+pub(crate) async fn take_over_stale(
+    claims: &Collection<Document>,
+    scope: Scope,
+    (sku, revision): &Key,
+    older_than: DateTime,
+) -> Result<bool> {
+    let mut filter = pin(scope, sku, revision);
+    filter.insert("claimed_at", doc! { "$lt": older_than });
+    let update = doc! { "$set": { "claimed_at": DateTime::now() } };
+    Ok(claims.update_one(filter, update).await?.matched_count == 1)
+}
+
+pub(crate) async fn release(claims: &Collection<Document>, scope: Scope, (sku, revision): &Key) {
+    // Best effort: a claim left behind expires through `take_over_stale`.
+    let _ = claims.delete_one(pin(scope, sku, revision)).await;
 }
 
 pub(crate) fn base(scope: Scope) -> Document {

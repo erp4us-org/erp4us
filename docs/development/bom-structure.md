@@ -45,6 +45,8 @@ Authoring flow: `POST /boms {"sku":"KIT","revision":"B","based_on":"A"}`, then `
 
 Authored BOMs live in `manufacturing.bom_revisions`, one document per (tenant, organization, SKU, revision), with unique `bom_pin_v1`, `bom_directory_v1` and `bom_where_used_v1` indexes created at startup. The legacy `catalogs` document is unchanged and is merged in memory. No migration is needed; rolling back leaves the data intact.
 
+The legacy `POST /bom-revisions` and the draft `POST /boms` write to different collections, so the pin (tenant, organization, SKU, revision) is claimed first in `manufacturing.bom_pin_claims`, which has a unique `bom_pin_claim_v1` index. Exactly one concurrent create wins; the other gets 409 (`pin_exists` on the draft API). The claim stays while the BOM exists, is released when a draft is discarded or a write fails, and a claim older than 30 s with no BOM behind it (crash between claim and write) can be taken over. Pins that predate the claim collection stay protected by the existing existence checks, because legacy pins are never deleted. The collection is additive and can be dropped on rollback. `tests/integration/bom_structure.py` races both APIs for 20 fresh pins with different component content and checks that reads, the directory and the explosion show only the winner.
+
 ## Run locally
 
 ```

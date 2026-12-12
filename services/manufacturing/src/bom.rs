@@ -192,7 +192,18 @@ async fn create(
         .append(recipe)
         .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     let response = Revision::from_recipe(recipe)?;
-    save(&app, scope, recipe).await?;
+    let key = (recipe.sku.clone(), recipe.revision.clone());
+    // One claim per scoped pin is shared with the draft API; it decides a concurrent create.
+    if !crate::structure::claim_pin(&app, scope, &key)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    if let Err(status) = save(&app, scope, recipe).await {
+        crate::structure::store::release(&app.claims, scope, &key).await;
+        return Err(status);
+    }
     Ok((StatusCode::CREATED, Json(response)))
 }
 
