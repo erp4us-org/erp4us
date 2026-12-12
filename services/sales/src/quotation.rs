@@ -1,0 +1,382 @@
+use crate::{
+    PageQuery, Sales, catalog, command_rejection,
+    domain::{CommercialSnapshot, CreateDraft, Draft},
+    scope, storage,
+};
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use erp4us_identity::Scope;
+use serde::{Deserialize, Serialize};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+const READ: &str = "sales.quotation.read";
+const WRITE_DRAFT: &str = "sales.quotation.draft.write";
+const ISSUE: &str = "sales.quotation.issue";
+const DECIDE: &str = "sales.quotation.record-decision";
+const CONVERT: &str = "sales.quotation.convert";
+
+pub(crate) fn router() -> Router<Sales> {
+    Router::new()
+        .route("/v1/sales/quotations", get(list).post(create))
+        .route("/v1/sales/quotations/{id}", get(detail).put(update))
+        .route("/v1/sales/quotations/{id}/issue", post(issue))
+        .route("/v1/sales/quotations/{id}/accept", post(accept))
+        .route("/v1/sales/quotations/{id}/decline", post(decline))
+        .route("/v1/sales/quotations/{id}/conversion", post(convert))
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OfferInput {
+    #[serde(with = "uuid::serde::hyphenated")]
+    customer_id: Uuid,
+    sku: String,
+    product_revision: String,
+    pieces: String,
+}
+
+impl OfferInput {
+    async fn snapshot(
+        &self,
+        id: Uuid,
+        headers: &HeaderMap,
+        scope: Scope,
+    ) -> Result<CommercialSnapshot, StatusCode> {
+        let input = CreateDraft {
+            id,
+            customer_id: self.customer_id,
+            sku: self.sku.clone(),
+            product_revision: self.product_revision.clone(),
+            pieces: self.pieces.clone(),
+            shipment_terms: None,
+        };
+        let quantity = input.quantity().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let (customer, product) = catalog::resolve(headers, scope, &input).await?;
+        CommercialSnapshot::new(&input, quantity, customer, product)
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateQuotation {
+    id: Uuid,
+    offer: OfferInput,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateQuotation {
+    expected_revision: u32,
+    offer: OfferInput,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueQuotation {
+    expected_revision: u32,
+    valid_until: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordDecision {
+    expected_revision: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConvertQuotation {
+    pub expected_revision: u32,
+    pub command_id: Uuid,
+    pub order_id: Uuid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Status {
+    Draft,
+    Issued,
+    Accepted,
+    Declined,
+    Expired,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Decision {
+    Accepted,
+    Declined,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Issuance {
+    pub quotation_number: String,
+    pub issued_at: String,
+    pub issued_by: String,
+    pub valid_until: String,
+    pub issued_revision: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CustomerDecision {
+    pub outcome: Decision,
+    pub decided_at: String,
+    pub recorded_by: String,
+    pub revision: u32,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ConversionView {
+    pub order_id: Uuid,
+    pub converted_at: String,
+    pub converted_by: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Quotation {
+    pub id: Uuid,
+    pub revision: u32,
+    pub status: Status,
+    pub created_at: String,
+    pub updated_at: String,
+    pub offer: CommercialSnapshot,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub issuance: Option<Issuance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<CustomerDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversion: Option<ConversionView>,
+}
+
+#[derive(Serialize)]
+struct Page {
+    items: Vec<Quotation>,
+    next_after: Option<Uuid>,
+}
+
+fn check_id(id: Uuid) -> Result<(), StatusCode> {
+    if id.is_nil() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+fn check_revision(revision: u32) -> Result<(), StatusCode> {
+    if revision == 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+pub(crate) enum Change<T> {
+    Saved(T),
+    Missing,
+    Conflict,
+}
+
+impl<T> Change<T> {
+    fn response(self) -> Result<Json<T>, StatusCode> {
+        match self {
+            Self::Saved(value) => Ok(Json(value)),
+            Self::Missing => Err(StatusCode::NOT_FOUND),
+            Self::Conflict => Err(StatusCode::CONFLICT),
+        }
+    }
+}
+
+pub(crate) enum Conversion {
+    Created(Draft),
+    Replayed(Draft),
+}
+
+async fn create(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    input: Result<Json<CreateQuotation>, JsonRejection>,
+) -> Result<(StatusCode, Json<Quotation>), StatusCode> {
+    let scope = scope(&app.auth, &headers, WRITE_DRAFT)?;
+    let Json(input) = input.map_err(command_rejection)?;
+    check_id(input.id)?;
+    let saved = app
+        .orders
+        .get_quotation(scope, input.id)
+        .await
+        .map_err(storage)?;
+    if let Some(saved) = saved {
+        return saved
+            .create_retry(scope, &input.offer)
+            .map(|original| (StatusCode::OK, Json(original)))
+            .ok_or(StatusCode::CONFLICT);
+    }
+
+    let offer = input.offer.snapshot(input.id, &headers, scope).await?;
+    let saved = app
+        .orders
+        .insert_quotation(scope, input.id, &input.offer, offer)
+        .await
+        .map_err(storage)?;
+    match saved {
+        Some(quotation) => Ok((StatusCode::CREATED, Json(quotation))),
+        None => app
+            .orders
+            .get_quotation(scope, input.id)
+            .await
+            .map_err(storage)?
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .create_retry(scope, &input.offer)
+            .map(|original| (StatusCode::OK, Json(original)))
+            .ok_or(StatusCode::CONFLICT),
+    }
+}
+
+async fn detail(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Quotation>, StatusCode> {
+    let scope = scope(&app.auth, &headers, READ)?;
+    check_id(id)?;
+    let saved = app
+        .orders
+        .get_quotation(scope, id)
+        .await
+        .map_err(storage)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(
+        saved.view(OffsetDateTime::now_utc()).map_err(storage)?,
+    ))
+}
+
+async fn list(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Page>, StatusCode> {
+    let scope = scope(&app.auth, &headers, READ)?;
+    let (after, limit) = query.bounds()?;
+    let (items, next_after) = app
+        .orders
+        .quotation_page(scope, after, limit)
+        .await
+        .map_err(storage)?;
+    Ok(Json(Page { items, next_after }))
+}
+
+async fn update(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    input: Result<Json<UpdateQuotation>, JsonRejection>,
+) -> Result<Json<Quotation>, StatusCode> {
+    let scope = scope(&app.auth, &headers, WRITE_DRAFT)?;
+    let Json(input) = input.map_err(command_rejection)?;
+    check_id(id)?;
+    check_revision(input.expected_revision)?;
+    let saved = app
+        .orders
+        .get_quotation(scope, id)
+        .await
+        .map_err(storage)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if !saved.can_edit(input.expected_revision) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let offer = input.offer.snapshot(id, &headers, scope).await?;
+    app.orders
+        .update_quotation(scope, id, input.expected_revision, offer)
+        .await
+        .map_err(storage)?
+        .response()
+}
+
+async fn issue(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    input: Result<Json<IssueQuotation>, JsonRejection>,
+) -> Result<Json<Quotation>, StatusCode> {
+    let scope = scope(&app.auth, &headers, ISSUE)?;
+    let Json(input) = input.map_err(command_rejection)?;
+    check_id(id)?;
+    check_revision(input.expected_revision)?;
+    let valid_until = OffsetDateTime::parse(&input.valid_until, &Rfc3339)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?
+        .checked_to_offset(UtcOffset::UTC)
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    if valid_until <= OffsetDateTime::now_utc() || valid_until.format(&Rfc3339).is_err() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    app.orders
+        .issue_quotation(scope, id, input.expected_revision, valid_until)
+        .await
+        .map_err(storage)?
+        .response()
+}
+
+async fn accept(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    input: Result<Json<RecordDecision>, JsonRejection>,
+) -> Result<Json<Quotation>, StatusCode> {
+    record_decision(app, headers, id, input, Decision::Accepted).await
+}
+
+async fn decline(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    input: Result<Json<RecordDecision>, JsonRejection>,
+) -> Result<Json<Quotation>, StatusCode> {
+    record_decision(app, headers, id, input, Decision::Declined).await
+}
+
+async fn record_decision(
+    app: Sales,
+    headers: HeaderMap,
+    id: Uuid,
+    input: Result<Json<RecordDecision>, JsonRejection>,
+    decision: Decision,
+) -> Result<Json<Quotation>, StatusCode> {
+    let scope = scope(&app.auth, &headers, DECIDE)?;
+    let Json(input) = input.map_err(command_rejection)?;
+    check_id(id)?;
+    check_revision(input.expected_revision)?;
+    app.orders
+        .decide_quotation(scope, id, input.expected_revision, decision)
+        .await
+        .map_err(storage)?
+        .response()
+}
+
+async fn convert(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    input: Result<Json<ConvertQuotation>, JsonRejection>,
+) -> Result<(StatusCode, Json<Draft>), StatusCode> {
+    let selected = scope(&app.auth, &headers, CONVERT)?;
+    scope(&app.auth, &headers, crate::CREATE)?;
+    let Json(input) = input.map_err(command_rejection)?;
+    check_id(id)?;
+    check_id(input.command_id)?;
+    check_id(input.order_id)?;
+    check_revision(input.expected_revision)?;
+    match app
+        .orders
+        .convert_quotation(selected, id, &input)
+        .await
+        .map_err(storage)?
+        .response()?
+        .0
+    {
+        Conversion::Created(order) => Ok((StatusCode::CREATED, Json(order))),
+        Conversion::Replayed(order) => Ok((StatusCode::OK, Json(order))),
+    }
+}

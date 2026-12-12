@@ -122,6 +122,8 @@ jobs:
         run: python3 tests/integration/preview_receiving_identity.py
       - name: Exercise Procurement draft creation and lookup on a replica set
         run: cargo build --locked -p procurement && python3 tests/integration/procurement.py
+      - name: Exercise Article images, lifecycle and catalog on a replica set and a real S3-compatible store
+        run: cargo build --locked -p master-data && python3 tests/integration/article_pim.py
       - name: Exercise the workspace broker test against real NATS
         run: |
           sh scripts/init-dev.sh
@@ -458,6 +460,7 @@ jobs:
           ERP4US_BUDGET_APPROVAL_E2E: '1'
         working-directory: ui
         run: npm run test:e2e
+      - run: python3 tests/integration/sales_quotations.py
       - name: Save trusted npm download cache
         if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

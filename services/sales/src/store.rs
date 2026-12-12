@@ -5,16 +5,18 @@ use crate::{
 use erp4us_identity::Scope;
 use erp4us_messaging::Envelope;
 use mongodb::{
-    Collection, Database, IndexModel,
+    ClientSession, Collection, Database, IndexModel,
     bson::{self, DateTime, Document, doc, oid::ObjectId},
     error::{Error, ErrorKind, WriteFailure},
-    options::{IndexOptions, ReturnDocument},
+    options::{CollectionOptions, IndexOptions, ReadConcern, ReturnDocument, WriteConcern},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub(crate) mod directory;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod dispatch;
+mod quotation;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct SavedOrder {
@@ -49,6 +51,8 @@ struct Confirmation {
     envelope_json: String,
     pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    order_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     shipment_terms: Option<ShipmentTerms>,
 }
 
@@ -58,6 +62,7 @@ impl Confirmation {
         scope: Scope,
         input: &ConfirmOrder,
         traceparent: Option<String>,
+        order_number: String,
     ) -> Result<Self, Error> {
         let event = delivery::event(scope, order.draft.confirmation_payload(), traceparent)
             .map_err(Error::custom)?;
@@ -69,6 +74,7 @@ impl Confirmation {
             message_id: event.message_id,
             envelope_json: serde_json::to_string(&event).map_err(Error::custom)?,
             pending: true,
+            order_number: Some(order_number),
             shipment_terms: order.shipment_terms,
         })
     }
@@ -127,7 +133,7 @@ impl SavedOrder {
     }
 
     pub(crate) fn is_retry(&self, scope: Scope, input: &CreateDraft) -> bool {
-        if self.created_by != scope.actor.to_string() {
+        if self.draft.has_quotation_source() || self.created_by != scope.actor.to_string() {
             return false;
         }
         let original = CreateDraft {
@@ -138,7 +144,8 @@ impl SavedOrder {
     }
 
     pub(crate) fn is_same_command_as(&self, other: &Self) -> bool {
-        self.created_by == other.created_by
+        !other.draft.has_quotation_source()
+            && self.created_by == other.created_by
             && self.input == other.input
             && self.shipment_terms == other.shipment_terms
     }
@@ -163,7 +170,7 @@ impl SavedOrder {
                 && saved.expected_revision == input.expected_revision
                 && saved.confirmed_by == scope.actor.to_string()
         }) {
-            Confirm::Saved(Box::new(self.view()))
+            Confirm::Saved(Box::new(self.directory_entry()))
         } else {
             Confirm::Conflict
         }
@@ -174,6 +181,14 @@ impl SavedOrder {
 pub(crate) struct Store {
     db: Database,
     orders: Collection<SavedOrder>,
+    sequences: Collection<Sequence>,
+    quotations: Collection<quotation::SavedQuotation>,
+    quotation_sequences: Collection<Sequence>,
+}
+
+#[derive(Deserialize)]
+struct Sequence {
+    last: i64,
 }
 
 pub(crate) enum Insert {
@@ -182,7 +197,7 @@ pub(crate) enum Insert {
 }
 
 pub(crate) enum Confirm {
-    Saved(Box<Draft>),
+    Saved(Box<directory::Entry>),
     Missing,
     Conflict,
 }
@@ -193,7 +208,12 @@ fn scoped(scope: Scope) -> Document {
 
 impl Store {
     pub(crate) async fn open(db: Database) -> Result<Self, Error> {
-        let orders = db.collection("orders");
+        let orders = db.collection_with_options(
+            "orders",
+            CollectionOptions::builder()
+                .read_concern(ReadConcern::majority())
+                .build(),
+        );
         orders
             .create_index(
                 IndexModel::builder()
@@ -214,7 +234,21 @@ impl Store {
                     .build(),
             )
             .await?;
-        Ok(Self { db, orders })
+        directory::create_indexes(&orders).await?;
+        let sequences = db.collection_with_options(
+            "order_sequences",
+            CollectionOptions::builder()
+                .write_concern(WriteConcern::majority())
+                .build(),
+        );
+        let (quotations, quotation_sequences) = quotation::open(&db).await?;
+        Ok(Self {
+            db,
+            orders,
+            sequences,
+            quotations,
+            quotation_sequences,
+        })
     }
 
     pub(crate) async fn ready(&self) -> bool {
@@ -224,19 +258,13 @@ impl Store {
     pub(crate) async fn insert(&self, order: &SavedOrder) -> Result<Insert, Error> {
         match self.orders.insert_one(order).await {
             Ok(_) => Ok(Insert::Created),
-            Err(error) => match error.kind.as_ref() {
-                ErrorKind::Write(WriteFailure::WriteError(error)) if error.code == 11000 => {
-                    Ok(Insert::AlreadyExists)
-                }
-                _ => Err(error),
-            },
+            Err(error) if duplicate_key(&error) => Ok(Insert::AlreadyExists),
+            Err(error) => Err(error),
         }
     }
 
     pub(crate) async fn get(&self, scope: Scope, id: Uuid) -> Result<Option<SavedOrder>, Error> {
-        let mut filter = scoped(scope);
-        filter.insert("draft.id", id.to_string());
-        self.orders.find_one(filter).await
+        self.orders.find_one(order_filter(scope, id)).await
     }
 
     pub(crate) async fn page(
@@ -245,11 +273,23 @@ impl Store {
         after: Option<Uuid>,
         limit: usize,
     ) -> Result<(Vec<Draft>, Option<Uuid>), Error> {
-        let mut filter = scoped(scope);
+        let (items, next) = self.page_orders(scoped(scope), after, limit).await?;
+        Ok((items.into_iter().map(SavedOrder::view).collect(), next))
+    }
+
+    async fn page_orders(
+        &self,
+        mut filter: Document,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<(Vec<SavedOrder>, Option<Uuid>), Error> {
         if let Some(after) = after {
-            filter.insert("draft.id", doc! { "$gt": after.to_string() });
+            filter.insert(
+                "$and",
+                vec![doc! { "draft.id": { "$gt": after.to_string() } }],
+            );
         }
-        let mut items: Vec<Draft> = Vec::with_capacity(limit);
+        let mut items: Vec<SavedOrder> = Vec::with_capacity(limit);
         let mut cursor = self
             .orders
             .find(filter)
@@ -258,10 +298,10 @@ impl Store {
             .await?;
         while cursor.advance().await? {
             if items.len() == limit {
-                let next = items.last().map(|draft| draft.id);
+                let next = items.last().map(|order| order.draft.id);
                 return Ok((items, next));
             }
-            items.push(cursor.deserialize_current()?.view());
+            items.push(cursor.deserialize_current()?);
         }
         Ok((items, None))
     }
@@ -279,29 +319,88 @@ impl Store {
         if order.confirmation.is_some() || input.expected_revision != 1 {
             return Ok(order.confirm_retry(scope, &input));
         }
-        let confirmation = Confirmation::new(&order, scope, &input, traceparent)?;
-        let mut filter = scoped(scope);
+        let sequence_key = scoped(scope);
+        // Initialize outside the transaction so concurrent first confirmations use
+        // the same counter. Equality on _id and an unchanged key make the upsert safe.
+        self.sequences
+            .update_one(
+                doc! {"_id": &sequence_key},
+                doc! {"$setOnInsert": {"last": 0_i64}},
+            )
+            .upsert(true)
+            .await?;
+
+        self.db
+            .client()
+            .start_session()
+            .await?
+            .start_transaction()
+            .read_concern(ReadConcern::snapshot())
+            .write_concern(WriteConcern::majority())
+            .and_run(
+                (self, &input, traceparent.as_deref()),
+                |session, context| {
+                    let (store, input, traceparent) = *context;
+                    Box::pin(store.confirm_in_session(session, scope, id, input, traceparent))
+                },
+            )
+            .await
+    }
+
+    async fn confirm_in_session(
+        &self,
+        session: &mut ClientSession,
+        scope: Scope,
+        id: Uuid,
+        input: &ConfirmOrder,
+        traceparent: Option<&str>,
+    ) -> Result<Confirm, Error> {
+        let mut filter = order_filter(scope, id);
+        let Some(order) = self
+            .orders
+            .find_one(filter.clone())
+            .session(&mut *session)
+            .await?
+        else {
+            return Ok(Confirm::Missing);
+        };
+        if order.confirmation.is_some() {
+            return Ok(order.confirm_retry(scope, input));
+        }
+
+        let sequence = self
+            .sequences
+            .find_one_and_update(
+                doc! { "_id": scoped(scope), "last": { "$gte": 0_i64, "$lt": i64::MAX } },
+                doc! { "$inc": { "last": 1_i64 } },
+            )
+            .return_document(ReturnDocument::After)
+            .session(&mut *session)
+            .await?
+            .ok_or_else(|| Error::custom("Sales order sequence missing or exhausted"))?;
+        let confirmation = Confirmation::new(
+            &order,
+            scope,
+            input,
+            traceparent.map(str::to_owned),
+            format!("SO-{:08}", sequence.last),
+        )?;
+        // A competing confirmation changes this document, causing MongoDB to
+        // retry the transaction or let the next attempt see the saved result.
         filter.extend(doc! {
-            "draft.id": id.to_string(),
             "draft.revision": i64::from(input.expected_revision),
             "confirmation": { "$exists": false },
         });
-        // The immutable snapshot, confirmation and pending event live in one
-        // document; this compare-and-set commits the state and the outbox together.
-        if let Some(saved) = self.orders
+        let saved = self.orders
             .find_one_and_update(
                 filter,
                 doc! { "$set": {"confirmation": bson::to_document(&confirmation).map_err(Error::custom)? } },
             )
             .return_document(ReturnDocument::After)
+            .session(session)
             .await?
-        {
-            return Ok(Confirm::Saved(Box::new(saved.view())));
-        }
-        Ok(match self.get(scope, id).await? {
-            Some(saved) => saved.confirm_retry(scope, &input),
-            None => Confirm::Missing,
-        })
+            .ok_or_else(|| Error::custom("Sales order disappeared during confirmation"))?;
+        Ok(Confirm::Saved(Box::new(saved.directory_entry())))
     }
 
     pub(crate) async fn next_event(&self, tenant: Uuid) -> Result<Option<PendingEvent>, Error> {
@@ -330,4 +429,14 @@ impl Store {
         ).await?;
         Ok(())
     }
+}
+
+fn order_filter(scope: Scope, id: Uuid) -> Document {
+    let mut filter = scoped(scope);
+    filter.insert("draft.id", id.to_string());
+    filter
+}
+
+fn duplicate_key(error: &Error) -> bool {
+    matches!(error.kind.as_ref(), ErrorKind::Write(WriteFailure::WriteError(error)) if error.code == 11000)
 }

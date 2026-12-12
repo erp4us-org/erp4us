@@ -39,8 +39,8 @@ pub(crate) enum Sort {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Position {
-    sku: String,
-    name: String,
+    pub(crate) sku: String,
+    pub(crate) name: String,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +58,7 @@ pub(crate) struct PageQuery {
     sort: Sort,
     limit: u8,
     after: Option<(Rank, Position)>,
+    filter: Document,
 }
 
 pub(crate) enum InvalidPage {
@@ -92,7 +93,14 @@ impl PageQuery {
             sort,
             limit,
             after,
+            filter: Document::new(),
         })
+    }
+
+    /// Adds field conditions (no top-level operators) that every lane must meet.
+    pub(crate) fn with_filter(mut self, filter: Document) -> Self {
+        self.filter = filter;
+        self
     }
 
     fn lanes(&self) -> impl Iterator<Item = Option<Rank>> {
@@ -120,6 +128,7 @@ impl PageQuery {
 
     fn text_selector(&self, rank: Option<Rank>, scope: Scope) -> Document {
         let mut selector = Store::scope_selector(scope);
+        selector.extend(self.filter.clone());
         let exact_sku = self.query.exact_sku();
         if rank == Some(Rank::ExactSku) {
             selector.insert("sku", exact_sku);
@@ -175,6 +184,8 @@ pub(crate) struct Page<T> {
 pub(crate) struct Hit {
     pub(crate) article: ArticleSummary,
     pub(crate) assignment: Option<crate::classification::AssignedRevision>,
+    #[serde(default)]
+    pub(crate) management: Option<crate::article_management::Management>,
 }
 
 pub(crate) async fn read_page(
@@ -214,6 +225,7 @@ pub(crate) async fn read_page(
             "_id": 0,
             "article": { "_id": "$_id", "sku": "$sku", "name": "$name", "revision": "$revision" },
             "assignment": 1,
+            "management": "$management",
         }});
         let mut cursor = store
             .articles()

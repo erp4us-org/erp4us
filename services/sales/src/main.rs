@@ -1,8 +1,10 @@
 mod catalog;
 mod delivery;
+mod directory;
 mod domain;
 #[cfg(feature = "preview-execution-proof")]
 mod preview;
+mod quotation;
 mod store;
 
 use axum::{
@@ -41,6 +43,16 @@ struct PageQuery {
 struct Page {
     items: Vec<Draft>,
     next_after: Option<Uuid>,
+}
+
+impl PageQuery {
+    fn bounds(&self) -> Result<(Option<Uuid>, usize), StatusCode> {
+        let limit = self.limit.unwrap_or(25);
+        if !(1..=50).contains(&limit) || self.after.is_some_and(|id| id.is_nil()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok((self.after, usize::from(limit)))
+    }
 }
 
 const READ: &str = "sales.order.read";
@@ -126,7 +138,7 @@ async fn confirm(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     input: Result<Json<ConfirmOrder>, JsonRejection>,
-) -> Result<Json<Draft>, StatusCode> {
+) -> Result<(HeaderMap, Json<Draft>), StatusCode> {
     let scope = scope(&app.auth, &headers, CONFIRM)?;
     let Json(input) = input.map_err(command_rejection)?;
     if id.is_nil() || input.command_id.is_nil() || input.expected_revision == 0 {
@@ -143,7 +155,15 @@ async fn confirm(
         .await
         .map_err(storage)?
     {
-        Confirm::Saved(order) => Ok(Json(*order)),
+        Confirm::Saved(entry) => {
+            let mut headers = HeaderMap::new();
+            if let Some(number) = entry.order_number {
+                let value =
+                    HeaderValue::try_from(number).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                headers.insert("sales-order-number", value);
+            }
+            Ok((headers, Json(entry.order)))
+        }
         Confirm::Missing => Err(StatusCode::NOT_FOUND),
         Confirm::Conflict => Err(StatusCode::CONFLICT),
     }
@@ -184,13 +204,10 @@ async fn list(
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page>, StatusCode> {
     let scope = scope(&app.auth, &headers, READ)?;
-    let limit = query.limit.unwrap_or(25);
-    if !(1..=50).contains(&limit) || query.after.is_some_and(|id| id.is_nil()) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let (after, limit) = query.bounds()?;
     let (items, next_after) = app
         .orders
-        .page(scope, query.after, usize::from(limit))
+        .page(scope, after, limit)
         .await
         .map_err(storage)?;
     Ok(Json(Page { items, next_after }))
@@ -274,6 +291,8 @@ async fn serve() -> io::Result<()> {
         .route("/v1/sales/orders", get(list).post(create))
         .route("/v1/sales/orders/{id}", get(detail))
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
+        .route("/v1/sales/order-directory", get(directory::list))
+        .merge(quotation::router())
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {

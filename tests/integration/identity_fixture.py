@@ -34,6 +34,14 @@ UNIT_ROLES_WRITE = "master-data.article-unit-roles.write"
 CLASSIFICATION_READ = "master-data.classification.read"
 CLASSIFICATION_DEFINE = "master-data.classification.define"
 CLASSIFICATION_ASSIGN = "master-data.classification.assign"
+ARTICLE_STEWARD_ACTOR = "6f1d6f0e-5a93-4f15-9d0c-3d3a2c0b8a11"
+ARTICLE_STEWARD_PERMISSIONS = [
+    "master-data.article.read", "master-data.article.register", "master-data.article.rename",
+    "master-data.article-lifecycle.write", "master-data.article-policy.write",
+    "master-data.article-substitution.read", "master-data.article-substitution.write",
+    "master-data.article-image.read", "master-data.article-image.write",
+    CLASSIFICATION_READ,
+]
 QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
                      PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
@@ -95,6 +103,9 @@ def initialize():
     os.umask(0o077)
     DIRECTORY.mkdir()
     jwks = create_issuer(KEY)
+    quote_permissions = ["sales.quotation.read", "sales.quotation.draft.write",
+                         "sales.quotation.issue", "sales.quotation.record-decision",
+                         "sales.quotation.convert"]
     policy = {"issuer": ISSUER, "audience": AUDIENCE, "principals": {
         "synthetic-writer": {"actor_id": ACTOR, "grants": [
             {
@@ -106,6 +117,7 @@ def initialize():
                     "master-data.partner.addresses.write", "master-data.partner.roles.assign",
                     "master-data.partner.details.write",
                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
+                    *quote_permissions,
                     "sales.order.confirm", "inventory.reservation.read",
                     "inventory.material-plan.read", "inventory.material-plan.create",
                     "inventory.material-plan.send", "procurement.proposal.read",
@@ -139,6 +151,24 @@ def initialize():
             "actor_id": "676a2371-a3e0-4067-a989-f59c6a9c047d",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                         "permissions": ["inventory.warehouse-stock.reserve"]}],
+        },
+        "synthetic-article-steward": {
+            "actor_id": ARTICLE_STEWARD_ACTOR,
+            "grants": [
+                {"tenant_id": TENANT, "organization_id": organization,
+                 "permissions": ARTICLE_STEWARD_PERMISSIONS}
+                for organization in (ORGANIZATION, OTHER_ORGANIZATION)
+            ],
+        },
+        "synthetic-article-image-reader": {
+            "actor_id": "0b8c7a52-9a1f-4a3e-8d57-1c9e5f7a2d34",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["master-data.article-image.read"]}],
+        },
+        "synthetic-article-catalog-reader": {
+            "actor_id": "c2a7e1d4-33b0-4e0b-9f6a-71c4d8a5b6e2",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["master-data.article.read"]}],
         },
         "synthetic-order-settlement-operator": {
             "actor_id": "678c5499-ffd0-42dd-9ace-cfd5330a1886",
@@ -218,6 +248,20 @@ def initialize():
         "synthetic-sales-observer": {"actor_id": "9c8188df-9a86-4359-84a8-fd9df8eb0966",
                                      "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                                                  "permissions": ["sales.order.read"]}]},
+        "synthetic-quotation-observer": {
+            "actor_id": "471eb82f-06b0-4b14-a2e4-af0eeeb6786d",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["sales.quotation.read", "sales.quotation.convert"]}],
+        },
+        "synthetic-quotation-operator": {
+            "actor_id": "37bdb3b5-31a4-4e07-9c20-54a479e86145",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [*quote_permissions, "sales.order.read", "sales.order.draft.create"]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
         "synthetic-planning-reader": {
             "actor_id": "55842668-c776-45ae-8387-5418cb0306a4",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,

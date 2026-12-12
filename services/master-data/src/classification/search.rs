@@ -83,3 +83,41 @@ pub(super) async fn search(
         truncated: page.truncated,
     }))
 }
+
+/// Class constraint a combined Article catalog query may add to its filters.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClassFilter {
+    class_id: String,
+    class_revision: i32,
+    #[serde(default)]
+    criteria: Vec<Object<Criterion>>,
+}
+
+/// Validates the class filter against this scope and returns the assignment
+/// lookup stage that restricts Articles to the class and its attribute criteria.
+pub(crate) async fn class_lookup(
+    store: &Store,
+    scope: Scope,
+    filter: ClassFilter,
+    headers: &HeaderMap,
+) -> std::result::Result<mongodb::bson::Document, Box<axum::response::Response>> {
+    use axum::response::IntoResponse;
+    async {
+        if filter.class_revision <= 0 {
+            return Err(Rejection::BadPath);
+        }
+        let class = (super::id(&filter.class_id)?, filter.class_revision);
+        let filters = criteria_filter(
+            filter
+                .criteria
+                .into_iter()
+                .map(|Object(item)| item)
+                .collect(),
+        )?;
+        validate_filters(store, scope, class, &filters, headers).await?;
+        Ok(assignment_lookup(scope, class, &filters)?)
+    }
+    .await
+    .map_err(|rejection| Box::new(rejection.into_response()))
+}
