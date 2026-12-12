@@ -8,12 +8,17 @@ use axum::{
     routing::get,
 };
 use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_service_runtime::{
+    config,
+    lifecycle::{Lifecycle, ShutdownSignal},
+    mongo::{self, Ping},
+};
 use mongodb::{
     Database,
     bson::{Document, doc},
 };
 use serde::Serialize;
-use std::{env, io};
+use std::{env, io, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -166,15 +171,8 @@ pub(super) async fn serve(
         &preview::required("ERP4US_IDENTITY_POLICY")?,
         &preview::required("ERP4US_ISSUER_JWKS")?,
     )?;
-    let db = if execution.is_some() || automation.is_some() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), preview::open())
-            .await
-            .map_err(|_| {
-                io::Error::other("Inventory execution storage configuration timed out")
-            })??
-    } else {
-        preview::open().await?
-    };
+    let client = preview::open_client().await?;
+    let db = client.database("inventory");
     #[cfg(feature = "preview-execution-proof")]
     let readiness = execution
         .or(automation.filter(|_| automation_production))
@@ -195,15 +193,19 @@ pub(super) async fn serve(
         feature = "preview-execution-proof"
     )))]
     let _ = receiving_proof;
-    let ready = db.clone();
-    let bind = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8093".into());
-    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let lifecycle = Lifecycle::default();
+    let probe_lifecycle = lifecycle.clone();
+    let ping = Arc::new(Ping::new(db.clone()));
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/health/ready",
             get(move || async move {
-                if ready.run_command(doc! {"ping": 1}).await.is_ok() {
+                if probe_lifecycle
+                    .readiness(Duration::from_secs(1), async || ping.check().await)
+                    .await
+                    .is_ok()
+                {
                     StatusCode::NO_CONTENT
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -269,7 +271,22 @@ pub(super) async fn serve(
         Some(readiness) => router.merge(readiness),
         None => router,
     };
-    axum::serve(listener, router).await
+    // Keep hostnames as well as numeric bind addresses.
+    let bind = config::parse_or("ERP4US_BIND", String::from("127.0.0.1:8093"))
+        .map_err(io::Error::other)?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let signal = ShutdownSignal::install()?;
+    lifecycle.mark_started();
+    let result = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            signal.recv().await;
+            lifecycle.begin_shutdown();
+        })
+        .await;
+    if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
+        tracing::warn!(%error, "Inventory storage cleanup did not complete");
+    }
+    result
 }
 
 #[cfg(test)]

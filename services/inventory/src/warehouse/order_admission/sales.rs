@@ -4,10 +4,11 @@ use axum::{
     body::Bytes,
     http::{HeaderValue, Request, StatusCode, header, uri::Authority},
 };
-use erp4us_identity::{ORGANIZATION_HEADER, Scope, TENANT_HEADER};
+use erp4us_identity::Scope;
+use erp4us_owner_http::{Response as OwnerResponse, Scope as OwnerScope};
+use erp4us_sales::{ORDERS_PATH, Order, OrderState};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
 use std::{env, io, time::Duration};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
@@ -32,63 +33,44 @@ pub(crate) fn sales_peer() -> io::Result<Option<Authority>> {
         .ok_or_else(|| io::Error::other("Inventory Sales admission requires a trusted host:port"))
 }
 
-#[derive(Deserialize)]
-struct Order {
-    id: Uuid,
-    status: String,
+fn eligible(
+    snapshot: Order,
+    order: Uuid,
+    line: Uuid,
     revision: u32,
-    confirmation_event_id: Option<Uuid>,
-    line: Line,
-}
-
-#[derive(Deserialize)]
-struct Line {
-    id: Uuid,
-    sku: String,
-    product_revision: String,
-    unit: String,
-    pieces: String,
-    shipment_terms: Option<String>,
-}
-
-impl Order {
-    fn eligible(self, order: Uuid, line: Uuid, revision: u32) -> Result<ConfirmedLine, StatusCode> {
-        if self.id != order {
-            return Err(UNAVAILABLE);
-        }
-        if self.line.id != line {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        if self.status != "confirmed"
-            || self.revision != 2
-            || self.revision != revision
-            || self.line.shipment_terms.is_some()
-        {
-            return Err(StatusCode::CONFLICT);
-        }
-        let event = self
-            .confirmation_event_id
-            .filter(|id| !id.is_nil())
-            .ok_or(UNAVAILABLE)?;
-        let item = netting::Item {
-            sku: self.line.sku,
-            revision: Some(self.line.product_revision),
-        };
-        let requested = netting::positive(&self.line.pieces)
-            .filter(|quantity| *quantity <= 1000)
-            .ok_or(UNAVAILABLE)?;
-        if self.line.unit != "EA" || !item.valid() {
-            return Err(UNAVAILABLE);
-        }
-        Ok(ConfirmedLine {
-            order_id: order,
-            line_id: line,
-            order_revision: revision,
-            confirmation_event_id: event,
-            item,
-            requested,
-        })
+) -> Result<ConfirmedLine, StatusCode> {
+    if snapshot.id != order {
+        return Err(UNAVAILABLE);
     }
+    if snapshot.line.id != line {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if snapshot.state.revision() != revision || snapshot.line.shipment_terms.is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
+    let OrderState::Confirmed {
+        confirmation_event_id,
+        ..
+    } = snapshot.state
+    else {
+        return Err(StatusCode::CONFLICT);
+    };
+    let item = netting::Item {
+        sku: snapshot.line.sku,
+        revision: Some(snapshot.line.product_revision),
+    };
+    let requested = netting::positive(snapshot.line.pieces.as_str()).ok_or(UNAVAILABLE)?;
+    if !item.valid() {
+        return Err(UNAVAILABLE);
+    }
+    Ok(ConfirmedLine {
+        order_id: order,
+        line_id: line,
+        order_revision: revision,
+        confirmation_event_id,
+        item,
+        requested,
+    })
 }
 
 pub(crate) async fn read_confirmed(
@@ -100,17 +82,23 @@ pub(crate) async fn read_confirmed(
     revision: u32,
 ) -> Result<ConfirmedLine, StatusCode> {
     bearer.set_sensitive(true);
-    let request = Request::get(format!("/v1/sales/orders/{order}"))
+    let scope = OwnerScope {
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+    };
+    let mut request = Request::get(format!("{ORDERS_PATH}/{order}"))
         .header(header::HOST, peer.as_str())
         .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, bearer)
-        .header(TENANT_HEADER, scope.tenant.to_string())
-        .header(ORGANIZATION_HEADER, scope.organization.to_string())
+        .header(header::AUTHORIZATION, bearer);
+    for (name, value) in scope.headers() {
+        request = request.header(name, value);
+    }
+    let request = request
         .body(Empty::<Bytes>::new())
         .map_err(|_| UNAVAILABLE)?;
-    // The operator selects the peer. Neither the request nor a redirect can
-    // send the caller's bearer token to another destination.
-    let snapshot: Order = timeout(Duration::from_secs(3), async {
+    // Keep the async transport: the SDK Sales client takes a synchronous adapter.
+    // Only the operator's peer can receive the caller's bearer; redirects fail closed.
+    let snapshot = timeout(Duration::from_secs(3), async {
         let socket = TcpStream::connect(peer.as_str())
             .await
             .map_err(|_| UNAVAILABLE)?;
@@ -130,14 +118,21 @@ pub(crate) async fn read_confirmed(
             status @ (StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => return Err(status),
             _ => return Err(UNAVAILABLE),
         }
+        let status = response.status().as_u16();
         let body = Limited::new(response.into_body(), 32 * 1024)
             .collect()
             .await
             .map_err(|_| UNAVAILABLE)?
             .to_bytes();
-        serde_json::from_slice(&body).map_err(|_| UNAVAILABLE)
+        OwnerResponse {
+            status,
+            location: None,
+            body: body.to_vec(),
+        }
+        .decode()
+        .map_err(|_| UNAVAILABLE)
     })
     .await
     .map_err(|_| UNAVAILABLE)??;
-    snapshot.eligible(order, line, revision)
+    eligible(snapshot, order, line, revision)
 }

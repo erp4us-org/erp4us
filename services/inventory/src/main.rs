@@ -1,4 +1,5 @@
 //! Inventory runtime plus the preserved trusted, one-shot stock fixture adapter.
+use erp4us_service_runtime::telemetry;
 use futures_util::FutureExt;
 use mongodb::{
     Client, ClientSession, Database,
@@ -285,8 +286,11 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let mode = env::args().nth(1);
-    if mode.is_some() {
-        tracing_subscriber::fmt().json().init();
+    if mode.is_some()
+        && let Err(error) = telemetry::init_json()
+    {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
     }
     match run_role(mode.as_deref()).await {
         Ok(()) => ExitCode::SUCCESS,

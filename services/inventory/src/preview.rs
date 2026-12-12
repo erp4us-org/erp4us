@@ -2,13 +2,14 @@ use crate::{
     allocate, consumer::ConfirmedOrder, line_key, stock_admission, stock_identity::CatalogStock,
 };
 use erp4us_messaging::Envelope;
+use erp4us_service_runtime::{config, mongo};
 use futures_util::FutureExt;
 use mongodb::{
     Client, Collection, Database,
     bson::{DateTime, Document, doc},
     error::Error,
 };
-use std::{env, io};
+use std::{env, io, time::Duration};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -19,22 +20,26 @@ pub(super) enum Rule {
     UnconfiguredStock,
 }
 
-pub(super) fn required(key: &str) -> io::Result<String> {
-    env::var(key).map_err(|_| io::Error::other(format!("{key} is required")))
+pub(super) fn required(key: &'static str) -> io::Result<String> {
+    config::required(key).map_err(io::Error::other)
 }
 
-pub(super) fn uuid_env(name: &str) -> io::Result<Uuid> {
-    Uuid::parse_str(&required(name)?)
-        .ok()
-        .filter(|id| !id.is_nil())
-        .ok_or_else(|| io::Error::other(format!("Invalid {name}")))
+pub(super) fn uuid_env(name: &'static str) -> io::Result<Uuid> {
+    let id: Uuid = config::parse(name).map_err(io::Error::other)?;
+    if id.is_nil() {
+        return Err(io::Error::other(config::ConfigError::Invalid(name)));
+    }
+    Ok(id)
+}
+
+pub(super) async fn open_client() -> io::Result<Client> {
+    mongo::open_client(&required("INVENTORY_MONGO_URI")?, Duration::from_secs(5))
+        .await
+        .map_err(io::Error::other)
 }
 
 pub(super) async fn open() -> io::Result<Database> {
-    Client::with_uri_str(required("INVENTORY_MONGO_URI")?)
-        .await
-        .map(|client| client.database("inventory"))
-        .map_err(|_| io::Error::other("Could not configure Inventory storage"))
+    Ok(open_client().await?.database("inventory"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
