@@ -70,8 +70,9 @@ recreate Registry after changing them.
 ### Trusted HTTPS opt-in (#314)
 
 To use an operator-managed OpenAI-compatible HTTPS gateway such as LiteLLM,
-replace the `model` object with the following shape. Values below are examples;
-the reserved address/name are unusable without a corresponding fixture.
+in a private rehearsal, replace the `model` object with the following shape
+and [provision its ledger](#budget-and-fail-closed-behavior). The prices are
+synthetic and the reserved address/name are unusable without a fixture.
 No gateway, model alias, CA or credential is supplied by the distribution.
 
 ```json
@@ -100,11 +101,16 @@ No gateway, model alias, CA or credential is supplied by the distribution.
         "model": "operator-intent-alias",
         "max_input_tokens": 1024,
         "secret_file": "/run/erp4us/model-token"
-      }
+      },
+      "cost": {"metered": {"input_micro_eur_per_million": 1000, "output_micro_eur_per_million": 2000}}
     },
     "assistant-text": {"capability": "text"},
     "reasoning-text": {"capability": "text"},
     "retrieval-vectors": {"capability": "embedding"}
+  },
+  "budget": {
+    "monthly_limit_micro_eur": 5000000,
+    "ledger_file": "/var/lib/erp4us/model-ledger.json"
   }
 }
 ```
@@ -167,9 +173,11 @@ separate under [#248](https://github.com/erp4us-org/erp4us/issues/248).
   to 4096 bytes including an optional terminal newline); restrict it to the
   Registry identity. Use a gateway credential scoped to this alias and
   operation; do not put the value in JSON, Compose environment, UI or logs.
-  No user bearer, verified IDs, warehouse selector, owner data or evidence is
-  sent to the model. The JSON-quoted question itself leaves Registry; use
-  synthetic inputs for this demonstrator.
+  The fast route sends the JSON-quoted question and the classification
+  template. It does not forward the user bearer, verified scope, warehouse
+  selector or owner data. If separately opted in, `assistant_v1` can also
+  send bounded authorized owner data as tool results. Use synthetic inputs
+  for this rehearsal.
 - With `loopback_no_upstream` the endpoint must still be a literal nonzero
   loopback socket. With `trusted_https` it must be the object above. For remote
   routing, allowlist only the reviewed IP and TCP port in Registry's network
@@ -195,7 +203,7 @@ thus the window bounds are `calls_per_minute ×` each ceiling regardless of
 reported usage, failure or cancellation. Windows start at first admission and
 reset on expiry/restart; do not multiply replicas and call this a shared
 deployment quota. At most four gateway requests run concurrently. No retries,
-failover, or probes that generate. Every call is metered in the shared ledger
+failover, or probes that generate. Every paid call is metered in the shared ledger
 (see Budget and fail-closed behavior); without a `budget` section only the
 legacy loopback `fast` route runs, as a free route.
 The Registry adapter prompt and generated text caps are 4096 and 512 UTF-8
