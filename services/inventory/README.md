@@ -25,6 +25,68 @@ The example starts an isolated, disposable MongoDB replica set, provisions an In
 
 **Warehouse configuration and stock.** The [warehouse API guide](warehouses-v1.md) covers scoped layout administration, stock evidence, free stock placement, location transfers, compensating reversals and the movement journal.
 
+## Admit a confirmed Sales line to located stock
+
+A warehouse operator can select one configured, active warehouse for a confirmed
+whole-EA Sales v1 line and see exactly how much stock was committed there. The
+operation uses the existing Sales read API and Inventory's located balances, and
+does not depend on NovaMotion's Automation proof configuration.
+
+1. Configure `INVENTORY_SALES_ADMISSION_PEER` on the standard Inventory `serve`
+   process with the trusted Sales HTTP `host:port` (for example `sales:8092` on an
+   isolated development service network). Both owners must accept the same
+   verified caller identity in the requested tenant and organization. Inventory
+   forwards the bearer only to that peer. Leave the setting unset when there is
+   no trusted connection; new admissions then return `503`.
+2. Read `GET /v1/sales/orders/{order_id}` to obtain the confirmed order revision
+   and line ID. Read `GET /v1/inventory/warehouses/{warehouse_id}` for the layout
+   revision. Call the [admission API](../../contracts/openapi/inventory-v1.yaml)
+   with the same bearer and `X-Erp4us-Tenant` and `X-Erp4us-Organization` headers:
+
+   ```http
+   PUT /v1/inventory/order-admissions/{order_id}/{line_id}
+   Content-Type: application/json
+
+   {
+     "warehouse_id": "57838b89-de8b-4249-a267-3f1322910181",
+     "expected_warehouse_revision": 3,
+     "expected_order_revision": 2
+   }
+   ```
+
+3. Use `inventory.warehouse-stock.reserve` and the Sales `sales.order.read`
+   grant for a new admission. `GET` on the same path requires
+   `inventory.reservation.read`. An identical PUT by the original authorized
+   actor returns the original result, including after an uncertain response or
+   restart. A different actor, warehouse or revision conflicts.
+
+For example, against ten EA, with four free in bin A and five physical in bin B
+of which two are already held independently, the result records four from A,
+three from B, and a shortage of three. Inventory only commits unheld stock at
+active locations, ordered by immutable location code. Unlocated, expected and
+other warehouses' stock is excluded even when the selected warehouse is short.
+A service order without a stock-eligible Sales v1 catalog line does not need
+this operation.
+
+The existing unlocated consumer and fixture share the same unique scoped line
+key. If legacy reservation wins, admission conflicts; if admission wins, the
+matching durable confirmation is acknowledged without a legacy allocation.
+Use explicit admission before routing those lines to a legacy consumer that can
+already reserve them. The scoped storage is additive; no rewrite is required
+for prior records. Disabling creation retains the original admission and its
+holds. Restore the Inventory database as a unit (layouts, stock, reservations,
+admission guards and inbox), never just the balances or admission records.
+
+The result ends at the original assignment, commitments and shortage. It
+does not replenish shortfalls, release or settle these commitments, or report
+execution or shipment. Legacy fixture cancellation and individual bin settlement
+cannot release these order commitments. To continue the workflow, owner
+contracts need an explicit located destination for receipts, a scoped
+order-line commitment reference and remaining quantities for idempotent
+release or consumption, and a dispatch result linked to actual Inventory
+posting. Current Procurement and Manufacturing execution inputs and Sales
+dispatch use separate, existing plan and unlocated reservation contracts.
+
 ## NovaMotion Automation Inventory proof
 
 The [disposable owner test](../../tests/integration/novamotion_sales_admission.py)

@@ -132,7 +132,11 @@ async fn allocate(
         "reserved": reserved, "outstanding": outstanding, "schemaVersion": 1,
         "createdAt": DateTime::now(), "actor": "inventory.local-fixture",
     };
-    reservations.insert_one(record).session(session).await?;
+    reservations
+        .insert_one(record)
+        .session(session)
+        .await
+        .map_err(stock_admission::retry_first_write)?;
     Ok(Allocation {
         reserved,
         outstanding,
