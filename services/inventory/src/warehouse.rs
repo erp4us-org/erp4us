@@ -3,6 +3,7 @@
 mod http;
 mod stock;
 mod store;
+mod transfer;
 
 pub(super) use http::routes;
 pub(crate) use store::{lock_for_stock, provision};

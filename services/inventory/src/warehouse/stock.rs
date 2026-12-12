@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const SCHEMA: i32 = 1;
-const KIND: &str = "location-placement";
+pub(super) const SCHEMA: i32 = 1;
+pub(super) const KIND: &str = "location-placement";
 
 struct Balance {
     available: i32,
@@ -52,7 +52,7 @@ impl Balance {
     }
 }
 
-fn stock_key(scope: Scope, warehouse: Uuid, item: &Item) -> CatalogStock<'_> {
+pub(super) fn stock_key(scope: Scope, warehouse: Uuid, item: &Item) -> CatalogStock<'_> {
     CatalogStock {
         tenant: scope.tenant,
         organization: scope.organization,
@@ -191,7 +191,7 @@ pub(super) struct Placement {
 
 #[derive(Serialize)]
 pub(super) struct Posted {
-    movement_id: Uuid,
+    pub movement_id: Uuid,
 }
 
 pub(super) async fn place(
@@ -267,7 +267,7 @@ async fn place_once(
     Ok(true)
 }
 
-async fn shift(
+pub(super) async fn shift(
     db: &Database,
     session: &mut ClientSession,
     key: &Document,

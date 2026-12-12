@@ -28,7 +28,7 @@ pub(super) fn key(scope: Scope, warehouse: Uuid) -> Document {
     key
 }
 
-fn scoped_warehouse(key: &Document) -> Document {
+pub(super) fn scoped_warehouse(key: &Document) -> Document {
     doc! {
         "_id.tenantId": key.get("tenantId"),
         "_id.organizationId": key.get("organizationId"),
@@ -71,6 +71,9 @@ pub(crate) async fn provision() -> io::Result<()> {
                     .options(IndexOptions::builder().name(STOCK_INDEX.to_owned()).build())
                     .build(),
             )
+            .await?;
+        super::transfer::ledger(&db)
+            .create_index(super::transfer::reversal_index())
             .await?;
         Ok::<(), Error>(())
     })

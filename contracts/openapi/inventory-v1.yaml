@@ -223,6 +223,63 @@ paths:
         '413': { description: Body exceeds 1024 bytes }
         '415': { description: JSON content type required }
         '503': { description: Storage unavailable or balance evidence unsupported or inconsistent; retry the identical intent }
+  /v1/inventory/warehouses/{warehouse_id}/stock-transfers:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+    post:
+      operationId: transferWarehouseStock
+      description: >
+        Requires inventory.warehouse-stock.transfer. Moves free physical whole-EA catalog stock
+        directly between two distinct active locations in this warehouse. Does not change the
+        legacy pool, holds, expected receipts, ownership or valuation. Use the reviewed layout
+        revision and retry an uncertain outcome with the same UUID, payload, actor and scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransferWarehouseStock' }
+      responses:
+        '200': { $ref: '#/components/responses/StockMovementAcknowledgment' }
+        '201': { $ref: '#/components/responses/StockMovementAcknowledgment' }
+        '400': { description: Invalid scope or command, including identical source and destination }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such layout or location in this scope and warehouse }
+        '409': { description: Changed replay, stale revision, inactive layout or location, or insufficient free stock }
+        '413': { description: Body exceeds 1024 bytes }
+        '415': { description: JSON content type required }
+        '503': { description: Storage unavailable or inconsistent balance; retry the identical intent }
+  /v1/inventory/warehouses/{warehouse_id}/stock-transfers/{transfer_id}/reversals:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+      - { in: path, name: transfer_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: reverseWarehouseStockTransfer
+      description: >
+        Requires inventory.warehouse-stock.reverse. Posts one full compensating movement for
+        an original transfer in this warehouse. The owner derives the stock, quantity and
+        swapped locations from the original; no historical row is changed. The new source must
+        still have enough free stock and both locations must be active. Reversals cannot be reversed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReverseWarehouseStockTransfer' }
+      responses:
+        '200': { $ref: '#/components/responses/StockMovementAcknowledgment' }
+        '201': { $ref: '#/components/responses/StockMovementAcknowledgment' }
+        '400': { description: Invalid scope or command }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such original transfer or layout in this scope and warehouse }
+        '409': { description: Changed replay, already reversed, stale revision, inactive location or insufficient free stock }
+        '413': { description: Body exceeds 1024 bytes }
+        '415': { description: JSON content type required }
+        '503': { description: Storage unavailable or inconsistent evidence; retry the identical intent }
   /v1/inventory/warehouses/{warehouse_id}/stock-threshold:
     get:
       operationId: getStockBelowThreshold
@@ -819,6 +876,17 @@ components:
             required: [movement_id]
             properties:
               movement_id: { $ref: '#/components/schemas/CanonicalId' }
+    StockMovementAcknowledgment:
+      description: Immutable movement acknowledgment (201 on creation, 200 on identical replay)
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [movement_id]
+            properties:
+              movement_id: { $ref: '#/components/schemas/CanonicalId' }
     CurrentPurchaseReceiptIntent:
       description: The original prepared intent or its immutable confirmation result, before acknowledgement.
       headers:
@@ -998,6 +1066,32 @@ components:
         revision: { $ref: '#/components/schemas/NullableStockRevision' }
         direction: { type: string, enum: [put_away, return_to_pool] }
         quantity: { $ref: '#/components/schemas/ExecutionPieces' }
+    StockMovementText:
+      type: string
+      minLength: 1
+      maxLength: 120
+      description: No control characters or leading or trailing whitespace.
+    TransferWarehouseStock:
+      type: object
+      additionalProperties: false
+      required: [movement_id, source_location_id, destination_location_id, expected_revision, sku, quantity, business_reference]
+      properties:
+        movement_id: { $ref: '#/components/schemas/CanonicalId', description: Client-generated UUID; retain unchanged for retry. }
+        source_location_id: { $ref: '#/components/schemas/CanonicalId' }
+        destination_location_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/NullableStockRevision' }
+        quantity: { $ref: '#/components/schemas/ExecutionPieces' }
+        business_reference: { $ref: '#/components/schemas/StockMovementText' }
+    ReverseWarehouseStockTransfer:
+      type: object
+      additionalProperties: false
+      required: [movement_id, expected_revision, reason]
+      properties:
+        movement_id: { $ref: '#/components/schemas/CanonicalId', description: New client-generated UUID; retain unchanged for retry. }
+        expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        reason: { $ref: '#/components/schemas/StockMovementText' }
     StockThresholdAnswer:
       type: object
       required: [warehouse_id, unit, threshold, observed_at, rows]
