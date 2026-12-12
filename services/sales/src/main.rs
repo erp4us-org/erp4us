@@ -1,5 +1,6 @@
 mod catalog;
 mod delivery;
+mod directory;
 mod domain;
 #[cfg(feature = "preview-execution-proof")]
 mod preview;
@@ -126,7 +127,7 @@ async fn confirm(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     input: Result<Json<ConfirmOrder>, JsonRejection>,
-) -> Result<Json<Draft>, StatusCode> {
+) -> Result<(HeaderMap, Json<Draft>), StatusCode> {
     let scope = scope(&app.auth, &headers, CONFIRM)?;
     let Json(input) = input.map_err(command_rejection)?;
     if id.is_nil() || input.command_id.is_nil() || input.expected_revision == 0 {
@@ -143,7 +144,15 @@ async fn confirm(
         .await
         .map_err(storage)?
     {
-        Confirm::Saved(order) => Ok(Json(*order)),
+        Confirm::Saved(entry) => {
+            let mut headers = HeaderMap::new();
+            if let Some(number) = entry.order_number {
+                let value =
+                    HeaderValue::try_from(number).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                headers.insert("sales-order-number", value);
+            }
+            Ok((headers, Json(entry.order)))
+        }
         Confirm::Missing => Err(StatusCode::NOT_FOUND),
         Confirm::Conflict => Err(StatusCode::CONFLICT),
     }
@@ -274,6 +283,7 @@ async fn serve() -> io::Result<()> {
         .route("/v1/sales/orders", get(list).post(create))
         .route("/v1/sales/orders/{id}", get(detail))
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
+        .route("/v1/sales/order-directory", get(directory::list))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
