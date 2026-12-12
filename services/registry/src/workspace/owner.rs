@@ -92,6 +92,12 @@ impl PlannedPurchaseLine {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Owner {
+    MasterData,
+    Inventory,
+}
+
 pub(super) struct Owners {
     master_data: SocketAddr,
     inventory: SocketAddr,
@@ -277,6 +283,32 @@ impl Owners {
         }
         handoff.preview = Some(calculation);
         Ok(())
+    }
+
+    /// One authorized read by owner-built path. `Ok(None)` means the owner found no record
+    /// in the verified scope; 409 and 422 are surfaced so the caller can report a rejected selector.
+    pub(super) async fn get(
+        &self,
+        owner: Owner,
+        path: &str,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<Option<Value>, StatusCode> {
+        let target = match owner {
+            Owner::MasterData => self.master_data,
+            Owner::Inventory => self.inventory,
+        };
+        match observe(target, Request::get(path), Bytes::new(), scope, bearer).await {
+            Ok(data) => Ok(Some(data)),
+            Err(StatusCode::NOT_FOUND) => Ok(None),
+            Err(
+                status @ (StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::CONFLICT
+                | StatusCode::UNPROCESSABLE_ENTITY),
+            ) => Err(status),
+            Err(_) => Err(UNAVAILABLE),
+        }
     }
 
     pub(super) fn read(&self, intent: Intent, warehouse: Option<Uuid>) -> Option<Read> {
