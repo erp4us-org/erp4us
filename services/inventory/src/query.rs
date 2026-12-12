@@ -226,7 +226,7 @@ pub(super) async fn serve(
     let router = if automation.is_some() {
         router
     } else {
-        router.route(
+        crate::warehouse::routes(router).route(
             material_plan::shortages::PATH,
             get(material_plan::shortages::get),
         )

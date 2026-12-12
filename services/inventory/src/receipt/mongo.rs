@@ -947,7 +947,7 @@ impl Store {
         session: &mut ClientSession,
         stock: &Document,
     ) -> Result<(), Step> {
-        stock_admission::legacy(&stock_admission::guards(&self.db), stock, session)
+        stock_admission::legacy(&self.db, stock, session)
             .await
             .map_err(
                 |error| match error.get_custom::<stock_admission::Denied>() {

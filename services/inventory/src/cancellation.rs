@@ -45,7 +45,7 @@ pub(super) async fn cancel(db: &Database, key: Document) -> mongodb::error::Resu
                             return Err(Error::custom(stock_admission::Denied::InvalidIdentity));
                         }
                     }
-                    stock_admission::legacy(&stock_admission::guards(db), stock, session).await?;
+                    stock_admission::legacy(db, stock, session).await?;
                     let balance = balances
                         .find_one(doc! {"_id": stock})
                         .session(&mut *session)

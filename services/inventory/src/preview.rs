@@ -261,7 +261,7 @@ pub(super) async fn seed_balance(
         if balances.find_one(doc! {"_id": key}).session(&mut *session).await?.is_some() {
             return Ok(());
         }
-        stock_admission::legacy(&stock_admission::guards(db), key, session).await?;
+        stock_admission::legacy(db, key, session).await?;
         let mut balance = doc! {"_id": key, "available": opening, "expected": 0, "schemaVersion": 1};
         // Initialize only alongside the opening movement, never on a re-seed
         // of a legacy row. Default builds still create the existing shape.

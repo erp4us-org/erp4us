@@ -63,4 +63,20 @@ impl CatalogStock<'_> {
         key.insert("unit", "EA");
         key
     }
+
+    pub(crate) fn located_balance_id(&self, location: Uuid) -> Document {
+        // Keep placed stock outside the legacy warehouse pool, including for
+        // older threshold readers that select on the top-level catalogSku.
+        doc! {
+            "tenantId": self.tenant.to_string(),
+            "organizationId": self.organization.to_string(),
+            "warehouseId": self.warehouse.to_string(),
+            "locationId": location.to_string(),
+            "item": {
+                "catalogSku": self.sku,
+                "productRevision": self.revision,
+                "unit": "EA",
+            },
+        }
+    }
 }
