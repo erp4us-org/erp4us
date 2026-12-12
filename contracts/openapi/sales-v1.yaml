@@ -77,7 +77,7 @@ paths:
   /v1/sales/orders/{id}/confirmation:
     post:
       operationId: confirmSalesOrder
-      description: Requires sales.order.confirm. Atomically stores the confirmation and its pending JetStream event. Repeating the original command ID and expected revision as the same actor returns the original confirmation, without another event. It does not wait for broker acknowledgement or reserve stock.
+      description: Requires sales.order.confirm. Atomically stores the confirmation, its business number and its pending JetStream event. Repeating the original command ID and expected revision as the same actor returns the original confirmation and number, without another event or number allocation. Confirmations made before numbering was introduced have no number. The command does not wait for broker acknowledgement or reserve stock.
       parameters:
         - $ref: '#/components/parameters/Tenant'
         - $ref: '#/components/parameters/Organization'
@@ -97,7 +97,15 @@ paths:
                 command_id: { type: string, format: uuid }
                 expected_revision: { type: integer, minimum: 1, maximum: 4294967295 }
       responses:
-        '200': { $ref: '#/components/responses/Order' }
+        '200':
+          description: Saved confirmation with the unchanged v1 JSON body
+          headers:
+            Sales-Order-Number:
+              description: Assigned business number, also returned on exact confirmation replay. Absent for confirmations made before numbering was introduced.
+              schema: { $ref: '#/components/schemas/OrderNumber' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
         '400': { description: Invalid scope or command shape }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing exact permission in this scope }
@@ -105,6 +113,62 @@ paths:
         '409': { description: The expected revision is stale or a different command already confirmed the order }
         '413': { description: Command body exceeds the preview limit }
         '415': { description: Unsupported command media type }
+        '503': { description: Storage unavailable }
+  /v1/sales/order-directory:
+    get:
+      operationId: searchSalesOrderDirectory
+      description: >
+        Requires sales.order.read in the verified tenant and organization. Use at most one exact,
+        case-sensitive filter. With no filter, lists all orders in the authorized scope. Customer
+        code and SKU come from the captured snapshots. Use order_number for exact business-number
+        lookup, or order_id to recover the projection by technical ID. A missing or foreign order
+        returns an empty page. Results are ordered by technical order ID; continue with next_after
+        and the same scope and filter. The cursor is exclusive. Pages do not represent a frozen
+        snapshot of concurrent writes; newly matching rows before the cursor require a fresh search.
+      externalDocs:
+        url: ../sales-order-directory-v1.md
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - in: query
+          name: order_number
+          schema: { $ref: '#/components/schemas/OrderNumber' }
+        - in: query
+          name: order_id
+          schema: { $ref: '#/components/schemas/DispatchUuid' }
+        - in: query
+          name: customer_id
+          schema: { $ref: '#/components/schemas/DispatchUuid' }
+        - in: query
+          name: customer_code
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
+        - in: query
+          name: sku
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+        - in: query
+          name: after
+          schema: { $ref: '#/components/schemas/DispatchUuid' }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+      responses:
+        '200':
+          description: Scoped directory page
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, next_after]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 50
+                    items: { $ref: '#/components/schemas/DirectoryEntry' }
+                  next_after: { type: [string, 'null'], format: uuid }
+        '400': { description: Invalid scope, filter (including multiple filters), cursor or limit }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing exact permission in this scope }
         '503': { description: Storage unavailable }
   /v1/sales/orders/{order_id}/lines/{line_id}/dispatch:
     parameters:
@@ -197,6 +261,21 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Dispatch' }
   schemas:
+    OrderNumber:
+      description: Sales-only number allocated at confirmation within one tenant and organization.
+      type: string
+      pattern: '^SO-(?!00000000(?![\s\S]))(?:[0-9]{8}|[1-9][0-9]{8,18})(?![\s\S])'
+    DirectoryEntry:
+      type: object
+      additionalProperties: false
+      required: [order_number, order]
+      properties:
+        order_number:
+          description: Null for drafts and orders confirmed before numbering was introduced.
+          oneOf:
+            - $ref: '#/components/schemas/OrderNumber'
+            - type: 'null'
+        order: { $ref: '#/components/schemas/Order' }
     CreateDraft:
       type: object
       additionalProperties: false
