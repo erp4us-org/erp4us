@@ -9,15 +9,31 @@ use mongodb::{
     ClientSession, Collection, Database,
     bson::{self, Document, doc},
     error::Error as MongoError,
+    options::ReturnDocument,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
 pub(super) const BATCHES: &str = "issued_purchase_batches";
+pub(super) const SEQUENCES: &str = "purchase_order_sequences";
+
+pub(super) mod directory;
 
 #[derive(Clone)]
-pub(super) struct Store(Collection<Document>);
+pub(super) struct Store {
+    batches: Collection<Document>,
+    sequences: Collection<Sequence>,
+}
+
+#[derive(Deserialize)]
+struct Sequence {
+    last: i64,
+}
+
+fn sequence_key(scope: Scope) -> Document {
+    doc! {"tenantId": scope.tenant_id.to_string(), "organizationId": scope.organization_id.to_string()}
+}
 
 pub(super) struct Issue<'a> {
     pub drafts: &'a drafts::Store,
@@ -122,13 +138,23 @@ impl Store {
         terms_store::ensure_collection(db, BATCHES)
             .await
             .map_err(|_| std::io::Error::other("Cannot initialize Procurement purchase batches"))?;
-        Ok(Self(
-            db.collection_with_options(BATCHES, majority_collection()),
-        ))
+        terms_store::ensure_collection(db, SEQUENCES)
+            .await
+            .map_err(|_| {
+                std::io::Error::other("Cannot initialize Procurement purchase sequences")
+            })?;
+        let batches = db.collection_with_options(BATCHES, majority_collection());
+        directory::create_indexes(&batches)
+            .await
+            .map_err(|_| std::io::Error::other("Cannot index Procurement purchase orders"))?;
+        Ok(Self {
+            batches,
+            sequences: db.collection_with_options(SEQUENCES, majority_collection()),
+        })
     }
 
     async fn find(&self, scope: Scope, plan_id: Uuid) -> Result<Record, IssueFailure> {
-        self.0
+        self.batches
             .find_one(key(scope, plan_id))
             .max_time(DB_TIMEOUT)
             .await
@@ -168,7 +194,7 @@ impl Store {
         session: Option<&mut ClientSession>,
     ) -> Result<bool, MongoError> {
         let find = self
-            .0
+            .batches
             .find_one(key(scope, plan_id))
             .projection(doc! {"_id": 1})
             .max_time(DB_TIMEOUT);
@@ -185,6 +211,27 @@ impl Store {
         deadline: Instant,
     ) -> Result<Saved, IssueFailure> {
         let scope = issue.identity.into();
+        if !self
+            .exists(scope, issue.plan_id, None)
+            .await
+            .map_err(|_| IssueFailure::Unavailable)?
+        {
+            // Initialize outside the transaction so first issuances in the same
+            // scope can contend on an existing row. This does not allocate a number.
+            let result = self
+                .sequences
+                .update_one(
+                    doc! {"_id": sequence_key(scope)},
+                    doc! {"$setOnInsert": {"last": 0_i64}},
+                )
+                .upsert(true)
+                .await;
+            if let Err(error) = result
+                && !terms_store::duplicate_key(&error)
+            {
+                return Err(IssueFailure::Unavailable);
+            }
+        }
         issue
             .terms
             .guard()
@@ -208,7 +255,7 @@ impl Store {
         // Only the authorized original actor/command/intent can replay. Do not
         // re-form the batch or require the old policy to remain configured.
         if let Some(document) = self
-            .0
+            .batches
             .find_one(key(scope, plan_id))
             .max_time(DB_TIMEOUT)
             .session(&mut *session)
@@ -242,9 +289,19 @@ impl Store {
             .get_in(scope, plan_id, session)
             .await?
             .ok_or(TransactionError::Rule(IssueFailure::Unavailable))?;
-        let batch = attempt
+        let mut batch = attempt
             .form(&draft, &approval_decisions)
             .map_err(TransactionError::Rule)?;
+        let count = batch.order_count();
+        let sequence = self.sequences.find_one_and_update(
+            doc! {"_id": sequence_key(scope), "last": {"$type": "long", "$gte": 0_i64, "$lte": i64::MAX - count}},
+            doc! {"$inc": {"last": count}},
+        )
+            .return_document(ReturnDocument::After)
+            .session(&mut *session)
+            .await?
+            .ok_or(TransactionError::Rule(IssueFailure::Unavailable))?;
+        batch.assign_numbers_through(sequence.last);
         let record = Record {
             schema_version: 1,
             batch,
@@ -254,7 +311,7 @@ impl Store {
         // The batch is also the command receipt. All assigned IDs, historical
         // values and the exact authorization/approval provenance commit together.
         let document = record.to_document(scope).map_err(TransactionError::Rule)?;
-        self.0.insert_one(document).session(session).await?;
+        self.batches.insert_one(document).session(session).await?;
         Ok(Saved::Created(record.batch))
     }
 }

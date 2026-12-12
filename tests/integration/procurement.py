@@ -71,6 +71,7 @@ print('Procurement draft, traceability, no-shortage, conflicting replay and scop
 
 owner_tests = (
     'query::line_lifecycle_tests::mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance',
+    'query::purchase_directory_tests::mongo_numbers_and_lists_issued_orders_over_http',
     'query::exact_read::tests::scoped_owner_reads_exact_orders_and_peer_sources',
 )
 cargo = ['cargo', 'test', '--locked', '-p', 'procurement']
@@ -78,9 +79,9 @@ ignored = subprocess.check_output([*cargo, '--', '--ignored', '--list'], text=Tr
 for owner_test in owner_tests:
     if f'{owner_test}: test' not in ignored.splitlines():
         raise RuntimeError(f'expected ignored Procurement test not found: {owner_test}')
-with fixture_replica_set('procurement_lifecycle_test') as (uri, _, _):
-    scoped_uri = urlsplit(uri)._replace(path='/procurement_lifecycle_test').geturl()
-    for owner_test in owner_tests:
+for owner_test in owner_tests:
+    with fixture_replica_set('procurement_lifecycle_test') as (uri, _, _):
+        scoped_uri = urlsplit(uri)._replace(path='/procurement_lifecycle_test').geturl()
         subprocess.run(
             [*cargo, '--', '--ignored', '--exact', owner_test],
             env=dict(os.environ, PROCUREMENT_LIFECYCLE_TEST_MONGO_URI=scoped_uri),

@@ -425,11 +425,23 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
     def status():
         return call(PROCUREMENT, status_path, **issuer)
 
+    def check_directory(view):
+        page = call(PROCUREMENT, f"/v1/procurement/purchase-orders?purchase_order_id={order_id}", **issuer)
+        assert page["next_cursor"] is None and len(page["items"]) == 1
+        entry = page["items"][0]
+        assert entry["plan_id"] == plan_id and entry["state"] == "issued"
+        assert entry["purchase_order_number"].startswith("PO-")
+        assert entry["receipt_evidence"] == [{
+            field: view[field] for field in ("purchase_line_id", "state", "received_pieces",
+                                             "through_receipt_sequence", "projected_at")
+        }]
+
     common = {"purchase_order_id": order_id, "purchase_line_id": line_id,
               "unit": "EA", "ordered_pieces": "4"}
     unknown = {**common, "state": "unknown", "received_pieces": None, "open_pieces": None,
                "through_receipt_sequence": None, "projected_at": None}
     assert status() == unknown
+    check_directory(unknown)
     for foreign in (timber, (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
         call(INVENTORY, intent_path, **{**receiver, "scope": foreign}, body=first_request, expected=403)
         call(PROCUREMENT, status_path, **{**issuer, "scope": foreign}, expected=403)
@@ -529,6 +541,7 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
     eventually(lambda: receipt_acked(one), "first receipt durable acknowledgement")
     partial = observation(1, 3, 1)
     assert partial
+    check_directory(partial)
 
     automation_compose("stop", RECEIPT_WORKER)
     call(INVENTORY, intent_path, **receiver, body={"pieces": "4", "acknowledged_receipt_id": first["receipt_id"]},
@@ -540,6 +553,7 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
     eventually(lambda: receipt_acked(two), "second receipt durable acknowledgement")
     complete = observation(4, 0, 2)
     assert complete
+    check_directory(complete)
 
     selector = json.dumps({
         "_id.tenantId": scope[0], "_id.organizationId": scope[1], "_id.receiptId": second["receipt_id"],

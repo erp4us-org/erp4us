@@ -182,9 +182,9 @@ pub(crate) struct View {
     purchase_line_id: Uuid,
     unit: &'static str,
     ordered_pieces: String,
-    state: &'static str,
-    received_pieces: Option<String>,
+    pub(crate) state: &'static str,
+    pub(crate) received_pieces: Option<String>,
     open_pieces: Option<String>,
-    through_receipt_sequence: Option<u32>,
-    projected_at: Option<String>,
+    pub(crate) through_receipt_sequence: Option<u32>,
+    pub(crate) projected_at: Option<String>,
 }
