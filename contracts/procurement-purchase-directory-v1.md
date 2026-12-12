@@ -27,7 +27,8 @@ replay does not retrofit a number.
 
 Use `GET /v1/procurement/purchase-orders` with the authorized scope, exact
 filters and the returned `next_cursor`. Reset pagination when filters or scope
-change. Keep decimal strings exact; do not convert them to floating point for
+change. After issue or replay, look up each returned `purchase_order_id` in
+the directory to retrieve its display number. Keep decimal strings exact; do not convert them to floating point for
 totals. Use `plan_id`, `order.purchase_order_id` and `purchase_line_id` to open
 the existing batch, supplier confirmation and receipt detail routes. The
 directory reports observed receipt facts with their sequence and timestamp where

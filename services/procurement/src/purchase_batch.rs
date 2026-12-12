@@ -106,6 +106,8 @@ pub(super) struct Batch {
 struct Order {
     #[serde(with = "canonical_id")]
     order_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    purchase_order_number: Option<String>,
     supplier: Supplier,
     total: Cents,
     lines: Vec<Line>,
@@ -187,40 +189,43 @@ impl<'a> Issuance<'a> {
 // internal issuance receipt or its audit data.
 #[derive(Debug, Serialize)]
 pub(super) struct IssuedBatch {
-    batch_id: Uuid,
-    plan_id: Uuid,
+    pub(super) batch_id: Uuid,
+    pub(super) plan_id: Uuid,
     proposal_id: Uuid,
     order_id: Uuid,
     line_id: Uuid,
     terms_revision: i32,
     policy_id: Uuid,
     policy_revision: i32,
-    state: IssuedState,
-    currency: Currency,
+    pub(super) state: IssuedState,
+    pub(super) currency: Currency,
     total: Cents,
-    issued_at: String,
-    purchase_orders: Vec<IssuedOrder>,
+    pub(super) issued_at: String,
+    pub(super) purchase_orders: Vec<IssuedOrder>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum IssuedState {
+#[derive(Clone, Copy)]
+pub(super) enum IssuedState {
     Issued,
 }
 
 #[derive(Debug, Serialize)]
-struct IssuedOrder {
-    purchase_order_id: Uuid,
-    supplier: Supplier,
+pub(super) struct IssuedOrder {
+    pub(super) purchase_order_id: Uuid,
+    #[serde(skip)]
+    pub(super) purchase_order_number: Option<String>,
+    pub(super) supplier: Supplier,
     total: Cents,
-    lines: Vec<IssuedLine>,
+    pub(super) lines: Vec<IssuedLine>,
 }
 
 #[derive(Debug, Serialize)]
-struct IssuedLine {
-    purchase_line_id: Uuid,
+pub(super) struct IssuedLine {
+    pub(super) purchase_line_id: Uuid,
     #[serde(flatten)]
-    row: BuyRow,
+    pub(super) row: BuyRow,
     unit_price: Cents,
     line_total: Cents,
 }
@@ -313,6 +318,7 @@ impl Batch {
                 .collect::<Result<_, _>>()?;
             orders.push(Order {
                 order_id,
+                purchase_order_number: None,
                 supplier: group.supplier.clone(),
                 total: group.total,
                 lines,
@@ -346,6 +352,18 @@ impl Batch {
 
     pub(super) fn plan_id(&self) -> Uuid {
         self.plan_id
+    }
+
+    pub(super) fn order_count(&self) -> i64 {
+        // A batch is bounded to 32 buy lines and at most one order per line.
+        self.orders.len() as i64
+    }
+
+    pub(super) fn assign_numbers_through(&mut self, last: i64) {
+        let first = last - self.order_count() + 1;
+        for (order, number) in self.orders.iter_mut().zip(first..=last) {
+            order.purchase_order_number = Some(format!("PO-{number:08}"));
+        }
     }
 
     pub(super) fn source_sales_line(&self) -> Result<(Uuid, Uuid), IssueFailure> {
@@ -673,6 +691,7 @@ impl TryFrom<Batch> for IssuedBatch {
                 .into_iter()
                 .map(|order| IssuedOrder {
                     purchase_order_id: order.order_id,
+                    purchase_order_number: order.purchase_order_number,
                     supplier: order.supplier,
                     total: order.total,
                     lines: order
@@ -728,7 +747,14 @@ pub(super) mod tests {
     };
 
     fn fixture(split: bool) -> (Draft, Saved, [Supplier; 2]) {
-        let draft = Draft::new(&read(&serde_json::from_str(FIXTURE).unwrap()).unwrap());
+        fixture_for_plan(split, None)
+    }
+
+    fn fixture_for_plan(split: bool, plan: Option<Uuid>) -> (Draft, Saved, [Supplier; 2]) {
+        let mut draft = Draft::new(&read(&serde_json::from_str(FIXTURE).unwrap()).unwrap());
+        if let Some(plan_id) = plan {
+            draft.plan.plan_id = plan_id;
+        }
         let suppliers = [9, 8].map(|n| Supplier {
             id: Uuid::from_u128(n),
             code: format!("SUP-{n}"),
@@ -829,6 +855,13 @@ pub(super) mod tests {
 
     pub(crate) fn approval_fixture() -> (Scope, Draft, Saved, Policy, Intent, [Record; 2]) {
         let (draft, saved, _) = fixture(true);
+        approve_fixture(draft, saved)
+    }
+
+    pub(crate) fn approval_fixture_for_plan(
+        plan: Uuid,
+    ) -> (Scope, Draft, Saved, Policy, Intent, [Record; 2]) {
+        let (draft, saved, _) = fixture_for_plan(true, Some(plan));
         approve_fixture(draft, saved)
     }
 

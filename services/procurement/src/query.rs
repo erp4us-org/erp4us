@@ -40,6 +40,7 @@ mod line_lifecycle_http;
 mod line_lifecycle_store;
 mod manual_draft_http;
 mod manual_preview_http;
+mod purchase_directory_http;
 mod receipt_timing;
 mod supplier_confirmation_http;
 mod supplier_quote_http;
@@ -599,10 +600,15 @@ pub(super) async fn serve() -> io::Result<()> {
     )?;
     let budget_policy = budget_approvals::load_policy()?.map(Arc::new);
     let store = Store::open().await?;
-    let receipt_status = if automation_receipts {
+    let receipt_observer = if automation_receipts {
+        Some(crate::receipt_projection::Observer::open(store.database()).await?)
+    } else {
+        None
+    };
+    let receipt_status = if let Some(observer) = &receipt_observer {
         Router::new().route(
             "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipt-status",
-            get(get_receipt_status).layer(Extension(crate::receipt_projection::Observer::open(store.database()).await?)),
+            get(get_receipt_status).layer(Extension(observer.clone())),
         )
     } else {
         Router::new()
@@ -656,6 +662,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 delivery_explanation_enabled,
             ))
             .merge(expected_supply_http::routes())
+            .merge(purchase_directory_http::routes(receipt_observer))
             .merge(receipt_status)
             .merge(lifecycle)
             .route(
@@ -724,6 +731,10 @@ mod expected_supply_tests;
 #[cfg(test)]
 #[path = "query/line_lifecycle_tests.rs"]
 mod line_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "query/purchase_directory_tests.rs"]
+mod purchase_directory_tests;
 
 #[cfg(test)]
 mod tests {

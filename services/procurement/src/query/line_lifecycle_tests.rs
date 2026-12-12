@@ -46,7 +46,9 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
     let router = Router::new()
         .nest(
             "/enabled",
-            line_lifecycle_http::routes(true, &db).with_state(api.clone()),
+            line_lifecycle_http::routes(true, &db)
+                .merge(purchase_directory_http::routes(None))
+                .with_state(api.clone()),
         )
         .nest(
             "/disabled",
@@ -189,6 +191,17 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
     assert_eq!(response["lifecycle_status"], "unavailable");
     assert_eq!(response["balance_status"], "unavailable");
     assert_eq!(response["outstanding_pieces"], serde_json::Value::Null);
+    let (status, directory) = get(
+        &format!("/enabled/v1/procurement/purchase-orders?purchase_order_id={order}"),
+        local(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entry = &directory["items"][0];
+    assert_eq!(entry["state"], "issued");
+    assert_eq!(entry["order"]["purchase_order_id"], json!(order));
+    assert!(entry["purchase_order_number"].is_null());
+    assert_eq!(entry["receipt_evidence"][0]["state"], "unknown");
     assert_eq!(get(&url, headers(PLAN, ORG)).await.0, StatusCode::NOT_FOUND);
     assert_eq!(
         get(&path("denied", plan, order, line), local()).await.0,

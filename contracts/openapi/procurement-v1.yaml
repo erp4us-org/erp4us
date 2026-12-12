@@ -22,6 +22,7 @@ paths:
         Responses are not cacheable.
       parameters:
         - { in: query, name: purchase_order_number, schema: { $ref: '#/components/schemas/PurchaseOrderNumber' } }
+        - { in: query, name: purchase_order_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: supplier_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: supplier_code, schema: { type: string, pattern: '^[A-Z0-9-]{1,32}$' } }
         - { in: query, name: sku, schema: { $ref: '#/components/schemas/Sku' } }
@@ -46,10 +47,10 @@ paths:
                     oneOf:
                       - { $ref: '#/components/schemas/PurchaseOrderCursor' }
                       - { type: 'null' }
-        '400': { description: Invalid query, cursor or scope selectors. }
+        '400': { description: 'Invalid query, cursor or scope selectors.' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped purchase order read grant or actor. }
-        '503': { description: Storage unavailable, capacity exhausted or stored evidence invalid. }
+        '503': { description: 'Storage unavailable, capacity exhausted or stored evidence invalid.' }
   /v1/procurement/proposals/by-plan/{plan_id}/configured-quote-drafts:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }

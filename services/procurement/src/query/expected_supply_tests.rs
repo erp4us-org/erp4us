@@ -7,7 +7,7 @@ use crate::{
     supplier_confirmation::{Command, Target},
     supplier_confirmation_store::Save,
 };
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request as HttpRequest, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use mongodb::{
@@ -24,20 +24,37 @@ pub(super) async fn request(
     method: Method,
     headers: HeaderMap,
 ) -> (StatusCode, Value) {
+    request_json(address, path, method, headers, None).await
+}
+
+pub(super) async fn request_json(
+    address: SocketAddr,
+    path: &str,
+    method: Method,
+    mut headers: HeaderMap,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
     timeout(Duration::from_secs(8), async {
         let socket = TcpStream::connect(address).await.unwrap();
         let (mut client, connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
         tokio::spawn(connection);
+        let body = body.map_or_else(Bytes::new, |value| {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            Bytes::from(serde_json::to_vec(value).unwrap())
+        });
         let mut request = HttpRequest::builder()
             .uri(path)
             .method(method)
-            .body(Empty::<Bytes>::new())
+            .body(Full::new(body))
             .unwrap();
         *request.headers_mut() = headers;
         let response = client.send_request(request).await.unwrap();
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let value = if status == StatusCode::OK {
+        let value = if matches!(status, StatusCode::OK | StatusCode::CREATED) {
             serde_json::from_slice(&bytes).unwrap()
         } else {
             assert!(bytes.is_empty());
