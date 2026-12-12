@@ -339,6 +339,17 @@ def main():
         inventory(target, 404, method="PUT", body=dict(main_command, warehouse_id=str(uuid4())))
         inventory(target.rsplit("/", 1)[0] + "/" + str(uuid4()), 404, method="PUT", body=main_command)
 
+        before_outage = observe(main_command)
+        manage("stop", "sales")
+        try:
+            inventory(target, 503, method="PUT", body=main_command)
+            inventory(target, 404)
+            assert observe(main_command) == before_outage
+            wait_until_ready(INVENTORY)
+        finally:
+            manage("start", "sales")
+        wait_until_ready(SALES)
+
         barrier = Barrier(3, timeout=15)
         def place(order, command):
             barrier.wait()

@@ -19,9 +19,28 @@ The example starts an isolated, disposable MongoDB replica set, provisions an In
 
 **Preview runtime.** [`compose.inventory.yaml`](../../compose.inventory.yaml) adds an Inventory-only MongoDB account, a read API and a separately deployed, tenant-filtered NATS consumer for the [Sales order confirmation](../../contracts/schemas/nats-sales-order-confirmed-v1.json). An explicit seed registers the two scoped catalog SKU/revision pairs in the preview finished-goods warehouse. `NM-1000` starts at zero and `NM-2000` at six, with an opening stock movement for the latter. Seed retries preserve existing availability. The `articleId` fixture keys and live catalog SKU/revision keys are distinct; neither crosses into another service's DB. The consumer persists its inbox alongside the reservation and eligible-stock decrement before acknowledging JetStream. Invalid messages store a quarantine reference without their bodies; an unknown stock mapping is retried before quarantine. The preview does not yet expose quarantine repair, a public receipt/cancellation API, or purchasing events.
 
+For `serve`, `/health/live` stays independent of dependencies. `/health/ready`
+gives MongoDB one second to answer a fresh ping and returns `503` on failure.
+This proves MongoDB responsiveness only; indexes and business prerequisites are
+checked by their owner operations. Neither Sales nor NATS is required for this
+HTTP health check. SIGINT and SIGTERM stop ingress and drain the HTTP server;
+the service then waits up to five seconds for MongoDB cleanup. Named-role logs
+are emitted as JSON on stderr.
+
 **Material plan.** The scoped [planning API](../../contracts/openapi/inventory-v1.yaml) resolves the pinned Manufacturing tree and nets it against the warehouse in the recorded reservation. The explicit seed also records component opening stock, with positive changes recorded as opening movements. The plan, verified structure snapshot and component allocations are recorded in one local transaction. Available subassemblies suppress the corresponding child needs; overlapping branches share the remaining stock. The plan supports at most 256 component nodes up to 16 assembly levels and positive whole pieces with an aggregate ceiling of 1,000,000 per row. Partial and fully covered results are both valid. A missing configured component is an error, not a zero-stock assumption. Releasing a stored plan and replanning are not implemented; the trusted cancellation fixture rejects a line with an active material plan rather than orphaning its holds.
 
 **Procurement handoff.** An explicitly authorized command captures positive leaf shortages in one [versioned event](../../contracts/schemas/nats-inventory-material-plan-netted-v1.json) on the stored plan. The separate NATS relay marks it published only after a broker acknowledgement. Procurement alone records its proposal. There is no supplier selection, purchase approval or order issuance in this handoff.
+
+**Shortage notification follow-up.** The handoff grant covers its procurement
+subject only. Before enabling the [SDK shortage alert](https://github.com/erp4us-org/erp4us-sdk/blob/ceff81c6876fbcd6949487d1a2e339917528fa99/crates/erp4us-notifications/README.md#first-backend-integration-inventory-shortage),
+review a dedicated opt-in relay grant for
+`v1.business.<tenant>.inventory.event.notification.raised.v1`, the stream's
+retention, and the receiving principal's organization isolation. Then persist
+one alert per frozen plan with uncovered leaf rows in the plan's MongoDB
+transaction. Relay the same envelope on retry and mark it published only on
+broker acknowledgment. Prove outage recovery, replay deduplication and denial
+across scope and either missing read permission before exposing it through an
+authorized projection. The existing handoff and shortage read continue unchanged.
 
 **Warehouse configuration and stock.** The [warehouse API guide](warehouses-v1.md) covers scoped layout administration, stock evidence, a scope-wide stock directory, free stock placement, location transfers within and between warehouses, compensating reversals and the movement journal.
 
