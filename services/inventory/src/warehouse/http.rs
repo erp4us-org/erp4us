@@ -1,5 +1,8 @@
-use super::{Layout, Location, MAX_PAGE, Reject, Warehouse, store, valid_code, valid_name};
-use crate::query::{Inventory, authorize};
+use super::{Layout, Location, MAX_PAGE, Reject, Warehouse, stock, store, valid_code, valid_name};
+use crate::{
+    netting,
+    query::{Inventory, authorize},
+};
 use axum::{
     Json, Router,
     extract::{Path, Query, State, rejection::JsonRejection},
@@ -13,6 +16,8 @@ use uuid::Uuid;
 
 const READ: &str = "inventory.warehouse.read";
 const WRITE: &str = "inventory.warehouse.write";
+const STOCK_READ: &str = "inventory.warehouse-stock.read";
+const PLACE_STOCK: &str = "inventory.warehouse-stock.place";
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
     router
@@ -28,6 +33,14 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
         .route(
             "/v1/inventory/warehouses/{warehouse_id}/locations/{location_id}",
             get(location).put(edit_location),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/stock",
+            get(observe_stock),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/stock-placements",
+            axum::routing::post(place_stock),
         )
 }
 
@@ -334,7 +347,7 @@ async fn edit_location(
     let request = body(payload)?;
     name(&request.name)?;
     let location = id(location)?;
-    let command = store::Edit::EditLocation {
+    let command = store::Edit::UpdateLocation {
         id: location,
         name: request.name,
         parent_id: request.parent_id.map(id).transpose()?,
@@ -348,4 +361,77 @@ async fn edit_location(
     ))
     .await?;
     LocationView::from_layout(&layout, location).map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StockQuery {
+    sku: String,
+    revision: Option<String>,
+    location_id: Option<Uuid>,
+}
+
+fn stock_item(sku: String, revision: Option<String>) -> Result<netting::Item, StatusCode> {
+    let item = netting::Item { sku, revision };
+    item.valid().then_some(item).ok_or(StatusCode::BAD_REQUEST)
+}
+
+async fn observe_stock(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+    Query(query): Query<StockQuery>,
+) -> Result<Json<stock::Observation>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, STOCK_READ)?;
+    let item = stock_item(query.sku, query.revision)?;
+    let location = query.location_id.map(id).transpose()?;
+    bounded(stock::observe(
+        &state.db,
+        scope,
+        id(warehouse)?,
+        item,
+        location,
+    ))
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaceStock {
+    movement_id: Uuid,
+    location_id: Uuid,
+    expected_revision: i32,
+    sku: String,
+    revision: Option<String>,
+    direction: stock::Direction,
+    quantity: String,
+}
+
+async fn place_stock(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+    payload: Result<Json<PlaceStock>, JsonRejection>,
+) -> Result<(StatusCode, Json<stock::Posted>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, PLACE_STOCK)?;
+    let request = body(payload)?;
+    let command = stock::Placement {
+        movement_id: id(request.movement_id)?,
+        location_id: id(request.location_id)?,
+        expected_revision: revision(request.expected_revision)?,
+        item: stock_item(request.sku, request.revision)?,
+        direction: request.direction,
+        quantity: netting::positive(&request.quantity).ok_or(StatusCode::BAD_REQUEST)?,
+    };
+    let (result, created) =
+        bounded(stock::place(&state.db, scope, id(warehouse)?, command)).await?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(result),
+    ))
 }

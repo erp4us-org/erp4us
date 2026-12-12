@@ -1,11 +1,228 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.0.0
+  version: 1.1.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
 paths:
+  /v1/inventory/warehouses:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+    get:
+      operationId: listWarehouses
+      description: Requires inventory.warehouse.read. Includes inactive records, ascending by immutable code.
+      parameters:
+        - $ref: '#/components/parameters/WarehousePrefix'
+        - $ref: '#/components/parameters/WarehouseAfter'
+        - $ref: '#/components/parameters/WarehouseLimit'
+      responses:
+        '200':
+          description: A scoped page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WarehousePage' }
+        '400': { description: Invalid scope or query }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '503': { description: Warehouse storage or provisioned indexes unavailable }
+    post:
+      operationId: createWarehouse
+      description: >
+        Requires inventory.warehouse.write. Creates an active layout at revision 1 with a GENERAL root.
+        For adoption, supply the existing Inventory stock/runtime warehouse UUID in this scope.
+        Adoption does not allocate or rewrite stock.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateWarehouse' }
+      responses:
+        '201': { $ref: '#/components/responses/WarehouseDetails' }
+        '400': { description: Invalid scope or command }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No existing warehouse to adopt in this scope }
+        '409': { description: Duplicate warehouse UUID or code within this scope }
+        '413': { description: Body exceeds 1024 bytes }
+        '415': { description: JSON content type required }
+        '503': { description: Warehouse storage or provisioned indexes unavailable }
+  /v1/inventory/warehouses/{warehouse_id}:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+    get:
+      operationId: getWarehouse
+      description: Requires inventory.warehouse.read.
+      responses:
+        '200': { $ref: '#/components/responses/WarehouseDetails' }
+        '400': { description: Invalid scope or UUID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No layout in this scope }
+        '503': { description: Warehouse storage unavailable }
+    put:
+      operationId: updateWarehouse
+      description: >
+        Requires inventory.warehouse.write and the current layout revision.
+        Deactivation requires no active locations, persisted balances or link to a legacy warehouse.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateWarehouse' }
+      responses:
+        '200': { $ref: '#/components/responses/WarehouseDetails' }
+        '400': { description: Invalid scope or command }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No layout in this scope }
+        '409': { description: Stale revision or unsafe deactivation }
+        '413': { description: Body exceeds 1024 bytes }
+        '415': { description: JSON content type required }
+        '503': { description: Warehouse storage or provisioned indexes unavailable }
+  /v1/inventory/warehouses/{warehouse_id}/locations:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+    get:
+      operationId: listWarehouseLocations
+      description: Requires inventory.warehouse.read. Includes inactive records, ascending by immutable code.
+      parameters:
+        - $ref: '#/components/parameters/WarehousePrefix'
+        - $ref: '#/components/parameters/WarehouseAfter'
+        - $ref: '#/components/parameters/WarehouseLimit'
+      responses:
+        '200':
+          description: A scoped page with the current layout revision
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LocationPage' }
+        '400': { description: Invalid scope or query }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No layout in this scope }
+        '503': { description: Warehouse storage unavailable }
+    post:
+      operationId: createWarehouseLocation
+      description: >
+        Requires inventory.warehouse.write and the current layout revision. Creates an active
+        location in an active warehouse. There can be at most 256 locations per warehouse.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateLocation' }
+      responses:
+        '201': { $ref: '#/components/responses/LocationDetails' }
+        '400': { description: Invalid scope, command or parent }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No layout in this scope }
+        '409': { description: Stale revision, duplicate code, inactive ancestor or warehouse, or location cap }
+        '413': { description: Body exceeds 1024 bytes }
+        '415': { description: JSON content type required }
+        '503': { description: Warehouse storage unavailable }
+  /v1/inventory/warehouses/{warehouse_id}/locations/{location_id}:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+      - { in: path, name: location_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getWarehouseLocation
+      description: Requires inventory.warehouse.read.
+      responses:
+        '200': { $ref: '#/components/responses/LocationDetails' }
+        '400': { description: Invalid scope or UUID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such warehouse or location in this scope }
+        '503': { description: Warehouse storage unavailable }
+    put:
+      operationId: updateWarehouseLocation
+      description: >
+        Requires inventory.warehouse.write and the current layout revision. The parent must belong
+        to the same warehouse. Active locations need active ancestors. Deactivation requires no
+        active children or remaining stock; existing movement IDs and placement quantities are unaffected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateLocation' }
+      responses:
+        '200': { $ref: '#/components/responses/LocationDetails' }
+        '400': { description: Invalid scope, command, foreign parent or cycle }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such warehouse or location in this scope }
+        '409': { description: Stale revision, inactive ancestor or warehouse, or unsafe deactivation }
+        '413': { description: Body exceeds 1024 bytes }
+        '415': { description: JSON content type required }
+        '503': { description: Warehouse storage or provisioned indexes unavailable }
+  /v1/inventory/warehouses/{warehouse_id}/stock:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+    get:
+      operationId: getWarehouseStock
+      description: >
+        Requires inventory.warehouse-stock.read. Returns whole-EA balance evidence for one exact
+        catalog identity in a majority-committed snapshot. Omitting revision selects the unrevisioned
+        identity. Omitting location_id includes the whole warehouse, including the unlocated pool.
+        Selecting a location returns direct evidence for that location, excluding descendants.
+      parameters:
+        - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ExecutionSku' } }
+        - { in: query, name: revision, schema: { $ref: '#/components/schemas/ExecutionRevision' } }
+        - { in: query, name: location_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      responses:
+        '200':
+          description: Observed balance buckets, or no balance evidence for a configured layout
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WarehouseStock' }
+              examples:
+                poolAndBin:
+                  externalValue: ../examples/inventory/warehouse-stock-v1.json
+        '400': { description: Invalid scope or query }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No scoped location, layout or matching unmanaged stock identity }
+        '503': { description: Storage unavailable or the selected balance is unsupported or inconsistent }
+  /v1/inventory/warehouses/{warehouse_id}/stock-placements:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+    post:
+      operationId: placeWarehouseStock
+      description: >
+        Requires inventory.warehouse-stock.place. Moves verified free physical whole-EA stock
+        within this warehouse between the original unlocated pool and one active location.
+        Does not change total physical stock, existing holds or expected receipts.
+        Retry with the identical command, movement UUID, verified actor and scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlaceWarehouseStock' }
+      responses:
+        '200': { $ref: '#/components/responses/StockPlacement' }
+        '201': { $ref: '#/components/responses/StockPlacement' }
+        '400': { description: Invalid scope or command }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such warehouse layout or location in this scope }
+        '409': { description: Changed replay, stale revision, inactive destination, or missing or insufficient verified free stock }
+        '413': { description: Body exceeds 1024 bytes }
+        '415': { description: JSON content type required }
+        '503': { description: Storage unavailable or balance evidence unsupported or inconsistent; retry the identical intent }
   /v1/inventory/warehouses/{warehouse_id}/stock-threshold:
     get:
       operationId: getStockBelowThreshold
@@ -513,6 +730,25 @@ components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
   parameters:
+    WarehouseId:
+      in: path
+      name: warehouse_id
+      required: true
+      schema: { $ref: '#/components/schemas/CanonicalId' }
+    WarehousePrefix:
+      in: query
+      name: prefix
+      description: ASCII code prefix. Omit for all codes.
+      schema: { $ref: '#/components/schemas/WarehouseCode' }
+    WarehouseAfter:
+      in: query
+      name: after
+      description: Exclusive code cursor from next_after; retain the same prefix.
+      schema: { $ref: '#/components/schemas/WarehouseCode' }
+    WarehouseLimit:
+      in: query
+      name: limit
+      schema: { type: integer, minimum: 1, maximum: 50, default: 50 }
     ReceiptTenant:
       in: header
       name: X-Erp4us-Tenant
@@ -552,6 +788,37 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    WarehouseDetails:
+      description: Scoped warehouse configuration
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/WarehouseDetails' }
+    LocationDetails:
+      description: Scoped location configuration with the current layout revision
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/LocationDetails'
+              - type: object
+                required: [warehouse_revision]
+                properties:
+                  warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
+    StockPlacement:
+      description: Immutable movement acknowledgment (201 on creation, 200 on identical replay)
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [movement_id]
+            properties:
+              movement_id: { $ref: '#/components/schemas/CanonicalId' }
     CurrentPurchaseReceiptIntent:
       description: The original prepared intent or its immutable confirmation result, before acknowledgement.
       headers:
@@ -585,6 +852,152 @@ components:
               event_id: { type: string, format: uuid }
               state: { enum: [pending, published] }
   schemas:
+    WarehouseCode:
+      type: string
+      pattern: '^[A-Z0-9][A-Z0-9_-]{0,31}(?![\s\S])'
+      description: Immutable ASCII business identifier. Inactive records retain their code.
+    WarehouseName:
+      type: string
+      minLength: 1
+      maxLength: 120
+      description: Display name without control characters or leading/trailing whitespace.
+    LayoutRevision: { type: integer, format: int32, minimum: 1, maximum: 2147483647 }
+    NullableLocationId:
+      oneOf:
+        - { type: 'null' }
+        - { $ref: '#/components/schemas/CanonicalId' }
+    WarehouseDetails:
+      type: object
+      required: [id, code, name, revision, active, linked_existing]
+      properties:
+        id: { $ref: '#/components/schemas/CanonicalId' }
+        code: { $ref: '#/components/schemas/WarehouseCode' }
+        name: { $ref: '#/components/schemas/WarehouseName' }
+        revision: { $ref: '#/components/schemas/LayoutRevision' }
+        active: { type: boolean }
+        linked_existing: { type: boolean, description: This layout was attached to an existing warehouse UUID. }
+    LocationDetails:
+      type: object
+      required: [id, code, name, parent_id, active]
+      properties:
+        id: { $ref: '#/components/schemas/CanonicalId' }
+        code: { $ref: '#/components/schemas/WarehouseCode' }
+        name: { $ref: '#/components/schemas/WarehouseName' }
+        parent_id: { $ref: '#/components/schemas/NullableLocationId' }
+        active: { type: boolean }
+    WarehouseCursor:
+      description: Last returned code when another page exists; null at the end.
+      oneOf:
+        - { type: 'null' }
+        - { $ref: '#/components/schemas/WarehouseCode' }
+    WarehousePage:
+      type: object
+      required: [rows, next_after]
+      properties:
+        rows: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/WarehouseDetails' } }
+        next_after: { $ref: '#/components/schemas/WarehouseCursor' }
+    LocationPage:
+      type: object
+      required: [rows, next_after, warehouse_revision]
+      properties:
+        rows: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/LocationDetails' } }
+        next_after: { $ref: '#/components/schemas/WarehouseCursor' }
+        warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
+    CreateWarehouse:
+      type: object
+      additionalProperties: false
+      required: [code, name]
+      properties:
+        code: { $ref: '#/components/schemas/WarehouseCode' }
+        name: { $ref: '#/components/schemas/WarehouseName' }
+        adopt_warehouse_id: { $ref: '#/components/schemas/NullableLocationId' }
+    UpdateWarehouse:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, name, active]
+      properties:
+        expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        name: { $ref: '#/components/schemas/WarehouseName' }
+        active: { type: boolean }
+    CreateLocation:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, code, name]
+      properties:
+        expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        code: { $ref: '#/components/schemas/WarehouseCode' }
+        name: { $ref: '#/components/schemas/WarehouseName' }
+        parent_id: { $ref: '#/components/schemas/NullableLocationId', description: Null or omitted creates a root. }
+    UpdateLocation:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, name, active]
+      properties:
+        expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        name: { $ref: '#/components/schemas/WarehouseName' }
+        parent_id: { $ref: '#/components/schemas/NullableLocationId', description: Null or omitted makes the location a root. }
+        active: { type: boolean }
+    WarehouseStockQuantity:
+      type: string
+      pattern: '^(?:0|[1-9][0-9]{0,11})(?![\s\S])'
+    WarehouseStockQuantities:
+      type: object
+      required: [physical, reserved, available]
+      properties:
+        physical:
+          description: Recorded on-hand. Null means the legacy balance does not record physical stock.
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/WarehouseStockQuantity' }
+        reserved:
+          description: Physical minus available, representing existing holds. Null when physical is unknown.
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/WarehouseStockQuantity' }
+        available:
+          description: Unreserved physical or legacy free stock. Placed stock is not eligible for the legacy allocation pool.
+          $ref: '#/components/schemas/WarehouseStockQuantity'
+    WarehouseStock:
+      type: object
+      required: [warehouse_id, location_id, sku, revision, unit, total, buckets]
+      properties:
+        warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+        location_id: { $ref: '#/components/schemas/NullableLocationId', description: Null selects the whole warehouse. }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/NullableStockRevision' }
+        unit: { type: string, const: EA }
+        total:
+          description: Sum of the returned buckets, or null if none have been observed.
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/WarehouseStockQuantities' }
+        buckets:
+          type: array
+          maxItems: 257
+          description: Unlocated pool first if observed, followed by observed locations ascending by UUID.
+          items:
+            allOf:
+              - $ref: '#/components/schemas/WarehouseStockQuantities'
+              - type: object
+                required: [location_id]
+                properties:
+                  location_id: { $ref: '#/components/schemas/NullableLocationId', description: Null denotes the unlocated pool. }
+    NullableStockRevision:
+      oneOf:
+        - { type: 'null' }
+        - { $ref: '#/components/schemas/ExecutionRevision' }
+    PlaceWarehouseStock:
+      type: object
+      additionalProperties: false
+      required: [movement_id, location_id, expected_revision, sku, direction, quantity]
+      properties:
+        movement_id: { $ref: '#/components/schemas/CanonicalId', description: Client-generated UUID; retain unchanged for retry. }
+        location_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/NullableStockRevision' }
+        direction: { type: string, enum: [put_away, return_to_pool] }
+        quantity: { $ref: '#/components/schemas/ExecutionPieces' }
     StockThresholdAnswer:
       type: object
       required: [warehouse_id, unit, threshold, observed_at, rows]

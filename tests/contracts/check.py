@@ -366,6 +366,24 @@ def check_stock_threshold_api(inventory):
         assert not schema.is_valid({**answer, "threshold": invalid})
 
 
+def check_warehouse_stock_api(inventory):
+    schema = api_validator(inventory, "WarehouseStock")
+    answer = load(ROOT / "examples/inventory/warehouse-stock-v1.json")
+    schema.validate(answer)
+    schema.validate({**answer, "buckets": [], "total": None})
+    for physical in (10, "-1", "0.5"):
+        assert not schema.is_valid({**answer, "total": {**answer["total"], "physical": physical}})
+
+    placement = api_validator(inventory, "PlaceWarehouseStock")
+    command = {"movement_id": answer["warehouse_id"], "location_id": answer["buckets"][1]["location_id"],
+               "expected_revision": 1, "sku": answer["sku"], "revision": answer["revision"],
+               "direction": "put_away", "quantity": "6"}
+    placement.validate(command)
+    for invalid in ({"quantity": "0"}, {"expected_revision": 0}, {"direction": "receive"},
+                    {"organization_id": answer["warehouse_id"]}):
+        assert not placement.is_valid({**command, **invalid})
+
+
 def check_current_leaf_allocation_api(inventory):
     path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"
             "/{plan_id}/current-leaf-allocation")
@@ -932,6 +950,7 @@ inventory_api = yaml.safe_load((ROOT / "openapi/inventory-v1.yaml").read_text())
 check_execution_readiness_api(inventory_api)
 check_current_leaf_allocation_api(inventory_api)
 check_stock_threshold_api(inventory_api)
+check_warehouse_stock_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)

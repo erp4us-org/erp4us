@@ -1,6 +1,7 @@
 //! Inventory-owned warehouse configuration. Each warehouse and its bounded
 //! location tree share one revision and one transactional write fence.
 mod http;
+mod stock;
 mod store;
 
 pub(super) use http::routes;

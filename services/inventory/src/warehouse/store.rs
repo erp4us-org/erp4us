@@ -36,10 +36,15 @@ fn scoped_warehouse(key: &Document) -> Document {
     }
 }
 
-fn decode(row: Document) -> Result<Layout> {
+fn check_version(row: &Document) -> Result<()> {
     if row.get_i32("schemaVersion") != Ok(1) {
         return Err(Error::custom("Unsupported warehouse layout"));
     }
+    Ok(())
+}
+
+fn decode(row: Document) -> Result<Layout> {
+    check_version(&row)?;
     bson::from_document(row).map_err(Error::custom)
 }
 
@@ -83,6 +88,19 @@ pub(super) async fn load(db: &Database, key: &Document) -> Result<Layout> {
     )
 }
 
+pub(super) async fn snapshot(
+    db: &Database,
+    key: &Document,
+    session: &mut ClientSession,
+) -> Result<Option<Layout>> {
+    layouts(db)
+        .find_one(doc! {"_id": key})
+        .session(session)
+        .await?
+        .map(decode)
+        .transpose()
+}
+
 pub(super) async fn list(
     db: &Database,
     scope: Scope,
@@ -91,7 +109,7 @@ pub(super) async fn list(
     limit: i64,
 ) -> Result<Vec<Warehouse>> {
     // Codes use a fixed ASCII alphabet. "~" sorts above every allowed code byte.
-    let cursor = layouts(db)
+    let mut cursor = layouts(db)
         .find(doc! {
             "_id.tenantId": scope.tenant.to_string(),
             "_id.organizationId": scope.organization.to_string(),
@@ -99,15 +117,16 @@ pub(super) async fn list(
         })
         .hint(Hint::Name(CODE_INDEX.into()))
         .sort(doc! {"warehouse.code": 1})
+        .projection(doc! {"_id": 0, "warehouse": 1, "schemaVersion": 1})
         .limit(limit)
         .await?;
-    cursor
-        .map_ok(decode)
-        .try_collect::<Vec<_>>()
-        .await?
-        .into_iter()
-        .map(|layout| layout.map(|value| value.warehouse))
-        .collect()
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.try_next().await? {
+        check_version(&row)?;
+        let warehouse = row.get_document("warehouse").map_err(Error::custom)?;
+        rows.push(bson::from_document(warehouse.clone()).map_err(Error::custom)?);
+    }
+    Ok(rows)
 }
 
 async fn has_stock(
@@ -119,6 +138,10 @@ async fn has_stock(
     let mut selector = scoped_warehouse(key);
     if let Some(location) = location {
         selector.insert("_id.locationId", location.to_string());
+        selector.insert(
+            "$nor",
+            vec![doc! {"schemaVersion": 1, "onHand": 0, "available": 0}],
+        );
     }
     let balances = balances(db);
     let find = balances
@@ -138,18 +161,16 @@ pub(super) async fn create(
     layout: Layout,
     known_runtime_warehouse: bool,
 ) -> Result<Warehouse> {
-    // A hinted read fails closed if provisioning has not installed uniqueness.
-    let mut selector = scoped_warehouse(&key);
-    selector.remove("_id.warehouseId");
-    selector.insert("warehouse.code", &layout.warehouse.code);
-    if layouts(db)
-        .find_one(selector)
-        .hint(Hint::Name(CODE_INDEX.into()))
-        .projection(doc! {"_id": 1})
+    // A find with a hint can succeed against a nonexistent collection.
+    // Confirm the uniqueness index before accepting the first insert.
+    let layouts = layouts(db);
+    if !layouts
+        .list_index_names()
         .await?
-        .is_some()
+        .iter()
+        .any(|name| name == CODE_INDEX)
     {
-        return Err(Error::custom(Reject::Conflict));
+        return Err(Error::custom("Warehouse uniqueness index unavailable"));
     }
     if layout.warehouse.linked_existing
         && !known_runtime_warehouse
@@ -157,7 +178,7 @@ pub(super) async fn create(
     {
         return Err(Error::custom(Reject::Missing));
     }
-    layouts(db)
+    layouts
         .insert_one(record(&key, &layout)?)
         .await
         .map_err(|error| {
@@ -191,6 +212,18 @@ async fn lock(
         .await
 }
 
+pub(super) async fn load_for_update(
+    db: &Database,
+    key: &Document,
+    session: &mut ClientSession,
+) -> Result<Layout> {
+    decode(
+        lock(db, key, session)
+            .await?
+            .ok_or_else(|| Error::custom(Reject::Missing))?,
+    )
+}
+
 pub(crate) async fn lock_for_stock(
     db: &Database,
     stock: &Document,
@@ -200,10 +233,22 @@ pub(crate) async fn lock_for_stock(
     for field in ["tenantId", "organizationId", "warehouseId"] {
         key.insert(field, stock.get_str(field).map_err(Error::custom)?);
     }
-    if let Some(row) = lock(db, &key, session).await?
-        && !decode(row)?.warehouse.active
+    // Linked layouts cannot be deactivated. The existing per-item stock
+    // admission still serializes their pool writers against placement.
+    if let Some(row) = layouts(db)
+        .find_one_and_update(
+            doc! {"_id": key, "warehouse.linked_existing": false},
+            doc! {"$set": {"writeToken": Uuid::new_v4().to_string()}},
+        )
+        .projection(doc! {"warehouse.active": 1, "schemaVersion": 1})
+        .session(session)
+        .await?
     {
-        return Err(Error::custom(Reject::Conflict));
+        check_version(&row)?;
+        let warehouse = row.get_document("warehouse").map_err(Error::custom)?;
+        if !warehouse.get_bool("active").map_err(Error::custom)? {
+            return Err(Error::custom(Reject::Conflict));
+        }
     }
     Ok(())
 }
@@ -219,7 +264,7 @@ pub(super) enum Edit {
         name: String,
         parent_id: Option<Uuid>,
     },
-    EditLocation {
+    UpdateLocation {
         id: Uuid,
         name: String,
         parent_id: Option<Uuid>,
@@ -235,11 +280,7 @@ pub(super) async fn edit(
 ) -> Result<Layout> {
     stock_admission::transaction(db, (db, key, edit), |session, (db, key, edit)| {
         async move {
-            let mut layout = decode(
-                lock(db, key, session)
-                    .await?
-                    .ok_or_else(|| Error::custom(Reject::Missing))?,
-            )?;
+            let mut layout = load_for_update(db, key, session).await?;
             layout.advance(expected).map_err(Error::custom)?;
             match edit {
                 Edit::Warehouse { name, active } => {
@@ -269,7 +310,7 @@ pub(super) async fn edit(
                         })
                         .map_err(Error::custom)?;
                 }
-                Edit::EditLocation {
+                Edit::UpdateLocation {
                     id,
                     name,
                     parent_id,
