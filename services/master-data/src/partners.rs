@@ -16,6 +16,8 @@ use mongodb::{
     options::IndexOptions,
 };
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 mod search;
@@ -99,15 +101,24 @@ impl Address {
 
 impl Profile {
     fn is_valid(&self) -> bool {
-        text(&self.contact)
-            && self.address.is_valid()
+        self.address.is_valid()
             && self.delivery_address.is_valid()
-            && self.payment_days <= 365
-            && self.currency.len() == 3
-            && self.currency.bytes().all(|c| c.is_ascii_uppercase())
-            && self.language.len() == 2
-            && self.language.bytes().all(|c| c.is_ascii_lowercase())
+            && valid_profile_details(
+                &self.contact,
+                self.payment_days,
+                &self.currency,
+                &self.language,
+            )
     }
+}
+
+fn valid_profile_details(contact: &str, payment_days: u16, currency: &str, language: &str) -> bool {
+    text(contact)
+        && payment_days <= 365
+        && currency.len() == 3
+        && currency.bytes().all(|c| c.is_ascii_uppercase())
+        && language.len() == 2
+        && language.bytes().all(|c| c.is_ascii_lowercase())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -347,7 +358,7 @@ pub(crate) async fn list(
         _ => return problem(StatusCode::BAD_REQUEST, "Invalid partner page cursor"),
     };
     let limit = usize::from(limit);
-    let result = async {
+    let result = timeout(Duration::from_secs(5), async {
         let mut cursor = collection(store.database())
             .find(filter)
             .sort(order)
@@ -367,8 +378,10 @@ pub(crate) async fn list(
             items.push(cursor.deserialize_current()?.view());
         }
         Ok::<_, mongodb::error::Error>(PartnersPage { items, next_after })
-    }
-    .await;
+    })
+    .await
+    .map_err(mongodb::error::Error::custom)
+    .flatten();
     match result {
         Ok(page) => Json(page).into_response(),
         Err(error) => unavailable("list_partners", error),
@@ -481,9 +494,59 @@ pub(crate) struct AssignRole {
     role: Role,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateDetails {
+    expected_revision: u32,
+    name: String,
+    profile_details: Option<ProfileDetails>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileDetails {
+    contact: String,
+    payment_days: u16,
+    currency: String,
+    language: String,
+}
+
 enum Change {
     Addresses(Addresses),
     Role(Role),
+    Details(UpdateDetails),
+}
+
+pub(crate) async fn update_details(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateDetails>, JsonRejection>,
+) -> Response {
+    let Json(command) = match body {
+        Ok(body) => body,
+        Err(rejection) => return problem(rejection.status(), "Invalid JSON request"),
+    };
+    if !text(&command.name)
+        || command.profile_details.as_ref().is_some_and(|profile| {
+            !valid_profile_details(
+                &profile.contact,
+                profile.payment_days,
+                &profile.currency,
+                &profile.language,
+            )
+        })
+    {
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, "Invalid partner details");
+    }
+    change_partner(
+        &store,
+        scope,
+        &id,
+        command.expected_revision,
+        Change::Details(command),
+    )
+    .await
 }
 
 pub(crate) async fn set_addresses(
@@ -548,6 +611,19 @@ impl Change {
             Self::Role(role) => {
                 update.insert("$addToSet", doc! { "roles": role.as_str() });
             }
+            Self::Details(details) => {
+                fields.insert(
+                    search::KEY_FIELD,
+                    search::index_keys(&current.details.code, &details.name),
+                );
+                fields.insert("name", details.name);
+                if let Some(profile) = details.profile_details {
+                    fields.insert("profile.contact", profile.contact);
+                    fields.insert("profile.payment_days", i32::from(profile.payment_days));
+                    fields.insert("profile.currency", profile.currency);
+                    fields.insert("profile.language", profile.language);
+                }
+            }
         }
         update.insert("$set", fields);
         Ok(update)
@@ -580,10 +656,16 @@ async fn change_partner(
     if current.revision != expected_revision {
         return problem(StatusCode::CONFLICT, "Partner revision no longer matches");
     }
-    if let Change::Role(role) = &change
-        && current.details.roles.contains(role)
-    {
-        return problem(StatusCode::CONFLICT, "Partner role already assigned");
+    match &change {
+        Change::Role(role) if current.details.roles.contains(role) => {
+            return problem(StatusCode::CONFLICT, "Partner role already assigned");
+        }
+        Change::Details(details)
+            if details.profile_details.is_some() && current.details.profile.is_none() =>
+        {
+            return problem(StatusCode::CONFLICT, "Partner has no profile to edit");
+        }
+        _ => {}
     }
     let update = match change.update(&current, scope.actor) {
         Ok(update) => update,

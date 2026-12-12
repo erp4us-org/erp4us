@@ -1352,6 +1352,37 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/partners/{id}/update-details:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/PartnerId'
+    post:
+      operationId: updatePartnerDetails
+      description: >
+        Replace the name and optionally the non-address fields of an existing
+        profile at the expected partner revision. Requires `master-data.partner.details.write`.
+        Code, identity, roles and addresses are unchanged. Omitting profile_details
+        or sending null preserves all profile fields. A stale revision or an
+        attempt to edit profile fields on a partner without a profile returns 409
+        and makes no change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: ../schemas/update-partner-details-v1.json }
+      responses:
+        '204': { description: Details updated and revision incremented. Read the updated partner using getPartner. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/partners/{id}/set-addresses:
     parameters:
       - $ref: '#/components/parameters/Tenant'

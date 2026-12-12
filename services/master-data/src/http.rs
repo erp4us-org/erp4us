@@ -180,6 +180,13 @@ pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Rou
             )),
         )
         .route(
+            "/v1/partners/{id}/update-details",
+            post(partners::update_details).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.partner.details.write"),
+                authorize,
+            )),
+        )
+        .route(
             "/v1/partners/{id}/set-addresses",
             post(partners::set_addresses).layer(middleware::from_fn_with_state(
                 (auth.clone(), "master-data.partner.addresses.write"),
