@@ -56,6 +56,65 @@ paths:
         '403': { description: Missing permission in the verified scope. }
         '404': { description: No located admission for this line in the verified scope. }
         '503': { description: Storage unavailable. }
+  /v1/inventory/order-admissions/{order_id}/{line_id}/settlement:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - { in: path, name: order_id, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: line_id, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getOrderWarehouseSettlement
+      description: >
+        Requires inventory.reservation.read. Returns the original admission, current layout revision,
+        and the terminal settlement, if any, from one scoped snapshot. A null settlement means open,
+        including a line with an original allocation of zero.
+      responses:
+        '200':
+          description: Scoped commitment lifecycle
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [admission, current_warehouse_revision, settlement]
+                properties:
+                  admission: { $ref: '#/components/responses/OrderAdmission/content/application~1json/schema' }
+                  current_warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
+                  settlement:
+                    oneOf:
+                      - { $ref: '#/components/schemas/OrderWarehouseSettlement' }
+                      - { type: 'null' }
+        '400': { description: Invalid scope or identifier. }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing permission in the verified scope. }
+        '404': { description: No scoped commitment for this line. }
+        '409': { description: The legacy reservation owns the line. Use its original reservation workflow. }
+        '503': { description: Storage unavailable or inconsistent. }
+    put:
+      operationId: settleOrderWarehouseCommitment
+      description: >
+        Requires inventory.warehouse-stock.settle and the opt-in Sales admission configuration.
+        Records one terminal Inventory decision for the verified admission. Review the current layout
+        revision and echo the admission's owner reference and exact ordered commitments. Release frees
+        every held piece in its original bin, including closing a zero allocation. Consume requires
+        a positive allocation and posts precisely those pieces as Inventory stock outflow. A shortage
+        stays in the original evidence; no Sales shipment, cancellation or Manufacturing posting
+        is created. After commit only the same verified actor and exact intent can replay the result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SettleOrderWarehouseCommitment' }
+      responses:
+        '200': { $ref: '#/components/responses/OrderWarehouseSettlement' }
+        '201': { $ref: '#/components/responses/OrderWarehouseSettlement' }
+        '400': { description: 'Invalid scope, identifier or command.' }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing permission in the verified scope. }
+        '404': { description: No scoped commitment for this line. }
+        '409': { description: 'Legacy claim, stale layout, changed references or quantities, zero consumption, or conflicting terminal command.' }
+        '413': { description: Command exceeds the body limit. }
+        '415': { description: JSON content type required. }
+        '503': { description: Settlement not enabled or storage outcome unavailable. Read status or retry exactly. }
   /v1/inventory/warehouses:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -1020,6 +1079,11 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    OrderWarehouseSettlement:
+      description: Immutable Inventory settlement (201 on first commit, 200 on exact replay).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/OrderWarehouseSettlement' }
     OrderAdmission:
       description: Immutable scoped admission, including the owner-confirmed line and original stock commitment.
       content:
@@ -1125,6 +1189,47 @@ components:
               event_id: { type: string, format: uuid }
               state: { enum: [pending, published] }
   schemas:
+    SettleOrderWarehouseCommitment:
+      type: object
+      additionalProperties: false
+      required: [action, reason, warehouse_id, expected_warehouse_revision, expected_order_revision, confirmation_event_id, commitments]
+      properties:
+        action: { type: string, enum: [release, consume] }
+        reason: { type: string, minLength: 1, maxLength: 120 }
+        warehouse_id: { type: string, format: uuid }
+        expected_warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        expected_order_revision: { type: integer, minimum: 1, maximum: 4294967295 }
+        confirmation_event_id: { type: string, format: uuid }
+        commitments:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [location_id, quantity]
+            properties:
+              location_id: { type: string, format: uuid }
+              quantity: { type: string, pattern: '^(?:[1-9][0-9]{0,2}|1000)$' }
+    OrderWarehouseSettlement:
+      type: object
+      required: [intent, actor, recorded_at, quantity, physical_delta, effects]
+      properties:
+        intent: { $ref: '#/components/schemas/SettleOrderWarehouseCommitment' }
+        actor: { type: string, format: uuid }
+        recorded_at: { type: string, format: date-time }
+        quantity: { type: string, pattern: '^(?:0|[1-9][0-9]{0,2}|1000)$' }
+        physical_delta: { type: string, pattern: '^(?:0|-(?:[1-9][0-9]{0,2}|1000))$' }
+        effects:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            required: [location_id, physical_delta, held_delta, free_delta]
+            properties:
+              location_id: { type: string, format: uuid }
+              physical_delta: { type: string, pattern: '^(?:0|-(?:[1-9][0-9]{0,2}|1000))$' }
+              held_delta: { type: string, pattern: '^-(?:[1-9][0-9]{0,2}|1000)$' }
+              free_delta: { type: string, pattern: '^(?:0|[1-9][0-9]{0,2}|1000)$' }
     WarehouseCode:
       type: string
       pattern: '^[A-Z0-9][A-Z0-9_-]{0,31}(?![\s\S])'

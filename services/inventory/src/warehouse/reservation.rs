@@ -25,11 +25,21 @@ pub(super) struct Hold {
     pub business_reference: String,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Action {
     Release,
     Consume,
+}
+
+impl Action {
+    pub(super) fn deltas(self, quantity: i32) -> Result<(i32, i32)> {
+        match self {
+            Self::Release => Ok((quantity, 0)),
+            Self::Consume if quantity > 0 => Ok((0, -quantity)),
+            Self::Consume => Err(Error::custom(Reject::Conflict)),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -259,11 +269,7 @@ async fn close_once(
         .await?
         .ok_or_else(|| Error::custom(Reject::Missing))?;
     let (hold, quantity) = held(&original)?;
-    let (available_delta, physical_delta) = match command.action {
-        Action::Release => (quantity, 0),
-        Action::Consume if quantity > 0 => (0, -quantity),
-        Action::Consume => return Err(Error::custom(Reject::Conflict)),
-    };
+    let (available_delta, physical_delta) = command.action.deltas(quantity)?;
     let stock = stock::stock_key(*scope, *warehouse, &hold.item);
     let bucket = stock.located_balance_id(hold.location_id);
     if quantity > 0 {
