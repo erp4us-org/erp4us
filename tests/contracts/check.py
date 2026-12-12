@@ -1005,6 +1005,7 @@ validate_url(OPENAPI.as_uri())
 validate_url((ROOT / "openapi/manufacturing-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
+validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())
 model_admin_path = ROOT / "openapi/registry-workspace-models-v1.yaml"
 validate_url(model_admin_path.as_uri())
 model_budget = api_validator(yaml.safe_load(model_admin_path.read_text()), "Budget")

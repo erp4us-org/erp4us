@@ -1,7 +1,7 @@
 use crate::lifecycle::{Approval, Phase, Transition, audit};
 use erp4us_identity::Scope;
 use mongodb::{
-    Client, Collection,
+    Client, Collection, Database,
     bson::{Document, doc},
     error::{Error, ErrorKind, WriteFailure},
     options::{Acknowledgment, CollectionOptions, ReadConcern, ReturnDocument, WriteConcern},
@@ -69,11 +69,12 @@ fn unavailable(_: Error) -> Failure {
 }
 
 impl Store {
-    pub async fn connect(uri: &str) -> Result<Self, Failure> {
+    pub async fn connect(uri: &str) -> Result<(Self, Database), Failure> {
         let client = bounded(Client::with_uri_str(uri))
             .await
             .map_err(unavailable)?;
-        let collection = client.database("registry").collection_with_options(
+        let database = client.database("registry");
+        let collection = database.collection_with_options(
             "article_observer_v1",
             CollectionOptions::builder()
                 .read_concern(ReadConcern::majority())
@@ -85,7 +86,7 @@ impl Store {
                 )
                 .build(),
         );
-        Ok(Self(collection))
+        Ok((Self(collection), database))
     }
 
     pub async fn get(&self, scope: Scope, approval: &Approval) -> Result<Record, Failure> {

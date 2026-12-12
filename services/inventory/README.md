@@ -59,13 +59,12 @@ broker confirms it. Broker deduplication is time-bounded; consumers must
 deduplicate by scoped occurrence and message identity. HTTP health and plan
 readback remain independent of broker connectivity.
 
-No default deployment provisions the grant, stream subject, or an authorized
-notification projection. Review retention and isolate organization access
-before enabling the publisher. A future receiving owner must persist
-deduplication and handle replay, and recheck both `inventory.material-plan.read`
-and `manufacturing.plan.read` before showing the alert or its link. Stop the
-relay and remove the opt-in from `serve` to roll back; retained plan/outbox
-records are readable and do not require a migration.
+Registry can receive these alerts through the opt-in
+[Workspace shortage inbox](../../docs/development/workspace-shortage-inbox.md).
+Review the stream, broker grants, retention and company isolation before enabling
+the publisher; the default deployment does not provision them. Stop the relay
+and remove the opt-in from `serve` to roll back; retained plan/outbox records are
+readable and do not require a migration.
 
 **Warehouse configuration and stock.** The [warehouse API guide](warehouses-v1.md) covers scoped layout administration, stock evidence, a scope-wide stock directory, free stock placement, location transfers within and between warehouses, compensating reversals and the movement journal.
 

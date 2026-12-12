@@ -106,6 +106,8 @@ jobs:
           cargo clippy --locked -p manufacturing --all-targets --features preview-execution-proof -- -D warnings
       - name: Exercise Inventory reservation and replay on a replica set
         run: cargo build --locked -p inventory && python3 tests/integration/inventory.py
+      - name: Exercise the scoped Workspace shortage inbox on MongoDB and JetStream
+        run: '"$RUNNER_TEMP/observer-venv/bin/python" tests/integration/workspace_shortage_inbox.py'
       - name: Exercise authorized workspace intent with synthetic HTTP and pinned HTTPS models
         env:
           ERP4US_TEST_SCOPED_DEMO: '1'
