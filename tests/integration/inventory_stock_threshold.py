@@ -14,7 +14,7 @@ import identity_fixture as identity
 
 
 @contextmanager
-def inventory_http(inventory, env):
+def inventory_http(inventory, env, *, shutdown_signal=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -29,8 +29,12 @@ def inventory_http(inventory, env):
                     assert proc.poll() is None and monotonic() < deadline, "Inventory did not listen"
                     sleep(0.05)
             yield port
+            if shutdown_signal is not None:
+                proc.send_signal(shutdown_signal)
+                assert proc.wait(timeout=8) == 0, "Inventory did not drain successfully"
         finally:
-            proc.kill()
+            if proc.poll() is None:
+                proc.kill()
 
 
 def request(port, expected_status, warehouse, query="unit=EA&threshold=10", *,

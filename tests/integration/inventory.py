@@ -7,6 +7,7 @@ import subprocess
 from uuid import uuid4
 
 from fixture_mongo import fixture_replica_set
+from inventory_runtime import prove_runtime
 from inventory_stock_threshold import prove_stock_threshold
 from inventory_stock_directory import prove_stock_directory
 from inventory_warehouses import prove_warehouse_layout
@@ -64,6 +65,7 @@ with fixture_replica_set('inventory') as (uri, mongo, internal_uri):
     mongo(db + 'if (dbi.reservations.countDocuments({requested:10,reserved:0,outstanding:0,'
                '"cancellation.released":6,"cancellation.withdrawnDemand":4}) !== 1) throw Error("release history");')
     print('Partial allocation, cancellation, competing deliveries, scope and restart replay passed')
+    prove_runtime(inventory, env)
     prove_stock_threshold(inventory, env, mongo, db)
     prove_warehouse_layout(inventory, env, mongo, db)
     prove_stock_directory(inventory, env, mongo, db)
