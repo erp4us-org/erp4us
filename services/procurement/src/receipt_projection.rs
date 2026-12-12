@@ -21,7 +21,7 @@ const MAX_SEQUENCE: u32 = 1_000_000;
 
 mod automation;
 mod store;
-pub(super) use automation::{Observer, View, enabled};
+pub(super) use automation::{Observer, View, enabled, require_scope as automation_scope};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LineKey<'a> {

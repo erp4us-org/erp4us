@@ -40,6 +40,7 @@ mod line_lifecycle_http;
 mod line_lifecycle_store;
 mod manual_draft_http;
 mod manual_preview_http;
+mod purchase_directory_http;
 mod receipt_timing;
 mod supplier_confirmation_http;
 mod supplier_quote_http;
@@ -57,6 +58,7 @@ const READ_PARTNERS_PERMISSION: &str = "master-data.partner.read";
 const READ_PURCHASE_PERMISSION: &str = "procurement.purchase-order.read";
 const ISSUE_PURCHASE_PERMISSION: &str = "procurement.purchase-order.issue";
 const READ_RECEIPT_SOURCE_PERMISSION: &str = "procurement.purchase-order.receipt-source.read";
+const PURCHASE_ORDER_NUMBERS_HEADER: &str = "purchase-order-numbers";
 
 #[derive(Clone)]
 struct Api {
@@ -514,7 +516,7 @@ async fn issue_purchase_batch(
     State(api): State<Api>,
     Path(plan): Path<String>,
     request: Request,
-) -> Result<(StatusCode, Json<IssuedBatch>), StatusCode> {
+) -> Result<(StatusCode, HeaderMap, Json<IssuedBatch>), StatusCode> {
     let identity = purchase_identity(&api.auth, request.headers(), true)?;
     let plan_id = canonical_uuid(&plan).ok_or(StatusCode::BAD_REQUEST)?;
     let Json(JsonObject(intent)) = Json::<JsonObject<IssueIntent>>::from_request(request, &api)
@@ -543,7 +545,21 @@ async fn issue_purchase_batch(
             purchase_store::Saved::Created(batch) => (StatusCode::CREATED, batch),
             purchase_store::Saved::Replay(batch) => (StatusCode::OK, batch),
         };
-        Ok((status, Json(batch.try_into()?)))
+        let body = IssuedBatch::try_from(batch)?;
+        let mut headers = HeaderMap::new();
+        if let Some(numbers) = body
+            .purchase_orders
+            .iter()
+            .map(|order| order.purchase_order_number.as_deref())
+            .collect::<Option<Vec<_>>>()
+        {
+            headers.insert(
+                PURCHASE_ORDER_NUMBERS_HEADER,
+                HeaderValue::from_str(&numbers.join(","))
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            );
+        }
+        Ok((status, headers, Json(body)))
     })
     .await
 }
@@ -599,10 +615,15 @@ pub(super) async fn serve() -> io::Result<()> {
     )?;
     let budget_policy = budget_approvals::load_policy()?.map(Arc::new);
     let store = Store::open().await?;
-    let receipt_status = if automation_receipts {
+    let receipt_observer = if automation_receipts {
+        Some(crate::receipt_projection::Observer::open(store.database()).await?)
+    } else {
+        None
+    };
+    let receipt_status = if let Some(observer) = &receipt_observer {
         Router::new().route(
             "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipt-status",
-            get(get_receipt_status).layer(Extension(crate::receipt_projection::Observer::open(store.database()).await?)),
+            get(get_receipt_status).layer(Extension(observer.clone())),
         )
     } else {
         Router::new()
@@ -656,6 +677,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 delivery_explanation_enabled,
             ))
             .merge(expected_supply_http::routes())
+            .merge(purchase_directory_http::routes(receipt_observer))
             .merge(receipt_status)
             .merge(lifecycle)
             .route(
@@ -724,6 +746,10 @@ mod expected_supply_tests;
 #[cfg(test)]
 #[path = "query/line_lifecycle_tests.rs"]
 mod line_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "query/purchase_directory_tests.rs"]
+mod purchase_directory_tests;
 
 #[cfg(test)]
 mod tests {
