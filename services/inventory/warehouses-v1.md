@@ -119,7 +119,7 @@ movement and is not a current stock snapshot.
 | Method and path | Grant | Request and success |
 |---|---|---|
 | `GET /warehouses/{warehouse_id}/stock-movements` | `inventory.warehouse-stock.journal.read` | Optional `limit` (1–50, default 50) and `after`. `200` with `rows` and `next_after`. |
-| `POST /warehouses/{warehouse_id}/stock-transfers` | `inventory.warehouse-stock.transfer` | `movement_id`, `source_location_id`, `destination_location_id`, `expected_revision`, `sku`, optional `revision`, `quantity`, `business_reference`. |
+| `POST /warehouses/{warehouse_id}/stock-transfers` | `inventory.warehouse-stock.transfer` | `movement_id`, `source_location_id`, `destination_location_id`, `expected_revision`, `sku`, optional `revision`, `quantity`, `business_reference`. Add `destination_warehouse_id` and `destination_expected_revision` together to move stock into a location of another warehouse. |
 | `POST /warehouses/{warehouse_id}/stock-transfers/{transfer_id}/reversals` | `inventory.warehouse-stock.reverse` | A new `movement_id`, the current `expected_revision`, and `reason`. |
 
 For example, after putting 3 EA of `BOOK-1` into `BIN-1`, a steward can
@@ -131,6 +131,40 @@ full reverse quantity and record a reason. The owner reverses the endpoints
 and posts a new row linked by `references.reverses`. A full reversal is
 allowed only once and can fail if the destination stock has since moved
 or either location is inactive. The original remains readable.
+
+### Transfer between warehouses
+
+With a receiving warehouse, the same request moves free stock from a source
+location in the path warehouse to a location in `destination_warehouse_id`.
+Both layout revisions (`expected_revision` and `destination_expected_revision`)
+must match, both locations must be active and both warehouses must belong
+to the verified scope; otherwise the destination is `404` or `409`. Inventory
+takes both warehouse write fences in a fixed order and commits both balances
+and both ledger rows in one MongoDB transaction, so a crash or a competing
+transfer leaves neither a lost nor a duplicated piece. Example: 100 EA of
+`BOLT-8` at `NORTH/A-01`; transferring 30 EA to `SOUTH/DOCK` gives 70, 30 and
+100 in total. The source warehouse journals a `location-transfer` row with
+`warehouse_delta` `-30`, the destination a `location-transfer-receipt` row
+with `+30`; endpoints of such rows carry `warehouse_id`. Reserved stock, the
+legacy pool, ownership and valuation are never moved, so a transfer cannot
+take stock that a hold needs. A transfer between warehouses is not reversible
+(`409`); post a new transfer back instead. Replay semantics are the same as
+for moves inside one warehouse, and the UUID is also reserved in the
+destination warehouse.
+
+## Review stock across the scope
+
+`GET /v1/inventory/stock` (grant `inventory.warehouse-stock.directory.read`)
+lists whole-EA buckets of every warehouse in the verified scope, one row per
+warehouse, location and item, in one committed snapshot. Rows already contain
+warehouse and location codes, names and the root-to-leaf location path, so a
+page needs no extra request. Filters: `sku` or `sku_prefix`, `revision` (with
+`sku`), `warehouse_id`, `location_id` (direct only), `placement`
+(`located` or `pool`) and `include_empty`; sort by `article` (default),
+`physical` or `available` with `order`. Page with `limit` (1–50) and the
+opaque `next_after`, which is bound to the same sort and order. Emptied
+buckets stay hidden unless `include_empty=true`. A null `physical` or
+`reserved` on pool stock means no physical count was ever recorded.
 
 Use the location list and the exact stock query to review the two bins and
 the shared layout revision before enabling an explicit transfer submission.
@@ -221,12 +255,11 @@ with outstanding holds. Return any placed free stock first if the older
 service must allocate it from the pool.
 
 This slice supports whole-EA catalog placement and transfers with the
-existing representation. The ledger records a shared warehouse scope for
-both endpoints; the v1 receipt, reservation, production and dispatch
-flows pin their stock or holds to a warehouse and have no cross-warehouse
-handoff. Cross-warehouse movement is deferred until the owner can establish
-destination eligibility and journal a linked issue and receipt without
-changing those holds or implying an ownership or valuation change.
+existing representation. A transfer between warehouses journals a linked
+issue and receipt without changing holds, ownership or valuation. The v1
+receipt, reservation, production and dispatch flows still pin their stock or
+holds to a warehouse; a transfer only moves free located stock, so they are
+unaffected.
 The [located order lifecycle](README.md#review-and-settle-a-located-order-commitment)
 records verified Sales line commitments and their Inventory-only terminal
 settlement separately from individual bin reservations. The existing v1

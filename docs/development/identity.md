@@ -35,6 +35,8 @@ Example `identity-policy.json`:
 
 Grant `master-data.article.rename` separately to editors. `POST /v1/articles/{id}/rename` accepts `name` and `expectedRevision` from the last read. A successful response contains the updated Article and incremented revision; on `409`, reload the Article before deciding whether to retry. Foreign and absent Article IDs are indistinguishable to an editor authorized in the requested scope. The command does not change the SKU or publish a registration event.
 
+Article product master data uses separate grants: `master-data.article-lifecycle.write` (lifecycle changes), `master-data.article-policy.write` (standard-part and preferred policy), `master-data.article-substitution.read` / `.write` (replacement relationships) and `master-data.article-image.read` / `.write` (image metadata and content). Reading management data, history and `POST /v1/articles:catalog` needs `master-data.article.read`; the catalog `classification` filter additionally needs `master-data.classification.read`. Preferences, lifecycle and images are per tenant and organization, so a grant in one company never exposes another company's data.
+
 ## Optional session display name
 
 For [#458](https://github.com/erp4us-org/erp4us/issues/458), an operator can point

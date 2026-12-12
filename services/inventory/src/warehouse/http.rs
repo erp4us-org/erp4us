@@ -1,7 +1,7 @@
 use super::{
-    Layout, Location, MAX_PAGE, Reject, Warehouse, journal,
+    Layout, Location, MAX_PAGE, Reject, Warehouse, directory, journal,
     order_admission::{self, settlement},
-    reservation, stock, store, transfer, valid_code, valid_name,
+    relocation, reservation, stock, store, transfer, valid_code, valid_name,
 };
 use crate::{
     netting,
@@ -21,6 +21,7 @@ use uuid::Uuid;
 const READ: &str = "inventory.warehouse.read";
 const WRITE: &str = "inventory.warehouse.write";
 const STOCK_READ: &str = "inventory.warehouse-stock.read";
+const DIRECTORY_READ: &str = "inventory.warehouse-stock.directory.read";
 const PLACE_STOCK: &str = "inventory.warehouse-stock.place";
 const TRANSFER_STOCK: &str = "inventory.warehouse-stock.transfer";
 const REVERSE_TRANSFER: &str = "inventory.warehouse-stock.reverse";
@@ -43,6 +44,7 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
                 .layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/v1/inventory/warehouses", get(warehouses).post(create))
+        .route("/v1/inventory/stock", get(stock_directory))
         .route(
             "/v1/inventory/warehouses/{warehouse_id}",
             get(warehouse).put(edit),
@@ -510,6 +512,79 @@ async fn observe_stock(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DirectoryQuery {
+    sku: Option<String>,
+    sku_prefix: Option<String>,
+    revision: Option<String>,
+    warehouse_id: Option<Uuid>,
+    location_id: Option<Uuid>,
+    placement: Option<directory::Placement>,
+    include_empty: Option<bool>,
+    sort: Option<directory::Sort>,
+    order: Option<directory::Order>,
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+impl DirectoryQuery {
+    fn filter(self) -> Result<directory::Filter, StatusCode> {
+        let sku = match (self.sku, self.sku_prefix) {
+            (Some(sku), None) => Some((sku, true)),
+            (None, Some(prefix)) => Some((prefix, false)),
+            (None, None) => None,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
+        if self.revision.is_some() && !sku.as_ref().is_some_and(|(_, exact)| *exact) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if self.location_id.is_some() && matches!(self.placement, Some(directory::Placement::Pool))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let sku = sku
+            .map(|(sku, exact)| {
+                let item = stock_item(sku, self.revision.clone())?;
+                Ok::<_, StatusCode>(if exact {
+                    directory::Sku::Exact(item.sku)
+                } else {
+                    directory::Sku::Prefix(item.sku)
+                })
+            })
+            .transpose()?;
+        Ok(directory::Filter {
+            sku,
+            revision: self.revision,
+            warehouse: self.warehouse_id.map(id).transpose()?,
+            location: self.location_id.map(id).transpose()?,
+            placement: self.placement,
+            include_empty: self.include_empty.unwrap_or(false),
+            sort: self.sort.unwrap_or(directory::Sort::Article),
+            order: self.order.unwrap_or(directory::Order::Asc),
+        })
+    }
+}
+
+async fn stock_directory(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Query(query): Query<DirectoryQuery>,
+) -> Result<Json<directory::Page>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, DIRECTORY_READ)?;
+    let limit = page_limit(query.limit)?;
+    let after = query
+        .after
+        .as_deref()
+        .map(journal::decode_cursor)
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let filter = query.filter()?;
+    bounded(directory::list(&state.db, scope, filter, after, limit))
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JournalQuery {
     after: Option<String>,
     limit: Option<usize>,
@@ -590,6 +665,8 @@ struct TransferStock {
     source_location_id: Uuid,
     destination_location_id: Uuid,
     expected_revision: i32,
+    destination_warehouse_id: Option<Uuid>,
+    destination_expected_revision: Option<i32>,
     sku: String,
     revision: Option<String>,
     quantity: String,
@@ -604,26 +681,60 @@ async fn transfer_stock(
 ) -> Result<(StatusCode, Json<stock::Posted>), StatusCode> {
     let scope = authorize(&state.auth, &headers, TRANSFER_STOCK)?;
     let request = body(payload)?;
+    let warehouse = id(warehouse)?;
     let source = id(request.source_location_id)?;
     let destination = id(request.destination_location_id)?;
-    if source == destination {
-        return Err(StatusCode::BAD_REQUEST);
-    }
     name(&request.business_reference)?;
-    let command = transfer::Command {
-        movement_id: id(request.movement_id)?,
-        expected_revision: revision(request.expected_revision)?,
-        action: transfer::Action::Transfer(transfer::Transfer {
-            source,
-            destination,
-            item: stock_item(request.sku, request.revision)?,
-            quantity: netting::positive(&request.quantity).ok_or(StatusCode::BAD_REQUEST)?,
-            business_reference: request.business_reference,
-        }),
-    };
-    bounded(transfer::post(&state.db, scope, id(warehouse)?, command))
-        .await
-        .map(acknowledge)
+    let movement_id = id(request.movement_id)?;
+    let expected_revision = revision(request.expected_revision)?;
+    let item = stock_item(request.sku, request.revision)?;
+    let quantity = netting::positive(&request.quantity).ok_or(StatusCode::BAD_REQUEST)?;
+    match (
+        request.destination_warehouse_id,
+        request.destination_expected_revision,
+    ) {
+        (None, None) => {
+            if source == destination {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let command = transfer::Command {
+                movement_id,
+                expected_revision,
+                action: transfer::Action::Transfer(transfer::Transfer {
+                    source,
+                    destination,
+                    item,
+                    quantity,
+                    business_reference: request.business_reference,
+                }),
+            };
+            bounded(transfer::post(&state.db, scope, warehouse, command))
+                .await
+                .map(acknowledge)
+        }
+        (Some(other), Some(other_revision)) if other != warehouse => {
+            let command = relocation::Relocation {
+                movement_id,
+                source: relocation::Site {
+                    warehouse,
+                    location: source,
+                    expected_revision,
+                },
+                destination: relocation::Site {
+                    warehouse: id(other)?,
+                    location: destination,
+                    expected_revision: revision(other_revision)?,
+                },
+                item,
+                quantity,
+                business_reference: request.business_reference,
+            };
+            bounded(relocation::post(&state.db, scope, command))
+                .await
+                .map(acknowledge)
+        }
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
 }
 
 #[derive(Deserialize)]

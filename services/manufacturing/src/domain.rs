@@ -58,6 +58,12 @@ pub(crate) struct Demand {
     pieces: String,
 }
 
+impl Demand {
+    pub(crate) fn key(&self) -> (String, String) {
+        (self.sku.clone(), self.revision.clone())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PlanError {
     InvalidQuantity,
@@ -102,6 +108,28 @@ impl Catalog {
                 .products
                 .iter()
                 .any(|p| p.sku == sku && p.revision == revision)
+    }
+
+    /// Pinned subassemblies of an existing definition; `None` when the pin is unknown.
+    pub(crate) fn pins_of(&self, sku: &str, revision: &str) -> Option<Vec<(String, String)>> {
+        let recipe = self
+            .recipes
+            .iter()
+            .find(|r| r.sku == sku && r.revision == revision);
+        match recipe {
+            Some(recipe) => Some(
+                recipe
+                    .components
+                    .iter()
+                    .filter_map(|c| Some((c.sku.clone(), c.revision.clone()?)))
+                    .collect(),
+            ),
+            None => self
+                .products
+                .iter()
+                .any(|p| p.sku == sku && p.revision == revision)
+                .then(Vec::new),
+        }
     }
 
     pub(crate) fn append(&mut self, recipe: Recipe) -> Result<&Recipe, PlanError> {

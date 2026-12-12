@@ -1,8 +1,10 @@
 //! Inventory-owned warehouse configuration. Each warehouse and its bounded
 //! location tree share one revision and one transactional write fence.
+mod directory;
 mod http;
 mod journal;
 pub(crate) mod order_admission;
+mod relocation;
 mod reservation;
 mod stock;
 mod store;

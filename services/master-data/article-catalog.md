@@ -195,3 +195,102 @@ index; exact SKU uses the existing unique scoped SKU index. There is no data
 migration or backfill added by these operations. Earlier binaries still
 read the same data. Consumers must omit `sort=name` and `after_name` when
 using an earlier deployment, and omit `exact_sku_first` from search bodies.
+
+## Product master data: lifecycle, policy, images, substitutes and combined catalog
+
+A steward can retire an obsolete motor, record its approved replacement, mark
+the replacement as a company-preferred standard part, attach photos and then
+find all of it again in one query. All of this data is keyed by tenant and
+organization, so *company* means the selected scope. Two companies keep
+independent lifecycle, preference, image and replacement data for their own
+Article records without seeing each other. A shared cross-company product
+identity (#41) is not modeled yet. Legacy Articles without management data read
+as `active`, `regular`, not preferred, with no images or replacements; there is
+no backfill.
+
+| Need | Operation | Grant |
+|---|---|---|
+| Read lifecycle, policy and image/replacement counters | `GET /v1/articles/{id}/management` | `master-data.article.read` |
+| Audit lifecycle and policy changes | `GET /v1/articles/{id}/management-history` | `master-data.article.read` |
+| Move between draft, active, phase_out, obsolete, blocked | `POST /v1/articles/{id}/change-lifecycle` | `master-data.article-lifecycle.write` |
+| Standard part (DIN/ISO…), company standard, preferred flag | `POST /v1/articles/{id}/set-policy` | `master-data.article-policy.write` |
+| Combined filters, text, typed attributes, sort, paging | `POST /v1/articles:catalog` | `master-data.article.read` (+ `master-data.classification.read` with `classification`) |
+| Replacements and the articles an Article replaces | `GET /v1/articles/{id}/substitutions` | `master-data.article-substitution.read` |
+| Approve, revise or withdraw one directional replacement | `PUT /v1/articles/{id}/substitutions/{replacementId}` | `master-data.article-substitution.write` |
+| List, upload, describe, reorder, make primary, remove images | `/v1/articles/{id}/images…` | `master-data.article-image.read` / `.write` |
+
+Lifecycle transitions: draft → active, blocked or obsolete; active → phase_out,
+obsolete or blocked; phase_out → active, obsolete or blocked; blocked → active,
+phase_out or obsolete; obsolete is terminal. A reason is required for phase_out,
+obsolete and blocked. Registration accepts only `draft` or `active` (default).
+Writes carry `expected_revision`; stale writers receive 409. Leaving `active`
+clears `preferred` and the history records it. Only active Articles can be
+preferred. History is append-only and no Article is deleted or rewritten in
+referenced documents; confirmed documents keep their own snapshots.
+
+`new_document_use` (`allowed`, `discouraged`, `denied`) is advice derived from
+the lifecycle for other owner services. **Integration requirement:** Sales,
+Procurement, Manufacturing and Inventory must read it before creating new
+documents and must not silently change existing BOMs or orders. They are not
+modified here, and no lifecycle event is published yet.
+
+Substitutions are explicit and directional (replaced → replacement), with
+status, optional preferred flag, reason, applicability text and validity
+dates. Self references, cycles, a second preferred replacement for the same
+Article and approving an obsolete or blocked target are rejected. The response
+flags `needs_replacement` and `usable_now` and recommends a replacement; it
+never applies one. Similar names or attributes imply nothing.
+
+Images are stored in a private S3-compatible bucket through the maintained AWS
+SDK for Rust (object key `articles/{tenant}/{org}/{article}/{image}`, thumbnail
+`…/{image}.thumb`); MongoDB holds only metadata. Uploads are fully decoded with
+the `image` crate (PNG, JPEG, WebP): truncated, corrupt or pixel-less files are
+422, a body that is not the declared type 415, empty or oversized 413. Limits:
+12 images per article, 5 MiB by default (`MASTER_DATA_IMAGE_MAX_BYTES`, 1 KiB–25
+MiB), 12000 px per side, 16 megapixels, 192 MiB decoder allocation, two
+concurrent decodes, 15 s deadline. A thumbnail of at most 256 px is generated
+(PNG with transparency, otherwise JPEG). Bytes are served only through the
+service (`nosniff`, `no-store`, authorization on every read).
+
+Failed or interrupted writes leave no image record. Every object write is
+registered first in the `article_image_cleanup` collection; the record
+transaction claims the rows, a failed write deletes the objects, and a
+background sweeper (`MASTER_DATA_IMAGE_SWEEP_SECONDS`, default 30) deletes
+unclaimed or removed objects, so a store outage delays but does not lose
+cleanup. Without storage, article management works unchanged, image lists report
+`storage.configured=false` and uploads or downloads return 503. Configure with
+`MASTER_DATA_IMAGE_STORAGE_ENDPOINT` (`https://`, or plain `http://` only on a
+private network), `MASTER_DATA_IMAGE_STORAGE_BUCKET`,
+`MASTER_DATA_IMAGE_STORAGE_REGION` (default `us-east-1`),
+`MASTER_DATA_IMAGE_STORAGE_ACCESS_KEY_ID` and
+`MASTER_DATA_IMAGE_STORAGE_SECRET_ACCESS_KEY_FILE`. Path-style addressing is
+used. Interoperability is exercised against Garage v1.0.1
+(`tests/integration/article_pim.py`); other stores are untested. Image changes
+use `expected_images_revision`.
+
+For a list view, `articles:catalog` items carry `primary_image` (alt text,
+dimensions, `content_url` and `thumbnail.url`, resolved with one extra query per
+page), `management.image_count`, `lifecycle_reason` and `lifecycle_changed_at`,
+so a list row needs no per-article request. The detail page uses
+`/management`, `/management-history`, `/images` and `/substitutions`;
+`new_document_use` plus `lifecycle_reason` explain why an article is blocked or
+obsolete, and every relation carries the replacement's `id`, `sku` and `name`
+for navigation. Thumbnails of images uploaded before this change are absent
+(`thumbnail` omitted, thumbnail route 404); re-upload to generate them.
+
+```sh
+owner "$API/v1/articles:catalog" -H 'Content-Type: application/json' \
+  --data '{"query":"motor","filters":{"preferred":true,"lifecycle":["active"]},"sort":"name","limit":25}'
+owner "$API/v1/articles:catalog" -H 'Content-Type: application/json' \
+  --data '{"filters":{"lifecycle":["obsolete"],"has_replacement":true}}'
+owner "$API/v1/articles:catalog" -H 'Content-Type: application/json' \
+  --data '{"filters":{"standard_kind":["standard_part"],"standard_reference":"DIN 933","has_image":false}}'
+```
+
+Results are ordered by SKU or name, paged with the unchanged `next_after`
+value, and use compound scoped indexes created at startup. Run the end-to-end
+test (disposable Docker MongoDB, in-process S3 mock, 10,000 synthetic Articles):
+
+```sh
+cargo build -p master-data && python3 tests/integration/article_pim.py
+```

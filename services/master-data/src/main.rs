@@ -1,10 +1,16 @@
+mod article_catalog;
+mod article_images;
+mod article_management;
 mod article_pack_rules;
 mod article_search;
+mod article_substitution;
 mod article_unit_roles;
 mod catalog_seed;
 mod classification;
 mod domain;
 mod http;
+mod image_format;
+mod object_storage;
 mod partners;
 mod session;
 mod store;
@@ -50,7 +56,9 @@ async fn main() -> io::Result<()> {
         auth.clone(),
         env::var_os("MASTER_DATA_SESSION_DISPLAY_NAMES").as_deref(),
     )?;
-    let store = open_store(&uri).await?;
+    let store = open_store(&uri)
+        .await?
+        .with_image_storage(object_storage::ObjectStorage::from_env()?);
     let address = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let address: SocketAddr = address
         .parse()
@@ -58,9 +66,11 @@ async fn main() -> io::Result<()> {
     let listener = TcpListener::bind(address).await?;
     tracing::info!(address = %listener.local_addr()?, "Master Data listening");
     let client = store.database().client().clone();
+    let sweeper = tokio::spawn(article_images::sweep_forever(store.clone()));
     let result = axum::serve(listener, http::router(store, auth, session))
         .with_graceful_shutdown(shutdown())
         .await;
+    sweeper.abort();
     // A completed page may drop a live Mongo cursor after its lookahead.
     // Let the driver close cursors and sessions before Tokio stops its workers.
     let shutdown = timeout(Duration::from_secs(5), client.shutdown()).await;

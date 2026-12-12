@@ -41,7 +41,12 @@ impl Stream {
 
     fn kinds(self) -> &'static [&'static str] {
         match self {
-            Self::Location => &[store::PLACEMENT, store::TRANSFER, store::REVERSAL],
+            Self::Location => &[
+                store::PLACEMENT,
+                store::TRANSFER,
+                store::REVERSAL,
+                store::RECEIPT,
+            ],
             Self::Physical => &[
                 "preview-opening",
                 "purchase-receipt",
@@ -110,7 +115,7 @@ pub(super) fn decode_cursor(text: &str) -> Result<Document> {
     Ok(key)
 }
 
-fn encode_cursor(key: &Document) -> Result<String> {
+pub(super) fn encode_cursor(key: &Document) -> Result<String> {
     let bytes = bson::to_vec(key).map_err(Error::custom)?;
     if bytes.len() > MAX_CURSOR_BYTES {
         return Err(Error::custom(
@@ -295,6 +300,9 @@ enum Item {
 #[derive(Serialize)]
 struct Endpoint {
     location_id: Option<Uuid>,
+    // Only recorded when stock crosses a warehouse boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warehouse_id: Option<Uuid>,
 }
 
 #[derive(Default, Serialize)]
@@ -341,6 +349,7 @@ impl Movement {
         let destination_key = intent.get_document("destination").map_err(Error::custom)?;
         let source = Endpoint::from_key(source_key)?;
         let destination = Endpoint::from_key(destination_key)?;
+        let crossing = source.warehouse_id != destination.warehouse_id;
         let item_key = if source.location_id.is_some() {
             source_key.get_document("item").map_err(Error::custom)?
         } else {
@@ -350,6 +359,16 @@ impl Movement {
         if quantity <= 0 {
             return Err(Error::custom("Invalid recorded movement quantity"));
         }
+        let warehouse_delta = match (crossing, kind.as_str()) {
+            (false, _) => 0,
+            (true, store::RECEIPT) => quantity,
+            (true, _) => -quantity,
+        };
+        let (source, destination) = if crossing {
+            (source, destination)
+        } else {
+            (source.local(), destination.local())
+        };
         Ok(Self {
             kind,
             recorded_at: timestamp(at)?,
@@ -357,7 +376,7 @@ impl Movement {
             item: Item::read(item_key)?,
             unit: "EA",
             quantity: quantity.to_string(),
-            warehouse_delta: "0".into(),
+            warehouse_delta: warehouse_delta.to_string(),
             source: Some(source),
             destination: Some(destination),
             references: References {
@@ -385,8 +404,14 @@ impl Movement {
             unit: "EA",
             quantity: quantity.to_string(),
             warehouse_delta: quantity.to_string(),
-            source: (quantity < 0).then_some(Endpoint { location_id: None }),
-            destination: (quantity > 0).then_some(Endpoint { location_id: None }),
+            source: (quantity < 0).then_some(Endpoint {
+                location_id: None,
+                warehouse_id: None,
+            }),
+            destination: (quantity > 0).then_some(Endpoint {
+                location_id: None,
+                warehouse_id: None,
+            }),
             references: References {
                 receipt_id: uuid(key, "receiptId")?,
                 plan_id: uuid(plan, "planId")?,
@@ -402,7 +427,15 @@ impl Endpoint {
     fn from_key(key: &Document) -> Result<Self> {
         Ok(Self {
             location_id: uuid(key, "locationId")?,
+            warehouse_id: uuid(key, "warehouseId")?,
         })
+    }
+
+    fn local(self) -> Self {
+        Self {
+            warehouse_id: None,
+            ..self
+        }
     }
 }
 

@@ -1,0 +1,50 @@
+{
+  "rows": [
+    {
+      "warehouse_id": "4d078148-bdd6-4f62-81dd-64ee7aa8967a",
+      "warehouse_code": "NORTH",
+      "warehouse_name": "North plant",
+      "location_id": "0303498a-5ecf-49fd-946a-9b733b1d1752",
+      "location_code": "A-01",
+      "location_name": "Aisle A, rack 1",
+      "location_path": ["HALL-A", "A-01"],
+      "sku": "BOLT-8",
+      "revision": "A",
+      "unit": "EA",
+      "physical": "70",
+      "reserved": "10",
+      "available": "60"
+    },
+    {
+      "warehouse_id": "9f1b5c64-0a77-4d0e-8d6c-6f3f3bb60a21",
+      "warehouse_code": "SOUTH",
+      "warehouse_name": "South depot",
+      "location_id": "5e0c7b9e-3d68-4c2d-a0cf-1c2a8a5f6f0d",
+      "location_code": "DOCK",
+      "location_name": "Goods dock",
+      "location_path": ["DOCK"],
+      "sku": "BOLT-8",
+      "revision": "A",
+      "unit": "EA",
+      "physical": "30",
+      "reserved": "0",
+      "available": "30"
+    },
+    {
+      "warehouse_id": "4d078148-bdd6-4f62-81dd-64ee7aa8967a",
+      "warehouse_code": "NORTH",
+      "warehouse_name": "North plant",
+      "location_id": null,
+      "location_code": null,
+      "location_name": null,
+      "location_path": null,
+      "sku": "NUT-8",
+      "revision": null,
+      "unit": "EA",
+      "physical": null,
+      "reserved": null,
+      "available": "5"
+    }
+  ],
+  "next_after": null
+}
