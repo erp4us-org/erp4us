@@ -130,8 +130,9 @@ def fixture_s3(bucket="article-images"):
         config = Path(directory) / "garage.toml"
         config.write_text(CONFIG.format(rpc=secrets.token_hex(32), region=REGION))
         config.chmod(0o644)
+        run("docker", "pull", "--quiet", IMAGE)
         container = run("docker", "run", "-d", "-p", f"127.0.0.1:{port}:3900",
-                        "-v", f"{config}:/etc/garage.toml:ro", IMAGE)
+                        "-v", f"{config}:/etc/garage.toml:ro", IMAGE).splitlines()[-1]
         try:
             store = Store(container, port, bucket, access_key, secret_key)
             garage = ["docker", "exec", container, "/garage"]
