@@ -56,9 +56,9 @@ To opt one verified tenant/organization into model assistance, add `model`:
 
 Role names are provider-neutral. `fast`, `assistant` and `reasoning` require
 `text`; `embedding` requires `embedding`. Profiles with `structured_proposal`
-do not satisfy text routes. The pilot invokes only `fast`. `assistant` and
-`reasoning` are optional metadata; they never connect, load a secret or
-provide fallback. An embedding profile may declare its own provider model
+do not satisfy text routes. The intent classifier invokes only `fast`. `assistant` and
+`reasoning` serve only `assistant_v1` (below) and never provide fallback for
+`fast`; without an `assistant` section they never connect or load a secret. An embedding profile may declare its own provider model
 ID and input limits for validation. No embedding profile is callable.
 
 An unrouted `fast` leaves deterministic routing available. A missing profile,
@@ -70,8 +70,9 @@ recreate Registry after changing them.
 ### Trusted HTTPS opt-in (#314)
 
 To use an operator-managed OpenAI-compatible HTTPS gateway such as LiteLLM,
-replace the `model` object with the following shape. Values below are examples;
-the reserved address/name are unusable without a corresponding fixture.
+in a private rehearsal, replace the `model` object with the following shape
+and [provision its ledger](#budget-and-fail-closed-behavior). The prices are
+synthetic and the reserved address/name are unusable without a fixture.
 No gateway, model alias, CA or credential is supplied by the distribution.
 
 ```json
@@ -100,11 +101,16 @@ No gateway, model alias, CA or credential is supplied by the distribution.
         "model": "operator-intent-alias",
         "max_input_tokens": 1024,
         "secret_file": "/run/erp4us/model-token"
-      }
+      },
+      "cost": {"metered": {"input_micro_eur_per_million": 1000, "output_micro_eur_per_million": 2000}}
     },
     "assistant-text": {"capability": "text"},
     "reasoning-text": {"capability": "text"},
     "retrieval-vectors": {"capability": "embedding"}
+  },
+  "budget": {
+    "monthly_limit_micro_eur": 5000000,
+    "ledger_file": "/var/lib/erp4us/model-ledger.json"
   }
 }
 ```
@@ -167,9 +173,11 @@ separate under [#248](https://github.com/erp4us-org/erp4us/issues/248).
   to 4096 bytes including an optional terminal newline); restrict it to the
   Registry identity. Use a gateway credential scoped to this alias and
   operation; do not put the value in JSON, Compose environment, UI or logs.
-  No user bearer, verified IDs, warehouse selector, owner data or evidence is
-  sent to the model. The JSON-quoted question itself leaves Registry; use
-  synthetic inputs for this demonstrator.
+  The fast route sends the JSON-quoted question and the classification
+  template. It does not forward the user bearer, verified scope, warehouse
+  selector or owner data. If separately opted in, `assistant_v1` can also
+  send bounded authorized owner data as tool results. Use synthetic inputs
+  for this rehearsal.
 - With `loopback_no_upstream` the endpoint must still be a literal nonzero
   loopback socket. With `trusted_https` it must be the object above. For remote
   routing, allowlist only the reviewed IP and TCP port in Registry's network
@@ -195,7 +203,9 @@ thus the window bounds are `calls_per_minute ×` each ceiling regardless of
 reported usage, failure or cancellation. Windows start at first admission and
 reset on expiry/restart; do not multiply replicas and call this a shared
 deployment quota. At most four gateway requests run concurrently. No retries,
-failover, probes that generate, or monetary cost estimate.
+failover, or probes that generate. Every paid call is metered in the shared ledger
+(see Budget and fail-closed behavior); without a `budget` section only the
+legacy loopback `fast` route runs, as a free route.
 The Registry adapter prompt and generated text caps are 4096 and 512 UTF-8
 bytes. The encoded HTTP request and HTTP response body caps are 64 and
 256 KiB; the HTTP read buffer is capped at 16 KiB.
@@ -446,6 +456,17 @@ still applies to both. `last_observation` remains the indication of runtime
 chat failures, independent of local usability; the status endpoint never
 probes a provider. The original top-level fields retain their existing meanings.
 
+Compatibility: without an `assistant` section the response is exactly the
+legacy shape above (it is asserted byte for byte by
+`tests/integration/workspace_intent.py` and a Registry unit test), so existing
+Workspace clients and AI-disabled deployments are unaffected. Only an operator
+who adds an `assistant` section opts in to the additional `assistant` object and
+`capabilities.assistant` entry. `configuration_error` may additionally be
+`invalid_limits`, `invalid_budget`, `missing_ledger`, `ledger_locked`,
+`ledger_unsettled`, `public_demo_paid_disabled`, `unknown_cost` or `invalid_price` when the
+shared budget rules reject a route; the fast route then reports `misconfigured`
+and sends no request.
+
 Disable model assistance by removing `model` and recreating Registry; remove
 `ERP4US_WORKSPACE_INTENT_CONFIG` to remove both pilot routes. No data migration.
 The UI continues to send only the goal, verified-session selectors and explicit
@@ -460,6 +481,267 @@ evidence. Mount config/CA/token only in the optional Registry role and keep the
 AI-off configuration available for rollback. The fixture evidence does not
 qualify a deployed gateway, provider model, or VPS network policy.
 [#158](https://github.com/erp4us-org/erp4us/issues/158) owns broader demo budgets.
+
+## Model-assisted read-only assistant (`assistant_v1`, #516)
+
+Operational issue [#516](https://github.com/erp4us-org/erp4us/issues/516) adds
+an optional bounded assistant to the same `POST /v1/workspace/goals` route. It
+serves [#235](https://github.com/erp4us-org/erp4us/issues/235) (provider-neutral
+connectivity), [#158](https://github.com/erp4us-org/erp4us/issues/158) (budgets),
+[#85](https://github.com/erp4us-org/erp4us/issues/85) and
+[#192](https://github.com/erp4us-org/erp4us/issues/192). It adds no service,
+database or competing gateway. A model never authorizes anything, never reads
+MongoDB and never calls an owner itself: it only proposes one typed tool call
+at a time, and the gateway validates it and runs it with the caller's own
+bearer and verified tenant/organization.
+
+### What a user can do
+
+Send `{"text":"Which parts have motor in their description?","mode":"assistant_v1","allow_model":true}`.
+The model picks an approved read-only tool, the owner returns authorized data,
+and the model explains it. The response always carries the owner evidence, so
+the answer can be checked.
+
+Tools (offered only when the caller holds the grants of the matching catalog
+entry; the model cannot name any other tool):
+
+| Tool | Owner read | Notes |
+| --- | --- | --- |
+| `article_search {query}` | Master Data `POST /v1/articles:search` | ranked SKU/name matches |
+| `article_by_sku {sku}` | Master Data exact SKU lookup | |
+| `article_get {article_id}` | Master Data `GET /v1/articles/{id}` | id must come from an earlier result |
+| `partner_search {role, query}` | Master Data `POST /v1/partners:search` | `customer` or `supplier` |
+| `partner_get {partner_id}` | Master Data `GET /v1/partners/{id}` | id must come from an earlier result |
+| `stock_below {threshold}` | Inventory stock threshold | only with a user-selected `warehouse_id` |
+| `material_shortages {}` | Inventory material-plan shortages | only with a user-selected `shortage_context` |
+
+Additional goal fields (rejected with 400 outside `assistant_v1`): `session_id`
+(a canonical UUID for per-session token limits), `effort` (`standard` or
+`deep`; `deep` needs the optional `reasoning` route), and `shortage_context`
+(`order_id`, `line_id`, `plan_id`, all canonical UUIDs the user selected). The
+question is at most 600 bytes. `quote_selection` and `planned_purchase_line`
+are not accepted in this mode. Shortages are historical net-plan evidence, not
+a build-readiness decision.
+
+### Deterministic first
+
+The existing parser runs first. Exact filters, a bare SKU such as
+`NM2-AUT-00002`, customer/supplier phrases and the documented threshold forms
+never reach a model. Requested writes or overrides (`reorder`, `delete`,
+`ignore ...`) are refused without a model. Only open questions the parser
+cannot map go to the assistant. With no `model`, no `assistant` section,
+`allow_model: false`, an unapproved scope, a failing provider, an invalid reply
+or an exhausted budget, the response is a `clarification`
+(`model_disabled`, `model_unavailable`, `model_timed_out`, `model_invalid`,
+`model_budget`, or `assistant_limit`) and every deterministic function keeps
+working. Three outcomes are never conflated:
+
+- no matching business records: a step with `outcome: "no_match"` or `no_evidence`;
+- insufficient authorization: HTTP 403 (from the gateway grants or the owner);
+- provider failure: a `model_*` clarification.
+
+### Result
+
+`kind: "assistant_answer"` with `source: "model"`, `answer` (text or `null`),
+`grounding`, `steps` and `usage`. Each step has `step`, `tool`, validated
+`arguments`, owner `evidence` path, `outcome` (`found`, `no_match`,
+`no_evidence`, `rejected`), compacted `data` and `data_truncated`. `usage`
+reports `model_calls`, `tool_calls`, known `input_tokens`/`output_tokens`,
+`unreported_calls` and `charged_micro_eur`.
+
+`grounding` is `verified` when every digit-bearing token in the
+answer can be matched against the cited owner results. The question and
+model-chosen arguments do not count as evidence. Otherwise it is
+`withheld`, `answer` is `null` and only the owner evidence is returned. This is a
+heuristic guard against invented figures, not a proof of faithfulness; the
+evidence steps remain authoritative. Authoritative business calculations stay
+in the owning services.
+
+### Loop bounds and validation
+
+At most `max_model_calls` (default 4, ceiling 8) and `max_tool_calls` (default
+3, ceiling 6) per request within `deadline_ms` (default 20000). The model must
+return one JSON object per turn (`call_tool`, `final` with `evidence` step
+numbers, or `unsupported`); a `final` needs at least one tool result. Tool
+arguments have exact keys, bounded text (1–120 characters, no control
+characters), SKUs validated as in the deterministic path and IDs that
+appeared in earlier owner results. Anything else is `model_invalid`; there is
+no self-correction retry. The question and every tool result are passed to the
+model as a JSON data document that the system prompt declares untrusted.
+Tenant, organization, actor and bearer never enter a prompt. Owner data is
+shrunk (lists, depth, string and total size) and stripped of `tenant_id`,
+`organization_id`, `created_by`, `updated_by` and `actor_id` before it is sent or returned.
+
+### Configuration
+
+Add an `assistant` section and an `assistant` (and optionally `reasoning`)
+route to `model`. Profiles are OpenAI-compatible: LiteLLM, IONOS models through
+LiteLLM, local servers or any other compatible endpoint, with their own model
+identifier, endpoint, server-side secret file, input limit and price.
+
+```json
+"model": {
+  "scope": {"tenant": "...", "organization": "..."},
+  "egress": "loopback_no_upstream",
+  "calls_per_minute": 12,
+  "routes": {"assistant": "local-assistant", "reasoning": "local-reasoning"},
+  "profiles": {
+    "local-assistant": {
+      "capability": "text",
+      "openai": {"endpoint": "127.0.0.1:18888", "model": "assistant-small", "max_input_tokens": 8192},
+      "json_mode": true,
+      "cost": "free"
+    },
+    "local-reasoning": {
+      "capability": "text",
+      "openai": {"endpoint": "127.0.0.1:18889", "model": "reasoning-large", "max_input_tokens": 16384},
+      "json_mode": true,
+      "cost": "free"
+    }
+  },
+  "assistant": {
+    "limits": {
+      "max_model_calls": 4, "max_tool_calls": 3, "deadline_ms": 20000,
+      "max_request_tokens": 65536, "session_token_limit": 262144,
+      "max_concurrent": 4, "model_calls_per_minute": 30,
+      "max_input_bytes": 24576, "max_output_tokens": 512
+    }
+  },
+  "budget": {
+    "monthly_limit_micro_eur": 20000000,
+    "public_demo": true
+  }
+}
+```
+
+`budget` is a top-level `model` key shared by every route; it moved out of
+`assistant` so that no route can bypass it. `assistant.budget` is no longer read
+(`deny_unknown_fields`): an old file disables the assistant instead of running
+without a cap.
+
+Every limit has a hard ceiling; an out-of-range value disables the assistant
+and reports `invalid_limits` rather than lifting a bound. `cost` is required
+for each routed profile (`unknown_cost` otherwise): `"free"` is an operator
+assertion for local models, `metered` prices are micro-EUR per million tokens
+and must both be positive (`invalid_price` for a zero price; only an embedding
+profile may have a zero output price). The one exception is the legacy `fast`
+route: on loopback with no `budget` section and no `cost` it keeps working as
+free, exactly as before. Any upstream (`trusted_https`) route needs a priced
+`cost` and a `budget` (`invalid_budget`/`unknown_cost`) even for `fast`.
+Embedding transport (`ModelRequest::Embed`, dimension and usage validation) is
+implemented and tested in the adapter, but the gateway exposes no semantic
+search yet because no owner publishes an authorized embedding or retrieval
+interface (see the contract needs below). The `embedding` route therefore
+still reports `adapter_unavailable`.
+
+### Budget and fail-closed behavior
+
+Every metered model profile (`fast` intent routing, `assistant`, `reasoning`
+and any future embedding call) is wrapped by one provider-level meter that uses
+the single shared ledger. The route is irrelevant: Generate, Chat, Propose and
+Embed requests are admitted by the same code. The gateway does not retry
+provider calls. A `fast` route is therefore also stopped when the assistant exhausts
+the cap, and an invalid `assistant` section never opens an unbudgeted `fast`
+route. A route that cannot be metered (no provisioned ledger, unknown or zero price) is
+disabled at start and reports its configuration error in health.
+
+Before every metered call the gateway atomically records a pending settlement
+and reserves the worst case (maximum input and output tokens at the route's
+price) in the monthly ledger.
+The ledger is a small file on persistent storage; every reservation is
+persisted (temporary file, `fsync`, atomic rename, `fsync` of the directory)
+before the provider is contacted. If any of those steps fails, the reservation
+is denied (`model_budget`) and that process admits no further paid calls.
+
+The ledger is provisioned explicitly, once, never by a normal start:
+
+```bash
+ERP4US_WORKSPACE_INTENT_CONFIG=/etc/erp4us/workspace-intent.json registry provision-model-ledger
+```
+
+The command creates the file with zero spend at `model.budget.ledger_file`
+(absolute path, existing directory) and refuses to overwrite an existing file.
+A normal start never creates it: a missing file (deleted ledger, empty or
+unmounted volume) disables every metered route with `missing_ledger`, so the
+cap cannot be reset by losing the file. An unreadable, malformed, oversized,
+unwritable or relative-path ledger disables them with `invalid_budget`.
+Deterministic search and business functions keep working in every case.
+Exactly one Registry may own a ledger: it holds an exclusive lock on
+`<ledger_file>.lock` for its lifetime, and a second Registry on the same ledger
+gets `ledger_locked` (advisory file locking; network filesystems and
+multi-host sharing are unsupported). A completed call with known, in-bound
+usage refunds the unused reservation. A failed, cancelled, timed-out or
+unreported call keeps the full reservation. The settlement write records the
+charge and clears its pending entry together. If the provider reports usage
+beyond its declared bounds, Registry rejects the response, keeps the greater
+of the reservation and reported charge, and leaves the ledger unsettled.
+
+An unconfirmed write stops paid admission in the running process. If the
+previous file survives an interrupted settlement, its pending count stops paid
+routes on restart (`ledger_unsettled`), even in a later month. If the completed
+write survives, the recorded charge is already settled. To recover an unsettled
+ledger, keep metered routes disabled and preserve the file; have the operator
+reconcile against provider billing and confirm that the endpoint enforces the
+configured bounds before resuming. Never delete or reprovision the ledger to
+clear this state. Before bringing forward spend from the earlier pilot, verify
+its totals against provider records: ledgers from that pilot have no pending
+field. The UTC accounting month only advances after outstanding calls are
+settled; a clock rollback never resets spend. Admission serializes concurrent
+reservations against `monthly_limit_micro_eur`.
+
+A metered profile needs an absolute `ledger_file`; a metered prompt is bounded by bytes
+(`max_input_tokens` minus a template allowance) because input tokens cannot be
+verified before the call. Use `public_demo: true` for the public demo. The EUR 20
+calendar-month ceiling (`20000000`) is validated, but the local ledger cannot
+guarantee the provider's final bill. That mode therefore rejects every metered
+or upstream route (`public_demo_paid_disabled`) and permits only explicitly
+free, no-upstream loopback profiles. Per-request tokens (default 16384), per-session tokens (default 65536,
+keyed by actor and `session_id`; requests without one share a nil session; at
+most 4096 sessions, idle for one hour resets), model calls per minute (default
+30) and concurrent requests (default 2) apply in addition. There is no soft
+warning threshold: every limit denies. The ledger
+belongs to one Registry replica on persistent storage.
+
+The cap is a hard local admission limit, not proof of the provider's bill. It
+relies on single-replica operation, the UTC calendar month and trusted provider
+cost and token bounds: the profile's prices and `max_input_tokens` must match
+what is billed. A metered proxy profile requires bounds for everything billed
+on the request, including hidden tokens. Disable upstream retries and model
+fallback for these profiles unless the declared bounds cover their aggregate
+cost. No live billed call
+is made or qualified here.
+Secrets are loaded from files, marked sensitive and never appear in logs,
+errors, health or responses. Provider error bodies are discarded.
+
+### Run locally
+
+```bash
+cargo test -p registry --locked workspace   # shared budget, health compatibility, assistant end to end
+cargo test -p erp4us-model-adapter --locked
+```
+
+`tests/integration/workspace_intent.py` (CI) additionally runs the Registry
+against real owners and synthetic HTTP/TLS models. It exercises an assistant
+question through the scoped Master Data search, the legacy AI-off health
+response, and denied upstream admission (missing budget, public demo,
+unsettled ledger).
+
+For a manual run, start Registry with `ERP4US_WORKSPACE_INTENT_CONFIG` pointing
+at a file like the example above, with `master_data`/`inventory` pointing at the
+local Master Data and Inventory services and the profile endpoint pointing at a
+local OpenAI-compatible server (for example LiteLLM in front of a local model,
+bound to loopback with no upstream). No paid call is made by the tests.
+
+### Contract needs (not implemented here)
+
+- Semantic retrieval needs an owner-published, authorized interface that
+  returns candidate Article IDs for an embedding vector (or an embedding index
+  with a versioned model and dimension), still filtered by verified tenant and
+  organization and re-read through the owner. The Article catalog work in
+  [#513](https://github.com/erp4us-org/erp4us/issues/513) is not touched here.
+- Customer and supplier detail beyond Master Data partner reads, and a stock
+  read for a single Article, would extend the tool table when owners publish
+  them.
 
 ## Synthetic verification
 

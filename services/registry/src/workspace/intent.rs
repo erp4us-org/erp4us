@@ -2,6 +2,7 @@ use super::quote::{self, Commercial, Quantity};
 use serde::{Deserialize, Serialize};
 
 pub(super) const MAX_QUESTION_BYTES: usize = 320;
+pub(super) const MAX_ASSISTANT_QUESTION_BYTES: usize = 600;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Intent {
@@ -20,13 +21,14 @@ pub(super) enum PartnerRole {
     Supplier,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Catalog {
     Article,
     Partner,
     Stock,
     Quote,
     SavedQuotes,
+    Shortage,
 }
 
 impl Catalog {
@@ -36,6 +38,7 @@ impl Catalog {
             Self::Partner => &["master-data.partner.read"],
             Self::Stock => &["inventory.stock-threshold.read"],
             Self::Quote => quote::PERMISSIONS,
+            Self::Shortage => &["inventory.material-plan.read", "manufacturing.plan.read"],
             Self::SavedQuotes => &[
                 "procurement.proposal.read",
                 "procurement.supplier-quote-draft.read",
@@ -53,7 +56,7 @@ impl Catalog {
                 r#"Available stock strictly below whole pieces: {"intent":"stock_below","threshold":10}."#,
             ),
             Self::Quote => Some(quote::MODEL_INSTRUCTION),
-            Self::Partner | Self::SavedQuotes => None,
+            Self::Partner | Self::SavedQuotes | Self::Shortage => None,
         }
     }
 }
@@ -87,6 +90,7 @@ pub(super) enum Clarification {
     QuoteTerms,
     QuoteUnavailable,
     PlannedPurchaseLine,
+    AssistantLimit,
 }
 
 pub(super) enum Parse {
@@ -123,7 +127,7 @@ fn after_prefix<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     })
 }
 
-fn sku(value: &str) -> Option<String> {
+pub(super) fn sku(value: &str) -> Option<String> {
     (!value.is_empty()
         && value.len() <= 32
         && value.bytes().any(|byte| byte.is_ascii_alphanumeric())
@@ -265,6 +269,30 @@ fn literal_stock_threshold(question: &str) -> Option<u32> {
             .count()
             == 1)
         .then_some(actual)
+}
+
+/// A write, purchase or decision request never reaches a model; the owner services
+/// do not offer such a tool and the gateway says so deterministically.
+pub(super) fn requested_action(text: &str) -> Option<Clarification> {
+    let lower = text.trim_end_matches('?').trim_end().to_lowercase();
+    if reorder(&lower) {
+        Some(Clarification::Reorder)
+    } else if unsupported_action(&lower) {
+        Some(Clarification::Unsupported)
+    } else {
+        None
+    }
+}
+
+/// A question that is nothing but an Article SKU is an exact lookup, not a model task.
+pub(super) fn bare_sku(text: &str) -> Option<Intent> {
+    let token = text.trim();
+    let segments = token.split('-').count();
+    (segments >= 2
+        && token.bytes().any(|byte| byte.is_ascii_digit())
+        && token.bytes().any(|byte| byte.is_ascii_alphabetic()))
+    .then(|| sku(token).map(Intent::Sku))
+    .flatten()
 }
 
 pub(super) fn parse(text: &str) -> Parse {

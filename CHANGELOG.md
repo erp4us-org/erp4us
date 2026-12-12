@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added an optional read-only model assistant (`assistant_v1`) to the Registry workspace gateway. It uses authorized Master Data and Inventory reads and returns owner evidence. Metered routes share one explicitly provisioned, single-writer monthly ledger that refuses further paid calls after an unsettled charge, including after restart. Public-demo mode permits only free loopback without upstream. Deterministic search and the legacy AI-off health response are unchanged. The OpenAI-compatible adapter gained chat, JSON mode and embedding transport.
 - Added Article product master data to Master Data: scoped lifecycle with history, standard-part and company-preferred policy, directional approved substitutes, private S3-backed images (decoded and validated, thumbnails, primary/ordering/alt text, orphan recovery), and a combined catalog query with indexed filters. Additive v1 API; existing clients are unchanged and no other service is modified.
 - Added a loopback Keycloak login, verified organization selection, and a persisted NovaMotion manufacturing catalog with a browser-based BOM and gross requirements view.
 - Added idempotently seeded NovaMotion customers and suppliers plus a scoped, paginated partner directory with optional profiles.

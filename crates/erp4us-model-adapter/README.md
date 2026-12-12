@@ -70,8 +70,9 @@ stays unknown.
   cannot be verified or does not fit the call budget, do not use the profile.
   The operator must also verify that the endpoint actually honors
   `max_completion_tokens`, including hidden completion tokens. JSON compatibility
-  is insufficient. Reported usage above either bound is rejected, but
-  after-the-fact usage cannot enforce the upstream work limit.
+  is insufficient. Reported usage above either bound is rejected. The internal
+  `UsageOutsideBounds` error carries only token counts so the caller can account
+  for the overage; after-the-fact usage cannot enforce the upstream work limit.
 - The adapter enforces the v1 prompt and decoded text byte ceilings, separate
   HTTP body caps of 64 KiB for the encoded request and 256 KiB for the response,
   and a bounded HTTP header read buffer. The v1 absolute deadline and
@@ -89,6 +90,34 @@ supplies trusted configuration and secret material; see the
 HTTPS uses the already locked `tokio-rustls` with the workspace's ring backend;
 the change adds no transitive packages or versions. There is no public adapter
 contract or migration.
+
+## Chat, JSON mode and embeddings (#516)
+
+The same `OpenAiProvider` serves the Registry assistant:
+
+- `ModelRequest::Chat { system, user }` sends one system and one user message to
+  `POST /v1/chat/completions`. The prompt byte ceiling and the verified input
+  token bound apply to both.
+- `with_json_mode` on a profile adds `response_format: {"type":"json_object"}`
+  for compatible endpoints (LiteLLM, vLLM, hosted OpenAI-compatible APIs).
+  Callers must still validate the returned JSON.
+- A message with `tool_calls: null` or an empty `tool_calls`/`function_call`
+  list (sent by LiteLLM and vLLM when no tool was called) is accepted as plain
+  text; any non-empty tool call, `function_call` or refusal is still rejected.
+  The adapter has no retry or fallback: a proxy that retries or falls back must be
+  priced by the caller at its most expensive model, and the caller (the Registry
+  `Metered` wrapper) owns the money budget.
+- `OpenAiProvider::into_embedding(dimensions)` makes an embedding provider, and
+  `ModelRequest::Embed` sends `POST /v1/embeddings` for one input with the
+  configured model. The adapter validates that the response has one finite
+  vector of the profile's declared dimension and consistent usage, and never
+  exposes provider bodies. It stores and searches nothing: an owner-side index
+  and tenant/authorization filtering are required before semantic retrieval is
+  exposed.
+- The explicit fake provider also answers `Chat` deterministically.
+
+Tests use the fake and loopback HTTP fixtures only: `cargo test -p
+erp4us-model-adapter --locked`.
 
 ## Follow-up slices
 

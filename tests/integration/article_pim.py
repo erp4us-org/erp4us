@@ -88,7 +88,8 @@ WEBP = base64.b64decode(
 
 
 @contextmanager
-def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None):
+def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None,
+                startup_timeout=30):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -115,14 +116,25 @@ def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None)
         [str(BINARY)], env=env, stdout=sink, stderr=sink,
     ) as proc:
         try:
-            deadline = monotonic() + 30
+            started = monotonic()
             while True:
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.25):
                         break
                 except OSError:
-                    assert proc.poll() is None and monotonic() < deadline, output.read_text()
+                    status = proc.poll()
+                    if status is not None:
+                        raise RuntimeError(
+                            f"Master Data exited before listening ({log}, status {status}):\n"
+                            f"{output.read_text()}"
+                        ) from None
+                    if monotonic() - started >= startup_timeout:
+                        raise TimeoutError(
+                            f"Master Data did not listen within {startup_timeout}s ({log}):\n"
+                            f"{output.read_text()}"
+                        ) from None
                     sleep(0.1)
+            print(f"Master Data listening after {monotonic() - started:.1f}s ({log})", flush=True)
             yield port
         finally:
             proc.kill()
@@ -753,7 +765,8 @@ def main():
         identity.initialize()
         seed_bulk(mongo, internal)
 
-        with master_data(uri, directory, s3) as port:
+        # Startup builds indexes and backfills search keys for all legacy rows before binding.
+        with master_data(uri, directory, s3, startup_timeout=60) as port:
             call = Client(port)
             started = perf_counter()
             assert call.ok(200, "GET", "/v1/articles/" + "00000000-0538-4000-8000-000000000001")["sku"] == "BULK-00001"
