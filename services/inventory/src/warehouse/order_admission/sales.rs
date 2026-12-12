@@ -7,30 +7,29 @@ use axum::{
 use erp4us_identity::Scope;
 use erp4us_owner_http::{Response as OwnerResponse, Scope as OwnerScope};
 use erp4us_sales::{ORDERS_PATH, Order, OrderState};
+use erp4us_service_runtime::config::{self, ConfigError};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::rt::TokioIo;
-use std::{env, io, time::Duration};
+use std::{io, time::Duration};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 pub(crate) fn sales_peer() -> io::Result<Option<Authority>> {
-    let value = match env::var("INVENTORY_SALES_ADMISSION_PEER") {
-        Ok(value) => value,
-        Err(env::VarError::NotPresent) => return Ok(None),
-        Err(error) => return Err(io::Error::other(error)),
-    };
-    value
-        .parse::<Authority>()
-        .ok()
-        .filter(|peer| {
-            !peer.host().is_empty()
+    match config::parse::<Authority>("INVENTORY_SALES_ADMISSION_PEER") {
+        Ok(peer)
+            if !peer.host().is_empty()
                 && peer.port_u16().is_some_and(|port| port > 0)
-                && !value.contains('@')
-        })
-        .map(Some)
-        .ok_or_else(|| io::Error::other("Inventory Sales admission requires a trusted host:port"))
+                && !peer.as_str().contains('@') =>
+        {
+            Ok(Some(peer))
+        }
+        Err(ConfigError::Missing(_)) => Ok(None),
+        _ => Err(io::Error::other(
+            "Inventory Sales admission requires a trusted host:port",
+        )),
+    }
 }
 
 fn eligible(
@@ -59,7 +58,9 @@ fn eligible(
         sku: snapshot.line.sku,
         revision: Some(snapshot.line.product_revision),
     };
-    let requested = netting::positive(snapshot.line.pieces.as_str()).ok_or(UNAVAILABLE)?;
+    let requested = netting::positive(snapshot.line.pieces.as_str())
+        .filter(|quantity| *quantity <= 1000)
+        .ok_or(UNAVAILABLE)?;
     if !item.valid() {
         return Err(UNAVAILABLE);
     }

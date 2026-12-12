@@ -171,8 +171,8 @@ pub(super) async fn serve(
         &preview::required("ERP4US_IDENTITY_POLICY")?,
         &preview::required("ERP4US_ISSUER_JWKS")?,
     )?;
-    let client = preview::open_client().await?;
-    let db = client.database("inventory");
+    let db = preview::open().await?;
+    let client = db.client().clone();
     #[cfg(feature = "preview-execution-proof")]
     let readiness = execution
         .or(automation.filter(|_| automation_production))

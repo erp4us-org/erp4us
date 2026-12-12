@@ -5,7 +5,7 @@ use erp4us_messaging::Envelope;
 use erp4us_service_runtime::{config, mongo};
 use futures_util::FutureExt;
 use mongodb::{
-    Client, Collection, Database,
+    Collection, Database,
     bson::{DateTime, Document, doc},
     error::Error,
 };
@@ -32,14 +32,11 @@ pub(super) fn uuid_env(name: &'static str) -> io::Result<Uuid> {
     Ok(id)
 }
 
-pub(super) async fn open_client() -> io::Result<Client> {
+pub(super) async fn open() -> io::Result<Database> {
     mongo::open_client(&required("INVENTORY_MONGO_URI")?, Duration::from_secs(5))
         .await
+        .map(|client| client.database("inventory"))
         .map_err(io::Error::other)
-}
-
-pub(super) async fn open() -> io::Result<Database> {
-    Ok(open_client().await?.database("inventory"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
