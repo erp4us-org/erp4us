@@ -39,7 +39,7 @@ const WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Role {
+pub(super) enum Role {
     Fast,
     Assistant,
     Reasoning,
@@ -131,6 +131,9 @@ struct Profile {
     json_mode: bool,
     /// Required for the assistant routes; an unknown price is never assumed free.
     cost: Option<Cost>,
+    /// Explicit opt-in for a synthetic, credential-free, no-upstream loopback mock.
+    #[serde(default)]
+    loopback_mock: bool,
 }
 
 #[derive(Deserialize)]
@@ -487,7 +490,7 @@ impl CapabilityStatus {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum CapabilityReason {
     Disabled,

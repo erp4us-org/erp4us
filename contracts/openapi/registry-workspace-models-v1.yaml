@@ -3,8 +3,8 @@ info:
   title: Registry Workspace Model Administration
   version: 1.0.0
   description: |
-    Private, read-only operator status for the existing Registry model routes
-    and their shared admission ledger. Requires the explicit scoped grant
+    Private operator status for the existing Registry model routes and their
+    shared admission ledger, with a synthetic connection test. Requires the explicit scoped grant
     `registry.workspace-model.admin` in the verified identity policy. When a
     model section is loaded, the selected tenant and organization must also
     match that section. Health, observer administration and business grants
@@ -33,6 +33,47 @@ paths:
           description: Principal lacks the explicit grant in this scope or does not match the effective model scope.
         '503':
           description: Status read is temporarily unavailable.
+  /v1/admin/workspace-models/{role}/connection-test:
+    post:
+      operationId: testWorkspaceModelConnection
+      description: |
+        Makes one bounded request to an effective, explicitly marked, free,
+        credential-free loopback mock. It sends fixed synthetic content without
+        caller identity, scope or business data. This never updates configuration
+        or the ledger and never tries an upstream or fallback provider. Send an
+        empty body. The limit is one in-flight test and one start per five seconds
+        per Registry process.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - in: path
+          name: role
+          required: true
+          schema:
+            $ref: '#/components/schemas/Role'
+      responses:
+        '200':
+          description: Redacted observation from the attempt. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [observation]
+                properties:
+                  observation:
+                    enum: [responded, unavailable, timed_out, rejected]
+        '400':
+          description: Missing or invalid scope header, unrecognized role, or nonempty body.
+        '401':
+          description: Missing or invalid access token.
+        '403':
+          description: Principal lacks the explicit grant in this scope or does not match the effective model scope.
+        '408':
+          description: Request body did not complete before the input deadline; no test ran.
+        '409':
+          description: The role has no usable, eligible loopback mock.
+        '429':
+          description: A test is in progress or the process-wide cooldown has not elapsed.
 components:
   securitySchemes:
     bearer:
@@ -88,12 +129,15 @@ components:
             $ref: '#/components/schemas/Profile'
         budget:
           $ref: '#/components/schemas/Budget'
+    Role:
+      enum: [fast, assistant, reasoning, embedding]
     Profile:
       type: object
-      required: [role, profile_id, configured, usable, reason, capability, provider, embedding_dimensions]
+      required: [role, profile_id, configured, usable, reason, capability, provider, embedding_dimensions,
+                 connection_test_available]
       properties:
         role:
-          enum: [fast, assistant, reasoning, embedding]
+          $ref: '#/components/schemas/Role'
         profile_id:
           type: [string, 'null']
           description: Operator-selected profile key, or null when the role has no route.
@@ -114,7 +158,7 @@ components:
         capability:
           type: [string, 'null']
           enum: [null, text, structured_proposal, embedding]
-          description: Declared profile capability, absent when there is no corresponding profile definition.
+          description: Declared profile capability, null when there is no corresponding profile definition.
         provider:
           oneOf:
             - $ref: '#/components/schemas/Provider'
@@ -124,6 +168,9 @@ components:
           minimum: 0
           maximum: 4294967295
           description: Declared dimension, including invalid values when startup validation rejects them.
+        connection_test_available:
+          type: boolean
+          description: The effective route is eligible for the synthetic loopback test, independent of cooldown or reachability.
     Provider:
       type: object
       required: [protocol, model, max_input_tokens, json_mode, secret_reference]
@@ -166,6 +213,7 @@ components:
         - required: [state, month, spent, reserved, available, warning]
           properties:
             state: { const: known }
+            reason: false
             month:
               type: string
               pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$'
@@ -185,6 +233,11 @@ components:
         - required: [state, reason]
           properties:
             state: { const: unknown }
+            month: false
+            spent: false
+            reserved: false
+            available: false
+            warning: false
             reason:
               enum: [invalid_budget, not_persistent, ledger_missing, ledger_locked, ledger_unavailable,
                      ledger_unsettled, ledger_uncertain, month_rollover_pending]
@@ -192,3 +245,9 @@ components:
         - required: [state]
           properties:
             state: { const: not_configured }
+            reason: false
+            month: false
+            spent: false
+            reserved: false
+            available: false
+            warning: false

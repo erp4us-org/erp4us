@@ -120,6 +120,56 @@ fn spend_survives_restart_and_resets_in_a_new_month() {
 }
 
 #[test]
+fn monthly_balance_distinguishes_outstanding_and_settled_charges_at_rollover() {
+    let now = Arc::new(AtomicU64::new(1_767_225_599)); // Last second of 2025-12.
+    let clock = {
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst)
+    };
+    let path = provisioned("balance", clock.clone());
+    let ledger = Ledger::open_with_clock(100, Some(&path), clock.clone()).unwrap();
+    charge_worst_case(&ledger, 39);
+    let first = ledger.reserve(40).unwrap();
+    let balance = ledger.monthly_balance().unwrap();
+    assert_eq!(
+        (balance.spent, balance.reserved, balance.available),
+        (39, 40, 21)
+    );
+    assert!(!balance.warning);
+    let second = ledger.reserve(1).unwrap();
+    assert!(ledger.monthly_balance().unwrap().warning);
+    ledger.settle(first, Settlement::Measured(11)).unwrap();
+    let balance = ledger.monthly_balance().unwrap();
+    assert_eq!(
+        (balance.spent, balance.reserved, balance.available),
+        (50, 1, 49)
+    );
+    now.store(1_767_225_600, Ordering::SeqCst);
+    assert_eq!(
+        ledger.monthly_balance().err(),
+        Some(BalanceUnknown::MonthRolloverPending)
+    );
+    assert_eq!(ledger.reserve(1).err(), Some(Denied::Budget));
+    ledger.settle(second, Settlement::Unreported).unwrap();
+    let balance = ledger.monthly_balance().unwrap();
+    assert_eq!(balance.month, "2026-01");
+    assert_eq!(
+        (balance.spent, balance.reserved, balance.available),
+        (0, 0, 100)
+    );
+    assert_eq!(read_ledger(&path).unwrap().month, "2025-12"); // Read-only.
+    now.store(1_767_225_599, Ordering::SeqCst);
+    drop(ledger);
+    let restarted = Ledger::open_with_clock(100, Some(&path), clock).unwrap();
+    let balance = restarted.monthly_balance().unwrap();
+    assert_eq!(
+        (balance.spent, balance.reserved, balance.available),
+        (51, 0, 49)
+    );
+    cleanup(&path);
+}
+
+#[test]
 fn unreadable_ledgers_fail_closed() {
     let path = temp("corrupt");
     std::fs::write(&path, b"{not json").unwrap();

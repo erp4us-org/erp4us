@@ -1,11 +1,16 @@
 //! Allowlisted operator views; provider credentials and file locations stay in bootstrap.
 use super::{
-    AllowedScope, BudgetConfig, Capability, CapabilityReason, CapabilityStatus, Config,
-    ConfigError, Configuration, Egress, Ledger, PUBLIC_DEMO_CEILING_MICRO_EUR, Role,
+    ASSISTANT_INPUT_TOKEN_CEILING, AllowedScope, BUDGET, BudgetConfig, Capability,
+    CapabilityStatus, Config, ConfigError, Configuration, Cost, DEADLINE, Egress, Ledger,
+    Observation, PUBLIC_DEMO_CEILING_MICRO_EUR, Role,
 };
 use crate::workspace::usage::{BalanceUnknown, MonthlyBalance};
+use erp4us_model_adapter::v1::{
+    CallBudget, FallbackReason, ModelAdapter, ModelOutcome, ModelRequest, OpenAiProvider,
+};
 use serde::Serialize;
-use std::sync::Arc;
+use std::{future::pending, sync::Arc};
+use tokio::time::Instant;
 
 const ROLES: [Role; 4] = [
     Role::Fast,
@@ -38,15 +43,11 @@ impl OperatorModel {
 impl Configuration {
     pub(in crate::workspace) fn operator_status(&self) -> impl Serialize + '_ {
         let profiles = self.operator.profiles.each_ref().map(|selection| {
-            let role = selection.role;
-            let reason = match role {
-                Role::Fast => self.chat_status().reason,
-                Role::Assistant | Role::Reasoning => self.assistant_status().reason,
-                Role::Embedding => self.embedding.reason,
-            };
+            let status = self.selected_status(selection);
             SelectedProfile {
                 selection,
-                status: CapabilityStatus::new(selection.profile_id.is_some(), reason),
+                connection_test_available: status.usable && selection.probe.is_some(),
+                status,
             }
         });
         EffectiveModel {
@@ -54,6 +55,25 @@ impl Configuration {
             profiles,
             budget: BudgetStatus::new(self.operator.budget.as_ref()),
         }
+    }
+
+    fn selected_status(&self, selection: &ProfileSelection) -> CapabilityStatus {
+        let reason = match selection.role {
+            Role::Fast => self.chat_status().reason,
+            Role::Assistant | Role::Reasoning => self.assistant_status().reason,
+            Role::Embedding => self.embedding.reason,
+        };
+        CapabilityStatus::new(selection.profile_id.is_some(), reason)
+    }
+
+    pub(in crate::workspace) fn connection_test(&self, role: Role) -> Option<&Probe> {
+        self.operator
+            .profiles
+            .iter()
+            .find(|item| item.role == role)
+            .filter(|item| self.selected_status(item).usable)?
+            .probe
+            .as_ref()
     }
 }
 
@@ -70,6 +90,7 @@ struct SelectedProfile<'a> {
     selection: &'a ProfileSelection,
     #[serde(flatten)]
     status: CapabilityStatus,
+    connection_test_available: bool,
 }
 
 #[derive(Serialize)]
@@ -79,12 +100,16 @@ struct ProfileSelection {
     capability: Option<Capability>,
     provider: Option<ProviderProfile>,
     embedding_dimensions: Option<u32>,
+    #[serde(skip)]
+    probe: Option<Probe>,
 }
 
 impl ProfileSelection {
     fn new(config: &Config, role: Role) -> Self {
         let profile_id = config.routes.get(&role);
         let profile = profile_id.and_then(|id| config.profiles.get(id));
+        let json_mode = matches!(role, Role::Assistant | Role::Reasoning)
+            && profile.is_some_and(|profile| profile.json_mode);
         Self {
             role,
             profile_id: profile_id.cloned(),
@@ -95,14 +120,74 @@ impl ProfileSelection {
                     protocol: "openai_compatible",
                     model: openai.model.clone(),
                     max_input_tokens: openai.max_input_tokens.get(),
-                    json_mode: matches!(role, Role::Assistant | Role::Reasoning)
-                        && profile.json_mode,
+                    json_mode,
                     secret_reference: openai.secret_file.as_ref().map(|_| "operator_file"),
                 })
             }),
             embedding_dimensions: profile
                 .and_then(|profile| profile.embedding.as_ref())
                 .map(|settings| settings.dimensions),
+            probe: Probe::for_selection(config, role, json_mode),
+        }
+    }
+}
+
+pub(in crate::workspace) struct Probe {
+    adapter: ModelAdapter<OpenAiProvider>,
+    max_input_tokens: u32,
+}
+
+impl Probe {
+    fn for_selection(config: &Config, role: Role, json_mode: bool) -> Option<Self> {
+        let (id, profile) = config.profile(role)?;
+        let openai = profile.openai.as_ref()?;
+        if !profile.loopback_mock
+            || profile.cost != Some(Cost::Free)
+            || openai.secret_file.is_some()
+            || !matches!(config.egress, Egress::LoopbackNoUpstream)
+            || role == Role::Embedding
+        {
+            return None;
+        }
+        let ceiling = match role {
+            Role::Fast => BUDGET.max_input_tokens,
+            _ => ASSISTANT_INPUT_TOKEN_CEILING,
+        };
+        // The adapter enforces literal loopback and never follows redirects.
+        let mut provider = openai.provider(id, config.egress, ceiling).ok()?;
+        if json_mode {
+            provider = provider.with_json_mode();
+        }
+        Some(Self {
+            adapter: ModelAdapter::Enabled(provider),
+            max_input_tokens: openai.max_input_tokens.get(),
+        })
+    }
+
+    pub(in crate::workspace) async fn run(&self) -> Observation {
+        let result = self
+            .adapter
+            .execute(
+                ModelRequest::Generate {
+                    prompt: "Registry synthetic connection test. Return {\"ok\":true}.",
+                },
+                CallBudget {
+                    max_input_bytes: 64,
+                    max_output_bytes: 128,
+                    max_input_tokens: self.max_input_tokens,
+                    max_output_tokens: 32,
+                },
+                Instant::now() + DEADLINE,
+                pending(),
+            )
+            .await;
+        match result {
+            Ok(ModelOutcome::Model(_)) => Observation::Responded,
+            Ok(ModelOutcome::DeterministicFallback(FallbackReason::TimedOut)) => {
+                Observation::TimedOut
+            }
+            Ok(ModelOutcome::DeterministicFallback(_)) => Observation::Unavailable,
+            Err(_) => Observation::Rejected,
         }
     }
 }

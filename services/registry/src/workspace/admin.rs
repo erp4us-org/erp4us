@@ -2,9 +2,10 @@
 use super::{Config, model};
 use axum::{
     Json, Router,
-    extract::State,
+    body::to_bytes,
+    extract::{Path as RoutePath, Request, State, rejection::PathRejection},
     http::{HeaderMap, StatusCode},
-    routing::get,
+    routing::{get, post},
 };
 use erp4us_identity::Auth;
 use serde::Serialize;
@@ -15,11 +16,16 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::{Instant, timeout},
+};
 
 const PERMISSION: &str = "registry.workspace-model.admin";
 const CONFIG_LIMIT: u64 = 16 * 1024;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(super) struct ConfigFile {
     path: PathBuf,
@@ -75,6 +81,7 @@ struct Admin {
     model: Option<Arc<model::Configuration>>,
     file: Option<ConfigFile>,
     reads: Arc<Semaphore>,
+    next_probe: Mutex<Option<Instant>>,
 }
 
 impl Admin {
@@ -120,7 +127,7 @@ async fn status(
         .try_acquire_owned()
         .map_err(|_| unavailable)?;
     // Keep file I/O and the ledger mutex (also held during writes) off the executor.
-    let body = tokio::task::spawn_blocking(move || {
+    let read = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         serde_json::to_value(Status {
             configuration_management: "operator_file_restart",
@@ -133,11 +140,47 @@ async fn status(
                 .as_deref()
                 .map(model::Configuration::operator_status),
         })
-    })
-    .await
-    .map_err(|_| unavailable)?
-    .map_err(|_| unavailable)?;
+    });
+    let body = timeout(REQUEST_DEADLINE, read)
+        .await
+        .map_err(|_| unavailable)?
+        .map_err(|_| unavailable)?
+        .map_err(|_| unavailable)?;
     Ok(Json(body))
+}
+
+#[derive(Serialize)]
+struct TestResult {
+    observation: model::Observation,
+}
+
+async fn connection_test(
+    State(admin): State<Arc<Admin>>,
+    role: Result<RoutePath<model::Role>, PathRejection>,
+    request: Request,
+) -> Result<Json<TestResult>, StatusCode> {
+    admin.authorize(request.headers())?;
+    let RoutePath(role) = role.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let probe = admin
+        .model
+        .as_ref()
+        .and_then(|model| model.connection_test(role))
+        .ok_or(StatusCode::CONFLICT)?;
+    timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 0))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let busy = StatusCode::TOO_MANY_REQUESTS;
+    let mut next = admin.next_probe.try_lock().map_err(|_| busy)?;
+    let now = Instant::now();
+    if next.is_some_and(|next| next > now) {
+        return Err(busy);
+    }
+    *next = Some(now + Duration::from_secs(5));
+    Ok(Json(TestResult {
+        observation: probe.run().await,
+    }))
 }
 
 pub(super) fn router(
@@ -147,10 +190,15 @@ pub(super) fn router(
 ) -> Router {
     Router::new()
         .route("/v1/admin/workspace-models", get(status))
+        .route(
+            "/v1/admin/workspace-models/{role}/connection-test",
+            post(connection_test),
+        )
         .with_state(Arc::new(Admin {
             auth,
             model,
             file,
             reads: Arc::new(Semaphore::new(4)),
+            next_probe: Mutex::new(None),
         }))
 }

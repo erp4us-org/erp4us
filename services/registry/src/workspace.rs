@@ -480,11 +480,7 @@ fn config_path() -> Option<PathBuf> {
 }
 
 pub(super) fn load(auth: Auth) -> io::Result<Router> {
-    load_from(auth, config_path())
-}
-
-fn load_from(auth: Auth, path: Option<PathBuf>) -> io::Result<Router> {
-    match path {
+    match config_path() {
         Some(path) => {
             let (config, file) = admin::ConfigFile::load(path)?;
             router(auth, config, Some(file))
