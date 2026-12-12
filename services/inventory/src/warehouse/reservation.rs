@@ -88,9 +88,9 @@ impl Audit {
 }
 
 fn ledger_key(key: &Document, kind: &str, id: Uuid) -> Document {
-    let mut scoped = key.clone();
-    scoped.extend(doc! {"kind": kind, "reservationId": id.to_string()});
-    scoped
+    // Keep scoped point reads on _id without adding commitment history to
+    // either of the existing v1 journal's warehouse index ranges.
+    doc! {"warehouse": key, "kind": kind, "reservationId": id.to_string()}
 }
 
 fn record<T: Serialize>(key: Document, command: &T, scope: Scope) -> Result<Document> {

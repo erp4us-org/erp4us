@@ -162,9 +162,9 @@ def prove_warehouse_layout(inventory, env, mongo, db):
             "_id.movementId":"{transfer['movement_id']}"}});
         if (original.intent.source.locationId !== "{location}" || original.intent.reverses)
             throw Error("original transfer changed during correction");
-        const commitments = dbi.stock_movements.find({{"_id.warehouseId":"{warehouse}",
+        const commitments = dbi.stock_movements.find({{"_id.warehouse.warehouseId":"{warehouse}",
             "_id.kind": {{$in:["located-allocation", "located-allocation-settlement"]}}}}).toArray();
-        if (commitments.length !== 6 || commitments.some(e => e.actor !== "{identity.ACTOR}"))
+        if (commitments.length !== 8 || commitments.some(e => e.actor !== "{identity.ACTOR}"))
             throw Error("wrong immutable commitment count or actor");
         const settlement = commitments.find(e => e._id.kind === "located-allocation-settlement"
             && e._id.reservationId === "{consumed}");
@@ -456,6 +456,9 @@ def settle_after_restart(port, root, location, holds):
     allocation = request(port, collection, 201, method="POST", body=command)[1]
     assert (allocation["allocated"], allocation["shortage"]) == ("2", "0")
     path = collection + "/" + command["reservation_id"]
+    other = dict(command, reservation_id=str(uuid4()), quantity="3", business_reference="PICK-13")
+    other_path = collection + "/" + other["reservation_id"]
+    assert request(port, collection, 201, method="POST", body=other)[1]["allocated"] == "3"
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: settle(path, consume, (200, 201)), range(2)))
     assert sorted(status for status, _ in results) == [200, 201]
@@ -463,6 +466,9 @@ def settle_after_restart(port, root, location, holds):
     assert results[1][1] == saved and saved["quantity"] == "2" and saved["physical_delta"] == "-2"
     assert request(port, path, 200)[1] == {"allocation": allocation, "settlement": saved}
     settle(path, release, 409)
+    assert book_stock(port, root, location)["total"] == {"physical": "4", "reserved": "3", "available": "1"}
+    assert request(port, other_path, 200)[1]["settlement"] is None
+    assert settle(other_path, release, 201)[1]["quantity"] == "3"
     stock = book_stock(port, root)
     assert stock["total"] == {"physical": "8", "reserved": "4", "available": "4"}
     assert stock["buckets"][0] == {"location_id": None, "physical": "4", "reserved": "4", "available": "0"}
