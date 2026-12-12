@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.7.0
+  version: 0.8.0
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -859,7 +859,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
     post:
       operationId: registerArticle
-      description: Register a unique SKU in the authenticated scope. A repeated SKU returns 409. Request bodies are limited to 4096 bytes.
+      description: Register a unique SKU in the authenticated scope. A repeated SKU returns 409. The optional lifecycle is draft or active (default); any other state is a 422 and is reached with changeArticleLifecycle. Request bodies are limited to 4096 bytes.
       requestBody:
         required: true
         content:
@@ -1011,6 +1011,423 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '415': { $ref: '#/components/responses/Problem' }
         '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/management:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+    get:
+      operationId: getArticleManagement
+      description: >
+        Requires master-data.article.read. Returns this company's lifecycle, standard-part
+        classification, preferred flag and image and replacement counters. An Article created
+        before these facts existed reads as active, regular and not preferred. new_document_use
+        is advice for owner services that create new documents; existing documents are never rewritten.
+        An absent or foreign Article produces the same 404.
+      responses:
+        '200':
+          description: The Article's management facts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleManagement' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/management-history:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+    get:
+      operationId: listArticleManagementHistory
+      description: Requires master-data.article.read. Newest first; every lifecycle or policy change keeps its before and after facts, actor, time and reason.
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - in: query
+          name: before_revision
+          description: Send next_before_revision unchanged to read the next page.
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: One page of history.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleManagementHistory' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/change-lifecycle:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+    post:
+      operationId: changeArticleLifecycle
+      description: >
+        Requires master-data.article-lifecycle.write. Moves the Article along draft to active,
+        phase_out, obsolete or blocked if expected_revision matches, and increments the revision atomically.
+        phase_out, obsolete and blocked need a reason; obsolete is terminal; leaving active clears the preferred flag.
+        Confirmed documents, purchase orders, sales orders and BOMs are never rewritten, and the Article stays readable.
+        Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangeArticleLifecycle' }
+      responses:
+        '200':
+          description: The updated management facts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleManagement' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/set-policy:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+    post:
+      operationId: setArticlePolicy
+      description: >
+        Requires master-data.article-policy.write. Replaces this company's standard-part classification
+        (regular, standard_part or company_standard), its DIN, ISO or other references, and its preferred flag
+        if expected_revision matches. Only an active Article can be preferred. A standard part may also be
+        preferred. The facts belong to the calling company and never change another company's view of the same SKU.
+        Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SetArticlePolicy' }
+      responses:
+        '200':
+          description: The updated management facts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleManagement' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles:catalog:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationTypes'
+    post:
+      operationId: searchArticleCatalog
+      description: >
+        Read-only catalog query. Requires master-data.article.read; the optional classification filter also requires
+        master-data.classification.read. Combines optional text (exact SKU priority and fuzzy name ranking as in
+        searchArticlePage) with lifecycle, preferred, standard-part, standard reference, image and replacement filters
+        and one optional classification class with attribute criteria. Articles without recorded facts count as
+        active, regular, not preferred, without image and without replacement. Without text, results are ordered by
+        binary name then SKU, or by SKU (relevance behaves as SKU), with keyset paging. Pages are live reads. Responses are not
+        cacheable. Request bodies are limited to 8192 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ArticleCatalogQuery' }
+      responses:
+        '200':
+          description: A page of matching Articles with their management summary.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleCatalogPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/substitutions:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+    get:
+      operationId: getArticleSubstitutions
+      description: >
+        Requires master-data.article-substitution.read. Lists the approved replacements of this Article
+        and the Articles it replaces, within this company only. recommendation is the preferred replacement that
+        is usable now, otherwise the first usable one by SKU; it is advice, not an order, and no BOM or document is
+        changed by it. Equivalence is never inferred from names or attributes.
+      parameters:
+        - in: query
+          name: include_withdrawn
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Substitution relations of the Article.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleSubstitutions' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/substitutions/{replacementId}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+      - in: path
+        name: replacementId
+        required: true
+        schema: { type: string, format: uuid }
+    put:
+      operationId: putArticleSubstitution
+      description: >
+        Requires master-data.article-substitution.write. Creates (expected_revision 0) or revises the directed
+        relation "replacement_article replaces the {id} Article" with a required reason and optional applicability
+        and validity dates. Self-references and cycles produce 422. An obsolete or blocked Article cannot become an
+        approved replacement. Only one approved preferred replacement exists per replaced Article (409).
+        Withdrawn relations are kept for history. Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PutArticleSubstitution' }
+      responses:
+        '200':
+          description: The revised relation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleSubstitution' }
+        '201':
+          description: The created relation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleSubstitution' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/images:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+    get:
+      operationId: listArticleImages
+      description: >
+        Requires master-data.article-image.read. Lists images in display order; the first is primary. Works when
+        image storage is not configured (storage.configured is false and the list is empty or metadata only).
+      responses:
+        '200':
+          description: Image metadata.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleImageList' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: uploadArticleImage
+      description: >
+        Requires master-data.article-image.write. The body is the raw image (PNG, JPEG or WebP) with a matching
+        Content-Type. Content is validated structurally, not trusted from the header, and is limited by the
+        configured size (default 5 MiB) and 16384 pixels per side. The bytes are stored in private S3-compatible
+        storage under a tenant and company prefix; MongoDB keeps metadata only. expected_images_revision must match
+        the current images_revision. At most 12 images per Article. 503 when no storage is configured.
+      parameters:
+        - in: query
+          name: alt_text
+          required: true
+          description: Accessible alternative text, 1 to 250 characters.
+          schema: { type: string, minLength: 1, maxLength: 250 }
+        - in: query
+          name: description
+          schema: { type: string, maxLength: 1000 }
+        - in: query
+          name: primary
+          description: Make this the primary image. The first image of an Article is always primary.
+          schema: { type: boolean, default: false }
+        - in: query
+          name: expected_images_revision
+          required: true
+          schema: { type: integer, minimum: 0 }
+      requestBody:
+        required: true
+        content:
+          image/png: { schema: { type: string, format: binary } }
+          image/jpeg: { schema: { type: string, format: binary } }
+          image/webp: { schema: { type: string, format: binary } }
+      responses:
+        '201':
+          description: The updated image list; created_image_id identifies the new image.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleImageList' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/images/{imageId}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+      - $ref: '#/components/parameters/ImageId'
+    put:
+      operationId: describeArticleImage
+      description: Requires master-data.article-image.write. Replaces the alternative text and description if expected_images_revision matches. Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DescribeArticleImage' }
+      responses:
+        '200':
+          description: The updated image list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleImageList' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: removeArticleImage
+      description: Requires master-data.article-image.write. Removes the association and then the stored object. When the primary image is removed the next image becomes primary.
+      parameters:
+        - in: query
+          name: expected_images_revision
+          required: true
+          schema: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: The updated image list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleImageList' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/images/{imageId}/content:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+      - $ref: '#/components/parameters/ImageId'
+    get:
+      operationId: getArticleImageContent
+      description: >
+        Requires master-data.article-image.read. Streams the image through the service; the storage bucket is never
+        public and no storage URL is returned. The checksum is verified. Responses are no-store with nosniff and a
+        sandboxing Content-Security-Policy. An absent or foreign image produces the same 404.
+      responses:
+        '200':
+          description: The image bytes.
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/webp: { schema: { type: string, format: binary } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '502': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/images:reorder:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+    post:
+      operationId: reorderArticleImages
+      description: Requires master-data.article-image.write. image_ids must list every current image exactly once; the first becomes primary. Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReorderArticleImages' }
+      responses:
+        '200':
+          description: The updated image list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleImageList' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/images/{imageId}/make-primary:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+      - $ref: '#/components/parameters/ImageId'
+    post:
+      operationId: makeArticleImagePrimary
+      description: Requires master-data.article-image.write. Moves the image to the first position. Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExpectedImagesRevision' }
+      responses:
+        '200':
+          description: The updated image list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleImageList' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/supplier-catalog:import:
     parameters:
@@ -1504,6 +1921,16 @@ components:
     PartnerId:
       in: path
       name: id
+      required: true
+      schema: { type: string, format: uuid }
+    ArticleId:
+      in: path
+      name: id
+      required: true
+      schema: { type: string, format: uuid }
+    ImageId:
+      in: path
+      name: imageId
       required: true
       schema: { type: string, format: uuid }
     Tenant:
@@ -2042,6 +2469,316 @@ components:
         purchase_scale: { $ref: '#/components/schemas/PackScale' }
         stock_per_purchase: { $ref: '#/components/schemas/StockPerPurchase' }
         stock_scale: { $ref: '#/components/schemas/PackScale' }
+    ArticleLifecycle:
+      type: string
+      enum: [draft, active, phase_out, obsolete, blocked]
+    ArticleNewDocumentUse:
+      type: string
+      enum: [allowed, discouraged, denied]
+      description: Advice for owner services creating new documents. Only active allows, phase_out discourages.
+    ArticleStandardKind:
+      type: string
+      enum: [regular, standard_part, company_standard]
+    ArticleStandardReference:
+      type: string
+      description: Normalized to upper case with single spaces, for example DIN 933 or ISO 4017.
+      pattern: '^[A-Z]{2,10} [A-Z0-9 .:/_+-]{1,32}$'
+    ArticleManagement:
+      type: object
+      required: [article_id, article_revision, lifecycle, new_document_use, standard_kind, standard_references, preferred, image_count, images_revision, replacement_count]
+      properties:
+        article_id: { type: string, format: uuid }
+        article_revision: { type: integer, minimum: 1 }
+        lifecycle: { $ref: '#/components/schemas/ArticleLifecycle' }
+        lifecycle_reason: { type: string }
+        lifecycle_changed_at: { type: string, format: date-time }
+        lifecycle_changed_by: { type: string, format: uuid }
+        new_document_use: { $ref: '#/components/schemas/ArticleNewDocumentUse' }
+        standard_kind: { $ref: '#/components/schemas/ArticleStandardKind' }
+        standard_references:
+          type: array
+          maxItems: 5
+          items: { $ref: '#/components/schemas/ArticleStandardReference' }
+        preferred: { type: boolean }
+        policy_changed_at: { type: string, format: date-time }
+        policy_changed_by: { type: string, format: uuid }
+        image_count: { type: integer, minimum: 0, maximum: 12 }
+        primary_image_id: { type: string, format: uuid }
+        images_revision: { type: integer, minimum: 0 }
+        replacement_count: { type: integer, minimum: 0 }
+    ArticleManagementSnapshot:
+      type: object
+      required: [lifecycle, standard_kind, standard_references, preferred]
+      properties:
+        lifecycle: { $ref: '#/components/schemas/ArticleLifecycle' }
+        standard_kind: { $ref: '#/components/schemas/ArticleStandardKind' }
+        standard_references:
+          type: array
+          items: { $ref: '#/components/schemas/ArticleStandardReference' }
+        preferred: { type: boolean }
+    ArticleManagementHistory:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [article_revision, kind, before, after, preference_cleared, actor, at]
+            properties:
+              article_revision: { type: integer, minimum: 2 }
+              kind: { type: string, enum: [lifecycle, policy] }
+              before: { $ref: '#/components/schemas/ArticleManagementSnapshot' }
+              after: { $ref: '#/components/schemas/ArticleManagementSnapshot' }
+              reason: { type: string }
+              preference_cleared: { type: boolean }
+              actor: { type: string, format: uuid }
+              at: { type: string, format: date-time }
+        next_before_revision: { type: [integer, 'null'], minimum: 1 }
+    ChangeArticleLifecycle:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, lifecycle]
+      properties:
+        expected_revision: { type: integer, minimum: 1 }
+        lifecycle: { $ref: '#/components/schemas/ArticleLifecycle' }
+        reason: { type: string, minLength: 1, maxLength: 500, description: Required for phase_out, obsolete and blocked. }
+    SetArticlePolicy:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, standard_kind]
+      properties:
+        expected_revision: { type: integer, minimum: 1 }
+        standard_kind: { $ref: '#/components/schemas/ArticleStandardKind' }
+        standard_references:
+          type: array
+          maxItems: 5
+          default: []
+          items: { type: string, maxLength: 48 }
+          description: Required for standard_part; must be empty for regular.
+        preferred: { type: boolean, default: false }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    ArticleCatalogQuery:
+      type: object
+      additionalProperties: false
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Literal Article text with an exact SKU or fuzzy name semantics.
+        filters:
+          type: object
+          additionalProperties: false
+          properties:
+            lifecycle:
+              type: array
+              minItems: 1
+              maxItems: 5
+              items: { $ref: '#/components/schemas/ArticleLifecycle' }
+            preferred: { type: boolean }
+            standard_kind:
+              type: array
+              minItems: 1
+              maxItems: 3
+              items: { $ref: '#/components/schemas/ArticleStandardKind' }
+            standard_reference: { type: string, maxLength: 48, description: Matches one normalized reference such as DIN 933. }
+            has_image: { type: boolean }
+            has_replacement: { type: boolean, description: At least one approved replacement exists. }
+        classification:
+          type: object
+          additionalProperties: false
+          required: [class_id, class_revision]
+          properties:
+            class_id: { type: string }
+            class_revision: { type: integer, minimum: 1 }
+            criteria:
+              type: array
+              maxItems: 4
+              default: []
+              items:
+                oneOf:
+                  - $ref: '#/components/schemas/ClassificationExactCriterion'
+                  - $ref: '#/components/schemas/ClassificationIntervalCriterion'
+        sort: { type: string, enum: [relevance, name, sku], default: relevance }
+        limit: { type: integer, minimum: 1, maximum: 50, default: 25 }
+        after:
+          description: Exclusive position. Send next_after unchanged with the same scope, query, filters and sort.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [sku, name]
+              properties:
+                sku: { type: string }
+                name: { type: string }
+            - type: 'null'
+    ArticleCatalogPage:
+      type: object
+      required: [items, next_after, truncated]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, sku, name, revision, management]
+            properties:
+              id: { type: string, format: uuid }
+              sku: { type: string }
+              name: { type: string }
+              revision: { type: integer, minimum: 1 }
+              management:
+                type: object
+                required: [lifecycle, new_document_use, standard_kind, standard_references, preferred, has_image, replacement_count]
+                properties:
+                  lifecycle: { $ref: '#/components/schemas/ArticleLifecycle' }
+                  new_document_use: { $ref: '#/components/schemas/ArticleNewDocumentUse' }
+                  standard_kind: { $ref: '#/components/schemas/ArticleStandardKind' }
+                  standard_references:
+                    type: array
+                    items: { $ref: '#/components/schemas/ArticleStandardReference' }
+                  preferred: { type: boolean }
+                  has_image: { type: boolean }
+                  replacement_count: { type: integer, minimum: 0 }
+        next_after:
+          oneOf:
+            - type: object
+              required: [sku, name]
+              properties:
+                sku: { type: string }
+                name: { type: string }
+            - type: 'null'
+        truncated: { type: boolean }
+    PutArticleSubstitution:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, status, reason]
+      properties:
+        expected_revision: { type: integer, minimum: 0, description: 0 creates the relation. }
+        status: { type: string, enum: [approved, withdrawn] }
+        preferred: { type: boolean, default: false }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+        applicability: { type: [string, 'null'], maxLength: 500, description: Technical or commercial constraints under which the replacement is approved. }
+        valid_from: { type: [string, 'null'], format: date }
+        valid_until: { type: [string, 'null'], format: date }
+    ArticleSubstitution:
+      type: object
+      required: [id, replaced_article_id, replacement_article_id, revision, status, preferred, reason, updated_by, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        replaced_article_id: { type: string, format: uuid }
+        replacement_article_id: { type: string, format: uuid }
+        revision: { type: integer, minimum: 1 }
+        status: { type: string, enum: [approved, withdrawn] }
+        preferred: { type: boolean }
+        reason: { type: string }
+        applicability: { type: string }
+        valid_from: { type: string, format: date }
+        valid_until: { type: string, format: date }
+        updated_by: { type: string, format: uuid }
+        updated_at: { type: string, format: date-time }
+    ArticleSubstitutionRelation:
+      type: object
+      required: [substitution, article, usable_now]
+      properties:
+        substitution: { $ref: '#/components/schemas/ArticleSubstitution' }
+        article:
+          type: object
+          required: [id, sku, name, lifecycle]
+          properties:
+            id: { type: string, format: uuid }
+            sku: { type: string }
+            name: { type: string }
+            lifecycle: { $ref: '#/components/schemas/ArticleLifecycle' }
+        usable_now:
+          type: boolean
+          description: Approved, inside its validity dates, and the replacement is not obsolete or blocked.
+    ArticleSubstitutions:
+      type: object
+      required: [article_id, lifecycle, needs_replacement, replaced_by, replaces, replaces_truncated]
+      properties:
+        article_id: { type: string, format: uuid }
+        lifecycle: { $ref: '#/components/schemas/ArticleLifecycle' }
+        needs_replacement: { type: boolean, description: The Article is phasing out, obsolete or blocked. }
+        replaced_by:
+          type: array
+          items: { $ref: '#/components/schemas/ArticleSubstitutionRelation' }
+        replaces:
+          type: array
+          items: { $ref: '#/components/schemas/ArticleSubstitutionRelation' }
+        replaces_truncated: { type: boolean }
+        recommendation:
+          type: object
+          required: [article_id, sku, name, basis]
+          properties:
+            article_id: { type: string, format: uuid }
+            sku: { type: string }
+            name: { type: string }
+            basis: { type: string, enum: [preferred, first_usable] }
+    ArticleImage:
+      type: object
+      required: [id, position, is_primary, alt_text, content_type, size_bytes, sha256, width, height, uploaded_by, uploaded_at, content_url]
+      properties:
+        id: { type: string, format: uuid }
+        position: { type: integer, minimum: 0 }
+        is_primary: { type: boolean }
+        alt_text: { type: string }
+        description: { type: string }
+        content_type: { type: string, enum: [image/png, image/jpeg, image/webp] }
+        size_bytes: { type: integer, minimum: 1 }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        width: { type: integer, minimum: 1 }
+        height: { type: integer, minimum: 1 }
+        uploaded_by: { type: string, format: uuid }
+        uploaded_at: { type: string, format: date-time }
+        content_url: { type: string, format: uri-reference }
+    ArticleImageList:
+      type: object
+      required: [article_id, images_revision, items, storage]
+      properties:
+        article_id: { type: string, format: uuid }
+        images_revision: { type: integer, minimum: 0 }
+        primary_image_id: { type: [string, 'null'], format: uuid }
+        created_image_id: { type: string, format: uuid }
+        items:
+          type: array
+          maxItems: 12
+          items: { $ref: '#/components/schemas/ArticleImage' }
+        storage:
+          type: object
+          required: [configured, max_image_bytes, max_images_per_article, accepted_content_types]
+          properties:
+            configured: { type: boolean }
+            max_image_bytes: { type: integer }
+            max_images_per_article: { type: integer }
+            accepted_content_types:
+              type: array
+              items: { type: string }
+    ExpectedImagesRevision:
+      type: object
+      additionalProperties: false
+      required: [expected_images_revision]
+      properties:
+        expected_images_revision: { type: integer, minimum: 0 }
+    DescribeArticleImage:
+      type: object
+      additionalProperties: false
+      required: [expected_images_revision, alt_text]
+      properties:
+        expected_images_revision: { type: integer, minimum: 0 }
+        alt_text: { type: string, minLength: 1, maxLength: 250 }
+        description: { type: [string, 'null'], maxLength: 1000 }
+    ReorderArticleImages:
+      type: object
+      additionalProperties: false
+      required: [expected_images_revision, image_ids]
+      properties:
+        expected_images_revision: { type: integer, minimum: 0 }
+        image_ids:
+          type: array
+          minItems: 1
+          maxItems: 12
+          uniqueItems: true
+          items: { type: string, format: uuid }
     Problem:
       type: object
       required: [status, detail]
