@@ -900,8 +900,6 @@ components:
                 properties:
                   warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
     StockPlacement:
-      $ref: '#/components/responses/StockMovementAcknowledgment'
-    StockMovementAcknowledgment:
       description: Immutable movement acknowledgment (201 on creation, 200 on identical replay)
       headers:
         Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
@@ -912,6 +910,8 @@ components:
             required: [movement_id]
             properties:
               movement_id: { $ref: '#/components/schemas/CanonicalId' }
+    StockMovementAcknowledgment:
+      $ref: '#/components/responses/StockPlacement'
     CurrentPurchaseReceiptIntent:
       description: The original prepared intent or its immutable confirmation result, before acknowledgement.
       headers:

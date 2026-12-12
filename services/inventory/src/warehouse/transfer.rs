@@ -10,8 +10,6 @@ use mongodb::{
 };
 use uuid::Uuid;
 
-pub(super) const KIND: &str = "location-transfer";
-pub(super) const REVERSAL: &str = "location-transfer-reversal";
 const REVERSAL_INDEX: &str = "stock_transfer_reversal_v1";
 
 pub(super) fn reversal_index() -> IndexModel {
@@ -23,7 +21,7 @@ pub(super) fn reversal_index() -> IndexModel {
             IndexOptions::builder()
                 .name(REVERSAL_INDEX.to_owned())
                 .unique(true)
-                .partial_filter_expression(doc! {"_id.kind": REVERSAL})
+                .partial_filter_expression(doc! {"_id.kind": store::REVERSAL})
                 .build(),
         )
         .build()
@@ -66,37 +64,6 @@ pub(super) async fn post(
     Ok((stock::Posted { movement_id }, created))
 }
 
-fn movement_key(key: &Document, kind: &str, id: Uuid) -> Document {
-    let mut scoped = key.clone();
-    scoped.extend(doc! {"kind": kind, "movementId": id.to_string()});
-    scoped
-}
-
-// All three operations take the same warehouse write fence before checking
-// other kinds. This keeps a command UUID bound to one operation on replay.
-pub(super) async fn reject_reused_id(
-    ledger: &Collection<Document>,
-    session: &mut ClientSession,
-    key: &Document,
-    kind: &str,
-    id: Uuid,
-) -> Result<()> {
-    let other_kinds: Vec<_> = [stock::KIND, KIND, REVERSAL]
-        .into_iter()
-        .filter(|other| *other != kind)
-        .map(|other| movement_key(key, other, id))
-        .collect();
-    if ledger
-        .find_one(doc! {"_id": {"$in": other_kinds}})
-        .session(session)
-        .await?
-        .is_some()
-    {
-        return Err(Error::custom(Reject::Conflict));
-    }
-    Ok(())
-}
-
 async fn original_intent(
     ledger: &Collection<Document>,
     session: &mut ClientSession,
@@ -104,7 +71,7 @@ async fn original_intent(
     original: Uuid,
 ) -> Result<Document> {
     let row = ledger
-        .find_one(doc! {"_id": movement_key(key, KIND, original)})
+        .find_one(doc! {"_id": store::movement_key(key, store::TRANSFER, original)})
         .session(session)
         .await?
         .ok_or_else(|| Error::custom(Reject::Missing))?;
@@ -128,7 +95,7 @@ async fn post_once(
         Action::Transfer(transfer) => {
             let stock = stock::stock_key(scope, warehouse, &transfer.item);
             (
-                KIND,
+                store::TRANSFER,
                 doc! {
                     "source": stock.located_balance_id(transfer.source),
                     "destination": stock.located_balance_id(transfer.destination),
@@ -138,7 +105,7 @@ async fn post_once(
             )
         }
         Action::Reverse { original, reason } => (
-            REVERSAL,
+            store::REVERSAL,
             doc! {
                 "reverses": original.to_string(),
                 "reason": reason,
@@ -148,7 +115,7 @@ async fn post_once(
     intent.extend(doc! {
         "warehouseRevision": command.expected_revision, "actor": scope.actor.to_string(),
     });
-    let id = movement_key(&key, kind, command.movement_id);
+    let id = store::movement_key(&key, kind, command.movement_id);
     if let Some(row) = ledger
         .find_one(doc! {"_id": &id})
         .session(&mut *session)
@@ -165,10 +132,11 @@ async fn post_once(
         }
         return Err(Error::custom(Reject::Conflict));
     }
-    reject_reused_id(&ledger, session, &key, kind, command.movement_id).await?;
+    store::reject_reused_movement_id(&ledger, session, &key, kind, command.movement_id).await?;
     if let Action::Reverse { original, .. } = command.action {
         let mut selector = store::scoped_warehouse(&key);
-        selector.extend(doc! {"_id.kind": REVERSAL, "intent.reverses": original.to_string()});
+        selector
+            .extend(doc! {"_id.kind": store::REVERSAL, "intent.reverses": original.to_string()});
         if ledger
             .find_one(selector)
             .hint(Hint::Name(REVERSAL_INDEX.into()))

@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 const CODE_INDEX: &str = "warehouse_code_scope_v1";
 const STOCK_INDEX: &str = "warehouse_stock_location_v1";
+pub(super) const PLACEMENT: &str = "location-placement";
+pub(super) const TRANSFER: &str = "location-transfer";
+pub(super) const REVERSAL: &str = "location-transfer-reversal";
 
 fn layouts(db: &Database) -> Collection<Document> {
     db.collection("warehouse_layouts")
@@ -24,6 +27,37 @@ pub(super) fn balances(db: &Database) -> Collection<Document> {
 
 pub(super) fn ledger(db: &Database) -> Collection<Document> {
     db.collection("stock_movements")
+}
+
+pub(super) fn movement_key(key: &Document, kind: &str, id: Uuid) -> Document {
+    let mut scoped = key.clone();
+    scoped.extend(doc! {"kind": kind, "movementId": id.to_string()});
+    scoped
+}
+
+// All three operations take the same warehouse write fence before checking
+// other kinds. This keeps a command UUID bound to one operation on replay.
+pub(super) async fn reject_reused_movement_id(
+    ledger: &Collection<Document>,
+    session: &mut ClientSession,
+    key: &Document,
+    kind: &str,
+    id: Uuid,
+) -> Result<()> {
+    let other_kinds: Vec<_> = [PLACEMENT, TRANSFER, REVERSAL]
+        .into_iter()
+        .filter(|other| *other != kind)
+        .map(|other| movement_key(key, other, id))
+        .collect();
+    if ledger
+        .find_one(doc! {"_id": {"$in": other_kinds}})
+        .session(session)
+        .await?
+        .is_some()
+    {
+        return Err(Error::custom(Reject::Conflict));
+    }
+    Ok(())
 }
 
 pub(super) fn key(scope: Scope, warehouse: Uuid) -> Document {

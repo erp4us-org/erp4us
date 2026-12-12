@@ -1,4 +1,4 @@
-use super::{Reject, stock, store, transfer};
+use super::{Reject, stock, store};
 use erp4us_identity::Scope;
 use mongodb::{
     ClientSession, Database, IndexModel,
@@ -41,7 +41,7 @@ impl Stream {
 
     fn kinds(self) -> &'static [&'static str] {
         match self {
-            Self::Location => &[stock::KIND, transfer::KIND, transfer::REVERSAL],
+            Self::Location => &[store::PLACEMENT, store::TRANSFER, store::REVERSAL],
             Self::Physical => &[
                 "preview-opening",
                 "purchase-receipt",
@@ -159,6 +159,7 @@ impl Anchor {
 
     fn constrain(&self, stream: Stream, filter: &mut Document) {
         if self.stream == stream {
+            filter.insert("createdAt", doc! {"$type": "date", "$lte": self.at});
             filter.insert(
                 "$or",
                 vec![

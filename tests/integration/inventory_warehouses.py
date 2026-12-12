@@ -110,9 +110,11 @@ def prove_warehouse_layout(inventory, env, mongo, db):
         for _ in range(2):
             subprocess.run([inventory, "provision-warehouse"], env=env, check=True, timeout=35)
         with inventory_http(inventory, env) as port:
-            root, location, revision = exercise_layout(port, warehouse, inventory, env)
+            root, location, revision, foreign_locations = exercise_layout(port, warehouse, inventory, env)
             movement = exercise_stock(port, root, location, revision)
-            transfer, reversal_path, reversal = exercise_transfers(port, root, location, revision, movement)
+            transfer, reversal_path, reversal = exercise_transfers(
+                port, root, location, revision, movement, foreign_locations,
+            )
 
         with inventory_http(inventory, env) as port:
             assert request(port, root, 200)[1]["revision"] == revision
@@ -138,6 +140,7 @@ def prove_warehouse_layout(inventory, env, mongo, db):
                     body=dict(movement, movement_id=str(uuid4()), expected_revision=revision + 1))
             zero = request(port, root + "/stock?sku=BOOK-1&revision=A&location_id=" + location, 200)[1]
             assert zero["total"] == {"physical": "0", "reserved": "0", "available": "0"}
+            prove_transfer_rollback(port, mongo, db, base)
     mongo(db + f"""
         const balance = dbi.balances.findOne({{_id:{json.dumps(key)}}});
         if (balance.available !== 6 || balance.onHand !== 10 || balance.expected !== 2)
@@ -232,7 +235,7 @@ def exercise_layout(port, warehouse, inventory, env):
     allowed = subprocess.run([inventory], env=env, input=json.dumps(command), text=True,
                              capture_output=True, check=True, timeout=15)
     assert json.loads(allowed.stdout) == {"reserved": 0, "outstanding": 1}
-    return root, location, 4
+    return root, location, 4, (other_location, default_id)
 
 
 def exercise_stock(port, root, location, revision):
@@ -280,7 +283,7 @@ def exercise_stock(port, root, location, revision):
     return second
 
 
-def exercise_transfers(port, root, location, revision, placement):
+def exercise_transfers(port, root, location, revision, placement, foreign_locations):
     transfers = root + "/stock-transfers"
     query = root + "/stock?sku=BOOK-1&revision=A"
     before = request(port, query, 200)[1]
@@ -295,7 +298,8 @@ def exercise_transfers(port, root, location, revision, placement):
     post(command, 403, subject="synthetic-reader")
     post(command, 404, organization=identity.OTHER_ORGANIZATION)
     post(command, 404, tenant=identity.OTHER_TENANT)
-    post(dict(command, destination_location_id=str(uuid4())), 404)
+    for foreign_location in foreign_locations:
+        post(dict(command, destination_location_id=foreign_location), 404)
     post(dict(command, destination_location_id=location), 400)
     post(dict(command, movement_id=placement["movement_id"]), 409)
     post(dict(command, expected_revision=revision - 1), 409)
@@ -386,3 +390,23 @@ def exercise_journal(port, root, receipt, plan, posting, dispatch):
         assert row["quantity"] == original["quantity"] and row["warehouse_delta"] == "0"
         assert row["references"]["reason"] == "Wrong bin"
         assert row["references"]["business_reference"] == original["references"]["business_reference"]
+
+
+def prove_transfer_rollback(port, mongo, db, scope):
+    _, warehouse = request(port, BASE, 201, method="POST", body={"code": "ROLLBACK", "name": "Rollback fixture"})
+    root = BASE + "/" + warehouse["id"]
+    source = request(port, root + "/locations", 200)[1]["rows"][0]["id"]
+    _, destination = request(port, root + "/locations", 201, method="POST",
+                             body={"expected_revision": 1, "code": "BIN", "name": "Full bin"})
+    stock = dict(scope, warehouseId=warehouse["id"])
+    item = {"catalogSku": "BOOK-3", "productRevision": None, "unit": "EA"}
+    for location, count in ((source, 1), (destination["id"], 2147483647)):
+        key = dict(stock, locationId=location, item=item)
+        mongo(db + f"""dbi.balances.insertOne({{_id:{json.dumps(key)}, schemaVersion:NumberInt(1),
+                         onHand:NumberInt({count}), available:NumberInt({count})}})""")
+    command = {"movement_id": str(uuid4()), "source_location_id": source,
+               "destination_location_id": destination["id"], "expected_revision": 2,
+               "sku": "BOOK-3", "quantity": "1", "business_reference": "OVERFLOW"}
+    request(port, root + "/stock-transfers", 409, method="POST", body=command)
+    assert request(port, root + "/stock?sku=BOOK-3&location_id=" + source, 200)[1]["total"]["physical"] == "1"
+    assert request(port, root + "/stock-movements", 200)[1] == {"rows": [], "next_after": None}

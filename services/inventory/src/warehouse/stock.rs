@@ -1,4 +1,4 @@
-use super::{Reject, store, transfer};
+use super::{Reject, store};
 use crate::{legacy_stock, netting::Item, stock_admission, stock_identity::CatalogStock};
 use erp4us_identity::Scope;
 use futures_util::FutureExt;
@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(super) const SCHEMA: i32 = 1;
-pub(super) const KIND: &str = "location-placement";
 
 struct Balance {
     available: i32,
@@ -220,8 +219,7 @@ async fn place_once(
     command: &Placement,
 ) -> Result<bool> {
     let key = store::key(scope, warehouse);
-    let mut movement_id = key.clone();
-    movement_id.extend(doc! {"kind": KIND, "movementId": command.movement_id.to_string()});
+    let movement_id = store::movement_key(&key, store::PLACEMENT, command.movement_id);
     let stock = stock_key(scope, warehouse, &command.item);
     let pool = stock.balance_id();
     let located = stock.located_balance_id(command.location_id);
@@ -245,7 +243,14 @@ async fn place_once(
         return Err(Error::custom(Reject::Conflict));
     }
     let layout = store::load_for_update(db, &key, session).await?;
-    transfer::reject_reused_id(&ledger, session, &key, KIND, command.movement_id).await?;
+    store::reject_reused_movement_id(
+        &ledger,
+        session,
+        &key,
+        store::PLACEMENT,
+        command.movement_id,
+    )
+    .await?;
     let location = layout
         .location(command.location_id)
         .map_err(Error::custom)?;
