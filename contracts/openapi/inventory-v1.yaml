@@ -6,6 +6,56 @@ info:
 security:
   - AccessToken: []
 paths:
+  /v1/inventory/order-admissions/{order_id}/{line_id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: order_id, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: line_id, required: true, schema: { type: string, format: uuid } }
+    put:
+      operationId: admitConfirmedOrderLineToWarehouse
+      description: >
+        Requires inventory.warehouse-stock.reserve and a successful scoped Sales order read
+        under the caller's identity for new admissions. Admit one confirmed whole-EA line
+        without preview shipment terms to one active warehouse at the specified revision.
+        Inventory commits available stock at active locations in ascending location code
+        order, then records the exact shortage. No stock is moved, received or shipped.
+        The line is the command key: the original actor's identical retry returns the
+        original result. A different actor, destination or revision, or a prior legacy
+        reservation, conflicts. Later stock receipts do not amend this result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [warehouse_id, expected_warehouse_revision, expected_order_revision]
+              properties:
+                warehouse_id: { type: string, format: uuid }
+                expected_warehouse_revision: { type: integer, minimum: 1, maximum: 2147483647 }
+                expected_order_revision: { type: integer, minimum: 1, maximum: 4294967295 }
+      responses:
+        '200': { $ref: '#/components/responses/OrderAdmission' }
+        '201': { $ref: '#/components/responses/OrderAdmission' }
+        '400': { description: Invalid scope, identifier or command. }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing Inventory or Sales permission in the verified scope. }
+        '404': { description: Unknown scoped order, line or warehouse. }
+        '409': { description: Stale or ineligible order or warehouse, incompatible stock, or conflicting admission. }
+        '413': { description: Command exceeds the body limit. }
+        '415': { description: Unsupported media type. }
+        '503': { description: Sales evidence or confirmed storage outcome unavailable; read or retry exactly. }
+    get:
+      operationId: getOrderWarehouseAdmission
+      description: Requires inventory.reservation.read. Returns the immutable original admission and its recorded commitments in the verified scope.
+      responses:
+        '200': { $ref: '#/components/responses/OrderAdmission' }
+        '400': { description: Invalid scope or identifier. }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing permission in the verified scope. }
+        '404': { description: No located admission for this line in the verified scope. }
+        '503': { description: Storage unavailable. }
   /v1/inventory/warehouses:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -970,6 +1020,35 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    OrderAdmission:
+      description: Immutable scoped admission, including the owner-confirmed line and original stock commitment.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [order_id, line_id, order_revision, confirmation_event_id, warehouse_id, warehouse_revision, sku, product_revision, unit, requested, allocated, shortage, commitments]
+            properties:
+              order_id: { type: string, format: uuid }
+              line_id: { type: string, format: uuid }
+              order_revision: { type: integer, const: 2 }
+              confirmation_event_id: { type: string, format: uuid }
+              warehouse_id: { type: string, format: uuid }
+              warehouse_revision: { type: integer, minimum: 1 }
+              sku: { type: string }
+              product_revision: { type: string }
+              unit: { const: EA }
+              requested: { type: string, pattern: '^(?:[1-9][0-9]{0,2}|1000)$' }
+              allocated: { type: string, pattern: '^(?:0|[1-9][0-9]{0,2}|1000)$' }
+              shortage: { type: string, pattern: '^(?:0|[1-9][0-9]{0,2}|1000)$' }
+              commitments:
+                type: array
+                maxItems: 256
+                items:
+                  type: object
+                  required: [location_id, quantity]
+                  properties:
+                    location_id: { type: string, format: uuid }
+                    quantity: { type: string, pattern: '^(?:[1-9][0-9]{0,2}|1000)$' }
     WarehouseDetails:
       description: Scoped warehouse configuration
       headers:
