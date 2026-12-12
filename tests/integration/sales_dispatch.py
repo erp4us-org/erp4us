@@ -1,4 +1,4 @@
-"""Exercise Sales dispatch persistence and relay in disposable dependencies."""
+"""Exercise Sales confirmation, dispatch persistence and relay in disposable dependencies."""
 from contextlib import nullcontext
 import os
 import subprocess
@@ -15,7 +15,9 @@ def main():
                    "mongo_commits_one_pending_dispatch_and_recovers_after_an_uncertain_insert")
     relay = ("store::dispatch::persistence::relay::tests::"
              "relay_keeps_pending_until_expected_ack_and_replays_after_restart")
-    tests = (persistence, relay)
+    numbering = ("store::dispatch::persistence::tests::numbers::"
+                 "mongo_allocates_scoped_order_numbers_atomically")
+    tests = (numbering, persistence, relay)
     ignored = subprocess.check_output(
         [*cargo, "--", "--ignored", "--list"], text=True, timeout=120,
     ).splitlines()

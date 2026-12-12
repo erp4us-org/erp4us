@@ -135,10 +135,10 @@ paths:
           schema: { $ref: '#/components/schemas/OrderNumber' }
         - in: query
           name: order_id
-          schema: { $ref: '#/components/schemas/DispatchUuid' }
+          schema: { $ref: '#/components/schemas/DirectoryUuid' }
         - in: query
           name: customer_id
-          schema: { $ref: '#/components/schemas/DispatchUuid' }
+          schema: { $ref: '#/components/schemas/DirectoryUuid' }
         - in: query
           name: customer_code
           schema: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
@@ -147,7 +147,7 @@ paths:
           schema: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
         - in: query
           name: after
-          schema: { $ref: '#/components/schemas/DispatchUuid' }
+          schema: { $ref: '#/components/schemas/DirectoryUuid' }
         - in: query
           name: limit
           schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
@@ -166,7 +166,7 @@ paths:
                     maxItems: 50
                     items: { $ref: '#/components/schemas/DirectoryEntry' }
                   next_after: { type: [string, 'null'], format: uuid }
-        '400': { description: Invalid scope, filter (including multiple filters), cursor or limit }
+        '400': { description: 'Invalid scope, filter (including multiple filters), cursor or limit' }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing exact permission in this scope }
         '503': { description: Storage unavailable }
@@ -261,6 +261,10 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Dispatch' }
   schemas:
+    DirectoryUuid:
+      type: string
+      format: uuid
+      not: { const: '00000000-0000-0000-0000-000000000000' }
     OrderNumber:
       description: Sales-only number allocated at confirmation within one tenant and organization.
       type: string

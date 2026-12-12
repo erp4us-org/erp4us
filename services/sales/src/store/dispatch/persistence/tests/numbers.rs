@@ -1,0 +1,179 @@
+use super::{fixture, fixture_options, scope};
+use crate::store::{
+    Confirm, ConfirmOrder, Insert, SavedOrder, Store,
+    directory::{Entry, Filter},
+    scoped,
+};
+use erp4us_identity::Scope;
+use mongodb::{Client, bson::doc};
+use uuid::Uuid;
+
+async fn draft(orders: &Store, scope: Scope) -> Uuid {
+    let (mut order, _, _) = fixture();
+    let id = Uuid::new_v4();
+    order.draft.id = id;
+    order.input.id = id;
+    let order = SavedOrder::new(scope, order.input, order.draft);
+    assert!(matches!(
+        orders.insert(&order).await.unwrap(),
+        Insert::Created
+    ));
+    id
+}
+
+fn command(command_id: Uuid) -> ConfirmOrder {
+    ConfirmOrder {
+        command_id,
+        expected_revision: 1,
+    }
+}
+
+async fn confirm(orders: &Store, scope: Scope, id: Uuid, key: Uuid) -> Box<Entry> {
+    let Confirm::Saved(entry) = orders.confirm(scope, id, command(key), None).await.unwrap() else {
+        panic!("expected successful confirmation or exact replay");
+    };
+    entry
+}
+
+async fn lookup(orders: &Store, scope: Scope, number: &str) -> Vec<Uuid> {
+    orders
+        .directory(scope, Some(Filter::Number(number.into())), None, 25)
+        .await
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|entry| entry.order.id)
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires SALES_DISPATCH_TEST_MONGO_URI for a fresh database on a dedicated loopback replica set"]
+async fn mongo_allocates_scoped_order_numbers_atomically() {
+    let uri = std::env::var("SALES_DISPATCH_TEST_MONGO_URI").expect("dedicated test Mongo URI");
+    let db = Client::with_options(
+        fixture_options(&uri)
+            .await
+            .expect("isolated fixture settings"),
+    )
+    .unwrap()
+    .default_database()
+    .unwrap();
+    assert!(db.list_collection_names().await.unwrap().is_empty());
+
+    // Load the historical storage shape before building the new indexes.
+    let (legacy, request, _) = fixture();
+    let legacy_scope = Scope {
+        actor: legacy.created_by.parse().unwrap(),
+        ..scope(request)
+    };
+    let legacy_id = legacy.draft.id;
+    let legacy_key = legacy.confirmation.as_ref().unwrap().command_id;
+    db.collection("orders").insert_one(legacy).await.unwrap();
+    let orders = Store::open(db.clone()).await.unwrap();
+    let legacy_result = confirm(&orders, legacy_scope, legacy_id, legacy_key).await;
+    assert_eq!(legacy_result.order_number, None);
+    let (legacy_page, _) = orders
+        .directory(legacy_scope, Some(Filter::OrderId(legacy_id)), None, 25)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(legacy_page).unwrap(),
+        serde_json::json!([legacy_result])
+    );
+    assert!(
+        db.list_collection_names()
+            .await
+            .unwrap()
+            .iter()
+            .all(|name| name != "order_sequences")
+    );
+
+    let first = draft(&orders, legacy_scope).await;
+    let second = draft(&orders, legacy_scope).await;
+    let first_key = Uuid::new_v4();
+    let (one, replay, two) = tokio::join!(
+        confirm(&orders, legacy_scope, first, first_key),
+        confirm(&orders, legacy_scope, first, first_key),
+        confirm(&orders, legacy_scope, second, Uuid::new_v4()),
+    );
+    let first_number = one.order_number.as_deref().unwrap();
+    let second_number = two.order_number.as_deref().unwrap();
+    assert_eq!(one.order_number, replay.order_number);
+    assert_eq!(
+        serde_json::to_value(&one).unwrap(),
+        serde_json::to_value(&replay).unwrap(),
+    );
+    let mut numbers = [first_number, second_number];
+    numbers.sort_unstable();
+    assert_eq!(numbers, ["SO-00000001", "SO-00000002"]);
+
+    // The same number can exist in two organizations and in two tenants.
+    for foreign in [
+        Scope {
+            organization: Uuid::new_v4(),
+            ..legacy_scope
+        },
+        Scope {
+            tenant: Uuid::new_v4(),
+            ..legacy_scope
+        },
+    ] {
+        assert!(lookup(&orders, foreign, "SO-00000001").await.is_empty());
+        let id = draft(&orders, foreign).await;
+        let entry = confirm(&orders, foreign, id, Uuid::new_v4()).await;
+        assert_eq!(entry.order_number.as_deref(), Some("SO-00000001"));
+        assert_eq!(lookup(&orders, foreign, "SO-00000001").await, [id]);
+        assert!(lookup(&orders, foreign, "SO-00000002").await.is_empty());
+    }
+
+    // Inject an inconsistent counter in this disposable database. The unique
+    // index must reject the collision and abort the counter and outbox writes.
+    let collision = draft(&orders, legacy_scope).await;
+    let collision_key = Uuid::new_v4();
+    let counter = doc! { "_id": scoped(legacy_scope) };
+    orders
+        .sequences
+        .update_one(counter.clone(), doc! {"$set": {"last": 0_i64}})
+        .await
+        .unwrap();
+    let Err(error) = orders
+        .confirm(legacy_scope, collision, command(collision_key), None)
+        .await
+    else {
+        panic!("duplicate order number must abort the confirmation");
+    };
+    assert!(
+        matches!(&*error.kind, mongodb::error::ErrorKind::Command(error) if error.code == 11000)
+    );
+    assert!(
+        orders
+            .get(legacy_scope, collision)
+            .await
+            .unwrap()
+            .unwrap()
+            .confirmation
+            .is_none()
+    );
+    assert_eq!(
+        orders
+            .sequences
+            .find_one(counter.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .last,
+        0
+    );
+    orders
+        .sequences
+        .update_one(counter, doc! {"$set": {"last": 2_i64}})
+        .await
+        .unwrap();
+
+    let reopened = Store::open(db).await.unwrap();
+    assert_eq!(lookup(&reopened, legacy_scope, first_number).await, [first]);
+    let replay = confirm(&reopened, legacy_scope, first, first_key).await;
+    assert_eq!(replay.order_number, one.order_number);
+    let next = confirm(&reopened, legacy_scope, collision, collision_key).await;
+    assert_eq!(next.order_number.as_deref(), Some("SO-00000003"));
+}
