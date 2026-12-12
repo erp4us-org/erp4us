@@ -1,19 +1,20 @@
 """Use live Sales, Inventory, MongoDB and JetStream in the joined CI stack."""
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from threading import Barrier
 from uuid import uuid4
 
-from delivery import eventually
+from delivery import broker_probe, eventually
 from identity_fixture import ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
-from sales_confirmation import STREAM
+from sales_confirmation import STREAM, SUBJECT, js_query
 from sales_drafts import post
 from sales_inventory import (
     COMPOSE, INVENTORY, WAREHOUSE, broker_request, by_event, confirmed, lookup, manage,
     replay_confirmation,
 )
-from smoke import mongo_eval, request, wait_until_ready
+from smoke import env, mongo_eval, request, wait_until_ready
 
 SKU = "NM-1000"
 WAREHOUSES = "/warehouses"
@@ -91,6 +92,32 @@ def check_outcome(order, command, outcome, expected):
     ]
 
 
+def check_altered_replay(order, sequence):
+    retained = js_query("MSG.GET", {"seq": sequence})["message"]
+    event = json.loads(base64.b64decode(retained["data"]))
+    assert event["messageId"] == order["confirmation_event_id"]
+    event["payload"]["pieces"] = "9"
+    payload = json.dumps(event, separators=(",", ":"), ensure_ascii=True)
+    original = base64.b64decode(retained["hdrs"]).decode()
+    headers = original.strip("\r\n").split("\r\n")
+    headers = [field for field in headers if not field.lower().startswith("nats-msg-id:")]
+    dedup_key = f"replay-{sequence}-{event['messageId']}"
+    wire = "\r\n".join([*headers, f"Nats-Msg-Id: {dedup_key}", "", ""])
+    inbox = f"_INBOX.located-admission-test.{uuid4().hex}"
+    lines = broker_probe(COMPOSE, "provisioner", env["DEV_NATS_ADMIN_PASSWORD"], [
+        f"SUB {inbox} 1", f"HPUB {SUBJECT} {inbox} {len(wire)} {len(wire) + len(payload)}",
+        wire + payload,
+    ]).splitlines()
+    index = next(i for i, line in enumerate(lines) if line.startswith(f"MSG {inbox} "))
+    altered_sequence = json.loads(lines[index + 1])["seq"]
+    assert altered_sequence > sequence
+    selector = {"_id": f"{STREAM}:{altered_sequence}", "reason": "conflicting-confirmation"}
+    eventually(lambda: mongo_eval(COMPOSE, (
+        "print(db.getSiblingDB('inventory').sales_quarantine.countDocuments("
+        f"{json.dumps(selector)}))"
+    )), "changed confirmation rejected")
+
+
 def main():
     if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         raise RuntimeError("Run against a fresh, explicitly named test stack")
@@ -150,7 +177,7 @@ def main():
         _, west_outcome = inventory(path(west), 201, method="PUT", body=west_command)
         check_outcome(west, west_command, west_outcome, [(west_bins["C"], 7)])
         inventory(target, 409, method="PUT", body=west_command)
-        inventory(target, 409, method="PUT", body=main_command, subject="synthetic-admission-no-sales")
+        inventory(target, 403, method="PUT", body=main_command, subject="synthetic-admission-no-sales")
         for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
             inventory(target, 404, scope=scope)
         assert lookup(first)[0] == 404  # No legacy projection or handoff for a located line.
@@ -166,6 +193,7 @@ def main():
     eventually(lambda: broker_request(f"$JS.API.CONSUMER.INFO.{STREAM}.inventory-sales-v1", {})
                ["ack_floor"]["stream_seq"] >= replayed, "located confirmation replay consumed")
     assert by_event(west, "sales_inbox") == 1
+    check_altered_replay(west, replayed)
     assert inventory(path(west), 200, method="PUT", body=west_command)[1] == west_outcome
     assert lookup(legacy)[2] == legacy_before
     assert observe(main_command)["total"] == {"physical": "11", "available": "2", "reserved": "9"}

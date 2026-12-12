@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from delivery import broker_probe, eventually
 from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, token
-from sales_confirmation import SUBJECT, STREAM, js_query
+from sales_confirmation import SUBJECT, STREAM, js_query, mongo_confirmation
 from sales_drafts import ORDERS, ORIGIN as SALES, post
 from smoke import env, mongo_eval, request, wait_until_ready
 
@@ -60,6 +60,8 @@ def by_event(order, collection):
 
 def replay_confirmation(order):
     """Model loss of the acknowledgement update after a successful publish."""
+    eventually(lambda: mongo_confirmation(order["id"]).get("published_at"),
+               "original acknowledgement persisted by Sales")
     previous_sequence = js_query("INFO", {})["state"]["last_seq"]
     selector = {"tenant_id": TENANT, "organization_id": ORGANIZATION, "draft.id": order["id"],
                 "confirmation.message_id": order["confirmation_event_id"], "confirmation.pending": False}

@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 pub(crate) use sales::{read_confirmed, sales_peer};
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Command {
     pub warehouse_id: Uuid,
@@ -96,9 +96,16 @@ pub(super) async fn lookup(
         .find_one(doc! {"_id": key(scope, order, line)})
         .await?;
     match (row, command) {
-        (Some(row), Some(command)) => replay(&row, scope, command).map(Some),
         (Some(row), None) => admission(&row),
-        (None, _) => Ok(None),
+        (Some(row), Some(command))
+            if row.contains_key("locatedAdmission")
+                && row.get_str("actor") == Ok(scope.actor.to_string().as_str()) =>
+        {
+            replay(&row, scope, command).map(Some)
+        }
+        // A caller without Sales read access must not be able to probe whether
+        // someone else already admitted this line. Check with Sales first.
+        _ => Ok(None),
     }
 }
 

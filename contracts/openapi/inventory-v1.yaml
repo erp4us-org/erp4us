@@ -8,8 +8,8 @@ security:
 paths:
   /v1/inventory/order-admissions/{order_id}/{line_id}:
     parameters:
-      - $ref: '#/components/parameters/Tenant'
-      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
       - { in: path, name: order_id, required: true, schema: { type: string, format: uuid } }
       - { in: path, name: line_id, required: true, schema: { type: string, format: uuid } }
     put:
@@ -41,7 +41,7 @@ paths:
         '400': { description: 'Invalid scope, identifier or command.' }
         '401': { description: Missing or invalid bearer token. }
         '403': { description: Missing Inventory or Sales permission in the verified scope. }
-        '404': { description: Unknown scoped order, line or warehouse. }
+        '404': { description: 'Unknown scoped order, line or warehouse.' }
         '409': { description: 'Stale or ineligible order or warehouse, incompatible stock, or conflicting admission.' }
         '413': { description: Command exceeds the body limit. }
         '415': { description: Unsupported media type. }
