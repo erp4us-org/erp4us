@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from identity_fixture import EXTERNAL_ORGANIZATION, OTHER_TENANT, token
@@ -19,6 +20,10 @@ COMPOSE = [
 
 def post(document):
     return request(ORDERS, json.dumps(document).encode(), origin=ORIGIN)
+
+
+def directory(**query):
+    return request(f"/v1/sales/order-directory?{urlencode(query)}", origin=ORIGIN)
 
 
 def main():
@@ -72,10 +77,27 @@ def main():
     assert status == 200 and page["items"][0]["id"] > first
     assert page["items"][0]["id"] <= second
 
+    status, _, first_page = directory(customer_code=atlas["code"], limit=1)
+    assert status == 200 and len(first_page["items"]) == 1
+    after = first_page["items"][0]["order"]["id"]
+    assert first_page["next_after"] == after
+    status, _, second_page = directory(customer_code=atlas["code"], limit=1, after=after)
+    assert status == 200 and len(second_page["items"]) == 1
+    assert second_page["items"][0]["order"]["id"] > after
+    expected = {"items": [{"order_number": None, "order": saved}], "next_after": None}
+    assert directory(order_id=draft["id"])[2] == expected
+    assert directory(order_id=draft["id"], after=draft["id"])[2] == {"items": [], "next_after": None}
+    for query in ({"customer_id": atlas["id"]}, {"sku": "NM-1000"}):
+        assert expected["items"][0] in directory(**query, limit=50)[2]["items"]
+    for query in ({"customer_id": atlas["id"], "customer_code": atlas["code"]},
+                  {"order_number": "SO-00000000"}, {"sku": "$ne"}, {"limit": 51}):
+        assert directory(**query)[0] == 400
+
     try:
         subprocess.run([*COMPOSE, "stop", "manufacturing"], check=True, timeout=40)
         assert post(draft)[2] == saved  # Retry preserves the captured originals, not new owner data.
         assert post({**draft, "id": str(uuid4())})[0] == 503
+        assert directory(order_id=draft["id"])[2] == expected
     finally:
         subprocess.run([*COMPOSE, "start", "manufacturing"], check=True, timeout=40)
     subprocess.run([*COMPOSE, "restart", "sales"], check=True, timeout=40)
