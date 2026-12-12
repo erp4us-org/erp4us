@@ -24,6 +24,7 @@ mod exact_handoff_broker;
 mod legacy_stock;
 mod material_plan;
 mod netting;
+mod owner_http;
 mod preview;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod production_wire;
