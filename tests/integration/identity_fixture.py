@@ -95,6 +95,9 @@ def initialize():
     os.umask(0o077)
     DIRECTORY.mkdir()
     jwks = create_issuer(KEY)
+    quote_permissions = ["sales.quotation.read", "sales.quotation.draft.write",
+                         "sales.quotation.issue", "sales.quotation.record-decision",
+                         "sales.quotation.convert"]
     policy = {"issuer": ISSUER, "audience": AUDIENCE, "principals": {
         "synthetic-writer": {"actor_id": ACTOR, "grants": [
             {
@@ -106,6 +109,7 @@ def initialize():
                     "master-data.partner.addresses.write", "master-data.partner.roles.assign",
                     "master-data.partner.details.write",
                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
+                    *quote_permissions,
                     "sales.order.confirm", "inventory.reservation.read",
                     "inventory.material-plan.read", "inventory.material-plan.create",
                     "inventory.material-plan.send", "procurement.proposal.read",
@@ -218,6 +222,20 @@ def initialize():
         "synthetic-sales-observer": {"actor_id": "9c8188df-9a86-4359-84a8-fd9df8eb0966",
                                      "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                                                  "permissions": ["sales.order.read"]}]},
+        "synthetic-quotation-observer": {
+            "actor_id": "471eb82f-06b0-4b14-a2e4-af0eeeb6786d",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["sales.quotation.read", "sales.quotation.convert"]}],
+        },
+        "synthetic-quotation-operator": {
+            "actor_id": "37bdb3b5-31a4-4e07-9c20-54a479e86145",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [*quote_permissions, "sales.order.read", "sales.order.draft.create"]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
         "synthetic-planning-reader": {
             "actor_id": "55842668-c776-45ae-8387-5418cb0306a4",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
