@@ -316,7 +316,10 @@ def main():
 
             original = asyncio.run(commit_without_ack(url, passwords, env, inventory_env, count_rows))
             configure_broker(config, passwords, acknowledge=True)
-            assert restart() == port
+            # Docker can reassign an automatically published port on restart.
+            url = f"nats://127.0.0.1:{restart()}"
+            env["REGISTRY_SHORTAGE_NATS_URL"] = url
+            inventory_env["NATS_URL"] = url
             asyncio.run(after_restart(url, passwords, env, inventory_env, original, count_rows))
             assert count_rows() == "2"
             quarantine = mongo(
