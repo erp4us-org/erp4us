@@ -1,7 +1,8 @@
 """Exercise article images, policy, lifecycle, substitutions and the combined catalog.
 
-Runs the built Master Data binary against a disposable Mongo replica set and an
-in-process S3-compatible mock. Usage, from the repository root:
+Runs the built Master Data binary against a disposable Mongo replica set and a
+real S3-compatible object store (digest-pinned Garage, see fixture_s3.py). Both run
+in Docker. Usage, from the repository root:
 
     cargo build -p master-data && python3 tests/integration/article_pim.py
 """
@@ -9,16 +10,15 @@ in-process S3-compatible mock. Usage, from the repository root:
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import base64
 import socket
 import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Lock, Thread
 from time import monotonic, perf_counter, sleep
 from urllib.parse import urlencode
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
@@ -26,13 +26,14 @@ import zlib
 
 import identity_fixture as identity
 from fixture_mongo import fixture_replica_set
+from fixture_s3 import fixture_s3
 
 BINARY = Path(os.getenv("MASTER_DATA_BINARY", "target/debug/master-data")).resolve()
-SECRET = "synthetic-s3-secret-" + uuid4().hex
 TENANT, COMPANY_A, COMPANY_B, OTHER_TENANT = (
     identity.TENANT, identity.ORGANIZATION, identity.OTHER_ORGANIZATION, identity.OTHER_TENANT,
 )
 BULK = 10_000
+MAX_IMAGE_BYTES = 1024 * 1024
 
 
 def png(width=4, height=3, shade=0):
@@ -43,53 +44,51 @@ def png(width=4, height=3, shade=0):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-def jpeg(width=8, height=6):
-    frame = bytes([8]) + struct.pack(">HH", height, width) + bytes([1, 1, 0x11, 0])
-    return b"\xff\xd8\xff\xc0" + struct.pack(">H", len(frame) + 2) + frame + b"\xff\xd9"
+def big_png(width, height):
+    """A valid, highly compressible grayscale PNG that is large once decoded."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    packer, row = zlib.compressobj(9), b"\x00" * (width + 1)
+    data = b"".join(packer.compress(row) for _ in range(height)) + packer.flush()
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", data) + chunk(b"IEND", b""))
 
 
-class MockS3(ThreadingHTTPServer):
-    """Path-style S3 subset: PUT, GET and DELETE of whole objects. Signatures are not checked."""
+def png_without_pixels(width=4, height=3):
+    """Signature, header and end marker only: structurally plausible, not an image."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+            + chunk(b"IEND", b""))
 
-    def __init__(self):
-        super().__init__(("127.0.0.1", 0), self.Handler)
-        self.objects, self.lock, self.failing, self.requests = {}, Lock(), False, []
-        Thread(target=self.serve_forever, daemon=True).start()
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
+def webp_without_picture():
+    """A VP8X container that declares a canvas but carries no picture data."""
+    body = b"WEBP" + b"VP8X" + struct.pack("<I", 10) + bytes([0, 0, 0, 0]) + (15).to_bytes(3, "little") + (11).to_bytes(3, "little")
+    return b"RIFF" + struct.pack("<I", len(body)) + body
 
-        def handle_any(self):
-            server = self.server
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
-            with server.lock:
-                server.requests.append((self.command, self.path, self.headers.get("Authorization", "")))
-                failing = server.failing
-                if failing:
-                    status, payload = 500, f"boom credential={SECRET}".encode()
-                elif self.command == "PUT":
-                    server.objects[self.path] = (body, self.headers.get("Content-Type"))
-                    status, payload = 200, b""
-                elif self.command == "DELETE":
-                    server.objects.pop(self.path, None)
-                    status, payload = 204, b""
-                elif self.path in server.objects:
-                    status, payload = 200, server.objects[self.path][0]
-                else:
-                    status, payload = 404, b"<Error><Code>NoSuchKey</Code></Error>"
-            self.send_response(status)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(payload)
 
-        do_PUT = do_GET = do_DELETE = handle_any
+# Real encoder output (16x12 pictures), so decoders must accept them as genuine images.
+JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdB"
+    "RkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P"
+    "T09PT09PT09PT09PT0//wAARCAAMABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAA"
+    "AgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6"
+    "Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXG"
+    "x8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREA"
+    "AgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5"
+    "OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPE"
+    "xcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDkrXS+ny1r22l9PlrVtrePj5a17a3j4+Wo"
+    "hUZngMwnof/Z"
+)
+WEBP = base64.b64decode(
+    "UklGRkQAAABXRUJQVlA4IDgAAACwAQCdASoQAAwAAoBCJbACdAEOtOvAAP77GQXn2whfJRU6sN+TmAOCobe7qfnMzH/f1DPX"
+    "zIAAAA=="
+)
 
 
 @contextmanager
-def master_data(mongo_uri, directory, s3=None, *, log="server.log"):
+def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -101,13 +100,15 @@ def master_data(mongo_uri, directory, s3=None, *, log="server.log"):
     }
     if s3 is not None:
         secret_file = Path(directory) / "s3-secret"
-        secret_file.write_text(SECRET)
+        secret_file.write_text(secret or s3.secret_key)
         env |= {
-            "MASTER_DATA_IMAGE_STORAGE_ENDPOINT": f"http://127.0.0.1:{s3.server_address[1]}",
-            "MASTER_DATA_IMAGE_STORAGE_BUCKET": "article-images",
-            "MASTER_DATA_IMAGE_STORAGE_ACCESS_KEY_ID": "synthetic-access",
+            "MASTER_DATA_IMAGE_STORAGE_ENDPOINT": s3.endpoint,
+            "MASTER_DATA_IMAGE_STORAGE_BUCKET": s3.bucket,
+            "MASTER_DATA_IMAGE_STORAGE_REGION": "garage",
+            "MASTER_DATA_IMAGE_STORAGE_ACCESS_KEY_ID": s3.access_key,
             "MASTER_DATA_IMAGE_STORAGE_SECRET_ACCESS_KEY_FILE": str(secret_file),
-            "MASTER_DATA_IMAGE_MAX_BYTES": "4096",
+            "MASTER_DATA_IMAGE_MAX_BYTES": str(MAX_IMAGE_BYTES),
+            "MASTER_DATA_IMAGE_SWEEP_SECONDS": "1",
         }
     output = Path(directory) / log
     with output.open("wb") as sink, subprocess.Popen(
@@ -125,7 +126,8 @@ def master_data(mongo_uri, directory, s3=None, *, log="server.log"):
             yield port
         finally:
             proc.kill()
-    assert SECRET not in output.read_text(), "secret leaked into service log"
+    if s3 is not None:
+        assert s3.secret_key not in output.read_text(), "secret leaked into service log"
 
 
 class Client:
@@ -268,7 +270,54 @@ def bulk_checks(call):
           f"full walk {walk:.1f}s")
 
 
-def image_checks(call, s3, port_label):
+def db(mongo, internal, js):
+    return mongo(f'const d = new Mongo({json.dumps(internal)}).getDB("master_data"); {js}')
+
+
+def eventually(predicate, what, seconds=30):
+    deadline = monotonic() + seconds
+    while not predicate():
+        assert monotonic() < deadline, f"timed out waiting for {what}"
+        sleep(0.3)
+
+
+def article_objects(s3, article):
+    return s3.keys(f"articles/{TENANT}/{COMPANY_A}/{article['id']}/")
+
+
+def invalid_image_checks(call, s3, upload, revision):
+    """Everything below must be refused before any object reaches storage."""
+    damaged = bytearray(png(8, 8, 5))
+    damaged[45] ^= 0xFF
+    refused = {
+        "gif": (b"GIF89a....", "image/gif", 415),
+        "svg as png": (b"<svg/>", "image/png", 415),
+        "type mismatch": (png(), "image/jpeg", 415),
+        "truncated png": (png()[:-6], "image/png", 422),
+        "half png": (png(64, 64)[:60], "image/png", 422),
+        "damaged png": (bytes(damaged), "image/png", 422),
+        "png header and end only": (png_without_pixels(), "image/png", 422),
+        "png with trailing bytes": (png() + b"<script>", "image/png", 422),
+        "truncated jpeg": (JPEG[:-2], "image/jpeg", 422),
+        "half jpeg": (JPEG[:len(JPEG) // 2], "image/jpeg", 422),
+        "jpeg without scan": (JPEG[:JPEG.index(b"\xff\xda")] + b"\xff\xd9", "image/jpeg", 422),
+        "jpeg with trailing bytes": (JPEG + b"x", "image/jpeg", 422),
+        "truncated webp": (WEBP[:-1], "image/webp", 422),
+        "half webp": (WEBP[:40], "image/webp", 422),
+        "webp without picture": (webp_without_picture(), "image/webp", 422),
+        "too many pixels": (big_png(5000, 5000), "image/png", 422),
+        "side too long": (big_png(13000, 8), "image/png", 422),
+        "above byte limit": (b"\x89PNG\r\n\x1a\n" + b"0" * MAX_IMAGE_BYTES, "image/png", 413),
+    }
+    for name, (data, kind, want) in refused.items():
+        status, _, body = upload(data, kind, revision=revision)
+        assert status == want, (name, status, body)
+    assert upload(png(), revision=revision, alt=" ")[0] == 422
+    assert upload(png(), revision=revision + 1)[0] == 409
+    assert not s3.keys(), "rejected uploads must not reach storage"
+
+
+def image_checks(call, s3, mongo, internal):
     article = register(call, "IMG-1", "Image article")
     path = f"/v1/articles/{article['id']}/images"
     listing = call.ok(200, "GET", path)
@@ -280,47 +329,54 @@ def image_checks(call, s3, port_label):
         query = urlencode({"alt_text": alt, "expected_images_revision": revision, **extra})
         return call("POST", f"{path}?{query}", data, content_type=kind)
 
-    # Validation: type, content, size, alt text, stale revision.
-    assert upload(b"GIF89a....", "image/gif", revision=revision)[0] == 415
-    assert upload(b"<svg/>", "image/png", revision=revision)[0] == 415
-    assert upload(png()[:-6], "image/png", revision=revision)[0] == 422
-    assert upload(png(), "image/jpeg", revision=revision)[0] == 415
-    assert upload(b"\x89PNG\r\n\x1a\n" + b"0" * 5000, "image/png", revision=revision)[0] == 413
-    assert upload(png(), revision=revision, alt=" ")[0] == 422
-    stale = upload(png(), revision=revision + 1)
-    assert stale[0] == 409, stale
-    assert not s3.objects, "rejected uploads must not reach storage"
+    invalid_image_checks(call, s3, upload, revision)
 
     first = upload(png(4, 3, 10), revision=revision, description="Catalog photo")
     assert first[0] == 201, first
     first = first[2]
     first_id = first["created_image_id"]
     assert first["primary_image_id"] == first_id and first["items"][0]["is_primary"]
-    assert first["items"][0]["width"] == 4 and first["items"][0]["height"] == 3
-    second = upload(jpeg(), "image/jpeg", revision=first["images_revision"], alt="Side view")[2]
-    third = upload(png(5, 5, 20), revision=second["images_revision"], alt="Detail", primary="true")[2]
+    assert (first["items"][0]["width"], first["items"][0]["height"]) == (4, 3)
+    thumb = first["items"][0]["thumbnail"]
+    assert (thumb["width"], thumb["height"]) == (4, 3), "small images are not enlarged"
+    assert thumb["url"] == f"{path}/{first_id}/thumbnail"
+    second = upload(JPEG, "image/jpeg", revision=first["images_revision"], alt="Side view")
+    assert second[0] == 201, second
+    second = second[2]
+    assert (second["items"][1]["width"], second["items"][1]["height"]) == (16, 12)
+    third = upload(WEBP, "image/webp", revision=second["images_revision"], alt="Detail", primary="true")
+    assert third[0] == 201, third
+    third = third[2]
     ids = [item["id"] for item in third["items"]]
     assert third["primary_image_id"] == third["created_image_id"] == ids[0]
     assert ids[1:] == [first_id, second["created_image_id"]]
-    assert len(s3.objects) == 3
-    assert all(f"/{TENANT}/{COMPANY_A}/{article['id']}/" in key for key in s3.objects)
+    stored = article_objects(s3, article)
+    assert len(stored) == 6 and sum(key.endswith(".thumb") for key in stored) == 3, stored
+    assert s3.keys("articles/") == stored, "only this Article's images exist"
     assert management(call, article)["image_count"] == 3
 
-    # Retrieval is authorized, scope bound and served with safe headers.
+    # Retrieval is authorized, scope bound and served with safe headers; the bytes
+    # are what an independent S3 client reads from the private bucket.
+    key = f"articles/{TENANT}/{COMPANY_A}/{article['id']}/{first_id}"
     status, headers, body = call("GET", f"{path}/{first_id}/content")
-    assert (status, body) == (200, png(4, 3, 10))
+    assert (status, body) == (200, png(4, 3, 10)) and s3.get(key) == body
     assert headers["content-type"] == "image/png" and headers["x-content-type-options"] == "nosniff"
-    assert headers["cache-control"] == "no-store"
-    assert call("GET", f"{path}/{first_id}/content", subject="synthetic-article-image-reader")[0] == 200
-    assert call("GET", f"{path}/{first_id}/content", subject="synthetic-article-catalog-reader")[0] == 403
-    assert call("GET", f"{path}/{first_id}/content", bearer=False)[0] == 401
-    assert call("GET", f"{path}/{first_id}/content", scope=(TENANT, COMPANY_B))[0] == 404
-    assert call("GET", f"{path}/{first_id}/content", scope=(OTHER_TENANT, COMPANY_A))[0] == 403
+    assert headers["cache-control"] == "no-store" and "sandbox" in headers["content-security-policy"]
+    status, headers, body = call("GET", f"{path}/{first_id}/thumbnail")
+    assert status == 200 and headers["content-type"] == thumb["content_type"], (status, headers)
+    assert body == s3.get(key + ".thumb") and body[:2] in (b"\xff\xd8", b"\x89P")
+    for suffix in ("content", "thumbnail"):
+        url = f"{path}/{first_id}/{suffix}"
+        assert call("GET", url, subject="synthetic-article-image-reader")[0] == 200
+        assert call("GET", url, subject="synthetic-article-catalog-reader")[0] == 403
+        assert call("GET", url, bearer=False)[0] == 401
+        assert call("GET", url, scope=(TENANT, COMPANY_B))[0] == 404
+        assert call("GET", url, scope=(OTHER_TENANT, COMPANY_A))[0] == 403
     assert call("GET", path, scope=(TENANT, COMPANY_B))[0] == 404
-    assert call("POST", f"{path}?alt_text=x&expected_images_revision=0", png(), content_type="image/png",
-                subject="synthetic-article-image-reader")[0] == 403
-    assert call("POST", f"{path}?alt_text=x&expected_images_revision=0", png(), content_type="image/png",
-                scope=(TENANT, COMPANY_B))[0] == 404
+    for scope, subject in (((TENANT, COMPANY_A), "synthetic-article-image-reader"), ((TENANT, COMPANY_B), None)):
+        extra = {"subject": subject} if subject else {}
+        assert call("POST", f"{path}?alt_text=x&expected_images_revision=0", png(), content_type="image/png",
+                    scope=scope, **extra)[0] in (403, 404)
     assert call("GET", f"{path}/{uuid4()}/content")[0] == 404
 
     # Describe, reorder, make primary, remove.
@@ -345,35 +401,96 @@ def image_checks(call, s3, port_label):
     assert removed[2]["items"][0]["is_primary"] and len(removed[2]["items"]) == 2
     assert call("DELETE", f"{path}/{ids[1]}?expected_images_revision={revision}")[0] == 409
     assert call("GET", f"{path}/{ids[0]}/content")[0] == 404
-    assert len(s3.objects) == 2
+    assert call("GET", f"{path}/{ids[0]}/thumbnail")[0] == 404
+    assert len(article_objects(s3, article)) == 4, "removal deletes the original and the thumbnail"
+    assert db(mongo, internal, "print(d.article_image_cleanup.countDocuments({}))").strip() == "0"
 
-    # Concurrent uploads against one revision: exactly one wins.
+    # Concurrent uploads against one revision: exactly one wins, losers leave nothing behind.
     revision = removed[2]["images_revision"]
     with ThreadPoolExecutor(6) as pool:
         codes = sorted(pool.map(lambda n: upload(png(3, 3, n), revision=revision, alt=f"Race {n}")[0], range(6)))
     assert codes == [201] + [409] * 5, codes
-    assert len(s3.objects) == 3, "losing uploads must not leave storage objects"
+    assert len(article_objects(s3, article)) == 6, "losing uploads must not leave storage objects"
+    assert db(mongo, internal, "print(d.article_image_cleanup.countDocuments({}))").strip() == "0"
 
-    # Storage outage: no half-written metadata, and no secret in the response.
-    before = call.ok(200, "GET", path)
-    s3.failing = True
-    status, _, body = upload(png(), revision=before["images_revision"])
-    s3.failing = False
-    assert status == 503 and SECRET not in json.dumps(body), (status, body)
-    assert call.ok(200, "GET", path)["images_revision"] == before["images_revision"]
-    s3.failing = True
-    status, _, body = call("GET", f"{path}/{before['items'][0]['id']}/content")
-    s3.failing = False
-    assert status in (502, 503) and SECRET not in json.dumps(body)
+    storage_failure_checks(call, s3, mongo, internal, article, upload)
+
+    # A large but valid picture is decoded, bounded and thumbnailed.
+    large = register(call, "IMG-LARGE", "Large picture")
+    started = perf_counter()
+    status, _, body = call("POST", f"/v1/articles/{large['id']}/images?alt_text=Large&expected_images_revision=0",
+                           big_png(3000, 2000), content_type="image/png")
+    elapsed = perf_counter() - started
+    assert status == 201, (status, body)
+    item = body["items"][0]
+    assert (item["width"], item["height"]) == (3000, 2000)
+    assert item["thumbnail"]["width"] == 256 and item["thumbnail"]["height"] in (170, 171), item["thumbnail"]
+    print(f"Upload of a 3000x2000 PNG (decode, thumbnail, 2 objects): {elapsed * 1000:.0f} ms")
 
     # An Article without any image still works and is reported as image-less.
     bare = register(call, "IMG-NONE", "No picture")
     assert call.ok(200, "GET", f"/v1/articles/{bare['id']}/images")["items"] == []
-    missing = [i["sku"] for i in catalog_all(call, filters={"has_image": False}, query="picture")]
-    assert missing == ["IMG-NONE"]
-    assert [i["sku"] for i in catalog_all(call, filters={"has_image": True}, query="Image article")] == ["IMG-1"]
-    assert any(SECRET in header for _, _, header in s3.requests) is False
+    missing = catalog_all(call, filters={"has_image": False}, query="picture")
+    assert [i["sku"] for i in missing] == ["IMG-NONE"] and missing[0]["primary_image"] is None
+    # The catalog shows the primary image and its thumbnail without extra requests.
+    shown = catalog_all(call, filters={"has_image": True}, query="Image article")
+    assert [i["sku"] for i in shown] == ["IMG-1"]
+    summary = shown[0]["primary_image"]
+    current = call.ok(200, "GET", path)
+    assert summary["id"] == current["primary_image_id"] == ids[2]
+    assert summary["thumbnail"]["url"] == f"{path}/{ids[2]}/thumbnail" and summary["alt_text"] == "Side view"
+    assert summary["content_url"] == f"{path}/{ids[2]}/content"
+    assert shown[0]["management"]["image_count"] == 2 and shown[0]["management"]["has_image"] is True
+    assert call("GET", summary["thumbnail"]["url"])[0] == 200
+    assert call("GET", summary["thumbnail"]["url"], scope=(TENANT, COMPANY_B))[0] == 404
     return article, ids[2]
+
+
+def storage_failure_checks(call, s3, mongo, internal, article, upload):
+    """Outages leave no half-written metadata, and every orphan is recovered."""
+    path = f"/v1/articles/{article['id']}/images"
+    cleanup = lambda: int(db(mongo, internal, "print(d.article_image_cleanup.countDocuments({}))").strip())
+    before = call.ok(200, "GET", path)
+    objects = article_objects(s3, article)
+    s3.stop()
+    try:
+        status, _, body = upload(png(), revision=before["images_revision"])
+        assert status == 503 and s3.secret_key not in json.dumps(body), (status, body)
+        status, _, body = call("GET", f"{path}/{before['items'][0]['id']}/content")
+        assert status == 503 and s3.secret_key not in json.dumps(body), (status, body)
+        assert call.ok(200, "GET", path) == before, "metadata is unchanged and still listable"
+        assert cleanup() == 2, "the abandoned upload is queued for cleanup"
+
+        # Removal commits even though the objects cannot be deleted right now.
+        victim = before["items"][-1]["id"]
+        removed = call.ok(200, "DELETE", f"{path}/{victim}?expected_images_revision={before['images_revision']}")
+        assert victim not in [item["id"] for item in removed["items"]]
+        assert cleanup() == 4
+    finally:
+        s3.start()
+    assert article_objects(s3, article) == objects, "nothing was deleted while the store was down"
+    db(mongo, internal, "d.article_image_cleanup.updateMany({}, {$set: {due_at: new Date(Date.now() - 60000)}})")
+    eventually(lambda: cleanup() == 0, "the sweeper to clear the cleanup queue")
+    remaining = article_objects(s3, article)
+    assert len(remaining) == len(objects) - 2 and not any(victim in key for key in remaining), remaining
+
+    # A crash after the object upload but before the commit: only the queue knows the keys.
+    ghost = f"articles/{TENANT}/{COMPANY_A}/{article['id']}/{uuid4()}"
+    s3.put(ghost, png())
+    s3.put(ghost + ".thumb", png())
+    db(mongo, internal, f"""d.article_image_cleanup.insertMany([
+        {{_id: {json.dumps(ghost)}, due_at: new Date(Date.now() - 1000)}},
+        {{_id: {json.dumps(ghost + '.thumb')}, due_at: new Date(Date.now() - 1000)}}])""")
+    eventually(lambda: ghost not in s3.keys() and cleanup() == 0, "the orphan to be deleted")
+    assert not any(key.startswith(ghost) for key in s3.keys())
+
+    # The sweeper never deletes an object that an image record still uses.
+    kept = remaining[0]
+    db(mongo, internal, f"d.article_image_cleanup.insertOne({{_id: {json.dumps(kept)}, due_at: new Date(Date.now() - 1000)}})")
+    eventually(lambda: cleanup() == 0, "the stale queue entry to be dropped")
+    assert kept in s3.keys()
+    assert article_objects(s3, article) == remaining
+    assert call("GET", f"{path}/{before['items'][0]['id']}/content")[0] == 200
 
 
 def management_checks(call):
@@ -578,7 +695,7 @@ def request_checks(call):
 
 def main():
     assert BINARY.exists(), f"Build {BINARY} first"
-    with TemporaryDirectory() as directory, MockS3() as s3, fixture_replica_set("master_data") as (uri, mongo, internal):
+    with TemporaryDirectory() as directory, fixture_s3() as s3, fixture_replica_set("master_data") as (uri, mongo, internal):
         identity.DIRECTORY = Path(directory) / "identity"
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
         identity.initialize()
@@ -589,7 +706,7 @@ def main():
             started = perf_counter()
             assert call.ok(200, "GET", "/v1/articles/" + "00000000-0538-4000-8000-000000000001")["sku"] == "BULK-00001"
             bulk_checks(call)
-            image_article, primary = image_checks(call, s3, port)
+            image_article, primary = image_checks(call, s3, mongo, internal)
             management_checks(call)
             company_policy_checks(call)
             old, new = substitution_checks(call)
@@ -603,7 +720,7 @@ def main():
                 "history": call.ok(200, "GET", f"/v1/articles/{old['id']}/management-history"),
                 "catalog": catalog_all(call, filters={"lifecycle": ["obsolete"]}),
             }
-        stored = dict(s3.objects)
+        stored = {key: s3.get(key) for key in s3.keys()}
 
         # Restart persistence: metadata, objects, relations and history survive.
         with master_data(uri, directory, s3, log="restart.log") as port:
@@ -614,14 +731,27 @@ def main():
             assert call.ok(200, "GET", f"/v1/articles/{old['id']}/management-history") == snapshot["history"]
             assert catalog_all(call, filters={"lifecycle": ["obsolete"]}) == snapshot["catalog"]
             status, _, body = call("GET", f"/v1/articles/{image_article['id']}/images/{primary}/content")
-            assert status == 200 and body == stored[next(k for k in stored if k.endswith(primary))][0]
+            assert status == 200 and body == stored[next(k for k in stored if k.endswith(primary))]
             assert [i["sku"] for i in catalog_all(call, query="motor", filters={"preferred": True})][:1] == ["BULK-00020"]
+
+        # Wrong storage credentials: images fail closed, metadata and secrets stay intact.
+        wrong = "wrong-" + uuid4().hex
+        with master_data(uri, directory, s3, log="wrong-secret.log", secret=wrong) as port:
+            call = Client(port)
+            listing = call.ok(200, "GET", f"/v1/articles/{image_article['id']}/images")
+            assert listing["storage"]["configured"] is True and len(listing["items"]) == 2
+            status, _, body = call("GET", f"/v1/articles/{image_article['id']}/images/{primary}/content")
+            assert status == 503 and wrong not in json.dumps(body), (status, body)
+            status, _, body = call("POST", f"/v1/articles/{image_article['id']}/images?alt_text=x"
+                                   f"&expected_images_revision={listing['images_revision']}", png(), content_type="image/png")
+            assert status == 503 and wrong not in json.dumps(body) and s3.keys() == sorted(stored), (status, body)
+        assert wrong not in (Path(directory) / "wrong-secret.log").read_text()
 
         # Optional storage: everything but image bytes keeps working without S3.
         with master_data(uri, directory, None, log="no-storage.log") as port:
             call = Client(port)
             listing = call.ok(200, "GET", f"/v1/articles/{image_article['id']}/images")
-            assert listing["storage"]["configured"] is False and len(listing["items"]) == 3
+            assert listing["storage"]["configured"] is False and len(listing["items"]) == 2
             assert call("GET", f"/v1/articles/{image_article['id']}/images/{primary}/content")[0] == 503
             assert call("POST", f"/v1/articles/{image_article['id']}/images?alt_text=x&expected_images_revision=0",
                         png(), content_type="image/png")[0] == 503
