@@ -150,6 +150,30 @@ def settlement_count(order):
     ))
 
 
+def check_journal_failure(order, command, warehouse):
+    collection = "db.getSiblingDB('inventory')"
+    previous = mongo_eval(COMPOSE, (
+        f"print(JSON.stringify({collection}.getCollectionInfos({{name: 'stock_movements'}})[0]"
+        ".options.validator || {}))"
+    ))
+
+    def set_validator(validator):
+        assert mongo_eval(COMPOSE, (
+            f"print({collection}.runCommand({{collMod: 'stock_movements', "
+            f"validator: {json.dumps(validator)}}}).ok)"
+        )) == 1
+
+    before = observe(warehouse)
+    set_validator({"_id.kind": {"$ne": "located-order-settlement"}})
+    try:
+        # Fail the final write after both bin updates. Neither may commit.
+        settle(order, 503, command)
+        assert observe(warehouse) == before
+        assert settlement_count(order) == 0
+    finally:
+        set_validator(previous)
+
+
 def settle_commitments(main_outcomes, west, west_outcome, legacy, main_bins,
                        main_command, west_command, hold, root):
     allocated, original = next(row for row in main_outcomes if row[1]["allocated"] == "7")
@@ -187,6 +211,7 @@ def settle_commitments(main_outcomes, west, west_outcome, legacy, main_bins,
     consume = review(allocated, original, "consume")
     assert consume["expected_warehouse_revision"] == start_revision + 1
     assert observe(main_command)["total"] == {"physical": "11", "available": "2", "reserved": "9"}
+    check_journal_failure(allocated, consume, main_command)
 
     barrier = Barrier(2, timeout=15)
     def consume_once(_):
@@ -212,6 +237,7 @@ def settle_commitments(main_outcomes, west, west_outcome, legacy, main_bins,
     }
     assert observe(main_command)["total"] == {"physical": "4", "available": "2", "reserved": "2"}
     settle(allocated, 409, dict(consume, action="release"))
+    settle(allocated, 409, dict(consume, reason="Changed after posting"))
     settle(allocated, 409, consume, subject=SETTLER)
 
     zero_command = review(zero, zero_original, "consume")
@@ -247,6 +273,9 @@ def settle_commitments(main_outcomes, west, west_outcome, legacy, main_bins,
         assert settle(order, 200, command, subject=actor)[1] == saved
         _, lifecycle = inventory(path(order) + "/settlement", 200)
         assert lifecycle["admission"] == outcome and lifecycle["settlement"] == saved
+        assert lifecycle["current_warehouse_revision"] == (
+            west_command["expected_warehouse_revision"] if order == west else start_revision + 2
+        )
         assert inventory(path(order), 200)[1] == outcome
         admission_command = (west_command if order == west else main_command)
         assert inventory(path(order), 200, method="PUT", body=admission_command)[1] == outcome

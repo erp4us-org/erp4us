@@ -176,7 +176,7 @@ async fn close_once(
         return Err(Error::custom(Reject::Conflict));
     }
 
-    let effects = post(db, session, *scope, &original, command.action).await?;
+    let effects = settle_bins(db, session, *scope, &original, command.action).await?;
     let recorded_at = DateTime::now();
     let settlement = Settlement {
         intent: command.clone(),
@@ -198,7 +198,7 @@ async fn close_once(
     Ok((settlement, true))
 }
 
-async fn post(
+async fn settle_bins(
     db: &Database,
     session: &mut ClientSession,
     scope: Scope,

@@ -136,8 +136,8 @@ bearer to Sales.
 Existing admissions can be settled without a data migration. Restore layouts,
 balances, reservations, `stock_movements`, guards and inbox together. Before
 rolling back to an Inventory binary without order settlement, settle any open
-located commitments; on rollback their holds remain allocated and only this
-version can close them.
+located commitments. An open hold retained after rollback still occupies its
+original bins and requires a settlement-capable binary to close it.
 
 This proof records Inventory actuals, not a Sales shipment, Sales order
 cancellation or Manufacturing material issue. Sales ship-complete expects
@@ -155,6 +155,19 @@ The [joined Compose proof](../../tests/integration/inventory_order_admission.py)
 runs in CI's `compose-business` job. It uses live Sales, Inventory, MongoDB
 and JetStream on the isolated stack with the
 [admission overlay](../../tests/integration/compose.order-admission.yaml).
+On a disposable project initialized through the preceding Sales-to-Inventory
+steps in [the CI workflow](../../.github/workflows/ci.yml), run:
+
+```sh
+compose_admission() {
+  docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml \
+    -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml \
+    -f tests/integration/compose.order-admission.yaml "$@"
+}
+compose_admission up --no-build -d inventory
+python3 tests/integration/inventory_order_admission.py
+compose_admission down --volumes
+```
 
 ## NovaMotion Automation Inventory proof
 
