@@ -1,4 +1,7 @@
-use super::{Layout, Location, MAX_PAGE, Reject, Warehouse, stock, store, valid_code, valid_name};
+use super::{
+    Layout, Location, MAX_PAGE, Reject, Warehouse, journal, stock, store, transfer, valid_code,
+    valid_name,
+};
 use crate::{
     netting,
     query::{Inventory, authorize},
@@ -7,7 +10,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
-    routing::get,
+    routing::{get, post},
 };
 use mongodb::error::Result as MongoResult;
 use serde::{Deserialize, Serialize};
@@ -18,6 +21,9 @@ const READ: &str = "inventory.warehouse.read";
 const WRITE: &str = "inventory.warehouse.write";
 const STOCK_READ: &str = "inventory.warehouse-stock.read";
 const PLACE_STOCK: &str = "inventory.warehouse-stock.place";
+const TRANSFER_STOCK: &str = "inventory.warehouse-stock.transfer";
+const REVERSE_TRANSFER: &str = "inventory.warehouse-stock.reverse";
+const READ_JOURNAL: &str = "inventory.warehouse-stock.journal.read";
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
     router
@@ -40,7 +46,19 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
         )
         .route(
             "/v1/inventory/warehouses/{warehouse_id}/stock-placements",
-            axum::routing::post(place_stock),
+            post(place_stock),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/stock-movements",
+            get(stock_movements),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/stock-transfers",
+            post(transfer_stock),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/stock-transfers/{transfer_id}/reversals",
+            post(reverse_transfer),
         )
 }
 
@@ -106,12 +124,16 @@ impl Browse {
                 code(value)?;
             }
         }
-        let limit = self.limit.unwrap_or(MAX_PAGE);
-        (1..=MAX_PAGE)
-            .contains(&limit)
-            .then_some(limit)
-            .ok_or(StatusCode::BAD_REQUEST)
+        page_limit(self.limit)
     }
+}
+
+fn page_limit(limit: Option<usize>) -> Result<usize, StatusCode> {
+    let limit = limit.unwrap_or(MAX_PAGE);
+    (1..=MAX_PAGE)
+        .contains(&limit)
+        .then_some(limit)
+        .ok_or(StatusCode::BAD_REQUEST)
 }
 
 #[derive(Serialize)]
@@ -398,6 +420,37 @@ async fn observe_stock(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct JournalQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn stock_movements(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+    Query(query): Query<JournalQuery>,
+) -> Result<Json<journal::Page>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ_JOURNAL)?;
+    let after = query
+        .after
+        .as_deref()
+        .map(journal::decode_cursor)
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    bounded(journal::list(
+        &state.db,
+        scope,
+        id(warehouse)?,
+        after,
+        page_limit(query.limit)?,
+    ))
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PlaceStock {
     movement_id: Uuid,
     location_id: Uuid,
@@ -424,14 +477,91 @@ async fn place_stock(
         direction: request.direction,
         quantity: netting::positive(&request.quantity).ok_or(StatusCode::BAD_REQUEST)?,
     };
-    let (result, created) =
-        bounded(stock::place(&state.db, scope, id(warehouse)?, command)).await?;
-    Ok((
+    bounded(stock::place(&state.db, scope, id(warehouse)?, command))
+        .await
+        .map(acknowledge)
+}
+
+fn acknowledge((movement, created): (stock::Posted, bool)) -> (StatusCode, Json<stock::Posted>) {
+    (
         if created {
             StatusCode::CREATED
         } else {
             StatusCode::OK
         },
-        Json(result),
-    ))
+        Json(movement),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferStock {
+    movement_id: Uuid,
+    source_location_id: Uuid,
+    destination_location_id: Uuid,
+    expected_revision: i32,
+    sku: String,
+    revision: Option<String>,
+    quantity: String,
+    business_reference: String,
+}
+
+async fn transfer_stock(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+    payload: Result<Json<TransferStock>, JsonRejection>,
+) -> Result<(StatusCode, Json<stock::Posted>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, TRANSFER_STOCK)?;
+    let request = body(payload)?;
+    let source = id(request.source_location_id)?;
+    let destination = id(request.destination_location_id)?;
+    if source == destination {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    name(&request.business_reference)?;
+    let command = transfer::Command {
+        movement_id: id(request.movement_id)?,
+        expected_revision: revision(request.expected_revision)?,
+        action: transfer::Action::Transfer(transfer::Transfer {
+            source,
+            destination,
+            item: stock_item(request.sku, request.revision)?,
+            quantity: netting::positive(&request.quantity).ok_or(StatusCode::BAD_REQUEST)?,
+            business_reference: request.business_reference,
+        }),
+    };
+    bounded(transfer::post(&state.db, scope, id(warehouse)?, command))
+        .await
+        .map(acknowledge)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReverseTransfer {
+    movement_id: Uuid,
+    expected_revision: i32,
+    reason: String,
+}
+
+async fn reverse_transfer(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path((warehouse, original)): Path<(Uuid, Uuid)>,
+    payload: Result<Json<ReverseTransfer>, JsonRejection>,
+) -> Result<(StatusCode, Json<stock::Posted>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, REVERSE_TRANSFER)?;
+    let request = body(payload)?;
+    name(&request.reason)?;
+    let command = transfer::Command {
+        movement_id: id(request.movement_id)?,
+        expected_revision: revision(request.expected_revision)?,
+        action: transfer::Action::Reverse {
+            original: id(original)?,
+            reason: request.reason,
+        },
+    };
+    bounded(transfer::post(&state.db, scope, id(warehouse)?, command))
+        .await
+        .map(acknowledge)
 }

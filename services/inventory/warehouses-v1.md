@@ -1,14 +1,17 @@
 # Inventory warehouse layout and stock
 
-Refs #526, #445, #24, #322, #345. An inventory steward can configure a site
-and its bins; a stock viewer can distinguish bin evidence from stock known
-only at warehouse level. A service-only company can leave the catalog empty.
+Refs #526, #528, #445, #24, #322, #345. An inventory steward can configure a
+warehouse, move verified free stock between bins and correct a wrong move.
+A stock viewer can distinguish located stock from the unlocated pool and
+trace posted quantities to their business references. A service-only
+company can leave the catalog empty.
 The [Inventory OpenAPI contract](../../contracts/openapi/inventory-v1.yaml)
 provides the operation IDs and wire schemas for UI and SDK clients.
 
 Run `inventory provision-warehouse` against the Inventory replica set before
-using this API. It is repeatable and creates scoped indexes in
-`warehouse_layouts` and `balances`. The Inventory `serve` role exposes the
+using this API, and re-run it when upgrading from the placement-only
+version. It is repeatable and creates scoped indexes in `warehouse_layouts`,
+`balances` and `stock_movements`. The Inventory `serve` role exposes the
 routes outside the dedicated Automation proof. Existing documents are not
 backfilled and no location is inferred from old stock.
 
@@ -90,7 +93,11 @@ or move it back to the original unlocated pool (`"return_to_pool"`).
 For example, 10 EA physical and 4 EA held gives 6 EA free in the pool.
 After putting 3 EA in `BIN-1`, the pool has 7 physical, 4 held, and 3 free;
 `BIN-1` has 3 physical and 3 free. The warehouse totals remain 10 physical,
-4 held and 6 free. Label the pool explicitly: existing reservation,
+4 held and 6 free. For the allocation pool, display only the `available`
+quantity of the bucket with `location_id: null`, if present. For located
+free stock use the non-null location buckets. `total.available` already
+includes both; never add a bucket to the total or show the total as
+allocatable. Label the pool explicitly: existing reservation,
 planning, receipt, production, dispatch and threshold contracts operate on
 their original warehouse-pool balances. Stock at a location is visible as
 free stock but does not become eligible for legacy allocation until it is
@@ -106,6 +113,48 @@ insufficient free stock returns `409`. No write grants can be inferred from
 a successful query. Refresh stock after posting; the result acknowledges the
 movement and is not a current stock snapshot.
 
+## Transfer, correct and review movements
+
+| Method and path | Grant | Request and success |
+|---|---|---|
+| `GET /warehouses/{warehouse_id}/stock-movements` | `inventory.warehouse-stock.journal.read` | Optional `limit` (1–50, default 50) and `after`. `200` with `rows` and `next_after`. |
+| `POST /warehouses/{warehouse_id}/stock-transfers` | `inventory.warehouse-stock.transfer` | `movement_id`, `source_location_id`, `destination_location_id`, `expected_revision`, `sku`, optional `revision`, `quantity`, `business_reference`. |
+| `POST /warehouses/{warehouse_id}/stock-transfers/{transfer_id}/reversals` | `inventory.warehouse-stock.reverse` | A new `movement_id`, the current `expected_revision`, and `reason`. |
+
+For example, after putting 3 EA of `BOOK-1` into `BIN-1`, a steward can
+transfer 2 EA of that same item to `BIN-2`, referencing relocation ticket
+`MOVE-14`. The two bin quantities become 1 and 2, the legacy pool stays at
+3 free with 4 held, and the warehouse still has 10 physical. To correct
+the wrong bin, select the original transfer from the journal, confirm the
+full reverse quantity and record a reason. The owner reverses the endpoints
+and posts a new row linked by `references.reverses`. A full reversal is
+allowed only once and can fail if the destination stock has since moved
+or either location is inactive. The original remains readable.
+
+Use the location list and the exact stock query to review the two bins and
+the shared layout revision before enabling an explicit transfer submission.
+Use a stable command UUID, retained with its exact request, for an uncertain
+outcome. `201` means newly posted and `200` means replay; both return
+`{"movement_id": "<uuid>"}`. A UUID is scoped to the warehouse, tenant and
+organization, and can represent only one placement, transfer or reversal
+there. The same verified actor and intent are required on retry. On `409`,
+re-read evidence before showing a new intent for confirmation. A read grant
+does not authorize a transfer or reversal. Refresh the stock and journal
+after a successful command.
+
+Render the journal newest first and pass `next_after` unchanged for the
+next page, until null. Keep the scope and warehouse fixed while paging.
+`next_after` is opaque; refresh from the first page after new postings.
+Show the recorded time, actor, item, unit, endpoints and available
+references. For historical receipts, production, dispatch and preview
+openings, the quantity is the signed ledger delta. For a placement,
+transfer or reversal, quantity is the positive amount moved internally;
+`warehouse_delta` is zero. In an endpoint, a null `location_id` denotes
+the unlocated pool; a null endpoint denotes a side without a warehouse
+endpoint. Reservations, expected receipts and old balances without a
+movement do not produce journal rows. The journal is a posting history,
+not a reconstruction of current availability.
+
 ## Storage and compatibility
 
 Inventory stores the location identity on the affected balance and on the
@@ -120,9 +169,14 @@ allocate it.
 Retain the layout, balance and movement data in the Inventory backup; an
 older binary has no reader for the location buckets.
 
-This slice supports whole-EA catalog stock with the existing representation.
-Fixed locations for future receipts, bin-aware picking/reservations, general
-inter-bin and inter-warehouse transfers, special stocks, ownership/valuation,
-lot/serial tracking, Kanban and negative-stock exceptions are separate work.
+This slice supports whole-EA catalog placement and transfers with the
+existing representation. The ledger records a shared warehouse scope for
+both endpoints; the v1 receipt, reservation, production and dispatch
+flows pin their stock or holds to a warehouse and have no cross-warehouse
+handoff. Cross-warehouse movement is deferred until the owner can establish
+destination eligibility and journal a linked issue and receipt without
+changing those holds or implying an ownership or valuation change.
+Fixed receipt locations, bin-aware picking/reservations, special stocks,
+lot/serial tracking, Kanban and negative-stock exceptions remain separate.
 The legacy local `articleId` fixture and isolated exact-decimal rehearsal are
-outside the stock placement contract.
+outside the transfer and placement contract.

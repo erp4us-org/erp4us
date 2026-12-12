@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const SCHEMA: i32 = 1;
-const KIND: &str = "location-placement";
+pub(super) const SCHEMA: i32 = 1;
 
 struct Balance {
     available: i32,
@@ -52,7 +51,7 @@ impl Balance {
     }
 }
 
-fn stock_key(scope: Scope, warehouse: Uuid, item: &Item) -> CatalogStock<'_> {
+pub(super) fn stock_key(scope: Scope, warehouse: Uuid, item: &Item) -> CatalogStock<'_> {
     CatalogStock {
         tenant: scope.tenant,
         organization: scope.organization,
@@ -191,7 +190,7 @@ pub(super) struct Placement {
 
 #[derive(Serialize)]
 pub(super) struct Posted {
-    movement_id: Uuid,
+    pub movement_id: Uuid,
 }
 
 pub(super) async fn place(
@@ -220,8 +219,7 @@ async fn place_once(
     command: &Placement,
 ) -> Result<bool> {
     let key = store::key(scope, warehouse);
-    let mut movement_id = key.clone();
-    movement_id.extend(doc! {"kind": KIND, "movementId": command.movement_id.to_string()});
+    let movement_id = store::movement_key(&key, store::PLACEMENT, command.movement_id);
     let stock = stock_key(scope, warehouse, &command.item);
     let pool = stock.balance_id();
     let located = stock.located_balance_id(command.location_id);
@@ -233,7 +231,7 @@ async fn place_once(
         "source": source, "destination": destination, "quantity": command.quantity,
         "warehouseRevision": command.expected_revision, "actor": scope.actor.to_string(),
     };
-    let ledger = db.collection::<Document>("stock_movements");
+    let ledger = store::ledger(db);
     if let Some(row) = ledger
         .find_one(doc! {"_id": &movement_id})
         .session(&mut *session)
@@ -245,6 +243,14 @@ async fn place_once(
         return Err(Error::custom(Reject::Conflict));
     }
     let layout = store::load_for_update(db, &key, session).await?;
+    store::reject_reused_movement_id(
+        &ledger,
+        session,
+        &key,
+        store::PLACEMENT,
+        command.movement_id,
+    )
+    .await?;
     let location = layout
         .location(command.location_id)
         .map_err(Error::custom)?;
@@ -267,7 +273,7 @@ async fn place_once(
     Ok(true)
 }
 
-async fn shift(
+pub(super) async fn shift(
     db: &Database,
     session: &mut ClientSession,
     key: &Document,

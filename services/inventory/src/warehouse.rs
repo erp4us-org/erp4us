@@ -1,8 +1,10 @@
 //! Inventory-owned warehouse configuration. Each warehouse and its bounded
 //! location tree share one revision and one transactional write fence.
 mod http;
+mod journal;
 mod stock;
 mod store;
+mod transfer;
 
 pub(super) use http::routes;
 pub(crate) use store::{lock_for_stock, provision};
