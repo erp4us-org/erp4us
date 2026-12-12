@@ -124,6 +124,8 @@ jobs:
         run: cargo build --locked -p procurement && python3 tests/integration/procurement.py
       - name: Exercise Article images, lifecycle and catalog on a replica set and a real S3-compatible store
         run: cargo build --locked -p master-data && python3 tests/integration/article_pim.py
+      - name: Exercise Manufacturing BOM authoring, explosion and where-used on a replica set
+        run: cargo build --locked -p manufacturing -p master-data && python3 tests/integration/bom_structure.py
       - name: Exercise the workspace broker test against real NATS
         run: |
           sh scripts/init-dev.sh

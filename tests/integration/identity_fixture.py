@@ -281,6 +281,24 @@ def initialize():
                 for tenant, organization in ((TENANT, ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],
         },
+        **{
+            subject: {
+                "actor_id": actor,
+                "grants": [
+                    {"tenant_id": TENANT, "organization_id": organization, "permissions": permissions}
+                    for organization in (ORGANIZATION, OTHER_ORGANIZATION)
+                ],
+            }
+            for subject, actor, permissions in (
+                ("synthetic-bom-reader", "6f1d0e62-3b6c-4a55-9b0e-4d0a8a1c7e01",
+                 ["manufacturing.plan.read"]),
+                ("synthetic-bom-author", "6f1d0e62-3b6c-4a55-9b0e-4d0a8a1c7e02",
+                 ["manufacturing.plan.read", "manufacturing.bom-revision.draft", "master-data.article.read"]),
+                ("synthetic-bom-releaser", "6f1d0e62-3b6c-4a55-9b0e-4d0a8a1c7e03",
+                 ["manufacturing.plan.read", "manufacturing.bom-revision.draft",
+                  "manufacturing.bom-revision.release", "master-data.article.read"]),
+            )
+        },
         "synthetic-procurement-observer": {
             "actor_id": "280fd531-8e7a-4dea-a555-a12636f56c0b",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,

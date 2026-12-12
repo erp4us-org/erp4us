@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added revision-aware BOM management to Manufacturing: a searchable directory, draft authoring with optimistic concurrency, validation against Article lifecycle, immutable release, exact multi-level explosion with extended and aggregated quantities, and bounded where-used paths with explicit incompleteness. Additive v1.1.0 API with new `bom-revision.draft` and `bom-revision.release` grants; legacy BOM routes, planning and other services are unchanged.
 - Added Article product master data to Master Data: scoped lifecycle with history, standard-part and company-preferred policy, directional approved substitutes, private S3-backed images (decoded and validated, thumbnails, primary/ordering/alt text, orphan recovery), and a combined catalog query with indexed filters. Additive v1 API; existing clients are unchanged and no other service is modified.
 - Added a loopback Keycloak login, verified organization selection, and a persisted NovaMotion manufacturing catalog with a browser-based BOM and gross requirements view.
 - Added idempotently seeded NovaMotion customers and suppliers plus a scoped, paginated partner directory with optional profiles.

@@ -1,0 +1,454 @@
+//! Revision-aware product structures: draft authoring, release, directory,
+//! multi-level explosion and reverse where-used, on the existing Manufacturing owner.
+//!
+//! Released revisions are immutable and are merged with the legacy per-scope catalog,
+//! so `requirements:preview` and Inventory's material plans keep working unchanged.
+mod directory;
+mod drafts;
+pub(crate) mod engine;
+mod explosion;
+mod graph;
+pub(crate) mod model;
+pub(crate) mod store;
+mod where_used;
+
+use crate::{App, authorize, load_record};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequest, Query, Request},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use engine::Recipes;
+use erp4us_identity::Scope;
+use model::{BomDoc, Key, Line};
+use mongodb::bson::DateTime;
+use serde::{Serialize, de::DeserializeOwned};
+use std::{collections::BTreeMap, time::Duration};
+
+pub(crate) const DRAFT: &str = "manufacturing.bom-revision.draft";
+pub(crate) const RELEASE: &str = "manufacturing.bom-revision.release";
+pub(crate) const ARTICLE_READ: &str = "master-data.article.read";
+const AUTHORING_BODY: usize = 32 * 1024;
+const DEADLINE: Duration = Duration::from_secs(10);
+
+pub(crate) fn routes() -> Router<App> {
+    Router::new()
+        .route(
+            "/v1/manufacturing/boms",
+            get(directory::list).post(drafts::create),
+        )
+        .route(
+            "/v1/manufacturing/boms/{sku}/{revision}",
+            get(directory::detail)
+                .patch(drafts::properties)
+                .delete(drafts::discard),
+        )
+        .route(
+            "/v1/manufacturing/boms/{sku}/{revision}/lines/{component}",
+            put(drafts::set_line).delete(drafts::remove_line),
+        )
+        .route(
+            "/v1/manufacturing/boms/{sku}/{revision}/validate",
+            post(drafts::validate),
+        )
+        .route(
+            "/v1/manufacturing/boms/{sku}/{revision}/release",
+            post(drafts::release),
+        )
+        .route(
+            "/v1/manufacturing/explosions",
+            get(explosion::explode_revision),
+        )
+        .route("/v1/manufacturing/where-used/{sku}", get(where_used::list))
+        .layer(DefaultBodyLimit::max(AUTHORING_BODY))
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Issue {
+    pub(crate) severity: &'static str,
+    pub(crate) code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sku: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<String>,
+    pub(crate) detail: String,
+}
+
+impl Issue {
+    pub(crate) fn error(code: &'static str, sku: Option<&str>, detail: impl Into<String>) -> Self {
+        Self::new("error", code, sku, detail)
+    }
+
+    pub(crate) fn warning(
+        code: &'static str,
+        sku: Option<&str>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::new("warning", code, sku, detail)
+    }
+
+    fn new(
+        severity: &'static str,
+        code: &'static str,
+        sku: Option<&str>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity,
+            code,
+            sku: sku.map(Into::into),
+            revision: None,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Problem details with a stable machine-readable `code`.
+#[derive(Debug)]
+pub(crate) struct Api {
+    status: StatusCode,
+    code: &'static str,
+    detail: String,
+    issues: Vec<Issue>,
+}
+
+#[derive(Serialize)]
+struct Problem<'a> {
+    status: u16,
+    code: &'static str,
+    detail: &'a str,
+    #[serde(skip_serializing_if = "<[Issue]>::is_empty")]
+    issues: &'a [Issue],
+}
+
+impl Api {
+    pub(crate) fn new(status: StatusCode, code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            detail: detail.into(),
+            issues: Vec::new(),
+        }
+    }
+
+    pub(crate) fn invalid(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, detail)
+    }
+
+    pub(crate) fn conflict(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, detail)
+    }
+
+    pub(crate) fn not_found(detail: &'static str) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", detail)
+    }
+
+    pub(crate) fn with_issues(mut self, issues: Vec<Issue>) -> Self {
+        self.issues = issues;
+        self
+    }
+}
+
+impl From<StatusCode> for Api {
+    fn from(status: StatusCode) -> Self {
+        let (code, detail) = match status {
+            StatusCode::UNAUTHORIZED => ("unauthenticated", "Not authenticated"),
+            StatusCode::FORBIDDEN => (
+                "forbidden",
+                "Operation not permitted in the requested scope",
+            ),
+            StatusCode::BAD_REQUEST => ("invalid_scope", "Invalid tenant or organization scope"),
+            StatusCode::UNPROCESSABLE_ENTITY => {
+                ("article_missing", "An Article does not exist in this scope")
+            }
+            _ => ("unavailable", "A dependency is unavailable"),
+        };
+        Self::new(status, code, detail)
+    }
+}
+
+impl From<mongodb::error::Error> for Api {
+    fn from(_: mongodb::error::Error) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Manufacturing storage is unavailable",
+        )
+    }
+}
+
+impl IntoResponse for Api {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            [(header::CONTENT_TYPE, "application/problem+json")],
+            Json(Problem {
+                status: self.status.as_u16(),
+                code: self.code,
+                detail: &self.detail,
+                issues: &self.issues,
+            }),
+        )
+            .into_response()
+    }
+}
+
+pub(crate) type Reply<T> = Result<T, Api>;
+
+/// A JSON body parsed only after the caller has been authorized.
+pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> Reply<T> {
+    Json::<T>::from_request(request, &())
+        .await
+        .map(|Json(value)| value)
+        .map_err(|error| Api::new(error.status(), "invalid_body", "Invalid request body"))
+}
+
+pub(crate) fn query<T: DeserializeOwned>(uri: &Uri) -> Reply<T> {
+    Query::<T>::try_from_uri(uri)
+        .map(|Query(value)| value)
+        .map_err(|_| {
+            Api::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                "Invalid query parameters",
+            )
+        })
+}
+
+pub(crate) fn bearer(headers: &HeaderMap) -> Reply<HeaderValue> {
+    Ok(headers
+        .get(header::AUTHORIZATION)
+        .cloned()
+        .ok_or(StatusCode::UNAUTHORIZED)?)
+}
+
+pub(crate) fn path_key(sku: &str, revision: &str) -> Reply<Key> {
+    if crate::bom::valid_sku(sku) && crate::bom::valid_revision(revision) {
+        Ok((sku.to_owned(), revision.to_owned()))
+    } else {
+        Err(Api::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_identifier",
+            "Invalid SKU or revision",
+        ))
+    }
+}
+
+pub(crate) fn require(app: &App, headers: &HeaderMap, permission: &str) -> Reply<Scope> {
+    Ok(authorize(&app.auth, headers, permission)?)
+}
+
+pub(crate) fn may_draft(app: &App, headers: &HeaderMap) -> bool {
+    authorize(&app.auth, headers, DRAFT).is_ok()
+}
+
+pub(crate) fn valid_note(note: &str) -> bool {
+    !note.is_empty() && note.chars().count() <= 500 && !note.chars().any(char::is_control)
+}
+
+pub(crate) fn iso(date: Option<DateTime>) -> Option<String> {
+    date.and_then(|date| date.try_to_rfc3339_string().ok())
+}
+
+pub(crate) fn parse_as_of(as_of: Option<&str>) -> Reply<Option<&str>> {
+    match as_of {
+        Some(date) if !model::valid_date(date) => Err(Api::invalid(
+            "invalid_date",
+            "as_of must be a YYYY-MM-DD date",
+        )),
+        other => Ok(other),
+    }
+}
+
+/// Legacy revisions of the scope plus the released closure below `roots`.
+pub(crate) async fn recipes(app: &App, scope: Scope, roots: Vec<Key>) -> Reply<Recipes> {
+    let legacy = load_record(app, scope).await?;
+    let mut recipes: Recipes = legacy
+        .as_ref()
+        .map(|record| store::legacy_revisions(record, scope))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|document| (document.key(), document))
+        .collect();
+    let known = recipes
+        .iter()
+        .map(|(key, document)| (key.clone(), document.pinned().collect::<Vec<_>>()))
+        .collect::<BTreeMap<_, _>>();
+    recipes.extend(store::closure(&app.boms, scope, roots, &|key| known.get(key).cloned()).await?);
+    Ok(recipes)
+}
+
+pub(crate) async fn within<T>(future: impl Future<Output = Reply<T>>) -> Reply<T> {
+    tokio::time::timeout(DEADLINE, future).await.map_err(|_| {
+        Api::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "timeout",
+            "A dependency did not answer in time",
+        )
+    })?
+}
+
+#[derive(Serialize)]
+pub(crate) struct LineView {
+    position: u32,
+    sku: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    pieces: u32,
+    unit: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article: Option<ArticleView>,
+}
+
+#[derive(Serialize, Clone)]
+pub(crate) struct ArticleView {
+    lifecycle: &'static str,
+    new_document_use: &'static str,
+    replacement_count: u32,
+}
+
+impl ArticleView {
+    pub(crate) fn from_facts(facts: &crate::bom::article::Facts) -> Self {
+        use crate::bom::article::{Lifecycle, NewDocumentUse};
+        Self {
+            lifecycle: match facts.lifecycle {
+                Lifecycle::Draft => "draft",
+                Lifecycle::Active => "active",
+                Lifecycle::PhaseOut => "phase_out",
+                Lifecycle::Obsolete => "obsolete",
+                Lifecycle::Blocked => "blocked",
+            },
+            new_document_use: match facts.new_document_use {
+                NewDocumentUse::Allowed => "allowed",
+                NewDocumentUse::Discouraged => "discouraged",
+                NewDocumentUse::Denied => "denied",
+            },
+            replacement_count: facts.replacement_count,
+        }
+    }
+}
+
+impl LineView {
+    pub(crate) fn new(line: &Line, article: Option<ArticleView>) -> Self {
+        Self {
+            position: line.position,
+            sku: line.sku.clone(),
+            name: line.name.clone(),
+            revision: line.revision.clone(),
+            pieces: line.pieces,
+            unit: line.unit.clone(),
+            kind: if line.revision.is_some() {
+                "assembly"
+            } else {
+                "component"
+            },
+            article,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Summary {
+    sku: String,
+    revision: String,
+    identifier: String,
+    name: String,
+    status: &'static str,
+    source: model::Source,
+    version: i64,
+    line_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    valid_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    valid_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    released_at: Option<String>,
+}
+
+impl Summary {
+    pub(crate) fn new(document: &BomDoc, as_of: Option<&str>) -> Self {
+        Self {
+            sku: document.sku.clone(),
+            revision: document.revision.clone(),
+            identifier: engine::label(&document.key()),
+            name: document.name.clone(),
+            status: document.status.name(),
+            source: document.source,
+            version: document.version,
+            line_count: document.line_count,
+            valid_from: document.valid_from.clone(),
+            valid_to: document.valid_to.clone(),
+            effective: as_of.map(|date| document.applicable(Some(date))),
+            released_at: iso(document.released_at),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Detail {
+    #[serde(flatten)]
+    summary: Summary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    based_on_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
+    lines: Vec<LineView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revisions: Option<Vec<Summary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article_status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<Issue>,
+}
+
+impl Detail {
+    pub(crate) fn new(
+        document: &BomDoc,
+        usage: Option<&'static str>,
+        lines: Vec<LineView>,
+        revisions: Option<Vec<Summary>>,
+    ) -> Self {
+        Self {
+            summary: Summary::new(document, None),
+            usage,
+            note: document.note.clone(),
+            based_on_revision: document.based_on_revision.clone(),
+            created_at: iso(document.created_at),
+            updated_at: iso(document.updated_at),
+            lines,
+            revisions,
+            article_status: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub(crate) fn plain(document: &BomDoc) -> Self {
+        let lines = document
+            .lines
+            .iter()
+            .map(|line| LineView::new(line, None))
+            .collect();
+        Self::new(document, None, lines, None)
+    }
+
+    pub(crate) fn set_warnings(&mut self, warnings: Vec<Issue>) {
+        self.warnings = warnings;
+    }
+
+    pub(crate) fn article_status(mut self, status: &'static str) -> Self {
+        self.article_status = Some(status);
+        self
+    }
+}
