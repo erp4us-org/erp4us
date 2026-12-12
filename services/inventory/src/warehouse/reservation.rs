@@ -1,0 +1,279 @@
+//! Explicit Inventory commitments against one located whole-EA balance.
+//! Allocation and settlement are immutable ledger facts. Only a settlement
+//! referencing this allocation can release or consume its held quantity.
+use super::{Reject, journal, stock, store};
+use crate::{netting::Item, stock_admission};
+use erp4us_identity::Scope;
+use futures_util::FutureExt;
+use mongodb::{
+    ClientSession, Collection, Database,
+    bson::{self, DateTime, Document, doc},
+    error::{Error, Result},
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const ALLOCATION: &str = "located-allocation";
+const SETTLEMENT: &str = "located-allocation-settlement";
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Hold {
+    pub location_id: Uuid,
+    pub expected_revision: i32,
+    pub item: Item,
+    pub requested: i32,
+    pub business_reference: String,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Action {
+    Release,
+    Consume,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Close {
+    pub action: Action,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct Allocation {
+    reservation_id: Uuid,
+    location_id: Uuid,
+    #[serde(flatten)]
+    item: Item,
+    unit: &'static str,
+    requested: String,
+    allocated: String,
+    shortage: String,
+    business_reference: String,
+    #[serde(flatten)]
+    audit: Audit,
+}
+
+#[derive(Serialize)]
+pub(super) struct Settlement {
+    #[serde(flatten)]
+    command: Close,
+    quantity: String,
+    physical_delta: String,
+    #[serde(flatten)]
+    audit: Audit,
+}
+
+#[derive(Serialize)]
+pub(super) struct Reservation {
+    allocation: Allocation,
+    settlement: Option<Settlement>,
+}
+
+#[derive(Serialize)]
+struct Audit {
+    actor: String,
+    recorded_at: String,
+}
+
+impl Audit {
+    fn read(row: &Document) -> Result<Self> {
+        Ok(Self {
+            actor: row.get_str("actor").map_err(Error::custom)?.to_owned(),
+            recorded_at: journal::timestamp(
+                *row.get_datetime("createdAt").map_err(Error::custom)?,
+            )?,
+        })
+    }
+}
+
+fn ledger_key(key: &Document, kind: &str, id: Uuid) -> Document {
+    let mut scoped = key.clone();
+    scoped.extend(doc! {"kind": kind, "reservationId": id.to_string()});
+    scoped
+}
+
+fn record<T: Serialize>(key: Document, command: &T, scope: Scope) -> Result<Document> {
+    Ok(doc! {
+        "_id": key, "schemaVersion": stock::SCHEMA,
+        "intent": bson::to_document(command).map_err(Error::custom)?,
+        "actor": scope.actor.to_string(), "createdAt": DateTime::now(),
+    })
+}
+
+async fn load(
+    ledger: &Collection<Document>,
+    session: &mut ClientSession,
+    id: &Document,
+) -> Result<Option<Document>> {
+    let row = ledger.find_one(doc! {"_id": id}).session(session).await?;
+    if row
+        .as_ref()
+        .is_some_and(|row| row.get_i32("schemaVersion") != Ok(stock::SCHEMA))
+    {
+        return Err(Error::custom("Unsupported located commitment"));
+    }
+    Ok(row)
+}
+
+fn intent<T: serde::de::DeserializeOwned>(row: &Document) -> Result<T> {
+    let intent = row.get_document("intent").map_err(Error::custom)?;
+    bson::from_document(intent.clone()).map_err(Error::custom)
+}
+
+fn verify_replay(saved: &Document, submitted: &Document) -> Result<()> {
+    if saved.get("actor") == submitted.get("actor")
+        && saved.get("intent") == submitted.get("intent")
+    {
+        Ok(())
+    } else {
+        Err(Error::custom(Reject::Conflict))
+    }
+}
+
+fn held(row: &Document) -> Result<(Hold, i32)> {
+    let command: Hold = intent(row)?;
+    let allocated = row.get_i32("allocated").map_err(Error::custom)?;
+    if command.requested <= 0 || !(0..=command.requested).contains(&allocated) {
+        return Err(Error::custom("Invalid recorded allocation"));
+    }
+    Ok((command, allocated))
+}
+
+fn allocation(row: &Document, reservation_id: Uuid) -> Result<Allocation> {
+    let (hold, allocated) = held(row)?;
+    Ok(Allocation {
+        reservation_id,
+        location_id: hold.location_id,
+        item: hold.item,
+        unit: "EA",
+        requested: hold.requested.to_string(),
+        allocated: allocated.to_string(),
+        shortage: (hold.requested - allocated).to_string(),
+        business_reference: hold.business_reference,
+        audit: Audit::read(row)?,
+    })
+}
+
+fn settlement(row: &Document) -> Result<Settlement> {
+    Ok(Settlement {
+        command: intent(row)?,
+        quantity: row.get_i32("quantity").map_err(Error::custom)?.to_string(),
+        physical_delta: row
+            .get_i32("physicalDelta")
+            .map_err(Error::custom)?
+            .to_string(),
+        audit: Audit::read(row)?,
+    })
+}
+
+pub(super) async fn reserve(
+    db: &Database,
+    scope: Scope,
+    warehouse: Uuid,
+    id: Uuid,
+    hold: Hold,
+) -> Result<(Allocation, bool)> {
+    stock_admission::transaction(db, (db, scope, warehouse, id, hold), |session, ctx| {
+        reserve_once(session, ctx).boxed()
+    })
+    .await
+}
+
+async fn reserve_once(
+    session: &mut ClientSession,
+    (db, scope, warehouse, id, hold): &(&Database, Scope, Uuid, Uuid, Hold),
+) -> Result<(Allocation, bool)> {
+    let key = store::key(*scope, *warehouse);
+    let layout = store::load_for_update(db, &key, session).await?;
+    let ledger = store::ledger(db);
+    let id_key = ledger_key(&key, ALLOCATION, *id);
+    let mut row = record(id_key.clone(), hold, *scope)?;
+    if let Some(saved) = load(&ledger, session, &id_key).await? {
+        verify_replay(&saved, &row)?;
+        return Ok((allocation(&saved, *id)?, false));
+    }
+    let location = layout.location(hold.location_id).map_err(Error::custom)?;
+    if !layout.warehouse.active
+        || !location.active
+        || layout.warehouse.revision != hold.expected_revision
+    {
+        return Err(Error::custom(Reject::Conflict));
+    }
+    let item = stock::stock_key(*scope, *warehouse, &hold.item);
+    stock_admission::legacy(db, &item.balance_id(), session).await?;
+    let bucket = item.located_balance_id(hold.location_id);
+    let allocated = stock::hold(db, session, &bucket, hold.requested).await?;
+    row.insert("allocated", allocated);
+    let result = allocation(&row, *id)?;
+    ledger.insert_one(row).session(session).await?;
+    Ok((result, true))
+}
+
+pub(super) async fn get(
+    db: &Database,
+    scope: Scope,
+    warehouse: Uuid,
+    id: Uuid,
+) -> Result<Reservation> {
+    let key = store::key(scope, warehouse);
+    let mut session = db.client().start_session().snapshot(true).await?;
+    let ledger = store::ledger(db);
+    let row = load(&ledger, &mut session, &ledger_key(&key, ALLOCATION, id))
+        .await?
+        .ok_or_else(|| Error::custom(Reject::Missing))?;
+    let closure = load(&ledger, &mut session, &ledger_key(&key, SETTLEMENT, id)).await?;
+    Ok(Reservation {
+        allocation: allocation(&row, id)?,
+        settlement: closure.as_ref().map(settlement).transpose()?,
+    })
+}
+
+pub(super) async fn close(
+    db: &Database,
+    scope: Scope,
+    warehouse: Uuid,
+    id: Uuid,
+    command: Close,
+) -> Result<(Settlement, bool)> {
+    stock_admission::transaction(db, (db, scope, warehouse, id, command), |session, ctx| {
+        close_once(session, ctx).boxed()
+    })
+    .await
+}
+
+async fn close_once(
+    session: &mut ClientSession,
+    (db, scope, warehouse, id, command): &(&Database, Scope, Uuid, Uuid, Close),
+) -> Result<(Settlement, bool)> {
+    let key = store::key(*scope, *warehouse);
+    store::load_for_update(db, &key, session).await?;
+    let ledger = store::ledger(db);
+    let id_key = ledger_key(&key, SETTLEMENT, *id);
+    let mut row = record(id_key.clone(), command, *scope)?;
+    if let Some(saved) = load(&ledger, session, &id_key).await? {
+        verify_replay(&saved, &row)?;
+        return Ok((settlement(&saved)?, false));
+    }
+    let original = load(&ledger, session, &ledger_key(&key, ALLOCATION, *id))
+        .await?
+        .ok_or_else(|| Error::custom(Reject::Missing))?;
+    let (hold, quantity) = held(&original)?;
+    let (available_delta, physical_delta) = match command.action {
+        Action::Release => (quantity, 0),
+        Action::Consume if quantity > 0 => (0, -quantity),
+        Action::Consume => return Err(Error::custom(Reject::Conflict)),
+    };
+    let stock = stock::stock_key(*scope, *warehouse, &hold.item);
+    let bucket = stock.located_balance_id(hold.location_id);
+    if quantity > 0 {
+        stock_admission::legacy(db, &stock.balance_id(), session).await?;
+        stock::settle_hold(db, session, &bucket, available_delta, physical_delta).await?;
+    }
+    row.extend(doc! {
+        "stock": bucket, "quantity": quantity, "physicalDelta": physical_delta,
+    });
+    let result = settlement(&row)?;
+    ledger.insert_one(row).session(session).await?;
+    Ok((result, true))
+}

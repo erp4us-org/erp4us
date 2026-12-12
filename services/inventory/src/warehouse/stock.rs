@@ -305,6 +305,49 @@ pub(super) async fn shift(
     write_balance(&balances, session, selector, updated, located).await
 }
 
+// Located writers take the warehouse fence before changing any bucket.
+pub(super) async fn hold(
+    db: &Database,
+    session: &mut ClientSession,
+    key: &Document,
+    requested: i32,
+) -> Result<i32> {
+    let balances = store::balances(db);
+    let selector = doc! {"_id": key};
+    let Some(row) = balances
+        .find_one(selector.clone())
+        .session(&mut *session)
+        .await?
+    else {
+        return Ok(0);
+    };
+    let current = Balance::read(&row, true)?;
+    let allocated = current.available.min(requested);
+    if allocated > 0 {
+        let updated = current.change(-allocated, 0)?;
+        write_balance(&balances, session, selector, updated, false).await?;
+    }
+    Ok(allocated)
+}
+
+pub(super) async fn settle_hold(
+    db: &Database,
+    session: &mut ClientSession,
+    key: &Document,
+    available_delta: i32,
+    physical_delta: i32,
+) -> Result<()> {
+    let balances = store::balances(db);
+    let selector = doc! {"_id": key};
+    let row = balances
+        .find_one(selector.clone())
+        .session(&mut *session)
+        .await?
+        .ok_or_else(|| Error::custom("Missing allocated bin balance"))?;
+    let updated = Balance::read(&row, true)?.change(available_delta, physical_delta)?;
+    write_balance(&balances, session, selector, updated, false).await
+}
+
 async fn write_balance(
     balances: &mongodb::Collection<Document>,
     session: &mut ClientSession,
@@ -349,8 +392,6 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            Balance::read(&doc! {"available": 3, "schemaVersion": SCHEMA}, true).is_err()
-        );
+        assert!(Balance::read(&doc! {"available": 3, "schemaVersion": SCHEMA}, true).is_err());
     }
 }

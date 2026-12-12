@@ -641,6 +641,20 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     let profiles = warehouse.stock_key("NM-PROFILE", None);
     let screws = warehouse.stock_key("NM-SCREW", None);
     let balances = store.majority_read("balances");
+    // Same exact item, but held under a separate bin commitment. Neither
+    // the two receipts nor the production event (including replay) may
+    // fulfill demand from this bin or change its quantities.
+    let located_plates = doc! {
+        "_id": crate::stock_identity::CatalogStock {
+            tenant: SCOPE.tenant,
+            organization: SCOPE.organization,
+            warehouse: WAREHOUSE,
+            sku: &plates.item.sku,
+            revision: plates.item.revision.as_deref(),
+        }.located_balance_id(Uuid::new_v4()),
+        "schemaVersion": SCHEMA, "onHand": 5, "available": 0,
+    };
+    balances.insert_one(&located_plates).await.unwrap();
     for (key, opening) in [(&frames, 0), (&profiles, 20), (&screws, 120)] {
         crate::preview::seed_balance(&db, key.clone(), opening, true)
             .await
@@ -816,6 +830,13 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     assert_eq!(
         plans.find_one(doc! {"_id": &sales}).await.unwrap(),
         Some(plan)
+    );
+    assert_eq!(
+        balances
+            .find_one(doc! {"_id": located_plates.get_document("_id").unwrap()})
+            .await
+            .unwrap(),
+        Some(located_plates)
     );
     if drop_database {
         db.drop().await.unwrap();

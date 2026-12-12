@@ -1,6 +1,6 @@
 # Inventory warehouse layout and stock
 
-Refs #526, #528, #445, #24, #322, #345. An inventory steward can configure a
+Refs #526, #528, #530, #445, #24, #322, #345. An inventory steward can configure a
 warehouse, move verified free stock between bins and correct a wrong move.
 A stock viewer can distinguish located stock from the unlocated pool and
 trace posted quantities to their business references. A service-only
@@ -99,9 +99,10 @@ free stock use the non-null location buckets. `total.available` already
 includes both; never add a bucket to the total or show the total as
 allocatable. Label the pool explicitly: existing reservation,
 planning, receipt, production, dispatch and threshold contracts operate on
-their original warehouse-pool balances. Stock at a location is visible as
-free stock but does not become eligible for legacy allocation until it is
-returned to the pool. The `GENERAL` location starts without any stock.
+their original warehouse-pool balances. Stock at a location is eligible
+for an explicit located reservation; it becomes eligible for legacy
+allocation only after free stock is returned to the pool. The `GENERAL`
+location starts without any stock.
 
 Use the reviewed layout revision and a new UUID for each intentional posting.
 `quantity` is a canonical whole-EA string from `"1"` through `"1000000"`.
@@ -151,9 +152,54 @@ openings, the quantity is the signed ledger delta. For a placement,
 transfer or reversal, quantity is the positive amount moved internally;
 `warehouse_delta` is zero. In an endpoint, a null `location_id` denotes
 the unlocated pool; a null endpoint denotes a side without a warehouse
-endpoint. Reservations, expected receipts and old balances without a
-movement do not produce journal rows. The journal is a posting history,
-not a reconstruction of current availability.
+endpoint. Expected receipts and old balances without a movement do not
+produce journal rows. The v1 list preserves its existing movement kinds;
+read located allocation and settlement evidence through the reservation
+resource below. Use the stock read for current availability.
+
+## Reserve, release and consume stock at an explicit location
+
+| Method and path | Grant | Request and success |
+|---|---|---|
+| `POST /warehouses/{warehouse_id}/stock-reservations` | `inventory.warehouse-stock.reserve` | `reservation_id`, `location_id`, `expected_revision`, `sku`, optional `revision`, `quantity`, `business_reference`. Returns the recorded allocation. |
+| `GET /warehouses/{warehouse_id}/stock-reservations/{reservation_id}` | `inventory.warehouse-stock.reservation.read` | `200` with `allocation` and nullable `settlement`. |
+| `PUT /warehouses/{warehouse_id}/stock-reservations/{reservation_id}/settlement` | `inventory.warehouse-stock.settle` | `action` (`release` or `consume`) and `reason`. Returns the recorded settlement. |
+
+Review the exact item and one active location and submit at the reviewed
+layout revision. The owner takes only free physical stock from that bin:
+`allocated = min(requested, bin free)` and `shortage = requested - allocated`.
+For example, requesting 7 EA from a bin with 6 free holds 6 and records a
+shortage of 1, even if another bin or the pool has more. Expected receipts
+are excluded. No stock moves, and the original physical count stays at 6.
+The stock read reports 6 reserved and 0 available in that bin. `quantity`
+uses the same canonical `"1"` through `"1000000"` whole-EA strings as
+putaway. A missing balance yields zero allocated for that command, without
+creating a physical count. The historical shortage is not replenished
+automatically. To pursue it, explicitly choose another reservation ID and
+quantity after reviewing current demand and stock.
+
+Release restores the entire allocated quantity to the free balance in the
+same bin. Consume removes that quantity from physical stock and clears
+the hold; it does not change the bin's free amount. Consumption can post a
+partial allocation and does not declare the original demand fulfilled.
+Release can close a zero allocation; consume requires a positive allocation.
+Both are terminal, and a settled allocation cannot be reopened. A new
+layout revision is not required for settlement: the owner uses the original
+bin, item and quantity. Transfers, reversals and returns can move only free
+stock, and a bin with held stock cannot be deactivated.
+
+For each mutation, `201` means newly recorded and `200` means replay. Retain
+the client-generated reservation UUID and original intent for retry after
+an uncertain outcome. The reservation UUID is scoped to the tenant,
+organization and warehouse, separately from placement and transfer UUIDs.
+There is a single settlement slot per reservation. A changed intent or
+actor for a committed command returns `409`. A different authorized actor
+can make the initial settlement. The read shows the actor, recording time
+and business reference for the allocation, and actor, recording time, reason,
+quantity and signed physical delta for the settlement. The allocation result
+always reports the original allocation and shortage; only an unsettled
+allocation is still held. `business_reference` is audit text, not an
+authorization grant or a validated Sales/Manufacturing order link.
 
 ## Storage and compatibility
 
@@ -163,11 +209,16 @@ updates and the movement commit in one MongoDB transaction. The new
 location-keyed rows are outside the original reservation pool, and existing
 unlocated rows retain their address and representation. Layout provisioning
 is additive. There is no migration of quantities or backfill of movements.
-To roll back the owner binary, stop normal putaway requests and return any
-placed stock through this API before switching back if the older service must
-allocate it.
-Retain the layout, balance and movement data in the Inventory backup; an
-older binary has no reader for the location buckets.
+Located reservations use the same balance counters and the same warehouse
+write fence as placement, transfer and deactivation. The balance change and
+each immutable allocation or settlement fact in `stock_movements` commit
+in one MongoDB transaction. Keep both facts and the matching balances and
+layouts together in Inventory backup and restore, including zero and settled
+allocations for retry identity. Before rolling back to a binary without
+located reservations, stop new commitments and settle existing holds through
+this API; the old owner cannot settle them and rejects located balances
+with outstanding holds. Return any placed free stock first if the older
+service must allocate it from the pool.
 
 This slice supports whole-EA catalog placement and transfers with the
 existing representation. The ledger records a shared warehouse scope for
@@ -176,7 +227,16 @@ flows pin their stock or holds to a warehouse and have no cross-warehouse
 handoff. Cross-warehouse movement is deferred until the owner can establish
 destination eligibility and journal a linked issue and receipt without
 changing those holds or implying an ownership or valuation change.
-Fixed receipt locations, bin-aware picking/reservations, special stocks,
-lot/serial tracking, Kanban and negative-stock exceptions remain separate.
+General bin-aware Sales reservation and replenishment require a versioned
+commitment with per-bin allocation identities and an explicit destination
+policy for posting or assigning later receipts. Today v1 cancellation,
+production input/output and ship-complete posting identify holds by their
+original pool stock key; their current contracts cannot identify or settle
+a bin hold. They must adopt the same versioned commitment before located
+stock can satisfy those workflows. Until then keep the two kinds of demand
+separate; do not make a located reservation on behalf of an existing
+unlocated hold or use the settlement to post a v1 production/dispatch effect.
+Fixed receipt locations, automatic picking, special stocks, lot/serial
+tracking, Kanban and negative-stock exceptions remain separate.
 The legacy local `articleId` fixture and isolated exact-decimal rehearsal are
 outside the transfer and placement contract.

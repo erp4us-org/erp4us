@@ -2,6 +2,7 @@
 //! location tree share one revision and one transactional write fence.
 mod http;
 mod journal;
+mod reservation;
 mod stock;
 mod store;
 mod transfer;

@@ -1,6 +1,6 @@
 use super::{
-    Layout, Location, MAX_PAGE, Reject, Warehouse, journal, stock, store, transfer, valid_code,
-    valid_name,
+    Layout, Location, MAX_PAGE, Reject, Warehouse, journal, reservation, stock, store, transfer,
+    valid_code, valid_name,
 };
 use crate::{
     netting,
@@ -24,6 +24,9 @@ const PLACE_STOCK: &str = "inventory.warehouse-stock.place";
 const TRANSFER_STOCK: &str = "inventory.warehouse-stock.transfer";
 const REVERSE_TRANSFER: &str = "inventory.warehouse-stock.reverse";
 const READ_JOURNAL: &str = "inventory.warehouse-stock.journal.read";
+const RESERVE_STOCK: &str = "inventory.warehouse-stock.reserve";
+const READ_RESERVATION: &str = "inventory.warehouse-stock.reservation.read";
+const SETTLE_RESERVATION: &str = "inventory.warehouse-stock.settle";
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
     router
@@ -59,6 +62,18 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
         .route(
             "/v1/inventory/warehouses/{warehouse_id}/stock-transfers/{transfer_id}/reversals",
             post(reverse_transfer),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/stock-reservations",
+            post(reserve_stock),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/stock-reservations/{reservation_id}",
+            get(get_reservation),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/stock-reservations/{reservation_id}/settlement",
+            axum::routing::put(settle_reservation),
         )
 }
 
@@ -482,14 +497,14 @@ async fn place_stock(
         .map(acknowledge)
 }
 
-fn acknowledge((movement, created): (stock::Posted, bool)) -> (StatusCode, Json<stock::Posted>) {
+fn acknowledge<T>((result, created): (T, bool)) -> (StatusCode, Json<T>) {
     (
         if created {
             StatusCode::CREATED
         } else {
             StatusCode::OK
         },
-        Json(movement),
+        Json(result),
     )
 }
 
@@ -564,4 +579,79 @@ async fn reverse_transfer(
     bounded(transfer::post(&state.db, scope, id(warehouse)?, command))
         .await
         .map(acknowledge)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReserveStock {
+    reservation_id: Uuid,
+    location_id: Uuid,
+    expected_revision: i32,
+    sku: String,
+    revision: Option<String>,
+    quantity: String,
+    business_reference: String,
+}
+
+async fn reserve_stock(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+    payload: Result<Json<ReserveStock>, JsonRejection>,
+) -> Result<(StatusCode, Json<reservation::Allocation>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, RESERVE_STOCK)?;
+    let request = body(payload)?;
+    name(&request.business_reference)?;
+    let hold = reservation::Hold {
+        location_id: id(request.location_id)?,
+        expected_revision: revision(request.expected_revision)?,
+        item: stock_item(request.sku, request.revision)?,
+        requested: netting::positive(&request.quantity).ok_or(StatusCode::BAD_REQUEST)?,
+        business_reference: request.business_reference,
+    };
+    bounded(reservation::reserve(
+        &state.db,
+        scope,
+        id(warehouse)?,
+        id(request.reservation_id)?,
+        hold,
+    ))
+    .await
+    .map(acknowledge)
+}
+
+async fn get_reservation(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path((warehouse, reservation_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<reservation::Reservation>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ_RESERVATION)?;
+    bounded(reservation::get(
+        &state.db,
+        scope,
+        id(warehouse)?,
+        id(reservation_id)?,
+    ))
+    .await
+    .map(Json)
+}
+
+async fn settle_reservation(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path((warehouse, reservation_id)): Path<(Uuid, Uuid)>,
+    payload: Result<Json<reservation::Close>, JsonRejection>,
+) -> Result<(StatusCode, Json<reservation::Settlement>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, SETTLE_RESERVATION)?;
+    let command = body(payload)?;
+    name(&command.reason)?;
+    bounded(reservation::close(
+        &state.db,
+        scope,
+        id(warehouse)?,
+        id(reservation_id)?,
+        command,
+    ))
+    .await
+    .map(acknowledge)
 }

@@ -426,7 +426,7 @@ impl Item {
     }
 }
 
-fn timestamp(at: DateTime) -> Result<String> {
+pub(super) fn timestamp(at: DateTime) -> Result<String> {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(at.timestamp_millis()) * 1_000_000)
         .map_err(Error::custom)?
         .format(&Rfc3339)
