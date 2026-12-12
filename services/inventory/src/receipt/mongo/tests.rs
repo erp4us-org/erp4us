@@ -1,13 +1,11 @@
 use super::*;
-use crate::{netting::Item, preview::Warehouse};
+use crate::{netting::Item, preview::Warehouse, receipt_transport_fixture};
 use erp4us_messaging::{Contract, Delivery, Envelope, stream};
 use mongodb::{Client, bson, bson::Bson, options::DatabaseOptions};
 use serde_json::{Value, json};
 
 mod checkpoint;
 mod novamotion;
-#[path = "../../../../../tests/integration/receipt_transport.rs"]
-mod transport;
 
 const SCOPE: erp4us_identity::Scope = erp4us_identity::Scope {
     tenant: Uuid::from_u128(1),
@@ -2563,7 +2561,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
 #[tokio::test]
 #[ignore = "requires disposable loopback Mongo replica set and empty JetStream; run before Procurement transport test"]
 async fn receipt_transport_publish_committed_inventory_outbox() {
-    let (db, jetstream, drop_database) = transport::connect("inventory").await;
+    let (db, jetstream, drop_database) = receipt_transport_fixture::connect("inventory").await;
     let ops = jetstream.operations();
     assert_eq!(
         ops.query_account().await.unwrap().streams,
@@ -2644,7 +2642,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
     };
     ops.create_stream(stream::Config {
         name: name.into(),
-        description: Some(transport::STREAM_MARKER.into()),
+        description: Some(receipt_transport_fixture::STREAM_MARKER.into()),
         subjects: vec![committed[0].1.subject().unwrap()],
         storage: stream::StorageType::Memory,
         max_messages: 3,

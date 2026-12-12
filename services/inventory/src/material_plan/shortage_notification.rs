@@ -23,10 +23,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-#[cfg(test)]
-#[path = "../../../../tests/integration/receipt_transport.rs"]
-mod transport;
-
 const ACTOR_SETTING: &str = "INVENTORY_SHORTAGE_NOTIFICATION_ACTOR_ID";
 const CODE: &str = "inventory.material-shortage";
 const ENTITY: &str = "material-plan";
@@ -223,14 +219,16 @@ pub(crate) async fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{consumer::ConfirmedOrder, material_plan::Demand, netting};
+    use crate::{
+        consumer::ConfirmedOrder, material_plan::Demand, netting, receipt_transport_fixture,
+    };
     use erp4us_messaging::stream;
     use serde_json::json;
 
     #[tokio::test]
     #[ignore = "requires a disposable replica set and empty loopback JetStream"]
     async fn publishes_one_committed_shortage_after_broker_recovery() {
-        let (db, jetstream, drop_database) = transport::connect("inventory").await;
+        let (db, jetstream, drop_database) = receipt_transport_fixture::connect("inventory").await;
         let ops = jetstream.operations();
         assert_eq!(ops.query_account().await.unwrap().streams, 0);
         let sale: Envelope<ConfirmedOrder> = serde_json::from_str(include_str!(
@@ -319,7 +317,7 @@ mod tests {
         let stream = ops
             .create_stream(stream::Config {
                 name: STREAM.into(),
-                description: Some(transport::STREAM_MARKER.into()),
+                description: Some(receipt_transport_fixture::STREAM_MARKER.into()),
                 subjects: vec![binding.subject().into()],
                 storage: stream::StorageType::Memory,
                 max_messages: 4,

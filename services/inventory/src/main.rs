@@ -35,6 +35,9 @@ mod query;
     feature = "preview-receiving-proof"
 ))]
 mod receipt;
+#[cfg(test)]
+#[path = "../../../tests/integration/receipt_transport.rs"]
+mod receipt_transport_fixture;
 mod stock_admission;
 mod stock_identity;
 mod stock_threshold;
