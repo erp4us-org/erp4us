@@ -1,15 +1,15 @@
 use super::{
-    Layout, Location, MAX_PAGE, Reject, Warehouse, journal, reservation, stock, store, transfer,
-    valid_code, valid_name,
+    Layout, Location, MAX_PAGE, Reject, Warehouse, journal, order_admission, reservation, stock,
+    store, transfer, valid_code, valid_name,
 };
 use crate::{
     netting,
     query::{Inventory, authorize},
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header, uri::Authority},
     routing::{get, post},
 };
 use mongodb::error::Result as MongoResult;
@@ -30,6 +30,10 @@ const SETTLE_RESERVATION: &str = "inventory.warehouse-stock.settle";
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
     router
+        .route(
+            "/v1/inventory/order-admissions/{order_id}/{line_id}",
+            get(get_order_admission).put(admit_order),
+        )
         .route("/v1/inventory/warehouses", get(warehouses).post(create))
         .route(
             "/v1/inventory/warehouses/{warehouse_id}",
@@ -87,6 +91,69 @@ async fn bounded<T>(operation: impl Future<Output = MongoResult<T>>) -> Result<T
             Some(Reject::Invalid) => StatusCode::BAD_REQUEST,
             None => StatusCode::SERVICE_UNAVAILABLE,
         })
+}
+
+async fn get_order_admission(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path((order, line)): Path<(Uuid, Uuid)>,
+) -> Result<Json<order_admission::Admission>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, "inventory.reservation.read")?;
+    bounded(order_admission::lookup(
+        &state.db,
+        scope,
+        id(order)?,
+        id(line)?,
+        None,
+    ))
+    .await?
+    .map(Json)
+    .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn admit_order(
+    State(state): State<Inventory>,
+    Extension(peer): Extension<Option<Authority>>,
+    headers: HeaderMap,
+    Path((order, line)): Path<(Uuid, Uuid)>,
+    payload: Result<Json<order_admission::Command>, JsonRejection>,
+) -> Result<(StatusCode, Json<order_admission::Admission>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, RESERVE_STOCK)?;
+    let (order, line) = (id(order)?, id(line)?);
+    let command = body(payload)?;
+    id(command.warehouse_id)?;
+    revision(command.expected_warehouse_revision)?;
+    if command.expected_order_revision == 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(saved) = bounded(order_admission::lookup(
+        &state.db,
+        scope,
+        order,
+        line,
+        Some(&command),
+    ))
+    .await?
+    {
+        return Ok(acknowledge((saved, false)));
+    }
+    let peer = peer.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .clone();
+    let confirmed = order_admission::read_confirmed(
+        peer,
+        scope,
+        bearer,
+        order,
+        line,
+        command.expected_order_revision,
+    )
+    .await?;
+    bounded(order_admission::admit(&state.db, scope, command, confirmed))
+        .await
+        .map(acknowledge)
 }
 
 fn body<T>(value: Result<Json<T>, JsonRejection>) -> Result<T, StatusCode> {

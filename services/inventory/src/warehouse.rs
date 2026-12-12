@@ -2,6 +2,7 @@
 //! location tree share one revision and one transactional write fence.
 mod http;
 mod journal;
+pub(crate) mod order_admission;
 mod reservation;
 mod stock;
 mod store;

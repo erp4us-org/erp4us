@@ -38,11 +38,11 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OrderAdmission' }
         '201': { $ref: '#/components/responses/OrderAdmission' }
-        '400': { description: Invalid scope, identifier or command. }
+        '400': { description: 'Invalid scope, identifier or command.' }
         '401': { description: Missing or invalid bearer token. }
         '403': { description: Missing Inventory or Sales permission in the verified scope. }
         '404': { description: Unknown scoped order, line or warehouse. }
-        '409': { description: Stale or ineligible order or warehouse, incompatible stock, or conflicting admission. }
+        '409': { description: 'Stale or ineligible order or warehouse, incompatible stock, or conflicting admission.' }
         '413': { description: Command exceeds the body limit. }
         '415': { description: Unsupported media type. }
         '503': { description: Sales evidence or confirmed storage outcome unavailable; read or retry exactly. }
