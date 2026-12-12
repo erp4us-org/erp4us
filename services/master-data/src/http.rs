@@ -1,4 +1,6 @@
 use crate::{
+    article_catalog,
+    article_management::{self, Lifecycle, Management},
     article_pack_rules, article_search, article_unit_roles,
     domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name, validate_sku},
     partners, session,
@@ -26,6 +28,13 @@ use uuid::Uuid;
 pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Router {
     Router::new()
         .merge(crate::classification::routes(auth.clone()))
+        .merge(article_management::routes(&auth))
+        .merge(article_catalog::routes(&auth))
+        .merge(crate::article_substitution::routes(&auth))
+        .merge(crate::article_images::routes(
+            &auth,
+            store.max_image_bytes(),
+        ))
         .route(
             "/v1/articles/{id}/unit-roles",
             get(article_unit_roles::find)
@@ -280,16 +289,38 @@ impl From<Article> for ArticleView {
 async fn register(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
-    body: Result<Json<RegisterArticle>, JsonRejection>,
+    body: Result<Json<RegisterRequest>, JsonRejection>,
 ) -> Response {
-    let Json(command) = match body {
+    let Json(request) = match body {
         Ok(body) => body,
         Err(rejection) => return problem(rejection.status(), "Invalid JSON request"),
     };
-    let article = match Article::register(scope, command) {
+    let mut article = match Article::register(
+        scope,
+        RegisterArticle {
+            sku: request.sku,
+            name: request.name,
+        },
+    ) {
         Ok(article) => article,
         Err(detail) => return problem(StatusCode::UNPROCESSABLE_ENTITY, detail),
     };
+    match request.lifecycle {
+        None | Some(Lifecycle::Active) => {}
+        Some(Lifecycle::Draft) => {
+            article.management = Some(Management::initial(
+                Lifecycle::Draft,
+                &article_management::now(),
+                &scope.actor.to_string(),
+            ));
+        }
+        Some(_) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "A new Article starts as draft or active",
+            );
+        }
+    }
     let span_id = Uuid::new_v4().simple().to_string();
     let traceparent = format!("00-{}-{}-00", Uuid::new_v4().simple(), &span_id[..16]);
     match store.insert(&article, &traceparent).await {
@@ -317,6 +348,14 @@ async fn find(
         return problem(StatusCode::BAD_REQUEST, "Invalid article ID");
     };
     article_response(store.get(scope, id).await, "find_article")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterRequest {
+    sku: String,
+    name: String,
+    lifecycle: Option<Lifecycle>,
 }
 
 #[derive(Deserialize)]

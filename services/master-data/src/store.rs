@@ -1,13 +1,13 @@
 use crate::article_search::{self, Query, Results};
 use crate::domain::{Article, ArticleNameMatches, ArticlePage, ArticleSummary, Scope};
-use crate::units::Unit;
+use crate::{object_storage::ObjectStorage, units::Unit};
 use mongodb::{
     Client, ClientSession, Collection, Database, IndexModel,
     bson::{Bson, Document, doc, to_document},
     error::{Error, ErrorKind, WriteFailure},
     options::{Collation, Hint, IndexOptions, ReturnDocument},
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const ARTICLE_NAME_INDEX: &str = "article_scope_name_sku_v1";
@@ -24,6 +24,7 @@ pub(crate) struct Store {
     database: Database,
     articles: Collection<Article>,
     outbox: Collection<Document>,
+    images: Option<Arc<ObjectStorage>>,
 }
 
 pub(crate) enum InsertError {
@@ -51,6 +52,9 @@ impl Store {
         crate::article_pack_rules::ensure_index(&database).await?;
         crate::article_unit_roles::ensure_index(&database).await?;
         crate::classification::ensure_indexes(&database).await?;
+        crate::article_management::ensure_indexes(&database).await?;
+        crate::article_substitution::ensure_indexes(&database).await?;
+        crate::article_images::ensure_indexes(&database).await?;
         let articles = database.collection("articles");
         let outbox = database.collection("outbox");
         database
@@ -116,13 +120,49 @@ impl Store {
                 )
                 .await?;
         }
+        crate::article_catalog::ensure_indexes(&articles).await?;
         let store = Self {
             database,
             articles,
             outbox,
+            images: None,
         };
         store.backfill_search_keys().await?;
         Ok(store)
+    }
+
+    /// Enables article image content. Without it, images stay listable but
+    /// uploads and content reads report that storage is not configured.
+    pub(crate) fn with_image_storage(mut self, storage: Option<ObjectStorage>) -> Self {
+        self.images = storage.map(Arc::new);
+        self
+    }
+
+    pub(crate) fn image_storage(&self) -> Option<&ObjectStorage> {
+        self.images.as_deref()
+    }
+
+    pub(crate) fn max_image_bytes(&self) -> usize {
+        self.images
+            .as_ref()
+            .map_or(crate::object_storage::DEFAULT_MAX_IMAGE_BYTES, |storage| {
+                storage.max_object_bytes()
+            })
+    }
+
+    pub(crate) async fn article_exists_in(
+        &self,
+        scope: Scope,
+        id: Uuid,
+    ) -> mongodb::error::Result<bool> {
+        Ok(self
+            .articles
+            .clone_with_type::<Document>()
+            .find_one(Self::scoped_id(scope, id))
+            .projection(doc! { "_id": 1 })
+            .max_time(ARTICLE_LOOKUP_MAX_TIME)
+            .await?
+            .is_some())
     }
 
     async fn backfill_search_keys(&self) -> mongodb::error::Result<()> {
