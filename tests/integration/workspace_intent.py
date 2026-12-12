@@ -1,7 +1,7 @@
 """Registry gateway over real scoped owners and synthetic HTTP and TLS models."""
 from contextlib import contextmanager
 from copy import deepcopy
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -223,7 +223,7 @@ def verify_article_search_registry(port):
 
 
 @contextmanager
-def model_provider(tls=None):
+def model_provider(tls=None, *, assistant=False):
     seen = []
     requests = []
     release = Event()
@@ -241,6 +241,9 @@ def model_provider(tls=None):
             assert not any(name.lower().startswith("x-erp4us-") for name in self.headers)
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert request["model"] == "synthetic-intent"
+            if assistant:
+                self.reply_to_assistant(request)
+                return
             assert request["max_completion_tokens"] == 128 and request["stream"] is False
             prompt = request["messages"][0]["content"]
             assert all(value not in prompt for value in (identity.TENANT, identity.ORGANIZATION, WAREHOUSE))
@@ -283,6 +286,27 @@ def model_provider(tls=None):
             if tls and question != NO_USAGE:
                 payload["usage"] = {"prompt_tokens": 1025 if question == EXCESS_USAGE else 500,
                                     "completion_tokens": 40}
+            self.reply_json(payload)
+
+        def reply_to_assistant(self, request):
+            system, user = request["messages"]
+            assert system["role"] == "system" and "article_search" in system["content"]
+            assert user["role"] == "user"
+            assert request["response_format"] == {"type": "json_object"}
+            assert not any(value in user["content"] for value in (identity.TENANT, identity.ORGANIZATION))
+            prompt = json.loads(user["content"])
+            seen.append(prompt)
+            results = prompt["tool_results"]
+            if results:
+                assert results[0]["data"]["matches"][0]["sku"] == "NM-1000"
+                output = {"action": "final", "answer": "NM-1000 is Synthetic Article.", "evidence": [1]}
+            else:
+                output = {"action": "call_tool", "tool": "article_search", "arguments": {"query": "Synthetic Article"}}
+            self.reply_json({"choices": [{
+                "message": {"role": "assistant", "content": json.dumps(output)}, "finish_reason": "stop",
+            }]})
+
+        def reply_json(self, payload):
             body = json.dumps(payload).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -290,7 +314,7 @@ def model_provider(tls=None):
             self.end_headers()
             self.wfile.write(body)
 
-    with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         if tls:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = Thread(target=server.serve_forever)
@@ -591,6 +615,42 @@ def fixture_tls(directory):
     return context
 
 
+def provision_ledger(env, file, *, ok=True):
+    """The explicit, one-time creation of the budget ledger; it never overwrites one."""
+    result = subprocess.run(
+        [TARGET / "debug" / "registry", "provision-model-ledger"], check=False, timeout=30,
+        env=env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(file)}, capture_output=True,
+    )
+    assert (result.returncode == 0) == ok, result.stderr
+
+
+def verify_assistant(file, config, env):
+    with model_provider(assistant=True) as (model_port, seen, _):
+        candidate = deepcopy(config)
+        model = candidate["model"]
+        model["routes"] = {"assistant": "fixture"}
+        model["profiles"]["fixture"].update(cost="free", json_mode=True)
+        model["profiles"]["fixture"]["openai"].update(endpoint=f"127.0.0.1:{model_port}")
+        model["assistant"] = {}
+        model["budget"] = {"monthly_limit_micro_eur": 20_000_000, "public_demo": True}
+        file.write_text(json.dumps(candidate))
+        question = {"text": "Which parts correspond to Synthetic Article?", "mode": "assistant_v1"}
+        with registry(env) as (port, _):
+            _, disabled = call(port, (200,), GOAL, body=question | {"allow_model": False})
+            assert disabled["reason"] == "model_disabled"
+            for scope in ({"tenant": identity.OTHER_TENANT}, {"organization": identity.OTHER_ORGANIZATION}):
+                _, excluded = call(port, (200,), GOAL, body=question | {"allow_model": True}, **scope)
+                assert excluded["reason"] == "model_disabled"
+            assert not seen
+            _, result = call(port, (200,), GOAL, body=question | {"allow_model": True})
+            assert result["kind"] == "assistant_answer" and result["grounding"] == "verified", result
+            assert result["answer"] == "NM-1000 is Synthetic Article.", result
+            step, = result["steps"]
+            assert step["evidence"] == "/v1/articles:search" and step["outcome"] == "found", step
+            assert step["data"]["matches"][0]["sku"] == "NM-1000", step
+            assert len(seen) == 2, seen
+
+
 def verify_https(file, config, env, article, by_name, stock_path):
     directory = file.parent
     tls = fixture_tls(directory)
@@ -607,7 +667,12 @@ def verify_https(file, config, env, article, by_name, stock_path):
     with model_provider(tls) as (model_port, seen, requests):
         model = config["model"]
         model["egress"] = "trusted_https"
-        model["calls_per_minute"] = 12
+        model["calls_per_minute"] = 11
+        # A route that leaves the host needs a priced profile and the durable shared cap.
+        ledger = directory / "ledger.json"
+        model["budget"] = {"monthly_limit_micro_eur": 20_000_000, "ledger_file": str(ledger)}
+        model["profiles"]["fixture"]["cost"] = {"metered": {
+            "input_micro_eur_per_million": 1_000, "output_micro_eur_per_million": 2_000}}
         model["routes"] |= {"assistant": "chat", "reasoning": "reason", "embedding": "vectors"}
         model["profiles"] |= {
             "chat": {"capability": "text"}, "reason": {"capability": "text"},
@@ -625,6 +690,15 @@ def verify_https(file, config, env, article, by_name, stock_path):
         # A previously supported metadata-only alias stays readable and cannot
         # activate embedding or interfere with the configured chat route.
         file.write_text(json.dumps(config))
+        # A paid start never creates the ledger: it must be provisioned first, once.
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            verify_health(port, "misconfigured", None, "missing_ledger",
+                          embedding_reason="missing_embedding_settings")
+            clarify(port, ENGLISH, "model_disabled")
+        assert not ledger.exists() and not requests
+        provision_ledger(env, file)
+        assert json.loads(ledger.read_text())["reserved_micro_eur"] == 0
+        provision_ledger(env, file, ok=False)
         with registry(env, forbidden_log_text=redacted) as (port, _):
             verify_health(port, "configured", embedding_reason="missing_embedding_settings")
 
@@ -682,12 +756,50 @@ def verify_https(file, config, env, article, by_name, stock_path):
             verify(port, article, by_name, stock_path, seen, embedding_reason="adapter_unavailable")
             clarify(port, REDIRECT, "model_invalid")
             clarify(port, NO_USAGE, "model_invalid")
-            clarify(port, EXCESS_USAGE, "model_budget")
             clarify(port, FAILURE, "model_unavailable")
             clarify(port, SLOW, "model_timed_out")
             clarify(port, ENGLISH, "model_budget")
             verify_health(port, "configured", "timed_out", embedding_reason="adapter_unavailable")
-        assert len(seen) == 12 and requests == ["/v1/chat/completions"] * 12
+        assert len(seen) == 11 and requests == ["/v1/chat/completions"] * 11
+        spent = json.loads(ledger.read_text())
+        assert 0 < spent["reserved_micro_eur"] <= 11 * 3 and spent["pending"] == 0, spent
+
+        # Without the cap, or with an unpriced profile, the upstream route is not enabled.
+        for change, error in ((lambda m: m.pop("budget"), "invalid_budget"),
+                              (lambda m: m["budget"].update(public_demo=True), "public_demo_paid_disabled"),
+                              (lambda m: m["profiles"]["fixture"].pop("cost"), "unknown_cost")):
+            candidate = deepcopy(config)
+            change(candidate["model"])
+            file.write_text(json.dumps(candidate))
+            with registry(env, forbidden_log_text=redacted) as (port, _):
+                clarify(port, ENGLISH, "model_disabled")
+                verify_health(port, "misconfigured", None, error,
+                              embedding_reason="adapter_unavailable")
+        assert len(seen) == 11, "a denied route sent HTTP"
+
+        # Losing the ledger after spending must not reset the cap: paid routes stay disabled,
+        # nothing is recreated, and deterministic search keeps working.
+        file.write_text(json.dumps(config))
+        recorded = ledger.read_text()
+        ledger.unlink()
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            clarify(port, ENGLISH, "model_disabled")
+            verify_health(port, "misconfigured", None, "missing_ledger",
+                          embedding_reason="adapter_unavailable")
+            assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
+        assert not ledger.exists() and len(seen) == 11
+        ledger.write_text(recorded)
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            verify_health(port, "configured", None, embedding_reason="adapter_unavailable")
+            assert json.loads(ledger.read_text()) == json.loads(recorded)
+            clarify(port, EXCESS_USAGE, "model_budget")
+            clarify(port, ENGLISH, "model_budget")
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            verify_health(port, "misconfigured", None, "ledger_unsettled",
+                          embedding_reason="adapter_unavailable")
+            clarify(port, ENGLISH, "model_disabled")
+            assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
+        assert len(seen) == 12 and json.loads(ledger.read_text())["pending"] == 1
 
 
 def exercise(uris, mongo, internal, directory):
@@ -789,6 +901,7 @@ def exercise(uris, mongo, internal, directory):
                 verify_health(port, "configured", "unavailable")
         verify_quote(file, config, workspace_env)
         verify_saved_quotes(file, config, workspace_env)
+        verify_assistant(file, config, workspace_env)
         verify_https(file, config, workspace_env, article, by_name, stock_path)
         assert call(article_port, (200,), ARTICLE)[1] == article
     assert snapshot() == before, "workspace reads changed the persisted stock balances"

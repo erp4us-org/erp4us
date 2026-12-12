@@ -500,6 +500,42 @@ writes. The assign grant does not authorize publishing definitions or classes.
 This additive endpoint needs no migration; rolling back removes the endpoint
 and leaves saved assignments intact.
 
+## Discover facets of a class revision
+
+`GET /v1/classification/classes/{id}/revisions/{revision}/facets` tells a
+catalog screen which filters exist and what values are in use, so it need not
+page through every Article. It needs both `master-data.classification.read`
+and `master-data.article.read`. The optional `criteria` parameter (0–4
+criteria, same shape as the article list) narrows the summary to the Articles
+that list would return.
+
+Per class slot, in class order, the response gives `recorded` (Articles with a
+value) and `unknown` (matching Articles without one). Enum, boolean and
+multi-select attributes list every allowed value with an exact count, zero
+included. Integer and decimal attributes report the exact minimum and maximum
+and the definition unit; decimals are compared exactly, never as floats. Text
+attributes report counts only, because free text is not a facet vocabulary.
+Boolean, multi-select and bounded numeric attributes appear only with their
+usual opt-in headers.
+
+The summary reads the current assignments of that revision once, with a
+2-second database limit (503 rather than a partial answer). Counts are not
+cached or a snapshot across requests. The synthetic proof
+[`article_attributes.py`](../../tests/integration/article_attributes.py)
+measured a median of about 12 ms over 300 classified Articles on a local
+single-node replica set; that is not a capacity claim.
+
+`article_attributes.py` also shows the customer path with no source change:
+screws (material, thread, length, weight), motors (pole pairs, voltage,
+power) and timber (species, grain, thickness, moisture) are defined through
+the API, assigned, validated (type, unit, choices, required slots), filtered
+in combination, edited concurrently (one winner, one 409) and read back after
+a restart, next to historical Articles that have no attributes.
+
+Not provided: unit conversion (units are exact registered codes and mismatches
+are rejected), sorting by an attribute value, and class hierarchies; a class
+is the category, as in #435. Those belong to follow-up requirements.
+
 Broader facets, unit conversion and Article detail integration belong to #437.
 External taxonomy mapping and measured facts are separate. Before allowing
 reclassification or revisions of an attribute under the same ID: what

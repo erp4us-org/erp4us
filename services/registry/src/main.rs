@@ -217,6 +217,15 @@ fn required(name: &str) -> io::Result<String> {
 #[tokio::main]
 async fn main() -> io::Result<()> {
     tracing_subscriber::fmt().json().init();
+    match env::args().nth(1).as_deref() {
+        None => {}
+        Some("provision-model-ledger") => {
+            let path = workspace::provision_ledger()?;
+            tracing::info!(ledger = %path.display(), "Model budget ledger provisioned");
+            return Ok(());
+        }
+        Some(_) => return Err(io::Error::other("Unknown command")),
+    }
     let registry = Arc::new(Registry {
         auth: Auth::load(
             &required("ERP4US_IDENTITY_POLICY")?,

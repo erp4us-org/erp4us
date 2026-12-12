@@ -346,6 +346,73 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/classification/classes/{id}/revisions/{revision}/facets:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ClassificationId'
+      - $ref: '#/components/parameters/ClassificationRevision'
+      - $ref: '#/components/parameters/ClassificationTypes'
+      - $ref: '#/components/parameters/ClassificationConstraints'
+      - $ref: '#/components/parameters/ClassificationMultiSelect'
+      - in: query
+        name: criteria
+        description: >
+          Optional URL-encoded JSON array (at most 8192 bytes after decoding) of 0 to 4 criteria
+          with the same shapes and rules as the criteria of listArticlesByClassification, except
+          that a single text or enum criterion is also accepted. The summary then describes only
+          the Articles that satisfy every criterion. Multi-select containment is not supported here.
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 4
+              items:
+                oneOf:
+                  - $ref: '#/components/schemas/ClassificationExactCriterion'
+                  - $ref: '#/components/schemas/ClassificationIntervalCriterion'
+    get:
+      operationId: getClassificationFacets
+      description: >
+        Requires master-data.classification.read and master-data.article.read in the verified scope.
+        Summarizes the current assignments pinned to one published class revision so a catalog
+        screen can offer filters that exist. Attributes follow the class slot order. Enum, boolean and
+        multi-select attributes list every allowed value with its exact count (zero included);
+        integer and decimal attributes report the exact minimum and maximum recorded value and
+        the definition unit; text attributes report only how many values are recorded. recorded
+        counts Articles that hold a value for the attribute and unknown counts the matching
+        Articles that do not; unknown is never a value and never matches a filter.
+        Counts and bounds are computed from committed data at read time, without sampling,
+        rounding, unit conversion or caching, and are not a snapshot across requests. Boolean,
+        multi-select and bounded numeric attributes appear only when the matching opt-in header
+        is sent, as in the attribute list. Articles without a classification and Articles
+        classified under another class revision are not counted.
+      responses:
+        '200':
+          description: The facet summary.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClassificationFacets' }
+        '400':
+          description: Malformed criteria, an unknown query parameter or a malformed ID or revision.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: The class revision does not exist in scope.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: A criterion is incompatible with the class revision's definitions or a required opt-in is missing.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/classification/classes/{id}/revisions/{revision}/articles:search:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -2138,6 +2205,59 @@ components:
               revision: { type: integer, minimum: 1 }
               assignment_revision: { $ref: '#/components/schemas/PackRevision' }
         next_after: *classificationNextAfter
+    ClassificationFacets:
+      type: object
+      additionalProperties: false
+      required: [class_id, class_revision, articles, attributes]
+      properties:
+        class_id: { $ref: '#/components/schemas/ClassificationId' }
+        class_revision: { type: integer, minimum: 1 }
+        articles:
+          type: integer
+          minimum: 0
+          description: Current assignments of this class revision that satisfy the criteria.
+        attributes:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/ClassificationFacet' }
+    ClassificationFacet:
+      type: object
+      additionalProperties: false
+      required: [attribute_id, name, type, required, recorded, unknown]
+      properties:
+        attribute_id: { $ref: '#/components/schemas/ClassificationId' }
+        name: { $ref: '#/components/schemas/ClassificationText' }
+        type: { type: string, enum: [text, integer, decimal, boolean, enum, multi_select] }
+        required: { type: boolean }
+        recorded: { type: integer, minimum: 0 }
+        unknown: { type: integer, minimum: 0 }
+        unit:
+          description: Registered unit code of a decimal attribute.
+          type: string
+        min:
+          description: Smallest recorded value; omitted when nothing is recorded. A canonical decimal string for decimal attributes.
+          oneOf:
+            - { type: integer }
+            - { $ref: '#/components/schemas/ClassificationDecimal' }
+        max:
+          description: Largest recorded value; omitted when nothing is recorded.
+          oneOf:
+            - { type: integer }
+            - { $ref: '#/components/schemas/ClassificationDecimal' }
+        values:
+          description: Every allowed value of an enum, boolean or multi-select attribute with its count.
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            additionalProperties: false
+            required: [value, count]
+            properties:
+              value:
+                oneOf:
+                  - { type: string }
+                  - { type: boolean }
+              count: { type: integer, minimum: 0 }
     ClassifiedSearchPage:
       type: object
       additionalProperties: false
