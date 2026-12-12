@@ -1,6 +1,7 @@
 //! Backend proof of scoped discovery and lifecycle intent for a reviewed observer.
 mod bundle;
 mod lifecycle;
+mod notifications;
 mod store;
 mod workspace;
 
@@ -226,26 +227,28 @@ async fn main() -> io::Result<()> {
         }
         Some(_) => return Err(io::Error::other("Unknown command")),
     }
+    let (store, database) = Store::connect(&required("ERP4US_REGISTRY_MONGO_URI")?)
+        .await
+        .map_err(|_| io::Error::other("Registry store configuration unavailable"))?;
     let registry = Arc::new(Registry {
         auth: Auth::load(
             &required("ERP4US_IDENTITY_POLICY")?,
             &required("ERP4US_ISSUER_JWKS")?,
         )?,
         approval: Approval::load(&required("ERP4US_OBSERVER_APPROVAL")?)?,
-        store: Store::connect(&required("ERP4US_REGISTRY_MONGO_URI")?)
-            .await
-            .map_err(|_| io::Error::other("Registry store configuration unavailable"))?,
+        store,
     });
     let port = required("ERP4US_REGISTRY_PORT")?
         .parse::<u16>()
         .map_err(|_| io::Error::other("Invalid ERP4US_REGISTRY_PORT"))?;
     let workspace = workspace::load(registry.auth.clone())?;
+    let (notifications, worker) = notifications::load(registry.auth.clone(), database)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     tracing::info!(
         port = listener.local_addr()?.port(),
         "Observer registry listening"
     );
-    axum::serve(
+    let result = axum::serve(
         listener,
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
@@ -265,10 +268,16 @@ async fn main() -> io::Result<()> {
             .layer(DefaultBodyLimit::max(64 * 1024))
             .with_state(registry)
             .merge(workspace)
+            .merge(notifications)
             .layer(middleware::map_response(response_headers)),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
     })
-    .await
+    .await;
+    if let Some(worker) = worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    result
 }
