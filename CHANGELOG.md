@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a facet summary for Article classes (`GET /v1/classification/classes/{id}/revisions/{revision}/facets`) in Master Data: exact per-attribute value counts, numeric minimum and maximum, recorded and unknown totals, optionally narrowed by the same typed criteria as the class article list. Additive v1 read; existing classification, catalog and article routes are unchanged. A real-MongoDB proof defines screws, motors and timber purely through the API.
+
 - Added an optional read-only model assistant (`assistant_v1`) to the Registry workspace gateway. It uses authorized Master Data and Inventory reads and returns owner evidence. Metered routes share one explicitly provisioned, single-writer monthly ledger that refuses further paid calls after an unsettled charge, including after restart. Public-demo mode permits only free loopback without upstream. Deterministic search and the legacy AI-off health response are unchanged. The OpenAI-compatible adapter gained chat, JSON mode and embedding transport.
 - Added a scoped, paginated Inventory stock directory (`GET /v1/inventory/stock`) with article, warehouse, location and pool filters and sorting, and atomic, replay-safe stock transfers between warehouses with linked issue and receipt journal rows. Additive v1 API with the new `inventory.warehouse-stock.directory.read` grant; existing Inventory routes, holds and other services are unchanged.
 

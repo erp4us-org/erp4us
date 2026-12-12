@@ -443,7 +443,7 @@ impl AssignedRevision {
     }
 }
 
-pub(super) fn assignment_lookup(
+fn filtered_selector(
     scope: Scope,
     class: (Uuid, i32),
     filters: &CatalogFilter,
@@ -458,6 +458,15 @@ pub(super) fn assignment_lookup(
         }
         _ => {}
     }
+    Ok(selector)
+}
+
+pub(super) fn assignment_lookup(
+    scope: Scope,
+    class: (Uuid, i32),
+    filters: &CatalogFilter,
+) -> Result<Document> {
+    let selector = filtered_selector(scope, class, filters)?;
     // At most one head from the unique (scope, id) index. Apply all
     // facets to that same head before returning it to the search cursor.
     Ok(doc! { "$lookup": {
@@ -617,4 +626,73 @@ pub(super) async fn attributes(
         definitions.insert(record.id, record.body);
     }
     Ok(definitions)
+}
+
+/// Counts the current assignments of one class revision that meet `filters`,
+/// and summarizes their recorded values per attribute. One bounded read of the
+/// scoped class index; nothing is cached or sampled.
+pub(super) async fn facet_counts(
+    store: &Store,
+    scope: Scope,
+    class: (Uuid, i32),
+    filters: &CatalogFilter,
+) -> Result<Document> {
+    let slot = || doc! { "$unwind": "$body.values" };
+    let of_type =
+        |types: Vec<&str>| doc! { "$match": { "body.values.nominal.type": { "$in": types } } };
+    let attribute = "$body.values.attribute_id";
+    let numeric = doc! { "$toDecimal": "$body.values.nominal.value" };
+    let pipeline = vec![
+        doc! { "$match": filtered_selector(scope, class, filters)? },
+        doc! { "$facet": {
+            "total": [ { "$count": "n" } ],
+            "recorded": [
+                slot(),
+                { "$group": { "_id": attribute, "n": { "$sum": 1 } } },
+            ],
+            "scalar": [
+                slot(),
+                of_type(vec!["enum", "boolean"]),
+                { "$group": {
+                    "_id": { "a": attribute, "v": "$body.values.nominal.value" },
+                    "n": { "$sum": 1 },
+                } },
+            ],
+            "choices": [
+                slot(),
+                of_type(vec!["multi_select"]),
+                { "$unwind": "$body.values.nominal.values" },
+                { "$group": {
+                    "_id": { "a": attribute, "v": "$body.values.nominal.values" },
+                    "n": { "$sum": 1 },
+                } },
+            ],
+            "numeric": [
+                slot(),
+                of_type(vec!["integer", "decimal"]),
+                { "$group": {
+                    "_id": attribute,
+                    "min": { "$min": numeric.clone() },
+                    "max": { "$max": numeric },
+                } },
+                { "$project": {
+                    "min": { "$toString": "$min" },
+                    "max": { "$toString": "$max" },
+                } },
+            ],
+        } },
+    ];
+    let mut cursor = store
+        .database()
+        .collection::<Document>(CURRENT_ASSIGNMENTS)
+        .aggregate(pipeline)
+        .collation(Store::binary_collation())
+        .hint(Hint::Name(CLASS_ARTICLES_INDEX.to_owned()))
+        .allow_disk_use(false)
+        .max_time(DB_TIMEOUT)
+        .await?;
+    if cursor.advance().await? {
+        return cursor.deserialize_current();
+    }
+    Err(mongodb::error::Error::custom("Missing facet result"))
 }

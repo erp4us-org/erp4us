@@ -105,6 +105,16 @@ pub(super) struct Attribute {
     pub(super) localizations: Localizations,
 }
 
+/// Value domain of an attribute, as far as a facet summary needs it.
+pub(super) enum FacetKind<'a> {
+    Text,
+    Integer,
+    Boolean,
+    Decimal(&'a str),
+    Enum(&'a [String]),
+    MultiSelect(&'a [String]),
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Constraint {
@@ -139,6 +149,17 @@ enum Constraint {
 impl Attribute {
     pub(super) fn is_boolean(&self) -> bool {
         matches!(self.constraint, Constraint::Boolean {})
+    }
+
+    pub(super) fn facet_kind(&self) -> FacetKind<'_> {
+        match &self.constraint {
+            Constraint::Text {} => FacetKind::Text,
+            Constraint::Integer { .. } => FacetKind::Integer,
+            Constraint::Boolean {} => FacetKind::Boolean,
+            Constraint::Decimal { unit, .. } => FacetKind::Decimal(unit),
+            Constraint::Enum { allowed_values } => FacetKind::Enum(allowed_values),
+            Constraint::MultiSelect { allowed_ids, .. } => FacetKind::MultiSelect(allowed_ids),
+        }
     }
 
     pub(super) fn is_multi_select(&self) -> bool {
@@ -315,6 +336,12 @@ struct Slot {
 impl Class {
     pub(super) fn attribute_ids(&self) -> impl Iterator<Item = Uuid> {
         self.attributes.iter().map(|slot| slot.attribute_id)
+    }
+
+    pub(super) fn slots(&self) -> impl Iterator<Item = (Uuid, bool)> {
+        self.attributes
+            .iter()
+            .map(|slot| (slot.attribute_id, slot.required))
     }
 
     pub(super) fn validate(&self) -> Result<(), &'static str> {

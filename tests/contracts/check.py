@@ -235,6 +235,30 @@ def check_article_classification(api):
     assert not page.is_valid({"items": [{**item, "stock": 0}]})
     assert not page.is_valid({"items": [item], "next_after": None})
 
+    facets_path = api["paths"]["/v1/classification/classes/{id}/revisions/{revision}/facets"]
+    assert set(facets_path["get"]["responses"]) == {"200", "400", "401", "403", "404", "422", "503"}
+    assert facets_path["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ClassificationFacets",
+    }
+    assert {p["name"] for p in facets_path["parameters"] if p.get("in") == "query"} == {"criteria"}
+    facets = api_validator(api, "ClassificationFacets", path=OPENAPI)
+    attribute = str(uuid4())
+    summary = {"class_id": str(uuid4()), "class_revision": 1, "articles": 3, "attributes": [
+        {"attribute_id": attribute, "name": "Material", "type": "enum", "required": True,
+         "recorded": 3, "unknown": 0, "values": [{"value": "Brass", "count": 3}, {"value": "Steel", "count": 0}]},
+        {"attribute_id": attribute, "name": "Length", "type": "decimal", "required": True,
+         "recorded": 2, "unknown": 1, "unit": "MM", "min": "8.5", "max": "30"},
+        {"attribute_id": attribute, "name": "Poles", "type": "integer", "required": False,
+         "recorded": 1, "unknown": 2, "min": 2, "max": 4},
+        {"attribute_id": attribute, "name": "Coated", "type": "boolean", "required": False,
+         "recorded": 0, "unknown": 3, "values": [{"value": True, "count": 0}, {"value": False, "count": 0}]},
+    ]}
+    facets.validate(summary)
+    assert not facets.is_valid({**summary, "articles": -1})
+    assert not facets.is_valid({**summary, "extra": 1})
+    assert not facets.is_valid({**summary, "attributes": [{**summary["attributes"][0], "type": "range"}]})
+    assert not facets.is_valid({**summary, "attributes": [{**summary["attributes"][1], "min": 1.5}]})
+
     opt_in = {"$ref": "#/components/parameters/ClassificationTypes"}
     header = api["components"]["parameters"]["ClassificationTypes"]
     assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
