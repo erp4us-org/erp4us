@@ -88,7 +88,7 @@ struct Bucket {
 }
 
 #[derive(Serialize)]
-struct Quantities {
+pub(super) struct Quantities {
     physical: Option<String>,
     reserved: Option<String>,
     available: String,
@@ -101,6 +101,14 @@ impl Quantities {
             reserved: physical.map(|quantity| (quantity - available).to_string()),
             available: available.to_string(),
         }
+    }
+
+    pub(super) fn from_row(row: &Document, located: bool) -> Result<Self> {
+        let balance = Balance::read(row, located)?;
+        Ok(Self::new(
+            i64::from(balance.available),
+            balance.physical.map(i64::from),
+        ))
     }
 }
 

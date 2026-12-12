@@ -8,14 +8,17 @@ use mongodb::{
     error::{Error, ErrorKind, Result, WriteFailure},
     options::{Hint, IndexOptions},
 };
-use std::{io, time::Duration};
+use std::{collections::HashMap, io, time::Duration};
 use uuid::Uuid;
 
 const CODE_INDEX: &str = "warehouse_code_scope_v1";
 const STOCK_INDEX: &str = "warehouse_stock_location_v1";
+const SKU_LOCATED_INDEX: &str = "stock_sku_located_v1";
+const SKU_POOL_INDEX: &str = "stock_sku_pool_v1";
 pub(super) const PLACEMENT: &str = "location-placement";
 pub(super) const TRANSFER: &str = "location-transfer";
 pub(super) const REVERSAL: &str = "location-transfer-reversal";
+pub(super) const RECEIPT: &str = "location-transfer-receipt";
 
 fn layouts(db: &Database) -> Collection<Document> {
     db.collection("warehouse_layouts")
@@ -35,7 +38,7 @@ pub(super) fn movement_key(key: &Document, kind: &str, id: Uuid) -> Document {
     scoped
 }
 
-// All three operations take the same warehouse write fence before checking
+// All operations take the same warehouse write fence before checking
 // other kinds. This keeps a command UUID bound to one operation on replay.
 pub(super) async fn reject_reused_movement_id(
     ledger: &Collection<Document>,
@@ -44,7 +47,7 @@ pub(super) async fn reject_reused_movement_id(
     kind: &str,
     id: Uuid,
 ) -> Result<()> {
-    let other_kinds: Vec<_> = [PLACEMENT, TRANSFER, REVERSAL]
+    let other_kinds: Vec<_> = [PLACEMENT, TRANSFER, REVERSAL, RECEIPT]
         .into_iter()
         .filter(|other| *other != kind)
         .map(|other| movement_key(key, other, id))
@@ -103,12 +106,21 @@ pub(crate) async fn provision() -> io::Result<()> {
             )
             .await?;
         balances(&db)
-            .create_index(
+            .create_indexes([
                 IndexModel::builder()
                     .keys(doc! {"_id.tenantId": 1, "_id.organizationId": 1, "_id.warehouseId": 1, "_id.locationId": 1})
                     .options(IndexOptions::builder().name(STOCK_INDEX.to_owned()).build())
                     .build(),
-            )
+                // Serve the stock directory's article filters for located and pool stock.
+                IndexModel::builder()
+                    .keys(doc! {"_id.tenantId": 1, "_id.organizationId": 1, "_id.item.catalogSku": 1})
+                    .options(IndexOptions::builder().name(SKU_LOCATED_INDEX.to_owned()).build())
+                    .build(),
+                IndexModel::builder()
+                    .keys(doc! {"_id.tenantId": 1, "_id.organizationId": 1, "_id.catalogSku": 1})
+                    .options(IndexOptions::builder().name(SKU_POOL_INDEX.to_owned()).build())
+                    .build(),
+            ])
             .await?;
         ledger(&db)
             .create_indexes(
@@ -131,6 +143,25 @@ pub(super) async fn load(db: &Database, key: &Document) -> Result<Layout> {
             .await?
             .ok_or_else(|| Error::custom(Reject::Missing))?,
     )
+}
+
+pub(super) async fn snapshot_many(
+    db: &Database,
+    scope: Scope,
+    warehouses: &[Uuid],
+    session: &mut ClientSession,
+) -> Result<HashMap<Uuid, Layout>> {
+    let keys: Vec<_> = warehouses.iter().map(|id| key(scope, *id)).collect();
+    let mut cursor = layouts(db)
+        .find(doc! {"_id": {"$in": keys}})
+        .session(&mut *session)
+        .await?;
+    let mut found = HashMap::new();
+    while let Some(row) = cursor.next(&mut *session).await {
+        let layout = decode(row?)?;
+        found.insert(layout.warehouse.id, layout);
+    }
+    Ok(found)
 }
 
 pub(super) async fn snapshot(
