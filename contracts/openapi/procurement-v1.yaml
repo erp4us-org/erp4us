@@ -1,11 +1,55 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.9.0
+  version: 1.10.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
 paths:
+  /v1/procurement/purchase-orders:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: listPurchaseOrders
+      description: >
+        Requires procurement.purchase-order.read and a verified actor in the selected
+        tenant and organization. Lists v1 issued purchase orders only. Each supplied
+        filter must match the same order, and a SKU match returns all its frozen lines.
+        No supplier or Article lookup is performed. Sort is ascending canonical plan
+        UUID, then ascending purchase order UUID. Pass next_cursor as after with the
+        same filters and scope; pages do not form a point-in-time snapshot.
+        Responses are not cacheable.
+      parameters:
+        - { in: query, name: purchase_order_number, schema: { $ref: '#/components/schemas/PurchaseOrderNumber' } }
+        - { in: query, name: supplier_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: supplier_code, schema: { type: string, pattern: '^[A-Z0-9-]{1,32}$' } }
+        - { in: query, name: sku, schema: { $ref: '#/components/schemas/Sku' } }
+        - { in: query, name: state, schema: { type: string, const: issued } }
+        - { in: query, name: after, schema: { $ref: '#/components/schemas/PurchaseOrderCursor' } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 25, default: 10 } }
+      responses:
+        '200':
+          description: A scoped page. No matches returns an empty page.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 25
+                    items: { $ref: '#/components/schemas/PurchaseOrderDirectoryEntry' }
+                  next_cursor:
+                    oneOf:
+                      - { $ref: '#/components/schemas/PurchaseOrderCursor' }
+                      - { type: 'null' }
+        '400': { description: Invalid query, cursor or scope selectors. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant or actor. }
+        '503': { description: Storage unavailable, capacity exhausted or stored evidence invalid. }
   /v1/procurement/proposals/by-plan/{plan_id}/configured-quote-drafts:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -666,7 +710,9 @@ paths:
         Revalidates the current exact terms and configured policy and requires every approval stage
         for the complete draft total before grouping by verified supplier. At most one immutable
         batch per scoped plan. The same authorized actor and identical command replay the original
-        batch; changed intent or another issue attempt conflicts. A compatible selected
+        batch; changed intent or another issue attempt conflicts. Each supplier order
+        in a new batch gets an immutable Procurement number in the same commit, visible
+        in the purchase order directory. Existing batches are not renumbered. A compatible selected
         quote is frozen on the issued line; the v1 response and receipt-source projection
         retain their existing fields and meaning. Review-only price evidence blocks issuance.
         This does not transmit to a supplier,
@@ -1927,6 +1973,49 @@ components:
         pieces: { $ref: '#/components/schemas/Pieces' }
         unit_price: { $ref: '#/components/schemas/UnitPrice' }
         line_total: { $ref: '#/components/schemas/Amount' }
+    PurchaseOrderNumber:
+      type: string
+      pattern: '^PO-[0-9]{8,19}$'
+      description: Immutable business reference within the issuing tenant and organization.
+    PurchaseOrderCursor:
+      type: string
+      minLength: 73
+      maxLength: 73
+      description: Opaque continuation token issued by Procurement.
+    PurchaseOrderDirectoryEntry:
+      type: object
+      additionalProperties: false
+      required: [plan_id, batch_id, issued_at, state, currency, purchase_order_number, order, receipt_evidence]
+      properties:
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        batch_id: { $ref: '#/components/schemas/CanonicalId' }
+        issued_at: { type: string, format: date-time }
+        state: { type: string, const: issued }
+        currency: { type: string, const: EUR }
+        purchase_order_number:
+          description: Null for historical orders issued without a number.
+          oneOf:
+            - { $ref: '#/components/schemas/PurchaseOrderNumber' }
+            - { type: 'null' }
+        order: { $ref: '#/components/schemas/IssuedPurchaseOrder' }
+        receipt_evidence:
+          description: >
+            One item per issued line. Observation is eventually consistent and is
+            available only for supported lines in the opted-in Automation scope.
+            This does not establish a remaining quantity or lifecycle transition.
+          type: array
+          maxItems: 32
+          items: { $ref: '#/components/schemas/PurchaseOrderDirectoryReceiptEvidence' }
+    PurchaseOrderDirectoryReceiptEvidence:
+      type: object
+      additionalProperties: false
+      required: [purchase_line_id, state, received_pieces, through_receipt_sequence, projected_at]
+      properties:
+        purchase_line_id: { $ref: '#/components/schemas/CanonicalId' }
+        state: { type: string, enum: [unknown, observed] }
+        received_pieces: { type: [string, 'null'], pattern: '^[1-9][0-9]*$' }
+        through_receipt_sequence: { type: [integer, 'null'], minimum: 1 }
+        projected_at: { type: [string, 'null'], format: date-time }
     IssuedPurchaseOrder:
       type: object
       additionalProperties: false
