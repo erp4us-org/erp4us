@@ -1,0 +1,194 @@
+openapi: 3.1.0
+info:
+  title: Registry Workspace Model Administration
+  version: 1.0.0
+  description: |
+    Private, read-only operator status for the existing Registry model routes
+    and their shared admission ledger. Requires the explicit scoped grant
+    `registry.workspace-model.admin` in the verified identity policy. When a
+    model section is loaded, the selected tenant and organization must also
+    match that section. Health, observer administration and business grants
+    do not imply this permission.
+security:
+  - bearer: []
+paths:
+  /v1/admin/workspace-models:
+    get:
+      operationId: getWorkspaceModelStatus
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+      responses:
+        '200':
+          description: Effective runtime configuration and admission ledger status. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+        '400':
+          description: Missing, duplicate or invalid scope header.
+        '401':
+          description: Missing or invalid access token.
+        '403':
+          description: Principal lacks the explicit grant in this scope or does not match the effective model scope.
+        '503':
+          description: Status read is temporarily unavailable.
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+  parameters:
+    Tenant:
+      in: header
+      name: x-erp4us-tenant
+      required: true
+      schema: { type: string, format: uuid }
+    Organization:
+      in: header
+      name: x-erp4us-organization
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    Status:
+      type: object
+      required: [configuration_management, configuration_file, effective]
+      properties:
+        configuration_management:
+          const: operator_file_restart
+          description: Edit the trusted host file and restart Registry. This API has no configuration, cap or reset writes.
+        configuration_file:
+          enum: [not_configured, unchanged, restart_required, unavailable]
+          description: |
+            Compares the configured workspace file's current bytes to those loaded at startup.
+            A changed file is pending restart and has not been validated; no pending content
+            is returned. Unavailable means it cannot be read within the 16 KiB limit.
+            This does not monitor changes to referenced files, such as credentials.
+        effective:
+          oneOf:
+            - $ref: '#/components/schemas/EffectiveModel'
+            - type: 'null'
+          description: Null when Registry started without model configuration. Classical Workspace can still be enabled.
+    EffectiveModel:
+      type: object
+      required: [endpoint_policy, profiles, budget]
+      properties:
+        endpoint_policy:
+          enum: [loopback_no_upstream, trusted_https]
+          description: |
+            Host policy loaded at startup: literal loopback with no upstream, or an
+            operator-pinned HTTPS origin, connect IP and trust anchor. This API
+            does not supply or accept network destinations.
+        profiles:
+          type: array
+          minItems: 4
+          maxItems: 4
+          description: One selection for each role in fast, assistant, reasoning, embedding order.
+          items:
+            $ref: '#/components/schemas/Profile'
+        budget:
+          $ref: '#/components/schemas/Budget'
+    Profile:
+      type: object
+      required: [role, profile_id, configured, usable, reason, capability, provider, embedding_dimensions]
+      properties:
+        role:
+          enum: [fast, assistant, reasoning, embedding]
+        profile_id:
+          type: [string, 'null']
+          description: Operator-selected profile key, or null when the role has no route.
+        configured:
+          type: boolean
+          description: A route selection exists, even when invalid or its execution lane is disabled.
+        usable:
+          type: boolean
+          description: Locally validated and wired at startup. Live provider health, permissions and per-call budget admission are separate.
+        reason:
+          type: [string, 'null']
+          enum: [null, disabled, unrouted, adapter_unavailable, policy, missing_profile,
+                 unsupported_capability, invalid_provider, invalid_secret, invalid_trust_anchor,
+                 missing_embedding_settings, invalid_embedding_settings, incompatible_index,
+                 invalid_limits, invalid_budget, missing_ledger, ledger_locked, ledger_unsettled,
+                 public_demo_paid_disabled, unknown_cost, invalid_price]
+          description: Null for a usable lane; otherwise a payload-free reason. Embedding is configuration-only in Registry v1.
+        capability:
+          type: [string, 'null']
+          enum: [null, text, structured_proposal, embedding]
+          description: Declared profile capability, absent when there is no corresponding profile definition.
+        provider:
+          oneOf:
+            - $ref: '#/components/schemas/Provider'
+            - type: 'null'
+        embedding_dimensions:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 4294967295
+          description: Declared dimension, including invalid values when startup validation rejects them.
+    Provider:
+      type: object
+      required: [protocol, model, max_input_tokens, json_mode, secret_reference]
+      properties:
+        protocol: { const: openai_compatible }
+        model:
+          type: string
+          description: Model name from the selected provider profile.
+        max_input_tokens:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+          description: Declared provider input ceiling, not a per-request allocation.
+        json_mode:
+          type: boolean
+          description: Whether the selected lane is configured to request a JSON object response from the provider.
+        secret_reference:
+          enum: [null, operator_file]
+          description: Reference kind only. Neither filesystem paths nor credential values are returned.
+    Euro:
+      type: string
+      pattern: '^(0|[1-9][0-9]*)\.[0-9]{6}$'
+      description: Exact EUR amount with six fractional digits (one micro-EUR precision).
+    Budget:
+      type: object
+      required: [currency, limit, demo_ceiling, state]
+      properties:
+        currency: { const: EUR }
+        limit:
+          oneOf:
+            - $ref: '#/components/schemas/Euro'
+            - type: 'null'
+          description: Validated configured monthly cap; null if absent or invalid.
+        demo_ceiling:
+          oneOf:
+            - $ref: '#/components/schemas/Euro'
+            - type: 'null'
+          description: Immutable 20.000000 EUR ceiling in public demo mode, null otherwise. Demo metered and upstream calls remain disabled.
+      oneOf:
+        - required: [state, month, spent, reserved, available, warning]
+          properties:
+            state: { const: known }
+            month:
+              type: string
+              pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$'
+              description: UTC calendar month used for admission, retained through clock rollback.
+            spent:
+              $ref: '#/components/schemas/Euro'
+              description: Settled local charges, including worst-case charges when usage was not reported. This is not a provider invoice.
+            reserved:
+              $ref: '#/components/schemas/Euro'
+              description: Outstanding worst-case reservations.
+            available:
+              $ref: '#/components/schemas/Euro'
+              description: Monthly cap less spent and reserved, floored at zero.
+            warning:
+              type: boolean
+              description: True when spent plus reserved reaches or exceeds 80 percent of the cap.
+        - required: [state, reason]
+          properties:
+            state: { const: unknown }
+            reason:
+              enum: [invalid_budget, not_persistent, ledger_missing, ledger_locked, ledger_unavailable,
+                     ledger_unsettled, ledger_uncertain, month_rollover_pending]
+              description: No balances or warning are asserted. Uncertain accounting prevents metered admission.
+        - required: [state]
+          properties:
+            state: { const: not_configured }

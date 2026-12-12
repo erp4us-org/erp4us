@@ -1,4 +1,5 @@
 //! Read-only Agent Gateway pilot mounted in the existing Registry process.
+mod admin;
 mod assistant;
 mod intent;
 mod model;
@@ -20,7 +21,7 @@ use intent::{
 use owner::{Missing, Observation, Owners, PlannedPurchaseLine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
-use std::{env, io, io::Read, net::SocketAddr, sync::Arc, time::Duration};
+use std::{env, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::timeout};
 use uuid::Uuid;
 
@@ -36,7 +37,7 @@ struct Config {
 struct Workspace {
     auth: Auth,
     owners: Owners,
-    model: Option<model::Configuration>,
+    model: Option<Arc<model::Configuration>>,
     requests: Semaphore,
 }
 
@@ -444,7 +445,7 @@ async fn health(State(workspace): State<Arc<Workspace>>, headers: HeaderMap) -> 
         .authorize_platform(&headers, "platform.health.read")
     {
         Ok(()) => {
-            let config = workspace.model.as_ref();
+            let config = workspace.model.as_deref();
             let chat = config.map_or_else(
                 model::CapabilityStatus::disabled,
                 model::Configuration::chat_status,
@@ -474,29 +475,21 @@ async fn health(State(workspace): State<Arc<Workspace>>, headers: HeaderMap) -> 
     }
 }
 
-fn read_config() -> io::Result<Option<Config>> {
-    let Some(path) = env::var_os("ERP4US_WORKSPACE_INTENT_CONFIG") else {
-        return Ok(None);
-    };
-    let invalid = || io::Error::other("Invalid workspace intent configuration");
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|_| invalid())?
-        .take(16 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| invalid())?;
-    if bytes.len() > 16 * 1024 {
-        return Err(invalid());
-    }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| invalid())
+fn config_path() -> Option<PathBuf> {
+    env::var_os("ERP4US_WORKSPACE_INTENT_CONFIG").map(PathBuf::from)
 }
 
 pub(super) fn load(auth: Auth) -> io::Result<Router> {
-    match read_config()? {
-        Some(config) => router(auth, config),
-        None => Ok(Router::new()),
+    load_from(auth, config_path())
+}
+
+fn load_from(auth: Auth, path: Option<PathBuf>) -> io::Result<Router> {
+    match path {
+        Some(path) => {
+            let (config, file) = admin::ConfigFile::load(path)?;
+            router(auth, config, Some(file))
+        }
+        None => Ok(admin::router(auth, None, None)),
     }
 }
 
@@ -504,8 +497,10 @@ pub(super) fn load(auth: Auth) -> io::Result<Router> {
 /// configuration, once, with zero spend. It never overwrites an existing ledger.
 pub(super) fn provision_ledger() -> io::Result<std::path::PathBuf> {
     let invalid = |message| io::Error::other(message);
-    let path = read_config()?
-        .and_then(|config| config.model)
+    let path = config_path()
+        .map(admin::ConfigFile::load)
+        .transpose()?
+        .and_then(|(config, _)| config.model)
         .and_then(|model| model.ledger_file().map(std::path::Path::to_path_buf))
         .filter(|path| path.is_absolute())
         .ok_or_else(|| invalid("The configuration needs an absolute model.budget.ledger_file"))?;
@@ -513,10 +508,11 @@ pub(super) fn provision_ledger() -> io::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-fn router(auth: Auth, config: Config) -> io::Result<Router> {
+fn router(auth: Auth, config: Config, file: Option<admin::ConfigFile>) -> io::Result<Router> {
     let owners = Owners::new(config.master_data, config.inventory, config.procurement)
         .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
-    let model = config.model.map(model::Config::build);
+    let model = config.model.map(model::Config::build).map(Arc::new);
+    let admin = admin::router(auth.clone(), model.clone(), file);
     let state = Workspace {
         auth,
         owners,
@@ -527,5 +523,6 @@ fn router(auth: Auth, config: Config) -> io::Result<Router> {
         .route("/v1/workspace/goals", post(evaluate))
         .route("/v1/admin/workspace-model-health", get(health))
         .layer(DefaultBodyLimit::max(2048))
-        .with_state(Arc::new(state)))
+        .with_state(Arc::new(state))
+        .merge(admin))
 }

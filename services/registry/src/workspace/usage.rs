@@ -106,7 +106,27 @@ struct Stored {
 
 struct Month {
     stored: Stored,
+    // The disk total includes settled charges plus all worst-case reservations.
+    // Only the running writer can split that total while calls are pending;
+    // startup refuses a pending disk record rather than guessing the split.
+    outstanding_micro_eur: u64,
     uncertain: bool,
+}
+
+pub(super) struct MonthlyBalance {
+    pub(super) month: String,
+    pub(super) spent: u64,
+    pub(super) reserved: u64,
+    pub(super) available: u64,
+    pub(super) warning: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BalanceUnknown {
+    NotPersistent,
+    LedgerUncertain,
+    MonthRolloverPending,
 }
 
 type DirectorySync = Box<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
@@ -183,6 +203,7 @@ impl Ledger {
             sync_directory: Box::new(sync_directory),
             state: Mutex::new(Month {
                 stored,
+                outstanding_micro_eur: 0,
                 uncertain: false,
             }),
             _writer: writer,
@@ -230,6 +251,43 @@ impl Ledger {
         self.path.is_some()
     }
 
+    /// Observe the same cap and UTC period as admission without advancing the
+    /// persisted month or acquiring a second writer lock.
+    pub(super) fn monthly_balance(&self) -> Result<MonthlyBalance, BalanceUnknown> {
+        if !self.is_persistent() {
+            return Err(BalanceUnknown::NotPersistent);
+        }
+        let month = self
+            .state
+            .lock()
+            .map_err(|_| BalanceUnknown::LedgerUncertain)?;
+        if month.uncertain {
+            return Err(BalanceUnknown::LedgerUncertain);
+        }
+        let now = month_label((self.clock)());
+        let (label, committed, reserved) = if month.rolls_over(&now) {
+            if month.stored.pending != 0 {
+                return Err(BalanceUnknown::MonthRolloverPending);
+            }
+            (now, 0, 0)
+        } else {
+            (
+                month.stored.month.clone(),
+                month.stored.reserved_micro_eur,
+                month.outstanding_micro_eur,
+            )
+        };
+        Ok(MonthlyBalance {
+            month: label,
+            spent: committed
+                .checked_sub(reserved)
+                .ok_or(BalanceUnknown::LedgerUncertain)?,
+            reserved,
+            available: self.limit.saturating_sub(committed),
+            warning: u128::from(committed) * 5 >= u128::from(self.limit) * 4,
+        })
+    }
+
     /// Reserve `micro_eur` against the current UTC month. A paid reservation is
     /// admitted only after it is durable.
     fn reserve(&self, micro_eur: u64) -> Result<Reservation, Denied> {
@@ -242,7 +300,7 @@ impl Ledger {
         }
         let label = month_label((self.clock)());
         // Never roll over while calls may still report a charge for the old month.
-        let mut updated = if label > month.stored.month {
+        let mut updated = if month.rolls_over(&label) {
             if month.stored.pending != 0 {
                 return Err(Denied::Budget);
             }
@@ -255,12 +313,17 @@ impl Ledger {
             .checked_add(micro_eur)
             .filter(|total| *total <= self.limit)
             .ok_or(Denied::Budget)?;
+        let outstanding = month
+            .outstanding_micro_eur
+            .checked_add(micro_eur)
+            .ok_or(Denied::Budget)?;
         updated.pending = updated.pending.checked_add(1).ok_or(Denied::Budget)?;
         if self.persist(&updated).is_err() {
             month.uncertain = true;
             return Err(Denied::LedgerUnavailable);
         }
         month.stored = updated;
+        month.outstanding_micro_eur = outstanding;
         Ok(Reservation(micro_eur))
     }
 
@@ -290,8 +353,13 @@ impl Ledger {
                 .checked_sub(1)
                 .ok_or(Denied::LedgerUnavailable)?;
         }
+        let outstanding = month
+            .outstanding_micro_eur
+            .checked_sub(worst)
+            .ok_or(Denied::LedgerUnavailable)?;
         if self.persist(&updated).is_ok() {
             month.stored = updated;
+            month.outstanding_micro_eur = outstanding;
             month.uncertain = outside_bounds;
             Ok(())
         } else {
@@ -315,6 +383,12 @@ impl Ledger {
             return Ok(());
         };
         write_ledger(path, stored, &*self.sync_directory)
+    }
+}
+
+impl Month {
+    fn rolls_over(&self, label: &str) -> bool {
+        label > self.stored.month.as_str()
     }
 }
 
