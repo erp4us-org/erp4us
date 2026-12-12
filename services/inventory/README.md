@@ -23,7 +23,7 @@ The example starts an isolated, disposable MongoDB replica set, provisions an In
 
 **Procurement handoff.** An explicitly authorized command captures positive leaf shortages in one [versioned event](../../contracts/schemas/nats-inventory-material-plan-netted-v1.json) on the stored plan. The separate NATS relay marks it published only after a broker acknowledgement. Procurement alone records its proposal. There is no supplier selection, purchase approval or order issuance in this handoff.
 
-**Warehouse configuration and stock.** The [warehouse API guide](warehouses-v1.md) covers scoped layout administration, stock evidence, and explicit placement of free stock in a location.
+**Warehouse configuration and stock.** The [warehouse API guide](warehouses-v1.md) covers scoped layout administration, stock evidence, free stock placement, location transfers, compensating reversals and the movement journal.
 
 ## NovaMotion Automation Inventory proof
 

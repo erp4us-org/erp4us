@@ -383,6 +383,36 @@ def check_warehouse_stock_api(inventory):
                     {"organization_id": answer["warehouse_id"]}):
         assert not placement.is_valid({**command, **invalid})
 
+    transfer = api_validator(inventory, "TransferWarehouseStock")
+    destination = str(uuid4())
+    move = {name: value for name, value in command.items() if name not in ("direction", "location_id")}
+    move.update(source_location_id=command["location_id"], destination_location_id=destination,
+                business_reference="MOVE-14")
+    transfer.validate(move)
+    for invalid in ({"quantity": "-1"}, {"business_reference": " MOVE-14"},
+                    {"business_reference": "MOVE-14\n"}, {"destination_warehouse_id": str(uuid4())}):
+        assert not transfer.is_valid({**move, **invalid})
+    reversal = api_validator(inventory, "ReverseWarehouseStockTransfer")
+    correction = {"movement_id": str(uuid4()), "expected_revision": 2, "reason": "Wrong bin"}
+    reversal.validate(correction)
+    assert not reversal.is_valid({**correction, "quantity": "1"})
+
+    journal = api_validator(inventory, "WarehouseStockMovementPage")
+    row = {
+        "kind": "location-transfer-reversal", "recorded_at": "2026-12-01T10:00:00Z",
+        "actor": str(uuid4()), "item": {"sku": move["sku"], "revision": move["revision"]},
+        "unit": "EA", "quantity": move["quantity"], "warehouse_delta": "0",
+        "source": {"location_id": destination}, "destination": {"location_id": move["source_location_id"]},
+        "references": {"movement_id": correction["movement_id"], "reverses": move["movement_id"],
+                       "business_reference": move["business_reference"], "reason": correction["reason"]},
+    }
+    journal.validate({"rows": [row], "next_after": None})
+    journal.validate({"rows": [], "next_after": None})
+    for invalid in ({"quantity": -6}, {"warehouse_delta": "6"}, {"source": None},
+                    {"references": {"movement_id": correction["movement_id"]}}):
+        assert not journal.is_valid({"rows": [{**row, **invalid}], "next_after": None})
+    assert not journal.is_valid({"rows": [row], "next_after": "not-an-owner-cursor"})
+
 
 def check_current_leaf_allocation_api(inventory):
     path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"

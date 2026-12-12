@@ -1,0 +1,449 @@
+use super::{Reject, stock, store, transfer};
+use erp4us_identity::Scope;
+use mongodb::{
+    ClientSession, Database, IndexModel,
+    bson::{self, Bson, DateTime, Document, doc},
+    error::{Error, Result},
+    options::{Hint, IndexOptions},
+};
+use serde::Serialize;
+use std::{collections::VecDeque, fmt::Write};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+const MAX_CURSOR_BYTES: usize = 512;
+
+// Historical physical postings store the warehouse in _id.stock. Placement
+// and transfer store it directly on _id. Both streams are immutable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Location,
+    Physical,
+}
+
+impl Stream {
+    fn index_name(self) -> &'static str {
+        match self {
+            Self::Location => "stock_journal_location_v1",
+            Self::Physical => "stock_journal_physical_v1",
+        }
+    }
+
+    fn scope(self, key: &Document) -> Document {
+        match self {
+            Self::Location => store::scoped_warehouse(key),
+            Self::Physical => key
+                .iter()
+                .map(|(field, value)| (format!("_id.stock.{field}"), value.clone()))
+                .collect(),
+        }
+    }
+
+    fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Location => &[stock::KIND, transfer::KIND, transfer::REVERSAL],
+            Self::Physical => &[
+                "preview-opening",
+                "purchase-receipt",
+                "production-posting",
+                "dispatch-posting",
+            ],
+        }
+    }
+
+    fn filter(self, key: &Document) -> Document {
+        let mut filter = self.scope(key);
+        filter.extend(supported());
+        filter.insert("_id.kind", doc! {"$in": self.kinds()});
+        filter
+    }
+}
+
+fn supported() -> Document {
+    doc! {"schemaVersion": stock::SCHEMA, "createdAt": {"$type": "date"}}
+}
+
+pub(super) fn indexes() -> [IndexModel; 2] {
+    let sample_scope = doc! {"tenantId": "", "organizationId": "", "warehouseId": ""};
+    [Stream::Location, Stream::Physical].map(|stream| {
+        let mut keys: Document = stream
+            .scope(&sample_scope)
+            .keys()
+            .map(|field| (field.clone(), Bson::Int32(1)))
+            .collect();
+        keys.extend(sort());
+        IndexModel::builder()
+            .keys(keys)
+            .options(
+                IndexOptions::builder()
+                    .name(stream.index_name().to_owned())
+                    .partial_filter_expression(supported())
+                    .build(),
+            )
+            .build()
+    })
+}
+
+fn sort() -> Document {
+    doc! {"createdAt": -1, "_id": -1}
+}
+
+pub(super) fn decode_cursor(text: &str) -> Result<Document> {
+    let invalid = || Error::custom(Reject::Invalid);
+    if !(10..=2 * MAX_CURSOR_BYTES).contains(&text.len())
+        || !text.len().is_multiple_of(2)
+        || !text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid());
+    }
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| invalid())?;
+    let key = bson::from_slice::<Document>(&bytes).map_err(|_| invalid())?;
+    if key.get_str("kind").is_err() || bson::to_vec(&key).map_err(|_| invalid())? != bytes {
+        return Err(invalid());
+    }
+    Ok(key)
+}
+
+fn encode_cursor(key: &Document) -> Result<String> {
+    let bytes = bson::to_vec(key).map_err(Error::custom)?;
+    if bytes.len() > MAX_CURSOR_BYTES {
+        return Err(Error::custom(
+            "Stock journal cursor exceeds supported length",
+        ));
+    }
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut text, "{byte:02x}").map_err(Error::custom)?;
+    }
+    Ok(text)
+}
+
+struct Anchor {
+    stream: Stream,
+    id: Document,
+    at: DateTime,
+}
+
+impl Anchor {
+    async fn load(
+        db: &Database,
+        key: &Document,
+        id: Document,
+        session: &mut ClientSession,
+    ) -> Result<Self> {
+        let stream = if id.contains_key("stock") {
+            Stream::Physical
+        } else {
+            Stream::Location
+        };
+        let mut filter = stream.filter(key);
+        filter.insert("_id", doc! {"$eq": &id});
+        let row = store::ledger(db)
+            .find_one(filter)
+            .projection(doc! {"createdAt": 1})
+            .session(session)
+            .await?
+            .ok_or_else(|| Error::custom(Reject::Invalid))?;
+        Ok(Self {
+            stream,
+            id,
+            at: *row.get_datetime("createdAt").map_err(Error::custom)?,
+        })
+    }
+
+    fn constrain(&self, stream: Stream, filter: &mut Document) {
+        if self.stream == stream {
+            filter.insert(
+                "$or",
+                vec![
+                    doc! {"createdAt": {"$lt": self.at}},
+                    doc! {"createdAt": self.at, "_id": {"$lt": &self.id}},
+                ],
+            );
+        } else if stream == Stream::Physical {
+            filter.insert("createdAt", doc! {"$type": "date", "$lte": self.at});
+        } else {
+            filter.insert("createdAt", doc! {"$type": "date", "$lt": self.at});
+        }
+    }
+}
+
+struct Entry {
+    key: Document,
+    at: DateTime,
+    row: Movement,
+}
+
+async fn entries(
+    db: &Database,
+    session: &mut ClientSession,
+    key: &Document,
+    stream: Stream,
+    anchor: Option<&Anchor>,
+    limit: usize,
+) -> Result<VecDeque<Entry>> {
+    let mut filter = stream.filter(key);
+    if let Some(anchor) = anchor {
+        anchor.constrain(stream, &mut filter);
+    }
+    let mut cursor = store::ledger(db)
+        .find(filter)
+        .hint(Hint::Name(stream.index_name().into()))
+        .sort(sort())
+        .limit((limit + 1) as i64)
+        .session(&mut *session)
+        .await?;
+    let mut entries = VecDeque::new();
+    while let Some(row) = cursor.next(&mut *session).await {
+        entries.push_back(Entry::read(row?, stream)?);
+    }
+    Ok(entries)
+}
+
+#[derive(Serialize)]
+pub(super) struct Page {
+    rows: Vec<Movement>,
+    next_after: Option<String>,
+}
+
+pub(super) async fn list(
+    db: &Database,
+    scope: Scope,
+    warehouse: Uuid,
+    after: Option<Document>,
+    limit: usize,
+) -> Result<Page> {
+    let key = store::key(scope, warehouse);
+    let mut session = db.client().start_session().snapshot(true).await?;
+    let anchor = match after {
+        Some(id) => Some(Anchor::load(db, &key, id, &mut session).await?),
+        None => None,
+    };
+    let mut locations = entries(
+        db,
+        &mut session,
+        &key,
+        Stream::Location,
+        anchor.as_ref(),
+        limit,
+    )
+    .await?;
+    let mut physical = entries(
+        db,
+        &mut session,
+        &key,
+        Stream::Physical,
+        anchor.as_ref(),
+        limit,
+    )
+    .await?;
+    let mut rows = Vec::with_capacity(limit);
+    let mut last_key = None;
+    while rows.len() < limit {
+        let entry = match (locations.front(), physical.front()) {
+            (Some(location), Some(posting)) if location.at >= posting.at => locations.pop_front(),
+            (_, Some(_)) => physical.pop_front(),
+            (Some(_), None) => locations.pop_front(),
+            (None, None) => break,
+        };
+        if let Some(entry) = entry {
+            rows.push(entry.row);
+            last_key = Some(entry.key);
+        }
+    }
+    let next_after = last_key
+        .filter(|_| !locations.is_empty() || !physical.is_empty())
+        .as_ref()
+        .map(encode_cursor)
+        .transpose()?;
+    Ok(Page { rows, next_after })
+}
+
+#[derive(Serialize)]
+struct Movement {
+    kind: String,
+    recorded_at: String,
+    actor: String,
+    item: Item,
+    unit: &'static str,
+    quantity: String,
+    warehouse_delta: String,
+    source: Option<Endpoint>,
+    destination: Option<Endpoint>,
+    references: References,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Item {
+    Catalog {
+        sku: String,
+        revision: Option<String>,
+    },
+    Article {
+        article_id: Uuid,
+    },
+}
+
+#[derive(Serialize)]
+struct Endpoint {
+    location_id: Option<Uuid>,
+}
+
+#[derive(Default, Serialize)]
+struct References {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    movement_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    posting_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reverses: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    business_reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl Entry {
+    fn read(document: Document, stream: Stream) -> Result<Self> {
+        let key = document.get_document("_id").map_err(Error::custom)?;
+        let at = *document.get_datetime("createdAt").map_err(Error::custom)?;
+        let kind = string(key, "kind")?;
+        let row = match stream {
+            Stream::Location => Movement::location(&document, key, kind, at)?,
+            Stream::Physical => Movement::physical(&document, key, kind, at)?,
+        };
+        Ok(Self {
+            key: key.clone(),
+            at,
+            row,
+        })
+    }
+}
+
+impl Movement {
+    fn location(document: &Document, key: &Document, kind: String, at: DateTime) -> Result<Self> {
+        let intent = document.get_document("intent").map_err(Error::custom)?;
+        let source_key = intent.get_document("source").map_err(Error::custom)?;
+        let destination_key = intent.get_document("destination").map_err(Error::custom)?;
+        let source = Endpoint::from_key(source_key)?;
+        let destination = Endpoint::from_key(destination_key)?;
+        let item_key = if source.location_id.is_some() {
+            source_key.get_document("item").map_err(Error::custom)?
+        } else {
+            source_key
+        };
+        let quantity = intent.get_i32("quantity").map_err(Error::custom)?;
+        if quantity <= 0 {
+            return Err(Error::custom("Invalid recorded movement quantity"));
+        }
+        Ok(Self {
+            kind,
+            recorded_at: timestamp(at)?,
+            actor: string(intent, "actor")?,
+            item: Item::read(item_key)?,
+            unit: "EA",
+            quantity: quantity.to_string(),
+            warehouse_delta: "0".into(),
+            source: Some(source),
+            destination: Some(destination),
+            references: References {
+                movement_id: uuid(key, "movementId")?,
+                reverses: uuid(intent, "reverses")?,
+                business_reference: optional_string(intent, "businessReference")?,
+                reason: optional_string(intent, "reason")?,
+                ..References::default()
+            },
+        })
+    }
+
+    fn physical(document: &Document, key: &Document, kind: String, at: DateTime) -> Result<Self> {
+        let quantity = document.get_i32("quantity").map_err(Error::custom)?;
+        let plan = if key.contains_key("planId") {
+            key
+        } else {
+            document
+        };
+        Ok(Self {
+            kind,
+            recorded_at: timestamp(at)?,
+            actor: string(document, "actor")?,
+            item: Item::read(key.get_document("stock").map_err(Error::custom)?)?,
+            unit: "EA",
+            quantity: quantity.to_string(),
+            warehouse_delta: quantity.to_string(),
+            source: (quantity < 0).then_some(Endpoint { location_id: None }),
+            destination: (quantity > 0).then_some(Endpoint { location_id: None }),
+            references: References {
+                receipt_id: uuid(key, "receiptId")?,
+                plan_id: uuid(plan, "planId")?,
+                posting_id: uuid(document, "postingId")?,
+                dispatch_id: uuid(key, "dispatchId")?,
+                ..References::default()
+            },
+        })
+    }
+}
+
+impl Endpoint {
+    fn from_key(key: &Document) -> Result<Self> {
+        Ok(Self {
+            location_id: uuid(key, "locationId")?,
+        })
+    }
+}
+
+impl Item {
+    fn read(key: &Document) -> Result<Self> {
+        if key.get_str("unit") != Ok("EA") {
+            return Err(Error::custom("Unsupported recorded movement unit"));
+        }
+        if let Some(article_id) = uuid(key, "articleId")? {
+            return Ok(Self::Article { article_id });
+        }
+        let revision = match key.get("productRevision") {
+            Some(Bson::Null) => None,
+            Some(Bson::String(revision)) => Some(revision.clone()),
+            _ => return Err(Error::custom("Invalid recorded product revision")),
+        };
+        Ok(Self::Catalog {
+            sku: string(key, "catalogSku")?,
+            revision,
+        })
+    }
+}
+
+fn timestamp(at: DateTime) -> Result<String> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(at.timestamp_millis()) * 1_000_000)
+        .map_err(Error::custom)?
+        .format(&Rfc3339)
+        .map_err(Error::custom)
+}
+
+fn string(row: &Document, field: &str) -> Result<String> {
+    row.get_str(field).map(str::to_owned).map_err(Error::custom)
+}
+
+fn optional_string(row: &Document, field: &str) -> Result<Option<String>> {
+    row.contains_key(field)
+        .then(|| string(row, field))
+        .transpose()
+}
+
+fn uuid(row: &Document, field: &str) -> Result<Option<Uuid>> {
+    row.contains_key(field)
+        .then(|| Uuid::parse_str(row.get_str(field).map_err(Error::custom)?).map_err(Error::custom))
+        .transpose()
+}

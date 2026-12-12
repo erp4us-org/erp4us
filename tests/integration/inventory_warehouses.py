@@ -16,6 +16,9 @@ READ = "inventory.warehouse.read"
 WRITE = "inventory.warehouse.write"
 STOCK = "inventory.warehouse-stock.read"
 PLACE = "inventory.warehouse-stock.place"
+TRANSFER = "inventory.warehouse-stock.transfer"
+REVERSE = "inventory.warehouse-stock.reverse"
+JOURNAL = "inventory.warehouse-stock.journal.read"
 
 
 def request(port, path, status, *, method="GET", body=None, subject="synthetic-writer",
@@ -47,11 +50,26 @@ def prove_warehouse_layout(inventory, env, mongo, db):
                 warehouseId=warehouse)
     key = dict(base, catalogSku="BOOK-1", productRevision="A", unit="EA")
     unknown = dict(base, catalogSku="BOOK-2", productRevision=None, unit="EA")
+    receipt, plan, posting, dispatch = (str(uuid4()) for _ in range(4))
     mongo(db + f"""
         dbi.balances.insertMany([
             {{_id:{json.dumps(key)}, available:NumberInt(6), onHand:NumberInt(10),
               expected:NumberInt(2), schemaVersion:NumberInt(1)}},
             {{_id:{json.dumps(unknown)}, available:NumberInt(5), schemaVersion:NumberInt(1)}}
+        ]);
+        // Historical ledger shapes written before journal provisioning.
+        const stock = {json.dumps(key)};
+        const opening = {{schemaVersion:NumberInt(1), createdAt:new Date("2026-01-01T00:00:00Z"),
+                          actor:"inventory.preview-seed"}};
+        const posted = {{...opening, createdAt:new Date("2026-01-02T00:00:00Z"), actor:"{identity.ACTOR}"}};
+        dbi.stock_movements.insertMany([
+            {{...opening, _id:{{stock, kind:"preview-opening"}}, quantity:NumberInt(10)}},
+            {{...posted, _id:{{stock, kind:"purchase-receipt", receiptId:"{receipt}"}},
+              planId:"{plan}", quantity:NumberInt(3)}},
+            {{...posted, _id:{{stock, kind:"production-posting", planId:"{plan}", sku:"KIT-1", revision:"A"}},
+              postingId:"{posting}", quantity:NumberInt(-2)}},
+            {{...posted, _id:{{stock, kind:"dispatch-posting", dispatchId:"{dispatch}"}},
+              postingId:"{posting}", quantity:NumberInt(-1)}}
         ]);
     """)
     with TemporaryDirectory() as directory:
@@ -65,8 +83,9 @@ def prove_warehouse_layout(inventory, env, mongo, db):
                   (identity.TENANT, identity.OTHER_ORGANIZATION),
                   (identity.OTHER_TENANT, identity.ORGANIZATION)]
         for subject, permissions in [
-            ("synthetic-writer", [READ, WRITE, STOCK, PLACE, "inventory.stock-threshold.read"]),
-            ("synthetic-reader", [READ, STOCK]),
+            ("synthetic-writer", [READ, WRITE, STOCK, PLACE, TRANSFER, REVERSE, JOURNAL,
+                                  "inventory.stock-threshold.read"]),
+            ("synthetic-reader", [READ, STOCK, JOURNAL]),
             ("synthetic-planning-reader", [READ, WRITE]),
         ]:
             policy["principals"][subject]["grants"] = [
@@ -76,7 +95,7 @@ def prove_warehouse_layout(inventory, env, mongo, db):
         policy["principals"]["synthetic-other-picker"] = {
             "actor_id": str(uuid4()),
             "grants": [{"tenant_id": identity.TENANT, "organization_id": identity.ORGANIZATION,
-                        "permissions": [PLACE]}],
+                        "permissions": [PLACE, TRANSFER, REVERSE]}],
         }
         policy_path.write_text(json.dumps(policy))
         env = env | {
@@ -93,10 +112,15 @@ def prove_warehouse_layout(inventory, env, mongo, db):
         with inventory_http(inventory, env) as port:
             root, location, revision = exercise_layout(port, warehouse, inventory, env)
             movement = exercise_stock(port, root, location, revision)
+            transfer, reversal_path, reversal = exercise_transfers(port, root, location, revision, movement)
 
         with inventory_http(inventory, env) as port:
             assert request(port, root, 200)[1]["revision"] == revision
-            assert request(port, root + "/stock?sku=BOOK-1&revision=A", 200)[1]["buckets"][1]["available"] == "6"
+            stock = request(port, root + "/stock?sku=BOOK-1&revision=A&location_id=" + location, 200)[1]
+            assert stock["total"]["available"] == "6"
+            request(port, root + "/stock-transfers", 200, method="POST", body=transfer)
+            request(port, reversal_path, 200, method="POST", body=reversal)
+            exercise_journal(port, root, receipt, plan, posting, dispatch)
             assert request(port, root + "/stock-placements", 200, method="POST", body=movement)[1] == {
                 "movement_id": movement["movement_id"]
             }
@@ -106,6 +130,10 @@ def prove_warehouse_layout(inventory, env, mongo, db):
                     "parent_id": request(port, root + "/locations/" + location, 200)[1]["parent_id"]}
             request(port, root + "/locations/" + location, 200, method="PUT", body=edit)
             request(port, root + "/stock-placements", 200, method="POST", body=movement)
+            request(port, root + "/stock-transfers", 200, method="POST", body=transfer)
+            request(port, reversal_path, 200, method="POST", body=reversal)
+            request(port, root + "/stock-transfers", 409, method="POST",
+                    body=dict(transfer, movement_id=str(uuid4()), expected_revision=revision + 1))
             request(port, root + "/stock-placements", 409, method="POST",
                     body=dict(movement, movement_id=str(uuid4()), expected_revision=revision + 1))
             zero = request(port, root + "/stock?sku=BOOK-1&revision=A&location_id=" + location, 200)[1]
@@ -121,8 +149,12 @@ def prove_warehouse_layout(inventory, env, mongo, db):
         const movement = events.find(e => e._id.movementId === "{movement['movement_id']}");
         if (movement.intent.source.locationId || movement.intent.destination.locationId !== "{location}"
             || movement.intent.quantity !== 2) throw Error("placement lost the authoritative destination");
+        const original = dbi.stock_movements.findOne({{"_id.warehouseId":"{warehouse}",
+            "_id.movementId":"{transfer['movement_id']}"}});
+        if (original.intent.source.locationId !== "{location}" || original.intent.reverses)
+            throw Error("original transfer changed during correction");
     """)
-    print("Warehouse and location scope, revisions, stock placement, replay, and restart passed")
+    print("Scoped warehouse layout, stock placement, transfer, reversal, and journal restart passed")
 
 
 def exercise_layout(port, warehouse, inventory, env):
@@ -246,3 +278,111 @@ def exercise_stock(port, root, location, revision):
     request(port, root + "/locations/" + location, 409, method="PUT",
             body={"expected_revision": revision, "name": "Bin", "active": False})
     return second
+
+
+def exercise_transfers(port, root, location, revision, placement):
+    transfers = root + "/stock-transfers"
+    query = root + "/stock?sku=BOOK-1&revision=A"
+    before = request(port, query, 200)[1]
+    general = request(port, root + "/locations?prefix=GENERAL", 200)[1]["rows"][0]["id"]
+    command = {"movement_id": str(uuid4()), "source_location_id": location,
+               "destination_location_id": general, "expected_revision": revision,
+               "sku": "BOOK-1", "revision": "A", "quantity": "4", "business_reference": "MOVE-14"}
+
+    def post(body, status, **scope):
+        return request(port, transfers, status, method="POST", body=body, **scope)
+
+    post(command, 403, subject="synthetic-reader")
+    post(command, 404, organization=identity.OTHER_ORGANIZATION)
+    post(command, 404, tenant=identity.OTHER_TENANT)
+    post(dict(command, destination_location_id=str(uuid4())), 404)
+    post(dict(command, destination_location_id=location), 400)
+    post(dict(command, movement_id=placement["movement_id"]), 409)
+    post(dict(command, expected_revision=revision - 1), 409)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        choices = [command, dict(command, movement_id=str(uuid4()))]
+        results = list(pool.map(lambda move: post(move, (201, 409))[0], choices))
+    assert sorted(results) == [201, 409]
+    original = choices[results.index(201)]
+    post(original, 200)
+    post(original, 409, subject="synthetic-other-picker")
+    post(dict(original, business_reference="CHANGED"), 409)
+    after = request(port, query, 200)[1]
+    assert after["total"] == before["total"] and after["buckets"][0] == before["buckets"][0]
+    assert {row["location_id"]: row["available"] for row in after["buckets"]} == {
+        None: "0", location: "2", general: "4",
+    }
+
+    reverse_path = transfers + "/" + original["movement_id"] + "/reversals"
+    reverse = {"movement_id": str(uuid4()), "expected_revision": revision, "reason": "Wrong bin"}
+    request(port, reverse_path, 403, method="POST", body=reverse, subject="synthetic-reader")
+    request(port, reverse_path, 404, method="POST", body=reverse, organization=identity.OTHER_ORGANIZATION)
+    request(port, reverse_path, 404, method="POST", body=reverse, tenant=identity.OTHER_TENANT)
+    request(port, reverse_path, 409, method="POST", body=dict(reverse, movement_id=original["movement_id"]))
+    moved_again = dict(command, movement_id=str(uuid4()), source_location_id=general,
+                       destination_location_id=location, quantity="1", business_reference="MOVE-15")
+    post(moved_again, 201)
+    request(port, reverse_path, 409, method="POST", body=reverse)
+    second_path = transfers + "/" + moved_again["movement_id"] + "/reversals"
+    request(port, second_path, 201, method="POST", body=dict(reverse, movement_id=str(uuid4())))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reversals = [reverse, dict(reverse, movement_id=str(uuid4()))]
+        results = list(pool.map(lambda move: request(port, reverse_path, (201, 409),
+                                                     method="POST", body=move)[0], reversals))
+    assert sorted(results) == [201, 409]
+    reverse = reversals[results.index(201)]
+    request(port, reverse_path, 200, method="POST", body=reverse)
+    request(port, reverse_path, 409, method="POST", body=dict(reverse, reason="Changed"))
+    request(port, transfers + "/" + str(uuid4()) + "/reversals", 409, method="POST", body=reverse)
+    request(port, transfers + "/" + reverse["movement_id"] + "/reversals", 404,
+            method="POST", body=dict(reverse, movement_id=str(uuid4())))
+    after = request(port, query, 200)[1]
+    assert after["total"] == before["total"]
+    assert {row["location_id"]: row["available"] for row in after["buckets"]} == {
+        None: "0", location: "6", general: "0",
+    }
+    return original, reverse_path, reverse
+
+
+def exercise_journal(port, root, receipt, plan, posting, dispatch):
+    journal = root + "/stock-movements"
+    request(port, journal, 401, subject=None)
+    request(port, journal, 403, subject="synthetic-planning-reader")
+    request(port, journal + "?limit=0", 400)
+    request(port, journal + "?limit=51", 400)
+    request(port, journal + "?after=invalid", 400)
+    expected = request(port, journal, 200, subject="synthetic-reader")[1]
+    assert len(expected["rows"]) == 10 and expected["next_after"] is None
+    for scope in ({"tenant": identity.OTHER_TENANT}, {"organization": identity.OTHER_ORGANIZATION}):
+        assert request(port, journal, 200, **scope)[1] == {"rows": [], "next_after": None}
+
+    path = journal + "?limit=1"
+    collected = []
+    for _ in expected["rows"]:
+        page = request(port, path, 200)[1]
+        assert len(page["rows"]) == 1
+        collected += page["rows"]
+        if page["next_after"]:
+            path = journal + "?limit=1&after=" + page["next_after"]
+            request(port, path, 400, tenant=identity.OTHER_TENANT)
+            request(port, path, 400, organization=identity.OTHER_ORGANIZATION)
+            request(port, BASE + "/" + str(uuid4()) + "/stock-movements?after=" + page["next_after"], 400)
+    assert collected == expected["rows"] and page["next_after"] is None
+    assert [row["recorded_at"][:10] for row in collected] == sorted(
+        (row["recorded_at"][:10] for row in collected), reverse=True,
+    )
+    receipt_row = next(row for row in collected if row["kind"] == "purchase-receipt")
+    assert receipt_row["references"] == {"receipt_id": receipt, "plan_id": plan}
+    assert receipt_row["quantity"] == receipt_row["warehouse_delta"] == "3"
+    production = next(row for row in collected if row["kind"] == "production-posting")
+    assert production["references"] == {"plan_id": plan, "posting_id": posting}
+    assert production["source"] == {"location_id": None} and production["warehouse_delta"] == "-2"
+    dispatch_row = next(row for row in collected if row["kind"] == "dispatch-posting")
+    assert dispatch_row["references"] == {"dispatch_id": dispatch, "posting_id": posting}
+    transfers = {row["references"]["movement_id"]: row for row in collected if row["kind"] == "location-transfer"}
+    for row in (row for row in collected if row["kind"] == "location-transfer-reversal"):
+        original = transfers[row["references"]["reverses"]]
+        assert row["source"] == original["destination"] and row["destination"] == original["source"]
+        assert row["quantity"] == original["quantity"] and row["warehouse_delta"] == "0"
+        assert row["references"]["reason"] == "Wrong bin"
+        assert row["references"]["business_reference"] == original["references"]["business_reference"]

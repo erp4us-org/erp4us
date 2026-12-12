@@ -22,6 +22,10 @@ pub(super) fn balances(db: &Database) -> Collection<Document> {
     db.collection("balances")
 }
 
+pub(super) fn ledger(db: &Database) -> Collection<Document> {
+    db.collection("stock_movements")
+}
+
 pub(super) fn key(scope: Scope, warehouse: Uuid) -> Document {
     let mut key = preview::scoped(scope.tenant, scope.organization);
     key.insert("warehouseId", warehouse.to_string());
@@ -72,8 +76,12 @@ pub(crate) async fn provision() -> io::Result<()> {
                     .build(),
             )
             .await?;
-        super::transfer::ledger(&db)
-            .create_index(super::transfer::reversal_index())
+        ledger(&db)
+            .create_indexes(
+                super::journal::indexes()
+                    .into_iter()
+                    .chain([super::transfer::reversal_index()]),
+            )
             .await?;
         Ok::<(), Error>(())
     })

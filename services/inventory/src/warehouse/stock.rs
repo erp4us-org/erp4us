@@ -1,4 +1,4 @@
-use super::{Reject, store};
+use super::{Reject, store, transfer};
 use crate::{legacy_stock, netting::Item, stock_admission, stock_identity::CatalogStock};
 use erp4us_identity::Scope;
 use futures_util::FutureExt;
@@ -233,7 +233,7 @@ async fn place_once(
         "source": source, "destination": destination, "quantity": command.quantity,
         "warehouseRevision": command.expected_revision, "actor": scope.actor.to_string(),
     };
-    let ledger = db.collection::<Document>("stock_movements");
+    let ledger = store::ledger(db);
     if let Some(row) = ledger
         .find_one(doc! {"_id": &movement_id})
         .session(&mut *session)
@@ -245,6 +245,7 @@ async fn place_once(
         return Err(Error::custom(Reject::Conflict));
     }
     let layout = store::load_for_update(db, &key, session).await?;
+    transfer::reject_reused_id(&ledger, session, &key, KIND, command.movement_id).await?;
     let location = layout
         .location(command.location_id)
         .map_err(Error::custom)?;
