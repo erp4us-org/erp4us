@@ -26,6 +26,13 @@ Push the first meaningful DCO-signed-off commit on the assigned branch and open 
 
 Prefer the [digest-pinned backend development image](docs/engineering/quality-gates.md#backend-development-image) for local Rust checks on Linux amd64. Use only the assigned checkout and synthetic data, run as its non-root owner, and keep credentials and Docker daemon access on the host. Use the documented native checks if the image or runtime is unavailable; record which path actually ran.
 
+## Commit and push requirements (DCO)
+
+- Follow the [DCO policy](CONTRIBUTING.md#sign-off-your-contributions). Use `git commit -s` for every contribution commit, including fixes and documentation. Verify the configured author identity before committing; never invent an identity or sign for another contributor.
+- Before every push and PR handoff, fetch the target branch and run `python3 scripts/quality/check-dco.py origin/main HEAD` (replace `origin/main` with the actual PR base). Check all introduced non-merge commits, not just HEAD. A failed check blocks the push; report an unresolved identity or authorization problem on the issue.
+- Fix missing sign-offs only for contributions you are authorized to certify. Preserve co-authors and existing trailers. Do not rewrite shared history without explicit authorization; use a lease and verify unchanged content for a sign-off-only rewrite. Merge commits that introduce no independent contribution are excluded from the automated check; any manual conflict-resolution contribution still requires appropriate certification.
+- Sortie and other agent launchers must execute the same check as a pre-push gate; repository guidance alone is not enforcement. Never bypass it.
+
 ## Start with the user's decision
 
 - Design around what someone needs to accomplish, not around CRUD screens, tables, or service boundaries. State the actor, the question or task, the desired outcome, and what would prevent it. Keep lists and tables available for comparison, bulk work and detailed evidence; do not make users reconcile several views to get the first useful answer.
