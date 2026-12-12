@@ -460,6 +460,7 @@ jobs:
           ERP4US_BUDGET_APPROVAL_E2E: '1'
         working-directory: ui
         run: npm run test:e2e
+      - run: python3 tests/integration/sales_quotations.py
       - name: Save trusted npm download cache
         if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

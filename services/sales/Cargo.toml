@@ -20,7 +20,7 @@ hyper-util = { version = "=0.1.21", features = ["tokio"] }
 mongodb = "=3.10.2"
 serde.workspace = true
 serde_json.workspace = true
-time = { version = "=0.3.55", features = ["formatting"] }
+time = { version = "=0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "time"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["json"] }
