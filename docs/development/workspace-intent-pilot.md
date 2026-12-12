@@ -698,9 +698,9 @@ or upstream route (`public_demo_paid_disabled`) and permits only explicitly
 free, no-upstream loopback profiles. Per-request tokens (default 16384), per-session tokens (default 65536,
 keyed by actor and `session_id`; requests without one share a nil session; at
 most 4096 sessions, idle for one hour resets), model calls per minute (default
-30) and concurrent requests (default 2) apply in addition. There is no soft
-warning threshold: every limit denies. The ledger
-belongs to one Registry replica on persistent storage.
+30) and concurrent requests (default 2) apply in addition. The operator status
+warns at 80% of the monthly cap; admission still enforces the full hard limit.
+The ledger belongs to one Registry replica on persistent storage.
 
 The cap is a hard local admission limit, not proof of the provider's bill. It
 relies on single-replica operation, the UTC calendar month and trusted provider
@@ -713,6 +713,57 @@ is made or qualified here.
 Secrets are loaded from files, marked sensitive and never appear in logs,
 errors, health or responses. Provider error bodies are discarded.
 
+### Operator model status and connection test
+
+The [Registry v1 administration contract](../../contracts/openapi/registry-workspace-models-v1.yaml)
+defines `GET /v1/admin/workspace-models` and
+`POST /v1/admin/workspace-models/{role}/connection-test`. Assign
+`registry.workspace-model.admin` explicitly in the trusted identity policy
+only to the operator, in the same tenant and organization as the model
+configuration. Send the normal bearer token and both scope headers. A health
+reader, observer operator or demo actor does not inherit this grant. Keep these
+routes on the operator interface.
+
+The status lists the four effective route selections, their declared
+capabilities, whether each lane is locally wired, and its endpoint policy.
+Embedding is configuration-only. The response identifies file-backed secret
+references by kind without returning their locations or values. A usable
+profile does not confirm connectivity, provider billing bounds or admission
+for an individual call.
+
+Registry still loads the trusted `ERP4US_WORKSPACE_INTENT_CONFIG` file at
+startup. The API does not write that file, activate pending changes, change a
+cap or reset a ledger. To change configuration, prepare the replacement in
+the same directory, preserve its access restrictions, atomically rename it
+over the file, and restart Registry after stopping the old writer. A
+`restart_required` status means the file bytes differ from the loaded
+snapshot; it does not validate the candidate. Validate the effective status
+after restart. Syntactically invalid workspace files fail startup; invalid
+model routes report unusable. Changing a referenced secret or trust anchor
+also requires a restart even if the workspace file is unchanged. For config
+rollback, restore the previous file and restart against the same ledger;
+restoring an older ledger to roll back settings could discard spend.
+
+Only a usable text selection with `loopback_mock: true` on its profile,
+`cost: "free"`, `egress: "loopback_no_upstream"` and no `secret_file` can be
+tested. Mark only isolated synthetic mock endpoints that never forward
+upstream. Send an empty POST body. The test sends fixed synthetic text, has a
+two-second provider deadline, and returns only a normalized observation.
+Registry allows one in-flight test and one start per five seconds; the test
+does not reserve budget or call an owner. Embedding and upstream profiles are
+ineligible.
+
+Amounts are exact EUR decimal strings with six fractional digits. `spent`
+includes conservative worst-case charges for settled calls with unreported
+usage. `reserved` contains only current outstanding reservations; `available`
+subtracts both from the cap and is floored at zero. The 80% warning applies
+to their sum. The read uses the same in-process writer snapshot as admission
+and does not advance the ledger file to a new month. It reports `unknown`
+without balances when accounting is unavailable, including an unsettled
+restart or a month boundary with older calls still pending. If the UTC clock
+moves backward, the last recorded period is retained. The existing ledger
+format and one-time provisioning procedure are unchanged.
+
 ### Run locally
 
 ```bash
@@ -723,8 +774,9 @@ cargo test -p erp4us-model-adapter --locked
 `tests/integration/workspace_intent.py` (CI) additionally runs the Registry
 against real owners and synthetic HTTP/TLS models. It exercises an assistant
 question through the scoped Master Data search, the legacy AI-off health
-response, and denied upstream admission (missing budget, public demo,
-unsettled ledger).
+response, denied upstream admission (missing budget, public demo, unsettled
+ledger), and operator status and probe with scope denials, a staged file
+change and persisted budget readback across a Registry process restart.
 
 For a manual run, start Registry with `ERP4US_WORKSPACE_INTENT_CONFIG` pointing
 at a file like the example above, with `master_data`/`inventory` pointing at the

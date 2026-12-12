@@ -234,7 +234,7 @@ struct Gateway {
 impl Gateway {
     async fn start(setup: &Setup, model: Option<&Mock>, owner: &Mock) -> Self {
         let config: Config = serde_json::from_value(setup.config(model, owner)).unwrap();
-        let router = router(auth(&setup.permissions), config).unwrap();
+        let router = router(auth(&setup.permissions), config, None).unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

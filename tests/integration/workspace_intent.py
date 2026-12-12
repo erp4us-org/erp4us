@@ -21,6 +21,9 @@ from observer_registry import TARGET, URL, call, master_data, registry, setup, s
 
 GOAL = "/v1/workspace/goals"
 HEALTH = "/v1/admin/workspace-model-health"
+MODEL_STATUS = "/v1/admin/workspace-models"
+MODEL_ADMIN = "registry.workspace-model.admin"
+PROBE_PROMPT = 'Registry synthetic connection test. Return {"ok":true}.'
 ARTICLE = "/v1/articles:find-by-sku?sku=NM-1000"
 NAME = "/v1/articles:find-by-name?name=Synthetic+Article"
 ENGLISH = "Could you pull up SKU NM-1000 for me?"
@@ -223,7 +226,7 @@ def verify_article_search_registry(port):
 
 
 @contextmanager
-def model_provider(tls=None, *, assistant=False):
+def model_provider(tls=None, *, assistant=False, connection_test=False):
     seen = []
     requests = []
     release = Event()
@@ -241,6 +244,13 @@ def model_provider(tls=None, *, assistant=False):
             assert not any(name.lower().startswith("x-erp4us-") for name in self.headers)
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert request["model"] == "synthetic-intent"
+            if connection_test and request["messages"] == [{"role": "user", "content": PROBE_PROMPT}]:
+                assert request["max_completion_tokens"] == 32 and request["stream"] is False
+                self.reply_json({"choices": [{
+                    "message": {"role": "assistant", "content": "synthetic output must stay private"},
+                    "finish_reason": "stop",
+                }]})
+                return
             if assistant:
                 self.reply_to_assistant(request)
                 return
@@ -624,6 +634,113 @@ def provision_ledger(env, file, *, ok=True):
     assert (result.returncode == 0) == ok, result.stderr
 
 
+def model_status(port):
+    return call(port, (200,), MODEL_STATUS)[1]
+
+
+def verify_model_admin(file, config, env):
+    candidate = deepcopy(config)
+    ledger = file.with_name("admin-ledger.json")
+    credential_file = file.with_name("admin-fixture-token")
+    credential = "synthetic-admin-fixture-credential"
+    credential_file.touch(mode=0o600)
+    credential_file.write_text(credential + "\n")
+    probe = f"{MODEL_STATUS}/assistant/connection-test"
+    with model_provider(connection_test=True) as (model_port, seen, requests):
+        openai = {"endpoint": f"127.0.0.1:{model_port}", "model": "synthetic-intent", "max_input_tokens": 1024}
+        candidate["model"] = model = {
+            "scope": {"tenant": identity.TENANT, "organization": identity.ORGANIZATION},
+            "egress": "loopback_no_upstream", "calls_per_minute": 10, "assistant": {},
+            "routes": {"fast": "metered", "assistant": "mock", "reasoning": "with-secret"},
+            "profiles": {
+                "metered": {"capability": "text", "openai": dict(openai), "loopback_mock": True,
+                            "cost": {"metered": {"input_micro_eur_per_million": 1_000_000,
+                                                 "output_micro_eur_per_million": 2_000_000}}},
+                "mock": {"capability": "text", "openai": openai, "cost": "free", "loopback_mock": True},
+                "with-secret": {"capability": "text", "cost": "free", "loopback_mock": True,
+                                "openai": openai | {"secret_file": str(credential_file)}},
+            },
+            "budget": {"monthly_limit_micro_eur": 2880, "ledger_file": str(ledger)},
+        }
+        file.write_text(json.dumps(candidate))
+        with registry(env) as (port, _):
+            budget = model_status(port)["effective"]["budget"]
+            assert budget == {"state": "unknown", "reason": "ledger_missing", "currency": "EUR",
+                              "limit": "0.002880", "demo_ceiling": None}, budget
+            call(port, (409,), probe, method="POST")
+        assert not requests and not ledger.exists()
+        provision_ledger(env, file)
+        with registry(env) as (port, _):
+            for path, method in ((MODEL_STATUS, "GET"), (probe, "POST")):
+                call(port, (401,), path, method=method, subject=None)
+                call(port, (403,), path, method=method, subject="synthetic-editor")
+                call(port, (403,), path, method=method, tenant=identity.OTHER_TENANT)
+                call(port, (403,), path, method=method, organization=identity.OTHER_ORGANIZATION)
+                call(port, (400,), path, method=method, tenant="invalid")
+            call(port, (405,), MODEL_STATUS, method="PUT", body={"monthly_limit_micro_eur": 0})
+            state = model_status(port)
+            assert state["configuration_management"] == "operator_file_restart"
+            assert state["configuration_file"] == "unchanged"
+            effective = state["effective"]
+            assert effective["endpoint_policy"] == "loopback_no_upstream"
+            assert [(r["role"], r["profile_id"], r["usable"], r["connection_test_available"])
+                    for r in effective["profiles"]] == [
+                ("fast", "metered", True, False), ("assistant", "mock", True, True),
+                ("reasoning", "with-secret", True, False), ("embedding", None, False, False),
+            ]
+            assert effective["profiles"][2]["provider"]["secret_reference"] == "operator_file"
+            assert all(value not in json.dumps(state) for value in (credential, str(credential_file), str(ledger)))
+            empty_budget = effective["budget"]
+            assert empty_budget["state"] == "known" and empty_budget["currency"] == "EUR"
+            assert (empty_budget["spent"], empty_budget["reserved"], empty_budget["available"],
+                    empty_budget["warning"]) == ("0.000000", "0.000000", "0.002880", False)
+            call(port, (409,), f"{MODEL_STATUS}/fast/connection-test", method="POST")
+            call(port, (409,), f"{MODEL_STATUS}/reasoning/connection-test", method="POST")
+            call(port, (400,), f"{MODEL_STATUS}/arbitrary/connection-test", method="POST")
+            call(port, (400,), probe, body={"endpoint": "http://127.0.0.1:1"})
+            assert not requests
+            ledger_before_probe = ledger.read_bytes()
+            assert call(port, (200,), probe, method="POST")[1] == {"observation": "responded"}
+            call(port, (429,), probe, method="POST")
+            assert requests == ["/v1/chat/completions"] and ledger.read_bytes() == ledger_before_probe
+
+            # This synthetic reply fails intent validation after the metered
+            # exchange, so it leaves the worst-case charge without an owner read.
+            clarify(port, "Look up the product SKU NM-1000", "model_invalid")
+            spent = model_status(port)["effective"]["budget"]
+            assert spent == empty_budget | {"spent": "0.002304", "available": "0.000576", "warning": True}
+            clarify(port, ENGLISH, "model_budget")
+            assert len(requests) == 2 and len(seen) == 1
+            assert json.loads(ledger.read_text())["pending"] == 0
+
+            # Replace the file as a host operator. Only the restart applies it.
+            model["routes"]["assistant"] = "mock-after-restart"
+            model["profiles"]["mock-after-restart"] = model["profiles"]["mock"]
+            staged = file.with_suffix(".pending")
+            staged.write_text(json.dumps(candidate))
+            staged.replace(file)
+            pending = model_status(port)
+            assert pending["configuration_file"] == "restart_required"
+            assert pending["effective"]["profiles"][1]["profile_id"] == "mock"
+            assert pending["effective"]["budget"] == spent
+        recorded = ledger.read_bytes()
+        with registry(env) as (port, _):
+            restarted = model_status(port)
+            assert restarted["configuration_file"] == "unchanged"
+            assert restarted["effective"]["profiles"][1]["profile_id"] == "mock-after-restart"
+            assert restarted["effective"]["budget"] == spent
+            clarify(port, ENGLISH, "model_budget")
+        assert ledger.read_bytes() == recorded and len(requests) == 2
+
+        model["profiles"]["mock"]["openai"]["endpoint"] = "192.0.2.1:80"
+        file.write_text(json.dumps(candidate))
+        with registry(env) as (port, _):
+            assistant = model_status(port)["effective"]["profiles"][1]
+            assert assistant["configured"] and not assistant["usable"] and assistant["reason"] == "invalid_provider"
+            call(port, (409,), probe, method="POST")
+        assert len(requests) == 2
+
+
 def verify_assistant(file, config, env):
     with model_provider(assistant=True) as (model_port, seen, _):
         candidate = deepcopy(config)
@@ -636,6 +753,9 @@ def verify_assistant(file, config, env):
         file.write_text(json.dumps(candidate))
         question = {"text": "Which parts correspond to Synthetic Article?", "mode": "assistant_v1"}
         with registry(env) as (port, _):
+            budget = model_status(port)["effective"]["budget"]
+            assert budget == {"state": "unknown", "reason": "not_persistent", "currency": "EUR",
+                              "limit": "20.000000", "demo_ceiling": "20.000000"}, budget
             _, disabled = call(port, (200,), GOAL, body=question | {"allow_model": False})
             assert disabled["reason"] == "model_disabled"
             for scope in ({"tenant": identity.OTHER_TENANT}, {"organization": identity.OTHER_ORGANIZATION}):
@@ -748,6 +868,14 @@ def verify_https(file, config, env, article, by_name, stock_path):
         file.write_text(json.dumps(config))
         with registry(env, forbidden_log_text=redacted) as (port, _):
             verify_health(port, "configured", embedding_reason="adapter_unavailable")
+            status = model_status(port)
+            profiles = status["effective"]["profiles"]
+            assert profiles[0]["provider"]["secret_reference"] == "operator_file"
+            assert profiles[3]["embedding_dimensions"] == 768 and not profiles[3]["usable"]
+            assert not {"endpoint", "secret_file"} & profiles[0]["provider"].keys()
+            assert all(value not in json.dumps(status)
+                       for value in (TLS_TOKEN, str(secret_file), TLS_HOST, vector_token, str(vector_secret)))
+            call(port, (409,), f"{MODEL_STATUS}/fast/connection-test", method="POST")
             if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1":
                 verify_health(port, "configured", embedding_reason="adapter_unavailable",
                               subject=identity.SCOPED_DEMO_SUBJECT)
@@ -797,6 +925,9 @@ def verify_https(file, config, env, article, by_name, stock_path):
         with registry(env, forbidden_log_text=redacted) as (port, _):
             verify_health(port, "misconfigured", None, "ledger_unsettled",
                           embedding_reason="adapter_unavailable")
+            budget = model_status(port)["effective"]["budget"]
+            assert budget["state"] == "unknown" and budget["reason"] == "ledger_unsettled"
+            assert not {"spent", "reserved", "available", "warning"} & budget.keys()
             clarify(port, ENGLISH, "model_disabled")
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
         assert len(seen) == 12 and json.loads(ledger.read_text())["pending"] == 1
@@ -810,7 +941,7 @@ def exercise(uris, mongo, internal, directory):
     writer["platform_permissions"] = ["platform.health.read"]
     for grant in writer["grants"]:
         grant["permissions"] += ["master-data.article.read", "master-data.article.rename",
-                                 "inventory.stock-threshold.read"]
+                                 "inventory.stock-threshold.read", MODEL_ADMIN]
     writer["grants"][0]["permissions"] += [
         "master-data.partner.read", "master-data.partner.register", "master-data.partner.roles.assign",
     ]
@@ -847,24 +978,32 @@ def exercise(uris, mongo, internal, directory):
         by_name = call(article_port, (200,), NAME)[1]
         with registry(env) as (port, _):
             call(port, (404,), GOAL, method="POST")
+            assert model_status(port) == {
+                "configuration_management": "operator_file_restart",
+                "configuration_file": "not_configured", "effective": None,
+            }
         file = directory / "workspace.json"
         config = {"master_data": f"127.0.0.1:{article_port}", "inventory": f"127.0.0.1:{stock_port}"}
         file.write_text(json.dumps(config))
         workspace_env = env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(file)}
         with registry(workspace_env) as (port, _):
             verify_health(port, "disabled")
+            assert model_status(port)["effective"] is None
             demo = policy["principals"].get(identity.SCOPED_DEMO_SUBJECT)
             if demo is not None:
                 scope = demo["grants"][0]
                 options = {"subject": identity.SCOPED_DEMO_SUBJECT,
                            "tenant": scope["tenant_id"], "organization": scope["organization_id"]}
                 verify_health(port, "disabled", subject=identity.SCOPED_DEMO_SUBJECT)
+                call(port, (403,), MODEL_STATUS, **options)
+                call(port, (403,), f"{MODEL_STATUS}/assistant/connection-test", method="POST", **options)
                 call(port, (403,), URL + "/registration", **options)
                 call(port, (403,), URL + "/registration", body=submission(), **options)
                 for transition in ("activate", "deactivate"):
                     call(port, (403,), f"{URL}/{transition}", body={"expectedRevision": str(uuid4())}, **options)
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
             clarify(port, ENGLISH, "model_disabled")
+        verify_model_admin(file, config, workspace_env)
         with model_provider() as (model_port, seen, _):
             config["model"] = {
                 "scope": {"tenant": identity.TENANT, "organization": identity.ORGANIZATION},

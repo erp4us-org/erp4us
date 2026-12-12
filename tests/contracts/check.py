@@ -1005,6 +1005,18 @@ validate_url(OPENAPI.as_uri())
 validate_url((ROOT / "openapi/manufacturing-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
+model_admin_path = ROOT / "openapi/registry-workspace-models-v1.yaml"
+validate_url(model_admin_path.as_uri())
+model_budget = api_validator(yaml.safe_load(model_admin_path.read_text()), "Budget")
+known_budget = {"currency": "EUR", "limit": "20.000000", "demo_ceiling": "20.000000",
+                "state": "known", "month": "2026-12", "spent": "12.000000",
+                "reserved": "4.000000", "available": "4.000000", "warning": True}
+unknown_budget = {"currency": "EUR", "limit": "20.000000", "demo_ceiling": "20.000000",
+                  "state": "unknown", "reason": "ledger_unsettled"}
+model_budget.validate(known_budget)
+model_budget.validate(unknown_budget)
+assert not model_budget.is_valid(known_budget | {"spent": 12})
+assert not model_budget.is_valid(unknown_budget | {"available": "0.000000"})
 validate_url((ROOT / "openapi/diagnostics-restart-preview-v1.yaml").as_uri())
 # Syntax validation of the proposed artifact views is not implementation evidence.
 validate_url((ROOT / "openapi/diagnostics-runtime-preview-v1.yaml").as_uri())

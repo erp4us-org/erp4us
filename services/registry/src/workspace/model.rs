@@ -1,3 +1,5 @@
+mod admin;
+
 use super::{
     assistant::{Assistant, Lane, Limits},
     intent::{Catalog, Clarification, Intent, validate_proposal},
@@ -35,16 +37,16 @@ const ASSISTANT_INPUT_TOKEN_CEILING: u32 = 131_072;
 const DEADLINE: Duration = Duration::from_secs(2);
 const WINDOW: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Role {
+pub(super) enum Role {
     Fast,
     Assistant,
     Reasoning,
     Embedding,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Capability {
     Text,
@@ -61,7 +63,7 @@ impl Role {
     }
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Egress {
     LoopbackNoUpstream,
@@ -129,6 +131,9 @@ struct Profile {
     json_mode: bool,
     /// Required for the assistant routes; an unknown price is never assumed free.
     cost: Option<Cost>,
+    /// Explicit opt-in for a synthetic, credential-free, no-upstream loopback mock.
+    #[serde(default)]
+    loopback_mock: bool,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +245,7 @@ impl Config {
             self.validate_embedding(chat.and_then(|(_, profile)| profile.openai.as_ref()))
         });
         Configuration {
+            operator: admin::OperatorModel::new(&self, ledger.clone()),
             chat_configured: self.routes.contains_key(&Role::Fast),
             assistant: self.build_assistant(&ledger),
             fast: provider.map(|provider| Router::new(self.scope, provider, self.calls_per_minute)),
@@ -261,14 +267,7 @@ impl Config {
                 .map(Arc::new)
                 .map_err(|_| ConfigError::InvalidBudget);
         };
-        if budget.monthly_limit_micro_eur == 0
-            || (budget.public_demo
-                && budget.monthly_limit_micro_eur > PUBLIC_DEMO_CEILING_MICRO_EUR)
-            || budget
-                .ledger_file
-                .as_deref()
-                .is_some_and(|path| !path.is_absolute())
-        {
+        if !budget.valid() {
             return Err(ConfigError::InvalidBudget);
         }
         Ledger::open(
@@ -422,7 +421,16 @@ impl Config {
     }
 }
 
+impl BudgetConfig {
+    fn valid(&self) -> bool {
+        self.monthly_limit_micro_eur > 0
+            && (!self.public_demo || self.monthly_limit_micro_eur <= PUBLIC_DEMO_CEILING_MICRO_EUR)
+            && self.ledger_file.as_deref().is_none_or(Path::is_absolute)
+    }
+}
+
 pub(super) struct Configuration {
+    pub(super) operator: admin::OperatorModel,
     chat_configured: bool,
     pub(super) assistant: Option<Result<Assistant<Live>, ConfigError>>,
     pub(super) fast: Result<Router<Live>, ConfigError>,
@@ -482,7 +490,7 @@ impl CapabilityStatus {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum CapabilityReason {
     Disabled,
