@@ -100,6 +100,12 @@ The same `OpenAiProvider` serves the Registry assistant:
 - `with_json_mode` on a profile adds `response_format: {"type":"json_object"}`
   for compatible endpoints (LiteLLM, vLLM, hosted OpenAI-compatible APIs).
   Callers must still validate the returned JSON.
+- A message with `tool_calls: null` or an empty `tool_calls`/`function_call`
+  list (sent by LiteLLM and vLLM when no tool was called) is accepted as plain
+  text; any non-empty tool call, `function_call` or refusal is still rejected.
+  The adapter has no retry or fallback: a proxy that retries or falls back must be
+  priced by the caller at its most expensive model, and the caller (the Registry
+  `Metered` wrapper) owns the money budget.
 - `OpenAiProvider::into_embedding(dimensions)` makes an embedding provider, and
   `ModelRequest::Embed` sends `POST /v1/embeddings` for one input with the
   configured model. The adapter validates that the response has one finite

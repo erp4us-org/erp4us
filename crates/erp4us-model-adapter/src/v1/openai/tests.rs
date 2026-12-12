@@ -224,6 +224,20 @@ async fn rejects_unsupported_operations_and_unenforceable_budgets_without_connec
 }
 
 #[tokio::test]
+async fn accepts_empty_tool_call_lists_sent_by_compatible_servers() {
+    for field in ["tool_calls", "function_call"] {
+        let mut body: Value = serde_json::from_str(COMPLETE).unwrap();
+        body["choices"][0]["message"][field] = if field == "tool_calls" {
+            json!([])
+        } else {
+            Value::Null
+        };
+        let (result, ..) = call_with_response("200 OK", "", &body.to_string(), BUDGET).await;
+        assert!(matches!(result, Ok(ModelOutcome::Model(_))), "{field}");
+    }
+}
+
+#[tokio::test]
 async fn rejects_wrong_shape_tool_calls_and_incomplete_usage() {
     for body in [
         "invalid JSON",

@@ -5,11 +5,18 @@
 //! reservation is persisted first, so a crash, a dropped request or a provider
 //! that reports no usage can never lower the recorded spend. Only a provider
 //! response with known, in-bound usage refunds the unused part.
+//!
+//! [`Metered`] applies the ledger at the provider boundary, so intent routing,
+//! assistant chat, embeddings and any later route are admitted by the same code.
+use erp4us_model_adapter::v1::{
+    CallBudget, ModelDescriptor, ModelProvider, ModelRequest, ProviderError, ProviderResponse,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -50,6 +57,18 @@ impl Cost {
 
     pub(super) fn is_metered(self) -> bool {
         matches!(self, Self::Metered { .. })
+    }
+
+    /// A metered price must be positive so a typo cannot make paid calls look free.
+    /// Embedding models have no completion tokens and may declare a zero output price.
+    pub(super) fn priced(self, embedding: bool) -> bool {
+        match self {
+            Self::Free => true,
+            Self::Metered {
+                input_micro_eur_per_million: input,
+                output_micro_eur_per_million: output,
+            } => input > 0 && (embedding || output > 0),
+        }
     }
 }
 
@@ -122,20 +141,34 @@ impl Ledger {
         path: Option<&Path>,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Result<Self, Denied> {
-        let label = month_label(clock());
-        let mut month = Month { label, reserved: 0 };
-        if let Some(path) = path.filter(|path| path.exists()) {
-            let stored = read_ledger(path)?;
-            if stored.month == month.label {
-                month.reserved = stored.reserved_micro_eur;
-            }
-        }
-        Ok(Self {
+        let mut month = Month {
+            label: month_label(clock()),
+            reserved: 0,
+        };
+        let ledger = |month| Self {
             limit,
             path: path.map(Path::to_path_buf),
             clock: Box::new(clock),
             state: Mutex::new(month),
-        })
+        };
+        let Some(path) = path else {
+            return Ok(ledger(month));
+        };
+        if path.exists() {
+            let stored = read_ledger(path)?;
+            // A stored month that is not in the past means the clock moved back;
+            // keep that month so spend is never forgotten.
+            if stored.month >= month.label {
+                month = Month {
+                    label: stored.month,
+                    reserved: stored.reserved_micro_eur,
+                };
+            }
+        } else {
+            // First start: prove the file is writable now, not at the first paid call.
+            write_ledger(path, &month.label, 0)?;
+        }
+        Ok(ledger(month))
     }
 
     pub(super) fn limit(&self) -> u64 {
@@ -150,7 +183,8 @@ impl Ledger {
     pub(super) fn reserve(&self, micro_eur: u64) -> Result<Reservation, Denied> {
         let mut month = self.state.lock().map_err(|_| Denied::LedgerUnavailable)?;
         let label = month_label((self.clock)());
-        if month.label != label {
+        // Only move forward: a clock that steps back must not reset the month's spend.
+        if label > month.label {
             *month = Month { label, reserved: 0 };
         }
         let total = month
@@ -168,9 +202,11 @@ impl Ledger {
         })
     }
 
-    /// Refund the unused part when the provider reported usage within the reserved bound.
+    /// Refund the unused part when the provider reported usage within the reserved
+    /// bound. Usage above the reservation is charged in addition, even past the limit,
+    /// so the next admission fails closed. Unknown usage keeps the worst case.
     pub(super) fn settle(&self, reservation: Reservation, actual: Option<u64>) {
-        let Some(actual) = actual.filter(|actual| *actual < reservation.micro_eur) else {
+        let Some(actual) = actual.filter(|actual| *actual != reservation.micro_eur) else {
             return;
         };
         let Ok(mut month) = self.state.lock() else {
@@ -179,9 +215,15 @@ impl Ledger {
         if month.label != reservation.month {
             return;
         }
-        month.reserved = month
-            .reserved
-            .saturating_sub(reservation.micro_eur - actual);
+        month.reserved = if actual < reservation.micro_eur {
+            month
+                .reserved
+                .saturating_sub(reservation.micro_eur - actual)
+        } else {
+            month
+                .reserved
+                .saturating_add(actual - reservation.micro_eur)
+        };
         // A failed refund write leaves the file at the higher, safer amount.
         let _ = self.persist(&month.label, month.reserved);
     }
@@ -191,21 +233,35 @@ impl Ledger {
     }
 
     fn persist(&self, label: &str, reserved: u64) -> Result<(), Denied> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let bytes = serde_json::to_vec(&Stored {
-            month: label.to_owned(),
-            reserved_micro_eur: reserved,
-        })
-        .map_err(|_| Denied::LedgerUnavailable)?;
-        let mut temporary = path.clone().into_os_string();
-        temporary.push(".tmp");
-        let temporary = PathBuf::from(temporary);
-        std::fs::write(&temporary, bytes)
-            .and_then(|()| std::fs::rename(&temporary, path))
-            .map_err(|_| Denied::LedgerUnavailable)
+        self.path
+            .as_deref()
+            .map_or(Ok(()), |path| write_ledger(path, label, reserved))
     }
+}
+
+/// Write through a synced temporary file and an atomic rename, so a crash leaves
+/// either the previous or the new amount and never a partial file.
+fn write_ledger(path: &Path, label: &str, reserved: u64) -> Result<(), Denied> {
+    let bytes = serde_json::to_vec(&Stored {
+        month: label.to_owned(),
+        reserved_micro_eur: reserved,
+    })
+    .map_err(|_| Denied::LedgerUnavailable)?;
+    let mut temporary = path.to_path_buf().into_os_string();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    std::fs::File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(|_| Denied::LedgerUnavailable)?;
+    // Best effort: persist the rename itself where the platform allows opening a directory.
+    if let Some(directory) = path.parent().and_then(|dir| std::fs::File::open(dir).ok()) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
 }
 
 fn read_ledger(path: &Path) -> Result<Stored, Denied> {
@@ -218,7 +274,68 @@ fn read_ledger(path: &Path) -> Result<Stored, Denied> {
     if bytes.len() as u64 > LEDGER_FILE_LIMIT {
         return Err(Denied::LedgerUnavailable);
     }
-    serde_json::from_slice(&bytes).map_err(|_| Denied::LedgerUnavailable)
+    let stored: Stored = serde_json::from_slice(&bytes).map_err(|_| Denied::LedgerUnavailable)?;
+    let valid = stored.month.len() == 7
+        && stored.month.bytes().enumerate().all(|(index, byte)| {
+            if index == 4 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        });
+    valid.then_some(stored).ok_or(Denied::LedgerUnavailable)
+}
+
+/// Wraps a provider so that every call, whatever the request kind, reserves its
+/// worst-case price in the shared ledger before the provider is contacted.
+/// There is no way to build an enabled route without it.
+pub(super) struct Metered<P> {
+    inner: P,
+    ledger: Arc<Ledger>,
+    cost: Cost,
+}
+
+impl<P> Metered<P> {
+    pub(super) fn new(inner: P, ledger: Arc<Ledger>, cost: Cost) -> Self {
+        Self {
+            inner,
+            ledger,
+            cost,
+        }
+    }
+}
+
+impl<P: ModelProvider + Sync> ModelProvider for Metered<P> {
+    fn descriptor(&self) -> ModelDescriptor<'_> {
+        self.inner.descriptor()
+    }
+
+    async fn invoke(
+        &self,
+        request: ModelRequest<'_>,
+        budget: CallBudget,
+    ) -> Result<ProviderResponse, ProviderError> {
+        // An embedding has no completion tokens.
+        let output_tokens = match request {
+            ModelRequest::Embed { .. } => 0,
+            _ => budget.max_output_tokens,
+        };
+        let worst = self
+            .cost
+            .charge(budget.max_input_tokens, output_tokens)
+            .ok_or(ProviderError::BudgetExceeded)?;
+        let reservation = self
+            .ledger
+            .reserve(worst)
+            .map_err(|_| ProviderError::BudgetExceeded)?;
+        // Dropping this future, a provider error or a timeout keeps the worst case charged.
+        let response = self.inner.invoke(request, budget).await?;
+        let actual = response
+            .usage
+            .and_then(|used| self.cost.charge(used.input_tokens, used.output_tokens));
+        self.ledger.settle(reservation, actual);
+        Ok(response)
+    }
 }
 
 /// Token accounting per verified actor and client-chosen session ID. Sessions

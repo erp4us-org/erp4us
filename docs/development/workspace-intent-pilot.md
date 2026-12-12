@@ -195,7 +195,9 @@ thus the window bounds are `calls_per_minute ×` each ceiling regardless of
 reported usage, failure or cancellation. Windows start at first admission and
 reset on expiry/restart; do not multiply replicas and call this a shared
 deployment quota. At most four gateway requests run concurrently. No retries,
-failover, probes that generate, or monetary cost estimate.
+failover, or probes that generate. Every call is metered in the shared ledger
+(see Budget and fail-closed behavior); without a `budget` section only the
+legacy loopback `fast` route runs, as a free route.
 The Registry adapter prompt and generated text caps are 4096 and 512 UTF-8
 bytes. The encoded HTTP request and HTTP response body caps are 64 and
 256 KiB; the HTTP read buffer is capped at 16 KiB.
@@ -446,6 +448,16 @@ still applies to both. `last_observation` remains the indication of runtime
 chat failures, independent of local usability; the status endpoint never
 probes a provider. The original top-level fields retain their existing meanings.
 
+Compatibility: without an `assistant` section the response is exactly the
+legacy shape above (it is asserted byte for byte by
+`tests/integration/workspace_intent.py` and a Registry unit test), so existing
+Workspace clients and AI-disabled deployments are unaffected. Only an operator
+who adds an `assistant` section opts in to the additional `assistant` object and
+`capabilities.assistant` entry. `configuration_error` may additionally be
+`invalid_limits`, `invalid_budget`, `unknown_cost` or `invalid_price` when the
+shared budget rules reject a route; the fast route then reports `misconfigured`
+and sends no request.
+
 Disable model assistance by removing `model` and recreating Registry; remove
 `ERP4US_WORKSPACE_INTENT_CONFIG` to remove both pilot routes. No data migration.
 The UI continues to send only the goal, verified-session selectors and explicit
@@ -584,20 +596,30 @@ identifier, endpoint, server-side secret file, input limit and price.
       "max_request_tokens": 65536, "session_token_limit": 262144,
       "max_concurrent": 4, "model_calls_per_minute": 30,
       "max_input_bytes": 24576, "max_output_tokens": 512
-    },
-    "budget": {
-      "monthly_limit_micro_eur": 20000000,
-      "ledger_file": "/var/lib/erp4us/assistant-ledger.json",
-      "public_demo": true
     }
+  },
+  "budget": {
+    "monthly_limit_micro_eur": 20000000,
+    "ledger_file": "/var/lib/erp4us/model-ledger.json",
+    "public_demo": true
   }
 }
 ```
 
+`budget` is a top-level `model` key shared by every route; it moved out of
+`assistant` so that no route can bypass it. `assistant.budget` is no longer read
+(`deny_unknown_fields`): an old file disables the assistant instead of running
+without a cap.
+
 Every limit has a hard ceiling; an out-of-range value disables the assistant
 and reports `invalid_limits` rather than lifting a bound. `cost` is required
-for each assistant route (`unknown_cost` otherwise): `"free"` is an operator
-assertion for local models, `metered` prices are micro-EUR per million tokens.
+for each routed profile (`unknown_cost` otherwise): `"free"` is an operator
+assertion for local models, `metered` prices are micro-EUR per million tokens
+and must both be positive (`invalid_price` for a zero price; only an embedding
+profile may have a zero output price). The one exception is the legacy `fast`
+route: on loopback with no `budget` section and no `cost` it keeps working as
+free, exactly as before. Any upstream (`trusted_https`) route needs a priced
+`cost` and a `budget` (`invalid_budget`/`unknown_cost`) even for `fast`.
 Embedding transport (`ModelRequest::Embed`, dimension and usage validation) is
 implemented and tested in the adapter, but the gateway exposes no semantic
 search yet because no owner publishes an authorized embedding or retrieval
@@ -606,13 +628,27 @@ still reports `adapter_unavailable`.
 
 ### Budget and fail-closed behavior
 
+Every metered model profile (`fast` intent routing, `assistant`, `reasoning`
+and any future embedding call) is wrapped by one provider-level meter that uses
+the single shared ledger. The route is irrelevant: Generate, Chat, Propose and
+Embed requests, including retries issued by the gateway, are admitted by the
+same code. A `fast` route is therefore also stopped when the assistant exhausts
+the cap, and an invalid `assistant` section never opens an unbudgeted `fast`
+route. A route that cannot be metered (no ledger, unknown or zero price) is
+disabled at start and reports its configuration error in health.
+
 Before every model call the gateway atomically reserves the worst case (the
 route's maximum input and output tokens at its price) in the monthly ledger.
 The ledger is a small file in the operator's directory; every reservation is
-persisted before the provider is contacted, and a missing or unreadable file for
-a metered profile denies calls. The calendar month is UTC. A call that
-fails, times out, is cancelled or reports no usage stays charged at its worst
-case; only usage the provider reports within the reserved bound is refunded.
+persisted (temporary file, `fsync`, atomic rename) before the provider is
+contacted. A missing ledger file is created with zero spend at start (a first
+run); an unreadable, malformed, oversized, unwritable or relative-path ledger
+disables every metered route (`invalid_budget`). The calendar month is UTC and
+monotonic: a clock rollback or a stored future month never resets spend, only a
+later month does. A call that fails, times out, is cancelled or reports no usage
+stays charged at its worst case; usage the provider reports below the
+reservation is refunded, and usage above it is charged as overage (it may push
+the ledger past the limit, after which every admission fails closed).
 Concurrent requests share one ledger, so the sum of outstanding reservations
 and spend can never exceed `monthly_limit_micro_eur`. A metered profile needs
 an absolute `ledger_file`; a metered prompt is bounded by bytes
@@ -626,14 +662,28 @@ most 4096 sessions, idle for one hour resets), model calls per minute (default
 30) and concurrent requests (default 2) apply in addition. There is no soft
 warning threshold: every limit denies. The ledger
 belongs to one Registry replica; do not share the file between replicas.
+
+The cap is a hard local admission limit, not proof of the provider's bill. It
+relies on single-replica operation, the UTC calendar month and trusted provider
+cost and token bounds: the profile's prices and `max_input_tokens` must match
+what is billed. A LiteLLM or other proxy that retries or falls back to other
+models must be priced at the most expensive model it may use, and the proxy
+itself should carry its own key budget as a second guard. No live billed call
+is made or qualified here.
 Secrets are loaded from files, marked sensitive and never appear in logs,
 errors, health or responses. Provider error bodies are discarded.
 
 ### Run locally
 
 ```bash
-cargo test -p registry --locked assistant   # end-to-end tests with loopback mock model and owners
+cargo test -p registry --locked workspace   # shared budget, health compatibility, assistant end to end
+cargo test -p erp4us-model-adapter --locked
 ```
+
+`tests/integration/workspace_intent.py` (CI) additionally runs the Registry
+against real owners and synthetic HTTP/TLS models, including the exact legacy
+AI-disabled health response and the refusal to enable an unbudgeted upstream
+route.
 
 For a manual run, start Registry with `ERP4US_WORKSPACE_INTENT_CONFIG` pointing
 at a file like the example above, with `master_data`/`inventory` pointing at the

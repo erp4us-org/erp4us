@@ -14,7 +14,6 @@ use axum::{
     routing::{get, post},
 };
 use erp4us_identity::{Auth, Denial, Scope};
-use erp4us_model_adapter::v1::OpenAiProvider;
 use intent::{
     Catalog, Clarification, Intent, MAX_ASSISTANT_QUESTION_BYTES, MAX_QUESTION_BYTES, Parse,
 };
@@ -42,11 +41,11 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn model(&self) -> Option<&model::Router<OpenAiProvider>> {
+    fn model(&self) -> Option<&model::Router<model::Live>> {
         self.model.as_ref()?.fast.as_ref().ok()
     }
 
-    fn assistant(&self) -> Option<&assistant::Assistant<OpenAiProvider>> {
+    fn assistant(&self) -> Option<&assistant::Assistant<model::Live>> {
         self.model.as_ref()?.assistant.as_ref()?.as_ref().ok()
     }
 
@@ -451,22 +450,25 @@ async fn health(State(workspace): State<Arc<Workspace>>, headers: HeaderMap) -> 
                 model::Configuration::chat_status,
             );
             let embedding = model::CapabilityStatus::disabled();
-            Json(serde_json::json!({
+            let mut capabilities = serde_json::json!({
+                "chat": chat,
+                "embedding": config.map_or(&embedding, |config| &config.embedding)
+            });
+            let mut body = serde_json::json!({
                 "fast": workspace.model_health(),
                 "embedding": model::Health::Disabled,
                 "last_observation": workspace.model().and_then(model::Router::last_observation),
                 "configuration_error": config.and_then(|config| config.fast.as_ref().err()),
-                "assistant": workspace.assistant().map(assistant::Assistant::health),
-                "capabilities": {
-                    "chat": chat,
-                    "assistant": config.map_or_else(
-                        model::CapabilityStatus::disabled,
-                        model::Configuration::assistant_status,
-                    ),
-                    "embedding": config.map_or(&embedding, |config| &config.embedding)
-                }
-            }))
-            .into_response()
+                "capabilities": capabilities,
+            });
+            // The legacy shape is unchanged unless the operator opts in to the assistant.
+            if let Some(config) = config.filter(|config| config.assistant.is_some()) {
+                body["assistant"] =
+                    serde_json::json!(workspace.assistant().map(assistant::Assistant::health));
+                capabilities["assistant"] = serde_json::json!(config.assistant_status());
+                body["capabilities"] = capabilities;
+            }
+            Json(body).into_response()
         }
         Err(denial) => super::denial_status(denial).into_response(),
     }

@@ -1,7 +1,7 @@
 use super::{
     assistant::{Assistant, Lane, Limits},
     intent::{Catalog, Clarification, Intent, validate_proposal},
-    usage::{Cost, Ledger, PUBLIC_DEMO_CEILING_MICRO_EUR},
+    usage::{Cost, Ledger, Metered, PUBLIC_DEMO_CEILING_MICRO_EUR},
 };
 use erp4us_identity::Scope;
 use erp4us_model_adapter::v1::{
@@ -16,11 +16,14 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
+
+/// The provider type of every enabled route: all calls pass the shared cost ledger.
+pub(super) type Live = Metered<OpenAiProvider>;
 
 const BUDGET: CallBudget = CallBudget {
     max_input_bytes: 4096,
@@ -89,6 +92,9 @@ pub(super) struct Config {
     routes: BTreeMap<Role, String>,
     #[serde(default)]
     profiles: BTreeMap<String, Profile>,
+    /// One cap for every model route (fast, assistant, reasoning, embedding).
+    /// Required for the assistant and for any route that leaves the host.
+    budget: Option<BudgetConfig>,
     assistant: Option<AssistantConfig>,
 }
 
@@ -98,7 +104,6 @@ pub(super) struct Config {
 struct AssistantConfig {
     #[serde(default)]
     limits: Limits,
-    budget: BudgetConfig,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +187,7 @@ pub(super) enum ConfigError {
     InvalidLimits,
     InvalidBudget,
     UnknownCost,
+    InvalidPrice,
 }
 
 impl Config {
@@ -208,14 +214,17 @@ impl Config {
 
     pub(super) fn build(self) -> Configuration {
         let validation = self.validate_routes();
+        let ledger = self.open_ledger();
         let chat = self.profile(Role::Fast);
         let provider = validation.and_then(|()| {
             chat.map(|(id, profile)| {
-                profile
+                let openai = profile
                     .openai
                     .as_ref()
-                    .ok_or(ConfigError::InvalidProvider)?
-                    .provider(id, self.egress, BUDGET.max_input_tokens)
+                    .ok_or(ConfigError::InvalidProvider)?;
+                let provider = openai.provider(id, self.egress, BUDGET.max_input_tokens)?;
+                self.meter(Role::Fast, profile, provider, &ledger)
+                    .map(|(provider, _)| provider)
             })
             .transpose()
         });
@@ -224,7 +233,7 @@ impl Config {
         });
         Configuration {
             chat_configured: self.routes.contains_key(&Role::Fast),
-            assistant: self.build_assistant(),
+            assistant: self.build_assistant(&ledger),
             fast: provider.map(|provider| Router::new(self.scope, provider, self.calls_per_minute)),
             embedding: CapabilityStatus::new(
                 self.routes.contains_key(&Role::Embedding),
@@ -236,19 +245,15 @@ impl Config {
         }
     }
 
-    fn build_assistant(&self) -> Option<Result<Assistant<OpenAiProvider>, ConfigError>> {
-        let settings = self.assistant.as_ref()?;
-        Some(self.try_build_assistant(settings))
-    }
-
-    fn try_build_assistant(
-        &self,
-        settings: &AssistantConfig,
-    ) -> Result<Assistant<OpenAiProvider>, ConfigError> {
-        self.validate_routes()?;
-        let budget = &settings.budget;
-        if !settings.limits.valid()
-            || budget.monthly_limit_micro_eur == 0
+    /// The shared admission ledger. Without a budget section only unpriced routes that
+    /// never leave the host can exist, and they reserve nothing.
+    fn open_ledger(&self) -> Result<Arc<Ledger>, ConfigError> {
+        let Some(budget) = &self.budget else {
+            return Ledger::open(0, None)
+                .map(Arc::new)
+                .map_err(|_| ConfigError::InvalidBudget);
+        };
+        if budget.monthly_limit_micro_eur == 0
             || (budget.public_demo
                 && budget.monthly_limit_micro_eur > PUBLIC_DEMO_CEILING_MICRO_EUR)
             || budget
@@ -256,36 +261,77 @@ impl Config {
                 .as_deref()
                 .is_some_and(|path| !path.is_absolute())
         {
-            return Err(if settings.limits.valid() {
-                ConfigError::InvalidBudget
-            } else {
-                ConfigError::InvalidLimits
-            });
-        }
-        let standard = self
-            .lane(Role::Assistant, &settings.limits)?
-            .ok_or(ConfigError::MissingProfile)?;
-        let deep = self.lane(Role::Reasoning, &settings.limits)?;
-        let lanes = [Some(&standard.1), deep.as_ref().map(|lane| &lane.1)];
-        let metered = lanes.iter().flatten().any(|cost| cost.is_metered());
-        let free = lanes.iter().flatten().any(|cost| !cost.is_metered());
-        // A hard monthly cap must survive restarts, and a "free" claim cannot be
-        // trusted for an upstream endpoint in the public demonstration.
-        if (metered && budget.ledger_file.is_none())
-            || (budget.public_demo && free && !matches!(self.egress, Egress::LoopbackNoUpstream))
-        {
             return Err(ConfigError::InvalidBudget);
         }
-        let ledger = Ledger::open(
+        Ledger::open(
             budget.monthly_limit_micro_eur,
             budget.ledger_file.as_deref(),
         )
-        .map_err(|_| ConfigError::InvalidBudget)?;
+        .map(Arc::new)
+        .map_err(|_| ConfigError::InvalidBudget)
+    }
+
+    /// Admit a profile only through the shared ledger. A route that cannot be priced,
+    /// is paid without a durable cap, or leaves the host in the public demonstration
+    /// without a declared price is rejected instead of running unbudgeted.
+    fn meter(
+        &self,
+        role: Role,
+        profile: &Profile,
+        provider: OpenAiProvider,
+        ledger: &Result<Arc<Ledger>, ConfigError>,
+    ) -> Result<(Live, Cost), ConfigError> {
+        let upstream = !matches!(self.egress, Egress::LoopbackNoUpstream);
+        let cost = match (profile.cost, role) {
+            (Some(cost), _) => cost,
+            // Loopback with no budget section has no upstream and nothing to spend.
+            (None, Role::Fast) if !upstream && self.budget.is_none() => Cost::Free,
+            (None, _) => return Err(ConfigError::UnknownCost),
+        };
+        if !cost.priced(role == Role::Embedding) {
+            return Err(ConfigError::InvalidPrice);
+        }
+        let ledger = ledger.clone()?;
+        let budget = self.budget.as_ref();
+        if (upstream && budget.is_none())
+            || (cost.is_metered() && budget.is_none_or(|budget| budget.ledger_file.is_none()))
+            || (budget.is_some_and(|budget| budget.public_demo) && upstream && !cost.is_metered())
+        {
+            return Err(ConfigError::InvalidBudget);
+        }
+        Ok((Metered::new(provider, ledger, cost), cost))
+    }
+
+    fn build_assistant(
+        &self,
+        ledger: &Result<Arc<Ledger>, ConfigError>,
+    ) -> Option<Result<Assistant<Live>, ConfigError>> {
+        let settings = self.assistant.as_ref()?;
+        Some(self.try_build_assistant(settings, ledger))
+    }
+
+    fn try_build_assistant(
+        &self,
+        settings: &AssistantConfig,
+        ledger: &Result<Arc<Ledger>, ConfigError>,
+    ) -> Result<Assistant<Live>, ConfigError> {
+        self.validate_routes()?;
+        if !settings.limits.valid() {
+            return Err(ConfigError::InvalidLimits);
+        }
+        if self.budget.is_none() {
+            return Err(ConfigError::InvalidBudget);
+        }
+        let ledger = ledger.clone()?;
+        let standard = self
+            .lane(Role::Assistant, &settings.limits, &Ok(ledger.clone()))?
+            .ok_or(ConfigError::MissingProfile)?;
+        let deep = self.lane(Role::Reasoning, &settings.limits, &Ok(ledger.clone()))?;
         Ok(Assistant::new(
             self.scope,
             settings.limits.clone(),
-            standard.0,
-            deep.map(|lane| lane.0),
+            standard,
+            deep,
             ledger,
         ))
     }
@@ -294,7 +340,8 @@ impl Config {
         &self,
         role: Role,
         limits: &Limits,
-    ) -> Result<Option<(Lane<OpenAiProvider>, Cost)>, ConfigError> {
+        ledger: &Result<Arc<Ledger>, ConfigError>,
+    ) -> Result<Option<Lane<Live>>, ConfigError> {
         let Some((id, profile)) = self.profile(role) else {
             return Ok(None);
         };
@@ -302,14 +349,14 @@ impl Config {
             .openai
             .as_ref()
             .ok_or(ConfigError::InvalidProvider)?;
-        let cost = profile.cost.ok_or(ConfigError::UnknownCost)?;
         let mut provider = openai.provider(id, self.egress, ASSISTANT_INPUT_TOKEN_CEILING)?;
         if profile.json_mode {
             provider = provider.with_json_mode();
         }
-        let lane = Lane::new(provider, limits, openai.max_input_tokens.get(), cost)
-            .ok_or(ConfigError::InvalidLimits)?;
-        Ok(Some((lane, cost)))
+        let (provider, cost) = self.meter(role, profile, provider, ledger)?;
+        Lane::new(provider, limits, openai.max_input_tokens.get(), cost)
+            .map(Some)
+            .ok_or(ConfigError::InvalidLimits)
     }
 
     fn validate_embedding(&self, chat: Option<&OpenAi>) -> Result<(), ConfigError> {
@@ -324,6 +371,9 @@ impl Config {
             .openai
             .as_ref()
             .ok_or(ConfigError::InvalidProvider)?;
+        if profile.cost.is_some_and(|cost| !cost.priced(true)) {
+            return Err(ConfigError::InvalidPrice);
+        }
         if !(1..=u32::from(u16::MAX)).contains(&settings.dimensions)
             || !(1..=32).contains(&settings.max_batch_size)
             || settings.index_version.is_empty()
@@ -355,8 +405,8 @@ impl Config {
 
 pub(super) struct Configuration {
     chat_configured: bool,
-    pub(super) assistant: Option<Result<Assistant<OpenAiProvider>, ConfigError>>,
-    pub(super) fast: Result<Router<OpenAiProvider>, ConfigError>,
+    pub(super) assistant: Option<Result<Assistant<Live>, ConfigError>>,
+    pub(super) fast: Result<Router<Live>, ConfigError>,
     pub(super) embedding: CapabilityStatus,
 }
 

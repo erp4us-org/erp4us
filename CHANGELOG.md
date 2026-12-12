@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added an optional, bounded, read-only model assistant (`assistant_v1`) to the Registry workspace gateway. It calls approved Master Data and Inventory reads with the caller's own authorization, returns owner evidence, and enforces a persistent fail-closed monthly EUR budget with concurrent reservations. Deterministic search stays first and works with AI off. The OpenAI-compatible adapter gained chat, JSON mode and embedding transport.
+- Added an optional, bounded, read-only model assistant (`assistant_v1`) to the Registry workspace gateway. It calls approved Master Data and Inventory reads with the caller's own authorization, returns owner evidence, and enforces a persistent fail-closed monthly EUR budget with concurrent reservations that now covers every model route, including fast intent routing, through one shared ledger (the `budget` section moved from `assistant` to `model`; upstream routes need a budget and positive prices). The legacy AI-disabled health response is unchanged unless an `assistant` section is configured. Deterministic search stays first and works with AI off. The OpenAI-compatible adapter gained chat, JSON mode and embedding transport.
 - Added a loopback Keycloak login, verified organization selection, and a persisted NovaMotion manufacturing catalog with a browser-based BOM and gross requirements view.
 - Added idempotently seeded NovaMotion customers and suppliers plus a scoped, paginated partner directory with optional profiles.
 - Added a platform-only application readiness view with real probes, and an explicit reset command for the isolated synthetic preview.

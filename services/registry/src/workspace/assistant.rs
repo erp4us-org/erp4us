@@ -11,7 +11,7 @@ use super::{
     intent::{Catalog, Clarification},
     model::AllowedScope,
     owner::Owners,
-    usage::{Cost, Denied, Ledger, Sessions},
+    usage::{Cost, Ledger, Sessions},
 };
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_identity::Scope;
@@ -21,7 +21,11 @@ use erp4us_model_adapter::v1::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::{future::pending, sync::Mutex, time::Duration};
+use std::{
+    future::pending,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     sync::Semaphore,
     time::{Instant, timeout_at},
@@ -171,7 +175,7 @@ pub(super) struct Assistant<P> {
     limits: Limits,
     standard: Lane<P>,
     deep: Option<Lane<P>>,
-    ledger: Ledger,
+    ledger: Arc<Ledger>,
     sessions: Sessions,
     slots: Semaphore,
     window: Mutex<Option<(Instant, u16)>>,
@@ -343,7 +347,7 @@ impl<P: ModelProvider> Assistant<P> {
         limits: Limits,
         standard: Lane<P>,
         deep: Option<Lane<P>>,
-        ledger: Ledger,
+        ledger: Arc<Ledger>,
     ) -> Self {
         Self {
             allowed,
@@ -470,8 +474,9 @@ impl<P: ModelProvider> Assistant<P> {
         Err(Stop::Clarify(AssistantLimit))
     }
 
-    /// Admit and run one model call. Every limit is reserved at its worst case first;
-    /// a dropped or failed call is never refunded.
+    /// Admit and run one model call. Session and rate limits are reserved at their worst
+    /// case first; the cost ledger is applied by the metered provider. A dropped or
+    /// failed call is never refunded.
     async fn call(
         &self,
         lane: &Lane<P>,
@@ -495,19 +500,15 @@ impl<P: ModelProvider> Assistant<P> {
         self.sessions
             .reserve(actor, request.session, tokens)
             .map_err(|_| ModelBudget)?;
+        // The ledger reservation happens inside the metered provider, for this and every
+        // other route, after the adapter's local checks and before the provider is contacted.
         let worst = lane
             .cost
-            .charge(lane.budget.max_input_tokens, lane.budget.max_output_tokens);
-        let reservation = match worst.map(|worst| self.ledger.reserve(worst)) {
-            Some(Ok(reservation)) => reservation,
-            Some(Err(Denied::Budget | Denied::LedgerUnavailable)) | None => {
-                self.sessions.refund(actor, request.session, tokens);
-                return Err(ModelBudget);
-            }
-        };
+            .charge(lane.budget.max_input_tokens, lane.budget.max_output_tokens)
+            .unwrap_or(u64::MAX);
         usage.request_tokens += tokens;
         usage.model_calls += 1;
-        let mut billed = worst.unwrap_or(0);
+        let mut billed = worst;
         // The request owns this future; dropping the handler cancels the exchange.
         let outcome = lane
             .adapter
@@ -542,15 +543,11 @@ impl<P: ModelProvider> Assistant<P> {
                         usage.input_tokens += u64::from(used.input_tokens);
                         usage.output_tokens += u64::from(used.output_tokens);
                         billed = cost.min(billed);
-                        self.ledger.settle(reservation, Some(cost));
                         let spent = u64::from(used.input_tokens) + u64::from(used.output_tokens);
                         self.sessions
                             .refund(actor, request.session, tokens.saturating_sub(spent));
                     }
-                    _ => {
-                        usage.unreported_calls += 1;
-                        self.ledger.settle(reservation, None);
-                    }
+                    _ => usage.unreported_calls += 1,
                 }
                 match response.output {
                     ModelOutput::Generation(text) => Ok(text),

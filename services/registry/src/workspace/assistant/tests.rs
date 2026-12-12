@@ -15,10 +15,11 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use support::{Mock, Reply, action, completion, finish, model as scripted, owner, post};
+use support::{Mock, Reply, action, completion, finish, get, model as scripted, owner, post};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+mod shared_budget;
 mod support;
 
 #[path = "../../../../../tests/integration/receipt_identity.rs"]
@@ -97,6 +98,8 @@ struct Setup {
     secret: Option<PathBuf>,
     deep: bool,
     assistant: bool,
+    /// Also route the legacy fast intent classifier to the model.
+    fast: bool,
 }
 
 impl Setup {
@@ -113,6 +116,7 @@ impl Setup {
             secret: None,
             deep: false,
             assistant: true,
+            fast: false,
         }
     }
 
@@ -146,6 +150,13 @@ impl Setup {
             routes["reasoning"] = json!("deep");
             profiles["deep"] = self.profile("deep-model", model);
         }
+        if self.fast {
+            routes["fast"] = json!("quick");
+            let mut quick = self.profile("fast-model", model);
+            quick["openai"]["max_input_tokens"] = json!(2048);
+            quick["json_mode"] = json!(false);
+            profiles["quick"] = quick;
+        }
         let mut model = json!({
             "scope": {"tenant": self.allowed_tenant, "organization": ORGANIZATION},
             "egress": "loopback_no_upstream",
@@ -153,14 +164,17 @@ impl Setup {
             "routes": routes,
             "profiles": profiles,
         });
-        if self.assistant {
+        if self.assistant || self.fast && self.cost.is_object() {
             let mut budget = json!({
                 "monthly_limit_micro_eur": self.monthly, "public_demo": self.public_demo
             });
             if let Some(ledger) = &self.ledger {
                 budget["ledger_file"] = json!(ledger);
             }
-            model["assistant"] = json!({"limits": self.limits, "budget": budget});
+            model["budget"] = budget;
+        }
+        if self.assistant {
+            model["assistant"] = json!({"limits": self.limits});
         }
         model
     }
@@ -187,6 +201,7 @@ fn auth(permissions: &[&str]) -> Auth {
             "audience": AUDIENCE,
             "principals": {(SUBJECT): {
                 "actor_id": ACTOR,
+                "platform_permissions": ["platform.health.read"],
                 "grants": [{
                     "tenant_id": TENANT,
                     "organization_id": ORGANIZATION,
@@ -227,6 +242,15 @@ impl Gateway {
                 ("x-erp4us-organization", &organization),
             ],
             body,
+        )
+        .await
+    }
+
+    async fn health(&self) -> (u16, Value) {
+        get(
+            self.addr,
+            "/v1/admin/workspace-model-health",
+            &[("authorization", BEARER)],
         )
         .await
     }

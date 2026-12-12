@@ -507,8 +507,9 @@ fn decode_embedding(
     })
 }
 
+/// Compatible servers (vLLM, LiteLLM) often send `null` or an empty list when no tool was called.
 fn absent_or_null(value: Option<&Value>) -> bool {
-    value.is_none_or(Value::is_null)
+    value.is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
 }
 
 fn token_count(usage: &Value, key: &str) -> Result<u32, ProviderError> {

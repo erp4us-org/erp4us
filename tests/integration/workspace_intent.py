@@ -608,6 +608,12 @@ def verify_https(file, config, env, article, by_name, stock_path):
         model = config["model"]
         model["egress"] = "trusted_https"
         model["calls_per_minute"] = 12
+        # A route that leaves the host needs a priced profile and the durable shared cap.
+        ledger = directory / "ledger.json"
+        model["budget"] = {"monthly_limit_micro_eur": 20_000_000, "ledger_file": str(ledger),
+                           "public_demo": True}
+        model["profiles"]["fixture"]["cost"] = {"metered": {
+            "input_micro_eur_per_million": 1_000, "output_micro_eur_per_million": 2_000}}
         model["routes"] |= {"assistant": "chat", "reasoning": "reason", "embedding": "vectors"}
         model["profiles"] |= {
             "chat": {"capability": "text"}, "reason": {"capability": "text"},
@@ -688,6 +694,20 @@ def verify_https(file, config, env, article, by_name, stock_path):
             clarify(port, ENGLISH, "model_budget")
             verify_health(port, "configured", "timed_out", embedding_reason="adapter_unavailable")
         assert len(seen) == 12 and requests == ["/v1/chat/completions"] * 12
+        spent = json.loads(ledger.read_text())
+        assert 0 < spent["reserved_micro_eur"] <= 12 * 3, spent
+
+        # Without the cap, or with an unpriced profile, the upstream route is not enabled.
+        for change, error in ((lambda m: m.pop("budget"), "invalid_budget"),
+                              (lambda m: m["profiles"]["fixture"].pop("cost"), "unknown_cost")):
+            candidate = deepcopy(config)
+            change(candidate["model"])
+            file.write_text(json.dumps(candidate))
+            with registry(env, forbidden_log_text=redacted) as (port, _):
+                clarify(port, ENGLISH, "model_disabled")
+                verify_health(port, "misconfigured", None, error,
+                              embedding_reason="adapter_unavailable")
+        assert len(seen) == 12, "an unbudgeted route sent HTTP"
 
 
 def exercise(uris, mongo, internal, directory):

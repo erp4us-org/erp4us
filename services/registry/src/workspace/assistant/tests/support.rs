@@ -178,8 +178,22 @@ pub(super) async fn post(
     headers: &[(&str, &str)],
     body: &Value,
 ) -> (u16, Value) {
-    let payload = body.to_string();
-    let mut request = String::from("POST /v1/workspace/goals HTTP/1.1\r\nhost: gateway\r\n");
+    exchange(gateway, "POST", "/v1/workspace/goals", headers, Some(body)).await
+}
+
+pub(super) async fn get(gateway: SocketAddr, path: &str, headers: &[(&str, &str)]) -> (u16, Value) {
+    exchange(gateway, "GET", path, headers, None).await
+}
+
+async fn exchange(
+    gateway: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    let mut request = format!("{method} {path} HTTP/1.1\r\nhost: gateway\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
