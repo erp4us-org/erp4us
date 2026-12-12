@@ -26,9 +26,15 @@ pub(crate) fn scoped(scope: Scope) -> Document {
 }
 
 pub(crate) fn rfc3339(value: DateTime) -> String {
-    value
+    // Fixed millisecond precision keeps the strings sortable.
+    let text = value
         .try_to_rfc3339_string()
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+        .unwrap_or_else(|_| "1970-01-01T00:00:00.000Z".into());
+    let body = text.trim_end_matches('Z');
+    match body.split_once('.') {
+        Some((seconds, fraction)) => format!("{seconds}.{fraction:0<3}Z"),
+        None => format!("{body}.000Z"),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

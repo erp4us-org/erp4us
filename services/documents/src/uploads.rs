@@ -159,7 +159,10 @@ pub(crate) async fn stage(
     };
     let declaration = content::sha256_hex(
         serde_json::json!([
-            document_id.to_string(),
+            // A new document gets a fresh id per attempt; a replay must still match.
+            new_document
+                .as_ref()
+                .map_or(document_id.to_string(), |_| String::new()),
             expected_version,
             new_document,
             name,
