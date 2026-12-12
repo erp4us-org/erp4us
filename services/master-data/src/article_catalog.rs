@@ -7,6 +7,7 @@
 //! fuzzy ranking. Filters read the Article's own management facts: they are
 //! scoped to the caller's company and treat missing facts as the defaults.
 use crate::{
+    article_images::primary_images,
     article_management::{Lifecycle, StandardKind},
     article_search::page::{Hit, InvalidPage, Page, PageQuery, Position, Sort, read_page},
     classification::{ClassFilter, class_lookup},
@@ -48,6 +49,11 @@ pub(crate) async fn ensure_indexes(
         (
             "management.standard_references",
             "article_standard_reference_sku_v1",
+        ),
+        ("management.image_count", "article_image_count_sku_v1"),
+        (
+            "management.replacement_count",
+            "article_replacement_count_sku_v1",
         ),
     ] {
         articles
@@ -189,18 +195,7 @@ struct Item {
     name: String,
     revision: u32,
     management: crate::article_management::Summary,
-}
-
-impl From<Hit> for Item {
-    fn from(hit: Hit) -> Self {
-        Self {
-            id: hit.article.id,
-            sku: hit.article.sku,
-            name: hit.article.name,
-            revision: hit.article.revision,
-            management: hit.management.unwrap_or_default().summary(),
-        }
-    }
+    primary_image: Option<crate::article_images::PrimaryImage>,
 }
 
 fn invalid(detail: &'static str) -> Response {
@@ -263,7 +258,7 @@ async fn catalog(
         .map(str::trim)
         .filter(|text| !text.is_empty());
     let result = timeout(DEADLINE, async {
-        match text {
+        let page = match text {
             Some(text) => {
                 let query = PageQuery::new(text, sort, limit, after).map_err(|error| match error {
                     InvalidPage::Query => "Invalid Article search query",
@@ -277,20 +272,51 @@ async fn catalog(
                 }
             }
             None => browse(&store, scope, sort, limit, after.as_ref(), filter, lookup).await,
-        }
+        }?;
+        with_primary_images(&store, scope, page).await
     })
     .await
     .unwrap_or_else(|error| Err(mongodb::error::Error::custom(error)));
     match result {
-        Ok(Ok(page)) => Json(Page {
-            items: page.items.into_iter().map(Item::from).collect(),
-            next_after: page.next_after,
-            truncated: page.truncated,
-        })
-        .into_response(),
+        Ok(Ok(page)) => Json(page).into_response(),
         Ok(Err(detail)) => invalid(detail),
         Err(error) => unavailable("article_catalog", error),
     }
+}
+
+/// Adds each item's primary image with one extra query for the whole page.
+async fn with_primary_images(
+    store: &Store,
+    scope: Scope,
+    page: Result<Page<Hit>, &'static str>,
+) -> mongodb::error::Result<Result<Page<Item>, &'static str>> {
+    let page = match page {
+        Ok(page) => page,
+        Err(detail) => return Ok(Err(detail)),
+    };
+    let wanted: Vec<String> = page
+        .items
+        .iter()
+        .filter_map(|hit| hit.management.as_ref()?.primary_image_id.clone())
+        .collect();
+    let mut images = primary_images(store, scope, &wanted).await?;
+    let items = page
+        .items
+        .into_iter()
+        .map(|hit| Item {
+            primary_image: images.remove(&hit.article.id),
+            id: hit.article.id,
+            sku: hit.article.sku,
+            name: hit.article.name,
+            revision: hit.article.revision,
+            management: hit.management.unwrap_or_default().summary(),
+        })
+        .collect();
+    Ok(Ok(Page {
+        items,
+        next_after: page.next_after,
+        truncated: page.truncated,
+    }))
 }
 
 /// Lists filtered Articles by SKU or name without a text query.

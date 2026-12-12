@@ -66,9 +66,11 @@ async fn main() -> io::Result<()> {
     let listener = TcpListener::bind(address).await?;
     tracing::info!(address = %listener.local_addr()?, "Master Data listening");
     let client = store.database().client().clone();
+    let sweeper = tokio::spawn(article_images::sweep_forever(store.clone()));
     let result = axum::serve(listener, http::router(store, auth, session))
         .with_graceful_shutdown(shutdown())
         .await;
+    sweeper.abort();
     // A completed page may drop a live Mongo cursor after its lookahead.
     // Let the driver close cursors and sessions before Tokio stops its workers.
     let shutdown = timeout(Duration::from_secs(5), client.shutdown()).await;

@@ -128,10 +128,15 @@ pub(crate) struct Management {
 pub(crate) struct Summary {
     pub(crate) lifecycle: Lifecycle,
     pub(crate) new_document_use: NewDocumentUse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lifecycle_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lifecycle_changed_at: Option<String>,
     pub(crate) standard_kind: StandardKind,
     pub(crate) standard_references: Vec<String>,
     pub(crate) preferred: bool,
     pub(crate) has_image: bool,
+    pub(crate) image_count: u32,
     pub(crate) replacement_count: u32,
 }
 
@@ -140,10 +145,13 @@ impl Management {
         Summary {
             lifecycle: self.lifecycle,
             new_document_use: self.lifecycle.new_document_use(),
+            lifecycle_reason: self.lifecycle_reason.clone(),
+            lifecycle_changed_at: self.lifecycle_changed_at.clone(),
             standard_kind: self.standard_kind,
             standard_references: self.standard_references.clone(),
             preferred: self.preferred,
             has_image: self.image_count > 0,
+            image_count: self.image_count,
             replacement_count: self.replacement_count,
         }
     }

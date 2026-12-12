@@ -2,15 +2,20 @@
 //!
 //! Image bytes live only in the configured private S3-compatible bucket. The
 //! database holds metadata, ordering and the primary image. The first image is
-//! the primary image. Every change checks `expected_images_revision`, updates
+//! the primary image. Each image has a validated, decodable original and a
+//! small thumbnail, both stored as private objects. Every change checks `expected_images_revision`, updates
 //! the Article's image counters in one transaction and never changes the
 //! Article revision, so image work cannot invalidate a concurrent rename.
+mod cleanup;
+
+pub(crate) use cleanup::sweep_forever;
+
 use crate::{
     article_pack_rules::article_id,
     domain::Scope,
     http::{authorize, problem, unavailable},
     image_format::{self, Format, Invalid},
-    object_storage::{StorageError, sha256_hex},
+    object_storage::{ObjectStorage, StorageError, sha256_hex},
     store::Store,
 };
 use axum::{
@@ -32,7 +37,7 @@ use mongodb::{
     options::IndexOptions,
 };
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -65,9 +70,29 @@ struct ImageRecord {
     width: u32,
     height: u32,
     object_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thumbnail: Option<ThumbnailRecord>,
     #[serde(with = "uuid::serde::hyphenated")]
     uploaded_by: Uuid,
     uploaded_at: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ThumbnailRecord {
+    object_key: String,
+    content_type: String,
+    size_bytes: i64,
+    sha256: String,
+    width: u32,
+    height: u32,
+}
+
+impl ImageRecord {
+    fn object_keys(&self) -> Vec<String> {
+        let mut keys = vec![self.object_key.clone()];
+        keys.extend(self.thumbnail.iter().map(|thumb| thumb.object_key.clone()));
+        keys
+    }
 }
 
 fn collection(database: &Database) -> Collection<ImageRecord> {
@@ -89,7 +114,7 @@ pub(crate) async fn ensure_indexes(database: &Database) -> mongodb::error::Resul
                 .build(),
         )
         .await?;
-    Ok(())
+    cleanup::ensure_indexes(database).await
 }
 
 pub(crate) fn routes(auth: &Auth, max_image_bytes: usize) -> Router<Store> {
@@ -106,6 +131,10 @@ pub(crate) fn routes(auth: &Auth, max_image_bytes: usize) -> Router<Store> {
         .route(
             "/v1/articles/{id}/images/{image_id}/content",
             get(content).layer(permit(READ)),
+        )
+        .route(
+            "/v1/articles/{id}/images/{image_id}/thumbnail",
+            get(thumbnail).layer(permit(READ)),
         )
         .route(
             "/v1/articles/{id}/images/{image_id}",
@@ -144,6 +173,16 @@ struct ImageView {
     uploaded_by: Uuid,
     uploaded_at: String,
     content_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbnail: Option<ThumbnailView>,
+}
+
+#[derive(Serialize)]
+struct ThumbnailView {
+    url: String,
+    content_type: String,
+    width: u32,
+    height: u32,
 }
 
 #[derive(Serialize)]
@@ -166,7 +205,17 @@ struct ImageList {
 }
 
 fn view(record: ImageRecord) -> ImageView {
+    let thumbnail = record.thumbnail.as_ref().map(|thumb| ThumbnailView {
+        url: format!(
+            "/v1/articles/{}/images/{}/thumbnail",
+            record.article_id, record.id
+        ),
+        content_type: thumb.content_type.clone(),
+        width: thumb.width,
+        height: thumb.height,
+    });
     ImageView {
+        thumbnail,
         content_url: format!(
             "/v1/articles/{}/images/{}/content",
             record.article_id, record.id
@@ -232,8 +281,85 @@ fn description(value: Option<&str>) -> Result<Option<String>, &'static str> {
     }
 }
 
+/// What a list needs to show a picture without a request per Article.
+#[derive(Serialize)]
+pub(crate) struct PrimaryImage {
+    id: Uuid,
+    alt_text: String,
+    width: u32,
+    height: u32,
+    content_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbnail: Option<ThumbnailView>,
+}
+
+#[derive(Deserialize)]
+struct Preview {
+    #[serde(rename = "_id", with = "uuid::serde::hyphenated")]
+    id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    article_id: Uuid,
+    alt_text: String,
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    thumbnail: Option<PreviewThumbnail>,
+}
+
+#[derive(Deserialize)]
+struct PreviewThumbnail {
+    content_type: String,
+    width: u32,
+    height: u32,
+}
+
+/// Loads the primary images of several Articles of one company in one query,
+/// keyed by Article ID.
+pub(crate) async fn primary_images(
+    store: &Store,
+    scope: Scope,
+    image_ids: &[String],
+) -> mongodb::error::Result<HashMap<Uuid, PrimaryImage>> {
+    if image_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut selector = Store::scope_selector(scope);
+    selector.insert("_id", doc! { "$in": image_ids });
+    let mut cursor = collection(store.database())
+        .clone_with_type::<Preview>()
+        .find(selector)
+        .projection(doc! {
+            "alt_text": 1, "article_id": 1, "width": 1, "height": 1,
+            "thumbnail.content_type": 1, "thumbnail.width": 1, "thumbnail.height": 1,
+        })
+        .max_time(Duration::from_secs(2))
+        .await?;
+    let mut found = HashMap::new();
+    while cursor.advance().await? {
+        let preview = cursor.deserialize_current()?;
+        let url = format!("/v1/articles/{}/images/{}", preview.article_id, preview.id);
+        found.insert(
+            preview.article_id,
+            PrimaryImage {
+                id: preview.id,
+                alt_text: preview.alt_text,
+                width: preview.width,
+                height: preview.height,
+                content_url: format!("{url}/content"),
+                thumbnail: preview.thumbnail.map(|thumb| ThumbnailView {
+                    url: format!("{url}/thumbnail"),
+                    content_type: thumb.content_type,
+                    width: thumb.width,
+                    height: thumb.height,
+                }),
+            },
+        );
+    }
+    Ok(found)
+}
+
 enum Outcome {
-    Done(Vec<ImageRecord>, u32, Option<Uuid>),
+    Done(Vec<ImageRecord>, u32, Option<Uuid>, Vec<String>),
     MissingArticle,
     MissingImage,
     Stale,
@@ -242,7 +368,7 @@ enum Outcome {
 
 enum Operation {
     Add {
-        record: ImageRecord,
+        record: Box<ImageRecord>,
         primary: bool,
     },
     Describe {
@@ -287,7 +413,7 @@ fn plan(current: &[Uuid], operation: &Operation) -> Result<Plan, PlanError> {
             } else {
                 order.push(record.id);
             }
-            plan.insert = Some(record.clone());
+            plan.insert = Some((**record).clone());
         }
         Operation::Describe {
             image,
@@ -382,8 +508,10 @@ async fn attempt(
         Err(PlanError::Invalid(detail)) => return Ok(Outcome::Rejected(detail)),
     };
     let images = collection(store.database());
+    let mut released = Vec::new();
     if let Some(record) = &plan.insert {
         images.insert_one(record).session(&mut *session).await?;
+        cleanup::claim(store.database(), &record.object_keys(), session).await?;
         records.push(record.clone());
     }
     if let Some(removed) = plan.delete {
@@ -391,6 +519,10 @@ async fn attempt(
             .delete_one(doc! { "_id": removed.to_string() })
             .session(&mut *session)
             .await?;
+        if let Some(record) = records.iter().find(|record| record.id == removed) {
+            released = record.object_keys();
+            cleanup::schedule_now(store.database(), &released, session).await?;
+        }
         records.retain(|record| record.id != removed);
     }
     if let Some((image, alt, text)) = &plan.describe {
@@ -459,7 +591,7 @@ async fn attempt(
         Operation::Add { record, .. } => Some(record.id),
         _ => None,
     };
-    Ok(Outcome::Done(ordered, next, created))
+    Ok(Outcome::Done(ordered, next, created, released))
 }
 
 async fn apply(
@@ -490,7 +622,7 @@ fn respond(
     operation: &str,
 ) -> Response {
     match outcome {
-        Ok(Outcome::Done(records, revision, created)) => (
+        Ok(Outcome::Done(records, revision, created, _)) => (
             success,
             Json(list_view(store, article, revision, records, created)),
         )
@@ -616,7 +748,7 @@ async fn upload(
             "Image is empty or larger than the configured limit",
         );
     }
-    let image = match image_format::inspect(&body) {
+    let image = match image_format::process(body.to_vec()).await {
         Ok(image) if image.format == declared => image,
         Ok(_) | Err(Invalid::Unsupported) => {
             return problem(
@@ -625,12 +757,21 @@ async fn upload(
             );
         }
         Err(Invalid::Corrupt) => {
-            return problem(StatusCode::UNPROCESSABLE_ENTITY, "Image content is damaged");
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Image content is damaged or cannot be decoded",
+            );
         }
         Err(Invalid::Dimensions) => {
             return problem(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Image dimensions are outside the supported range",
+            );
+        }
+        Err(Invalid::Busy) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Image processing is busy; retry shortly",
             );
         }
     };
@@ -656,13 +797,33 @@ async fn upload(
         "articles/{}/{}/{}/{}",
         scope.tenant, scope.organization, article, image_id
     );
-    if let Err(error) = storage.put(&object_key, declared.media_type(), &body).await {
-        return match error {
-            StorageError::NotFound | StorageError::Unavailable => problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Image storage is temporarily unavailable",
-            ),
-        };
+    let thumbnail_key = format!("{object_key}.thumb");
+    let keys = [object_key.clone(), thumbnail_key.clone()];
+    // The keys are recorded first so that a crash after the upload still
+    // leads to deletion of the unreferenced objects.
+    if let Err(error) = cleanup::schedule(store.database(), &keys, cleanup::UPLOAD_GRACE).await {
+        return unavailable("schedule_article_image_cleanup", error);
+    }
+    let thumb = &image.thumbnail;
+    let stored = async {
+        storage
+            .put(&object_key, declared.media_type(), body.to_vec())
+            .await?;
+        storage
+            .put(
+                &thumbnail_key,
+                thumb.format.media_type(),
+                thumb.bytes.clone(),
+            )
+            .await
+    }
+    .await;
+    if stored.is_err() {
+        discard(storage, store.database(), &keys).await;
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Image storage is temporarily unavailable",
+        );
     }
     let record = ImageRecord {
         id: image_id,
@@ -678,6 +839,14 @@ async fn upload(
         width: image.width,
         height: image.height,
         object_key: object_key.clone(),
+        thumbnail: Some(ThumbnailRecord {
+            object_key: thumbnail_key,
+            content_type: thumb.format.media_type().to_owned(),
+            size_bytes: i64::try_from(thumb.bytes.len()).unwrap_or(i64::MAX),
+            sha256: sha256_hex(&thumb.bytes),
+            width: thumb.width,
+            height: thumb.height,
+        }),
         uploaded_by: scope.actor,
         uploaded_at: crate::article_management::now(),
     };
@@ -687,14 +856,15 @@ async fn upload(
         article,
         query.expected_images_revision,
         Operation::Add {
-            record,
+            record: Box::new(record),
             primary: query.primary,
         },
     )
     .await;
     if !matches!(outcome, Ok(Outcome::Done(..))) {
-        // The upload never became visible, so its object is unreferenced.
-        let _ = storage.delete(&object_key).await;
+        // The upload never became visible. If this cleanup fails, the
+        // scheduled entry lets the sweeper delete the objects later.
+        discard(storage, store.database(), &keys).await;
     }
     respond(
         &store,
@@ -703,6 +873,17 @@ async fn upload(
         StatusCode::CREATED,
         "upload_article_image",
     )
+}
+
+/// Deletes objects of a failed upload and clears their recovery entries only
+/// when every deletion succeeded.
+async fn discard(storage: &ObjectStorage, database: &Database, keys: &[String]) {
+    for key in keys {
+        if storage.delete(key).await.is_err() {
+            return;
+        }
+    }
+    cleanup::forget(database, keys).await;
 }
 
 enum Precheck {
@@ -894,18 +1075,6 @@ async fn remove(
     let Ok(Query(query)) = query else {
         return problem(StatusCode::BAD_REQUEST, "Invalid expected_images_revision");
     };
-    let key = {
-        let mut selector = Store::scope_selector(scope);
-        selector.insert("_id", image.to_string());
-        selector.insert("article_id", article.to_string());
-        collection(store.database())
-            .find_one(selector)
-            .max_time(Duration::from_secs(2))
-            .await
-            .ok()
-            .flatten()
-            .map(|record| record.object_key)
-    };
     let outcome = apply(
         &store,
         scope,
@@ -914,11 +1083,12 @@ async fn remove(
         Operation::Remove(image),
     )
     .await;
-    if matches!(outcome, Ok(Outcome::Done(..)))
-        && let (Some(storage), Some(key)) = (store.image_storage(), key)
-        && storage.delete(&key).await.is_err()
+    if let Ok(Outcome::Done(_, _, _, released)) = &outcome
+        && let Some(storage) = store.image_storage()
     {
-        tracing::warn!("An unreferenced article image object could not be deleted");
+        // The transaction already queued these keys; a failure here is
+        // retried by the sweeper.
+        discard(storage, store.database(), released).await;
     }
     respond(
         &store,
@@ -929,10 +1099,34 @@ async fn remove(
     )
 }
 
+struct Served {
+    object_key: String,
+    content_type: String,
+    size_bytes: i64,
+    sha256: String,
+}
+
 async fn content(
+    state: State<Store>,
+    scope: Extension<Scope>,
+    path: Path<(String, String)>,
+) -> Response {
+    serve(state, scope, path, false).await
+}
+
+async fn thumbnail(
+    state: State<Store>,
+    scope: Extension<Scope>,
+    path: Path<(String, String)>,
+) -> Response {
+    serve(state, scope, path, true).await
+}
+
+async fn serve(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
     Path((id, image)): Path<(String, String)>,
+    small: bool,
 ) -> Response {
     let (Some(article), Some(image)) = (article_id(&id), article_id(&image)) else {
         return problem(StatusCode::BAD_REQUEST, "Invalid ID");
@@ -949,10 +1143,28 @@ async fn content(
         Ok(None) => return problem(StatusCode::NOT_FOUND, "Article image not found"),
         Err(error) => return unavailable("read_article_image", error),
     };
+    let served = if small {
+        match record.thumbnail {
+            Some(thumb) => Served {
+                object_key: thumb.object_key,
+                content_type: thumb.content_type,
+                size_bytes: thumb.size_bytes,
+                sha256: thumb.sha256,
+            },
+            None => return problem(StatusCode::NOT_FOUND, "Article image has no thumbnail"),
+        }
+    } else {
+        Served {
+            object_key: record.object_key,
+            content_type: record.content_type,
+            size_bytes: record.size_bytes,
+            sha256: record.sha256,
+        }
+    };
     let Some(storage) = store.image_storage() else {
         return problem(StatusCode::SERVICE_UNAVAILABLE, STORAGE_DOWN);
     };
-    let bytes = match storage.get(&record.object_key).await {
+    let bytes = match storage.get(&served.object_key).await {
         Ok(bytes) => bytes,
         Err(StorageError::NotFound) => {
             return problem(StatusCode::NOT_FOUND, "Article image content not found");
@@ -964,8 +1176,8 @@ async fn content(
             );
         }
     };
-    if i64::try_from(bytes.len()).ok() != Some(record.size_bytes)
-        || sha256_hex(&bytes) != record.sha256
+    if i64::try_from(bytes.len()).ok() != Some(served.size_bytes)
+        || sha256_hex(&bytes) != served.sha256
     {
         tracing::error!("Stored article image does not match its recorded digest");
         return problem(
@@ -973,7 +1185,7 @@ async fn content(
             "Stored image content failed integrity verification",
         );
     }
-    let Ok(content_type) = HeaderValue::from_str(&record.content_type) else {
+    let Ok(content_type) = HeaderValue::from_str(&served.content_type) else {
         return problem(StatusCode::BAD_GATEWAY, "Stored image metadata is invalid");
     };
     let mut response = (StatusCode::OK, bytes).into_response();
@@ -987,7 +1199,7 @@ async fn content(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; sandbox"),
     );
-    if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", record.sha256)) {
+    if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", served.sha256)) {
         headers.insert(header::ETAG, etag);
     }
     response
@@ -1012,6 +1224,7 @@ mod tests {
             width: 1,
             height: 1,
             object_key: String::new(),
+            thumbnail: None,
             uploaded_by: Uuid::nil(),
             uploaded_at: String::new(),
         }
@@ -1032,7 +1245,7 @@ mod tests {
     fn first_image_is_primary_and_a_new_primary_moves_to_the_front() {
         let current = ids(2);
         let add = |primary| Operation::Add {
-            record: record(Uuid::from_u128(9)),
+            record: Box::new(record(Uuid::from_u128(9))),
             primary,
         };
         assert_eq!(order(plan(&[], &add(false))), [9]);
@@ -1081,7 +1294,7 @@ mod tests {
     fn an_article_holds_at_most_twelve_images() {
         let full = ids(12);
         let add = Operation::Add {
-            record: record(Uuid::from_u128(99)),
+            record: Box::new(record(Uuid::from_u128(99))),
             primary: false,
         };
         assert!(matches!(plan(&full, &add), Err(PlanError::Invalid(_))));

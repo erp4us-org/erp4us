@@ -7,10 +7,11 @@ publish = false
 license.workspace = true
 
 [dependencies]
+aws-sdk-s3 = { version = "=1.154.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
-hmac = "=0.13.0"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 mongodb = "=3.10.2"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
