@@ -104,6 +104,7 @@ def initialize():
                                 for action in ("read", "register")] + [
                     "master-data.article.rename", *CATALOG_PERMISSIONS,
                     "master-data.partner.addresses.write", "master-data.partner.roles.assign",
+                    "master-data.partner.details.write",
                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
                     "sales.order.confirm", "inventory.reservation.read",
                     "inventory.material-plan.read", "inventory.material-plan.create",
@@ -266,6 +267,7 @@ def initialize():
                 {"tenant_id": tenant, "organization_id": organization,
                  "permissions": ["master-data.partner.read", "master-data.partner.register",
                                  "master-data.partner.addresses.write", "master-data.partner.roles.assign",
+                                 "master-data.partner.details.write",
                                  "master-data.unit.read", "master-data.unit.register"]}
                 for tenant, organization in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION))
             ],

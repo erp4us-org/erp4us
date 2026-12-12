@@ -1547,13 +1547,25 @@ billing = {"street": "Market Street 1", "postal_code": "01067", "city": "Dresden
 addresses = {"billing": billing, "delivery": {**billing, "street": "Industrial Road 2"}}
 set_addresses = validator("set-partner-addresses-v1.json")
 assign_role = validator("assign-partner-role-v1.json")
+update_details = validator("update-partner-details-v1.json")
 set_addresses.validate({"expected_revision": 1, "addresses": addresses})
 assign_role.validate({"expected_revision": 1, "role": "supplier"})
+partner_edit = {"expected_revision": 1, "name": "Example Trading & Service"}
+profile_details = {"contact": "Dispatch", "payment_days": 30, "currency": "EUR", "language": "de"}
+update_details.validate(partner_edit)
+update_details.validate({**partner_edit, "profile_details": None})
+update_details.validate({**partner_edit, "profile_details": profile_details})
+for invalid in ({"code": "NEW"}, {"roles": ["supplier"]}, {"tenant_id": str(uuid4())}, {"name": "\u2000"},
+                {"profile_details": {**profile_details, "address": billing}},
+                {"profile_details": {**profile_details, "payment_days": 366}},
+                {"profile_details": {"contact": "Dispatch"}}):
+    assert not update_details.is_valid({**partner_edit, **invalid})
 assert not set_addresses.is_valid({"expected_revision": 1, "addresses": {"billing": billing}})
 assert not assign_role.is_valid({"expected_revision": 1, "role": "carrier"})
 for revision in (0, 4294967295, "1"):
     assert not set_addresses.is_valid({"expected_revision": revision, "addresses": addresses})
     assert not assign_role.is_valid({"expected_revision": revision, "role": "supplier"})
+    assert not update_details.is_valid({**partner_edit, "expected_revision": revision})
 assert not set_addresses.is_valid({"expected_revision": 1, "addresses": addresses, "tenant_id": str(uuid4())})
 partner_view = {key: str(uuid4()) for key in ("id", "tenant_id", "organization_id", "created_by")}
 partner_view.update(schema_version=1, revision=1, code="P-1", name="Example Trading", roles=["customer"])
