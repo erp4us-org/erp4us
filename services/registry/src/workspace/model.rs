@@ -113,7 +113,7 @@ struct BudgetConfig {
     monthly_limit_micro_eur: u64,
     /// Required for any metered profile so the cap survives restarts.
     ledger_file: Option<PathBuf>,
-    /// The public demonstration environment: at most EUR 20 per calendar month.
+    /// The public demonstration environment currently permits free loopback only.
     #[serde(default)]
     public_demo: bool,
 }
@@ -190,6 +190,10 @@ pub(super) enum ConfigError {
     MissingLedger,
     /// Another Registry process holds the ledger's writer lock.
     LedgerLocked,
+    /// A paid call was not safely accounted for.
+    LedgerUnsettled,
+    /// A local estimate does not enforce the public demo's billed ceiling.
+    PublicDemoPaidDisabled,
     UnknownCost,
     InvalidPrice,
 }
@@ -275,6 +279,7 @@ impl Config {
         .map_err(|denied| match denied {
             Denied::LedgerMissing => ConfigError::MissingLedger,
             Denied::LedgerLocked => ConfigError::LedgerLocked,
+            Denied::LedgerUnsettled => ConfigError::LedgerUnsettled,
             _ => ConfigError::InvalidBudget,
         })
     }
@@ -285,8 +290,7 @@ impl Config {
     }
 
     /// Admit a profile only through the shared ledger. A route that cannot be priced,
-    /// is paid without a durable cap, or leaves the host in the public demonstration
-    /// without a declared price is rejected instead of running unbudgeted.
+    /// or is paid without a durable cap is rejected instead of running unbudgeted.
     fn meter(
         &self,
         role: Role,
@@ -306,9 +310,11 @@ impl Config {
         }
         let ledger = ledger.clone()?;
         let budget = self.budget.as_ref();
-        if (upstream && budget.is_none())
+        if budget.is_some_and(|budget| budget.public_demo) && (upstream || cost.is_metered()) {
+            return Err(ConfigError::PublicDemoPaidDisabled);
+        }
+        if (upstream && !cost.is_metered())
             || (cost.is_metered() && budget.is_none_or(|budget| budget.ledger_file.is_none()))
-            || (budget.is_some_and(|budget| budget.public_demo) && upstream && !cost.is_metered())
         {
             return Err(ConfigError::InvalidBudget);
         }

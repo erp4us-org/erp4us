@@ -21,6 +21,11 @@ fn cleanup(path: &Path) {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+fn charge_worst_case(ledger: &Ledger, amount: u64) {
+    let reservation = ledger.reserve(amount).unwrap();
+    ledger.settle(reservation, Settlement::Unreported).unwrap();
+}
+
 #[test]
 fn calendar_months_follow_utc_including_leap_days_and_year_ends() {
     assert_eq!(month_label(0), "1970-01");
@@ -50,18 +55,20 @@ fn reservations_are_hard_limited_and_only_known_usage_refunds() {
     assert_eq!(ledger.reserve(1).err(), Some(Denied::Budget));
     // Unknown usage keeps the worst case charged; usage above the reservation is
     // charged in addition, so the cap closes instead of under-counting.
-    ledger.settle(first, None);
+    ledger.settle(first, Settlement::Unreported).unwrap();
     assert_eq!(ledger.reserved(), 100);
-    ledger.settle(second, Some(500));
+    ledger.settle(second, Settlement::Measured(500)).unwrap();
     assert_eq!(ledger.reserved(), 560);
-    assert_eq!(ledger.reserve(1).err(), Some(Denied::Budget));
+    assert_eq!(ledger.reserve(1).err(), Some(Denied::LedgerUnavailable));
 }
 
 #[test]
 fn refund_applies_only_the_unused_part() {
     let ledger = Ledger::open(100, None).unwrap();
     let reservation = ledger.reserve(70).unwrap();
-    ledger.settle(reservation, Some(20));
+    ledger
+        .settle(reservation, Settlement::Measured(20))
+        .unwrap();
     assert_eq!(ledger.reserved(), 20);
 }
 
@@ -77,8 +84,7 @@ fn concurrent_reservations_never_exceed_the_limit() {
                 for _ in 0..10 {
                     if let Ok(reservation) = ledger.reserve(7) {
                         granted.fetch_add(7, Ordering::SeqCst);
-                        // Dropped: the outstanding worst case stays charged.
-                        drop(reservation);
+                        ledger.settle(reservation, Settlement::Unreported).unwrap();
                     }
                 }
             })
@@ -100,13 +106,13 @@ fn spend_survives_restart_and_resets_in_a_new_month() {
     };
     let path = provisioned("restart", clock.clone());
     let ledger = Ledger::open_with_clock(100, Some(&path), clock.clone()).unwrap();
-    drop(ledger.reserve(90).unwrap()); // crash while in flight: never settled
+    charge_worst_case(&ledger, 90);
     drop(ledger);
     let restarted = Ledger::open_with_clock(100, Some(&path), clock.clone()).unwrap();
     assert_eq!(restarted.reserved(), 90);
     assert_eq!(restarted.reserve(11).err(), Some(Denied::Budget));
     now.store(1_767_225_600, Ordering::SeqCst); // 2026-01
-    assert!(restarted.reserve(100).is_ok());
+    charge_worst_case(&restarted, 100);
     drop(restarted);
     let january = Ledger::open_with_clock(100, Some(&path), clock).unwrap();
     assert_eq!(january.reserved(), 100);
@@ -138,7 +144,7 @@ fn unreadable_ledgers_fail_closed() {
 fn provisioning_is_explicit_and_never_overwrites_recorded_spend() {
     let path = provisioned("provision", unix_now);
     let ledger = Ledger::open(100, Some(&path)).unwrap();
-    drop(ledger.reserve(60).unwrap());
+    charge_worst_case(&ledger, 60);
     drop(ledger);
     let error = Ledger::provision(&path).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
@@ -187,8 +193,13 @@ fn a_reservation_is_durable_before_it_is_admitted() {
     let reservation = ledger.reserve(40).unwrap();
     let stored = read_ledger(&path).unwrap();
     assert_eq!(stored.reserved_micro_eur, 40);
-    ledger.settle(reservation, Some(10));
-    assert_eq!(read_ledger(&path).unwrap().reserved_micro_eur, 10);
+    assert_eq!(stored.pending, 1);
+    ledger
+        .settle(reservation, Settlement::Measured(10))
+        .unwrap();
+    let stored = read_ledger(&path).unwrap();
+    assert_eq!(stored.reserved_micro_eur, 10);
+    assert_eq!(stored.pending, 0);
     cleanup(&path);
 }
 
@@ -215,10 +226,13 @@ fn a_failed_directory_sync_denies_the_reservation_and_every_later_paid_call() {
     // Free routes reserve nothing and are unaffected.
     assert!(ledger.reserve(0).is_ok());
     drop(ledger);
-    // The renamed file may hold the denied amount; a restart never forgets it.
-    let restarted = Ledger::open(100, Some(&path)).unwrap();
-    assert_eq!(restarted.reserved(), 30);
-    assert!(restarted.reserve(70).is_ok());
+    // The rename was visible but not confirmed durable. If it survived, the
+    // pending marker conservatively denies on restart, even though no call ran.
+    assert_eq!(read_ledger(&path).unwrap().reserved_micro_eur, 30);
+    assert_eq!(
+        Ledger::open(100, Some(&path)).err(),
+        Some(Denied::LedgerUnsettled)
+    );
     cleanup(&path);
 }
 
@@ -226,7 +240,7 @@ fn a_failed_directory_sync_denies_the_reservation_and_every_later_paid_call() {
 fn a_write_failure_fails_closed_and_leaves_the_recorded_spend_intact() {
     let path = provisioned("write", unix_now);
     let ledger = Ledger::open(100, Some(&path)).unwrap();
-    drop(ledger.reserve(20).unwrap());
+    charge_worst_case(&ledger, 20);
     // A directory occupying the temporary name makes every write fail.
     let temporary = temporary_path(&path);
     std::fs::create_dir(&temporary).unwrap();
@@ -248,7 +262,7 @@ fn a_write_failure_fails_closed_and_leaves_the_recorded_spend_intact() {
 
 #[test]
 fn a_failed_settlement_write_keeps_the_higher_amount_and_stops_paid_calls() {
-    for (actual, expected) in [(Some(10), 40), (Some(90), 90)] {
+    for (actual, expected) in [(10, 40), (90, 90)] {
         let path = provisioned("settle", unix_now);
         let broken = Arc::new(AtomicBool::new(false));
         let ledger = Ledger::open(100, Some(&path))
@@ -265,7 +279,10 @@ fn a_failed_settlement_write_keeps_the_higher_amount_and_stops_paid_calls() {
             });
         let reservation = ledger.reserve(40).unwrap();
         broken.store(true, Ordering::SeqCst);
-        ledger.settle(reservation, actual);
+        assert_eq!(
+            ledger.settle(reservation, Settlement::Measured(actual)),
+            Err(Denied::LedgerUnavailable)
+        );
         // A refund that was not recorded and an overage that was not recorded both
         // leave the safer, higher amount; the accounting is no longer trusted.
         assert_eq!(ledger.reserved(), expected);
@@ -277,6 +294,64 @@ fn a_failed_settlement_write_keeps_the_higher_amount_and_stops_paid_calls() {
 }
 
 #[test]
+fn failed_overage_before_rename_stays_unsettled_after_restart_and_rollover() {
+    let december = 1_767_225_000;
+    let path = provisioned("failed-overage", || december);
+    let ledger = Ledger::open_with_clock(100, Some(&path), move || december).unwrap();
+    let overage = ledger.reserve(40).unwrap();
+    let concurrent = ledger.reserve(10).unwrap();
+    let temporary = temporary_path(&path);
+    std::fs::create_dir(&temporary).unwrap();
+    assert_eq!(
+        ledger.settle(overage, Settlement::Measured(110)),
+        Err(Denied::LedgerUnavailable)
+    );
+    std::fs::remove_dir(&temporary).unwrap();
+    assert_eq!(
+        ledger.settle(concurrent, Settlement::Measured(5)),
+        Err(Denied::LedgerUnavailable)
+    );
+    assert_eq!(ledger.reserved(), 120);
+    assert_eq!(ledger.reserve(1).err(), Some(Denied::LedgerUnavailable));
+    drop(ledger);
+    let stored = read_ledger(&path).unwrap();
+    assert_eq!(stored.reserved_micro_eur, 50); // the overage never reached disk
+    assert_eq!(stored.pending, 2);
+    for now in [december, 1_767_225_600] {
+        assert_eq!(
+            Ledger::open_with_clock(100, Some(&path), move || now).err(),
+            Some(Denied::LedgerUnsettled)
+        );
+    }
+    cleanup(&path);
+}
+
+#[test]
+fn restart_with_a_pending_call_refuses_to_guess_its_spend() {
+    let path = provisioned("pending", unix_now);
+    let ledger = Ledger::open(100, Some(&path)).unwrap();
+    let _unsettled = ledger.reserve(30).unwrap();
+    drop(ledger);
+    assert_eq!(
+        Ledger::open(100, Some(&path)).err(),
+        Some(Denied::LedgerUnsettled)
+    );
+    cleanup(&path);
+}
+
+#[test]
+fn legacy_ledger_without_pending_field_preserves_recorded_spend() {
+    let path = temp("legacy");
+    let january = 1_767_225_600;
+    std::fs::write(&path, r#"{"month":"2026-01","reserved_micro_eur":95}"#).unwrap();
+    let ledger = Ledger::open_with_clock(100, Some(&path), move || january).unwrap();
+    assert_eq!(ledger.reserve(10).err(), Some(Denied::Budget));
+    charge_worst_case(&ledger, 5);
+    assert_eq!(read_ledger(&path).unwrap().reserved_micro_eur, 100);
+    cleanup(&path);
+}
+
+#[test]
 fn a_failed_month_rollover_write_does_not_forget_the_old_month() {
     let now = Arc::new(AtomicU64::new(1_767_225_000)); // 2025-12
     let clock = {
@@ -285,8 +360,10 @@ fn a_failed_month_rollover_write_does_not_forget_the_old_month() {
     };
     let path = provisioned("rollover", clock.clone());
     let ledger = Ledger::open_with_clock(100, Some(&path), clock).unwrap();
-    drop(ledger.reserve(95).unwrap());
+    let pending = ledger.reserve(95).unwrap();
     now.store(1_767_225_600, Ordering::SeqCst); // 2026-01
+    assert_eq!(ledger.reserve(10).err(), Some(Denied::Budget));
+    ledger.settle(pending, Settlement::Unreported).unwrap();
     std::fs::create_dir(temporary_path(&path)).unwrap();
     assert_eq!(ledger.reserve(10).err(), Some(Denied::LedgerUnavailable));
     assert_eq!(ledger.reserved(), 95);
@@ -315,7 +392,7 @@ fn a_clock_that_steps_back_never_resets_the_months_spend() {
     };
     let path = provisioned("rollback", clock.clone());
     let ledger = Ledger::open_with_clock(100, Some(&path), clock.clone()).unwrap();
-    drop(ledger.reserve(95).unwrap());
+    charge_worst_case(&ledger, 95);
     now.store(1_767_225_000, Ordering::SeqCst); // back to 2025-12
     assert_eq!(ledger.reserve(10).err(), Some(Denied::Budget));
     assert_eq!(ledger.reserved(), 95);
@@ -325,6 +402,26 @@ fn a_clock_that_steps_back_never_resets_the_months_spend() {
     assert_eq!(restarted.reserved(), 95);
     assert_eq!(restarted.reserve(10).err(), Some(Denied::Budget));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_clock_that_rolls_back_after_open_keeps_spend_until_durable_rollover() {
+    let december = 1_767_225_000;
+    let now = Arc::new(AtomicU64::new(december));
+    let clock = {
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst)
+    };
+    let path = provisioned("open-before-rollback", clock.clone());
+    let ledger = Ledger::open_with_clock(100, Some(&path), clock.clone()).unwrap();
+    charge_worst_case(&ledger, 95);
+    drop(ledger);
+    now.store(1_767_225_600, Ordering::SeqCst);
+    let restarted = Ledger::open_with_clock(100, Some(&path), clock).unwrap();
+    now.store(december, Ordering::SeqCst);
+    assert_eq!(restarted.reserve(10).err(), Some(Denied::Budget));
+    assert_eq!(read_ledger(&path).unwrap().reserved_micro_eur, 95);
+    cleanup(&path);
 }
 
 #[test]
@@ -339,7 +436,7 @@ fn a_missing_ledger_is_never_recreated_by_a_normal_start() {
 
     Ledger::provision(&path).unwrap();
     let ledger = Ledger::open(100, Some(&path)).unwrap();
-    drop(ledger.reserve(90).unwrap());
+    charge_worst_case(&ledger, 90);
     drop(ledger);
 
     // Losing the file (or mounting an empty volume) must not reset the month's cap.
@@ -358,8 +455,10 @@ fn a_missing_ledger_is_never_recreated_by_a_normal_start() {
     for bad in [
         r#"{"month":"2026-1","reserved_micro_eur":1}"#,
         r#"{"month":"abcd-ef","reserved_micro_eur":1}"#,
+        r#"{"month":"2026-13","reserved_micro_eur":1}"#,
         r#"{"month":"2026-01","reserved_micro_eur":-1}"#,
         r#"{"month":"2026-01","reserved_micro_eur":1,"extra":true}"#,
+        r#"["2026-01",1,0]"#,
     ] {
         std::fs::write(&path, bad).unwrap();
         assert_eq!(
@@ -502,7 +601,7 @@ mod metered {
     #[tokio::test]
     async fn free_routes_cost_nothing_and_stay_available_when_the_ledger_is_full() {
         let ledger = Arc::new(Ledger::open(WORST, None).unwrap());
-        drop(ledger.reserve(WORST).unwrap());
+        charge_worst_case(&ledger, WORST);
         let free = Metered::new(provider(None, false), ledger.clone(), Cost::Free);
         chat(&free).await.unwrap();
         assert_eq!(ledger.reserved(), WORST);

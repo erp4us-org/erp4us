@@ -115,6 +115,9 @@ pub enum ProviderError {
     Unavailable,
     TimedOut,
     BudgetExceeded,
+    /// Reported counts exceeded the endpoint's declared bounds; metering still
+    /// needs the counts even though the generated output cannot be used.
+    UsageOutsideBounds(TokenUsage),
     MalformedResult,
     Refused,
 }
@@ -195,7 +198,9 @@ impl<P: ModelProvider> ModelAdapter<P> {
             Ok(Err(ProviderError::UnsupportedCapability)) => {
                 return Err(ModelError::UnsupportedCapability);
             }
-            Ok(Err(ProviderError::BudgetExceeded)) => return Err(ModelError::BudgetExceeded),
+            Ok(Err(ProviderError::BudgetExceeded | ProviderError::UsageOutsideBounds(_))) => {
+                return Err(ModelError::BudgetExceeded);
+            }
             Ok(Err(ProviderError::MalformedResult)) => return Err(ModelError::MalformedResult),
             Ok(Err(ProviderError::Refused)) => return Err(ModelError::Refused),
         };

@@ -70,8 +70,9 @@ stays unknown.
   cannot be verified or does not fit the call budget, do not use the profile.
   The operator must also verify that the endpoint actually honors
   `max_completion_tokens`, including hidden completion tokens. JSON compatibility
-  is insufficient. Reported usage above either bound is rejected, but
-  after-the-fact usage cannot enforce the upstream work limit.
+  is insufficient. Reported usage above either bound is rejected. The internal
+  `UsageOutsideBounds` error carries only token counts so the caller can account
+  for the overage; after-the-fact usage cannot enforce the upstream work limit.
 - The adapter enforces the v1 prompt and decoded text byte ceilings, separate
   HTTP body caps of 64 KiB for the encoded request and 256 KiB for the response,
   and a bounded HTTP header read buffer. The v1 absolute deadline and

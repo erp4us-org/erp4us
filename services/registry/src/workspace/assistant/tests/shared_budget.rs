@@ -160,10 +160,16 @@ fn every_route_is_rejected_unless_it_is_priced_and_capped() {
     no_budget.cost = metered_cost();
     assert_eq!(fast_build(&no_budget), Err(ConfigError::InvalidBudget));
 
-    // An invalid public-demo ceiling or an unusable ledger disables the fast route too.
+    // The local cap does not enforce billed cost, so public demo refuses even
+    // a metered loopback alias with a valid ledger and ceiling.
     let mut demo = setup(20_000_001);
     demo.public_demo = true;
     assert_eq!(fast_build(&demo), Err(ConfigError::InvalidBudget));
+    demo.monthly = 20_000_000;
+    assert_eq!(fast_build(&demo), Err(ConfigError::PublicDemoPaidDisabled));
+    let mut free_demo = Setup::new();
+    free_demo.public_demo = true;
+    assert_eq!(build(&free_demo), Some(Ok(())));
     let mut relative = setup(5_000_000);
     relative.ledger = Some("ledger.json".into());
     assert_eq!(fast_build(&relative), Err(ConfigError::InvalidBudget));
@@ -355,5 +361,45 @@ async fn a_storage_failure_stops_paid_calls_before_the_provider_is_reached() {
     fs::remove_dir(&ledger).unwrap();
     assert_eq!(reason(&gateway.ask(QUESTION).await.1), "model_budget");
     assert_eq!(model.count(), 1);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn an_unwritten_provider_overage_disables_both_routes_after_restart() {
+    let directory = temp();
+    let mut setup = Setup::new().metered(10 * (FAST_WORST + WORST), &directory);
+    setup.fast = true;
+    let owner = default_owner().await;
+    let temporary = directory.join("ledger.json.tmp");
+    let model = support::serve({
+        let temporary = temporary.clone();
+        move |_| {
+            // The reservation already reached disk before this request arrived.
+            // Fail the next write, after the provider reports an out-of-bound charge.
+            fs::create_dir(&temporary).unwrap();
+            unsupported(Some((100_000, 512)))
+        }
+    })
+    .await;
+    let gateway = Gateway::start(&setup, Some(&model), &owner).await;
+    assert_eq!(reason(&gateway.ask(QUESTION).await.1), "model_budget");
+    fs::remove_dir(&temporary).unwrap();
+    assert_eq!(reason(&legacy(&gateway).await.1), "model_budget");
+    gateway.stop().await;
+
+    let gateway = Gateway::start(&setup, Some(&model), &owner).await;
+    assert_eq!(
+        gateway.health().await.1["configuration_error"],
+        "ledger_unsettled"
+    );
+    assert_eq!(reason(&gateway.ask(QUESTION).await.1), "model_disabled");
+    assert_eq!(reason(&legacy(&gateway).await.1), "model_disabled");
+    assert_eq!(model.count(), 1);
+    let (status, body) = gateway.ask("Find article with SKU NM-1000").await;
+    assert_eq!(
+        (status, body["source"].as_str()),
+        (200, Some("deterministic"))
+    );
+    gateway.stop().await;
     fs::remove_dir_all(directory).unwrap();
 }

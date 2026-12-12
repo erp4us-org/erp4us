@@ -697,6 +697,24 @@ async fn an_answer_with_a_figure_absent_from_the_evidence_is_withheld() {
 }
 
 #[tokio::test]
+async fn figures_from_the_question_or_an_uncited_step_are_not_grounded() {
+    let owner = default_owner().await;
+    for answer in ["There are 250 motors.", "Motor 24V is at revision 3."] {
+        let model = scripted(vec![
+            tool("article_search", &json!({"query": "motor"})),
+            tool("article_get", &json!({"article_id": ARTICLE_ID})),
+            done(answer, &[1]),
+        ])
+        .await;
+        let gateway = Gateway::start(&Setup::new(), Some(&model), &owner).await;
+        let (_, body) = gateway.ask("Do we have 250 motors in this catalog?").await;
+        assert_eq!(body["steps"][1]["data"]["revision"], 3);
+        assert_eq!(body["grounding"], "withheld", "{answer}");
+        assert_eq!(body["answer"], Value::Null);
+    }
+}
+
+#[tokio::test]
 async fn tool_call_and_model_call_counts_are_bounded() {
     let search = || tool("article_search", &json!({"query": "motor"}));
     let ((_, body), model, owner) = run(
@@ -1115,7 +1133,10 @@ fn operator_budget_configuration_fails_closed() {
         setup.public_demo = true;
         build(&setup)
     };
-    assert_eq!(demo(20_000_000), Some(Ok(())));
+    assert_eq!(
+        demo(20_000_000),
+        Some(Err(ConfigError::PublicDemoPaidDisabled))
+    );
     assert_eq!(demo(20_000_001), Some(Err(ConfigError::InvalidBudget)));
     assert_eq!(demo(0), Some(Err(ConfigError::InvalidBudget)));
 

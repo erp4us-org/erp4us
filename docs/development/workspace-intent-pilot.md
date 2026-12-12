@@ -455,7 +455,7 @@ Workspace clients and AI-disabled deployments are unaffected. Only an operator
 who adds an `assistant` section opts in to the additional `assistant` object and
 `capabilities.assistant` entry. `configuration_error` may additionally be
 `invalid_limits`, `invalid_budget`, `missing_ledger`, `ledger_locked`,
-`unknown_cost` or `invalid_price` when the
+`ledger_unsettled`, `public_demo_paid_disabled`, `unknown_cost` or `invalid_price` when the
 shared budget rules reject a route; the fast route then reports `misconfigured`
 and sends no request.
 
@@ -541,9 +541,9 @@ working. Three outcomes are never conflated:
 reports `model_calls`, `tool_calls`, known `input_tokens`/`output_tokens`,
 `unreported_calls` and `charged_micro_eur`.
 
-`grounding` is `verified` when every number- or identifier-like token in the
-answer appears as a whole token in the question or the returned owner data
-(model-chosen tool arguments do not count). Otherwise it is
+`grounding` is `verified` when every digit-bearing token in the
+answer can be matched against the cited owner results. The question and
+model-chosen arguments do not count as evidence. Otherwise it is
 `withheld`, `answer` is `null` and only the owner evidence is returned. This is a
 heuristic guard against invented figures, not a proof of faithfulness; the
 evidence steps remain authoritative. Authoritative business calculations stay
@@ -588,7 +588,7 @@ identifier, endpoint, server-side secret file, input limit and price.
       "capability": "text",
       "openai": {"endpoint": "127.0.0.1:18889", "model": "reasoning-large", "max_input_tokens": 16384},
       "json_mode": true,
-      "cost": {"metered": {"input_micro_eur_per_million": 500000, "output_micro_eur_per_million": 1500000}}
+      "cost": "free"
     }
   },
   "assistant": {
@@ -601,7 +601,6 @@ identifier, endpoint, server-side secret file, input limit and price.
   },
   "budget": {
     "monthly_limit_micro_eur": 20000000,
-    "ledger_file": "/var/lib/erp4us/model-ledger.json",
     "public_demo": true
   }
 }
@@ -632,19 +631,19 @@ still reports `adapter_unavailable`.
 Every metered model profile (`fast` intent routing, `assistant`, `reasoning`
 and any future embedding call) is wrapped by one provider-level meter that uses
 the single shared ledger. The route is irrelevant: Generate, Chat, Propose and
-Embed requests, including retries issued by the gateway, are admitted by the
-same code. A `fast` route is therefore also stopped when the assistant exhausts
+Embed requests are admitted by the same code. The gateway does not retry
+provider calls. A `fast` route is therefore also stopped when the assistant exhausts
 the cap, and an invalid `assistant` section never opens an unbudgeted `fast`
 route. A route that cannot be metered (no provisioned ledger, unknown or zero price) is
 disabled at start and reports its configuration error in health.
 
-Before every model call the gateway atomically reserves the worst case (the
-route's maximum input and output tokens at its price) in the monthly ledger.
+Before every metered call the gateway atomically records a pending settlement
+and reserves the worst case (maximum input and output tokens at the route's
+price) in the monthly ledger.
 The ledger is a small file on persistent storage; every reservation is
 persisted (temporary file, `fsync`, atomic rename, `fsync` of the directory)
 before the provider is contacted. If any of those steps fails, the reservation
-is denied (`model_budget`) and no paid call is admitted again until the Registry
-restarts and re-reads the file.
+is denied (`model_budget`) and that process admits no further paid calls.
 
 The ledger is provisioned explicitly, once, never by a normal start:
 
@@ -662,22 +661,33 @@ Deterministic search and business functions keep working in every case.
 Exactly one Registry may own a ledger: it holds an exclusive lock on
 `<ledger_file>.lock` for its lifetime, and a second Registry on the same ledger
 gets `ledger_locked` (advisory file locking; network filesystems and
-multi-host sharing are unsupported). A failed write of a settlement keeps the
-higher of the reserved and settled amount and also stops paid calls until a
-restart, because the recorded spend is then uncertain. The calendar month is UTC and
-monotonic: a clock rollback or a stored future month never resets spend, only a
-later month does. A call that fails, times out, is cancelled or reports no usage
-stays charged at its worst case; usage the provider reports below the
-reservation is refunded, and usage above it is charged as overage (it may push
-the ledger past the limit, after which every admission fails closed).
-Concurrent requests share one ledger, so the sum of outstanding reservations
-and spend can never exceed `monthly_limit_micro_eur`. A metered profile needs
-an absolute `ledger_file`; a metered prompt is bounded by bytes
+multi-host sharing are unsupported). A completed call with known, in-bound
+usage refunds the unused reservation. A failed, cancelled, timed-out or
+unreported call keeps the full reservation. The settlement write records the
+charge and clears its pending entry together. If the provider reports usage
+beyond its declared bounds, Registry rejects the response, keeps the greater
+of the reservation and reported charge, and leaves the ledger unsettled.
+
+An unconfirmed write stops paid admission in the running process. If the
+previous file survives an interrupted settlement, its pending count stops paid
+routes on restart (`ledger_unsettled`), even in a later month. If the completed
+write survives, the recorded charge is already settled. To recover an unsettled
+ledger, keep metered routes disabled and preserve the file; have the operator
+reconcile against provider billing and confirm that the endpoint enforces the
+configured bounds before resuming. Never delete or reprovision the ledger to
+clear this state. Before bringing forward spend from the earlier pilot, verify
+its totals against provider records: ledgers from that pilot have no pending
+field. The UTC accounting month only advances after outstanding calls are
+settled; a clock rollback never resets spend. Admission serializes concurrent
+reservations against `monthly_limit_micro_eur`.
+
+A metered profile needs an absolute `ledger_file`; a metered prompt is bounded by bytes
 (`max_input_tokens` minus a template allowance) because input tokens cannot be
-verified before the call. `public_demo: true` caps the limit at EUR 20 per
-calendar month (`20000000`) and, for free profiles, requires
-`egress: loopback_no_upstream` so a "free" claim cannot hide an upstream
-charge. Per-request tokens (default 16384), per-session tokens (default 65536,
+verified before the call. Use `public_demo: true` for the public demo. The EUR 20
+calendar-month ceiling (`20000000`) is validated, but the local ledger cannot
+guarantee the provider's final bill. That mode therefore rejects every metered
+or upstream route (`public_demo_paid_disabled`) and permits only explicitly
+free, no-upstream loopback profiles. Per-request tokens (default 16384), per-session tokens (default 65536,
 keyed by actor and `session_id`; requests without one share a nil session; at
 most 4096 sessions, idle for one hour resets), model calls per minute (default
 30) and concurrent requests (default 2) apply in addition. There is no soft
@@ -687,9 +697,10 @@ belongs to one Registry replica on persistent storage.
 The cap is a hard local admission limit, not proof of the provider's bill. It
 relies on single-replica operation, the UTC calendar month and trusted provider
 cost and token bounds: the profile's prices and `max_input_tokens` must match
-what is billed. A LiteLLM or other proxy that retries or falls back to other
-models must be priced at the most expensive model it may use, and the proxy
-itself should carry its own key budget as a second guard. No live billed call
+what is billed. A metered proxy profile requires bounds for everything billed
+on the request, including hidden tokens. Disable upstream retries and model
+fallback for these profiles unless the declared bounds cover their aggregate
+cost. No live billed call
 is made or qualified here.
 Secrets are loaded from files, marked sensitive and never appear in logs,
 errors, health or responses. Provider error bodies are discarded.
@@ -702,15 +713,16 @@ cargo test -p erp4us-model-adapter --locked
 ```
 
 `tests/integration/workspace_intent.py` (CI) additionally runs the Registry
-against real owners and synthetic HTTP/TLS models, including the exact legacy
-AI-disabled health response and the refusal to enable an unbudgeted upstream
-route.
+against real owners and synthetic HTTP/TLS models. It exercises an assistant
+question through the scoped Master Data search, the legacy AI-off health
+response, and denied upstream admission (missing budget, public demo,
+unsettled ledger).
 
 For a manual run, start Registry with `ERP4US_WORKSPACE_INTENT_CONFIG` pointing
 at a file like the example above, with `master_data`/`inventory` pointing at the
 local Master Data and Inventory services and the profile endpoint pointing at a
-local OpenAI-compatible server (for example LiteLLM in front of a local or
-IONOS model, bound to loopback). No paid call is made by the tests.
+local OpenAI-compatible server (for example LiteLLM in front of a local model,
+bound to loopback with no upstream). No paid call is made by the tests.
 
 ### Contract needs (not implemented here)
 

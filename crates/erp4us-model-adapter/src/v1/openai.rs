@@ -409,6 +409,19 @@ fn decode(
 ) -> Result<ProviderResponse, ProviderError> {
     let response: Value =
         serde_json::from_slice(body).map_err(|_| ProviderError::MalformedResult)?;
+    let usage = match response.get("usage") {
+        None | Some(Value::Null) => None,
+        Some(usage) => Some(TokenUsage {
+            input_tokens: token_count(usage, "prompt_tokens")?,
+            output_tokens: token_count(usage, "completion_tokens")?,
+        }),
+    };
+    if let Some(usage) = usage
+        && (usage.input_tokens > endpoint_max_input_tokens
+            || usage.output_tokens > budget.max_output_tokens)
+    {
+        return Err(ProviderError::UsageOutsideBounds(usage));
+    }
     let Some([choice]) = response
         .get("choices")
         .and_then(Value::as_array)
@@ -441,19 +454,7 @@ fn decode(
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
         .ok_or(ProviderError::MalformedResult)?;
-    let usage = match response.get("usage") {
-        None | Some(Value::Null) => None,
-        Some(usage) => Some(TokenUsage {
-            input_tokens: token_count(usage, "prompt_tokens")?,
-            output_tokens: token_count(usage, "completion_tokens")?,
-        }),
-    };
-    if content.len() > budget.max_output_bytes
-        || usage.is_some_and(|usage| {
-            usage.input_tokens > endpoint_max_input_tokens
-                || usage.output_tokens > budget.max_output_tokens
-        })
-    {
+    if content.len() > budget.max_output_bytes {
         return Err(ProviderError::BudgetExceeded);
     }
     Ok(ProviderResponse {
@@ -469,6 +470,18 @@ fn decode_embedding(
 ) -> Result<ProviderResponse, ProviderError> {
     let response: Value =
         serde_json::from_slice(body).map_err(|_| ProviderError::MalformedResult)?;
+    let usage = match response.get("usage") {
+        None | Some(Value::Null) => None,
+        Some(usage) => Some(TokenUsage {
+            input_tokens: token_count(usage, "prompt_tokens")?,
+            output_tokens: 0,
+        }),
+    };
+    if let Some(usage) = usage
+        && usage.input_tokens > endpoint_max_input_tokens
+    {
+        return Err(ProviderError::UsageOutsideBounds(usage));
+    }
     let Some([item]) = response
         .get("data")
         .and_then(Value::as_array)
@@ -491,16 +504,6 @@ fn decode_embedding(
                 .ok_or(ProviderError::MalformedResult)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let usage = match response.get("usage") {
-        None | Some(Value::Null) => None,
-        Some(usage) => Some(TokenUsage {
-            input_tokens: token_count(usage, "prompt_tokens")?,
-            output_tokens: 0,
-        }),
-    };
-    if usage.is_some_and(|usage| usage.input_tokens > endpoint_max_input_tokens) {
-        return Err(ProviderError::BudgetExceeded);
-    }
     Ok(ProviderResponse {
         output: ProviderOutput::Embedding(embedding),
         usage,

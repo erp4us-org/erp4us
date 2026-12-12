@@ -324,15 +324,17 @@ fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
         .filter(|token| !token.is_empty())
 }
 
-/// Identifier- and number-like tokens in an answer must appear as whole tokens in the
-/// question or the owner data. Model-chosen tool arguments are not evidence.
-fn grounded(answer: &str, question: &str, steps: &[Step]) -> bool {
-    let mut known: std::collections::HashSet<String> = tokens(question).collect();
-    for step in steps {
+/// A question supplies criteria, not evidence for a factual claim. Only the
+/// cited owner results can support an identifier or figure in the answer.
+fn grounded(answer: &str, evidence: &[u8], steps: &[Step]) -> bool {
+    let mut known = std::collections::HashSet::new();
+    for step in steps.iter().filter(|step| evidence.contains(&step.step)) {
         known.extend(tokens(&step.data.to_string()));
-        for key in ["matches", "items"] {
-            if let Some(list) = step.data[key].as_array() {
-                known.insert(list.len().to_string());
+        if !step.data_truncated && step.data.get("truncated") != Some(&Value::Bool(true)) {
+            for key in ["matches", "items"] {
+                if let Some(list) = step.data[key].as_array() {
+                    known.insert(list.len().to_string());
+                }
             }
         }
     }
@@ -457,7 +459,7 @@ impl<P: ModelProvider> Assistant<P> {
                     {
                         return Err(Stop::Clarify(ModelInvalid));
                     }
-                    let verified = grounded(&answer, request.question, &steps);
+                    let verified = grounded(&answer, &evidence, &steps);
                     return Ok(Answer {
                         answer: verified.then_some(answer),
                         grounding: if verified {
