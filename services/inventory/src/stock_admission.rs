@@ -26,12 +26,13 @@ pub(crate) fn guards(db: &Database) -> Collection<Document> {
 }
 
 pub(crate) async fn legacy(
-    guards: &Collection<Document>,
+    db: &Database,
     balance_id: &Document,
     session: &mut ClientSession,
 ) -> Result<()> {
     let key = canonical_id(balance_id).ok_or_else(|| Error::custom(Denied::InvalidIdentity))?;
-    touch(guards, &key, LEGACY, session).await.map(|_| ())
+    crate::warehouse::lock_for_stock(db, &key, session).await?;
+    touch(&guards(db), &key, LEGACY, session).await.map(|_| ())
 }
 
 async fn touch(

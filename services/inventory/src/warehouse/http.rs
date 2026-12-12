@@ -1,0 +1,351 @@
+use super::{Layout, Location, MAX_PAGE, Reject, Warehouse, store, valid_code, valid_name};
+use crate::query::{Inventory, authorize};
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use mongodb::error::Result as MongoResult;
+use serde::{Deserialize, Serialize};
+use std::{future::Future, time::Duration};
+use uuid::Uuid;
+
+const READ: &str = "inventory.warehouse.read";
+const WRITE: &str = "inventory.warehouse.write";
+
+pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
+    router
+        .route("/v1/inventory/warehouses", get(warehouses).post(create))
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}",
+            get(warehouse).put(edit),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/locations",
+            get(locations).post(create_location),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/locations/{location_id}",
+            get(location).put(edit_location),
+        )
+}
+
+async fn bounded<T>(operation: impl Future<Output = MongoResult<T>>) -> Result<T, StatusCode> {
+    tokio::time::timeout(Duration::from_secs(8), operation)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|error| match error.get_custom::<Reject>() {
+            Some(Reject::Missing) => StatusCode::NOT_FOUND,
+            Some(Reject::Conflict) => StatusCode::CONFLICT,
+            Some(Reject::Invalid) => StatusCode::BAD_REQUEST,
+            None => StatusCode::SERVICE_UNAVAILABLE,
+        })
+}
+
+fn body<T>(value: Result<Json<T>, JsonRejection>) -> Result<T, StatusCode> {
+    value
+        .map(|Json(value)| value)
+        .map_err(|error| match error.status() {
+            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+            status => status,
+        })
+}
+
+fn id(id: Uuid) -> Result<Uuid, StatusCode> {
+    if id.is_nil() {
+        Err(StatusCode::BAD_REQUEST)
+    } else {
+        Ok(id)
+    }
+}
+
+fn name(name: &str) -> Result<(), StatusCode> {
+    valid_name(name)
+        .then_some(())
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+fn code(code: &str) -> Result<(), StatusCode> {
+    valid_code(code)
+        .then_some(())
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+fn revision(revision: i32) -> Result<i32, StatusCode> {
+    (revision > 0)
+        .then_some(revision)
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Browse {
+    prefix: String,
+    after: String,
+    limit: Option<usize>,
+}
+
+impl Browse {
+    fn limit(&self) -> Result<usize, StatusCode> {
+        for value in [&self.prefix, &self.after] {
+            if !value.is_empty() {
+                code(value)?;
+            }
+        }
+        let limit = self.limit.unwrap_or(MAX_PAGE);
+        (1..=MAX_PAGE)
+            .contains(&limit)
+            .then_some(limit)
+            .ok_or(StatusCode::BAD_REQUEST)
+    }
+}
+
+#[derive(Serialize)]
+struct Page<T> {
+    rows: Vec<T>,
+    next_after: Option<String>,
+}
+
+impl<T> Page<T> {
+    fn new(mut rows: Vec<T>, limit: usize, code: impl Fn(&T) -> &str) -> Self {
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        Self {
+            next_after: rows.last().filter(|_| has_more).map(|row| code(row).into()),
+            rows,
+        }
+    }
+}
+
+async fn warehouses(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Query(browse): Query<Browse>,
+) -> Result<Json<Page<Warehouse>>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ)?;
+    let limit = browse.limit()?;
+    let rows = bounded(store::list(
+        &state.db,
+        scope,
+        &browse.prefix,
+        &browse.after,
+        (limit + 1) as i64,
+    ))
+    .await?;
+    Ok(Json(Page::new(rows, limit, |row| &row.code)))
+}
+
+async fn warehouse(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+) -> Result<Json<Warehouse>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ)?;
+    let layout = bounded(store::load(&state.db, &store::key(scope, id(warehouse)?))).await?;
+    Ok(Json(layout.warehouse))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateWarehouse {
+    code: String,
+    name: String,
+    adopt_warehouse_id: Option<Uuid>,
+}
+
+async fn create(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    payload: Result<Json<CreateWarehouse>, JsonRejection>,
+) -> Result<(StatusCode, Json<Warehouse>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, WRITE)?;
+    let request = body(payload)?;
+    code(&request.code)?;
+    name(&request.name)?;
+    let warehouse = request
+        .adopt_warehouse_id
+        .map(id)
+        .transpose()?
+        .unwrap_or_else(Uuid::new_v4);
+    let known = state.stock_warehouse.is_some_and(|known| {
+        (known.tenant, known.organization, known.id)
+            == (scope.tenant, scope.organization, warehouse)
+    });
+    let layout = Layout::new(
+        warehouse,
+        request.code,
+        request.name,
+        request.adopt_warehouse_id.is_some(),
+    );
+    bounded(store::create(
+        &state.db,
+        store::key(scope, warehouse),
+        layout,
+        known,
+    ))
+    .await
+    .map(|warehouse| (StatusCode::CREATED, Json(warehouse)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditWarehouse {
+    expected_revision: i32,
+    name: String,
+    active: bool,
+}
+
+async fn edit(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+    payload: Result<Json<EditWarehouse>, JsonRejection>,
+) -> Result<Json<Warehouse>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, WRITE)?;
+    let request = body(payload)?;
+    name(&request.name)?;
+    let command = store::Edit::Warehouse {
+        name: request.name,
+        active: request.active,
+    };
+    let layout = bounded(store::edit(
+        &state.db,
+        store::key(scope, id(warehouse)?),
+        revision(request.expected_revision)?,
+        command,
+    ))
+    .await?;
+    Ok(Json(layout.warehouse))
+}
+
+#[derive(Serialize)]
+struct Locations {
+    warehouse_revision: i32,
+    #[serde(flatten)]
+    page: Page<Location>,
+}
+
+#[derive(Serialize)]
+struct LocationView {
+    warehouse_revision: i32,
+    #[serde(flatten)]
+    location: Location,
+}
+
+impl LocationView {
+    fn from_layout(layout: &Layout, location: Uuid) -> Result<Self, StatusCode> {
+        Ok(Self {
+            warehouse_revision: layout.warehouse.revision,
+            location: layout
+                .location(location)
+                .map_err(|_| StatusCode::NOT_FOUND)?
+                .clone(),
+        })
+    }
+}
+
+async fn locations(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+    Query(browse): Query<Browse>,
+) -> Result<Json<Locations>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ)?;
+    let limit = browse.limit()?;
+    let layout = bounded(store::load(&state.db, &store::key(scope, id(warehouse)?))).await?;
+    let mut rows: Vec<_> = layout
+        .locations
+        .into_iter()
+        .filter(|row| row.code.starts_with(&browse.prefix) && row.code > browse.after)
+        .collect();
+    rows.sort_unstable_by(|a, b| a.code.cmp(&b.code));
+    Ok(Json(Locations {
+        warehouse_revision: layout.warehouse.revision,
+        page: Page::new(rows, limit, |row| &row.code),
+    }))
+}
+
+async fn location(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path((warehouse, location)): Path<(Uuid, Uuid)>,
+) -> Result<Json<LocationView>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ)?;
+    let layout = bounded(store::load(&state.db, &store::key(scope, id(warehouse)?))).await?;
+    LocationView::from_layout(&layout, id(location)?).map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateLocation {
+    expected_revision: i32,
+    code: String,
+    name: String,
+    parent_id: Option<Uuid>,
+}
+
+async fn create_location(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+    payload: Result<Json<CreateLocation>, JsonRejection>,
+) -> Result<(StatusCode, Json<LocationView>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, WRITE)?;
+    let request = body(payload)?;
+    code(&request.code)?;
+    name(&request.name)?;
+    let location = Uuid::new_v4();
+    let command = store::Edit::CreateLocation {
+        id: location,
+        code: request.code,
+        name: request.name,
+        parent_id: request.parent_id.map(id).transpose()?,
+    };
+    let layout = bounded(store::edit(
+        &state.db,
+        store::key(scope, id(warehouse)?),
+        revision(request.expected_revision)?,
+        command,
+    ))
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(LocationView::from_layout(&layout, location)?),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditLocation {
+    expected_revision: i32,
+    name: String,
+    parent_id: Option<Uuid>,
+    active: bool,
+}
+
+async fn edit_location(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path((warehouse, location)): Path<(Uuid, Uuid)>,
+    payload: Result<Json<EditLocation>, JsonRejection>,
+) -> Result<Json<LocationView>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, WRITE)?;
+    let request = body(payload)?;
+    name(&request.name)?;
+    let location = id(location)?;
+    let command = store::Edit::EditLocation {
+        id: location,
+        name: request.name,
+        parent_id: request.parent_id.map(id).transpose()?,
+        active: request.active,
+    };
+    let layout = bounded(store::edit(
+        &state.db,
+        store::key(scope, id(warehouse)?),
+        revision(request.expected_revision)?,
+        command,
+    ))
+    .await?;
+    LocationView::from_layout(&layout, location).map(Json)
+}

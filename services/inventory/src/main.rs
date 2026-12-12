@@ -36,6 +36,7 @@ mod receipt;
 mod stock_admission;
 mod stock_identity;
 mod stock_threshold;
+mod warehouse;
 
 #[derive(Deserialize)]
 #[serde(tag = "contract", deny_unknown_fields, rename_all_fields = "camelCase")]
@@ -105,7 +106,7 @@ async fn allocate(
             outstanding: old.get_i32("outstanding").map_err(Error::custom)?,
         });
     }
-    stock_admission::legacy(&stock_admission::guards(db), stock_key, session).await?;
+    stock_admission::legacy(db, stock_key, session).await?;
     let stock = db.collection::<Document>("balances");
     let stock_filter = doc! { "_id": stock_key };
     let balance = stock
@@ -256,6 +257,7 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
         None => run().await.map_err(io::Error::other),
         Some("serve") => query::serve(execution, None, false).await,
         Some("provision-stock-threshold") => stock_threshold::provision().await,
+        Some("provision-warehouse") => warehouse::provision().await,
         Some("seed-preview") => preview::seed(execution).await,
         Some("provision-consumer") => consumer::provision(preview::Warehouse::load_legacy()?).await,
         Some("consume") => consumer::consume(preview::Warehouse::load_legacy()?).await,

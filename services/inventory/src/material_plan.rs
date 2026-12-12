@@ -432,7 +432,7 @@ async fn persist(
         plans: plans(db),
         reservations: preview::reservations(db),
         balances: db.collection("balances"),
-        stock_admissions: stock_admission::guards(db),
+        db,
         id,
         demand,
         tree,
@@ -449,7 +449,7 @@ struct PlanTransaction<'a> {
     plans: Collection<Document>,
     reservations: Collection<Document>,
     balances: Collection<Document>,
-    stock_admissions: Collection<Document>,
+    db: &'a Database,
     id: Document,
     demand: &'a Demand,
     tree: &'a [Node],
@@ -515,7 +515,7 @@ async fn commit_plan(
         plans,
         reservations,
         balances,
-        stock_admissions,
+        db,
         id,
         demand,
         tree,
@@ -540,9 +540,9 @@ async fn commit_plan(
         return Ok((record.plan, false));
     }
     claim_reservation(session, reservations, id, demand, *plan_id).await?;
-    stock_admission::legacy(stock_admissions, &demand.source_stock, session).await?;
+    stock_admission::legacy(db, &demand.source_stock, session).await?;
     for stock in selectors {
-        stock_admission::legacy(stock_admissions, stock, session).await?;
+        stock_admission::legacy(db, stock, session).await?;
     }
     let mut available = BTreeMap::new();
     let mut cursor = balances
