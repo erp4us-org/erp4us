@@ -390,8 +390,25 @@ def check_warehouse_stock_api(inventory):
                 business_reference="MOVE-14")
     transfer.validate(move)
     for invalid in ({"quantity": "-1"}, {"business_reference": " MOVE-14"},
-                    {"business_reference": "MOVE-14\n"}, {"destination_warehouse_id": str(uuid4())}):
+                    {"business_reference": "MOVE-14\n"}, {"destination_warehouse_id": str(uuid4())},
+                    {"destination_expected_revision": 1}, {"destination_warehouse_id": "not-a-uuid",
+                                                           "destination_expected_revision": 1}):
         assert not transfer.is_valid({**move, **invalid})
+    crossing = {**move, "destination_warehouse_id": str(uuid4()), "destination_expected_revision": 3}
+    transfer.validate(crossing)
+    assert not transfer.is_valid({**crossing, "destination_expected_revision": 0})
+
+    directory = api_validator(inventory, "StockDirectoryPage")
+    page = load(ROOT / "examples/inventory/stock-directory-v1.json")
+    directory.validate(page)
+    directory.validate({"rows": [], "next_after": None})
+    directory.validate({**page, "next_after": "a1" * 8})
+    for invalid in ({"next_after": "not-an-owner-cursor"}, {"rows": [{**page["rows"][0], "available": "-1"}]},
+                    {"rows": [{**page["rows"][0], "physical": 70}]},
+                    {"rows": [{key: value for key, value in page["rows"][0].items() if key != "sku"}]}):
+        assert not directory.is_valid({**page, **invalid})
+    assert "/v1/inventory/stock" in inventory["paths"]
+    assert set(inventory["paths"]["/v1/inventory/stock"]["get"]["responses"]) == {"200", "400", "401", "403", "503"}
     reversal = api_validator(inventory, "ReverseWarehouseStockTransfer")
     correction = {"movement_id": str(uuid4()), "expected_revision": 2, "reason": "Wrong bin"}
     reversal.validate(correction)
@@ -407,6 +424,14 @@ def check_warehouse_stock_api(inventory):
                        "business_reference": move["business_reference"], "reason": correction["reason"]},
     }
     journal.validate({"rows": [row], "next_after": None})
+    crossing_row = {**row, "kind": "location-transfer", "warehouse_delta": "-6",
+                    "source": {"location_id": move["source_location_id"], "warehouse_id": answer["warehouse_id"]},
+                    "destination": {"location_id": destination, "warehouse_id": crossing["destination_warehouse_id"]},
+                    "references": {"movement_id": move["movement_id"], "business_reference": "MOVE-14"}}
+    journal.validate({"rows": [crossing_row, {**crossing_row, "kind": "location-transfer-receipt",
+                                              "warehouse_delta": "6"}], "next_after": None})
+    assert not journal.is_valid({"rows": [{**crossing_row, "source": {"location_id": destination, "x": 1}}],
+                                 "next_after": None})
     journal.validate({"rows": [], "next_after": None})
     for invalid in ({"quantity": -6}, {"warehouse_delta": "6"}, {"source": None},
                     {"references": {"movement_id": correction["movement_id"]}}):

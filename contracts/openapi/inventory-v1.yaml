@@ -304,6 +304,64 @@ paths:
         '403': { description: Missing scoped grant }
         '404': { description: 'No scoped location, layout or matching unmanaged stock identity' }
         '503': { description: Storage unavailable or the selected balance is unsupported or inconsistent }
+  /v1/inventory/stock:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+    get:
+      operationId: listStockDirectory
+      description: >
+        Requires inventory.warehouse-stock.directory.read. Lists whole-EA stock buckets across all
+        warehouses of the verified scope in one committed snapshot, one row per warehouse, location
+        and catalog identity (SKU and revision). Rows carry the warehouse and location codes, names
+        and the root-to-leaf location path, so a page needs no further requests. Unlocated legacy
+        pool stock has a null location_id; its physical and reserved counts are null when no physical
+        count was ever recorded. Buckets with no physical and no available stock are hidden unless
+        include_empty is true. The default order is article (SKU, revision, warehouse, location).
+        Pages are keyset based: next_after is bound to the same sort and order, so concurrent
+        movements neither duplicate nor skip a row that was already stable.
+      parameters:
+        - in: query
+          name: sku
+          description: Exact SKU. Excludes sku_prefix.
+          schema: { $ref: '#/components/schemas/ExecutionSku' }
+        - in: query
+          name: sku_prefix
+          description: SKU prefix. Excludes sku.
+          schema: { $ref: '#/components/schemas/ExecutionSku' }
+        - in: query
+          name: revision
+          description: Exact revision. Requires sku.
+          schema: { $ref: '#/components/schemas/ExecutionRevision' }
+        - { in: query, name: warehouse_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - in: query
+          name: location_id
+          description: Direct location only, without descendants. Excludes placement=pool.
+          schema: { $ref: '#/components/schemas/CanonicalId' }
+        - { in: query, name: placement, schema: { type: string, enum: [located, pool] } }
+        - { in: query, name: include_empty, schema: { type: boolean, default: false } }
+        - { in: query, name: sort, schema: { type: string, enum: [article, physical, available], default: article } }
+        - { in: query, name: order, schema: { type: string, enum: [asc, desc], default: asc } }
+        - in: query
+          name: after
+          description: Opaque next_after from a previous page with the same sort and order.
+          schema: { $ref: '#/components/schemas/StockMovementCursor' }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 50, default: 50 } }
+      responses:
+        '200':
+          description: Stock page, with null next_after at the end.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StockDirectoryPage' }
+              examples:
+                twoWarehouses:
+                  externalValue: ../examples/inventory/stock-directory-v1.json
+        '400': { description: 'Invalid scope or filter combination or limit or a cursor for another sort or order' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '503': { description: Storage or indexes unavailable or a balance is unsupported or inconsistent }
   /v1/inventory/warehouses/{warehouse_id}/stock-placements:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -375,9 +433,15 @@ paths:
       operationId: transferWarehouseStock
       description: >
         Requires inventory.warehouse-stock.transfer. Moves free physical whole-EA catalog stock
-        directly between two distinct active locations in this warehouse. Does not change the
-        legacy pool, holds, expected receipts, ownership or valuation. Use the reviewed layout
-        revision and retry an uncertain outcome with the same UUID, payload, actor and scope.
+        directly between two distinct active locations. Without destination_warehouse_id both
+        locations belong to the path warehouse. With destination_warehouse_id and
+        destination_expected_revision the destination location belongs to that other warehouse of
+        the same scope, and both warehouses are written in one atomic transaction: the source
+        warehouse records an issue and the destination warehouse a receipt. Does not change the
+        legacy pool, holds, expected receipts, ownership or valuation, and never moves reserved
+        stock. Use the reviewed layout revisions and retry an uncertain outcome with the same
+        UUID, payload, actor and scope. A transfer between warehouses cannot be reversed; correct
+        it with a new transfer back.
       requestBody:
         required: true
         content:
@@ -386,10 +450,10 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/StockMovementAcknowledgment' }
         '201': { $ref: '#/components/responses/StockMovementAcknowledgment' }
-        '400': { description: 'Invalid scope or command, including identical source and destination' }
+        '400': { description: 'Invalid scope or command, including identical source and destination or only one destination warehouse field' }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped grant }
-        '404': { description: No such layout or location in this scope and warehouse }
+        '404': { description: No such layout or location in this scope and warehouse or a destination warehouse outside the scope }
         '409': { description: 'Changed replay, stale revision, inactive layout or location, or insufficient free stock' }
         '413': { description: Body exceeds 1024 bytes }
         '415': { description: JSON content type required }
@@ -407,6 +471,7 @@ paths:
         an original transfer in this warehouse. The owner derives the stock, quantity and
         swapped locations from the original; no historical row is changed. The new source must
         still have enough free stock and both locations must be active. Reversals cannot be reversed.
+        A transfer between warehouses is not reversible and returns 409; post a new transfer back.
       requestBody:
         required: true
         content:
@@ -1399,7 +1464,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [preview-opening, purchase-receipt, production-posting, dispatch-posting, location-placement, location-transfer, location-transfer-reversal]
+          enum: [preview-opening, purchase-receipt, production-posting, dispatch-posting, location-placement, location-transfer, location-transfer-receipt, location-transfer-reversal]
         recorded_at: { type: string, format: date-time }
         actor: { type: string, description: Recorded verified actor ID or the opening fixture's seed actor. }
         item:
@@ -1423,7 +1488,7 @@ components:
         warehouse_delta:
           type: string
           pattern: '^(?:0|-?[1-9][0-9]{0,9})(?![\s\S])'
-          description: Zero for internal moves; otherwise the signed quantity recorded in the ledger.
+          description: Zero for moves inside the warehouse. A transfer between warehouses records the negative quantity on the issuing warehouse and the positive quantity on the receiving warehouse; other movements record the signed ledger quantity.
         source: { $ref: '#/components/schemas/StockMovementEndpoint' }
         destination: { $ref: '#/components/schemas/StockMovementEndpoint' }
         references:
@@ -1442,17 +1507,22 @@ components:
       allOf:
         - if:
             properties:
-              kind: { enum: [location-placement, location-transfer, location-transfer-reversal] }
+              kind: { enum: [location-placement, location-transfer, location-transfer-receipt, location-transfer-reversal] }
           then:
             properties:
               quantity: { $ref: '#/components/schemas/ExecutionPieces' }
-              warehouse_delta: { const: '0' }
               source: { type: object }
               destination: { type: object }
               references: { required: [movement_id] }
         - if:
             properties:
-              kind: { enum: [location-transfer, location-transfer-reversal] }
+              kind: { enum: [location-placement, location-transfer-reversal] }
+          then:
+            properties:
+              warehouse_delta: { const: '0' }
+        - if:
+            properties:
+              kind: { enum: [location-transfer, location-transfer-receipt, location-transfer-reversal] }
           then:
             properties:
               source:
@@ -1469,19 +1539,61 @@ components:
             properties:
               references: { required: [reverses, reason] }
     StockMovementEndpoint:
-      description: Null means no warehouse endpoint is recorded on this side; a null location_id denotes the unlocated pool.
+      description: >
+        Null means no warehouse endpoint is recorded on this side; a null location_id denotes the
+        unlocated pool. warehouse_id is present only when stock crossed between warehouses.
       oneOf:
         - { type: 'null' }
         - type: object
           required: [location_id]
+          additionalProperties: false
           properties:
             location_id: { $ref: '#/components/schemas/NullableLocationId' }
+            warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
     StockMovementText:
       type: string
       minLength: 1
       maxLength: 120
       pattern: '^(?![ \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000])(?![\s\S]*[ \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000](?![\s\S]))[^\x00-\x1f\x7f-\x9f]+(?![\s\S])'
       description: No control characters or leading or trailing whitespace.
+    StockDirectoryPage:
+      type: object
+      required: [rows, next_after]
+      properties:
+        rows:
+          type: array
+          maxItems: 50
+          items: { $ref: '#/components/schemas/StockDirectoryRow' }
+        next_after:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/StockMovementCursor' }
+    StockDirectoryRow:
+      type: object
+      required: [warehouse_id, warehouse_code, warehouse_name, location_id, location_code, location_name, location_path, sku, revision, unit, physical, reserved, available]
+      properties:
+        warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+        warehouse_code: { oneOf: [{ type: 'null' }, { $ref: '#/components/schemas/WarehouseCode' }], description: Null when the warehouse has no layout. }
+        warehouse_name: { oneOf: [{ type: 'null' }, { $ref: '#/components/schemas/WarehouseName' }] }
+        location_id: { $ref: '#/components/schemas/NullableLocationId' }
+        location_code: { type: [string, 'null'] }
+        location_name: { type: [string, 'null'] }
+        location_path:
+          oneOf:
+            - { type: 'null' }
+            - { type: array, minItems: 1, items: { type: string }, description: Location codes from the root to this location. }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/NullableStockRevision' }
+        unit: { const: EA }
+        physical:
+          oneOf: [{ type: 'null' }, { $ref: '#/components/schemas/StockCount' }]
+          description: Null for legacy pool stock without a recorded physical count.
+        reserved:
+          oneOf: [{ type: 'null' }, { $ref: '#/components/schemas/StockCount' }]
+        available: { $ref: '#/components/schemas/StockCount' }
+    StockCount:
+      type: string
+      pattern: '^(?:0|[1-9][0-9]{0,9})(?![\s\S])'
     TransferWarehouseStock:
       type: object
       additionalProperties: false
@@ -1495,6 +1607,15 @@ components:
         revision: { $ref: '#/components/schemas/NullableStockRevision' }
         quantity: { $ref: '#/components/schemas/ExecutionPieces' }
         business_reference: { $ref: '#/components/schemas/StockMovementText' }
+        destination_warehouse_id:
+          $ref: '#/components/schemas/CanonicalId'
+          description: Other warehouse of the same scope that receives the stock. Requires destination_expected_revision.
+        destination_expected_revision:
+          $ref: '#/components/schemas/LayoutRevision'
+          description: Reviewed layout revision of the destination warehouse. Requires destination_warehouse_id.
+      dependentRequired:
+        destination_warehouse_id: [destination_expected_revision]
+        destination_expected_revision: [destination_warehouse_id]
     ReverseWarehouseStockTransfer:
       type: object
       additionalProperties: false
