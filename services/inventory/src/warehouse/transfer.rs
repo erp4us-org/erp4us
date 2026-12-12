@@ -147,6 +147,16 @@ async fn post_once(
             return Err(Error::custom(Reject::Conflict));
         }
         let original = original_intent(&ledger, session, &key, original).await?;
+        // A transfer between warehouses is corrected by a new transfer back.
+        let warehouse_of = |side: &str| {
+            original
+                .get_document(side)
+                .and_then(|endpoint| endpoint.get_str("warehouseId"))
+                .map_err(Error::custom)
+        };
+        if warehouse_of("source")? != warehouse_of("destination")? {
+            return Err(Error::custom(Reject::Conflict));
+        }
         intent.extend(doc! {
             "source": original.get_document("destination").map_err(Error::custom)?,
             "destination": original.get_document("source").map_err(Error::custom)?,
