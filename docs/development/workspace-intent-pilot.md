@@ -454,7 +454,8 @@ legacy shape above (it is asserted byte for byte by
 Workspace clients and AI-disabled deployments are unaffected. Only an operator
 who adds an `assistant` section opts in to the additional `assistant` object and
 `capabilities.assistant` entry. `configuration_error` may additionally be
-`invalid_limits`, `invalid_budget`, `unknown_cost` or `invalid_price` when the
+`invalid_limits`, `invalid_budget`, `missing_ledger`, `ledger_locked`,
+`unknown_cost` or `invalid_price` when the
 shared budget rules reject a route; the fast route then reports `misconfigured`
 and sends no request.
 
@@ -634,16 +635,36 @@ the single shared ledger. The route is irrelevant: Generate, Chat, Propose and
 Embed requests, including retries issued by the gateway, are admitted by the
 same code. A `fast` route is therefore also stopped when the assistant exhausts
 the cap, and an invalid `assistant` section never opens an unbudgeted `fast`
-route. A route that cannot be metered (no ledger, unknown or zero price) is
+route. A route that cannot be metered (no provisioned ledger, unknown or zero price) is
 disabled at start and reports its configuration error in health.
 
 Before every model call the gateway atomically reserves the worst case (the
 route's maximum input and output tokens at its price) in the monthly ledger.
-The ledger is a small file in the operator's directory; every reservation is
-persisted (temporary file, `fsync`, atomic rename) before the provider is
-contacted. A missing ledger file is created with zero spend at start (a first
-run); an unreadable, malformed, oversized, unwritable or relative-path ledger
-disables every metered route (`invalid_budget`). The calendar month is UTC and
+The ledger is a small file on persistent storage; every reservation is
+persisted (temporary file, `fsync`, atomic rename, `fsync` of the directory)
+before the provider is contacted. If any of those steps fails, the reservation
+is denied (`model_budget`) and no paid call is admitted again until the Registry
+restarts and re-reads the file.
+
+The ledger is provisioned explicitly, once, never by a normal start:
+
+```bash
+ERP4US_WORKSPACE_INTENT_CONFIG=/etc/erp4us/workspace-intent.json registry provision-model-ledger
+```
+
+The command creates the file with zero spend at `model.budget.ledger_file`
+(absolute path, existing directory) and refuses to overwrite an existing file.
+A normal start never creates it: a missing file (deleted ledger, empty or
+unmounted volume) disables every metered route with `missing_ledger`, so the
+cap cannot be reset by losing the file. An unreadable, malformed, oversized,
+unwritable or relative-path ledger disables them with `invalid_budget`.
+Deterministic search and business functions keep working in every case.
+Exactly one Registry may own a ledger: it holds an exclusive lock on
+`<ledger_file>.lock` for its lifetime, and a second Registry on the same ledger
+gets `ledger_locked` (advisory file locking; network filesystems and
+multi-host sharing are unsupported). A failed write of a settlement keeps the
+higher of the reserved and settled amount and also stops paid calls until a
+restart, because the recorded spend is then uncertain. The calendar month is UTC and
 monotonic: a clock rollback or a stored future month never resets spend, only a
 later month does. A call that fails, times out, is cancelled or reports no usage
 stays charged at its worst case; usage the provider reports below the
@@ -661,7 +682,7 @@ keyed by actor and `session_id`; requests without one share a nil session; at
 most 4096 sessions, idle for one hour resets), model calls per minute (default
 30) and concurrent requests (default 2) apply in addition. There is no soft
 warning threshold: every limit denies. The ledger
-belongs to one Registry replica; do not share the file between replicas.
+belongs to one Registry replica on persistent storage.
 
 The cap is a hard local admission limit, not proof of the provider's bill. It
 relies on single-replica operation, the UTC calendar month and trusted provider

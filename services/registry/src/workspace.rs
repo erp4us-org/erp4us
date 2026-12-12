@@ -474,9 +474,9 @@ async fn health(State(workspace): State<Arc<Workspace>>, headers: HeaderMap) -> 
     }
 }
 
-pub(super) fn load(auth: Auth) -> io::Result<Router> {
+fn read_config() -> io::Result<Option<Config>> {
     let Some(path) = env::var_os("ERP4US_WORKSPACE_INTENT_CONFIG") else {
-        return Ok(Router::new());
+        return Ok(None);
     };
     let invalid = || io::Error::other("Invalid workspace intent configuration");
     let mut bytes = Vec::new();
@@ -488,8 +488,29 @@ pub(super) fn load(auth: Auth) -> io::Result<Router> {
     if bytes.len() > 16 * 1024 {
         return Err(invalid());
     }
-    let config: Config = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    router(auth, config)
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| invalid())
+}
+
+pub(super) fn load(auth: Auth) -> io::Result<Router> {
+    match read_config()? {
+        Some(config) => router(auth, config),
+        None => Ok(Router::new()),
+    }
+}
+
+/// `registry provision-model-ledger`: explicitly create the budget ledger named by the
+/// configuration, once, with zero spend. It never overwrites an existing ledger.
+pub(super) fn provision_ledger() -> io::Result<std::path::PathBuf> {
+    let invalid = |message| io::Error::other(message);
+    let path = read_config()?
+        .and_then(|config| config.model)
+        .and_then(|model| model.ledger_file().map(std::path::Path::to_path_buf))
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| invalid("The configuration needs an absolute model.budget.ledger_file"))?;
+    usage::Ledger::provision(&path)?;
+    Ok(path)
 }
 
 fn router(auth: Auth, config: Config) -> io::Result<Router> {

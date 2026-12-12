@@ -591,6 +591,15 @@ def fixture_tls(directory):
     return context
 
 
+def provision_ledger(env, file, *, ok=True):
+    """The explicit, one-time creation of the budget ledger; it never overwrites one."""
+    result = subprocess.run(
+        [TARGET / "debug" / "registry", "provision-model-ledger"], check=False, timeout=30,
+        env=env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(file)}, capture_output=True,
+    )
+    assert (result.returncode == 0) == ok, result.stderr
+
+
 def verify_https(file, config, env, article, by_name, stock_path):
     directory = file.parent
     tls = fixture_tls(directory)
@@ -631,6 +640,15 @@ def verify_https(file, config, env, article, by_name, stock_path):
         # A previously supported metadata-only alias stays readable and cannot
         # activate embedding or interfere with the configured chat route.
         file.write_text(json.dumps(config))
+        # A paid start never creates the ledger: it must be provisioned first, once.
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            verify_health(port, "misconfigured", None, "missing_ledger",
+                          embedding_reason="missing_embedding_settings")
+            clarify(port, ENGLISH, "model_disabled")
+        assert not ledger.exists() and not requests
+        provision_ledger(env, file)
+        assert json.loads(ledger.read_text())["reserved_micro_eur"] == 0
+        provision_ledger(env, file, ok=False)
         with registry(env, forbidden_log_text=redacted) as (port, _):
             verify_health(port, "configured", embedding_reason="missing_embedding_settings")
 
@@ -708,6 +726,22 @@ def verify_https(file, config, env, article, by_name, stock_path):
                 verify_health(port, "misconfigured", None, error,
                               embedding_reason="adapter_unavailable")
         assert len(seen) == 12, "an unbudgeted route sent HTTP"
+
+        # Losing the ledger after spending must not reset the cap: paid routes stay disabled,
+        # nothing is recreated, and deterministic search keeps working.
+        file.write_text(json.dumps(config))
+        recorded = ledger.read_text()
+        ledger.unlink()
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            clarify(port, ENGLISH, "model_disabled")
+            verify_health(port, "misconfigured", None, "missing_ledger",
+                          embedding_reason="adapter_unavailable")
+            assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
+        assert not ledger.exists() and len(seen) == 12
+        ledger.write_text(recorded)
+        with registry(env, forbidden_log_text=redacted) as (port, _):
+            verify_health(port, "configured", None, embedding_reason="adapter_unavailable")
+        assert len(seen) == 12 and json.loads(ledger.read_text()) == json.loads(recorded)
 
 
 def exercise(uris, mongo, internal, directory):

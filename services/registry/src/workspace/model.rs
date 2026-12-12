@@ -1,7 +1,7 @@
 use super::{
     assistant::{Assistant, Lane, Limits},
     intent::{Catalog, Clarification, Intent, validate_proposal},
-    usage::{Cost, Ledger, Metered, PUBLIC_DEMO_CEILING_MICRO_EUR},
+    usage::{Cost, Denied, Ledger, Metered, PUBLIC_DEMO_CEILING_MICRO_EUR},
 };
 use erp4us_identity::Scope;
 use erp4us_model_adapter::v1::{
@@ -186,6 +186,10 @@ pub(super) enum ConfigError {
     IncompatibleIndex,
     InvalidLimits,
     InvalidBudget,
+    /// A persistent ledger is configured but missing; provision it explicitly.
+    MissingLedger,
+    /// Another Registry process holds the ledger's writer lock.
+    LedgerLocked,
     UnknownCost,
     InvalidPrice,
 }
@@ -268,7 +272,16 @@ impl Config {
             budget.ledger_file.as_deref(),
         )
         .map(Arc::new)
-        .map_err(|_| ConfigError::InvalidBudget)
+        .map_err(|denied| match denied {
+            Denied::LedgerMissing => ConfigError::MissingLedger,
+            Denied::LedgerLocked => ConfigError::LedgerLocked,
+            _ => ConfigError::InvalidBudget,
+        })
+    }
+
+    /// The ledger file the operator must provision before the first paid start.
+    pub(super) fn ledger_file(&self) -> Option<&Path> {
+        self.budget.as_ref()?.ledger_file.as_deref()
     }
 
     /// Admit a profile only through the shared ledger. A route that cannot be priced,

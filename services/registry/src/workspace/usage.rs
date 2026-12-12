@@ -6,6 +6,14 @@
 //! that reports no usage can never lower the recorded spend. Only a provider
 //! response with known, in-bound usage refunds the unused part.
 //!
+//! A persistent ledger is provisioned once, explicitly ([`Ledger::provision`]);
+//! normal startup only opens an existing file and never invents spend history,
+//! so a lost file or an empty volume cannot reset the month. One process holds an
+//! exclusive lock for its lifetime, so independent writers cannot overwrite each
+//! other's spend. Any failure to persist, including the directory sync that makes
+//! the rename durable, makes the accounting uncertain: the ledger then denies
+//! every paid reservation until a restart re-reads the file.
+//!
 //! [`Metered`] applies the ledger at the provider boundary, so intent routing,
 //! assistant chat, embeddings and any later route are admitted by the same code.
 use erp4us_model_adapter::v1::{
@@ -14,7 +22,8 @@ use erp4us_model_adapter::v1::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    io::Write,
+    fs::File,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -79,6 +88,11 @@ pub(super) enum Denied {
     Budget,
     /// The ledger cannot be read or persisted; metered calls fail closed.
     LedgerUnavailable,
+    /// A persistent ledger was configured but its file does not exist. Normal
+    /// startup never creates it; see [`Ledger::provision`].
+    LedgerMissing,
+    /// Another process (or ledger) holds the exclusive writer lock.
+    LedgerLocked,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,13 +105,20 @@ struct Stored {
 struct Month {
     label: String,
     reserved: u64,
+    /// Durable accounting is uncertain; paid reservations stay denied until restart.
+    uncertain: bool,
 }
+
+type DirectorySync = Box<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
 
 pub(super) struct Ledger {
     limit: u64,
     path: Option<PathBuf>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    sync_directory: DirectorySync,
     state: Mutex<Month>,
+    /// Exclusive advisory lock on `<ledger>.lock`, held until the ledger is dropped.
+    _writer: Option<File>,
 }
 
 /// Dropping a reservation without `settle` keeps the worst case charged.
@@ -144,17 +165,12 @@ impl Ledger {
         let mut month = Month {
             label: month_label(clock()),
             reserved: 0,
+            uncertain: false,
         };
-        let ledger = |month| Self {
-            limit,
-            path: path.map(Path::to_path_buf),
-            clock: Box::new(clock),
-            state: Mutex::new(month),
-        };
-        let Some(path) = path else {
-            return Ok(ledger(month));
-        };
-        if path.exists() {
+        let mut writer = None;
+        if let Some(path) = path {
+            // Lock first so a concurrent writer cannot change the file while it is read.
+            writer = Some(lock_writer(path)?);
             let stored = read_ledger(path)?;
             // A stored month that is not in the past means the clock moved back;
             // keep that month so spend is never forgotten.
@@ -162,13 +178,51 @@ impl Ledger {
                 month = Month {
                     label: stored.month,
                     reserved: stored.reserved_micro_eur,
+                    uncertain: false,
                 };
             }
-        } else {
-            // First start: prove the file is writable now, not at the first paid call.
-            write_ledger(path, &month.label, 0)?;
         }
-        Ok(ledger(month))
+        Ok(Self {
+            limit,
+            path: path.map(Path::to_path_buf),
+            clock: Box::new(clock),
+            sync_directory: Box::new(sync_directory),
+            state: Mutex::new(month),
+            _writer: writer,
+        })
+    }
+
+    /// Create the ledger file with zero spend for the current month. This is the
+    /// only place a ledger is created and it refuses to touch an existing file, so
+    /// it cannot reset recorded spend. Run it once per deployment, on the
+    /// persistent volume, before the first paid start.
+    pub(super) fn provision(path: &Path) -> io::Result<()> {
+        Self::provision_with_clock(path, unix_now)
+    }
+
+    pub(super) fn provision_with_clock(path: &Path, clock: impl Fn() -> u64) -> io::Result<()> {
+        let _writer = lock_writer(path).map_err(|_| io::Error::other("ledger is locked"))?;
+        let bytes = encode(&month_label(clock()), 0)?;
+        let temporary = temporary_path(path);
+        File::create(&temporary).and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })?;
+        // A hard link fails if the ledger exists, unlike a rename.
+        let linked = std::fs::hard_link(&temporary, path);
+        let _ = std::fs::remove_file(&temporary);
+        linked?;
+        sync_directory(path)
+    }
+
+    /// Replace the directory sync, to prove that its failure is not ignored.
+    #[cfg(test)]
+    fn with_directory_sync(
+        mut self,
+        sync: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.sync_directory = Box::new(sync);
+        self
     }
 
     pub(super) fn limit(&self) -> u64 {
@@ -179,32 +233,42 @@ impl Ledger {
         self.path.is_some()
     }
 
-    /// Reserve `micro_eur` against the current UTC month.
+    /// Reserve `micro_eur` against the current UTC month. A paid reservation is
+    /// admitted only after it is durable.
     pub(super) fn reserve(&self, micro_eur: u64) -> Result<Reservation, Denied> {
         let mut month = self.state.lock().map_err(|_| Denied::LedgerUnavailable)?;
+        if micro_eur > 0 && month.uncertain {
+            return Err(Denied::LedgerUnavailable);
+        }
         let label = month_label((self.clock)());
         // Only move forward: a clock that steps back must not reset the month's spend.
-        if label > month.label {
-            *month = Month { label, reserved: 0 };
-        }
-        let total = month
-            .reserved
+        let (label, spent) = if label > month.label {
+            (label, 0)
+        } else {
+            (month.label.clone(), month.reserved)
+        };
+        let total = spent
             .checked_add(micro_eur)
             .filter(|total| *total <= self.limit)
             .ok_or(Denied::Budget)?;
-        if micro_eur > 0 {
-            self.persist(&month.label, total)?;
+        if micro_eur > 0 && self.persist(&label, total).is_err() {
+            // The file may or may not hold the new amount; never guess.
+            month.uncertain = true;
+            return Err(Denied::LedgerUnavailable);
         }
+        month.label.clone_from(&label);
         month.reserved = total;
         Ok(Reservation {
             micro_eur,
-            month: month.label.clone(),
+            month: label,
         })
     }
 
     /// Refund the unused part when the provider reported usage within the reserved
     /// bound. Usage above the reservation is charged in addition, even past the limit,
-    /// so the next admission fails closed. Unknown usage keeps the worst case.
+    /// so the next admission fails closed. Unknown usage keeps the worst case. If the
+    /// new amount cannot be persisted, the higher amount stays in memory and the
+    /// ledger denies further paid calls.
     pub(super) fn settle(&self, reservation: Reservation, actual: Option<u64>) {
         let Some(actual) = actual.filter(|actual| *actual != reservation.micro_eur) else {
             return;
@@ -215,7 +279,7 @@ impl Ledger {
         if month.label != reservation.month {
             return;
         }
-        month.reserved = if actual < reservation.micro_eur {
+        let settled = if actual < reservation.micro_eur {
             month
                 .reserved
                 .saturating_sub(reservation.micro_eur - actual)
@@ -224,49 +288,90 @@ impl Ledger {
                 .reserved
                 .saturating_add(actual - reservation.micro_eur)
         };
-        // A failed refund write leaves the file at the higher, safer amount.
-        let _ = self.persist(&month.label, month.reserved);
+        if self.persist(&month.label, settled).is_ok() {
+            month.reserved = settled;
+        } else {
+            month.reserved = month.reserved.max(settled);
+            month.uncertain = true;
+        }
     }
 
     pub(super) fn reserved(&self) -> u64 {
         self.state.lock().map_or(self.limit, |month| month.reserved)
     }
 
-    fn persist(&self, label: &str, reserved: u64) -> Result<(), Denied> {
-        self.path
-            .as_deref()
-            .map_or(Ok(()), |path| write_ledger(path, label, reserved))
+    fn persist(&self, label: &str, reserved: u64) -> io::Result<()> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        write_ledger(path, label, reserved, &*self.sync_directory)
     }
 }
 
-/// Write through a synced temporary file and an atomic rename, so a crash leaves
-/// either the previous or the new amount and never a partial file.
-fn write_ledger(path: &Path, label: &str, reserved: u64) -> Result<(), Denied> {
-    let bytes = serde_json::to_vec(&Stored {
+fn encode(label: &str, reserved: u64) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&Stored {
         month: label.to_owned(),
         reserved_micro_eur: reserved,
-    })
-    .map_err(|_| Denied::LedgerUnavailable)?;
+    })?)
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
     let mut temporary = path.to_path_buf().into_os_string();
     temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    std::fs::File::create(&temporary)
-        .and_then(|mut file| {
-            file.write_all(&bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, path))
+    PathBuf::from(temporary)
+}
+
+fn lock_writer(path: &Path) -> Result<File, Denied> {
+    let mut lock = path.to_path_buf().into_os_string();
+    lock.push(".lock");
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock)
         .map_err(|_| Denied::LedgerUnavailable)?;
-    // Best effort: persist the rename itself where the platform allows opening a directory.
-    if let Some(directory) = path.parent().and_then(|dir| std::fs::File::open(dir).ok()) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => Denied::LedgerLocked,
+        std::fs::TryLockError::Error(_) => Denied::LedgerUnavailable,
+    })?;
+    Ok(file)
+}
+
+/// The directory entry is what makes the rename survive a crash, so a failed
+/// sync is an error, not a best effort.
+fn sync_directory(path: &Path) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(directory)?.sync_all()
+}
+
+/// Write through a synced temporary file and an atomic rename, so a crash leaves
+/// either the previous or the new amount and never a partial file. Only the single
+/// lock-holding writer calls this, so the fixed temporary name is not shared.
+fn write_ledger(
+    path: &Path,
+    label: &str,
+    reserved: u64,
+    sync_directory: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let bytes = encode(label, reserved)?;
+    let temporary = temporary_path(path);
+    File::create(&temporary).and_then(|mut file| {
+        file.write_all(&bytes)?;
+        file.sync_all()
+    })?;
+    std::fs::rename(&temporary, path)?;
+    sync_directory(path)
 }
 
 fn read_ledger(path: &Path) -> Result<Stored, Denied> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|_| Denied::LedgerUnavailable)?;
+    let file = File::open(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => Denied::LedgerMissing,
+        _ => Denied::LedgerUnavailable,
+    })?;
     let mut bytes = Vec::new();
     file.take(LEDGER_FILE_LIMIT + 1)
         .read_to_end(&mut bytes)

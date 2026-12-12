@@ -1,13 +1,24 @@
 use super::*;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("erp4us-usage-{}-{name}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("ledger.json")
+}
+
+/// A provisioned ledger path, as the operator prepares it once before a paid start.
+fn provisioned(name: &str, clock: impl Fn() -> u64) -> PathBuf {
+    let path = temp(name);
+    Ledger::provision_with_clock(&path, clock).unwrap();
+    path
+}
+
+fn cleanup(path: &Path) {
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -82,12 +93,12 @@ fn concurrent_reservations_never_exceed_the_limit() {
 
 #[test]
 fn spend_survives_restart_and_resets_in_a_new_month() {
-    let path = temp("restart");
     let now = Arc::new(AtomicU64::new(1_767_225_000)); // 2025-12
     let clock = {
         let now = now.clone();
         move || now.load(Ordering::SeqCst)
     };
+    let path = provisioned("restart", clock.clone());
     let ledger = Ledger::open_with_clock(100, Some(&path), clock.clone()).unwrap();
     drop(ledger.reserve(90).unwrap()); // crash while in flight: never settled
     drop(ledger);
@@ -103,7 +114,7 @@ fn spend_survives_restart_and_resets_in_a_new_month() {
 }
 
 #[test]
-fn unreadable_or_unwritable_ledgers_fail_closed() {
+fn unreadable_ledgers_fail_closed() {
     let path = temp("corrupt");
     std::fs::write(&path, b"{not json").unwrap();
     assert_eq!(
@@ -112,11 +123,176 @@ fn unreadable_or_unwritable_ledgers_fail_closed() {
     );
     std::fs::write(&path, vec![b' '; 4096]).unwrap();
     assert!(Ledger::open(100, Some(&path)).is_err());
+    // A directory in place of the file is not a ledger either.
     std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        Ledger::open(100, Some(&path)).err(),
+        Some(Denied::LedgerUnavailable)
+    );
+    std::fs::remove_dir(&path).unwrap();
+    cleanup(&path);
+}
+
+#[test]
+fn provisioning_is_explicit_and_never_overwrites_recorded_spend() {
+    let path = provisioned("provision", unix_now);
     let ledger = Ledger::open(100, Some(&path)).unwrap();
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    drop(ledger.reserve(60).unwrap());
+    drop(ledger);
+    let error = Ledger::provision(&path).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(Ledger::open(100, Some(&path)).unwrap().reserved(), 60);
+    cleanup(&path);
+}
+
+#[test]
+fn only_one_writer_may_hold_a_ledger() {
+    let path = provisioned("writer", unix_now);
+    let first = Ledger::open(100, Some(&path)).unwrap();
+    assert_eq!(
+        Ledger::open(100, Some(&path)).err(),
+        Some(Denied::LedgerLocked)
+    );
+    assert!(Ledger::provision_with_clock(&path, unix_now).is_err());
+    // Racing starts: while the first writer lives, none succeeds; afterwards exactly one.
+    let outcomes = |path: &PathBuf| {
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let ledger = Ledger::open(100, Some(&path)).ok();
+                    std::thread::sleep(Duration::from_millis(100));
+                    ledger
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().unwrap())
+            .count()
+    };
+    assert_eq!(outcomes(&path), 0);
+    drop(first);
+    assert_eq!(outcomes(&path), 1);
+    cleanup(&path);
+}
+
+#[test]
+fn a_reservation_is_durable_before_it_is_admitted() {
+    let path = provisioned("durable", unix_now);
+    let ledger = Ledger::open(100, Some(&path)).unwrap();
+    let reservation = ledger.reserve(40).unwrap();
+    let stored = read_ledger(&path).unwrap();
+    assert_eq!(stored.reserved_micro_eur, 40);
+    ledger.settle(reservation, Some(10));
+    assert_eq!(read_ledger(&path).unwrap().reserved_micro_eur, 10);
+    cleanup(&path);
+}
+
+#[test]
+fn a_failed_directory_sync_denies_the_reservation_and_every_later_paid_call() {
+    let path = provisioned("sync", unix_now);
+    let broken = Arc::new(AtomicBool::new(true));
+    let ledger = Ledger::open(100, Some(&path))
+        .unwrap()
+        .with_directory_sync({
+            let broken = broken.clone();
+            move |_| {
+                if broken.load(Ordering::SeqCst) {
+                    Err(io::Error::other("injected"))
+                } else {
+                    Ok(())
+                }
+            }
+        });
+    assert_eq!(ledger.reserve(30).err(), Some(Denied::LedgerUnavailable));
+    // The storage recovering does not restore trust in the accounting.
+    broken.store(false, Ordering::SeqCst);
     assert_eq!(ledger.reserve(1).err(), Some(Denied::LedgerUnavailable));
-    assert_eq!(ledger.reserved(), 0);
+    // Free routes reserve nothing and are unaffected.
+    assert!(ledger.reserve(0).is_ok());
+    drop(ledger);
+    // The renamed file may hold the denied amount; a restart never forgets it.
+    let restarted = Ledger::open(100, Some(&path)).unwrap();
+    assert_eq!(restarted.reserved(), 30);
+    assert!(restarted.reserve(70).is_ok());
+    cleanup(&path);
+}
+
+#[test]
+fn a_write_failure_fails_closed_and_leaves_the_recorded_spend_intact() {
+    let path = provisioned("write", unix_now);
+    let ledger = Ledger::open(100, Some(&path)).unwrap();
+    drop(ledger.reserve(20).unwrap());
+    // A directory occupying the temporary name makes every write fail.
+    let temporary = temporary_path(&path);
+    std::fs::create_dir(&temporary).unwrap();
+    assert_eq!(ledger.reserve(5).err(), Some(Denied::LedgerUnavailable));
+    std::fs::remove_dir(&temporary).unwrap();
+    assert_eq!(ledger.reserve(5).err(), Some(Denied::LedgerUnavailable));
+    assert_eq!(ledger.reserved(), 20);
+    drop(ledger);
+    assert_eq!(read_ledger(&path).unwrap().reserved_micro_eur, 20);
+
+    // The final rename failing is the same: no admission, no further paid calls.
+    let ledger = Ledger::open(100, Some(&path)).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(ledger.reserve(5).err(), Some(Denied::LedgerUnavailable));
+    std::fs::remove_dir(&path).unwrap();
+    cleanup(&path);
+}
+
+#[test]
+fn a_failed_settlement_write_keeps_the_higher_amount_and_stops_paid_calls() {
+    for (actual, expected) in [(Some(10), 40), (Some(90), 90)] {
+        let path = provisioned("settle", unix_now);
+        let broken = Arc::new(AtomicBool::new(false));
+        let ledger = Ledger::open(100, Some(&path))
+            .unwrap()
+            .with_directory_sync({
+                let broken = broken.clone();
+                move |_| {
+                    if broken.load(Ordering::SeqCst) {
+                        Err(io::Error::other("injected"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            });
+        let reservation = ledger.reserve(40).unwrap();
+        broken.store(true, Ordering::SeqCst);
+        ledger.settle(reservation, actual);
+        // A refund that was not recorded and an overage that was not recorded both
+        // leave the safer, higher amount; the accounting is no longer trusted.
+        assert_eq!(ledger.reserved(), expected);
+        broken.store(false, Ordering::SeqCst);
+        assert_eq!(ledger.reserve(1).err(), Some(Denied::LedgerUnavailable));
+        assert!(ledger.reserve(0).is_ok());
+        cleanup(&path);
+    }
+}
+
+#[test]
+fn a_failed_month_rollover_write_does_not_forget_the_old_month() {
+    let now = Arc::new(AtomicU64::new(1_767_225_000)); // 2025-12
+    let clock = {
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst)
+    };
+    let path = provisioned("rollover", clock.clone());
+    let ledger = Ledger::open_with_clock(100, Some(&path), clock).unwrap();
+    drop(ledger.reserve(95).unwrap());
+    now.store(1_767_225_600, Ordering::SeqCst); // 2026-01
+    std::fs::create_dir(temporary_path(&path)).unwrap();
+    assert_eq!(ledger.reserve(10).err(), Some(Denied::LedgerUnavailable));
+    assert_eq!(ledger.reserved(), 95);
+    assert_eq!(read_ledger(&path).unwrap().month, "2025-12");
+    std::fs::remove_dir(temporary_path(&path)).unwrap();
+    cleanup(&path);
 }
 
 #[test]
@@ -132,12 +308,12 @@ fn sessions_are_bounded_per_actor_and_refund_known_usage() {
 
 #[test]
 fn a_clock_that_steps_back_never_resets_the_months_spend() {
-    let path = temp("rollback");
     let now = Arc::new(AtomicU64::new(1_767_225_600)); // 2026-01
     let clock = {
         let now = now.clone();
         move || now.load(Ordering::SeqCst)
     };
+    let path = provisioned("rollback", clock.clone());
     let ledger = Ledger::open_with_clock(100, Some(&path), clock.clone()).unwrap();
     drop(ledger.reserve(95).unwrap());
     now.store(1_767_225_000, Ordering::SeqCst); // back to 2025-12
@@ -152,20 +328,33 @@ fn a_clock_that_steps_back_never_resets_the_months_spend() {
 }
 
 #[test]
-fn a_missing_ledger_starts_empty_but_must_be_creatable_and_a_malformed_month_is_rejected() {
+fn a_missing_ledger_is_never_recreated_by_a_normal_start() {
     let path = temp("missing");
-    assert!(!path.exists());
-    let ledger = Ledger::open(100, Some(&path)).unwrap();
-    assert!(
-        path.exists(),
-        "the file is created at start, not at the first paid call"
+    // First paid start without provisioning fails closed and creates no spend history.
+    assert_eq!(
+        Ledger::open(100, Some(&path)).err(),
+        Some(Denied::LedgerMissing)
     );
+    assert!(!path.exists());
+
+    Ledger::provision(&path).unwrap();
+    let ledger = Ledger::open(100, Some(&path)).unwrap();
+    drop(ledger.reserve(90).unwrap());
     drop(ledger);
+
+    // Losing the file (or mounting an empty volume) must not reset the month's cap.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        Ledger::open(100, Some(&path)).err(),
+        Some(Denied::LedgerMissing)
+    );
+    // An absent directory is not creatable either.
     let parent = path.parent().unwrap().to_path_buf();
     assert_eq!(
         Ledger::open(100, Some(&parent.join("absent").join("ledger.json"))).err(),
         Some(Denied::LedgerUnavailable)
     );
+    assert!(Ledger::provision(&parent.join("absent").join("ledger.json")).is_err());
     for bad in [
         r#"{"month":"2026-1","reserved_micro_eur":1}"#,
         r#"{"month":"abcd-ef","reserved_micro_eur":1}"#,

@@ -6,6 +6,7 @@ use super::super::{
     intent::Clarification,
     model::{self, ConfigError},
     router,
+    usage::Ledger,
 };
 use erp4us_identity::Auth;
 use serde_json::{Value, json};
@@ -95,6 +96,8 @@ struct Setup {
     max_input_tokens: u32,
     public_demo: bool,
     ledger: Option<PathBuf>,
+    /// Create the ledger file first, as the operator does once before the first paid start.
+    provision: bool,
     secret: Option<PathBuf>,
     deep: bool,
     assistant: bool,
@@ -113,6 +116,7 @@ impl Setup {
             max_input_tokens: 4096,
             public_demo: false,
             ledger: None,
+            provision: true,
             secret: None,
             deep: false,
             assistant: true,
@@ -144,6 +148,11 @@ impl Setup {
     }
 
     fn model(&self, model: SocketAddr) -> Value {
+        if let Some(ledger) = self.ledger.as_ref().filter(|ledger| {
+            self.provision && !ledger.exists() && ledger.parent().is_some_and(Path::is_dir)
+        }) {
+            Ledger::provision(ledger).unwrap();
+        }
         let mut routes = json!({"assistant": "standard"});
         let mut profiles = json!({"standard": self.profile("standard-model", model)});
         if self.deep {
@@ -219,6 +228,7 @@ fn auth(permissions: &[&str]) -> Auth {
 
 struct Gateway {
     addr: SocketAddr,
+    server: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Gateway {
@@ -227,8 +237,21 @@ impl Gateway {
         let router = router(auth(&setup.permissions), config).unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await });
-        Self { addr }
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self {
+            addr,
+            server: Some(server),
+        }
+    }
+
+    /// Stop serving and release the ledger's writer lock, as a process exit does.
+    async fn stop(self) {
+        if let Some(server) = self.server {
+            server.abort();
+            let _ = server.await;
+        }
     }
 
     async fn send(&self, tenant: Uuid, body: &Value) -> (u16, Value) {
@@ -914,6 +937,7 @@ async fn unknown_usage_stays_charged_and_the_ledger_survives_a_restart() {
     assert_eq!(model.count(), 1);
 
     // A restarted gateway reads the persisted spend instead of starting at zero.
+    gateway.stop().await;
     let gateway = Gateway::start(&setup, Some(&model), &owner).await;
     assert_eq!(reason(&gateway.ask(QUESTION).await.1), "model_budget");
     assert_eq!(model.count(), 1);
@@ -971,7 +995,7 @@ async fn cancelling_the_request_releases_the_slot_and_keeps_the_charge() {
     .await;
     let gateway = Gateway::start(&setup, Some(&model), &owner).await;
     let addr = gateway.addr;
-    let pending = tokio::spawn(async move { Gateway { addr }.ask(QUESTION).await });
+    let pending = tokio::spawn(async move { Gateway { addr, server: None }.ask(QUESTION).await });
     while model.count() == 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

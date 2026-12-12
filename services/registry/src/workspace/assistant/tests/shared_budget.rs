@@ -56,6 +56,7 @@ async fn fast_and_assistant_requests_draw_on_one_cap_and_an_exhausted_cap_stops_
     assert_eq!(model.count(), 2);
 
     // The shared spend survives a restart.
+    gateway.stop().await;
     let restarted = Gateway::start(&setup, Some(&model), &owner).await;
     assert_eq!(reason(&legacy(&restarted).await.1), "model_budget");
     assert_eq!(reason(&restarted.ask(QUESTION).await.1), "model_budget");
@@ -256,4 +257,103 @@ async fn the_health_response_keeps_its_legacy_shape_unless_the_assistant_is_enab
     ] {
         assert!(body.get(key).is_some(), "{key}");
     }
+}
+
+fn build_error(setup: &Setup) -> (Result<(), ConfigError>, Option<Result<(), ConfigError>>) {
+    let config: model::Config =
+        serde_json::from_value(setup.model("127.0.0.1:9".parse().unwrap())).unwrap();
+    let configuration = config.build();
+    (
+        configuration.fast.map(|_| ()),
+        configuration
+            .assistant
+            .map(|assistant| assistant.map(|_| ())),
+    )
+}
+
+#[tokio::test]
+async fn a_lost_ledger_disables_every_paid_route_but_not_deterministic_search() {
+    let directory = temp();
+    let mut setup = Setup::new().metered(FAST_WORST + WORST, &directory);
+    setup.fast = true;
+    let owner = default_owner().await;
+    let model = scripted(vec![unsupported(None), fast_reply(None)]).await;
+    let gateway = Gateway::start(&setup, Some(&model), &owner).await;
+    assert_eq!(reason(&gateway.ask(QUESTION).await.1), "unsupported");
+    gateway.stop().await;
+
+    // Deleting the file, or mounting an empty volume, must not reset the cap.
+    fs::remove_file(directory.join("ledger.json")).unwrap();
+    setup.provision = false;
+    assert_eq!(
+        build_error(&setup),
+        (
+            Err(ConfigError::MissingLedger),
+            Some(Err(ConfigError::MissingLedger))
+        )
+    );
+    let gateway = Gateway::start(&setup, Some(&model), &owner).await;
+    assert_eq!(reason(&gateway.ask(QUESTION).await.1), "model_disabled");
+    assert_eq!(reason(&legacy(&gateway).await.1), "model_disabled");
+    assert_eq!(model.count(), 1);
+    assert!(!directory.join("ledger.json").exists());
+    let (status, health) = gateway.health().await;
+    assert_eq!(status, 200);
+    assert_eq!(health["configuration_error"], "missing_ledger");
+
+    // Exact SKU lookup is deterministic and never needed a model.
+    let (status, body) = gateway
+        .send(
+            TENANT,
+            &json!({"text": "Find article with SKU NM-1000", "allow_model": true}),
+        )
+        .await;
+    assert_eq!((status, kind(&body)), (200, "answer"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn a_second_registry_cannot_share_a_ledger_and_a_provisioned_restart_works() {
+    let directory = temp();
+    let mut setup = Setup::new().metered(FAST_WORST + WORST, &directory);
+    setup.fast = true;
+    let owner = default_owner().await;
+    let model = scripted(vec![unsupported(None)]).await;
+    let first = Gateway::start(&setup, Some(&model), &owner).await;
+    assert_eq!(
+        build_error(&setup),
+        (
+            Err(ConfigError::LedgerLocked),
+            Some(Err(ConfigError::LedgerLocked))
+        )
+    );
+    let second = Gateway::start(&setup, Some(&model), &owner).await;
+    assert_eq!(reason(&second.ask(QUESTION).await.1), "model_disabled");
+    assert_eq!(model.count(), 0);
+    second.stop().await;
+    assert_eq!(reason(&first.ask(QUESTION).await.1), "unsupported");
+    first.stop().await;
+    assert_eq!(build_error(&setup), (Ok(()), Some(Ok(()))));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn a_storage_failure_stops_paid_calls_before_the_provider_is_reached() {
+    let directory = temp();
+    let mut setup = Setup::new().metered(10 * (FAST_WORST + WORST), &directory);
+    setup.fast = true;
+    let owner = default_owner().await;
+    let model = scripted(vec![unsupported(None), fast_reply(None)]).await;
+    let gateway = Gateway::start(&setup, Some(&model), &owner).await;
+    assert_eq!(reason(&gateway.ask(QUESTION).await.1), "unsupported");
+    // The durable write can no longer happen: neither route may reach the provider.
+    let ledger = directory.join("ledger.json");
+    fs::remove_file(&ledger).unwrap();
+    fs::create_dir(&ledger).unwrap();
+    assert_eq!(reason(&gateway.ask(QUESTION).await.1), "model_budget");
+    assert_eq!(reason(&legacy(&gateway).await.1), "model_budget");
+    fs::remove_dir(&ledger).unwrap();
+    assert_eq!(reason(&gateway.ask(QUESTION).await.1), "model_budget");
+    assert_eq!(model.count(), 1);
+    fs::remove_dir_all(directory).unwrap();
 }
