@@ -12,7 +12,11 @@ use image::{
     codecs::{jpeg::JpegEncoder, png::PngEncoder},
     metadata::Orientation,
 };
-use std::{io::Cursor, sync::LazyLock, time::Duration};
+use std::{
+    io::Cursor,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use tokio::{sync::Semaphore, time::timeout};
 
 pub(crate) const MAX_SIDE: u32 = 12_000;
@@ -24,7 +28,8 @@ const DECODE_DEADLINE: Duration = Duration::from_secs(15);
 pub(crate) const THUMBNAIL_SIDE: u32 = 256;
 const JPEG_QUALITY: u8 = 82;
 
-static DECODES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_DECODES));
+static DECODES: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_DECODES)));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -97,14 +102,19 @@ fn limits() -> Limits {
 
 /// Validates and decodes `bytes`, then derives a small thumbnail.
 pub(crate) async fn process(bytes: Vec<u8>) -> Result<Image, Invalid> {
-    let work = async {
-        let _permit = DECODES.acquire().await.map_err(|_| Invalid::Busy)?;
-        tokio::task::spawn_blocking(move || decode(&bytes))
-            .await
-            .map_err(|_| Invalid::Busy)?
-    };
+    let permit = timeout(DECODE_DEADLINE, Arc::clone(&DECODES).acquire_owned())
+        .await
+        .map_err(|_| Invalid::Busy)?
+        .map_err(|_| Invalid::Busy)?;
+    // The permit moves into the blocking task: a decode cannot be cancelled,
+    // so the slot stays taken until it really finishes.
+    let work = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        decode(&bytes)
+    });
     timeout(DECODE_DEADLINE, work)
         .await
+        .map_err(|_| Invalid::Busy)?
         .map_err(|_| Invalid::Busy)?
 }
 

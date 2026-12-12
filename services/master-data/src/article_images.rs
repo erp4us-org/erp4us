@@ -861,9 +861,10 @@ async fn upload(
         },
     )
     .await;
-    if !matches!(outcome, Ok(Outcome::Done(..))) {
-        // The upload never became visible. If this cleanup fails, the
-        // scheduled entry lets the sweeper delete the objects later.
+    // An error may follow a commit that succeeded, so only a definite refusal
+    // deletes the objects now. Otherwise the scheduled entries let the sweeper
+    // delete them after the grace period, and only if no record references them.
+    if matches!(&outcome, Ok(result) if !matches!(result, Outcome::Done(..))) {
         discard(storage, store.database(), &keys).await;
     }
     respond(

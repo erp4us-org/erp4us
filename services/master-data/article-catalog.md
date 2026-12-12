@@ -241,20 +241,42 @@ Article and approving an obsolete or blocked target are rejected. The response
 flags `needs_replacement` and `usable_now` and recommends a replacement; it
 never applies one. Similar names or attributes imply nothing.
 
-Images are stored in a private S3-compatible bucket (object key
-`articles/{tenant}/{org}/{article}/{image}`); MongoDB holds only metadata. PNG,
-JPEG and WebP are validated by content (not the declared type), at most 12 per
-article, default 5 MiB (`MASTER_DATA_IMAGE_MAX_BYTES`, 1 KiB–25 MiB), at most
-16384 px per side. Bytes are served only through the service (`nosniff`,
-`no-store`, authorization on every read). Without storage, article management
-works unchanged, image lists report `storage.configured=false` and uploads or
-downloads return 503. Configure with `MASTER_DATA_IMAGE_STORAGE_ENDPOINT`
-(plain `http://` private network), `MASTER_DATA_IMAGE_STORAGE_BUCKET`,
+Images are stored in a private S3-compatible bucket through the maintained AWS
+SDK for Rust (object key `articles/{tenant}/{org}/{article}/{image}`, thumbnail
+`…/{image}.thumb`); MongoDB holds only metadata. Uploads are fully decoded with
+the `image` crate (PNG, JPEG, WebP): truncated, corrupt or pixel-less files are
+422, a body that is not the declared type 415, empty or oversized 413. Limits:
+12 images per article, 5 MiB by default (`MASTER_DATA_IMAGE_MAX_BYTES`, 1 KiB–25
+MiB), 12000 px per side, 16 megapixels, 192 MiB decoder allocation, two
+concurrent decodes, 15 s deadline. A thumbnail of at most 256 px is generated
+(PNG with transparency, otherwise JPEG). Bytes are served only through the
+service (`nosniff`, `no-store`, authorization on every read).
+
+Failed or interrupted writes leave no image record. Every object write is
+registered first in the `article_image_cleanup` collection; the record
+transaction claims the rows, a failed write deletes the objects, and a
+background sweeper (`MASTER_DATA_IMAGE_SWEEP_SECONDS`, default 30) deletes
+unclaimed or removed objects, so a store outage delays but does not lose
+cleanup. Without storage, article management works unchanged, image lists report
+`storage.configured=false` and uploads or downloads return 503. Configure with
+`MASTER_DATA_IMAGE_STORAGE_ENDPOINT` (`https://`, or plain `http://` only on a
+private network), `MASTER_DATA_IMAGE_STORAGE_BUCKET`,
 `MASTER_DATA_IMAGE_STORAGE_REGION` (default `us-east-1`),
 `MASTER_DATA_IMAGE_STORAGE_ACCESS_KEY_ID` and
-`MASTER_DATA_IMAGE_STORAGE_SECRET_ACCESS_KEY_FILE`. Image changes use
-`expected_images_revision`. There are no thumbnails and orphaned objects after
-a failed write are not swept.
+`MASTER_DATA_IMAGE_STORAGE_SECRET_ACCESS_KEY_FILE`. Path-style addressing is
+used. Interoperability is exercised against Garage v1.0.1
+(`tests/integration/article_pim.py`); other stores are untested. Image changes
+use `expected_images_revision`.
+
+For a list view, `articles:catalog` items carry `primary_image` (alt text,
+dimensions, `content_url` and `thumbnail.url`, resolved with one extra query per
+page), `management.image_count`, `lifecycle_reason` and `lifecycle_changed_at`,
+so a list row needs no per-article request. The detail page uses
+`/management`, `/management-history`, `/images` and `/substitutions`;
+`new_document_use` plus `lifecycle_reason` explain why an article is blocked or
+obsolete, and every relation carries the replacement's `id`, `sku` and `name`
+for navigation. Thumbnails of images uploaded before this change are absent
+(`thumbnail` omitted, thumbnail route 404); re-upload to generate them.
 
 ```sh
 owner "$API/v1/articles:catalog" -H 'Content-Type: application/json' \
