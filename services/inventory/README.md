@@ -71,21 +71,103 @@ this operation.
 The existing unlocated consumer and fixture share the same unique scoped line
 key. If legacy reservation wins, admission conflicts; if admission wins, the
 matching durable confirmation is acknowledged without a legacy allocation.
-Use explicit admission before routing those lines to a legacy consumer that can
-already reserve them. The scoped storage is additive; no rewrite is required
-for prior records. Disabling creation retains the original admission and its
-holds. Restore the Inventory database as a unit (layouts, stock, reservations,
-admission guards and inbox), never just the balances or admission records.
+Query `GET /v1/inventory/reservations/{order_id}/{line_id}` to recover the
+legacy result after a conflict. Continue with that workflow in its original
+warehouse. Even a legacy release does not transfer the line claim. A new
+located commitment needs a distinct eligible Sales line. To make admission
+win in a disposable proof, explicitly admit the line before starting delivery
+to the existing worker. The worker can then process and replay the same event.
 
-The result ends at the original assignment, commitments and shortage. It
-does not replenish shortfalls, release or settle these commitments, or report
-execution or shipment. Legacy fixture cancellation and individual bin settlement
-cannot release these order commitments. To continue the workflow, owner
-contracts need an explicit located destination for receipts, a scoped
-order-line commitment reference and remaining quantities for idempotent
-release or consumption, and a dispatch result linked to actual Inventory
-posting. Current Procurement and Manufacturing execution inputs and Sales
-dispatch use separate, existing plan and unlocated reservation contracts.
+### Review and settle a located order commitment
+
+Read `GET /v1/inventory/order-admissions/{order_id}/{line_id}/settlement` with
+`inventory.reservation.read`. The response contains the original `admission`,
+the `current_warehouse_revision` and `settlement` (`null` while open).
+`409` on this read identifies a legacy claim in the verified scope; `404`
+means there is no scoped claim.
+
+An operator with `inventory.warehouse-stock.settle` can explicitly release
+or consume the held stock. For the example above, a confirmed consumption
+command echoes both exact bin commitments in the returned order:
+
+```http
+PUT /v1/inventory/order-admissions/{order_id}/{line_id}/settlement
+Content-Type: application/json
+
+{
+  "action": "consume",
+  "reason": "Reviewed pick for the order line",
+  "warehouse_id": "57838b89-de8b-4249-a267-3f1322910181",
+  "expected_warehouse_revision": 3,
+  "expected_order_revision": 2,
+  "confirmation_event_id": "fffe7fb9-f204-4bc8-ac04-6a6b00402243",
+  "commitments": [
+    {"location_id": "012db03c-3cc5-4fad-8afc-461aeaef2390", "quantity": "4"},
+    {"location_id": "0515966f-aa92-4ace-9db6-87722eae95e7", "quantity": "3"}
+  ]
+}
+```
+
+In the request, use the reviewed **current** layout revision and the
+persisted **confirmed** Sales revision and event ID. The owner compares
+these fields and every bin quantity against the verified admission. Only a
+positive hold can be consumed; in this example the warehouse loses 7 EA of
+physical and held stock, free stock is unchanged, and the original shortage
+of 3 EA remains visible. `"release"` instead records an Inventory cancellation:
+physical stock is unchanged, held stock drops by 7 EA, and those pieces
+become free in the same bins. For a zero allocation send an empty
+`commitments` list with `"release"` to close it without a stock change.
+
+`201` records the terminal decision, signed per-bin physical/held/free
+deltas, actor and recording time in one transaction. Reconcile this posting
+through the settlement read and use the exact warehouse stock query for
+current balances. The v1 warehouse movement list retains its original kind
+set; the line settlement read is the journal interface for these postings.
+Retain the exact request after an uncertain outcome. With the proof enabled,
+an identical replay by the original settling actor returns `200` and the
+same result even after layout edits. A different actor or changed intent
+returns `409`. Re-read before submitting a fresh decision after a stale
+layout; a terminal line cannot be reopened or settled a second time.
+The settlement write requires the peer setting; the retained evidence
+remains readable with the setting disabled. The write uses Inventory's
+original verified Sales snapshot and does not forward the settling actor's
+bearer to Sales.
+
+Existing admissions can be settled without a data migration. Restore layouts,
+balances, reservations, `stock_movements`, guards and inbox together. Before
+rolling back to an Inventory binary without order settlement, settle any open
+located commitments. An open hold retained after rollback still occupies its
+original bins and requires a settlement-capable binary to close it.
+
+This proof records Inventory actuals, not a Sales shipment, Sales order
+cancellation or Manufacturing material issue. Sales ship-complete expects
+its shipment terms and an unlocated line reservation. It needs a compatible
+located commitment reference and a durable actual-posting result before it can
+reconcile these postings. Manufacturing plan release and completion resolve
+inputs through material-plan/pool holds; they need owner-verified run and
+per-bin input references before they can consume located stock. Procurement
+issued-line and Inventory receipt contracts identify a warehouse-pool
+destination. Located receiving needs an explicit destination and a reviewed
+rule for whether and how to allocate later stock to open shortages. No
+existing event contract is repurposed.
+
+The [joined Compose proof](../../tests/integration/inventory_order_admission.py)
+runs in CI's `compose-business` job. It uses live Sales, Inventory, MongoDB
+and JetStream on the isolated stack with the
+[admission overlay](../../tests/integration/compose.order-admission.yaml).
+On a disposable project initialized through the preceding Sales-to-Inventory
+steps in [the CI workflow](../../.github/workflows/ci.yml), run:
+
+```sh
+compose_admission() {
+  docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml \
+    -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml \
+    -f tests/integration/compose.order-admission.yaml "$@"
+}
+compose_admission up --no-build -d inventory
+python3 tests/integration/inventory_order_admission.py
+compose_admission down --volumes
+```
 
 ## NovaMotion Automation Inventory proof
 
