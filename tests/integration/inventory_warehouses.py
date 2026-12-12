@@ -230,6 +230,10 @@ def exercise_stock(port, root, location, revision):
     request(port, placements, 409, method="POST", body=second, subject="synthetic-other-picker")
     request(port, placements, 409, method="POST", body=dict(second, quantity="1"))
     request(port, placements, 409, method="POST", body=dict(second, movement_id=str(uuid4()), quantity="1"))
+    # The pool update must roll back if the location cannot supply the return.
+    request(port, placements, 409, method="POST", body=dict(
+        second, movement_id=str(uuid4()), direction="return_to_pool", quantity="7",
+    ))
     after = request(port, query, 200)[1]
     example = json.loads(Path("contracts/examples/inventory/warehouse-stock-v1.json").read_text())
     example["warehouse_id"] = root.rsplit("/", 1)[1]

@@ -118,11 +118,11 @@ paths:
             schema: { $ref: '#/components/schemas/CreateLocation' }
       responses:
         '201': { $ref: '#/components/responses/LocationDetails' }
-        '400': { description: Invalid scope, command or parent }
+        '400': { description: 'Invalid scope, command or parent' }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped grant }
         '404': { description: No layout in this scope }
-        '409': { description: Stale revision, duplicate code, inactive ancestor or warehouse, or location cap }
+        '409': { description: 'Stale revision, duplicate code, inactive ancestor or warehouse, or location cap' }
         '413': { description: Body exceeds 1024 bytes }
         '415': { description: JSON content type required }
         '503': { description: Warehouse storage unavailable }
@@ -155,11 +155,11 @@ paths:
             schema: { $ref: '#/components/schemas/UpdateLocation' }
       responses:
         '200': { $ref: '#/components/responses/LocationDetails' }
-        '400': { description: Invalid scope, command, foreign parent or cycle }
+        '400': { description: 'Invalid scope, command, foreign parent or cycle' }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped grant }
         '404': { description: No such warehouse or location in this scope }
-        '409': { description: Stale revision, inactive ancestor or warehouse, or unsafe deactivation }
+        '409': { description: 'Stale revision, inactive ancestor or warehouse, or unsafe deactivation' }
         '413': { description: Body exceeds 1024 bytes }
         '415': { description: JSON content type required }
         '503': { description: Warehouse storage or provisioned indexes unavailable }
@@ -193,7 +193,7 @@ paths:
         '400': { description: Invalid scope or query }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped grant }
-        '404': { description: No scoped location, layout or matching unmanaged stock identity }
+        '404': { description: 'No scoped location, layout or matching unmanaged stock identity' }
         '503': { description: Storage unavailable or the selected balance is unsupported or inconsistent }
   /v1/inventory/warehouses/{warehouse_id}/stock-placements:
     parameters:
@@ -219,7 +219,7 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped grant }
         '404': { description: No such warehouse layout or location in this scope }
-        '409': { description: Changed replay, stale revision, inactive destination, or missing or insufficient verified free stock }
+        '409': { description: 'Changed replay, stale revision, inactive destination, or missing or insufficient verified free stock' }
         '413': { description: Body exceeds 1024 bytes }
         '415': { description: JSON content type required }
         '503': { description: Storage unavailable or balance evidence unsupported or inconsistent; retry the identical intent }
