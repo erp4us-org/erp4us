@@ -76,6 +76,15 @@ pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Rou
             )),
         )
         .route(
+            "/v1/articles:search-page",
+            post(article_search::page::search)
+                .layer(DefaultBodyLimit::max(8192))
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), "master-data.article.read"),
+                    authorize,
+                )),
+        )
+        .route(
             "/v1/articles:find-by-sku",
             get(find_by_sku)
                 .head(|| async { StatusCode::NO_CONTENT })

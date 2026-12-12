@@ -1,6 +1,9 @@
 """Exercise the combined catalog through the scoped Master Data HTTP owner."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from statistics import median
+from time import perf_counter
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -8,7 +11,7 @@ from article_classification import ATTRIBUTES, CATALOG_READER, CLASSES
 from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
 
 
-def exercise(request):
+def exercise(request, *, mongo=None, restart=None):
     reader = token(subject=CATALOG_READER)
     steward = token(subject="synthetic-classification-steward")
     assigner = token(subject="synthetic-classification-assigner")
@@ -16,6 +19,7 @@ def exercise(request):
     marker = uuid4().hex[:8].upper()
     class_path = f"{CLASSES}/{class_id}/revisions/1"
     search_path = f"{class_path}/articles:search"
+    text_path = "/v1/articles:search-page"
     scope = (TENANT, ORGANIZATION)
 
     def write(path, body, bearer, method="PUT"):
@@ -70,23 +74,28 @@ def exercise(request):
             assert result["status"] == expected
         return result
 
-    def assert_pages(body, expected, *, truncated=False, limit=1):
-        after = None
+    def assert_pages(body, expected, *, limit=1, target=search_path, after=None):
+        timings = []
         for start in range(0, len(expected), limit):
             batch = expected[start:start + limit]
             cursor = ({key: batch[-1][key] for key in ("sku", "name")}
                       if start + limit < len(expected) else None)
-            result = search({**body, "limit": limit, "after": after})
+            begin = perf_counter()
+            result = search({**body, "limit": limit, "after": after}, target=target)
+            timings.append(perf_counter() - begin)
             assert result == {
-                "items": batch, "next_after": cursor, "truncated": truncated,
+                "items": batch, "next_after": cursor, "truncated": False,
             }, (body, start, [row["sku"] for row in result["items"]],
                 [row["sku"] for row in batch], result["next_after"], result["truncated"])
             after = cursor
+        return timings
 
     assert_pages(mixed, [zeta, alpha, twin])
     assert_pages({**mixed, "sort": "sku"}, [zeta, alpha, twin])
     assert_pages({**mixed, "sort": "name"}, [alpha, twin, zeta])
     assert_pages({**mixed, "query": "ALPHA stainless bol"}, [alpha, twin])
+    assert_pages({**mixed, "query": "stainless blot"}, [zeta, alpha, twin])
+    assert search({**mixed, "query": "stainless bolt M8"})["items"] == []  # M8 is a facet, not name text.
     assert search({**mixed, "query": "hydraulic pump"}) == {"items": [], "next_after": None, "truncated": False}
     for change in ({"unit": "KG"}, {"attribute_id": thread}, {"max": "9.999998"}):
         search({**mixed, "criteria": [{**criteria[-1], **change}]}, expected=422)
@@ -105,20 +114,18 @@ def exercise(request):
         search(mixed, selected_scope=foreign, expected=404)
     search(mixed, target=search_path.replace("/revisions/1/", "/revisions/2/"), expected=404)
 
-    # Fill the bounded candidate window. These matches all precede text filtering;
-    # the selective mixed query still reaches every stainless result.
-    # Repeat the number so different fixture SKUs are never one edit apart.
+    # More eligible results than either legacy operation can return. Repeat the
+    # number so different fixture SKUs are never one edit apart.
     seeded = [article(f"SEED-{i:03}-{i:03}", "Standard brass bolt", alloy="Brass") for i in range(129)]
     seeded.sort(key=lambda row: row["id"])
     exact = seeded[-1]  # 128 other brass assignments precede this Article.
     brass = {**criteria[1], "value": "Brass"}
     broad = {"query": "bol", "criteria": [brass]}
-    window = sorted([*seeded, brass_decoy], key=lambda row: row["id"])[:128]
-    assert_pages(broad, sorted(window, key=lambda row: row["sku"]), truncated=True, limit=50)
+    assert_pages(broad, sorted([*seeded, brass_decoy], key=lambda row: row["sku"]), limit=50)
     assert_pages({**mixed, "sort": "name"}, [alpha, twin, zeta])
-    assert search({**broad, "query": "hydraulic pump"}) == {"items": [], "next_after": None, "truncated": True}
+    assert search({**broad, "query": "hydraulic pump"}) == {"items": [], "next_after": None, "truncated": False}
 
-    # A name collision inside the window must not outrank an exact SKU outside it.
+    # A name collision must not outrank an exact SKU that used to be outside the window.
     collision = seeded[0]
     status, _, renamed = request(f"/v1/articles/{collision['id']}/rename", json.dumps({
         "expectedRevision": collision["revision"], "name": exact["sku"],
@@ -127,7 +134,9 @@ def exercise(request):
     collision = {**collision, "name": renamed["name"], "revision": renamed["revision"]}
     for sort in ("relevance", "name", "sku"):
         assert_pages({**broad, "query": exact["sku"].lower(), "sort": sort},
-                     [exact, collision], truncated=True)
+                     [exact, collision])
+        assert_pages({"query": exact["sku"].lower(), "sort": sort},
+                     [summary(exact), summary(collision)], target=text_path)
     assert search({**mixed, "query": exact["sku"]}) == {"items": [], "next_after": None, "truncated": False}
 
     # Existing owner operations retain their independent shapes and defaults.
@@ -144,4 +153,101 @@ def exercise(request):
     status, _, page = request(f"{class_path}/articles?{urlencode({'criteria': json.dumps(criteria)})}",
                               bearer=reader)
     assert status == 200 and page == {"items": sorted([zeta, alpha, twin, non_text], key=lambda row: row["id"])}
-    print("Master Data combined classified Article search, bounds, paging, scope and v1 compatibility passed")
+    search({"query": "bolt"}, target=text_path, bearer=None, expected=401)
+    search({"query": "bolt"}, target=text_path, bearer=assigner, expected=403)
+    search({"query": "bolt"}, target=text_path, selected_scope=(TENANT, EXTERNAL_ORGANIZATION), expected=403)
+    for foreign in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
+        assert search({"query": exact["sku"]}, target=text_path, selected_scope=foreign)["items"] == []
+
+    # The cursor is a saved position, not a reference requiring the original
+    # row. Race a reassignment of a later hit and then verify the committed view.
+    checkpoint = search({**mixed, "limit": 1})
+    assert checkpoint["items"] == [zeta]
+    continuation = {**mixed, "after": checkpoint["next_after"]}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        mutation = pool.submit(
+            write, f"/v1/articles/{alpha['id']}/classification/revisions/2", {
+                "class_id": class_id, "class_revision": 1, "values": [
+                    {"attribute_id": thread, "nominal": {"type": "text", "value": "M10"}},
+                    {"attribute_id": material, "nominal": {"type": "enum", "value": "Stainless steel"}},
+                ],
+            }, assigner,
+        )
+        assert search(continuation)["items"] in ([alpha, twin], [twin])
+        mutation.result()
+    assert search(continuation)["items"] == [twin]
+
+    if mongo is not None:
+        # A failed owner read is unavailable, including when a valid hit was
+        # already read from an earlier rank. It cannot certify a partial page.
+        selector = json.dumps({"_id": twin["id"], "tenant_id": TENANT, "organization_id": ORGANIZATION})
+        try:
+            assert mongo(f"print(db.articles.updateOne({selector}, "
+                         "{$set: {revision: 'unreadable'}}).modifiedCount)") == 1
+            for body, target in ((mixed, search_path), ({"query": twin["sku"]}, text_path)):
+                assert search(body, target=target, expected=503)["detail"] == "Persistence unavailable"
+        finally:
+            assert mongo(f"print(db.articles.updateOne({selector}, "
+                         f"{{$set: {{revision: {twin['revision']}}}}}).matchedCount)") == 1
+
+    if restart is not None:
+        # Clone real owner documents as a pre-index catalog. Rebuild the
+        # production search keys and current assignment heads on startup.
+        motor = article("MOTOR", "AC drive motor")
+        decoy = article("PUMP", "Pump assembly")
+        resume_query = {"query": "AC drive mot", "sort": "sku"}
+        first = search({**resume_query, "limit": 1}, target=text_path)
+        assert first["items"] == [summary(motor)]  # Single result before import.
+        first = search({**mixed, "limit": 1})
+        assert first["items"] == [zeta] and first["next_after"] is not None
+        groups = [(motor, 1200), (decoy, 7800), (twin, 200), (brass_decoy, 800)]
+        batches = seed_legacy_catalog(mongo, marker, groups)
+        restart()
+        motors, _, steel, _ = batches
+        text_timings = assert_pages(resume_query, [summary(motor), *map(summary, motors)],
+                                    target=text_path, limit=50)
+        facet_timings = assert_pages(mixed, [twin, *steel], limit=50, after=first["next_after"])
+        assert_pages({**mixed, "sort": "name"}, [twin, *steel, zeta], limit=50)
+        assert_pages({**mixed, "query": "blot"}, [zeta, twin, *steel], limit=50)
+        for mode, timings in (("text", text_timings), ("mixed facets", facet_timings)):
+            print(f"10k Article catalog ({mode}): {len(timings)} HTTP pages, "
+                  f"median {median(timings) * 1000:.1f} ms, max {max(timings) * 1000:.1f} ms")
+    print("Master Data classified and unclassified search, paging, scope and v1 compatibility passed")
+
+
+def summary(row):
+    return {key: row[key] for key in ("id", "sku", "name", "revision")}
+
+
+def seed_legacy_catalog(mongo, marker, groups):
+    # Place the bulk fixture after the owner-created rows in SKU order, but
+    # before them in Article ID order so the old cap would lose real hits.
+    batches = []
+    for source, count in groups:
+        id_prefix = f"00000000-0522-4000-8000-{marker[:7].lower()}{len(batches):01x}"
+        batch = [{
+            **source, "id": f"{id_prefix}{i:04x}",
+            "sku": f"FACET-{marker}-Z{len(batches)}-{i:04}",
+        } for i in range(count)]
+        # Build documents in Mongo in small batches without replaying business
+        # writes or embedding a second search key implementation in the test.
+        assert mongo(f"""
+            const prototype = db.articles.findOne({{_id: {json.dumps(source['id'])}}});
+            const head = db.article_classification_current.findOne({{id: prototype._id}});
+            delete prototype.search_keys_v1;
+            delete head._id;
+            for (let start = 0; start < {count}; start += 250) {{
+                const articles = [], assignments = [];
+                for (let i = start; i < Math.min(start + 250, {count}); i++) {{
+                    const id = "{id_prefix}" + i.toString(16).padStart(4, "0");
+                    const sku = "FACET-{marker}-Z{len(batches)}-" + i.toString().padStart(4, "0");
+                    articles.push({{...prototype, _id: id, sku}});
+                    assignments.push({{...head, id}});
+                }}
+                db.articles.insertMany(articles);
+                db.article_classification_revisions.insertMany(assignments);
+            }}
+            print({count});
+        """) == count
+        batches.append(batch)
+    return batches

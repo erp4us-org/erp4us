@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use unicode_normalization::UnicodeNormalization;
 
+pub(crate) mod page;
+
 const MAX_TERMS: usize = 8;
 const MAX_QUERY_CHARS: usize = 120;
 pub(crate) const MAX_RESULT_LIMIT: u8 = 20;
@@ -56,7 +58,7 @@ impl Query {
         Some((query, usize::from(request.limit)))
     }
 
-    pub(crate) fn classified(text: &str) -> Option<Self> {
+    fn pageable(text: &str) -> Option<Self> {
         Self::parse(text, true)
     }
 
@@ -146,6 +148,54 @@ impl Query {
         } else {
             None
         }
+    }
+
+    fn page_keys(&self, rank: Option<Rank>) -> Vec<String> {
+        let strict_prefix = self.single_sku_term() && rank == Some(Rank::Prefix);
+        let fuzzy_only = self.terms.len() == 1 && rank == Some(Rank::Fuzzy);
+        let mut keys = BTreeSet::new();
+        if matches!(rank, None | Some(Rank::BinaryExact)) {
+            keys.insert(key('b', &self.text));
+        }
+        if matches!(rank, None | Some(Rank::NormalizedExact)) {
+            keys.insert(key('e', &self.normalized_name));
+            if let Some(sku) = &self.normalized_sku {
+                keys.insert(key('e', sku));
+            }
+        }
+        if matches!(rank, None | Some(Rank::Token | Rank::Prefix | Rank::Fuzzy)) {
+            // Every name match must satisfy this term. The whole-SKU lane is
+            // independent, including when its punctuation produced multiple terms.
+            let anchor = self.terms.iter().max_by_key(|term| term.len());
+            for term in anchor.into_iter().chain(self.normalized_sku.iter()) {
+                if !strict_prefix && !fuzzy_only {
+                    keys.insert(key('t', term));
+                }
+                if rank != Some(Rank::Token) && !fuzzy_only {
+                    keys.insert(key('p', term));
+                }
+                if matches!(rank, None | Some(Rank::Fuzzy)) {
+                    keys.extend(deletion_keys(term));
+                }
+            }
+        }
+        keys.into_iter().collect()
+    }
+
+    fn single_sku_term(&self) -> bool {
+        matches!((self.terms.as_slice(), &self.normalized_sku), ([term], Some(sku)) if term == sku)
+    }
+
+    fn fuzzy_exclusions(&self) -> Vec<String> {
+        // When name and SKU use the same single term, either field's token
+        // or prefix key proves a better rank. The keys do not identify a field.
+        if self.single_sku_term() {
+            return vec![
+                key('t', &self.normalized_name),
+                key('p', &self.normalized_name),
+            ];
+        }
+        Vec::new()
     }
 }
 
@@ -259,6 +309,50 @@ mod tests {
             })
             .unwrap();
             assert!(query.lanes().flatten().any(|key| keys.contains(&key)));
+        }
+    }
+
+    #[test]
+    fn pageable_candidate_lanes_cover_the_verified_ranks() {
+        for (text, sku, name, expected) in [
+            ("motor", "MOTOR", "Pump", Rank::ExactSku),
+            ("Motor", "A", "Motor", Rank::BinaryExact),
+            (
+                "grosses gehäuse",
+                "A",
+                "Großes Gehäuse",
+                Rank::NormalizedExact,
+            ),
+            ("M8 bolt", "A", "Bolt Steel M8", Rank::Token),
+            ("m8 bol", "A", "Bolt M8", Rank::Prefix),
+            ("mot", "A", "A motor", Rank::Prefix),
+            ("nm-48", "NM-4812", "Pump", Rank::Prefix),
+            ("m8 blot", "A", "Bolt M8", Rank::Fuzzy),
+            ("motro", "A", "Motor", Rank::Fuzzy),
+            ("nm-4813", "NM-4812", "Pump", Rank::Fuzzy),
+            ("motor!", "MOTOR", "Motro", Rank::Fuzzy),
+            ("bolt motor", "MOTOR", "Bolt Motro", Rank::Fuzzy),
+        ] {
+            let query = Query::pageable(text).unwrap();
+            let keys = index_keys(sku, name);
+            assert_eq!(query.rank_fields(sku, name), Some(expected), "{text}");
+            assert!(query.page_keys(None).iter().any(|key| keys.contains(key)));
+            if expected != Rank::ExactSku {
+                assert!(
+                    query
+                        .page_keys(Some(expected))
+                        .iter()
+                        .any(|key| keys.contains(key))
+                );
+            }
+            if expected == Rank::Fuzzy {
+                assert!(
+                    query
+                        .fuzzy_exclusions()
+                        .iter()
+                        .all(|key| !keys.contains(key))
+                );
+            }
         }
     }
 }

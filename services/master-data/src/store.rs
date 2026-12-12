@@ -11,9 +11,10 @@ use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
 const ARTICLE_NAME_INDEX: &str = "article_scope_name_sku_v1";
-const ARTICLE_SKU_INDEX: &str = "article_scope_sku_v1";
-const SEARCH_KEYS: &str = "search_keys_v1";
-const SEARCH_INDEX: &str = "article_search_keys_scope_sku_v1";
+pub(crate) const ARTICLE_SKU_INDEX: &str = "article_scope_sku_v1";
+pub(crate) const SEARCH_KEYS: &str = "search_keys_v1";
+pub(crate) const SEARCH_INDEX: &str = "article_search_keys_scope_sku_v1";
+pub(crate) const SEARCH_NAME_INDEX: &str = "article_search_keys_scope_name_sku_v1";
 const SEARCH_LANE_LIMIT: usize = 64;
 const ARTICLE_NAME_MATCH_LIMIT: usize = 5;
 const ARTICLE_LOOKUP_MAX_TIME: Duration = Duration::from_secs(2);
@@ -38,6 +39,10 @@ pub(crate) enum ArticleOrder<'a> {
 impl Store {
     pub(crate) fn database(&self) -> &Database {
         &self.database
+    }
+
+    pub(crate) fn articles(&self) -> &Collection<Article> {
+        &self.articles
     }
 
     pub(crate) async fn open(uri: &str) -> mongodb::error::Result<Self> {
@@ -91,19 +96,26 @@ impl Store {
                     .build(),
             )
             .await?;
-        articles
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { SEARCH_KEYS: 1, "tenant_id": 1, "organization_id": 1, "sku": 1 })
-                    .options(
-                        IndexOptions::builder()
-                            .name(SEARCH_INDEX.to_owned())
-                            .collation(Self::binary_collation())
-                            .build(),
-                    )
-                    .build(),
-            )
-            .await?;
+        for (index, sort) in [
+            (SEARCH_INDEX, doc! { "sku": 1 }),
+            (SEARCH_NAME_INDEX, doc! { "name": 1, "sku": 1 }),
+        ] {
+            let mut keys = doc! { SEARCH_KEYS: 1, "tenant_id": 1, "organization_id": 1 };
+            keys.extend(sort);
+            articles
+                .create_index(
+                    IndexModel::builder()
+                        .keys(keys)
+                        .options(
+                            IndexOptions::builder()
+                                .name(index.to_owned())
+                                .collation(Self::binary_collation())
+                                .build(),
+                        )
+                        .build(),
+                )
+                .await?;
+        }
         let store = Self {
             database,
             articles,

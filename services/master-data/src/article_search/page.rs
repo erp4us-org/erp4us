@@ -1,0 +1,305 @@
+use super::{Query, Rank};
+use crate::{
+    domain::{ArticleSummary, Scope, validate_article_name, validate_sku},
+    http::{problem, unavailable},
+    store::{ARTICLE_SKU_INDEX, SEARCH_INDEX, SEARCH_KEYS, SEARCH_NAME_INDEX, Store},
+};
+use axum::{
+    Extension, Json,
+    extract::{State, rejection::JsonRejection},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use mongodb::{
+    bson::{Document, doc},
+    error,
+    options::Hint,
+};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio::time::timeout;
+
+const RELEVANCE: [Rank; 5] = [
+    Rank::BinaryExact,
+    Rank::NormalizedExact,
+    Rank::Token,
+    Rank::Prefix,
+    Rank::Fuzzy,
+];
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Sort {
+    #[default]
+    Relevance,
+    Name,
+    Sku,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Position {
+    sku: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    query: String,
+    #[serde(default)]
+    sort: Sort,
+    limit: Option<u8>,
+    after: Option<Position>,
+}
+
+pub(crate) struct PageQuery {
+    query: Query,
+    sort: Sort,
+    limit: u8,
+    after: Option<(Rank, Position)>,
+}
+
+pub(crate) enum InvalidPage {
+    Query,
+    PositionOrLimit,
+}
+
+impl PageQuery {
+    pub(crate) fn new(
+        text: &str,
+        sort: Sort,
+        limit: Option<u8>,
+        after: Option<Position>,
+    ) -> Result<Self, InvalidPage> {
+        let query = Query::pageable(text).ok_or(InvalidPage::Query)?;
+        let limit = limit.unwrap_or(25);
+        if !(1..=50).contains(&limit) {
+            return Err(InvalidPage::PositionOrLimit);
+        }
+        let after = after
+            .map(|position| {
+                validate_sku(&position.sku).map_err(|_| InvalidPage::PositionOrLimit)?;
+                validate_article_name(&position.name).map_err(|_| InvalidPage::PositionOrLimit)?;
+                let rank = query
+                    .rank_fields(&position.sku, &position.name)
+                    .ok_or(InvalidPage::PositionOrLimit)?;
+                Ok((rank, position))
+            })
+            .transpose()?;
+        Ok(Self {
+            query,
+            sort,
+            limit,
+            after,
+        })
+    }
+
+    fn lanes(&self) -> impl Iterator<Item = Option<Rank>> {
+        let exact = self
+            .query
+            .exact_sku()
+            .filter(|_| self.after.is_none())
+            .map(|_| Some(Rank::ExactSku));
+        let ordered = match self.sort {
+            Sort::Relevance => RELEVANCE.as_slice(),
+            Sort::Name | Sort::Sku => &[],
+        };
+        let after_rank = self.after.as_ref().map(|(rank, _)| *rank);
+        exact
+            .into_iter()
+            .chain(
+                ordered
+                    .iter()
+                    .copied()
+                    .filter(move |rank| Some(*rank) >= after_rank)
+                    .map(Some),
+            )
+            .chain(matches!(self.sort, Sort::Name | Sort::Sku).then_some(None))
+    }
+
+    fn text_selector(&self, rank: Option<Rank>, scope: Scope) -> Document {
+        let mut selector = Store::scope_selector(scope);
+        let exact_sku = self.query.exact_sku();
+        if rank == Some(Rank::ExactSku) {
+            selector.insert("sku", exact_sku);
+            return selector;
+        }
+        let keys = self.query.page_keys(rank);
+        let mut key_filter = doc! { "$in": keys };
+        if rank == Some(Rank::Fuzzy) {
+            let exclusions = self.query.fuzzy_exclusions();
+            if !exclusions.is_empty() {
+                key_filter.insert("$nin", exclusions);
+            }
+        }
+        selector.insert(SEARCH_KEYS, key_filter);
+        let mut sku_filter = Document::new();
+        if let Some(sku) = exact_sku {
+            sku_filter.insert("$ne", sku);
+        }
+        if let Some((after_rank, after)) = &self.after
+            && *after_rank != Rank::ExactSku
+            && (rank.is_none() || rank == Some(*after_rank))
+        {
+            match self.sort {
+                Sort::Name => {
+                    selector.insert(
+                        "$or",
+                        vec![
+                            doc! { "name": &after.name, "sku": { "$gt": &after.sku } },
+                            doc! { "name": { "$gt": &after.name } },
+                        ],
+                    );
+                }
+                Sort::Sku | Sort::Relevance => {
+                    sku_filter.insert("$gt", &after.sku);
+                }
+            }
+        }
+        if !sku_filter.is_empty() {
+            selector.insert("sku", sku_filter);
+        }
+        selector
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Page<T> {
+    pub(crate) items: Vec<T>,
+    pub(crate) next_after: Option<Position>,
+    pub(crate) truncated: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Hit {
+    pub(crate) article: ArticleSummary,
+    pub(crate) assignment: Option<crate::classification::AssignedRevision>,
+}
+
+pub(crate) async fn read_page(
+    store: &Store,
+    scope: Scope,
+    search: PageQuery,
+    assignment_lookup: Option<Document>,
+) -> error::Result<Page<Hit>> {
+    // Rank lanes and joins observe a single snapshot within this page. The
+    // next HTTP request takes its own snapshot and needs no server state.
+    let mut session = store
+        .database()
+        .client()
+        .start_session()
+        .snapshot(true)
+        .await?;
+    let limit = usize::from(search.limit);
+    let mut items = Vec::with_capacity(limit);
+    for rank in search.lanes() {
+        let mut pipeline = vec![doc! { "$match": search.text_selector(rank, scope) }];
+        let index = match (rank, search.sort) {
+            (Some(Rank::ExactSku), _) => ARTICLE_SKU_INDEX,
+            (_, Sort::Name) => {
+                pipeline.push(doc! { "$sort": { "name": 1, "sku": 1 } });
+                SEARCH_NAME_INDEX
+            }
+            _ => {
+                pipeline.push(doc! { "$sort": { "sku": 1 } });
+                SEARCH_INDEX
+            }
+        };
+        if let Some(lookup) = &assignment_lookup {
+            pipeline.push(lookup.clone());
+            pipeline.push(doc! { "$unwind": "$assignment" });
+        }
+        pipeline.push(doc! { "$project": {
+            "_id": 0,
+            "article": { "_id": "$_id", "sku": "$sku", "name": "$name", "revision": "$revision" },
+            "assignment": 1,
+        }});
+        let mut cursor = store
+            .articles()
+            .aggregate(pipeline)
+            .with_type::<Hit>()
+            .collation(Store::binary_collation())
+            .hint(Hint::Name(index.to_owned()))
+            .allow_disk_use(false)
+            .batch_size(u32::from(search.limit) + 1)
+            .max_time(Duration::from_secs(2))
+            .session(&mut session)
+            .await?;
+        while cursor.advance(&mut session).await? {
+            let hit = cursor.deserialize_current()?;
+            let Some(actual) = search.query.rank(&hit.article) else {
+                continue;
+            };
+            if rank.is_some_and(|rank| rank != actual) {
+                continue;
+            }
+            if items.len() == limit {
+                let next_after = items.last().map(|last: &Hit| Position {
+                    sku: last.article.sku.clone(),
+                    name: last.article.name.clone(),
+                });
+                return Ok(Page {
+                    items,
+                    next_after,
+                    truncated: false,
+                });
+            }
+            items.push(hit);
+        }
+    }
+    Ok(Page {
+        items,
+        next_after: None,
+        truncated: false,
+    })
+}
+
+pub(crate) async fn search(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    body: Result<Json<Request>, JsonRejection>,
+) -> Response {
+    let Json(request) = match body {
+        Ok(request) => request,
+        Err(error) => {
+            let status = match error.status() {
+                status @ (StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE) => {
+                    status
+                }
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return problem(status, "Invalid Article search request");
+        }
+    };
+    let query = match PageQuery::new(&request.query, request.sort, request.limit, request.after) {
+        Ok(query) => query,
+        Err(InvalidPage::Query) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid Article search query",
+            );
+        }
+        Err(InvalidPage::PositionOrLimit) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "Invalid Article search position or limit",
+            );
+        }
+    };
+    match timeout(
+        Duration::from_secs(5),
+        read_page(&store, scope, query, None),
+    )
+    .await
+    {
+        Ok(Ok(page)) => Json(Page {
+            items: page.items.into_iter().map(|hit| hit.article).collect(),
+            next_after: page.next_after,
+            truncated: page.truncated,
+        })
+        .into_response(),
+        Ok(Err(error)) => unavailable("page_article_search", error),
+        Err(error) => unavailable("page_article_search", error::Error::custom(error)),
+    }
+}
