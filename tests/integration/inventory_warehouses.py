@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from uuid import uuid4
 
 import identity_fixture as identity
@@ -19,6 +20,9 @@ PLACE = "inventory.warehouse-stock.place"
 TRANSFER = "inventory.warehouse-stock.transfer"
 REVERSE = "inventory.warehouse-stock.reverse"
 JOURNAL = "inventory.warehouse-stock.journal.read"
+RESERVE = "inventory.warehouse-stock.reserve"
+READ_RESERVATION = "inventory.warehouse-stock.reservation.read"
+SETTLE = "inventory.warehouse-stock.settle"
 
 
 def request(port, path, status, *, method="GET", body=None, subject="synthetic-writer",
@@ -84,8 +88,8 @@ def prove_warehouse_layout(inventory, env, mongo, db):
                   (identity.OTHER_TENANT, identity.ORGANIZATION)]
         for subject, permissions in [
             ("synthetic-writer", [READ, WRITE, STOCK, PLACE, TRANSFER, REVERSE, JOURNAL,
-                                  "inventory.stock-threshold.read"]),
-            ("synthetic-reader", [READ, STOCK, JOURNAL]),
+                                  RESERVE, READ_RESERVATION, SETTLE, "inventory.stock-threshold.read"]),
+            ("synthetic-reader", [READ, STOCK, JOURNAL, READ_RESERVATION]),
             ("synthetic-planning-reader", [READ, WRITE]),
         ]:
             policy["principals"][subject]["grants"] = [
@@ -95,7 +99,7 @@ def prove_warehouse_layout(inventory, env, mongo, db):
         policy["principals"]["synthetic-other-picker"] = {
             "actor_id": str(uuid4()),
             "grants": [{"tenant_id": identity.TENANT, "organization_id": identity.ORGANIZATION,
-                        "permissions": [PLACE, TRANSFER, REVERSE]}],
+                        "permissions": [PLACE, TRANSFER, REVERSE, RESERVE, SETTLE]}],
         }
         policy_path.write_text(json.dumps(policy))
         env = env | {
@@ -115,18 +119,18 @@ def prove_warehouse_layout(inventory, env, mongo, db):
             transfer, reversal_path, reversal = exercise_transfers(
                 port, root, location, revision, movement, foreign_locations,
             )
+            holds = reserve_competing_stock(port, root, movement, transfer, foreign_locations)
 
         with inventory_http(inventory, env) as port:
             assert request(port, root, 200)[1]["revision"] == revision
-            stock = request(port, root + "/stock?sku=BOOK-1&revision=A&location_id=" + location, 200)[1]
-            assert stock["total"]["available"] == "6"
+            consumed = settle_after_restart(port, root, location, holds)
             request(port, root + "/stock-transfers", 200, method="POST", body=transfer)
             request(port, reversal_path, 200, method="POST", body=reversal)
             exercise_journal(port, root, receipt, plan, posting, dispatch)
             assert request(port, root + "/stock-placements", 200, method="POST", body=movement)[1] == {
                 "movement_id": movement["movement_id"]
             }
-            returned = dict(movement, movement_id=str(uuid4()), direction="return_to_pool", quantity="6")
+            returned = dict(movement, movement_id=str(uuid4()), direction="return_to_pool", quantity="4")
             request(port, root + "/stock-placements", 201, method="POST", body=returned)
             edit = {"name": "Bin", "expected_revision": revision, "active": False,
                     "parent_id": request(port, root + "/locations/" + location, 200)[1]["parent_id"]}
@@ -138,13 +142,15 @@ def prove_warehouse_layout(inventory, env, mongo, db):
                     body=dict(transfer, movement_id=str(uuid4()), expected_revision=revision + 1))
             request(port, root + "/stock-placements", 409, method="POST",
                     body=dict(movement, movement_id=str(uuid4()), expected_revision=revision + 1))
+            request(port, root + "/stock-reservations", 409, method="POST",
+                    body=dict(holds[0][0], reservation_id=str(uuid4()), expected_revision=revision + 1))
             zero = request(port, root + "/stock?sku=BOOK-1&revision=A&location_id=" + location, 200)[1]
             assert zero["total"] == {"physical": "0", "reserved": "0", "available": "0"}
             prove_transfer_rollback(port, mongo, db, base)
     mongo(db + f"""
         const balance = dbi.balances.findOne({{_id:{json.dumps(key)}}});
-        if (balance.available !== 6 || balance.onHand !== 10 || balance.expected !== 2)
-            throw Error("putaway/return changed the warehouse pool");
+        if (balance.available !== 4 || balance.onHand !== 8 || balance.expected !== 2)
+            throw Error("located consumption or putaway/return corrupted the pool");
         const events = dbi.stock_movements.find({{"_id.warehouseId":"{warehouse}",
             "_id.kind":"location-placement"}}).toArray();
         if (events.length !== 3 || events.some(e => e.intent.actor !== "{identity.ACTOR}"))
@@ -156,8 +162,16 @@ def prove_warehouse_layout(inventory, env, mongo, db):
             "_id.movementId":"{transfer['movement_id']}"}});
         if (original.intent.source.locationId !== "{location}" || original.intent.reverses)
             throw Error("original transfer changed during correction");
+        const commitments = dbi.stock_movements.find({{"_id.warehouse.warehouseId":"{warehouse}",
+            "_id.kind": {{$in:["located-allocation", "located-allocation-settlement"]}}}}).toArray();
+        if (commitments.length !== 8 || commitments.some(e => e.actor !== "{identity.ACTOR}"))
+            throw Error("wrong immutable commitment count or actor");
+        const settlement = commitments.find(e => e._id.kind === "located-allocation-settlement"
+            && e._id.reservationId === "{consumed}");
+        if (settlement.physicalDelta !== -2 || settlement.stock.locationId !== "{location}")
+            throw Error("consumption lost its physical quantity or location");
     """)
-    print("Scoped warehouse layout, stock placement, transfer, reversal, and journal restart passed")
+    print("Scoped warehouse layout, placements, transfers, reservations, settlements and restart passed")
 
 
 def exercise_layout(port, warehouse, inventory, env):
@@ -346,6 +360,120 @@ def exercise_transfers(port, root, location, revision, placement, foreign_locati
         None: "0", location: "6", general: "0",
     }
     return original, reverse_path, reverse
+
+
+def reserve_competing_stock(port, root, placement, transfer, foreign_locations):
+    collection = root + "/stock-reservations"
+    location = placement["location_id"]
+    revision = placement["expected_revision"]
+    command = {"reservation_id": str(uuid4()), "location_id": location, "expected_revision": revision,
+               "sku": "BOOK-1", "revision": "A", "quantity": "7", "business_reference": "PICK-10"}
+
+    def reserve(body, status, **scope):
+        return request(port, collection, status, method="POST", body=body, **scope)[1]
+
+    reserve(command, 403, subject="synthetic-reader")
+    reserve(command, 404, organization=identity.OTHER_ORGANIZATION)
+    reserve(command, 404, tenant=identity.OTHER_TENANT)
+    reserve(dict(command, quantity="01"), 400)
+    reserve(dict(command, expected_revision=revision - 1), 409)
+    for foreign_location in foreign_locations:
+        reserve(dict(command, location_id=foreign_location), 404)
+
+    commands = [command, dict(command, reservation_id=str(uuid4()), business_reference="PICK-11")]
+    start = Barrier(2, timeout=10)
+
+    def competing_hold(body):
+        start.wait()
+        return reserve(body, 201)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        allocations = list(pool.map(competing_hold, commands))
+    assert sorted((row["allocated"], row["shortage"]) for row in allocations) == [("0", "7"), ("6", "1")]
+    for body, allocation in zip(commands, allocations, strict=True):
+        assert allocation["requested"] == "7" and allocation["unit"] == "EA"
+        assert allocation["actor"] == identity.ACTOR and allocation["recorded_at"].endswith("Z")
+        assert allocation["reservation_id"] == body["reservation_id"]
+        assert allocation["location_id"] == location and allocation["business_reference"] == body["business_reference"]
+        assert reserve(body, 200) == allocation
+        reserve(dict(body, quantity="6"), 409)
+        reserve(body, 409, subject="synthetic-other-picker")
+
+    assert book_stock(port, root)["total"] == {"physical": "10", "reserved": "10", "available": "0"}
+    assert book_stock(port, root, location)["total"] == {"physical": "6", "reserved": "6", "available": "0"}
+    request(port, root + "/stock-transfers", 409, method="POST",
+            body=dict(transfer, movement_id=str(uuid4()), quantity="1"))
+    request(port, root + "/stock-placements", 409, method="POST",
+            body=dict(placement, movement_id=str(uuid4()), direction="return_to_pool", quantity="1"))
+    request(port, root + "/locations/" + location, 409, method="PUT",
+            body={"expected_revision": revision, "name": "Bin", "active": False})
+    return list(zip(commands, allocations, strict=True))
+
+
+def book_stock(port, root, location=None):
+    path = root + "/stock?sku=BOOK-1&revision=A"
+    if location:
+        path += "&location_id=" + location
+    return request(port, path, 200)[1]
+
+
+def settle_after_restart(port, root, location, holds):
+    collection = root + "/stock-reservations"
+    release = {"action": "release", "reason": "Pick cancelled"}
+    consume = {"action": "consume", "reason": "Materials used"}
+
+    def settle(path, body, status, **scope):
+        return request(port, path + "/settlement", status, method="PUT", body=body, **scope)
+
+    assert book_stock(port, root, location)["total"] == {"physical": "6", "reserved": "6", "available": "0"}
+    for body, allocation in holds:
+        path = collection + "/" + body["reservation_id"]
+        assert request(port, collection, 200, method="POST", body=body)[1] == allocation
+        assert request(port, path, 200, subject="synthetic-reader")[1] == {
+            "allocation": allocation, "settlement": None,
+        }
+        request(port, path, 403, subject="synthetic-other-picker")
+        settle(path, release, 403, subject="synthetic-reader")
+        for scope in ({"tenant": identity.OTHER_TENANT}, {"organization": identity.OTHER_ORGANIZATION}):
+            request(port, path, 404, **scope)
+            settle(path, release, 404, **scope)
+        if allocation["allocated"] == "0":
+            settle(path, consume, 409)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: settle(path, release, (200, 201)), range(2)))
+        assert sorted(status for status, _ in results) == [200, 201]
+        saved = results[0][1]
+        assert results[1][1] == saved
+        assert saved["actor"] == identity.ACTOR and saved["reason"] == release["reason"]
+        assert saved["quantity"] == allocation["allocated"] and saved["physical_delta"] == "0"
+        assert request(port, path, 200)[1] == {"allocation": allocation, "settlement": saved}
+        assert request(port, collection, 200, method="POST", body=body)[1] == allocation
+        settle(path, release, 409, subject="synthetic-other-picker")
+        settle(path, consume, 409)
+
+    assert book_stock(port, root, location)["total"] == {"physical": "6", "reserved": "0", "available": "6"}
+    command = dict(holds[0][0], reservation_id=str(uuid4()), quantity="2", business_reference="PICK-12")
+    allocation = request(port, collection, 201, method="POST", body=command)[1]
+    assert (allocation["allocated"], allocation["shortage"]) == ("2", "0")
+    path = collection + "/" + command["reservation_id"]
+    other = dict(command, reservation_id=str(uuid4()), quantity="3", business_reference="PICK-13")
+    other_path = collection + "/" + other["reservation_id"]
+    assert request(port, collection, 201, method="POST", body=other)[1]["allocated"] == "3"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: settle(path, consume, (200, 201)), range(2)))
+    assert sorted(status for status, _ in results) == [200, 201]
+    saved = results[0][1]
+    assert results[1][1] == saved and saved["quantity"] == "2" and saved["physical_delta"] == "-2"
+    assert request(port, path, 200)[1] == {"allocation": allocation, "settlement": saved}
+    settle(path, release, 409)
+    assert book_stock(port, root, location)["total"] == {"physical": "4", "reserved": "3", "available": "1"}
+    assert request(port, other_path, 200)[1]["settlement"] is None
+    assert settle(other_path, release, 201)[1]["quantity"] == "3"
+    stock = book_stock(port, root)
+    assert stock["total"] == {"physical": "8", "reserved": "4", "available": "4"}
+    assert stock["buckets"][0] == {"location_id": None, "physical": "4", "reserved": "4", "available": "0"}
+    assert book_stock(port, root, location)["total"] == {"physical": "4", "reserved": "0", "available": "4"}
+    return command["reservation_id"]
 
 
 def exercise_journal(port, root, receipt, plan, posting, dispatch):
