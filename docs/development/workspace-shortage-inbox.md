@@ -41,14 +41,14 @@ identity. Do not mix other companies or add this subject to a broadly readable a
 | `registry_shortage_inbox` | `$JS.API.CONSUMER.INFO.ERP4US_BUSINESS_EVENTS_V1.workspace-shortage-v1`, `$JS.API.CONSUMER.MSG.NEXT.ERP4US_BUSINESS_EVENTS_V1.workspace-shortage-v1`, `$JS.ACK.ERP4US_BUSINESS_EVENTS_V1.workspace-shortage-v1.>` | `_INBOX.registry_shortage_inbox.>` (API, pull and confirmed ACK replies) |
 
 Use the standard (non-domain) JetStream API/ACK namespace. The consumer needs neither broad
-business-subject subscriptions nor stream read/management privileges. The stream uses file-backed
-limits retention, 30 days maximum age, bounded bytes and messages, 8 KiB maximum message size, and
+business-subject subscriptions nor stream read/management privileges. The isolated rehearsal uses a stream with
+file-backed limits retention, 30 days maximum age, 32 MiB/4,096 messages, 8 KiB maximum message size, and
 rejects new messages at capacity rather than silently evicting an unprojected alert. Provision a
 pull durable with the exact single subject filter, deliver all, explicit ACK, 30-second ACK
 wait, at most one ACK pending, unlimited broker redelivery within the retention window, instant
 replay, and no inactivity deletion. Keep a single Workspace receiver per configured company.
 
-Set `REGISTRY_SHORTAGE_TENANT_ID`, `REGISTRY_SHORTAGE_ORGANIZATION_ID`,
+Enable the receiver with `REGISTRY_SHORTAGE_TENANT_ID`; also set `REGISTRY_SHORTAGE_ORGANIZATION_ID`,
 `REGISTRY_SHORTAGE_PRODUCER_ACTOR_ID`, `REGISTRY_SHORTAGE_NATS_URL` and
 `REGISTRY_SHORTAGE_NATS_PASSWORD` on Registry only when enabling the inbox. The three IDs match the
 [Inventory producer opt-in][producer]. Keep Registry's existing identity files and its own MongoDB
@@ -65,7 +65,8 @@ expiring delivery reference before terminal handling. Transient errors keep the 
 with delayed retries. Never purge or recreate the durable as a way to clear a pending alert.
 
 Alerts and actor state expire 30 days from the original occurrence, not from redelivery or last
-read. Expired facts are ignored even if the broker replays them. Reads exclude expired documents
+read. Occurrences more than five minutes ahead of receiver time are quarantined. Expired facts
+are ignored even if the broker replays them. Reads exclude expired documents
 independently of the MongoDB TTL sweep. No backfill or migration from older plans is needed.
 Before restore, preserve or reconcile Registry's alert and personal-state collections with the
 broker stream and durable position; restoring only the database can lose alerts already ACKed.
@@ -78,6 +79,6 @@ plans, real OIDC ingress and coordinated deployment/restore qualification are fo
 
 [wire]: https://github.com/erp4us-org/erp4us-sdk/blob/d58b111ec1472ccab4fb699af68789bdf0b74dc9/contracts/schemas/nats-scoped-notification-v1.json
 [example]: https://github.com/erp4us-org/erp4us-sdk/blob/d58b111ec1472ccab4fb699af68789bdf0b74dc9/contracts/examples/nats/inventory-shortage-notification-v1.json
-[producer]: ../../services/inventory/README.md#preview-material-planning
+[producer]: ../../services/inventory/README.md
 [api]: ../../contracts/openapi/registry-workspace-notifications-v1.yaml
 [historical]: frozen-material-shortages.md

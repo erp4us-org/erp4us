@@ -17,7 +17,7 @@ paths:
     get:
       operationId: listWorkspaceNotifications
       description: >
-        Newest occurrence first, breaking ties by descending notification ID.
+        Newest occurrence first to millisecond precision, breaking ties by descending notification ID.
         Follow nextCursor with the same scope. Pages are live and can change on expiry
         or arrival of events; a cursor grants no access. Empty means no retained alerts
         on this page of the caught-up projection.

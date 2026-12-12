@@ -225,12 +225,10 @@ mod tests {
     use erp4us_messaging::stream;
     use serde_json::json;
 
-    #[tokio::test]
-    #[ignore = "requires a disposable replica set and empty loopback JetStream"]
-    async fn publishes_one_committed_shortage_after_broker_recovery() {
-        let (db, jetstream, drop_database) = receipt_transport_fixture::connect("inventory").await;
-        let ops = jetstream.operations();
-        assert_eq!(ops.query_account().await.unwrap().streams, 0);
+    async fn freeze_shortage(
+        db: &Database,
+        producer_actor: Uuid,
+    ) -> (Scope, Plan, Envelope<ConfirmedOrder>) {
         let sale: Envelope<ConfirmedOrder> = serde_json::from_str(include_str!(
             "../../../../contracts/examples/nats/sales-order-confirmed-v1.json"
         ))
@@ -242,22 +240,21 @@ mod tests {
             actor: Uuid::new_v4(),
         };
         let service = Scope {
-            actor: Uuid::new_v4(),
+            actor: producer_actor,
             ..scope
         };
-        let binding = Binding::<InventoryShortage>::new(service).unwrap();
         let warehouse = preview::Warehouse {
             tenant: scope.tenant,
             organization: scope.organization,
             id: Uuid::new_v4(),
         };
-        preview::seed_warehouse(&db, warehouse, true).await.unwrap();
-        preview::reserve_confirmed(&db, warehouse, &sale)
+        preview::seed_warehouse(db, warehouse, true).await.unwrap();
+        preview::reserve_confirmed(db, warehouse, &sale)
             .await
             .unwrap();
         let (order, line) = (sale.payload.order_id, sale.payload.line_id);
         let id = key(scope, order, line).unwrap();
-        let reservation = preview::reservations(&db)
+        let reservation = preview::reservations(db)
             .find_one(doc! {"_id": &id})
             .await
             .unwrap()
@@ -270,14 +267,44 @@ mod tests {
         }))
         .unwrap();
         let tree = netting::checked(gross, &demand.root, demand.pieces).unwrap();
-        let commit =
-            || super::super::persist(&db, scope, id.clone(), &demand, &tree, Some(service));
+        let commit = || super::super::persist(db, scope, id.clone(), &demand, &tree, Some(service));
         let (plan, created) = commit().await.unwrap();
         assert!(created);
         assert_eq!(plan.materials[0].uncovered, "12");
         let (replayed, created) = commit().await.unwrap();
         assert!(!created);
         assert_eq!(replayed.id, plan.id);
+        (service, plan, sale)
+    }
+
+    #[tokio::test]
+    #[ignore = "seeds only the disposable loopback Inventory database for the Workspace proof"]
+    async fn freeze_shortage_for_workspace() {
+        use mongodb::options::{ClientOptions, ServerAddress};
+
+        let uri = preview::required("INVENTORY_MONGO_URI").unwrap();
+        assert!(uri.starts_with("mongodb://inventory_fixture:"));
+        let options = ClientOptions::parse(uri).await.unwrap();
+        assert!(matches!(
+            options.hosts.as_slice(), [ServerAddress::Tcp { host, port: Some(_) }] if host == "127.0.0.1"
+        ));
+        assert_eq!(options.direct_connection, Some(true));
+        let db = preview::open().await.unwrap();
+        let configured = configured_scope().unwrap().unwrap();
+        let (service, _, _) = freeze_shortage(&db, configured.actor).await;
+        assert_eq!(service.tenant, configured.tenant);
+        assert_eq!(service.organization, configured.organization);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable replica set and empty loopback JetStream"]
+    async fn publishes_one_committed_shortage_after_broker_recovery() {
+        let (db, jetstream, drop_database) = receipt_transport_fixture::connect("inventory").await;
+        let ops = jetstream.operations();
+        assert_eq!(ops.query_account().await.unwrap().streams, 0);
+        let (service, plan, sale) = freeze_shortage(&db, Uuid::new_v4()).await;
+        let id = key(service, plan.order_id, plan.line_id).unwrap();
+        let binding = Binding::<InventoryShortage>::new(service).unwrap();
 
         assert!(matches!(
             publish_next(&db, &jetstream, service, &binding).await,
