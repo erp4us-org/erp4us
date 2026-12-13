@@ -253,6 +253,11 @@ def initialize():
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                         "permissions": ["sales.order.draft.create", "manufacturing.plan.read"]}],
         },
+        "synthetic-sales-without-plan-read": {
+            "actor_id": "34d942c4-ee0d-405d-bd1f-3e892810df97",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["sales.order.draft.create", "master-data.partner.read"]}],
+        },
         "synthetic-quotation-observer": {
             "actor_id": "471eb82f-06b0-4b14-a2e4-af0eeeb6786d",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,

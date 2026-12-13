@@ -31,12 +31,12 @@ def directory(**query):
 def verify_owner_denials(draft):
     partner = f"/v1/partners/{draft['customer_id']}"
     products = "/v1/manufacturing/products"
-    no_partner_read = token(subject="synthetic-sales-without-partner-read")
-    no_plan_read = token(subject="synthetic-quotation-operator")
-    for bearer, expected in ((no_partner_read, (403, 200)), (no_plan_read, (200, 403))):
-        assert request(partner, bearer=bearer)[0] == expected[0]
-        assert request(products, bearer=bearer, origin=MANUFACTURING)[0] == expected[1]
-        assert post(draft, bearer=bearer)[0] == 403
+    for missing_grant, expected in (("partner-read", (403, 200)), ("plan-read", (200, 403))):
+        bearer = token(subject=f"synthetic-sales-without-{missing_grant}")
+        upstream = (request(partner, bearer=bearer)[0],
+                    request(products, bearer=bearer, origin=MANUFACTURING)[0])
+        assert upstream == expected, f"Missing {missing_grant}: expected {expected}, got {upstream}"
+        assert post(draft, bearer=bearer)[0] == 403, f"Sales accepted a caller missing {missing_grant}"
     assert request(f"{ORDERS}/{draft['id']}", origin=ORIGIN)[0] == 404
 
 
