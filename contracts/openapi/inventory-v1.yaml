@@ -170,14 +170,7 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [warehouse_id, expected_warehouse_revision, expected_order_revision]
-              properties:
-                warehouse_id: { type: string, format: uuid }
-                expected_warehouse_revision: { type: integer, minimum: 1, maximum: 2147483647 }
-                expected_order_revision: { type: integer, minimum: 1, maximum: 4294967295 }
+            schema: { $ref: '#/components/schemas/AdmitOrderWarehouse' }
       responses:
         '200': { $ref: '#/components/responses/OrderAdmission' }
         '201': { $ref: '#/components/responses/OrderAdmission' }
@@ -258,6 +251,69 @@ paths:
         '413': { description: Command exceeds the body limit. }
         '415': { description: JSON content type required. }
         '503': { description: Settlement not enabled or storage outcome unavailable. Read status or retry exactly. }
+  /v1/inventory/order-admissions/{order_id}/{line_id}/fulfillment:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - { in: path, name: order_id, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: line_id, required: true, schema: { type: string, format: uuid } }
+    put:
+      operationId: admitPartialOrderWarehouse
+      description: Requires inventory.warehouse-stock.reserve and a successful scoped Sales read of the confirmed partial-delivery line for first admission. Holds available stock in active bins in location-code order. The order and line key is shared with the existing reservation workflows. Within seven days the original authorized actor's identical retry returns the original admission.
+      externalDocs: { url: ../partial-fulfillment-reference.md }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdmitOrderWarehouse' }
+      responses:
+        '200': { $ref: '#/components/responses/OrderAdmission' }
+        '201': { $ref: '#/components/responses/OrderAdmission' }
+        '409': { description: 'Ineligible line, stale revision, competing claim, changed intent or expired replay.' }
+        default: { $ref: '#/components/responses/PartialFulfillmentFailure' }
+    get:
+      operationId: getPartialOrderWarehouse
+      description: Requires inventory.reservation.read. Reads the immutable admission, current layout revision and current fulfillment position from one scoped snapshot.
+      responses:
+        '200':
+          description: The admitted line and its current fulfillment position.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [admission, current_warehouse_revision, position]
+                properties:
+                  admission: { $ref: '#/components/responses/OrderAdmission/content/application~1json/schema' }
+                  current_warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
+                  position: { $ref: '#/components/schemas/PartialFulfillmentPosition' }
+        '409': { description: The line belongs to an existing non-partial reservation workflow. }
+        default: { $ref: '#/components/responses/PartialFulfillmentFailure' }
+  /v1/inventory/order-admissions/{order_id}/{line_id}/fulfillment/{command_id}:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - { in: path, name: order_id, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: line_id, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: command_id, required: true, schema: { type: string, format: uuid } }
+    put:
+      operationId: applyPartialOrderFulfillment
+      description: Requires inventory.warehouse-stock.reserve for allocate or inventory.warehouse-stock.settle for dispatch. Allocate holds available free stock up to the open shortage; dispatch posts exactly the requested quantity from this line's existing holds. The successful action, per-bin deltas and new position commit together. Within seven days the same authorized actor's exact replay returns the immutable posting, even if the line has moved on.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PartialFulfillmentCommand' }
+      responses:
+        '200': { $ref: '#/components/responses/PartialFulfillmentEntry' }
+        '201': { $ref: '#/components/responses/PartialFulfillmentEntry' }
+        '409': { description: 'Stale layout or position, unavailable holds or free stock, incompatible claim, changed intent or expired replay.' }
+        default: { $ref: '#/components/responses/PartialFulfillmentFailure' }
+    get:
+      operationId: getPartialOrderFulfillmentEntry
+      description: Requires inventory.reservation.read. Recovers immutable posting evidence by the scoped line and command IDs, including beyond the command replay window.
+      responses:
+        '200': { $ref: '#/components/responses/PartialFulfillmentEntry' }
+        default: { $ref: '#/components/responses/PartialFulfillmentFailure' }
   /v1/inventory/warehouses:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -1463,6 +1519,13 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    PartialFulfillmentEntry:
+      description: Immutable scoped allocation or dispatch journal entry with the resulting line position at commit.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PartialFulfillmentEntry' }
+    PartialFulfillmentFailure:
+      description: Invalid request (400), identity or permission denied (401 or 403), no matching scoped record (404), body too large (413), wrong media type (415), or storage or owner unavailable (503).
     KanbanPoint:
       description: Current scoped Kanban replenishment point
       headers:
@@ -1614,6 +1677,62 @@ components:
               event_id: { type: string, format: uuid }
               state: { enum: [pending, published] }
   schemas:
+    AdmitOrderWarehouse:
+      type: object
+      additionalProperties: false
+      required: [warehouse_id, expected_warehouse_revision, expected_order_revision]
+      properties:
+        warehouse_id: { type: string, format: uuid }
+        expected_warehouse_revision: { type: integer, minimum: 1, maximum: 2147483647 }
+        expected_order_revision: { type: integer, minimum: 1, maximum: 4294967295 }
+    PartialFulfillmentPosition:
+      type: object
+      description: Whole EA. Ordered pieces equal shipped plus held plus backordered. Revision starts at 1 on admission and advances once per posting.
+      required: [revision, shipped, held, backordered, commitments]
+      properties:
+        revision: { $ref: '#/components/schemas/LayoutRevision' }
+        shipped: { $ref: '#/components/schemas/FulfillmentPieces' }
+        held: { $ref: '#/components/schemas/FulfillmentPieces' }
+        backordered: { $ref: '#/components/schemas/FulfillmentPieces' }
+        commitments: { $ref: '#/components/schemas/SettleOrderWarehouseCommitment/properties/commitments' }
+    FulfillmentPieces: { type: string, pattern: '^(?:0|[1-9][0-9]{0,2}|1000)(?![\s\S])' }
+    FulfillmentDelta: { type: string, pattern: '^(?:0|-?(?:[1-9][0-9]{0,2}|1000))(?![\s\S])' }
+    PartialFulfillmentCommand:
+      type: object
+      additionalProperties: false
+      required: [action, expected_revision, expected_warehouse_revision]
+      properties:
+        action: { enum: [allocate, dispatch] }
+        expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        expected_warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        pieces: { type: string, pattern: '^(?:[1-9][0-9]{0,2}|1000)(?![\s\S])' }
+      if:
+        properties:
+          action: { const: dispatch }
+      then: { required: [pieces] }
+      else:
+        not: { required: [pieces] }
+    PartialFulfillmentEntry:
+      type: object
+      required: [command_id, actor, recorded_at, intent, position, effects]
+      properties:
+        command_id: { type: string, format: uuid }
+        actor: { type: string, format: uuid }
+        recorded_at: { type: string, format: date-time }
+        intent: { $ref: '#/components/schemas/PartialFulfillmentCommand' }
+        position: { $ref: '#/components/schemas/PartialFulfillmentPosition' }
+        effects:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items:
+            type: object
+            required: [location_id, physical_delta, held_delta, free_delta]
+            properties:
+              location_id: { type: string, format: uuid }
+              physical_delta: { $ref: '#/components/schemas/FulfillmentDelta' }
+              held_delta: { $ref: '#/components/schemas/FulfillmentDelta' }
+              free_delta: { $ref: '#/components/schemas/FulfillmentDelta' }
     KanbanBin:
       type: object
       additionalProperties: false

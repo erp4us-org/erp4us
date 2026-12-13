@@ -90,6 +90,9 @@ async fn load_admission(
         .session(session)
         .await?
         .ok_or_else(|| Error::custom(Reject::Missing))?;
+    if row.contains_key("partialAdmission") {
+        return Err(Error::custom(Reject::Conflict));
+    }
     admission(&row)?.ok_or_else(|| Error::custom(Reject::Conflict))
 }
 

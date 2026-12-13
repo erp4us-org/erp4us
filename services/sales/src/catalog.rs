@@ -15,6 +15,19 @@ pub(crate) async fn resolve(
     scope: Scope,
     draft: &CreateDraft,
 ) -> Result<(Customer, Product), StatusCode> {
+    let (customer, products) = snapshots(headers, scope, draft.customer_id).await?;
+    let product = products
+        .into_iter()
+        .find(|product| product.sku == draft.sku && product.revision == draft.product_revision)
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok((customer, product))
+}
+
+pub(crate) async fn snapshots(
+    headers: &HeaderMap,
+    scope: Scope,
+    customer_id: uuid::Uuid,
+) -> Result<(Customer, Vec<Product>), StatusCode> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -26,7 +39,7 @@ pub(crate) async fn resolve(
         get::<Partner>(
             "master-data:8080",
             "master-data",
-            partner_path(draft.customer_id),
+            partner_path(customer_id),
             bearer,
             scope,
         ),
@@ -44,13 +57,9 @@ pub(crate) async fn resolve(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let customer = Customer::from_partner(partner, draft.customer_id)
-        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    let product = products
-        .into_iter()
-        .find(|product| product.sku == draft.sku && product.revision == draft.product_revision)
-        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    Ok((customer, product))
+    let customer =
+        Customer::from_partner(partner, customer_id).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok((customer, products))
 }
 
 async fn get<T: DeserializeOwned>(

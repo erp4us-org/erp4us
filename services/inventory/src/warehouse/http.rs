@@ -19,6 +19,7 @@ use std::{future::Future, time::Duration};
 use uuid::Uuid;
 
 mod count;
+mod fulfillment;
 mod kanban;
 
 const READ: &str = "inventory.warehouse.read";
@@ -34,7 +35,7 @@ const READ_RESERVATION: &str = "inventory.warehouse-stock.reservation.read";
 const SETTLE_RESERVATION: &str = "inventory.warehouse-stock.settle";
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
-    kanban::routes(count::routes(router))
+    fulfillment::routes(kanban::routes(count::routes(router)))
         .route(
             "/v1/inventory/order-admissions/{order_id}/{line_id}",
             get(get_order_admission).put(admit_order),
@@ -133,6 +134,7 @@ async fn get_order_admission(
         id(order)?,
         id(line)?,
         None,
+        order_admission::Kind::Terminal,
     ))
     .await?
     .map(Json)
@@ -145,6 +147,27 @@ async fn admit_order(
     headers: HeaderMap,
     Path((order, line)): Path<(Uuid, Uuid)>,
     payload: Result<Json<order_admission::Command>, JsonRejection>,
+) -> Result<(StatusCode, Json<order_admission::Admission>), StatusCode> {
+    admit_with_kind(
+        state,
+        peer,
+        headers,
+        order,
+        line,
+        payload,
+        order_admission::Kind::Terminal,
+    )
+    .await
+}
+
+async fn admit_with_kind(
+    state: Inventory,
+    peer: Option<Authority>,
+    headers: HeaderMap,
+    order: Uuid,
+    line: Uuid,
+    payload: Result<Json<order_admission::Command>, JsonRejection>,
+    kind: order_admission::Kind,
 ) -> Result<(StatusCode, Json<order_admission::Admission>), StatusCode> {
     let scope = authorize(&state.auth, &headers, RESERVE_STOCK)?;
     let (order, line) = (id(order)?, id(line)?);
@@ -160,6 +183,7 @@ async fn admit_order(
         order,
         line,
         Some(&command),
+        kind,
     ))
     .await?
     {
@@ -170,18 +194,20 @@ async fn admit_order(
         .get(header::AUTHORIZATION)
         .ok_or(StatusCode::UNAUTHORIZED)?
         .clone();
-    let confirmed = order_admission::read_confirmed(
-        peer,
-        scope,
-        bearer,
-        order,
-        line,
-        command.expected_order_revision,
-    )
-    .await?;
-    bounded(order_admission::admit(&state.db, scope, command, confirmed))
-        .await
-        .map(acknowledge)
+    let revision = command.expected_order_revision;
+    let confirmed = match kind {
+        order_admission::Kind::Terminal => {
+            order_admission::read_confirmed(peer, scope, bearer, order, line, revision).await
+        }
+        order_admission::Kind::Partial => {
+            order_admission::read_partial(peer, scope, bearer, order, line, revision).await
+        }
+    }?;
+    bounded(order_admission::admit(
+        &state.db, scope, command, confirmed, kind,
+    ))
+    .await
+    .map(acknowledge)
 }
 
 fn body<T>(value: Result<Json<T>, JsonRejection>) -> Result<T, StatusCode> {

@@ -2,7 +2,7 @@
 use crate::{
     domain::{Unit, pieces, valid_product_revision, valid_sku},
     required,
-    store::Store,
+    store::{Store, partial},
 };
 use erp4us_identity::Scope as IdentityScope;
 use erp4us_messaging::{
@@ -119,6 +119,7 @@ pub(crate) async fn relay(orders: Store) -> io::Result<()> {
     let mut backoff = idle;
     loop {
         let result: Result<bool, Stage> = async {
+            let mut sent = false;
             if let Some(pending) = orders.next_event(tenant).await.map_err(|_| Stage::Read)? {
                 let envelope = pending.envelope().map_err(|_| Stage::Invalid)?;
                 timeout(PUBLISH_TIMEOUT, jetstream.publish(&envelope))
@@ -126,10 +127,22 @@ pub(crate) async fn relay(orders: Store) -> io::Result<()> {
                     .map_err(|_| Stage::Timeout)?
                     .map_err(|_| Stage::Publish)?;
                 orders.mark_sent(&pending).await.map_err(|_| Stage::Mark)?;
-                Ok(true)
-            } else {
-                Ok(false)
+                sent = true;
             }
+            if let Some(pending) = partial::pending(&orders, tenant)
+                .await
+                .map_err(|_| Stage::Read)?
+            {
+                timeout(PUBLISH_TIMEOUT, jetstream.publish(&pending.envelope))
+                    .await
+                    .map_err(|_| Stage::Timeout)?
+                    .map_err(|_| Stage::Publish)?;
+                partial::mark_sent(&orders, &pending)
+                    .await
+                    .map_err(|_| Stage::Mark)?;
+                sent = true;
+            }
+            Ok(sent)
         }
         .await;
         match result {

@@ -38,7 +38,7 @@ def path(order):
     return f"/order-admissions/{order['id']}/{order['line']['id']}"
 
 
-def seed_warehouse(code, bins):
+def seed_warehouse(code, bins, sku=SKU):
     _, warehouse = inventory(WAREHOUSES, 201, method="POST", body={"code": code, "name": code})
     root = WAREHOUSES + "/" + warehouse["id"]
     _, locations = inventory(root + "/locations", 200)
@@ -47,7 +47,7 @@ def seed_warehouse(code, bins):
     # Fixture opening stock only. All placement and commitment effects below
     # are performed by the public Inventory API.
     pool = {"tenantId": TENANT, "organizationId": ORGANIZATION, "warehouseId": warehouse["id"],
-            "catalogSku": SKU, "productRevision": "A", "unit": "EA"}
+            "catalogSku": sku, "productRevision": "A", "unit": "EA"}
     total = sum(quantity for _, quantity in bins) + 2
     mongo_eval(COMPOSE, (
         "db.getSiblingDB('inventory').balances.insertOne("
@@ -63,7 +63,7 @@ def seed_warehouse(code, bins):
         placed[bin_code] = location["id"]
         inventory(root + "/stock-placements", 201, method="POST", body={
             "movement_id": str(uuid4()), "location_id": location["id"], "expected_revision": revision,
-            "sku": SKU, "revision": "A", "direction": "put_away", "quantity": str(quantity),
+            "sku": sku, "revision": "A", "direction": "put_away", "quantity": str(quantity),
         })
     return placed, {"warehouse_id": warehouse["id"], "expected_warehouse_revision": revision,
                     "expected_order_revision": 2}
