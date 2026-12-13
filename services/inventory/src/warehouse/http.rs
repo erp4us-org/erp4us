@@ -19,6 +19,7 @@ use std::{future::Future, time::Duration};
 use uuid::Uuid;
 
 mod count;
+mod kanban;
 
 const READ: &str = "inventory.warehouse.read";
 const WRITE: &str = "inventory.warehouse.write";
@@ -33,7 +34,7 @@ const READ_RESERVATION: &str = "inventory.warehouse-stock.reservation.read";
 const SETTLE_RESERVATION: &str = "inventory.warehouse-stock.settle";
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
-    count::routes(router)
+    kanban::routes(count::routes(router))
         .route(
             "/v1/inventory/order-admissions/{order_id}/{line_id}",
             get(get_order_admission).put(admit_order),

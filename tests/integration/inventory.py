@@ -7,6 +7,7 @@ import subprocess
 from uuid import uuid4
 
 from fixture_mongo import fixture_replica_set
+from inventory_kanban import prove_kanban
 from inventory_runtime import prove_runtime
 from inventory_stock_counts import prove_stock_counts
 from inventory_stock_threshold import prove_stock_threshold
@@ -71,3 +72,4 @@ with fixture_replica_set('inventory') as (uri, mongo, internal_uri):
     prove_warehouse_layout(inventory, env, mongo, db)
     prove_stock_directory(inventory, env, mongo, db)
     prove_stock_counts(inventory, env, mongo, db)
+    prove_kanban(inventory, env, mongo, db)

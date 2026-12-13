@@ -3,6 +3,7 @@
 mod directory;
 mod http;
 mod journal;
+mod kanban;
 pub(crate) mod order_admission;
 #[cfg(any(
     test,

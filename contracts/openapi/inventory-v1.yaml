@@ -6,6 +6,149 @@ info:
 security:
   - AccessToken: []
 paths:
+  /v1/inventory/kanban/replenishment-points/{point_id}:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - { in: path, name: point_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getKanbanReplenishmentPoint
+      description: Requires inventory.kanban.read. Read the current scoped configuration, including disabled points.
+      responses:
+        '200': { $ref: '#/components/responses/KanbanPoint' }
+        '400': { description: Invalid scope or identifier. }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing permission in the verified scope. }
+        '404': { description: No point in the verified scope. }
+        '503': { description: Storage unavailable. }
+    put:
+      operationId: putKanbanReplenishmentPoint
+      description: >
+        Requires inventory.kanban.setup. Use expected_revision 0 to create an active point
+        at revision 1. Later edits advance the revision and may disable or reactivate the point.
+        Active terms require distinct active bins in active warehouses of the verified scope.
+        Edits do not change terms frozen on existing requests. A disabled point pauses
+        outstanding requests and refuses new signals. To disable, submit unchanged terms for
+        the current revision; reactivation permits explicit fulfillment
+        from the original frozen positions if they are still eligible.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KanbanSetup' }
+      responses:
+        '200': { $ref: '#/components/responses/KanbanPoint' }
+        '201': { $ref: '#/components/responses/KanbanPoint' }
+        '400': { description: Invalid scope or configuration. }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing permission in the verified scope. }
+        '404': { description: Unknown scoped point or bin. }
+        '409': { description: Stale point revision or inactive warehouse or bin. }
+        '413': { description: Command exceeds the body limit. }
+        '415': { description: Unsupported media type. }
+        '503': { description: Write outcome unavailable; read the point before retrying. }
+  /v1/inventory/kanban/requests:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+    get:
+      operationId: listKanbanReplenishmentRequests
+      description: >
+        Requires inventory.kanban.read. Browse scoped requests in ascending UUID order.
+        Filters are exact and can be combined. Reuse the filters with next_after for the
+        next page. Pages reflect current committed state and are not a frozen export.
+      parameters:
+        - { in: query, name: point_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: status, schema: { $ref: '#/components/schemas/KanbanStatus' } }
+        - { in: query, name: after, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 50, default: 50 } }
+      responses:
+        '200':
+          description: Scoped request page
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows, next_after]
+                properties:
+                  rows: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/KanbanRequest' } }
+                  next_after: { $ref: '#/components/schemas/NullableLocationId' }
+        '400': { description: 'Invalid scope, filter or cursor.' }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing permission in the verified scope. }
+        '503': { description: Storage unavailable. }
+    post:
+      operationId: signalKanbanEmptyContainer
+      description: >
+        Requires inventory.kanban.signal. The caller supplies one stable request_id per
+        empty-container occurrence, unique within the tenant and organization. The first
+        signal freezes the active point's terms at expected_point_revision. It does not hold
+        or move stock. The original actor's identical retry returns the saved request and its
+        current status even after disablement or completion; changed intent or actor conflicts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KanbanSignal' }
+      responses:
+        '200': { $ref: '#/components/responses/KanbanRequest' }
+        '201': { $ref: '#/components/responses/KanbanRequest' }
+        '400': { description: Invalid scope or signal. }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing permission in the verified scope. }
+        '404': { description: No point in the verified scope. }
+        '409': { description: 'Stale or disabled point, inactive bin, or changed replay.' }
+        '413': { description: Command exceeds the body limit. }
+        '415': { description: Unsupported media type. }
+        '503': { description: Signal outcome unavailable; read or retry exactly. }
+  /v1/inventory/kanban/requests/{request_id}:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/KanbanRequestId'
+    get:
+      operationId: getKanbanReplenishmentRequest
+      description: Requires inventory.kanban.read. Read the frozen terms, status and any committed movement link.
+      responses:
+        '200': { $ref: '#/components/responses/KanbanRequest' }
+        '400': { description: Invalid scope or identifier. }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing permission in the verified scope. }
+        '404': { description: No request in the verified scope. }
+        '503': { description: Storage unavailable. }
+  /v1/inventory/kanban/requests/{request_id}/fulfillment:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/KanbanRequestId'
+    put:
+      operationId: fulfillKanbanReplenishmentRequest
+      description: >
+        Requires inventory.kanban.fulfill. Move one configured container of free stock
+        between the frozen positions using the current layout and exact stock revisions.
+        Use stock_revision 0 for an absent destination row or a historical unversioned
+        position. Completion, balances and immutable movement evidence commit together.
+        An identical retry by the original fulfiller returns the completion; a different
+        actor or changed snapshots conflict once completed. A rejected attempt does not
+        complete the request. This is a stock movement within the verified organization.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KanbanFulfill' }
+      responses:
+        '200': { $ref: '#/components/responses/KanbanRequest' }
+        '201': { $ref: '#/components/responses/KanbanRequest' }
+        '400': { description: Invalid scope or command. }
+        '401': { description: Missing or invalid bearer token. }
+        '403': { description: Missing permission in the verified scope. }
+        '404': { description: No request or frozen position in the verified scope. }
+        '409': { description: 'Disabled point, inactive position, insufficient free stock, stale snapshot or changed replay.' }
+        '413': { description: Command exceeds the body limit. }
+        '415': { description: Unsupported media type. }
+        '503': { description: Fulfillment outcome unavailable; read the request or retry exactly. }
   /v1/inventory/order-admissions/{order_id}/{line_id}:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -1252,6 +1395,11 @@ components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
   parameters:
+    KanbanRequestId:
+      in: path
+      name: request_id
+      required: true
+      schema: { $ref: '#/components/schemas/CanonicalId' }
     StockCountId:
       in: path
       name: count_id
@@ -1315,6 +1463,20 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    KanbanPoint:
+      description: Current scoped Kanban replenishment point
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/KanbanPoint' }
+    KanbanRequest:
+      description: Scoped Kanban request with frozen terms and any committed movement
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/KanbanRequest' }
     WarehouseStockCountResult:
       description: Recorded count with its current posting status. Status 201 records a new count.
       headers:
@@ -1452,6 +1614,101 @@ components:
               event_id: { type: string, format: uuid }
               state: { enum: [pending, published] }
   schemas:
+    KanbanBin:
+      type: object
+      additionalProperties: false
+      required: [warehouse_id, location_id]
+      properties:
+        warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+        location_id: { $ref: '#/components/schemas/CanonicalId' }
+    KanbanTerms:
+      type: object
+      additionalProperties: false
+      required: [source, destination, sku, revision, unit, container_quantity]
+      properties:
+        source: { $ref: '#/components/schemas/KanbanBin' }
+        destination: { $ref: '#/components/schemas/KanbanBin' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/ExecutionRevision' }
+        unit: { type: string, const: EA }
+        container_quantity:
+          $ref: '#/components/schemas/ExecutionPieces'
+          description: Whole EA per container, from 1 through 1000000.
+    KanbanPoint:
+      type: object
+      required: [point_id, revision, active, terms, configured_by, configured_at]
+      properties:
+        point_id: { $ref: '#/components/schemas/CanonicalId' }
+        revision: { $ref: '#/components/schemas/LayoutRevision' }
+        active: { type: boolean }
+        terms: { $ref: '#/components/schemas/KanbanTerms' }
+        configured_by: { $ref: '#/components/schemas/CanonicalId' }
+        configured_at: { type: string, format: date-time }
+    KanbanSetup:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, active, terms]
+      properties:
+        expected_revision: { type: integer, minimum: 0, maximum: 2147483647 }
+        active: { type: boolean }
+        terms: { $ref: '#/components/schemas/KanbanTerms' }
+      if:
+        properties:
+          expected_revision: { const: 0 }
+      then:
+        properties:
+          active: { const: true }
+    KanbanSignal:
+      type: object
+      additionalProperties: false
+      required: [request_id, point_id, expected_point_revision]
+      properties:
+        request_id: { $ref: '#/components/schemas/CanonicalId' }
+        point_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_point_revision: { $ref: '#/components/schemas/LayoutRevision' }
+    KanbanStatus:
+      type: string
+      enum: [outstanding, completed]
+    KanbanFulfill:
+      type: object
+      additionalProperties: false
+      required: [source_snapshot, destination_snapshot]
+      properties:
+        source_snapshot: { $ref: '#/components/schemas/WarehouseStockCountSnapshot' }
+        destination_snapshot: { $ref: '#/components/schemas/WarehouseStockCountSnapshot' }
+    KanbanCompletion:
+      type: object
+      required: [movement_id, fulfilled_by, fulfilled_at, source_snapshot, destination_snapshot]
+      properties:
+        movement_id: { $ref: '#/components/schemas/CanonicalId' }
+        fulfilled_by: { $ref: '#/components/schemas/CanonicalId' }
+        fulfilled_at: { type: string, format: date-time }
+        source_snapshot: { $ref: '#/components/schemas/WarehouseStockCountSnapshot' }
+        destination_snapshot: { $ref: '#/components/schemas/WarehouseStockCountSnapshot' }
+    KanbanRequest:
+      type: object
+      required: [request_id, point_id, point_revision, terms, status, signaled_by, signaled_at, completion]
+      properties:
+        request_id: { $ref: '#/components/schemas/CanonicalId' }
+        point_id: { $ref: '#/components/schemas/CanonicalId' }
+        point_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        terms: { $ref: '#/components/schemas/KanbanTerms' }
+        status: { $ref: '#/components/schemas/KanbanStatus' }
+        signaled_by: { $ref: '#/components/schemas/CanonicalId' }
+        signaled_at: { type: string, format: date-time }
+        completion:
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/KanbanCompletion' }
+      if:
+        properties:
+          status: { const: completed }
+      then:
+        properties:
+          completion: { $ref: '#/components/schemas/KanbanCompletion' }
+      else:
+        properties:
+          completion: { type: 'null' }
     SettleOrderWarehouseCommitment:
       type: object
       additionalProperties: false

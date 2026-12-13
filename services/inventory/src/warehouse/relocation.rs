@@ -1,7 +1,7 @@
 //! Atomic transfers of located stock between two warehouses of one scope.
 //! Holds, the unlocated pool and ownership stay untouched: only free
 //! physical stock moves from one bin to another.
-use super::{Reject, journal, stock, store};
+use super::{Layout, Reject, journal, stock, store};
 use crate::{netting::Item, stock_admission};
 use erp4us_identity::Scope;
 use futures_util::FutureExt;
@@ -34,41 +34,55 @@ pub(super) async fn post(
     scope: Scope,
     command: Relocation,
 ) -> Result<(stock::Posted, bool)> {
-    if command.source.warehouse == command.destination.warehouse || command.quantity <= 0 {
-        return Err(Error::custom(Reject::Invalid));
-    }
     let movement_id = command.movement_id;
     let created =
         stock_admission::transaction(db, (db, scope, command), |session, (db, scope, command)| {
-            post_once(db, session, *scope, command).boxed()
+            post_once(db, session, *scope, command, None).boxed()
         })
         .await?;
     Ok((stock::Posted { movement_id }, created))
 }
 
-async fn post_once(
+pub(super) async fn lock_layouts(
+    db: &Database,
+    session: &mut ClientSession,
+    scope: Scope,
+    from: Uuid,
+    to: Uuid,
+) -> Result<(Layout, Layout)> {
+    let source_key = store::key(scope, from);
+    let destination_key = store::key(scope, to);
+    // Both warehouse fences are taken in one global order.
+    if from < to {
+        let source = store::load_for_update(db, &source_key, session).await?;
+        Ok((
+            source,
+            store::load_for_update(db, &destination_key, session).await?,
+        ))
+    } else {
+        let destination = store::load_for_update(db, &destination_key, session).await?;
+        Ok((
+            store::load_for_update(db, &source_key, session).await?,
+            destination,
+        ))
+    }
+}
+
+pub(super) async fn post_once(
     db: &Database,
     session: &mut ClientSession,
     scope: Scope,
     command: &Relocation,
+    expected_stock: Option<[i32; 2]>,
 ) -> Result<bool> {
     let (from, to) = (&command.source, &command.destination);
+    if from.warehouse == to.warehouse || command.quantity <= 0 {
+        return Err(Error::custom(Reject::Invalid));
+    }
     let source_key = store::key(scope, from.warehouse);
     let destination_key = store::key(scope, to.warehouse);
-    // Both warehouse fences are taken in one global order.
-    let (source_layout, destination_layout) = if from.warehouse < to.warehouse {
-        let source = store::load_for_update(db, &source_key, session).await?;
-        (
-            source,
-            store::load_for_update(db, &destination_key, session).await?,
-        )
-    } else {
-        let destination = store::load_for_update(db, &destination_key, session).await?;
-        (
-            store::load_for_update(db, &source_key, session).await?,
-            destination,
-        )
-    };
+    let (source_layout, destination_layout) =
+        lock_layouts(db, session, scope, from.warehouse, to.warehouse).await?;
     let from_stock = stock::stock_key(scope, from.warehouse, &command.item);
     let to_stock = stock::stock_key(scope, to.warehouse, &command.item);
     let source = from_stock.located_balance_id(from.location);
@@ -111,13 +125,17 @@ async fn post_once(
             return Err(Error::custom(Reject::Conflict));
         }
     }
+    let [issued, received] = stock::move_free(
+        db,
+        session,
+        [&source, &destination],
+        command.quantity,
+        expected_stock,
+    )
+    .await?;
     let reconciliation = Reconciliation {
-        source: PositionChange::read(
-            stock::shift(db, session, &source, true, -command.quantity).await?,
-        )?,
-        destination: PositionChange::read(
-            stock::shift(db, session, &destination, true, command.quantity).await?,
-        )?,
+        source: PositionChange::read(issued)?,
+        destination: PositionChange::read(received)?,
     };
     let reconciliation = bson::to_document(&reconciliation).map_err(Error::custom)?;
     let now = DateTime::now();

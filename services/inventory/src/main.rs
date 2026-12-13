@@ -58,7 +58,7 @@ enum Command {
     #[serde(rename = "cancel-stock-line.v1")]
     Cancel { order_id: Uuid, line_id: Uuid },
 }
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
 enum Unit {
     #[default]
     #[serde(rename = "EA")]

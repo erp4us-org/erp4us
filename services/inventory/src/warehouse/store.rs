@@ -127,6 +127,7 @@ pub(crate) async fn provision() -> io::Result<()> {
             )
             .await?;
         super::stock_count::provision(&db).await?;
+        super::kanban::provision(&db).await?;
         Ok::<(), Error>(())
     })
     .await
