@@ -12,7 +12,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
     post:
       operationId: stageDocumentUpload
-      description: Requires documents.upload and owner read and attach authorization for every proposed or current reference. Declares a new document or a new version and its expected checksum, size and media type. A repeated command_id with the identical declaration returns the original upload with 200 after authorization; a different declaration returns 409. A new version needs an unchanged current version.
+      description: Requires documents.upload and owner read and attach authorization for every proposed or current reference. Declares a new document or a new version and its expected checksum, size and media type. A repeated command_id with the identical declaration returns the original upload with 200 after authorization; a different declaration returns 409. A new version needs an unchanged current version. Replaying a released upload requires current owner read authorization.
       requestBody:
         required: true
         content:
@@ -133,13 +133,13 @@ paths:
       - $ref: '#/components/parameters/Id'
     get:
       operationId: getDocument
-      description: Requires documents.document.read and owner authorization for at least one reference. Otherwise the document is reported as not found.
+      description: Requires documents.document.read and current owner read authorization for every reference. Otherwise the document is reported as not found or the owner is reported as unavailable.
       responses:
         '200': { $ref: '#/components/responses/Document' }
         default: { $ref: '#/components/responses/Failure' }
     patch:
       operationId: updateDocumentMetadata
-      description: Requires documents.metadata.write. Changes only metadata, never stored bytes or versions. An empty description or category clears it.
+      description: Requires documents.metadata.write and current owner read authorization. Changes only metadata, never stored bytes or versions. An empty description or category clears it.
       requestBody:
         required: true
         content:
@@ -157,7 +157,7 @@ paths:
       - $ref: '#/components/parameters/Id'
     get:
       operationId: listDocumentVersions
-      description: Requires documents.document.read. Returns every immutable version in ascending order.
+      description: Requires documents.document.read and current owner read authorization. Returns the first 1000 immutable versions in ascending order; an individual version remains addressable by number.
       responses:
         '200':
           description: The version history
