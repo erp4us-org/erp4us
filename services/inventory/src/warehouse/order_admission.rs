@@ -2,6 +2,8 @@
 //! reservation. Only one representation can claim that line.
 mod sales;
 pub(super) mod settlement;
+#[cfg(test)]
+mod fulfillment;
 
 use super::{Reject, stock, store};
 use crate::{consumer::ConfirmedOrder, line_key, netting::Item, preview, stock_admission};
@@ -52,7 +54,7 @@ pub(super) struct Admission {
     commitments: Vec<Commitment>,
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Commitment {
     location_id: Uuid,
