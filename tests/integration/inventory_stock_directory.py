@@ -9,7 +9,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import identity_fixture as identity
-from inventory_stock_counts import RECORD, RECONCILE, adjustment_request, observation, quantities
+from inventory_stock_counts import RECORD, RECONCILE, adjustment_request, compete, observation, quantities
 from inventory_stock_threshold import inventory_http
 from inventory_warehouses import (
     BASE, JOURNAL, PLACE, READ, RESERVE, REVERSE, STOCK, TRANSFER, WRITE,
@@ -318,8 +318,13 @@ def exercise_reconciliation(port, mongo, db, state):
                            ({"quantity": "16"}, 409), ({"tenant_id": SCOPE["other_tenant"]}, 400)):
         request(port, source, status, method="POST", body=move | fields)
     request(port, source, 404, method="POST", body=move, tenant=SCOPE["other_tenant"])
-    assert request(port, source, 201, method="POST", body=move)[1] == {"movement_id": move["movement_id"]}
-    request(port, source, 200, method="POST", body=move)
+
+    def submit():
+        status, posted = request(port, source, (200, 201), method="POST", body=move)
+        assert posted == {"movement_id": move["movement_id"]}
+        return status
+
+    assert sorted(compete(submit, submit)) == [200, 201]
     request(port, source, 409, method="POST", body=move | {"reason": "Changed reason"})
     request(port, source, 409, method="POST", body=move, subject="synthetic-editor")
     for count_path in counts:
@@ -358,21 +363,26 @@ def exercise_reconciliation(port, mongo, db, state):
 
     exercise_destination_failures(port, mongo, db, north, south, move)
     exercise_historical_transfer(port, mongo, db, north, south, move)
+    request(port, south["root"], 200, method="PUT", body={
+        "expected_revision": south["revision"], "name": "South Assembly", "active": True,
+    })
     return move, detail
 
 
 def exercise_destination_failures(port, mongo, db, north, south, move):
-    west = make_warehouse(port, "WEST", ["BIN"])
+    west = make_warehouse(port, "WEST", ["BIN", "SPARE"])
+    seed(mongo, db, west, "BIN", "TRANSFER-575", "A", 9)
     source, destination = north["root"] + "/stock-transfers", south["root"] + "/stock-transfers"
     request(port, west["root"] + "/stock-transfers", 409, method="POST", body=move | {
         "expected_revision": west["revision"], "source_location_id": west["location"]["BIN"],
     })
+    assert position(port, west, "BIN")["total"] == quantities(9)
     request(port, destination, 409, method="POST", body=move | {
         "source_location_id": south["location"]["DOCK"], "expected_revision": south["revision"],
         "destination_location_id": north["location"]["AISLE-1"], "destination_expected_revision": north["revision"],
         "destination_warehouse_id": north["id"],
     })
-    bin_id = west["location"]["BIN"]
+    bin_id = west["location"]["SPARE"]
     closed = request(port, west["root"] + "/locations/" + bin_id, 200, method="PUT", body={
         "expected_revision": west["revision"], "name": "Closed bin", "active": False,
     })[1]
