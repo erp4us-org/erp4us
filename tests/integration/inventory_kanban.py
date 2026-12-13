@@ -119,8 +119,8 @@ def discard_reply(port, path, method, command, subject):
 
 def observe_snapshots(port, terms, absent_destination_revision):
     return {
-        "source_snapshot": stock(port, terms["source"])["count_snapshot"],
-        "destination_snapshot": stock(port, terms["destination"]).get("count_snapshot") or {
+        "source_snapshot": stock(port, terms["source"], terms["revision"])["count_snapshot"],
+        "destination_snapshot": stock(port, terms["destination"], terms["revision"]).get("count_snapshot") or {
             "warehouse_revision": absent_destination_revision, "stock_revision": 0,
         },
     }
@@ -279,6 +279,27 @@ def assert_journal(port, result, fulfiller):
         assert cross_detail["reconciliation"]["destination"]["after"]["physical"] == "1000"
 
 
+def assert_rollback(port, terms, mongo, db):
+    source, destination = terms["source"], terms["destination"]
+    key = dict(tenantId=identity.TENANT, organizationId=identity.ORGANIZATION,
+               warehouseId=destination["warehouse_id"], locationId=destination["location_id"],
+               item=dict(catalogSku=SKU, productRevision="B", unit="EA"))
+    mongo(db + f"""dbi.balances.insertOne({{_id:{json.dumps(key)}, schemaVersion:1,
+                      onHand:NumberInt(2147483647), available:NumberInt(2147483647)}});""")
+    point, request_id = new_id(), new_id()
+    setup(port, point, terms)
+    signal(port, {"request_id": request_id, "point_id": point, "expected_point_revision": 1})
+    before = stock(port, source, "B")
+    journal_path = root(source) + "/stock-movements"
+    journal_before = request(port, journal_path, 200, subject=OPERATOR)[1]
+    fulfill(port, request_id, observe_snapshots(port, terms, 3), 409)
+    assert stock(port, source, "B") == before
+    assert stock(port, destination, "B")["total"] == quantities(2147483647)
+    assert request(port, journal_path, 200, subject=OPERATOR)[1] == journal_before
+    saved = request(port, detail(request_id), 200, subject=READER)[1]
+    assert saved["status"] == "outstanding" and saved["completion"] is None
+
+
 def prove_kanban(inventory, env, mongo, db):
     with TemporaryDirectory() as directory:
         env, fulfiller = configure_auth(directory, env)
@@ -327,4 +348,5 @@ def prove_kanban(inventory, env, mongo, db):
             assert stock(port, source)["total"] == quantities(700, 200)
             assert stock(port, local)["total"] == quantities(100)
             assert_journal(port, same_request[0][1], fulfiller)
+            assert_rollback(port, local_terms | {"revision": "B", "container_quantity": "20"}, mongo, db)
     print("Managed Kanban signals, free-stock replenishment, scope, restart and linked journal passed")

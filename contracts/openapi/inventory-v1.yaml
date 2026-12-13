@@ -1629,11 +1629,10 @@ components:
         source: { $ref: '#/components/schemas/KanbanBin' }
         destination: { $ref: '#/components/schemas/KanbanBin' }
         sku: { $ref: '#/components/schemas/ExecutionSku' }
-        revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
+        revision: { $ref: '#/components/schemas/ExecutionRevision' }
         unit: { type: string, const: EA }
         container_quantity:
-          type: string
-          pattern: '^(?:[1-9][0-9]{0,5}|1000000)(?![\s\S])'
+          $ref: '#/components/schemas/ExecutionPieces'
           description: Whole EA per container, from 1 through 1000000.
     KanbanPoint:
       type: object
