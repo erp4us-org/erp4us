@@ -13,6 +13,8 @@ pub(crate) enum Denied {
     Unavailable,
 }
 
+pub(crate) struct LockedBin(Document);
+
 pub(crate) fn denial(error: &mongodb::error::Error) -> Option<Denied> {
     match error.get_custom::<Reject>()? {
         Reject::Missing => Some(Denied::Missing),
@@ -28,7 +30,7 @@ pub(crate) async fn lock_destination(
     warehouse: Uuid,
     location: Uuid,
     item: &Item,
-) -> Result<Document> {
+) -> Result<LockedBin> {
     let layout = store::load_for_update(db, &store::key(scope, warehouse), session).await?;
     let bin = layout
         .location(location)
@@ -36,7 +38,9 @@ pub(crate) async fn lock_destination(
     if !layout.warehouse.active || !bin.active {
         return Err(mongodb::error::Error::custom(Reject::Conflict));
     }
-    Ok(stock::stock_key(scope, warehouse, item).located_balance_id(location))
+    Ok(LockedBin(
+        stock::stock_key(scope, warehouse, item).located_balance_id(location),
+    ))
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,10 +72,10 @@ impl BinStock {
 pub(crate) async fn receive(
     db: &Database,
     session: &mut ClientSession,
-    locked_bin: &Document,
+    locked_bin: &LockedBin,
     quantity: i32,
 ) -> Result<BinStock> {
-    let (before, after) = stock::receive_held(db, session, locked_bin, quantity)
+    let (before, after) = stock::receive_held(db, session, &locked_bin.0, quantity)
         .await?
         .located_states()?;
     Ok(BinStock { before, after })

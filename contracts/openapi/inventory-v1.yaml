@@ -1794,8 +1794,6 @@ components:
             movement_id: { $ref: '#/components/schemas/CanonicalId' }
             receipt_id: { $ref: '#/components/schemas/CanonicalId' }
             plan_id: { $ref: '#/components/schemas/CanonicalId' }
-            purchase_order_id: { $ref: '#/components/schemas/CanonicalId', description: Recorded for located purchase receipts. }
-            purchase_line_id: { $ref: '#/components/schemas/CanonicalId', description: Recorded for located purchase receipts. }
             posting_id: { $ref: '#/components/schemas/CanonicalId' }
             dispatch_id: { $ref: '#/components/schemas/CanonicalId' }
             reverses: { $ref: '#/components/schemas/CanonicalId' }

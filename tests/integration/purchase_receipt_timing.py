@@ -196,6 +196,8 @@ def exercise():
             row = next(row for row in movements if row["references"]["receipt_id"] == receipt["receipt_id"])
             quantities = {"physical": amount, "reserved": amount, "available": "0"}
             assert receipt["destination"] == destination
+            allocation = receipt["allocation_after"]
+            assert (allocation["purchase_order_id"], allocation["purchase_line_id"]) == (po, line_id)
             assert receipt["bin_stock"] == {"before": None, "after": {**quantities, "stock_revision": 1}}
             bin_state = stock(destination)
             assert bin_state["total"] == quantities
@@ -203,8 +205,7 @@ def exercise():
             assert row["kind"] == "purchase-receipt" and row["warehouse_delta"] == amount
             assert row["source"] is None and row["destination"] == {"location_id": destination["location_id"]}
             assert row["item"] == item
-            assert row["references"] == {"receipt_id": receipt["receipt_id"], "plan_id": plan["id"],
-                                         "purchase_order_id": po, "purchase_line_id": line_id}
+            assert row["references"] == {"receipt_id": receipt["receipt_id"], "plan_id": plan["id"]}
 
     verify_stock_and_journal()
 

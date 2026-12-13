@@ -314,10 +314,6 @@ struct References {
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    purchase_order_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    purchase_line_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     posting_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dispatch_id: Option<Uuid>,
@@ -430,8 +426,6 @@ impl Movement {
             references: References {
                 receipt_id: uuid(key, "receiptId")?,
                 plan_id: uuid(plan, "planId")?,
-                purchase_order_id,
-                purchase_line_id,
                 posting_id: uuid(document, "postingId")?,
                 dispatch_id: uuid(key, "dispatchId")?,
                 ..References::default()

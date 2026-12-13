@@ -62,8 +62,9 @@ stock in the selected bin, leaves free stock unchanged and advances the bin's
 stock revision. The response retains that transaction's `bin_stock.before`
 and `bin_stock.after` evidence; `before: null` means there was no recorded
 balance for the exact item. The warehouse journal records a single positive
-purchase receipt with its destination and receipt, plan and purchase line
-references. Unlocated and bin lots both consume the same line limit.
+purchase receipt with its destination, receipt ID and plan ID. The receipt
+response links those facts to the exact purchase order and line. Unlocated
+and bin lots both consume the same line limit.
 The existing receipt outbox and Procurement checkpoint keep their v1 shape.
 
 This slice uses the legacy issued whole-EA waiting-plan line, including an

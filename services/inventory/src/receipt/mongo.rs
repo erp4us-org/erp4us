@@ -192,7 +192,7 @@ enum PostingStock {
         filter: Document,
         physical_on_hand: Option<i32>,
     },
-    Bin(Document),
+    Bin(bins::LockedBin),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -874,7 +874,7 @@ impl Store {
         session: &mut ClientSession,
         command: Command,
         destination: &StockKey,
-    ) -> Result<Option<Document>, Step> {
+    ) -> Result<Option<bins::LockedBin>, Step> {
         let Some(bin) = command.bin else {
             return Ok(None);
         };
