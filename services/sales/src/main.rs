@@ -17,9 +17,14 @@ use axum::{
 };
 use domain::{CreateDraft, Draft};
 use erp4us_identity::{Auth, Denial, Scope};
-use mongodb::Client;
+use erp4us_service_runtime::{
+    config,
+    lifecycle::{Lifecycle, ShutdownSignal},
+    mongo::{self, Ping},
+    telemetry,
+};
 use serde::{Deserialize, Serialize};
-use std::{env, io};
+use std::{env, io, sync::Arc, time::Duration};
 use store::{Confirm, ConfirmOrder, Insert, SavedOrder, Store};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -217,13 +222,13 @@ fn storage(_: mongodb::error::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 
-fn required(key: &str) -> io::Result<String> {
-    env::var(key).map_err(|_| io::Error::other(format!("{key} is required")))
+fn required(key: &'static str) -> io::Result<String> {
+    config::required(key).map_err(io::Error::other)
 }
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    tracing_subscriber::fmt().json().init();
+    telemetry::init_json().map_err(io::Error::other)?;
     match env::args().nth(1).as_deref() {
         None => serve().await,
         Some("relay") => delivery::relay(open_orders().await?).await,
@@ -247,9 +252,9 @@ async fn main() -> io::Result<()> {
 
 async fn open_orders() -> io::Result<Store> {
     let uri = required("SALES_MONGODB_URI")?;
-    let db = Client::with_uri_str(uri)
+    let db = mongo::open_client(&uri, Duration::from_secs(5))
         .await
-        .map_err(|_| io::Error::other("Invalid Sales storage configuration"))?
+        .map_err(io::Error::other)?
         .database("sales");
     Store::open(db)
         .await
@@ -271,17 +276,24 @@ async fn serve() -> io::Result<()> {
         Some(binding) => store::dispatch::router(auth.clone(), &orders, binding).await?,
         None => Router::new(),
     };
-    let ready = orders.clone();
-    let listener = tokio::net::TcpListener::bind(
-        env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8092".into()),
-    )
-    .await?;
+    let client = orders.database().client().clone();
+    let ping = Arc::new(Ping::new(orders.database().clone()));
+    let lifecycle = Lifecycle::default();
+    let probe_lifecycle = lifecycle.clone();
+    let bind = config::parse_or("ERP4US_BIND", String::from("127.0.0.1:8092"))
+        .map_err(io::Error::other)?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let signal = ShutdownSignal::install()?;
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/health/ready",
             get(move || async move {
-                if ready.ready().await {
+                if probe_lifecycle
+                    .readiness(Duration::from_secs(1), async || ping.check().await)
+                    .await
+                    .is_ok()
+                {
                     StatusCode::NO_CONTENT
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -316,6 +328,16 @@ async fn serve() -> io::Result<()> {
         });
     #[cfg(feature = "preview-execution-proof")]
     let router = router.merge(dispatch);
+    lifecycle.mark_started();
     tracing::info!("Sales listening");
-    axum::serve(listener, router).await
+    let result = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            signal.recv().await;
+            lifecycle.begin_shutdown();
+        })
+        .await;
+    if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
+        tracing::warn!(%error, "Sales storage cleanup did not complete");
+    }
+    result
 }

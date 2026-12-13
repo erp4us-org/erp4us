@@ -251,8 +251,8 @@ impl Store {
         })
     }
 
-    pub(crate) async fn ready(&self) -> bool {
-        self.db.run_command(doc! {"ping": 1}).await.is_ok()
+    pub(crate) fn database(&self) -> &Database {
+        &self.db
     }
 
     pub(crate) async fn insert(&self, order: &SavedOrder) -> Result<Insert, Error> {

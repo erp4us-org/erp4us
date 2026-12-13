@@ -2850,6 +2850,9 @@ dependencies = [
  "axum",
  "erp4us-identity",
  "erp4us-messaging",
+ "erp4us-owner-http",
+ "erp4us-partner-catalog",
+ "erp4us-service-runtime",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -2860,7 +2863,6 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
