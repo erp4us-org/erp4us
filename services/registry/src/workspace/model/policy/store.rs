@@ -4,7 +4,10 @@ use mongodb::{
     Collection, Database,
     bson::{DateTime, Document, doc},
     error::{Error, ErrorKind, WriteFailure},
-    options::{Acknowledgment, CollectionOptions, ReadConcern, WriteConcern},
+    options::{
+        Acknowledgment, CollectionOptions, ReadConcern, ReadPreference, SelectionCriteria,
+        WriteConcern,
+    },
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -59,6 +62,7 @@ impl Store {
         let collection = database.collection_with_options(
             "workspace_model_policy_v1",
             CollectionOptions::builder()
+                .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
                 // A request starting after an acknowledged disable must not
                 // use an older majority snapshot from a former primary.
                 .read_concern(ReadConcern::linearizable())
