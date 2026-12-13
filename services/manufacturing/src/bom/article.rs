@@ -1,10 +1,13 @@
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_article_catalog::{
-    Article, AsyncClient, CatalogOptions, CatalogRequest, ClientError, Lifecycle, NewDocumentUse,
-    OwnerError, Scope as OwnerScope,
+    Article, AsyncClient, CATALOG_PATH, CatalogOptions, CatalogRequest, ClientError, Lifecycle,
+    NewDocumentUse, OwnerError, Scope as OwnerScope,
 };
 use erp4us_identity::Scope;
-use erp4us_owner_http::hyper_transport::{Error as TransportError, Peer};
+use erp4us_owner_http::{
+    Method, Request,
+    hyper_transport::{Error as TransportError, Peer},
+};
 use std::{collections::BTreeMap, env, sync::OnceLock, time::Duration};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -31,11 +34,15 @@ fn client(bearer: &HeaderValue, scope: Scope) -> Result<AsyncClient<'_>, StatusC
     Ok(AsyncClient::new(
         peer().ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
         bearer,
-        OwnerScope {
-            tenant_id: scope.tenant,
-            organization_id: scope.organization,
-        },
+        owner_scope(scope),
     ))
+}
+
+fn owner_scope(scope: Scope) -> OwnerScope {
+    OwnerScope {
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+    }
 }
 
 fn owner_status(error: ClientError<TransportError>) -> StatusCode {
@@ -75,6 +82,9 @@ pub(crate) async fn facts(
     scope: Scope,
     sku: &str,
 ) -> Result<Option<Facts>, StatusCode> {
+    if super::valid_sku(sku) && sku.bytes().all(|byte| byte == b'-') {
+        return reject_hyphen_only_catalog_query(bearer, scope, sku).await;
+    }
     let request = CatalogRequest::new(CatalogOptions {
         query: Some(sku.to_owned()),
         limit: Some(10),
@@ -97,6 +107,31 @@ pub(crate) async fn facts(
             new_document_use: item.management.new_document_use,
             replacement_count: item.management.replacement_count,
         }))
+}
+
+/// An all-hyphen SKU is valid for exact lookup, but has no catalog search terms.
+/// The SDK rejects it locally; Master Data authorizes it before returning 422.
+/// Keep that owner decision observable even when the local policy permits the call.
+async fn reject_hyphen_only_catalog_query(
+    bearer: &HeaderValue,
+    scope: Scope,
+    sku: &str,
+) -> Result<Option<Facts>, StatusCode> {
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let request = Request::encode(
+        Method::Post,
+        CATALOG_PATH.into(),
+        Some(&serde_json::json!({ "query": sku, "limit": 10 })),
+    )
+    .map_err(|_| unavailable)?;
+    let reply = peer()
+        .ok_or(unavailable)?
+        .send(bearer, owner_scope(scope), request, 65_536, &[401, 403])
+        .await
+        .map_err(|_| unavailable)?;
+    Err(owner_status(ClientError::Owner(OwnerError::from_status(
+        reply.response.status,
+    ))))
 }
 
 /// Looks up distinct SKUs with bounded concurrency; one failure fails the batch.

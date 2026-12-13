@@ -337,6 +337,19 @@ def article_read_checks(call, md):
     expect(call, 404, "GET", f"{BOMS}/SCOPE-PART/SDK", subject=AUTHOR, scope=B)
     expect(call, 404, "GET", f"{LEGACY}/SCOPE-PART/SDK", subject=READER, scope=B)
 
+    # This SKU is registrable and exact-searchable, but the catalog requires a search term.
+    hyphens = register(md, "---", "Hyphen-only fixture", scope=B)
+    exact = expect(md, 200, "GET", "/v1/articles:find-by-sku?sku=---", subject=AUTHOR, scope=B)
+    assert exact["id"] == hyphens["id"]
+    query = {"query": "---", "limit": 10}
+    rejected = expect(md, 422, "POST", catalog, query, subject=AUTHOR, scope=B)
+    assert rejected == {"status": 422, "detail": "Invalid Article search query"}
+    expect(md, 403, "POST", catalog, query, subject=READER, scope=B)
+    command = {"sku": "---", "revision": "SDK"}
+    expect(call, 503, "POST", BOMS, command, subject=AUTHOR, scope=B, error="unavailable")
+    expect(call, 403, "POST", BOMS, command, subject=READER, scope=B, error="forbidden")
+    expect(call, 404, "GET", f"{BOMS}/---/SDK", subject=AUTHOR, scope=B)
+
 
 def race_once(call, sku, lag=0):
     """Creates one scoped pin through the legacy and the draft API at once, with different content."""
