@@ -629,10 +629,16 @@ def garage_fault_proxy(s3):
                 self.send_header("Content-Type", upstream.getheader("Content-Type", "application/octet-stream"))
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                if fault == "stall-body" and self.command == "GET" and upstream.status == 200:
-                    self.wfile.write(body[:1])
-                    self.wfile.flush()
-                    stopped.wait(15)
+                if fault == "slow-body" and self.command == "GET" and upstream.status == 200:
+                    # Keep making progress so an idle-read guard alone would not end this GET.
+                    try:
+                        for offset in range(0, len(body), 2):
+                            self.wfile.write(body[offset:offset + 2])
+                            self.wfile.flush()
+                            if stopped.wait(0.5):
+                                break
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass  # The owner reached its whole-body deadline.
                 else:
                     self.wfile.write(body)
             finally:
@@ -739,11 +745,12 @@ def interrupted_image_checks(uri, directory, s3, mongo, internal, legacy):
             s3.put(key, data)
         assert call.ok(200, "GET", original) == data
 
-        # Headers and some bytes arrive, but GET must time out before serving them.
-        proxy.fault = "stall-body"
+        # Headers arrive and the stream makes progress, but GET still has a deadline.
+        proxy.fault = "slow-body"
         started = monotonic()
         assert call("GET", old_content)[0] == 503
-        assert 8 <= monotonic() - started < 15, "expected the full GET deadline to fire"
+        elapsed = monotonic() - started
+        assert 8 <= elapsed < 15, f"expected the full GET deadline to fire, took {elapsed:.2f}s"
 
 
 def management_checks(call):
