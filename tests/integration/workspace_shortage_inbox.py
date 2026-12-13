@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -149,7 +150,7 @@ async def commit_without_ack(url, passwords, env, inventory_env, count_rows):
     client = await nats.connect(url, user="provisioner", password=passwords["provisioner"])
     async with client:
         js = client.jetstream(timeout=3)
-        with registry(env) as (port, _):
+        with registry(env, stop_signal=signal.SIGTERM) as (port, _):
             access(port, INBOX, 503)
             await js.add_stream(StreamConfig(
                 name=STREAM, subjects=[SUBJECT], max_age=30 * 24 * 60 * 60,
