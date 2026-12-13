@@ -412,6 +412,15 @@ async fn mongo_located_receipts_preserve_holds_and_share_the_pool_receipt_limit(
     }
     let postings = db.collection::<Document>(POSTINGS);
     assert_eq!(postings.count_documents(doc! {}).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .allocation(last.sales, PLAN, PURCHASE)
+            .await
+            .unwrap()
+            .unwrap()
+            .held,
+        20
+    );
 
     let count_id = Uuid::new_v4();
     let (status, _, _) = call(Method::POST, &counts, json!({
@@ -441,6 +450,18 @@ async fn mongo_located_receipts_preserve_holds_and_share_the_pool_receipt_limit(
         Ok(ResultOfPosting::Replay(committed.clone()))
     );
     assert_eq!(post(last).await, Ok(Post::Replay(last_saved)));
+    assert_eq!(
+        store.allocation(last.sales, PLAN, PURCHASE).await,
+        Err(Failure::Rejected(Reject::PlanIneligible))
+    );
+    assert_eq!(
+        store
+            .receipt_checkpoint(last.selection(), &issued)
+            .await
+            .unwrap()
+            .accepted,
+        12
+    );
     assert_eq!(postings.count_documents(doc! {}).await.unwrap(), 1);
     assert_eq!(
         ready().await,

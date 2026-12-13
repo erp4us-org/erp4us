@@ -90,6 +90,9 @@ with its source bin, receipt ID and the shared posting and plan IDs. Physical
 and reserved stock decrease together; available stock and the original
 receipt and purchase history are unchanged. Any unlocated portion keeps the
 existing pool posting behavior. There is no stock transfer or ownership change.
+After a located row is consumed, its current allocation read returns
+`409 plan_ineligible`. The committed receipt checkpoint and exact receipt
+replay still report the original posting evidence.
 
 This is a source-built Preview path: Inventory uses `preview-receiving-proof`
 and `preview-execution-proof` with `ERP4US_INVENTORY_RECEIVING_PROOF=1` and

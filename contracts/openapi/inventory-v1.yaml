@@ -1073,8 +1073,9 @@ paths:
         independently of Procurement. This does not alter the original material-plan snapshot or
         material-plan.netted event. The view exists once a receipt binds the specified line;
         before then absence is not an assertion about order existence, available stock or balance.
-        In the Automation production proof, after Inventory posts the run, this read no longer presents
-        the receipt allocation as an eligible hold. Use the receipt checkpoint for posted receipt history.
+        After Inventory posts an Automation run or consumes the row's located receipt holds, this read no
+        longer presents the receipt allocation as an eligible hold. Use the receipt checkpoint for posted
+        receipt history.
         Response JSON bodies are bounded to 16 KiB.
       responses:
         '200':
@@ -1088,7 +1089,7 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped purchase receipt read grant }
         '404': { description: No matching recorded purchase receipt allocation in the authorized scope }
-        '409': { description: Automation production has posted and the waiting-row allocation is no longer current }
+        '409': { description: Production has posted and the waiting-row allocation is no longer current }
         '503': { description: Inventory allocation state cannot be safely read }
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/checkpoint:
     parameters:

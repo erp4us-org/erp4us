@@ -35,12 +35,16 @@ pub(in crate::receipt::mongo) struct Execution {
 }
 
 impl Execution {
-    pub(in crate::receipt::mongo) fn stock(self, item: &Item) -> Document {
-        stock_key(&StockKey {
+    fn stock_identity(self, item: &Item) -> StockKey {
+        StockKey {
             scope: self.sales.scope,
             warehouse: self.warehouse,
             item: item.clone(),
-        })
+        }
+    }
+
+    pub(in crate::receipt::mongo) fn stock(self, item: &Item) -> Document {
+        stock_key(&self.stock_identity(item))
     }
 }
 
@@ -86,6 +90,9 @@ impl Store {
         let (line, allocation) = records::read_line(&row)?;
         if line.binding.row != expected {
             return Err(Reject::InvalidState.into());
+        }
+        if row.contains_key(LOCATED_CONSUMPTION) {
+            return Err(Reject::PlanIneligible.into());
         }
         let pool =
             crate::receipt::subtract(allocation.held, line.located).ok_or(Reject::InvalidState)?;
@@ -161,6 +168,18 @@ impl Store {
         )
         .await
         .map_err(located_failure)?;
+        let row = row_key(&PlanRowKey {
+            sales: execution.sales,
+            plan: execution.plan,
+            stock: execution.stock_identity(item),
+        });
+        guard(
+            &self.db.collection::<Document>(LINES),
+            doc! {"_id": row, LOCATED_CONSUMPTION: {"$exists": false}},
+            doc! {LOCATED_CONSUMPTION: stamp.posting.to_string()},
+            session,
+        )
+        .await?;
         let ledger = self.db.collection::<Document>(LEDGER);
         let stock = execution.stock(item);
         // The receipt key can fund only one located production debit. The
