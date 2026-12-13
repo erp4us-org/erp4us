@@ -6,8 +6,14 @@ use axum::{
 };
 use erp4us_identity::{Auth, Denial, Principal};
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
-use std::{collections::HashMap, ffi::OsStr, fs::File, io, io::Read, sync::Arc};
+use serde_json::{Value, value::RawValue};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    fs::File,
+    io::{self, Read},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 const MAX_SCOPE_NAMES_BYTES: u64 = 1024 * 1024;
@@ -129,9 +135,9 @@ fn load_display_names(path: &OsStr) -> io::Result<HashMap<Uuid, String>> {
 
 fn configured_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     let name = String::deserialize(deserializer)?;
-    display_name(&name)
-        .map(|name| Some(name.to_owned()))
-        .ok_or_else(|| serde::de::Error::custom("Invalid session scope name"))
+    let name = display_name(&name)
+        .ok_or_else(|| serde::de::Error::custom("Invalid session scope name"))?;
+    Ok(Some(name.to_owned()))
 }
 
 fn load_scope_names(path: &OsStr) -> io::Result<ScopeNames> {
@@ -150,9 +156,14 @@ fn parse_scope_names(reader: impl Read) -> io::Result<ScopeNames> {
     if bytes.len() as u64 > MAX_SCOPE_NAMES_BYTES {
         return Err(invalid());
     }
-    let entries: Vec<ScopeNameEntry> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let entries: Vec<&RawValue> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let mut names = HashMap::new();
     for entry in entries {
+        // Serde also accepts positional arrays for derived structs by default.
+        if !entry.get().starts_with('{') {
+            return Err(invalid());
+        }
+        let entry: ScopeNameEntry = serde_json::from_str(entry.get()).map_err(|_| invalid())?;
         if (entry.tenant_name.is_none() && entry.organization_name.is_none())
             || names
                 .insert((entry.tenant_id, entry.organization_id), entry)
@@ -178,4 +189,74 @@ pub(crate) async fn read(State(session): State<Session>, headers: HeaderMap) -> 
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const TENANT: &str = "ddcae139-c1e8-47d2-8b48-349cb6f30ce5";
+    const ORGANIZATION: &str = "feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1";
+
+    #[test]
+    fn scope_names_allow_empty_configuration_and_independent_unicode_labels() {
+        assert!(parse_scope_names("[]".as_bytes()).unwrap().is_empty());
+        let input = json!([{
+            "tenant_id": TENANT,
+            "organization_id": ORGANIZATION,
+            "organization_name": format!("  {} ", "界".repeat(120)),
+        }])
+        .to_string();
+        let names = parse_scope_names(input.as_bytes()).unwrap();
+        let entry = &names[&(
+            Uuid::parse_str(TENANT).unwrap(),
+            Uuid::parse_str(ORGANIZATION).unwrap(),
+        )];
+        assert_eq!(entry.tenant_name, None);
+        assert_eq!(entry.organization_name, Some("界".repeat(120)));
+    }
+
+    #[test]
+    fn scope_names_reject_invalid_entries_with_a_redacted_error() {
+        let ids = format!(r#""tenant_id":"{TENANT}","organization_id":"{ORGANIZATION}""#);
+        let valid = format!(r#"{{{ids},"tenant_name":"Synthetic private value"}}"#);
+        let same_pair = valid.replace(ORGANIZATION, &ORGANIZATION.to_uppercase());
+        for invalid in [
+            format!("[{valid},{same_pair}]"),
+            format!("[{{{ids}}}]"),
+            format!(r#"[{{{ids},"tenant_name":"Name","tenant_name":"Duplicate"}}]"#),
+            format!(r#"[{{{ids},"tenant_name":"Name","organization_name":null}}]"#),
+            format!(r#"[{{{ids},"tenant_name":"Name","display_name":"Private"}}]"#),
+            format!(r#"[[ "{TENANT}", "{ORGANIZATION}", "Name", "Company" ]]"#),
+            format!("[{}]", valid.replace(TENANT, "invalid-uuid")),
+            format!("[{valid}"),
+        ] {
+            assert_invalid(&invalid);
+        }
+        for invalid_name in [
+            "   ".to_owned(),
+            "界".repeat(121),
+            TENANT.to_owned(),
+            "Private\nName".to_owned(),
+            "Private\u{202e}Name".to_owned(),
+        ] {
+            assert_invalid(
+                &json!([{
+                    "tenant_id": TENANT,
+                    "organization_id": ORGANIZATION,
+                    "organization_name": invalid_name,
+                }])
+                .to_string(),
+            );
+        }
+        assert_invalid(&format!("[]{}", " ".repeat(MAX_SCOPE_NAMES_BYTES as usize)));
+    }
+
+    fn assert_invalid(input: &str) {
+        let Err(error) = parse_scope_names(input.as_bytes()) else {
+            panic!("Invalid session scope name configuration accepted");
+        };
+        assert_eq!(error.to_string(), INVALID_SCOPE_NAMES);
+    }
 }

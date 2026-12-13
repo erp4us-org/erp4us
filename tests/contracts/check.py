@@ -1368,6 +1368,25 @@ v2_registry = registry.with_resources(
 # Resolve the additive owner operations and the pinned vocabulary locally.
 quote_fixture = load(ROOT / "examples/procurement/supplier-quote-draft-v1.json")
 master_data_api = yaml.safe_load(OPENAPI.read_text())
+session_operation = master_data_api["paths"]["/v1/session"]["get"]
+session_schema = session_operation["responses"]["200"]["content"]["application/json"]["schema"]
+verified_session = Draft202012Validator(session_schema, format_checker=FormatChecker())
+named_session = load(ROOT / "examples/identity/verified-session-v1.json")
+verified_session.validate(named_session)
+named_grant, = named_session["grants"]
+unnamed_grant = {key: named_grant[key] for key in ("tenant_id", "organization_id", "permissions")}
+verified_session.validate({"actor_id": named_session["actor_id"], "grants": [unnamed_grant]})
+for field in ("tenant_name", "organization_name"):
+    verified_session.validate({**named_session, "grants": [{**unnamed_grant, field: named_grant[field]}]})
+    for invalid in (None, "", 42, "界" * 121):
+        assert not verified_session.is_valid({**named_session, "grants": [{**named_grant, field: invalid}]})
+
+companies = load(ROOT.parent / "services/master-data/src/novamotion-companies-v2.json")
+assert load(ROOT / "examples/identity/novamotion-session-scope-names.json") == [
+    {"tenant_id": companies["tenant"], "organization_id": company["organization"],
+     "tenant_name": "NovaMotion", "organization_name": company["name"]}
+    for company in companies["companies"]
+]
 quote_registry = v2_registry.with_resource(OPENAPI.as_uri(), DRAFT202012.create_resource(master_data_api))
 roles_path = master_data_api["paths"]["/v1/articles/{id}/unit-roles"]
 assert roles_path["get"]["operationId"] == "getArticleUnitRoles"
