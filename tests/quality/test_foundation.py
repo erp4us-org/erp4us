@@ -46,35 +46,6 @@ class GuidanceTests(unittest.TestCase):
             self.assertEqual(len(messages), 2)
             self.assertIn("docs/engineering/no-such-standard.md", messages[0])
 
-    def test_retained_sdk_snapshot_rejects_drift_and_allows_reviewed_sync(self):
-        snapshot = "crates/erp4us-messaging"
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / snapshot / "src/lib.rs"
-            source.parent.mkdir(parents=True)
-            source.write_text("// original\n")
-            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-            subprocess.run(["git", "add", snapshot], cwd=root, check=True)
-            entries = subprocess.check_output(["git", "ls-files", "--stage", "-z", snapshot], cwd=root)
-            baseline = {snapshot: sha256(entries).hexdigest()}
-            check = guidance["check_sdk_snapshots"]
-
-            (root / snapshot / "AGENTS.md").write_text("# Snapshot guidance\n")
-            (root / "compose.yaml").write_text("services: {}\n")
-            self.assertEqual(check(root, baseline), [])
-            new_source = source.with_name("new.rs")
-            new_source.touch()
-            self.assertIn("retained SDK snapshot changed", check(root, baseline)[0])
-            new_source.unlink()
-            source.unlink()
-            self.assertIn("retained SDK snapshot changed", check(root, baseline)[0])
-            source.write_text("// synced\n")
-            self.assertIn("retained SDK snapshot changed", check(root, baseline)[0])
-            subprocess.run(["git", "add", str(source)], cwd=root, check=True)
-            self.assertIn("retained SDK snapshot changed", check(root, baseline)[0])
-            entries = subprocess.check_output(["git", "ls-files", "--stage", "-z", snapshot], cwd=root)
-            self.assertEqual(check(root, {snapshot: sha256(entries).hexdigest()}), [])
-
 
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
@@ -114,18 +85,6 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(errors), 3)
         self.assertEqual(sum("service-owned package reader" in issue for issue in errors), 2)
         self.assertTrue(any("direct async-nats" in issue for issue in errors))
-
-    def test_retained_sdk_sources_are_not_orphaned_workspace_members(self):
-        manifest = self.root / "Cargo.toml"
-        declarations = (
-            '[workspace.dependencies]\n'
-            'erp4us-identity = { git = "https://github.com/erp4us-org/erp4us-sdk" }\n'
-        )
-        manifest.write_text(manifest.read_text() + declarations)
-        identity = Path("crates/erp4us-identity/Cargo.toml")
-        messaging = Path("crates/erp4us-messaging/Cargo.toml")
-        errors = workspace["check"](self.metadata, [*self.manifests, identity, messaging])
-        self.assertEqual(errors, [f"{messaging}: include this first-party crate in the workspace"])
 
 
 class RatchetTests(unittest.TestCase):

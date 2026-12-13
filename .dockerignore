@@ -56,7 +56,3 @@
 !services/sales/Cargo.toml
 !services/sales/src/
 !services/sales/src/**
-
-# Backend runtime builds use the locked Git SDK; keep the standalone snapshots out.
-crates/erp4us-identity
-crates/erp4us-messaging

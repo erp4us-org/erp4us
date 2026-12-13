@@ -58,12 +58,12 @@ conservatively hashes each root admitted by the audited `.dockerignore` plus
 the CI recipes. This covers the Dockerfiles and pinned Rust and Debian bases,
 the Rust toolchain, workspace/lockfile, pinned SDK revision, local transitive
 and patched crates, and CI's Buildx/BuildKit pins and build arguments.
-Documentation outside that context can match. The root Docker context
-excludes the standalone Identity and Messaging SDK snapshots; both are
-outside the workspace, and runtime manifests resolve the SDK from the pinned
-Git revision in `Cargo.toml` and `Cargo.lock`. The input comparison skips
-those two exact subtrees only when their audited rules are last in
-`.dockerignore`. Changing the context rules themselves invalidates reuse.
+Documentation outside that context can match. Runtime manifests resolve
+Identity and Messaging from the pinned Git SDK. For historical revisions
+with the retired snapshots, the input comparison skips those two exact
+subtrees only when their audited rules are last in `.dockerignore`.
+Removing those rules with the snapshots invalidates reuse across the
+retirement; the next eligible main build seeds a new input.
 Changing another service's source still invalidates Diagnostics: Cargo Chef
 discovers targets across the workspace, and both planner and build stages
 copy the workspace context. A future per-role split must account for all
