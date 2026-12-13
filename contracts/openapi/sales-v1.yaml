@@ -157,7 +157,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/PartialOrder' }
         '201': { $ref: '#/components/responses/PartialOrder' }
-        '409': { description: Changed draft command or creator, or replay window expired. }
+        '409': { description: 'Changed draft command or creator, or replay window expired.' }
         default: { $ref: '#/components/responses/PartialOrderFailure' }
   /v1/sales/partial-orders/{id}:
     parameters:
@@ -193,7 +193,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/PartialOrder' }
         '404': { description: No partial order in the verified scope. }
-        '409': { description: Stale revision, changed confirmation command or actor, or replay window expired. }
+        '409': { description: 'Stale revision, changed confirmation command or actor, or replay window expired.' }
         default: { $ref: '#/components/responses/PartialOrderFailure' }
   /v1/sales/partial-orders/{id}/lines/{line_id}:
     parameters:

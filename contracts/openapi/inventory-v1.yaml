@@ -269,7 +269,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OrderAdmission' }
         '201': { $ref: '#/components/responses/OrderAdmission' }
-        '409': { description: Ineligible line, stale revision, competing claim, changed intent or expired replay. }
+        '409': { description: 'Ineligible line, stale revision, competing claim, changed intent or expired replay.' }
         default: { $ref: '#/components/responses/PartialFulfillmentFailure' }
     get:
       operationId: getPartialOrderWarehouse
@@ -306,7 +306,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/PartialFulfillmentEntry' }
         '201': { $ref: '#/components/responses/PartialFulfillmentEntry' }
-        '409': { description: Stale layout or position, unavailable holds or free stock, incompatible claim, changed intent or expired replay. }
+        '409': { description: 'Stale layout or position, unavailable holds or free stock, incompatible claim, changed intent or expired replay.' }
         default: { $ref: '#/components/responses/PartialFulfillmentFailure' }
     get:
       operationId: getPartialOrderFulfillmentEntry
