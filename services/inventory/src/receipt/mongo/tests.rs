@@ -5,6 +5,7 @@ use mongodb::{Client, bson, bson::Bson, options::DatabaseOptions};
 use serde_json::{Value, json};
 
 mod checkpoint;
+mod located;
 mod novamotion;
 
 const SCOPE: erp4us_identity::Scope = erp4us_identity::Scope {
@@ -1138,6 +1139,7 @@ fn saved_fixture() -> Saved {
         .unwrap(),
         posted_at: DateTime::from_millis(1_796_000_000_001),
         effective_accepted_at: None,
+        bin_stock: None,
         message_id: Uuid::from_u128(20),
     }
 }
@@ -1151,7 +1153,8 @@ fn receipt_outbox_refuses_mismatched_body_and_scope_before_publication() {
         &saved,
         &records::line_record(&saved.effect).unwrap(),
         fact::encode(&saved, ActorKind::User).unwrap(),
-    );
+    )
+    .unwrap();
     records::mark_confirmed(
         &Intent {
             command,
@@ -1194,7 +1197,8 @@ fn bsons_round_trip_original_intent_time_and_scoped_binding() {
         &saved,
         &line,
         fact::encode(&saved, ActorKind::User).unwrap(),
-    );
+    )
+    .unwrap();
     let doc: Document = bson::from_slice(&bson::to_vec(&encoded).unwrap()).unwrap();
     assert_eq!(records::read_saved(command, &doc).unwrap(), saved);
     assert_eq!(
@@ -1306,7 +1310,8 @@ fn bson_intent_round_trips_without_fabricating_a_receipt_or_replay_result() {
         &saved,
         &records::line_record(&saved.effect).unwrap(),
         fact::encode(&saved, ActorKind::User).unwrap(),
-    );
+    )
+    .unwrap();
     // The later lot records its predecessor, even if the quantity is the same.
     let intent = Intent {
         acknowledged: Some(Uuid::from_u128(99)),
@@ -2065,70 +2070,11 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     };
     use axum::{
         Json, Router,
-        body::Bytes,
-        http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+        http::{HeaderMap, Method, StatusCode, header},
         routing::get,
     };
-    use http_body_util::{BodyExt, Full, Limited};
-    use hyper_util::rt::TokioIo;
-    use std::{
-        net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::{net::TcpListener, task::JoinSet};
-
-    async fn call(
-        address: SocketAddr,
-        method: Method,
-        path: &str,
-        headers: HeaderMap,
-        body: Option<Value>,
-    ) -> (StatusCode, HeaderMap, Value) {
-        timeout(Duration::from_secs(10), async {
-            let mut request = Request::builder()
-                .method(method)
-                .uri(path)
-                .body(Full::new(Bytes::from(body.map_or_else(Vec::new, |data| {
-                    serde_json::to_vec(&data).unwrap()
-                }))))
-                .unwrap();
-            *request.headers_mut() = headers;
-            for (name, value) in [
-                (header::HOST, "inventory"),
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CONNECTION, "close"),
-            ] {
-                request
-                    .headers_mut()
-                    .insert(name, HeaderValue::from_static(value));
-            }
-            let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(
-                tokio::net::TcpStream::connect(address).await.unwrap(),
-            ))
-            .await
-            .unwrap();
-            let mut tasks = JoinSet::new();
-            tasks.spawn(driver);
-            let (parts, body) = sender.send_request(request).await.unwrap().into_parts();
-            let bytes = Limited::new(body, 16 * 1024)
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes).unwrap()
-            };
-            assert_eq!(
-                parts.headers.get(header::CACHE_CONTROL).unwrap(),
-                "no-store",
-            );
-            (parts.status, parts.headers, body)
-        })
-        .await
-        .unwrap()
-    }
 
     const POST: &str = "inventory.purchase-receipt.post";
     const SOURCE: &str = "procurement.purchase-order.receipt-source.read";
@@ -2196,13 +2142,14 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         ..line
     };
     assert_eq!(
-        received.prepare(missing, None, "6", peer).await,
+        received.prepare(missing, None, "6", None, peer).await,
         Err(application::Failure::Storage(Failure::Rejected(
             Reject::NotFound
         )))
     );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    let Prepare::Created(pending) = received.prepare(line, None, "6", peer).await.unwrap() else {
+    let Prepare::Created(pending) = received.prepare(line, None, "6", None, peer).await.unwrap()
+    else {
         panic!("expected a newly prepared intent");
     };
     assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -2211,7 +2158,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         Some(&pending)
     );
     assert_eq!(
-        received.prepare(line, None, "6", peer).await,
+        received.prepare(line, None, "6", None, peer).await,
         Ok(Prepare::Replay(pending))
     );
     let intent = received.reopen(line).await.unwrap().unwrap();
@@ -2219,7 +2166,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     online.store(false, Ordering::Relaxed);
     assert_eq!(
         received
-            .confirm(line, intent.command.receipt_id, "6", friday, peer)
+            .confirm(line, intent.command.receipt_id, "6", friday, None, peer)
             .await,
         Err(application::Failure::Owner(StatusCode::SERVICE_UNAVAILABLE))
     );
@@ -2235,7 +2182,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     let intent = received.reopen(line).await.unwrap().unwrap();
     online.store(true, Ordering::Relaxed);
     let Post::Created(original) = received
-        .confirm(line, intent.command.receipt_id, "6", friday, peer)
+        .confirm(line, intent.command.receipt_id, "6", friday, None, peer)
         .await
         .unwrap()
     else {
@@ -2258,7 +2205,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     assert_eq!(after.confirmed.as_deref(), Some(&original));
     assert_eq!(
         received
-            .confirm(line, intent.command.receipt_id, "6", friday, peer)
+            .confirm(line, intent.command.receipt_id, "6", friday, None, peer)
             .await,
         Ok(Post::Replay(original)),
     );
@@ -2290,6 +2237,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         call(address, Method::GET, &intent_path, HeaderMap::new(), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(headers.get(header::WWW_AUTHENTICATE).unwrap(), "Bearer");
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert_eq!(body, Value::Null);
     let (status, _, body) = call(
         address,
@@ -2556,6 +2504,62 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     if drop_database {
         db.drop().await.unwrap();
     }
+}
+
+async fn call(
+    address: std::net::SocketAddr,
+    method: axum::http::Method,
+    path: &str,
+    headers: axum::http::HeaderMap,
+    body: Option<Value>,
+) -> (axum::http::StatusCode, axum::http::HeaderMap, Value) {
+    use axum::{
+        body::Bytes,
+        http::{HeaderValue, Request, header},
+    };
+    use http_body_util::{BodyExt, Full, Limited};
+    use hyper_util::rt::TokioIo;
+
+    timeout(Duration::from_secs(10), async {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Full::new(Bytes::from(body.map_or_else(Vec::new, |data| {
+                serde_json::to_vec(&data).unwrap()
+            }))))
+            .unwrap();
+        *request.headers_mut() = headers;
+        for (name, value) in [
+            (header::HOST, "inventory"),
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CONNECTION, "close"),
+        ] {
+            request
+                .headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+        }
+        let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+        ))
+        .await
+        .unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(driver);
+        let (parts, body) = sender.send_request(request).await.unwrap().into_parts();
+        let bytes = Limited::new(body, 16 * 1024)
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (parts.status, parts.headers, body)
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

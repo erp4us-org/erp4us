@@ -4,6 +4,12 @@ mod directory;
 mod http;
 mod journal;
 pub(crate) mod order_admission;
+#[cfg(any(
+    test,
+    feature = "preview-receiving-proof",
+    feature = "preview-execution-proof"
+))]
+pub(crate) mod purchase_receipt;
 mod relocation;
 mod reservation;
 mod stock;

@@ -1023,9 +1023,11 @@ paths:
         for the current intent at this path; the effective acceptance instant is optional.
         Never create an intent in confirmation. For a first confirmation Inventory re-verifies the exact issued
         source for the bound plan and purchase pair under the receiver's current verified identity
-        as for preparation, and resolves the destination solely from its recorded plan and
-        verified component stock mapping. No client or Procurement warehouse, source snapshot,
-        item override or fallback.
+        as for preparation. The optional destination must match the prepared lot exactly,
+        including whether a bin was selected. Inventory resolves the catalog item from the
+        verified source and plan. A selected bin must still be active in the plan's warehouse
+        under the warehouse write fence. No client-supplied source snapshot, item override
+        or fallback to the unlocated pool.
         Recheck the current intent, balance and eligibility under the transaction guard. A closed,
         released or incompatible plan/row cannot take a new movement; over-receipt takes precedence
         for a verified line. Movement, full allocation to the waiting row, line balance, confirmed
@@ -1048,9 +1050,9 @@ paths:
         '400': { description: 'Missing, ambiguous or malformed scope selectors, invalid identifiers, malformed command or noncanonical quantity' }
         '401': { description: Missing or invalid Inventory bearer token }
         '403': { description: 'Required scoped grant missing or receiver fails separation' }
-        '404': { description: 'No matching intent visible to this actor, plan or issued purchase line in the authorized scope' }
+        '404': { description: 'No matching intent, plan, issued line or selected bin in the authorized scope and plan warehouse' }
         '409':
-          description: The receipt ID is no longer current for this actor, the bound pair, quantity or recorded acceptance instant changed, the line would be over-received, or the plan/row is ineligible. No partial effects.
+          description: The intent is no longer current, the confirmed input differs, the line would be over-received, the plan/row is ineligible, or the bin cannot accept the lot. No partial effects.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PurchaseReceiptConflict' }
@@ -1161,7 +1163,8 @@ paths:
         verified tenant and organization. Reopen only the calling actor's current intent for the
         exact selected Sales plan and purchase pair; no receipt ID or browser state is needed.
         After logout or a lost response, the same verified actor receives either the original
-        prepared ID and quantity or the original confirmed receipt as of its commit. This is a
+        prepared ID and quantity (and the selected destination, if any) or the original
+        confirmed receipt as of its commit. This is a
         local read; it needs neither Procurement access nor a still-eligible plan. It is not a
         lookup by another actor, an operator recovery interface or a read of current allocation.
         A prepared snapshot or absence cannot exclude an in-flight write; neither is permission to
@@ -1191,15 +1194,21 @@ paths:
         matches exactly one tuple by both purchase IDs to the stored plan and its original buy row,
         and checks current eligibility and room for the full whole EA quantity. No browser-supplied
         source, actor headers, broad service credential fallback or default trust.
+        The receiver may select an active bin in the warehouse already pinned by the saved plan.
+        Omitting destination keeps the existing unlocated receiving behavior. Located receiving
+        uses the non-Automation opt-in v1 receiving proof only. Exact-path orders, receiving
+        into a different warehouse, non-EA/pack conversions and ownership changes are outside
+        this operation.
         Inventory durably assigns the receipt ID, unique in the tenant and organization, and
-        binds the verified scope, actor, plan, purchase pair and exact quantity. There is at most
+        binds the verified scope, actor, plan, purchase pair, exact quantity and optional
+        destination. There is at most
         one current intent per verified tenant, organization, actor and selected plan/purchase
         pair. Prepared and confirmed-but-unacknowledged both occupy that slot. Preparing does not
         hold, allocate or move stock, change line balances, or emit any event.
         With no prior intent for the selection, send acknowledged_receipt_id null. An exact retry
         of the command that prepared the current intent, including its acknowledgement value,
         returns the same ID and current state locally, without another source lookup. Changing the
-        quantity of that command conflicts. Only after reviewing the confirmed receipt may the
+        quantity or destination of that command conflicts. Only after reviewing the confirmed receipt may the
         actor deliberately acknowledge its exact current ID to prepare a physically distinct later
         lot. Recheck the slot under the write guard and advance it atomically; only a successful
         new preparation closes the predecessor to further confirmation. An acknowledgement of an
@@ -1225,9 +1234,9 @@ paths:
         '400': { description: 'Missing, ambiguous or malformed scope selectors, invalid identifiers, malformed command or noncanonical quantity' }
         '401': { description: Missing or invalid Inventory bearer token }
         '403': { description: A current scoped grant is missing or the receiver fails separation }
-        '404': { description: No matching plan or issued purchase order/line for the plan in the authorized scope }
+        '404': { description: 'No matching plan, issued purchase order/line or selected bin in the authorized scope and plan warehouse' }
         '409':
-          description: Acknowledgement cannot advance the current intent, quantity changed on retry, the line would be over-received, or the plan/row is ineligible. Does not replace the current intent.
+          description: Acknowledgement cannot advance the current intent, input changed on retry, the line would be over-received, the plan/row is ineligible, or the bin cannot accept the lot. Does not replace the current intent.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PurchaseReceiptConflict' }
@@ -1774,7 +1783,9 @@ components:
           pattern: '^(?:0|-?[1-9][0-9]{0,9})(?![\s\S])'
           description: Zero for moves inside the warehouse. A transfer between warehouses records the negative quantity on the issuing warehouse and the positive quantity on the receiving warehouse; other movements record the signed ledger quantity.
         source: { $ref: '#/components/schemas/StockMovementEndpoint' }
-        destination: { $ref: '#/components/schemas/StockMovementEndpoint' }
+        destination:
+          $ref: '#/components/schemas/StockMovementEndpoint'
+          description: A located purchase receipt names its bin here and records a positive warehouse delta.
         references:
           type: object
           additionalProperties: false
@@ -2218,12 +2229,20 @@ components:
                   properties:
                     missing_pieces: { $ref: '#/components/schemas/ExecutionPieces' }
     ReceiptPieces: { type: string, pattern: '^(?:[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
+    PurchaseReceiptDestination:
+      type: object
+      additionalProperties: false
+      required: [warehouse_id, location_id]
+      properties:
+        warehouse_id: { $ref: '#/components/schemas/CanonicalId', description: Must be the warehouse already pinned by the verified Inventory plan. }
+        location_id: { $ref: '#/components/schemas/CanonicalId', description: Active stock location within that warehouse. }
     PreparePurchaseReceiptIntent:
       type: object
       additionalProperties: false
       required: [pieces, acknowledged_receipt_id]
       properties:
         pieces: { $ref: '#/components/schemas/ReceiptPieces' }
+        destination: { $ref: '#/components/schemas/PurchaseReceiptDestination' }
         acknowledged_receipt_id:
           description: Null for the first lot. Otherwise, explicit acknowledgement of the exact current confirmed receipt when preparing a distinct later lot.
           oneOf:
@@ -2241,6 +2260,7 @@ components:
         state: { const: prepared }
         receipt_id: { $ref: '#/components/schemas/CanonicalId' }
         pieces: { $ref: '#/components/schemas/ReceiptPieces' }
+        destination: { $ref: '#/components/schemas/PurchaseReceiptDestination' }
     ConfirmedPurchaseReceiptIntent:
       type: object
       additionalProperties: false
@@ -2257,9 +2277,11 @@ components:
           description: >
             receipt_intent_not_current denotes a non-current intent or an acknowledgement that
             cannot advance the slot. receipt_intent_changed denotes a different bound selection
-            or quantity on a retry of the same intent, or a different effective acceptance instant
+            (including destination) or quantity on a retry of the same intent, or a different effective acceptance instant
             (including adding or removing it) on a retry of a confirmed receipt.
-          enum: [receipt_intent_not_current, receipt_intent_changed, over_receipt, plan_ineligible]
+            receipt_destination_unavailable denotes a selected warehouse/bin that is inactive
+            or a lot that cannot be represented in the existing bin balance.
+          enum: [receipt_intent_not_current, receipt_intent_changed, over_receipt, plan_ineligible, receipt_destination_unavailable]
     PostPurchaseReceipt:
       type: object
       additionalProperties: false
@@ -2267,6 +2289,7 @@ components:
       properties:
         receipt_id: { $ref: '#/components/schemas/CanonicalId' }
         pieces: { $ref: '#/components/schemas/ReceiptPieces' }
+        destination: { $ref: '#/components/schemas/PurchaseReceiptDestination', description: Echo exactly for a prepared located lot; omit for an unlocated lot. }
         effective_accepted_at:
           type: [string, 'null']
           format: date-time
@@ -2285,6 +2308,31 @@ components:
         pieces: { $ref: '#/components/schemas/ReceiptPieces', description: Physical pieces posted, all allocated to the linked waiting row. }
         posted_at: { type: string, format: date-time, description: Inventory ERP posting time; does not establish physical acceptance time. }
         allocation_after: { $ref: '#/components/schemas/PurchaseReceiptAllocation' }
+        destination: { $ref: '#/components/schemas/PurchaseReceiptDestination' }
+        bin_stock:
+          description: Present with destination for a located receipt. Immutable evidence from the posting transaction. The lot increases physical and reserved by the same quantity and leaves available unchanged. Both paths consume the same purchase-line limit.
+          type: object
+          additionalProperties: false
+          required: [before, after]
+          properties:
+            before:
+              description: Null if no balance had previously been recorded in this bin for the exact item.
+              oneOf:
+                - { type: 'null' }
+                - { $ref: '#/components/schemas/PurchaseReceiptBinBalance' }
+            after: { $ref: '#/components/schemas/PurchaseReceiptBinBalance' }
+      dependentRequired:
+        destination: [bin_stock]
+        bin_stock: [destination]
+    PurchaseReceiptBinBalance:
+      type: object
+      additionalProperties: false
+      required: [physical, reserved, available, stock_revision]
+      properties:
+        physical: { type: string, pattern: '^(?:0|[1-9][0-9]{0,9})(?![\s\S])' }
+        reserved: { type: string, pattern: '^(?:0|[1-9][0-9]{0,9})(?![\s\S])' }
+        available: { type: string, pattern: '^(?:0|[1-9][0-9]{0,9})(?![\s\S])' }
+        stock_revision: { type: integer, minimum: 0, maximum: 2147483647 }
     PurchaseReceiptTiming:
       type: object
       additionalProperties: false
