@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Registry Workspace Model Administration
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Private operator status for the existing Registry model routes and their
     shared admission ledger, with a synthetic connection test. Requires the explicit scoped grant
@@ -33,6 +33,69 @@ paths:
           description: Principal lacks the explicit grant in this scope or does not match the effective model scope.
         '503':
           description: Status read is temporarily unavailable.
+  /v1/admin/workspace-models/policy:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: getWorkspaceModelPolicy
+      description: Reads the assistant routing policy and redacted host profile inventory. Requires the scoped admin grant and host opt-in.
+      responses:
+        '200':
+          description: Saved and active routing, plus available profiles. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '400':
+          description: Missing or invalid scope header.
+        '401':
+          description: Missing or invalid access token.
+        '403':
+          description: Missing admin grant or scope does not match the loaded model scope.
+        '409':
+          description: Editable assistant policy is not enabled in the host file.
+        '503':
+          description: Durable policy read unavailable. Editable model execution fails closed.
+    put:
+      operationId: replaceWorkspaceModelPolicy
+      description: |
+        Explicitly replaces the entire scoped policy. Requires both the admin grant and
+        `registry.workspace-model.policy.write`. Only host-provisioned compatible mock
+        profiles can be selected. A successful write is durable and applies to subsequent
+        assistant requests without a restart; an in-flight request can finish on its
+        previously selected route. Roll back by replacing the policy using the latest revision.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplacePolicy'
+      responses:
+        '200':
+          description: Committed saved and active routing, plus available profiles. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '400':
+          description: Missing or invalid scope header or malformed command, including an unknown role or field.
+        '401':
+          description: Missing or invalid access token.
+        '403':
+          description: Missing admin or write grant, or scope does not match the loaded model scope.
+        '408':
+          description: Request body did not complete before the input deadline; no write ran.
+        '409':
+          description: Stale revision (including a changed host configuration) or editable assistant policy is not enabled.
+        '413':
+          description: Body exceeds the 2 KiB limit.
+        '415':
+          description: An application/json content type is required.
+        '422':
+          description: Unknown or incompatible profile, invalid profile ID, or enabled policy without an assistant route.
+        '503':
+          description: Durable operation unavailable or commit could not be confirmed. Read back before retrying.
   /v1/admin/workspace-models/{role}/connection-test:
     post:
       operationId: testWorkspaceModelConnection
@@ -97,7 +160,7 @@ components:
       properties:
         configuration_management:
           const: operator_file_restart
-          description: Edit the trusted host file and restart Registry. This API has no configuration, cap or reset writes.
+          description: The trusted host file remains restart-managed. Editable assistant routing, where enabled, has its own policy endpoint.
         configuration_file:
           enum: [not_configured, unchanged, restart_required, unavailable]
           description: |
@@ -146,7 +209,7 @@ components:
           description: A route selection exists, even when invalid or its execution lane is disabled.
         usable:
           type: boolean
-          description: Locally validated and wired at startup. Live provider health, permissions and per-call budget admission are separate.
+          description: Locally validated and wired for the effective selection. Live provider health, permissions and per-call budget admission are separate.
         reason:
           type: [string, 'null']
           enum: [null, disabled, unrouted, adapter_unavailable, policy, missing_profile,
@@ -190,6 +253,78 @@ components:
         secret_reference:
           enum: [null, operator_file]
           description: Reference kind only. Neither filesystem paths nor credential values are returned.
+    EditableRole:
+      enum: [assistant, reasoning]
+    ProfileId:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+    PolicyRevision:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+      description: Opaque compare-and-swap token from the policy read, including the loaded host configuration generation.
+    PolicyRoutes:
+      type: object
+      additionalProperties: false
+      description: Missing roles have no route. Deep requests use reasoning and never fall back to assistant.
+      properties:
+        assistant:
+          $ref: '#/components/schemas/ProfileId'
+        reasoning:
+          $ref: '#/components/schemas/ProfileId'
+    PolicySelection:
+      type: object
+      additionalProperties: false
+      required: [enabled, routes]
+      properties:
+        enabled:
+          type: boolean
+        routes:
+          $ref: '#/components/schemas/PolicyRoutes'
+    ReplacePolicy:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, enabled, routes]
+      properties:
+        expected_revision:
+          $ref: '#/components/schemas/PolicyRevision'
+        enabled:
+          type: boolean
+          description: Explicit activation or deactivation. Activation requires an assistant route.
+        routes:
+          $ref: '#/components/schemas/PolicyRoutes'
+    Policy:
+      type: object
+      required: [revision, saved, active, state, available_profiles]
+      properties:
+        revision:
+          $ref: '#/components/schemas/PolicyRevision'
+        saved:
+          oneOf:
+            - $ref: '#/components/schemas/PolicySelection'
+            - type: 'null'
+          description: Null until first save. Disabled policies can retain compatible selections for later reactivation.
+        active:
+          $ref: '#/components/schemas/PolicyRoutes'
+          description: Currently routed roles. Empty unless the saved policy is enabled and passes startup and policy validation. This is not a provider health or budget guarantee.
+        state:
+          enum: [disabled, active, review_required]
+          description: Review required means Registry kept routing off after a host configuration change or when saved selections no longer validate.
+        available_profiles:
+          type: array
+          description: Redacted profile inventory sorted by ID. An empty eligible_roles list means the profile cannot be selected by this API.
+          items:
+            type: object
+            required: [profile_id, capability, eligible_roles]
+            properties:
+              profile_id:
+                $ref: '#/components/schemas/ProfileId'
+              capability:
+                enum: [text, structured_proposal, embedding]
+              eligible_roles:
+                type: array
+                uniqueItems: true
+                items:
+                  $ref: '#/components/schemas/EditableRole'
     Euro:
       type: string
       pattern: '^(0|[1-9][0-9]*)\.[0-9]{6}$'
