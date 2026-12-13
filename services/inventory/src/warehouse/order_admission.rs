@@ -1,11 +1,10 @@
 //! A located admission owns the same scoped Sales line key as a legacy
 //! reservation. Only one representation can claim that line.
+pub(super) mod fulfillment;
 mod sales;
 pub(super) mod settlement;
-#[cfg(test)]
-mod fulfillment;
 
-use super::{Reject, stock, store};
+use super::{Layout, Reject, stock, store};
 use crate::{consumer::ConfirmedOrder, line_key, netting::Item, preview, stock_admission};
 use erp4us_identity::Scope;
 use erp4us_messaging::Envelope;
@@ -18,7 +17,8 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub(crate) use sales::{read_confirmed, sales_peer};
+pub(crate) use sales::sales_peer;
+pub(super) use sales::{read_confirmed, read_partial};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +26,25 @@ pub(super) struct Command {
     pub warehouse_id: Uuid,
     pub expected_warehouse_revision: i32,
     pub expected_order_revision: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Terminal,
+    Partial,
+}
+
+impl Kind {
+    fn field(self) -> &'static str {
+        match self {
+            Self::Terminal => "locatedAdmission",
+            Self::Partial => "partialAdmission",
+        }
+    }
+
+    fn matches(self, row: &Document) -> bool {
+        row.contains_key(self.field())
+    }
 }
 
 pub(crate) struct ConfirmedLine {
@@ -71,18 +90,24 @@ fn key(scope: Scope, order: Uuid, line: Uuid) -> Document {
 
 fn admission(row: &Document) -> Result<Option<Admission>> {
     row.get("locatedAdmission")
+        .or_else(|| row.get("partialAdmission"))
         .cloned()
         .map(bson::from_bson)
         .transpose()
         .map_err(Error::custom)
 }
 
-fn replay(row: &Document, scope: Scope, command: &Command) -> Result<Admission> {
+fn replay(row: &Document, scope: Scope, command: &Command, kind: Kind) -> Result<Admission> {
     let result = admission(row)?.ok_or_else(|| Error::custom(Reject::Conflict))?;
-    if row.get_str("actor") != Ok(scope.actor.to_string().as_str())
+    if !kind.matches(row)
+        || row.get_str("actor") != Ok(scope.actor.to_string().as_str())
         || result.warehouse_id != command.warehouse_id
         || result.warehouse_revision != command.expected_warehouse_revision
         || result.order_revision != command.expected_order_revision
+        || (kind == Kind::Partial
+            && !row
+                .get_datetime("createdAt")
+                .is_ok_and(|at| fulfillment::replayable(*at)))
     {
         return Err(Error::custom(Reject::Conflict));
     }
@@ -95,17 +120,18 @@ pub(super) async fn lookup(
     order: Uuid,
     line: Uuid,
     command: Option<&Command>,
+    kind: Kind,
 ) -> Result<Option<Admission>> {
     let row = preview::reservations(db)
         .find_one(doc! {"_id": key(scope, order, line)})
         .await?;
     match (row, command) {
-        (Some(row), None) => admission(&row),
+        (Some(row), None) if kind.matches(&row) => admission(&row),
         (Some(row), Some(command))
-            if row.contains_key("locatedAdmission")
+            if kind.matches(&row)
                 && row.get_str("actor") == Ok(scope.actor.to_string().as_str()) =>
         {
-            replay(&row, scope, command).map(Some)
+            replay(&row, scope, command, kind).map(Some)
         }
         // A caller without Sales read access must not be able to probe whether
         // someone else already admitted this line. Check with Sales first.
@@ -130,8 +156,9 @@ pub(super) async fn admit(
     scope: Scope,
     command: Command,
     line: ConfirmedLine,
+    kind: Kind,
 ) -> Result<(Admission, bool)> {
-    stock_admission::transaction(db, (db, scope, command, line), |session, ctx| {
+    stock_admission::transaction(db, (db, scope, command, line, kind), |session, ctx| {
         admit_once(session, ctx).boxed()
     })
     .await
@@ -139,7 +166,7 @@ pub(super) async fn admit(
 
 async fn admit_once(
     session: &mut ClientSession,
-    (db, scope, command, line): &(&Database, Scope, Command, ConfirmedLine),
+    (db, scope, command, line, kind): &(&Database, Scope, Command, ConfirmedLine, Kind),
 ) -> Result<(Admission, bool)> {
     let reservations = preview::reservations(db);
     let key = key(*scope, line.order_id, line.line_id);
@@ -148,7 +175,7 @@ async fn admit_once(
         .session(&mut *session)
         .await?
     {
-        return Ok((replay(&row, *scope, command)?, false));
+        return Ok((replay(&row, *scope, command, *kind)?, false));
     }
     let warehouse = command.warehouse_id;
     let layout = store::load_for_update(db, &store::key(*scope, warehouse), session).await?;
@@ -162,6 +189,50 @@ async fn admit_once(
         .clone()
         .ok_or_else(|| Error::custom(Reject::Invalid))?;
     let stock = stock::stock_key(*scope, warehouse, &line.item);
+    lock_stock(db, session, &stock).await?;
+    let (commitments, shortage) =
+        hold_available(db, session, &stock, layout, line.requested).await?;
+    let result = Admission {
+        order_id: line.order_id,
+        line_id: line.line_id,
+        order_revision: line.order_revision,
+        confirmation_event_id: line.confirmation_event_id,
+        warehouse_id: warehouse,
+        warehouse_revision: command.expected_warehouse_revision,
+        sku: line.item.sku.clone(),
+        product_revision,
+        unit: "EA".into(),
+        requested: line.requested.to_string(),
+        allocated: (line.requested - shortage).to_string(),
+        shortage: shortage.to_string(),
+        commitments,
+    };
+    // Keep this row out of legacy reads and posting paths, which require
+    // sourceEventId and the legacy stock/reserved/outstanding fields.
+    let mut row = doc! {
+        "_id": key,
+        "actor": scope.actor.to_string(), "createdAt": DateTime::now(), "schemaVersion": 1,
+    };
+    row.insert(
+        kind.field(),
+        bson::to_document(&result).map_err(Error::custom)?,
+    );
+    if *kind == Kind::Partial {
+        row.insert("fulfillment", fulfillment::initial(&result)?);
+    }
+    reservations
+        .insert_one(row)
+        .session(session)
+        .await
+        .map_err(stock_admission::retry_first_write)?;
+    Ok((result, true))
+}
+
+async fn lock_stock(
+    db: &Database,
+    session: &mut ClientSession,
+    stock: &crate::stock_identity::CatalogStock<'_>,
+) -> Result<()> {
     stock_admission::legacy(db, &stock.balance_id(), session)
         .await
         .map_err(|error| {
@@ -172,12 +243,25 @@ async fn admit_once(
             } else {
                 error
             }
-        })?;
-    let mut locations = layout.locations;
-    locations.sort_unstable_by(|a, b| a.code.cmp(&b.code));
-    let mut shortage = line.requested;
+        })
+}
+
+async fn hold_available(
+    db: &Database,
+    session: &mut ClientSession,
+    stock: &crate::stock_identity::CatalogStock<'_>,
+    mut layout: Layout,
+    mut shortage: i32,
+) -> Result<(Vec<Commitment>, i32)> {
+    layout
+        .locations
+        .sort_unstable_by(|a, b| a.code.cmp(&b.code));
     let mut commitments = Vec::new();
-    for location in locations.into_iter().filter(|location| location.active) {
+    for location in layout
+        .locations
+        .into_iter()
+        .filter(|location| location.active)
+    {
         if shortage == 0 {
             break;
         }
@@ -191,31 +275,5 @@ async fn admit_once(
             });
         }
     }
-    let result = Admission {
-        order_id: line.order_id,
-        line_id: line.line_id,
-        order_revision: line.order_revision,
-        confirmation_event_id: line.confirmation_event_id,
-        warehouse_id: warehouse,
-        warehouse_revision: layout.warehouse.revision,
-        sku: line.item.sku.clone(),
-        product_revision,
-        unit: "EA".into(),
-        requested: line.requested.to_string(),
-        allocated: (line.requested - shortage).to_string(),
-        shortage: shortage.to_string(),
-        commitments,
-    };
-    // Keep this row out of legacy reads and posting paths, which require
-    // sourceEventId and the legacy stock/reserved/outstanding fields.
-    reservations
-        .insert_one(doc! {
-            "_id": key,
-            "locatedAdmission": bson::to_document(&result).map_err(Error::custom)?,
-            "actor": scope.actor.to_string(), "createdAt": DateTime::now(), "schemaVersion": 1,
-        })
-        .session(session)
-        .await
-        .map_err(stock_admission::retry_first_write)?;
-    Ok((result, true))
+    Ok((commitments, shortage))
 }

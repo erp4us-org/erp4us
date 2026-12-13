@@ -149,14 +149,9 @@ async fn confirm(
     if id.is_nil() || input.command_id.is_nil() || input.expected_revision == 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut values = headers.get_all("traceparent").iter();
-    let trace = values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| values.next().is_none() && erp4us_messaging::valid_traceparent(value));
     match app
         .orders
-        .confirm(scope, id, input, trace.map(str::to_owned))
+        .confirm(scope, id, input, traceparent(&headers).map(str::to_owned))
         .await
         .map_err(storage)?
     {
@@ -172,6 +167,14 @@ async fn confirm(
         Confirm::Missing => Err(StatusCode::NOT_FOUND),
         Confirm::Conflict => Err(StatusCode::CONFLICT),
     }
+}
+
+fn traceparent(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all("traceparent").iter();
+    values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| values.next().is_none() && erp4us_messaging::valid_traceparent(value))
 }
 
 fn retry(
@@ -284,6 +287,15 @@ async fn serve() -> io::Result<()> {
         .map_err(io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let signal = ShutdownSignal::install()?;
+    let partial = match env::var("ERP4US_PARTIAL_FULFILLMENT_REFERENCE").as_deref() {
+        Ok("1") => store::partial::router(),
+        Err(env::VarError::NotPresent) | Ok("0") => Router::new(),
+        _ => {
+            return Err(io::Error::other(
+                "Invalid partial fulfillment reference setting",
+            ));
+        }
+    };
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route(
@@ -305,6 +317,7 @@ async fn serve() -> io::Result<()> {
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
         .route("/v1/sales/order-directory", get(directory::list))
         .merge(quotation::router())
+        .merge(partial)
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {

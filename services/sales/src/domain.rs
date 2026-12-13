@@ -138,7 +138,7 @@ impl Customer {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Product {
     pub sku: String,
@@ -148,9 +148,9 @@ pub(crate) struct Product {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct Line {
+pub(crate) struct Line {
     #[serde(with = "uuid::serde::hyphenated")]
-    id: Uuid,
+    pub(crate) id: Uuid,
     sku: String,
     product_revision: String,
     name: String,
@@ -248,22 +248,48 @@ impl CommercialSnapshot {
         customer: Customer,
         product: Product,
     ) -> Option<Self> {
-        let total = unit_cents(&product.price_eur)?.checked_mul(u64::from(quantity))?;
+        let (line, total) = Line::priced(product, input.pieces.clone(), quantity)?;
         Some(Self {
             customer,
-            line: Line {
+            line,
+            currency: Currency::Eur,
+            total: format_eur(total),
+        })
+    }
+}
+
+pub(crate) fn format_eur(cents: u64) -> String {
+    format!("{}.{:02}", cents / 100, cents % 100)
+}
+
+impl Line {
+    pub(crate) fn priced(product: Product, pieces: String, quantity: u16) -> Option<(Self, u64)> {
+        let total = unit_cents(&product.price_eur)?.checked_mul(u64::from(quantity))?;
+        Some((
+            Self {
                 id: Uuid::new_v4(),
                 sku: product.sku,
                 product_revision: product.revision,
                 name: product.name,
                 unit: Unit::Each,
-                pieces: input.pieces.clone(),
+                pieces,
                 unit_price: product.price_eur,
                 shipment_terms: None,
             },
-            currency: Currency::Eur,
-            total: format!("{}.{:02}", total / 100, total % 100),
-        })
+            total,
+        ))
+    }
+
+    pub(crate) fn confirmation_payload(&self, order_id: Uuid) -> crate::delivery::ConfirmedOrder {
+        crate::delivery::ConfirmedOrder {
+            order_id,
+            revision: 2,
+            line_id: self.id,
+            sku: self.sku.clone(),
+            product_revision: self.product_revision.clone(),
+            unit: self.unit,
+            pieces: self.pieces.clone(),
+        }
     }
 }
 
@@ -309,15 +335,7 @@ impl Draft {
     }
 
     pub(crate) fn confirmation_payload(&self) -> crate::delivery::ConfirmedOrder {
-        crate::delivery::ConfirmedOrder {
-            order_id: self.id,
-            revision: 2,
-            line_id: self.offer.line.id,
-            sku: self.offer.line.sku.clone(),
-            product_revision: self.offer.line.product_revision.clone(),
-            unit: self.offer.line.unit,
-            pieces: self.offer.line.pieces.clone(),
-        }
+        self.offer.line.confirmation_payload(self.id)
     }
 
     pub(crate) fn with_shipment_terms(mut self, terms: Option<ShipmentTerms>) -> Self {

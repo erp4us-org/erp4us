@@ -16,6 +16,7 @@ use uuid::Uuid;
 pub(crate) mod directory;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod dispatch;
+pub(crate) mod partial;
 mod quotation;
 
 #[derive(Deserialize, Serialize)]
@@ -235,6 +236,7 @@ impl Store {
             )
             .await?;
         directory::create_indexes(&orders).await?;
+        partial::index(&db).await?;
         let sequences = db.collection_with_options(
             "order_sequences",
             CollectionOptions::builder()
@@ -319,17 +321,7 @@ impl Store {
         if order.confirmation.is_some() || input.expected_revision != 1 {
             return Ok(order.confirm_retry(scope, &input));
         }
-        let sequence_key = scoped(scope);
-        // Initialize outside the transaction so concurrent first confirmations use
-        // the same counter. Equality on _id and an unchanged key make the upsert safe.
-        self.sequences
-            .update_one(
-                doc! {"_id": &sequence_key},
-                doc! {"$setOnInsert": {"last": 0_i64}},
-            )
-            .upsert(true)
-            .await?;
-
+        self.initialize_order_sequence(scope).await?;
         self.db
             .client()
             .start_session()
@@ -345,6 +337,37 @@ impl Store {
                 },
             )
             .await
+    }
+
+    async fn initialize_order_sequence(&self, scope: Scope) -> Result<(), Error> {
+        // Initialize outside the transaction so concurrent first confirmations use
+        // the same counter. Equality on _id and an unchanged key make the upsert safe.
+        self.sequences
+            .update_one(
+                doc! {"_id": scoped(scope)},
+                doc! {"$setOnInsert": {"last": 0_i64}},
+            )
+            .upsert(true)
+            .await?;
+        Ok(())
+    }
+
+    async fn next_order_number(
+        &self,
+        session: &mut ClientSession,
+        scope: Scope,
+    ) -> Result<String, Error> {
+        let sequence = self
+            .sequences
+            .find_one_and_update(
+                doc! { "_id": scoped(scope), "last": { "$gte": 0_i64, "$lt": i64::MAX } },
+                doc! { "$inc": { "last": 1_i64 } },
+            )
+            .return_document(ReturnDocument::After)
+            .session(session)
+            .await?
+            .ok_or_else(|| Error::custom("Sales order sequence missing or exhausted"))?;
+        Ok(format!("SO-{:08}", sequence.last))
     }
 
     async fn confirm_in_session(
@@ -368,23 +391,9 @@ impl Store {
             return Ok(order.confirm_retry(scope, input));
         }
 
-        let sequence = self
-            .sequences
-            .find_one_and_update(
-                doc! { "_id": scoped(scope), "last": { "$gte": 0_i64, "$lt": i64::MAX } },
-                doc! { "$inc": { "last": 1_i64 } },
-            )
-            .return_document(ReturnDocument::After)
-            .session(&mut *session)
-            .await?
-            .ok_or_else(|| Error::custom("Sales order sequence missing or exhausted"))?;
-        let confirmation = Confirmation::new(
-            &order,
-            scope,
-            input,
-            traceparent.map(str::to_owned),
-            format!("SO-{:08}", sequence.last),
-        )?;
+        let number = self.next_order_number(session, scope).await?;
+        let confirmation =
+            Confirmation::new(&order, scope, input, traceparent.map(str::to_owned), number)?;
         // A competing confirmation changes this document, causing MongoDB to
         // retry the transaction or let the next attempt see the saved result.
         filter.extend(doc! {

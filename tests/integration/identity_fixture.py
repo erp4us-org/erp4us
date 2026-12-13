@@ -141,7 +141,8 @@ def initialize():
                     "sales.order.read", "inventory.reservation.read", "inventory.warehouse.read",
                     "inventory.warehouse.write", "inventory.warehouse-stock.read",
                     "inventory.warehouse-stock.place", "inventory.warehouse-stock.reserve",
-                    "inventory.warehouse-stock.settle",
+                    "inventory.warehouse-stock.settle", "inventory.warehouse-stock.transfer",
+                    "inventory.warehouse-stock.journal.read",
                 ]}
                 for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
                                              (OTHER_TENANT, ORGANIZATION))

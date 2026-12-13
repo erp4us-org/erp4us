@@ -43,7 +43,8 @@ Inventory commits the updated line, bin changes and immutable command journal
 in one local transaction. Use a scoped command ID, expected fulfillment
 revision and current warehouse revision. Actor/intent mismatch conflicts;
 an exact authorized replay recovers its saved outcome before checking current
-revisions. On uncertain outcome, read or retry exactly. A current line is
+revisions within seven days. The durable journal remains readable after
+expiry. On uncertain outcome, read or retry exactly. A current line is
 reconciled as `ordered = shipped + held + backordered`. Each dispatch is an
 immutable posting; receiving, allocating and dispatching are separate facts.
 No shared database, Sales-side shipment projection or distributed transaction
@@ -55,3 +56,33 @@ reference. A generalized quantity/date adoption needs owner contracts and
 the migration described in [ADR 0009](../docs/adr/0009-business-value-vocabulary.md);
 the [numbering decision](../docs/adr/0007-business-foundation-policies.md)
 does not authorize an additional numbering series or a year reset here.
+
+## Run and interpret the proof
+
+The existing `compose-business` job runs
+[`tests/integration/partial_fulfillment.py`](../tests/integration/partial_fulfillment.py)
+in its disposable project, after seeding the live catalog owners and
+starting the existing Sales relay and Inventory durable. The
+[order admission overlay](../tests/integration/compose.order-admission.yaml)
+enables the Sales reference routes and the trusted Inventory-to-Sales peer.
+The [owner OpenAPI](openapi/sales-v1.yaml) and [Inventory API](openapi/inventory-v1.yaml)
+describe the requests, permissions and saved facts.
+
+The fixture opens bin stock of 6 EA and 3 EA for two different pinned items.
+After confirmation, the first dispatch uses 6 EA; 4 EA remain open and the
+second line's 3 EA remain held. Receive 4 EA from the source warehouse,
+allocate them to the original line and dispatch both remaining quantities.
+The first bin reconciles as `6 + 4 − 6 − 4 = 0`, and the second as
+`3 − 3 = 0`. The test checks the scoped line positions, transfer receipt,
+immutable dispatch entries, live bin balances and broker confirmation
+identities. It races identical commands, restarts both owners and JetStream,
+replays a confirmation and checks tenant, organization and role denial.
+
+Legacy Sales orders and Inventory terminal settlements retain their original
+contract and read paths. Partial orders are stored separately from
+single-line orders, and partial Inventory claims cannot be settled by the
+terminal operation. Stop new reference writes by withdrawing their opt-in
+or grants; retain the owner data, order series, immutable postings and
+compatible readers for reconciliation. Rolling binaries back does not migrate
+or discard reference records; drain pending confirmations with compatible
+code and reconcile outstanding holds before relying on older binaries.
