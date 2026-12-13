@@ -68,6 +68,14 @@ def partial_facts(order_id):
     ))
 
 
+def order_sequence():
+    scope = {"tenant_id": TENANT, "organization_id": ORGANIZATION}
+    return mongo_eval(COMPOSE, (
+        "const series = db.getSiblingDB('sales').order_sequences.findOne("
+        f"{{_id: {json.dumps(scope)}}}); print(series ? series.last.toString() : '0');"
+    ))
+
+
 def expire_dispatch_replay(order_id, line_id, command_path):
     # Age only the replay marker on the isolated owner. The accounted quantity
     # and the immutable journal response stay intact.
@@ -180,13 +188,15 @@ def main():
     first_path, second_path = paths
     put(first_path, 409, shipping)  # No holds against an unconfirmed draft.
     baseline = js_query("INFO", {})["state"]["last_seq"]
+    previous_sequence = order_sequence()
     manage("stop", "inventory-worker", "nats")
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
             outcomes = list(pool.map(lambda _: sales(confirm_path, 200, confirm), range(2)))
         order = outcomes[0]
         assert order == outcomes[1]
-        assert order["order_number"].startswith("SO-") and order["lines"] == draft["lines"]
+        assert order["order_number"] == f"SO-{previous_sequence + 1:08d}"
+        assert order["lines"] == draft["lines"]
         assert order["revision"] == 2 and order["shipment_terms"] == "partial-delivery"
         assert len(partial_facts(order["id"])) == 2 and all(fact["pending"] for fact in partial_facts(order["id"]))
         sales(confirm_path, 409, confirm | {"command_id": str(uuid4())})
@@ -281,6 +291,7 @@ def main():
         f"{json.dumps(journal_scope)}))"
     )) == 4  # Three dispatches and one additional allocation.
     assert sales(order_path, 200) == order
+    assert order_sequence() == previous_sequence + 1
     print("Numbered two-line order: held, backordered, received and dispatched quantities reconcile after restart and replay")
 
 

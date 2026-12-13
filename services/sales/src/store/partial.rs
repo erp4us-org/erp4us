@@ -78,7 +78,9 @@ struct Order {
 #[derive(Deserialize, Serialize)]
 struct Confirmation {
     number: String,
+    #[serde(with = "uuid::serde::hyphenated")]
     actor: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
     command_id: Uuid,
     confirmed_at: String,
     events: Vec<Fact>,
@@ -486,4 +488,29 @@ pub(crate) async fn mark_sent(store: &Store, pending: &Pending) -> MongoResult<(
         )
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_update_decodes_from_raw_bson() {
+        let saved = Confirmation {
+            number: "SO-00000001".into(),
+            actor: Uuid::new_v4(),
+            command_id: Uuid::new_v4(),
+            confirmed_at: "2026-12-13T12:00:00Z".into(),
+            events: Vec::new(),
+        };
+        // The update sends a BSON document, but find_one_and_update decodes
+        // the embedded confirmation directly from the returned BSON bytes.
+        let update = bson::to_document(&saved).unwrap();
+        let bytes = bson::to_vec(&update).unwrap();
+        let read: Confirmation = bson::from_slice(&bytes).unwrap();
+        assert_eq!(
+            (read.actor, read.command_id),
+            (saved.actor, saved.command_id)
+        );
+    }
 }
