@@ -57,7 +57,7 @@ pub(super) async fn post(
         db,
         (db, scope, warehouse, command),
         |session, (db, scope, warehouse, command)| {
-            post_once(db, session, *scope, *warehouse, command).boxed()
+            post_once(db, session, *scope, *warehouse, command, None).boxed()
         },
     )
     .await?;
@@ -81,12 +81,13 @@ async fn original_intent(
     row.get_document("intent").cloned().map_err(Error::custom)
 }
 
-async fn post_once(
+pub(super) async fn post_once(
     db: &Database,
     session: &mut ClientSession,
     scope: Scope,
     warehouse: Uuid,
     command: &Command,
+    expected_stock: Option<[i32; 2]>,
 ) -> Result<bool> {
     let key = store::key(scope, warehouse);
     let layout = store::load_for_update(db, &key, session).await?;
@@ -182,8 +183,7 @@ async fn post_once(
     if quantity <= 0 {
         return Err(Error::custom("Invalid transfer quantity"));
     }
-    stock::shift(db, session, source, true, -quantity).await?;
-    stock::shift(db, session, destination, true, quantity).await?;
+    stock::move_free(db, session, [source, destination], quantity, expected_stock).await?;
     ledger.insert_one(doc! {
         "_id": id, "intent": intent, "schemaVersion": stock::SCHEMA, "createdAt": DateTime::now(),
     }).session(session).await?;

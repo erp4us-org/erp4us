@@ -28,20 +28,14 @@ paths:
         at revision 1. Later edits advance the revision and may disable or reactivate the point.
         Active terms require distinct active bins in active warehouses of the verified scope.
         Edits do not change terms frozen on existing requests. A disabled point pauses
-        outstanding requests and refuses new signals; reactivation permits explicit fulfillment
+        outstanding requests and refuses new signals. To disable, submit unchanged terms for
+        the current revision; reactivation permits explicit fulfillment
         from the original frozen positions if they are still eligible.
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [expected_revision, active, terms]
-              properties:
-                expected_revision: { type: integer, minimum: 0, maximum: 2147483647 }
-                active: { type: boolean }
-                terms: { $ref: '#/components/schemas/KanbanTerms' }
+            schema: { $ref: '#/components/schemas/KanbanSetup' }
       responses:
         '200': { $ref: '#/components/responses/KanbanPoint' }
         '201': { $ref: '#/components/responses/KanbanPoint' }
@@ -81,7 +75,7 @@ paths:
                 properties:
                   rows: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/KanbanRequest' } }
                   next_after: { $ref: '#/components/schemas/NullableLocationId' }
-        '400': { description: Invalid scope, filter or cursor. }
+        '400': { description: 'Invalid scope, filter or cursor.' }
         '401': { description: Missing or invalid bearer token. }
         '403': { description: Missing permission in the verified scope. }
         '503': { description: Storage unavailable. }
@@ -97,14 +91,7 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [request_id, point_id, expected_point_revision]
-              properties:
-                request_id: { $ref: '#/components/schemas/CanonicalId' }
-                point_id: { $ref: '#/components/schemas/CanonicalId' }
-                expected_point_revision: { $ref: '#/components/schemas/LayoutRevision' }
+            schema: { $ref: '#/components/schemas/KanbanSignal' }
       responses:
         '200': { $ref: '#/components/responses/KanbanRequest' }
         '201': { $ref: '#/components/responses/KanbanRequest' }
@@ -112,7 +99,7 @@ paths:
         '401': { description: Missing or invalid bearer token. }
         '403': { description: Missing permission in the verified scope. }
         '404': { description: No point in the verified scope. }
-        '409': { description: Stale or disabled point, inactive bin, or changed replay. }
+        '409': { description: 'Stale or disabled point, inactive bin, or changed replay.' }
         '413': { description: Command exceeds the body limit. }
         '415': { description: Unsupported media type. }
         '503': { description: Signal outcome unavailable; read or retry exactly. }
@@ -158,7 +145,7 @@ paths:
         '401': { description: Missing or invalid bearer token. }
         '403': { description: Missing permission in the verified scope. }
         '404': { description: No request or frozen position in the verified scope. }
-        '409': { description: Disabled point, inactive position, insufficient free stock, stale snapshot or changed replay. }
+        '409': { description: 'Disabled point, inactive position, insufficient free stock, stale snapshot or changed replay.' }
         '413': { description: Command exceeds the body limit. }
         '415': { description: Unsupported media type. }
         '503': { description: Fulfillment outcome unavailable; read the request or retry exactly. }
@@ -1658,6 +1645,28 @@ components:
         terms: { $ref: '#/components/schemas/KanbanTerms' }
         configured_by: { $ref: '#/components/schemas/CanonicalId' }
         configured_at: { type: string, format: date-time }
+    KanbanSetup:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, active, terms]
+      properties:
+        expected_revision: { type: integer, minimum: 0, maximum: 2147483647 }
+        active: { type: boolean }
+        terms: { $ref: '#/components/schemas/KanbanTerms' }
+      if:
+        properties:
+          expected_revision: { const: 0 }
+      then:
+        properties:
+          active: { const: true }
+    KanbanSignal:
+      type: object
+      additionalProperties: false
+      required: [request_id, point_id, expected_point_revision]
+      properties:
+        request_id: { $ref: '#/components/schemas/CanonicalId' }
+        point_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_point_revision: { $ref: '#/components/schemas/LayoutRevision' }
     KanbanStatus:
       type: string
       enum: [outstanding, completed]
@@ -1692,6 +1701,15 @@ components:
           oneOf:
             - { type: 'null' }
             - { $ref: '#/components/schemas/KanbanCompletion' }
+      if:
+        properties:
+          status: { const: completed }
+      then:
+        properties:
+          completion: { $ref: '#/components/schemas/KanbanCompletion' }
+      else:
+        properties:
+          completion: { type: 'null' }
     SettleOrderWarehouseCommitment:
       type: object
       additionalProperties: false

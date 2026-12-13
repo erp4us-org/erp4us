@@ -345,6 +345,28 @@ cancellation, production and ship-complete contracts address unlocated pool
 holds. Keep those claims separate. Later receipt assignment to located
 shortages requires an explicit destination and commitment reference.
 Fixed receipt locations, automatic picking, special stocks, lot/serial
-tracking, Kanban and negative-stock exceptions remain separate.
+tracking and negative-stock exceptions remain separate.
 The legacy local `articleId` fixture and isolated exact-decimal rehearsal are
 outside the transfer and placement contract.
+
+## Managed Kanban from warehouse stock
+
+The [owner OpenAPI](../../contracts/openapi/inventory-v1.yaml) and [1000 EA example](../../contracts/examples/inventory/managed-kanban-v1.json) cover Inventory's managed-stock slice of [#445](https://github.com/erp4us-org/erp4us/issues/445) / [#581](https://github.com/erp4us-org/erp4us/issues/581). A line operator signals an empty container; a warehouse operator can see which refill is outstanding and post it after checking the exact stock positions.
+
+| API (under `/v1/inventory/kanban`) | Permission | Use |
+|---|---|---|
+| `PUT /replenishment-points/{point_id}` | `inventory.kanban.setup` | Choose a stable point UUID and submit `setup` with `expected_revision: 0`. Create a point for two distinct active bins (in one or two active warehouses), an exact Inventory SKU/revision and a whole-EA container size. |
+| `GET /replenishment-points/{point_id}` | `inventory.kanban.read` | Read current terms, revision and active status. |
+| `POST /requests` | `inventory.kanban.signal` | Send `signal`. Keep the same request UUID for retries of one empty-container occurrence, including retries after disconnect. A later empty-container occurrence needs a new UUID. |
+| `GET /requests`, `GET /requests/{request_id}` | `inventory.kanban.read` | Find outstanding and completed work. Filter by exact `point_id` and/or `status`, and pass `next_after` as `after` with the same filters. |
+| `PUT /requests/{request_id}/fulfillment` | `inventory.kanban.fulfill` | Submit `fulfill` for the frozen positions to move one full container. Requires current layout and stock revisions for both positions; there is no partial fulfillment. |
+
+Use the standard verified tenant and organization selectors. Grant each operation separately in Inventory's trusted identity policy. The stock and journal read routes retain their own grants. Read the exact SKU/revision at each location with `GET /warehouses/{warehouse_id}/stock`; reuse its `count_snapshot`. For an active destination with no balance, use the destination location's `warehouse_revision` with `stock_revision: 0`. Zero also represents the revision of an existing historical unversioned position. For a transfer within one warehouse the two layout revisions must agree.
+
+The signal freezes the point revision and its terms. It has no stock effect. To disable a point, send its unchanged terms with `active: false` and the current `expected_revision`. This blocks new signals and fulfillment of outstanding requests. When active again, outstanding requests still use their original terms. A refill from a later signal uses the newly configured terms. Stock that is reserved for other work is unavailable to Kanban. For example, 1800 EA physical with 900 EA reserved leaves 900 EA free, so a 1000 EA request remains outstanding.
+
+Completion and the transfer commit in one transaction. If a reply is lost or the owner returns `503`, the client has an unknown outcome until an authorized read or exact retry confirms it. The original actor replays the original command; a different actor or changed replay conflicts. If the read shows an outstanding request after a rejected attempt, review point status, layout revisions and free stock before making another fulfillment attempt. Do not retry with a new signal UUID to recover a missing reply. `completed` means that the named movement was posted, even if a separate compensating movement is later issued.
+
+Use `completion.movement_id` with the stock movement journal and look for `references.business_reference` equal to `kanban:<request_id>`. For a cross-warehouse movement, `GET /warehouses/{warehouse_id}/stock-transfers/{movement_id}` on either warehouse exposes the paired evidence. This flow records a managed stock transfer; it does not infer withdrawals at the destination, manage untracked consumption points, change financial ownership, procure, manufacture or post to Finance. Service-only work has no replenishment point.
+
+Run the existing `provision-warehouse` command before serving the new operations. It adds `kanban_points` and the scoped request indexes without converting existing balances or journals. Keep both collections and the stock/journal collections in the same Inventory backup. An older binary has no Kanban routes; retain these collections on code rollback and suspend Kanban commands until the new binary returns. Do not manually repost outstanding work through generic stock transfers during rollback.

@@ -375,6 +375,32 @@ pub(super) async fn shift(
     change(db, session, key, located, delta, delta).await
 }
 
+// Callers hold the participating layout fences. Validate both stock revisions
+// before changing either position; a missing position has no revisions yet.
+pub(super) async fn move_free(
+    db: &Database,
+    session: &mut ClientSession,
+    positions: [&Document; 2],
+    quantity: i32,
+    expected: Option<[i32; 2]>,
+) -> Result<[Shift; 2]> {
+    if let Some(expected) = expected {
+        for (position, revision) in positions.into_iter().zip(expected) {
+            let actual = count_state(db, session, position)
+                .await?
+                .map_or(0, |state| state.stock_revision);
+            if actual != revision {
+                return Err(Error::custom(Reject::Conflict));
+            }
+        }
+    }
+    let [source, destination] = positions;
+    Ok([
+        shift(db, session, source, true, -quantity).await?,
+        shift(db, session, destination, true, quantity).await?,
+    ])
+}
+
 #[cfg(any(
     test,
     feature = "preview-receiving-proof",

@@ -533,6 +533,31 @@ def check_warehouse_stock_count_api(inventory):
     }], "next_after": None})
 
 
+def check_managed_kanban_api(inventory):
+    example = load(ROOT / "examples/inventory/managed-kanban-v1.json")
+    setup, signal, fulfill, completed = (example[key] for key in ("setup", "signal", "fulfill", "completed"))
+    setup_schema = api_validator(inventory, "KanbanSetup")
+    setup_schema.validate(setup)
+    assert not setup_schema.is_valid(setup | {"active": False})
+    for fields in ({"container_quantity": "0"}, {"container_quantity": "10.0"},
+                   {"container_quantity": "1000001"}, {"revision": None}, {"unit": "KG"}):
+        assert not setup_schema.is_valid(setup | {"terms": setup["terms"] | fields})
+    signal_schema = api_validator(inventory, "KanbanSignal")
+    signal_schema.validate(signal)
+    assert not signal_schema.is_valid(signal | {"actor": str(uuid4())})
+    fulfill_schema = api_validator(inventory, "KanbanFulfill")
+    fulfill_schema.validate(fulfill)
+    assert not fulfill_schema.is_valid(fulfill | {"container_quantity": "1000"})
+    assert not fulfill_schema.is_valid(fulfill | {"source_snapshot": {"warehouse_revision": 1, "stock_revision": -1}})
+    result_schema = api_validator(inventory, "KanbanRequest")
+    result_schema.validate(completed)
+    result_schema.validate(completed | {"status": "outstanding", "completion": None})
+    assert not result_schema.is_valid(completed | {"completion": None})
+    assert not result_schema.is_valid(completed | {"status": "outstanding"})
+    assert completed["terms"] == setup["terms"]
+    assert completed["request_id"] == signal["request_id"] and completed["point_id"] == signal["point_id"]
+
+
 def check_current_leaf_allocation_api(inventory):
     path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"
             "/{plan_id}/current-leaf-allocation")
@@ -1114,6 +1139,7 @@ check_current_leaf_allocation_api(inventory_api)
 check_stock_threshold_api(inventory_api)
 check_warehouse_stock_api(inventory_api)
 check_warehouse_stock_count_api(inventory_api)
+check_managed_kanban_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)
