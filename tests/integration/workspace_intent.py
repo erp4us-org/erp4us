@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import ssl
 import subprocess
@@ -917,7 +918,7 @@ def verify_https(file, config, env, article, by_name, stock_path):
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
         assert not ledger.exists() and len(seen) == 11
         ledger.write_text(recorded)
-        with registry(env, forbidden_log_text=redacted) as (port, _):
+        with registry(env, forbidden_log_text=redacted, stop_signal=signal.SIGTERM) as (port, _):
             verify_health(port, "configured", None, embedding_reason="adapter_unavailable")
             assert json.loads(ledger.read_text()) == json.loads(recorded)
             clarify(port, EXCESS_USAGE, "model_budget")
