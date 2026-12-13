@@ -2,7 +2,10 @@
 use crate::domain::{CreateDraft, Customer, Product};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use erp4us_identity::Scope;
-use erp4us_owner_http::{Method, Request, Scope as OwnerScope, hyper_transport::Peer};
+use erp4us_owner_http::{
+    Method, Request, Scope as OwnerScope,
+    hyper_transport::{JsonResponseError, Peer, check_no_store_json_response},
+};
 use erp4us_partner_catalog::{Partner, partner_path};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -79,23 +82,11 @@ async fn get<T: DeserializeOwned>(
     };
     let result = peer
         .send(bearer, scope, request, MAX_RESPONSE_BYTES, &[200])
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    match result.response.status {
-        200 => {
-            result
-                .metadata
-                .require_json()
-                .and_then(|()| result.metadata.require_no_store())
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            result
-                .response
-                .decode_bounded(MAX_RESPONSE_BYTES)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-        }
-        401 => Err(StatusCode::UNAUTHORIZED),
-        403 => Err(StatusCode::FORBIDDEN),
-        404 => Err(StatusCode::UNPROCESSABLE_ENTITY),
-        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
-    }
+        .await;
+    check_no_store_json_response(result, MAX_RESPONSE_BYTES, &[200]).map_err(|error| match error {
+        JsonResponseError::Status(401) => StatusCode::UNAUTHORIZED,
+        JsonResponseError::Status(403) => StatusCode::FORBIDDEN,
+        JsonResponseError::Status(404) => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    })
 }

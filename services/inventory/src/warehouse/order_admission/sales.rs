@@ -2,7 +2,10 @@ use super::ConfirmedLine;
 use crate::{netting, owner_http};
 use axum::http::{HeaderValue, StatusCode, uri::Authority};
 use erp4us_identity::Scope;
-use erp4us_owner_http::{AsyncScopedTransport, Method, Request, Scope as OwnerScope};
+use erp4us_owner_http::{
+    AsyncScopedTransport, Method, Request, Scope as OwnerScope,
+    hyper_transport::{JsonResponseError, check_no_store_json_response},
+};
 use erp4us_sales::{AsyncClient, Error, Order, OrderState, Pieces, Unit};
 use erp4us_service_runtime::config::{self, ConfigError};
 use serde::Deserialize;
@@ -136,24 +139,15 @@ pub(crate) async fn read_partial(
             limit,
             &[200],
         )
-        .await
-        .map_err(|_| UNAVAILABLE)?;
-    match reply.response.status {
-        200 => reply
-            .metadata
-            .require_json()
-            .and_then(|()| reply.metadata.require_no_store())
-            .map_err(|_| UNAVAILABLE)?,
-        401 => return Err(StatusCode::UNAUTHORIZED),
-        403 => return Err(StatusCode::FORBIDDEN),
-        404 => return Err(StatusCode::NOT_FOUND),
-        409 => return Err(StatusCode::CONFLICT),
-        _ => return Err(UNAVAILABLE),
-    }
-    let saved: PartialLine = reply
-        .response
-        .decode_bounded(limit)
-        .map_err(|_| UNAVAILABLE)?;
+        .await;
+    let saved: PartialLine =
+        check_no_store_json_response(reply, limit, &[200]).map_err(|error| match error {
+            JsonResponseError::Status(401) => StatusCode::UNAUTHORIZED,
+            JsonResponseError::Status(403) => StatusCode::FORBIDDEN,
+            JsonResponseError::Status(404) => StatusCode::NOT_FOUND,
+            JsonResponseError::Status(409) => StatusCode::CONFLICT,
+            _ => UNAVAILABLE,
+        })?;
     if saved.order_id != order
         || saved.line_id != line
         || saved.confirmation_event_id.is_nil()
