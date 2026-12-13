@@ -732,8 +732,8 @@ profile does not confirm connectivity, provider billing bounds or admission
 for an individual call.
 
 Registry still loads the trusted `ERP4US_WORKSPACE_INTENT_CONFIG` file at
-startup. The API does not write that file, activate pending changes, change a
-cap or reset a ledger. To change configuration, prepare the replacement in
+startup. The API does not write that file, activate pending file changes,
+change a cap or reset a ledger. To change host configuration, prepare the replacement in
 the same directory, preserve its access restrictions, atomically rename it
 over the file, and restart Registry after stopping the old writer. A
 `restart_required` status means the file bytes differ from the loaded
@@ -764,6 +764,71 @@ restart or a month boundary with older calls still pending. If the UTC clock
 moves backward, the last recorded period is retained. The existing ledger
 format and one-time provisioning procedure are unchanged.
 
+### Editable assistant routing
+
+An operator can turn the assistant on or off and choose its standard and deep
+profiles without restarting Registry. This is an opt-in for one tenant and
+organization, using Registry's existing MongoDB replica set and model admission.
+Legacy startup routing remains available for installations that do not opt in.
+
+1. In the trusted workspace file, set `model.editable_assistant: true`, include
+   `model.assistant` (an empty object uses the existing limits), set
+   `model.egress` to `loopback_no_upstream`, provide a valid `model.budget`,
+   and omit `model.routes` or set it to `{}`. Invalid combinations prevent
+   startup; review the file before replacing it. Use one Registry instance for
+   this mode. Stop the previous instance before switching configurations.
+2. Pre-provision clearly named text profiles in `model.profiles`. Use profile
+   IDs of 1–64 ASCII letters, digits, dots, underscores or hyphens, beginning
+   with a letter or digit. Selectable profiles must be explicitly marked
+   `loopback_mock: true` and point at a literal, credential-free loopback
+   OpenAI-compatible mock that never forwards upstream. Set `cost: "free"` for
+   unmetered mocks. To rehearse metering with synthetic prices, provision and
+   retain the existing ledger and use positive prices. In `public_demo` mode,
+   metered profiles are ineligible and the existing EUR 20 ceiling still applies.
+3. Give authorized readers `registry.workspace-model.admin` and authorized
+   editors both that grant and `registry.workspace-model.policy.write` in the
+   model scope. Keep the routes on the operator interface. With the verified
+   bearer token and scope headers, read `GET /v1/admin/workspace-models/policy`.
+   The inventory is redacted and states which profiles are eligible for each
+   editable role. With no saved policy, the assistant starts disabled.
+4. Send `PUT /v1/admin/workspace-models/policy` with the returned `revision` as
+   `expected_revision`, an explicit `enabled` value, and the complete `routes`
+   object. When enabling, `assistant` is required; `reasoning` is optional and
+   serves only explicit deep requests. A missing deep route has no fallback.
+   The assistant still requires per-request `allow_model` and authorized owner
+   access. See the [request and readback example](../../contracts/examples/registry/workspace-model-policy-v1.json)
+   and the [v1.1 contract](../../contracts/openapi/registry-workspace-models-v1.yaml).
+
+Use the response's `active` routes as readback of current routing. `saved` can
+contain disabled choices or choices awaiting review; `active` does not prove a
+healthy provider or available budget. Existing model admin status and the
+free-mock probe follow the active selection. On `409` or an unconfirmed
+`503`, GET the policy before deciding whether to submit another edit. On
+`422`, choose a compatible profile or disable with empty routes. The change is
+one revision-checked, majority-journaled record in Registry's
+`workspace_model_policy_v1` collection. Registry reads it from the primary
+before a model-assisted request. A failed read yields `model_unavailable`;
+classical Workspace paths do not depend on the policy store. An in-flight
+request can finish on the selection it started with.
+
+To roll back, submit the previous compatible choices using the latest revision,
+or disable with `enabled: false` (keep compatible choices or send `{}` for
+`routes`). The ledger, in-flight reservations, process rate/concurrency bounds
+and session counters are shared across live edits. Retain the Registry DB and
+ledger on restart; back up both for recovery. Never restore an older ledger as a
+way to roll back settings. Registry reuses the saved policy after restart with
+the same file bytes. A different startup file leaves an existing saved policy
+inactive with `review_required`; inspect the inventory and submit a fresh edit.
+Restoring the exact previous file also restores eligibility for a saved policy
+bound to those bytes, so disable first if the assistant should stay off.
+
+The editable mode covers `assistant` and `reasoning` only. `fast` and
+`embedding` stay unrouted in this mode. Provider setup, network destinations,
+credentials and rotation, capabilities, prices, limits, and budget provisioning
+remain host configuration that takes effect on restart. The policy cannot
+activate external or paid providers, discover endpoints, lift the public cap or
+reset accounting.
+
 ### Run locally
 
 ```bash
@@ -776,7 +841,10 @@ against real owners and synthetic HTTP/TLS models. It exercises an assistant
 question through the scoped Master Data search, the legacy AI-off health
 response, denied upstream admission (missing budget, public demo, unsettled
 ledger), and operator status and probe with scope denials, a staged file
-change and persisted budget readback across a Registry process restart.
+change and persisted budget readback across a Registry process restart. It also
+switches the live editable assistant between synthetic loopback profiles,
+checks concurrent reservations, a rejected durable write, optimistic revision
+conflict, restart readback and deterministic operation while disabled.
 
 For a manual run, start Registry with `ERP4US_WORKSPACE_INTENT_CONFIG` pointing
 at a file like the example above, with `master_data`/`inventory` pointing at the

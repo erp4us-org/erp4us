@@ -244,7 +244,7 @@ async fn main() -> io::Result<()> {
         store: Store::new(&database),
     });
     let port = config::parse::<u16>("ERP4US_REGISTRY_PORT").map_err(io::Error::other)?;
-    let workspace = workspace::load(registry.auth.clone())?;
+    let workspace = workspace::load(registry.auth.clone(), &database)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
     let signal = ShutdownSignal::install()?;

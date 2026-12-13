@@ -1,4 +1,5 @@
 """Registry gateway over real scoped owners and synthetic HTTP and TLS models."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
@@ -24,6 +25,8 @@ GOAL = "/v1/workspace/goals"
 HEALTH = "/v1/admin/workspace-model-health"
 MODEL_STATUS = "/v1/admin/workspace-models"
 MODEL_ADMIN = "registry.workspace-model.admin"
+MODEL_POLICY = f"{MODEL_STATUS}/policy"
+MODEL_POLICY_WRITE = "registry.workspace-model.policy.write"
 PROBE_PROMPT = 'Registry synthetic connection test. Return {"ok":true}.'
 ARTICLE = "/v1/articles:find-by-sku?sku=NM-1000"
 NAME = "/v1/articles:find-by-name?name=Synthetic+Article"
@@ -227,7 +230,7 @@ def verify_article_search_registry(port):
 
 
 @contextmanager
-def model_provider(tls=None, *, assistant=False, connection_test=False):
+def model_provider(tls=None, *, assistant=False, connection_test=False, pause_first=None, report_usage=False):
     seen = []
     requests = []
     release = Event()
@@ -307,15 +310,22 @@ def model_provider(tls=None, *, assistant=False, connection_test=False):
             assert not any(value in user["content"] for value in (identity.TENANT, identity.ORGANIZATION))
             prompt = json.loads(user["content"])
             seen.append(prompt)
+            if pause_first and len(seen) == 1:
+                entered, proceed = pause_first
+                entered.set()
+                assert proceed.wait(timeout=10), "assistant concurrency fixture did not release its first call"
             results = prompt["tool_results"]
             if results:
                 assert results[0]["data"]["matches"][0]["sku"] == "NM-1000"
                 output = {"action": "final", "answer": "NM-1000 is Synthetic Article.", "evidence": [1]}
             else:
                 output = {"action": "call_tool", "tool": "article_search", "arguments": {"query": "Synthetic Article"}}
-            self.reply_json({"choices": [{
+            payload = {"choices": [{
                 "message": {"role": "assistant", "content": json.dumps(output)}, "finish_reason": "stop",
-            }]})
+            }]}
+            if report_usage:
+                payload["usage"] = {"prompt_tokens": 100, "completion_tokens": 20}
+            self.reply_json(payload)
 
         def reply_json(self, payload):
             body = json.dumps(payload).encode()
@@ -772,6 +782,169 @@ def verify_assistant(file, config, env):
             assert len(seen) == 2, seen
 
 
+def verify_editable_policy(file, config, env, mongo, uri, article):
+    entered, proceed = Event(), Event()
+    ledger = file.with_name("policy-ledger.json")
+    probe = f"{MODEL_STATUS}/assistant/connection-test"
+    # Reject one otherwise compatible policy at the storage boundary.
+    mongo(f'''const registry = new Mongo({json.dumps(uri)}).getDB("registry");
+        registry.createCollection("workspace_model_policy_v1", {{
+          validator: {{"selection.routes.assistant": {{$ne: "storage-rejected"}}}}
+        }});''')
+
+    def profile(port, cost):
+        return {"capability": "text", "loopback_mock": True, "json_mode": True, "cost": cost,
+                "openai": {"endpoint": f"127.0.0.1:{port}", "model": "synthetic-intent",
+                           "max_input_tokens": 4096}}
+
+    def read(port, status=200, **options):
+        return call(port, (status,), MODEL_POLICY, **options)[1]
+
+    def replace(port, revision, routes, *, enabled=True, statuses=(200,), **options):
+        return call(port, statuses, MODEL_POLICY, method="PUT",
+                    body={"expected_revision": revision, "enabled": enabled, "routes": routes},
+                    **options)
+
+    def ask(port, *, scope=None, **fields):
+        body = {"text": "Which parts correspond to Synthetic Article?", "mode": "assistant_v1",
+                "allow_model": True}
+        return call(port, (200,), GOAL, body=body | fields, **(scope or {}))[1]
+
+    with (
+        model_provider(assistant=True, pause_first=(entered, proceed), report_usage=True) as (first, seen_first, _),
+        model_provider(assistant=True, connection_test=True, report_usage=True) as (second, seen_second, requests_second),
+    ):
+        metered = {"metered": {"input_micro_eur_per_million": 1_000_000,
+                               "output_micro_eur_per_million": 1_000_000}}
+        first_route = {"assistant": "first"}
+        second_route = {"assistant": "second", "reasoning": "second"}
+        candidate = deepcopy(config)
+        candidate["model"] = model = {
+            "scope": {"tenant": identity.TENANT, "organization": identity.ORGANIZATION},
+            "egress": "loopback_no_upstream", "calls_per_minute": 10,
+            "assistant": {"limits": {"model_calls_per_minute": 5}},
+            "editable_assistant": True,
+            "profiles": {
+                "first": profile(first, metered),
+                "second": profile(second, metered),
+                "free": profile(second, "free"),
+                "storage-rejected": profile(second, "free"),
+                "embedding": {"capability": "embedding"},
+                "external": profile(second, "free") | {
+                    "openai": {"endpoint": "192.0.2.1:8080", "model": "ineligible", "max_input_tokens": 4096},
+                },
+                "requires-secret": profile(second, "free"),
+            },
+            "budget": {"monthly_limit_micro_eur": 7000, "ledger_file": str(ledger)},
+        }
+        model["profiles"]["requires-secret"]["openai"]["secret_file"] = str(file.with_name("unused"))
+        file.write_text(json.dumps(candidate))
+        startup_bytes = file.read_bytes()
+        provision_ledger(env, file)
+        with registry(env) as (port, _), ThreadPoolExecutor(max_workers=2) as pool:
+            initial = read(port)
+            revision = initial["revision"]
+            assert initial | {"available_profiles": []} == {
+                "revision": revision, "saved": None, "state": "disabled", "active": {}, "available_profiles": [],
+            }
+            assert initial == read(port, subject="synthetic-reader")
+            eligible = {entry["profile_id"]: entry["eligible_roles"] for entry in initial["available_profiles"]}
+            assert eligible == {
+                "first": ["assistant", "reasoning"], "second": ["assistant", "reasoning"],
+                "free": ["assistant", "reasoning"], "storage-rejected": ["assistant", "reasoning"],
+                "embedding": [], "external": [], "requires-secret": [],
+            }
+            assert {key for profile_view in initial["available_profiles"] for key in profile_view} == {
+                "profile_id", "eligible_roles", "capability",
+            }
+            for status, options in (
+                (401, {"subject": None}), (403, {"subject": "synthetic-editor"}),
+                (403, {"tenant": identity.OTHER_TENANT}), (403, {"organization": identity.OTHER_ORGANIZATION}),
+            ):
+                read(port, status, **options)
+                replace(port, revision, first_route, statuses=(status,), **options)
+            replace(port, revision, first_route, statuses=(403,), subject="synthetic-reader")
+            assert ask(port)["reason"] == "model_disabled"
+            assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
+            for invalid in ("missing", "embedding", "external", "requires-secret", "http://example.invalid"):
+                replace(port, revision, {"assistant": invalid}, statuses=(422,))
+            replace(port, revision, {}, statuses=(422,))
+            for role in ("fast", "embedding", "unknown"):
+                replace(port, revision, {role: "first"}, statuses=(400,))
+            assert read(port) == initial and not seen_first and not requests_second
+
+            def activate():
+                return replace(port, revision, first_route, statuses=(200, 409))
+
+            edits = [pool.submit(activate) for _ in range(2)]
+            assert sorted(edit.result(timeout=10)[0] for edit in edits) == [200, 409]
+            saved = read(port)
+            assert saved["saved"] == {"enabled": True, "routes": first_route}
+            assert saved["state"] == "active" and saved["active"] == first_route
+            for scope in ({"tenant": identity.OTHER_TENANT}, {"organization": identity.OTHER_ORGANIZATION}):
+                assert ask(port, scope=scope)["reason"] == "model_disabled"
+            assert ask(port, allow_model=False)["reason"] == "model_disabled"
+            call(port, (409,), probe, method="POST")
+            replace(port, saved["revision"], {"assistant": "storage-rejected"}, statuses=(503,))
+            assert read(port) == saved
+
+            running = pool.submit(ask, port)
+            try:
+                assert entered.wait(timeout=8), "saved first profile did not receive the assistant call"
+                budget = model_status(port)["effective"]["budget"]
+                assert budget["reserved"] == "0.004608" and budget["spent"] == "0.000000", budget
+                _, switched = replace(port, saved["revision"], second_route)
+                assert switched["active"] == second_route
+                replace(port, saved["revision"], first_route, statuses=(409,))
+                assert ask(port, effort="deep")["reason"] == "model_budget"
+                assert not requests_second
+                assert model_status(port)["effective"]["budget"] == budget
+            finally:
+                proceed.set()
+            assert running.result(timeout=10)["kind"] == "assistant_answer" and len(seen_first) == 2
+            assert ask(port, effort="deep")["answer"] == "NM-1000 is Synthetic Article."
+            assert ask(port)["reason"] == "model_budget", "route edit reset the call rate window"
+            assert len(seen_second) == 2
+            status = model_status(port)["effective"]
+            assert status["profiles"][1]["profile_id"] == "second" and status["profiles"][1]["usable"]
+            assert status["budget"]["spent"] == "0.000480" and status["budget"]["reserved"] == "0.000000"
+            assert file.read_bytes() == startup_bytes
+
+        with registry(env) as (port, _):
+            assert read(port) == switched
+            assert model_status(port)["effective"]["budget"] == status["budget"]
+            assert ask(port)["kind"] == "assistant_answer" and len(seen_second) == 4
+            _, disabled = replace(port, switched["revision"], second_route, enabled=False)
+            assert disabled["active"] == {} and disabled["saved"]["routes"] == second_route
+            assert ask(port)["reason"] == "model_disabled"
+            assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
+            _, restored = replace(port, disabled["revision"], first_route)
+            assert restored["active"] == first_route
+            assert ask(port)["kind"] == "assistant_answer" and len(seen_first) == 4
+
+            # Host-owned budget and routing inventory changes activate only at restart.
+            model["budget"]["public_demo"] = True
+            file.write_text(json.dumps(candidate))
+            assert model_status(port)["configuration_file"] == "restart_required"
+            assert read(port) == restored
+        with registry(env) as (port, _):
+            review = read(port)
+            assert review["state"] == "review_required" and review["active"] == {}
+            assert review["saved"] == restored["saved"]
+            assert ask(port)["reason"] == "model_disabled"
+            replace(port, restored["revision"], first_route, statuses=(409,))
+            replace(port, review["revision"], first_route, statuses=(422,))
+            _, free = replace(port, review["revision"], {"assistant": "free"})
+            assert free["active"] == {"assistant": "free"}
+            assert call(port, (200,), probe, method="POST")[1] == {"observation": "responded"}
+            assert ask(port, effort="deep")["reason"] == "model_disabled"
+            assert ask(port)["kind"] == "assistant_answer"
+            assert len(seen_second) == 6 and len(requests_second) == 7
+            assert model_status(port)["effective"]["budget"] == status["budget"] | {
+                "spent": "0.000960", "available": "0.006040", "demo_ceiling": "20.000000",
+            }
+
+
 def verify_https(file, config, env, article, by_name, stock_path):
     directory = file.parent
     tls = fixture_tls(directory)
@@ -942,13 +1115,14 @@ def exercise(uris, mongo, internal, directory):
     writer["platform_permissions"] = ["platform.health.read"]
     for grant in writer["grants"]:
         grant["permissions"] += ["master-data.article.read", "master-data.article.rename",
-                                 "inventory.stock-threshold.read", MODEL_ADMIN]
+                                 "inventory.stock-threshold.read", MODEL_ADMIN, MODEL_POLICY_WRITE]
     writer["grants"][0]["permissions"] += [
         "master-data.partner.read", "master-data.partner.register", "master-data.partner.roles.assign",
     ]
     policy["principals"]["synthetic-reader"]["grants"] = [
         identity.grant(identity.TENANT, identity.ORGANIZATION, "read")
     ]
+    policy["principals"]["synthetic-reader"]["grants"][0]["permissions"].append(MODEL_ADMIN)
     policy_path.write_text(json.dumps(policy))
     inventory = TARGET / "debug" / "inventory"
     env |= {
@@ -990,6 +1164,7 @@ def exercise(uris, mongo, internal, directory):
         with registry(workspace_env) as (port, _):
             verify_health(port, "disabled")
             assert model_status(port)["effective"] is None
+            call(port, (409,), MODEL_POLICY)
             demo = policy["principals"].get(identity.SCOPED_DEMO_SUBJECT)
             if demo is not None:
                 scope = demo["grants"][0]
@@ -1042,6 +1217,7 @@ def exercise(uris, mongo, internal, directory):
         verify_quote(file, config, workspace_env)
         verify_saved_quotes(file, config, workspace_env)
         verify_assistant(file, config, workspace_env)
+        verify_editable_policy(file, config, workspace_env, mongo, internal["registry"], article)
         verify_https(file, config, workspace_env, article, by_name, stock_path)
         assert call(article_port, (200,), ARTICLE)[1] == article
     assert snapshot() == before, "workspace reads changed the persisted stock balances"

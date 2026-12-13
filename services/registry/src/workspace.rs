@@ -416,7 +416,26 @@ async fn assistant_goal(
             })
         })
         .transpose()?;
-    let Some(assistant) = workspace.assistant().filter(|_| goal.allow_model) else {
+    if !goal.allow_model {
+        return Ok(clarify(Clarification::ModelDisabled));
+    }
+    let managed;
+    let selected = match workspace
+        .model
+        .as_ref()
+        .and_then(|model| model.policy.as_ref())
+    {
+        Some(policy) => {
+            managed = match policy.read(grants.scope).await {
+                Ok(snapshot) => policy.assistant(&snapshot),
+                Err(model::policy::Failure::Forbidden) => None,
+                Err(_) => return Ok(clarify(Clarification::ModelUnavailable)),
+            };
+            managed.as_ref()
+        }
+        None => workspace.assistant(),
+    };
+    let Some(assistant) = selected else {
         return Ok(clarify(Clarification::ModelDisabled));
     };
     let request = assistant::Request {
@@ -479,11 +498,11 @@ fn config_path() -> Option<PathBuf> {
     env::var_os("ERP4US_WORKSPACE_INTENT_CONFIG").map(PathBuf::from)
 }
 
-pub(super) fn load(auth: Auth) -> io::Result<Router> {
+pub(super) fn load(auth: Auth, database: &mongodb::Database) -> io::Result<Router> {
     match config_path() {
         Some(path) => {
             let (config, file) = admin::ConfigFile::load(path)?;
-            router(auth, config, Some(file))
+            router(auth, config, Some((file, database)))
         }
         None => Ok(admin::router(auth, None, None)),
     }
@@ -504,11 +523,22 @@ pub(super) fn provision_ledger() -> io::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-fn router(auth: Auth, config: Config, file: Option<admin::ConfigFile>) -> io::Result<Router> {
+fn router(
+    auth: Auth,
+    config: Config,
+    runtime: Option<(admin::ConfigFile, &mongodb::Database)>,
+) -> io::Result<Router> {
     let owners = Owners::new(config.master_data, config.inventory, config.procurement)
         .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
-    let model = config.model.map(model::Config::build).map(Arc::new);
-    let admin = admin::router(auth.clone(), model.clone(), file);
+    let model = config
+        .model
+        .map(|config| match &runtime {
+            Some((file, database)) => config.build_managed(database, file.digest()),
+            None => Ok(config.build()),
+        })
+        .transpose()?
+        .map(Arc::new);
+    let admin = admin::router(auth.clone(), model.clone(), runtime.map(|(file, _)| file));
     let state = Workspace {
         auth,
         owners,

@@ -1,4 +1,5 @@
 mod admin;
+pub(super) mod policy;
 
 use super::{
     assistant::{Assistant, Lane, Limits},
@@ -98,6 +99,8 @@ pub(super) struct Config {
     /// Required for the assistant and for any route that leaves the host.
     budget: Option<BudgetConfig>,
     assistant: Option<AssistantConfig>,
+    #[serde(default)]
+    editable_assistant: bool,
 }
 
 /// Enables the tool-using assistant on the `assistant` (and optional `reasoning`) route.
@@ -226,8 +229,27 @@ impl Config {
     }
 
     pub(super) fn build(self) -> Configuration {
-        let validation = self.validate_routes();
         let ledger = self.open_ledger();
+        self.build_with_ledger(ledger)
+    }
+
+    pub(super) fn build_managed(
+        self,
+        database: &mongodb::Database,
+        digest: [u8; 32],
+    ) -> std::io::Result<Configuration> {
+        if !self.editable_assistant {
+            return Ok(self.build());
+        }
+        let ledger = self.open_ledger();
+        let policy = policy::Policy::new(&self, &ledger, database, digest)?;
+        let mut configuration = self.build_with_ledger(ledger);
+        configuration.policy = Some(policy);
+        Ok(configuration)
+    }
+
+    fn build_with_ledger(self, ledger: Result<Arc<Ledger>, ConfigError>) -> Configuration {
+        let validation = self.validate_routes();
         let chat = self.profile(Role::Fast);
         let provider = validation.and_then(|()| {
             chat.map(|(id, profile)| {
@@ -245,9 +267,14 @@ impl Config {
             self.validate_embedding(chat.and_then(|(_, profile)| profile.openai.as_ref()))
         });
         Configuration {
+            policy: None,
             operator: admin::OperatorModel::new(&self, ledger.clone()),
             chat_configured: self.routes.contains_key(&Role::Fast),
-            assistant: self.build_assistant(&ledger),
+            assistant: if self.editable_assistant {
+                None
+            } else {
+                self.build_assistant(&ledger)
+            },
             fast: provider.map(|provider| Router::new(self.scope, provider, self.calls_per_minute)),
             embedding: CapabilityStatus::new(
                 self.routes.contains_key(&Role::Embedding),
@@ -363,6 +390,17 @@ impl Config {
         let Some((id, profile)) = self.profile(role) else {
             return Ok(None);
         };
+        self.build_lane(role, id, profile, limits, ledger).map(Some)
+    }
+
+    fn build_lane(
+        &self,
+        role: Role,
+        id: &str,
+        profile: &Profile,
+        limits: &Limits,
+        ledger: &Result<Arc<Ledger>, ConfigError>,
+    ) -> Result<Lane<Live>, ConfigError> {
         let openai = profile
             .openai
             .as_ref()
@@ -373,7 +411,6 @@ impl Config {
         }
         let (provider, cost) = self.meter(role, profile, provider, ledger)?;
         Lane::new(provider, limits, openai.max_input_tokens.get(), cost)
-            .map(Some)
             .ok_or(ConfigError::InvalidLimits)
     }
 
@@ -430,6 +467,7 @@ impl BudgetConfig {
 }
 
 pub(super) struct Configuration {
+    pub(super) policy: Option<policy::Policy>,
     pub(super) operator: admin::OperatorModel,
     chat_configured: bool,
     pub(super) assistant: Option<Result<Assistant<Live>, ConfigError>>,
