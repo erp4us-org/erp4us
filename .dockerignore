@@ -56,3 +56,7 @@
 !services/sales/Cargo.toml
 !services/sales/src/
 !services/sales/src/**
+!services/documents/
+!services/documents/Cargo.toml
+!services/documents/src/
+!services/documents/src/**
