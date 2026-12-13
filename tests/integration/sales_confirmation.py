@@ -103,6 +103,11 @@ def main():
         assert request(number_path, bearer=None, origin=ORIGIN)[0] == 401
         assert request(number_path, bearer=token(subject="synthetic-reader"), origin=ORIGIN)[0] == 403
         assert request(number_path, bearer=observer, origin=ORIGIN)[2] == expected
+        status, _, combined = request(f"/v1/sales/order-directory/combined?order_number={number}",
+                                      bearer=observer, origin=ORIGIN)
+        assert status == 200 and combined == {
+            "items": [{"kind": "legacy", **expected["items"][0]}], "next_after": None,
+        }
         cross_scope = token(subject="synthetic-admission-operator")
         for foreign in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
             status, _, page = request(number_path, bearer=cross_scope, scope=foreign, origin=ORIGIN)
