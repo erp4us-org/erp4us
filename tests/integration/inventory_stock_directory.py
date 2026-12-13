@@ -129,7 +129,7 @@ def exercise_transfers(port, mongo, db, other):
     seed(mongo, db, north, "AISLE-1", "BOLT-8", "A", 100)
     seed(mongo, db, north, "AISLE-2", "NUT-8", None, 5)
     seed(mongo, db, foreign, "BIN", "BOLT-8", "A", 9, organization=SCOPE["other_organization"])
-    quantities = lambda warehouse, location: request(
+    bolt_quantities = lambda warehouse, location: request(
         port, warehouse["root"] + "/stock?sku=BOLT-8&revision=A&location_id=" + location, 200)[1]["total"]
 
     # 100 at A, 30 moved to B: 70 + 30 = 100, nothing else changes.
@@ -140,8 +140,8 @@ def exercise_transfers(port, mongo, db, other):
     request(port, north["root"] + "/stock-transfers", 401, method="POST", body=move, subject=None)
     assert request(port, north["root"] + "/stock-transfers", 201, method="POST", body=move)[1] == {
         "movement_id": move["movement_id"]}
-    assert quantities(north, a1) == {"physical": "70", "reserved": "0", "available": "70"}
-    assert quantities(south, b1) == {"physical": "30", "reserved": "0", "available": "30"}
+    assert bolt_quantities(north, a1) == quantities(70)
+    assert bolt_quantities(south, b1) == quantities(30)
     assert physical(collect(port, "sku=BOLT-8&revision=A")) == 100
     _, first = request(port, north["root"] + "/stock-transfers/" + move["movement_id"], 200)
     assert first["reason"] is None
@@ -176,7 +176,7 @@ def exercise_transfers(port, mongo, db, other):
         request(port, north["root"] + "/stock-transfers", 400, method="POST", body=invalid)
     request(port, north["root"] + "/stock-transfers", 409, method="POST",
             body=dict(fresh, quantity="71", movement_id=str(uuid4())))
-    assert quantities(north, a1)["physical"] == "70"
+    assert bolt_quantities(north, a1)["physical"] == "70"
     assert foreign_untouched(port, foreign, other)
 
     # Journals show both sides; a transfer between warehouses is corrected by a transfer back.
@@ -195,13 +195,13 @@ def exercise_transfers(port, mongo, db, other):
     hold = {"reservation_id": str(uuid4()), "location_id": a1, "expected_revision": north["revision"],
             "sku": "BOLT-8", "revision": "A", "quantity": "60", "business_reference": "ORDER-1"}
     request(port, north["root"] + "/stock-reservations", 201, method="POST", body=hold)
-    assert quantities(north, a1) == {"physical": "70", "reserved": "60", "available": "10"}
+    assert bolt_quantities(north, a1) == quantities(70, 60)
     request(port, north["root"] + "/stock-transfers", 409, method="POST",
             body=dict(move, movement_id=str(uuid4()), quantity="11"))
     request(port, north["root"] + "/stock-transfers", 201, method="POST",
             body=dict(move, movement_id=str(uuid4()), quantity="10"))
-    assert quantities(north, a1) == {"physical": "60", "reserved": "60", "available": "0"}
-    assert quantities(south, b1)["physical"] == "40"
+    assert bolt_quantities(north, a1) == quantities(60, 60)
+    assert bolt_quantities(south, b1)["physical"] == "40"
 
     # Two transfers compete for the same free stock: exactly one wins.
     seed(mongo, db, north, "AISLE-2", "RACE-1", None, 100)
