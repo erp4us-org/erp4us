@@ -115,11 +115,13 @@ def invalid_startup_checks(mongo_uri):
 
 @contextmanager
 def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None,
-                startup_timeout=30):
+                startup_timeout=30, identity_policy=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = server_environment(mongo_uri, port)
+    if identity_policy is not None:
+        env["ERP4US_IDENTITY_POLICY"] = str(identity_policy)
     if s3 is not None:
         secret_file = Path(directory) / "s3-secret"
         secret_file.write_text(secret or s3.secret_key)

@@ -8,12 +8,10 @@ repository root:
     cargo build -p documents -p master-data && python3 tests/integration/documents.py
 """
 
-from base64 import urlsafe_b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
@@ -21,7 +19,6 @@ from pathlib import Path
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
 from time import monotonic, perf_counter, sleep
 from uuid import uuid4
 
@@ -103,63 +100,30 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
-class ArticleFixture(Client):
-    """Use real scoped Master Data reads and an explicit, synthetic attach policy."""
+def article_owner(port):
+    return {"article": {"host": "127.0.0.1", "port": port,
+                        "path": "/v1/articles/{id}",
+                        "attach_path": "/v1/articles/{id}/document-attach-check"}}
 
-    def __init__(self, port):
-        super().__init__(port)
-        self.attachable = set()
-        self.hidden = set()
 
-    def ok(self, expected, method, path, *args, **kwargs):
-        body = super().ok(expected, method, path, *args, **kwargs)
-        if path == "/v1/articles:register" and expected == 201:
-            self.attachable.add((*kwargs["scope"], body["id"]))
-        return body
+@contextmanager
+def articles_outside_scope(mongo, uri, articles):
+    """Make fixture records unavailable to real scoped reads, then restore them."""
+    ids = [article["id"] for article in articles]
+    other_scope = str(uuid4())
 
-    @contextmanager
-    def owner(self):
-        fixture = self
+    def move(previous, target):
+        selector = {"_id": {"$in": ids}, "tenant_id": TENANT, "organization_id": previous}
+        mongo(f'const db = new Mongo({json.dumps(uri)}).getDB("master_data"); '
+              f'const result = db.articles.updateMany({json.dumps(selector)}, '
+              f'{{$set: {{organization_id: {json.dumps(target)}}}}}); '
+              f'if (result.modifiedCount !== {len(ids)}) throw Error("Article fixture scope did not change");')
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                match = re.fullmatch(r"/v1/articles/([0-9a-f-]+)(/document-attach-check)?", self.path)
-                if match is None:
-                    self.send_error(404)
-                    return
-                entity, attach = match.groups()
-                forwarded = {name: self.headers[name] for name in (
-                    "Authorization", "X-Erp4us-Tenant", "X-Erp4us-Organization")}
-                upstream = HTTPConnection("127.0.0.1", fixture.port, timeout=2)
-                try:
-                    upstream.request("GET", f"/v1/articles/{entity}", headers=forwarded)
-                    status = upstream.getresponse().status
-                finally:
-                    upstream.close()
-                if status == 200 and entity in fixture.hidden:
-                    status = 404
-                if status == 200 and attach:
-                    # The forwarded bearer was verified by the real scoped owner read.
-                    claims = forwarded["Authorization"].split(".")[1]
-                    subject = json.loads(urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["sub"]
-                    reference = (forwarded["X-Erp4us-Tenant"], forwarded["X-Erp4us-Organization"], entity)
-                    status = 204 if subject == WHO["author"] and reference in fixture.attachable else 403
-                self.send_response(status)
-                self.end_headers()
-
-            def log_message(self, *_):
-                pass
-
-        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-            worker = Thread(target=server.serve_forever)
-            worker.start()
-            try:
-                yield self, {"article": {"host": "127.0.0.1", "port": server.server_port,
-                                         "path": "/v1/articles/{id}",
-                                         "attach_path": "/v1/articles/{id}/document-attach-check"}}
-            finally:
-                server.shutdown()
-                worker.join()
+    move(COMPANY_A, other_scope)
+    try:
+        yield
+    finally:
+        move(other_scope, COMPANY_A)
 
 
 @contextmanager
@@ -267,6 +231,10 @@ def stored_objects(s3):
 def acceptance_flow(call, md, s3):
     """Datasheet upload, link to an authorized article, a second revision, integrity."""
     article = register(md, "MOTOR-48V-01", "Servo motor 48V")
+    article_path = f"/v1/articles/{article['id']}"
+    status, headers, body = md("GET", article_path + "/document-attach-check", subject=WHO["author"])
+    assert (status, headers["cache-control"], body) == (204, "no-store", b"")
+    assert md.ok(200, "GET", article_path, subject=WHO["author"]) == article
     call.ok(201, "POST", "/v1/documents/categories", {"code": "datasheet", "name": "Datasheet"})
     call.fails(409, "POST", "/v1/documents/categories", {"code": "datasheet", "name": "Again"})
     call.fails(403, "POST", "/v1/documents/categories", {"code": "other", "name": "Other"}, who="reader")
@@ -275,7 +243,7 @@ def acceptance_flow(call, md, s3):
     first = pdf("Servo motor 48V datasheet rev A", pad=200)
     document = {"title": "Servo motor 48V datasheet", "description": "Synthetic example",
                 "category": "datasheet", "references": [reference(article)]}
-    staged, released = call.upload(first, command="motor-datasheet-1", document=document, put=False, finalize=False)
+    staged, _ = call.upload(first, command="motor-datasheet-1", document=document, put=False, finalize=False)
     assert staged["state"] == "staged" and "storage" not in json.dumps(staged)
     # Staging twice with the same command is a replay; a different declaration is a conflict.
     again = call.ok(200, "POST", "/v1/documents/uploads", {
@@ -321,6 +289,9 @@ def acceptance_flow(call, md, s3):
     assert [v["file_name"] for v in versions] == ["datasheet.pdf", "datasheet-b.pdf"]
     # Version 1 is unchanged after the revision.
     assert call.ok(200, "GET", f"/v1/documents/{doc_id}/versions/1") == versions[0]
+    listed = call.ok(200, "GET", f"/v1/documents?entity_kind=article&entity_id={article['id']}", who="reader")
+    assert [row["document_id"] for row in listed["items"]] == [doc_id]
+    assert md.ok(200, "GET", article_path, subject=WHO["author"]) == article
 
     # Integrity: bytes served through the grant equal what was declared and stored.
     for number, data in ((1, first), (2, second)):
@@ -331,6 +302,8 @@ def acceptance_flow(call, md, s3):
         assert headers["content-disposition"].startswith("attachment;")
         assert "storage" not in json.dumps(grant) and "127.0.0.1" not in json.dumps(grant)
     assert set(stored_objects(s3)) == {digest(first), digest(second)}
+    _, status, _, downloaded = call.download(doc_id, 1, who="reader")
+    assert status == 200 and downloaded == first
     return article, doc_id, first, second
 
 
@@ -389,6 +362,12 @@ def invalid_content_checks(call, s3, article):
 
 def authorization_checks(call, md, article, doc_id):
     # Authentication, grants, and owner authorization.
+    attach_path = f"/v1/articles/{article['id']}/document-attach-check"
+    md.ok(401, "GET", attach_path, bearer=False)
+    md.ok(400, "GET", attach_path, subject=WHO["author"], scope=None)
+    md.ok(400, "GET", "/v1/articles/not-a-uuid/document-attach-check", subject=WHO["author"])
+    md.ok(403, "GET", attach_path, subject=WHO["reader"])
+    missing = md.ok(404, "GET", f"/v1/articles/{uuid4()}/document-attach-check", subject=WHO["author"])
     status, _, _ = call("GET", f"/v1/documents/{doc_id}", bearer=False)
     assert status == 401
     call.fails(403, "GET", f"/v1/documents/{doc_id}", who="outsider")
@@ -418,6 +397,7 @@ def authorization_checks(call, md, article, doc_id):
         "document": {"title": "Unknown owner", "references": [{"kind": "spaceship", "id": str(uuid4())}]}})
     # Tenant and organization isolation.
     for scope in ((TENANT, COMPANY_B), (OTHER_TENANT, COMPANY_A)):
+        assert md.ok(404, "GET", attach_path, subject=WHO["author"], scope=scope) == missing
         for path in (f"/v1/documents/{doc_id}", f"/v1/documents/{doc_id}/versions",
                      f"/v1/documents/{doc_id}/versions/1"):
             call.fails(404, "GET", path, scope=scope)
@@ -493,7 +473,7 @@ def concurrency_checks(call, s3, doc_id):
     assert sorted(s for s, _, _ in edits) == [200, 409, 409, 409], edits
 
 
-def link_checks(call, md, doc_id, article):
+def link_checks(call, md, doc_id, article, mongo, master_data_uri):
     other = register(md, "MOTOR-LINK-2", "Linked motor 2")
     revision = call.ok(200, "GET", f"/v1/documents/{doc_id}")["revision"]
     call.fails(409, "POST", f"/v1/documents/{doc_id}/links", {"expected_revision": revision - 1, "reference": reference(other)})
@@ -509,57 +489,45 @@ def link_checks(call, md, doc_id, article):
     call.fails(404, "GET", f"/v1/documents?entity_kind=article&entity_id={uuid4()}")
     call.fails(404, "GET", f"/v1/documents?entity_kind=article&entity_id={other['id']}", who="blind")
     grant = call.ok(201, "POST", f"/v1/documents/{doc_id}/versions/1/download-grants")
-    md.hidden.add(other["id"])
-    try:
+    with articles_outside_scope(mongo, master_data_uri, [other]):
         call.fails(404, "GET", f"/v1/documents/{doc_id}")
         call.fails(404, "POST", grant["redeem_path"], {"grant": grant["grant"]})
         filtered = call.ok(200, "GET", f"/v1/documents?entity_kind=article&entity_id={article['id']}")
         broad = call.ok(200, "GET", "/v1/documents", who="auditor")
         for page in (filtered, broad):
             assert doc_id not in {row["document_id"] for row in page["items"]}
-    finally:
-        md.hidden.remove(other["id"])
     removed = call.ok(200, "DELETE", f"/v1/documents/{doc_id}/links/article/{other['id']}?expected_revision={linked['revision']}")
     assert [r["id"] for r in removed["references"]] == [article["id"]]
     call.fails(409, "DELETE", f"/v1/documents/{doc_id}/links/article/{article['id']}?expected_revision={removed['revision']}")
     call.fails(404, "DELETE", f"/v1/documents/{doc_id}/links/article/{other['id']}?expected_revision={removed['revision']}")
 
 
-def attachment_checks(call, md, article, doc_id):
+def attachment_checks(call, denied, article, doc_id):
     data = pdf("authorized before upload")
     declaration = {"command_id": uuid4().hex, "file_name": "permissions.pdf",
                    "media_type": "application/pdf", "size_bytes": len(data), "sha256": digest(data),
                    "document": {"title": "Permission recovery", "references": [reference(article)]}}
     staged = call.ok(201, "POST", "/v1/documents/uploads", declaration)
     path = f"/v1/documents/uploads/{staged['upload_id']}"
-    reference_key = (TENANT, COMPANY_A, article["id"])
-    md.attachable.remove(reference_key)
-    try:
-        doc = call.ok(200, "GET", f"/v1/documents/{doc_id}")
-        call.fails(404, "POST", "/v1/documents/uploads", declaration)
-        call.fails(404, "POST", "/v1/documents/uploads", {**declaration, "command_id": uuid4().hex})
-        replacement = {key: value for key, value in declaration.items() if key != "document"}
-        call.fails(404, "POST", "/v1/documents/uploads", {
-            **replacement, "command_id": uuid4().hex, "document_id": doc_id,
-            "expected_version": doc["current"]["version"],
-        })
-        call.fails(404, "POST", f"/v1/documents/{doc_id}/links", {
-            "expected_revision": doc["revision"], "reference": reference(article),
-        })
-        call.fails(404, "PUT", path + "/content", data, content_type="application/pdf")
-    finally:
-        md.attachable.add(reference_key)
+    doc = denied.ok(200, "GET", f"/v1/documents/{doc_id}")
+    denied.fails(404, "POST", "/v1/documents/uploads", declaration)
+    denied.fails(404, "POST", "/v1/documents/uploads", {**declaration, "command_id": uuid4().hex})
+    replacement = {key: value for key, value in declaration.items() if key != "document"}
+    denied.fails(404, "POST", "/v1/documents/uploads", {
+        **replacement, "command_id": uuid4().hex, "document_id": doc_id,
+        "expected_version": doc["current"]["version"],
+    })
+    denied.fails(404, "POST", f"/v1/documents/{doc_id}/links", {
+        "expected_revision": doc["revision"], "reference": reference(article),
+    })
+    denied.fails(404, "PUT", path + "/content", data, content_type="application/pdf")
     call.ok(200, "PUT", path + "/content", data, content_type="application/pdf")
-    md.attachable.remove(reference_key)
-    try:
-        call.fails(404, "POST", path + "/finalize")
-        call.fails(404, "GET", f"/v1/documents/{staged['document_id']}")
-    finally:
-        md.attachable.add(reference_key)
+    denied.fails(404, "POST", path + "/finalize")
+    denied.fails(404, "GET", f"/v1/documents/{staged['document_id']}")
     call.ok(201, "POST", path + "/finalize")
 
 
-def directory_checks(call, md, article):
+def directory_checks(call, md, article, mongo, master_data_uri):
     call.fails(403, "GET", "/v1/documents")  # the whole scope needs documents.directory.read
     call.fails(400, "GET", "/v1/documents?sort=random", who="auditor")
     call.fails(400, "GET", "/v1/documents?limit=0", who="auditor")
@@ -617,14 +585,11 @@ def directory_checks(call, md, article):
     first = call.ok(200, "GET", base + "&q=bulk", who="auditor")
     cursor = first["next_cursor"]
     call.fails(400, "GET", base + f"&q=winding&cursor={cursor}", who="auditor")
-    md.hidden.update(article["id"] for article in articles)
-    try:
+    with articles_outside_scope(mongo, master_data_uri, articles):
         hidden = call.ok(200, "GET", base + "&q=bulk", who="auditor")
         assert hidden["items"] == [] and hidden["next_cursor"]
         second = call.ok(200, "GET", base + f"&q=bulk&cursor={hidden['next_cursor']}", who="auditor")
         assert second["items"] == [] and second["next_cursor"] != hidden["next_cursor"]
-    finally:
-        md.hidden.difference_update(article["id"] for article in articles)
     # A caller without directory access cannot enumerate the scope by guessing filters.
     call.fails(403, "GET", "/v1/documents?q=bulk", who="reader")
     return ids
@@ -816,8 +781,8 @@ def main():
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
         identity.initialize()
         article_pim.BINARY = Path(os.getenv("MASTER_DATA_BINARY", "target/debug/master-data")).resolve()
-        with article_pim.master_data(uris["master_data"], directory, None, log="master-data.log") as md_port, \
-                ArticleFixture(md_port).owner() as (md, owners):
+        with article_pim.master_data(uris["master_data"], directory, log="master-data.log") as md_port:
+            md, owners = Client(md_port), article_owner(md_port)
             with documents(uris["documents"], directory, s3, owners, log="documents.log") as port:
                 call = Docs(port)
                 assert call.client("GET", "/health/live", scope=None, bearer=False)[0] == 204
@@ -827,12 +792,26 @@ def main():
                 authorization_checks(call, md, article, doc_id)
                 grant_checks(call, doc_id, first)
                 concurrency_checks(call, s3, doc_id)
-                link_checks(call, md, doc_id, article)
-                attachment_checks(call, md, article, doc_id)
+                link_checks(call, md, doc_id, article, mongo, internal["master_data"])
+
+                # Exercise the same actor and upload against a real owner loaded
+                # with the Article editor permission withdrawn.
+                revoked = Path(directory) / "revoked"
+                revoked.mkdir()
+                policy = json.loads((identity.DIRECTORY / "identity-policy.json").read_text())
+                for grant in policy["principals"][WHO["author"]]["grants"]:
+                    grant["permissions"].remove("master-data.article.rename")
+                revoked_policy = revoked / "policy.json"
+                revoked_policy.write_text(json.dumps(policy))
+                with article_pim.master_data(uris["master_data"], revoked,
+                                             identity_policy=revoked_policy) as revoked_md, \
+                        documents(uris["documents"], revoked, s3, article_owner(revoked_md),
+                                  log="documents.log") as revoked_docs:
+                    attachment_checks(call, Docs(revoked_docs), article, doc_id)
                 storage_outage_checks(call, s3, article)
                 uncertain_write_checks(call, s3, article, mongo, internal["documents"])
                 tamper_check(call, s3, article)
-                directory_checks(call, md, article)
+                directory_checks(call, md, article, mongo, internal["master_data"])
                 directory_performance(call)
                 audit_checks(call, doc_id)
                 snapshot = persistence_snapshot(call, doc_id)

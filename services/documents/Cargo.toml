@@ -7,9 +7,9 @@ publish = false
 license.workspace = true
 
 [dependencies]
-aws-sdk-s3 = { version = "=1.154.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 axum = "=0.8.9"
 erp4us-identity.workspace = true
+erp4us-s3.workspace = true
 erp4us-service-runtime.workspace = true
 http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", features = ["client", "http1"] }

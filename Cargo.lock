@@ -1059,9 +1059,9 @@ dependencies = [
 name = "documents"
 version = "0.1.0"
 dependencies = [
- "aws-sdk-s3",
  "axum",
  "erp4us-identity",
+ "erp4us-s3",
  "erp4us-service-runtime",
  "http-body-util",
  "hyper",
@@ -1226,6 +1226,19 @@ dependencies = [
  "serde",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "erp4us-s3"
+version = "0.1.0"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=e5a1034f11f2c30d913e8af72308d16025673c8f#e5a1034f11f2c30d913e8af72308d16025673c8f"
+dependencies = [
+ "aws-sdk-s3",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "http-body-util",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

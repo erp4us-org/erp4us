@@ -437,7 +437,7 @@ def initialize():
             for subject, actor, scopes, permissions in (
                 ("synthetic-doc-author", "7a1c2b3d-4e5f-4a60-8b71-92a3b4c5d601",
                  ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)),
-                 [*DOCUMENT_WRITE_PERMISSIONS, "master-data.article.read"]),
+                 [*DOCUMENT_WRITE_PERMISSIONS, "master-data.article.read", "master-data.article.rename"]),
                 ("synthetic-doc-reader", "7a1c2b3d-4e5f-4a60-8b71-92a3b4c5d602",
                  ((TENANT, ORGANIZATION),),
                  ["documents.document.read", "documents.version.read", "master-data.article.read"]),
