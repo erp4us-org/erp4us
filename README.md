@@ -34,6 +34,8 @@ python3 tests/integration/smoke.py --restart
 
 The fixture generates a machine-local test signing key and synthetic grants, not an identity provider. The smoke test exercises token verification, scope isolation and service restart. The request contract is in [OpenAPI](contracts/openapi/master-data-v1.yaml); see [Identity integration](docs/development/identity.md) for a self-hosted provider configuration. The API listens on `127.0.0.1:8080`; export `ERP4US_PORT` before starting Compose and running the smoke test to use a different port. `docker compose down` preserves the database; `docker compose down -v` **deletes** it. Keep `.env` with the volume: regenerating it does not rotate existing MongoDB credentials.
 
+Workspace consumers can read optional account, tenant and company labels from [`GET /v1/session`](contracts/openapi/master-data-v1.yaml). See the [owner configuration guide](docs/development/identity.md#optional-session-company-and-tenant-labels) for the synthetic NovaMotion six-company mapping, neutral fallbacks and rollback.
+
 Use the pinned Rust toolchain for `cargo test --locked`, `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets --locked -- -D warnings`. For contracts, install `tests/contracts/requirements.txt` in a Python virtual environment and run `python tests/contracts/check.py`.
 
 Compose initializes a single-member MongoDB replica set for transactions. An existing demo volume can be reused with its original `.env`; take a logical dump before upgrading. Existing articles are not backfilled. To roll back, restore that dump into a fresh volume on the old Compose configuration rather than reusing the replica-set volume.

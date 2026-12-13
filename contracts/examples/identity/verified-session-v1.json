@@ -1,0 +1,13 @@
+{
+  "actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
+  "display_name": "Émilie Example",
+  "grants": [
+    {
+      "tenant_id": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+      "organization_id": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
+      "permissions": ["master-data.article.read"],
+      "tenant_name": "NovaMotion",
+      "organization_name": "NovaMotion Drives"
+    }
+  ]
+}

@@ -204,6 +204,9 @@ def verify_restore(compose, path, article, payload, classification):
             if "--session-display-names" in sys.argv:
                 status, _, configured = request("/v1/session", scope=None)
                 assert status == 200 and configured.pop("display_name") == "Robin Example"
+                for grant in configured["grants"]:
+                    grant.pop("tenant_name", None)
+                    grant.pop("organization_name", None)
                 status, headers, unconfigured = request("/v1/session", scope=None, origin=origin)
                 assert status == 200 and headers["Cache-Control"] == "no-store"
                 assert unconfigured == configured
@@ -476,35 +479,58 @@ def verify_supplier_catalog(compose, original, writer, reader, foreign_article_i
 
 def verify_session_names():
     path = "/v1/session"
+    named_reader = json.loads(
+        (Path(__file__).resolve().parents[2] / "contracts/examples/identity/verified-session-v1.json")
+        .read_text(encoding="utf-8")
+    )
     writer = token(name="Ignored Claim", display_name="Ignored Claim")
-    reader = token(subject="synthetic-reader")
+    reader = token(
+        subject="synthetic-reader", actor_id=ACTOR, display_name="Ignored Claim",
+        tenant_name="Ignored Tenant", organization_name="Ignored Company",
+        grants=[{"tenant_id": OTHER_TENANT, "organization_id": OTHER_ORGANIZATION,
+                 "permissions": ["master-data.article.read"]}],
+    )
     platform = token(subject="synthetic-platform", name="Ignored Claim", preferred_username="ignored")
 
-    def session(bearer, scope=None):
-        status, headers, body = request(path, bearer=bearer, scope=scope)
+    def session(bearer, scope=None, query=""):
+        status, headers, body = request(path + query, bearer=bearer, scope=scope)
         assert status == 200 and headers["Cache-Control"] == "no-store"
         return body
 
     first = session(writer)
     assert first["actor_id"] == ACTOR and first["display_name"] == "Robin Example"
+    assert [
+        (grant["tenant_id"], grant["organization_id"], grant.get("tenant_name"),
+         grant.get("organization_name"))
+        for grant in first["grants"]
+    ] == [
+        (TENANT, ORGANIZATION, "NovaMotion", "NovaMotion Drives"),
+        (TENANT, OTHER_ORGANIZATION, "NovaMotion", "NovaMotion Field Service"),
+        (OTHER_TENANT, ORGANIZATION, "External Example", None),
+        (OTHER_TENANT, EXTERNAL_ORGANIZATION, None, None),
+    ]
+    assert "organization_name" not in first["grants"][2]
+    assert set(first["grants"][3]) == {"tenant_id", "organization_id", "permissions"}
+
+    assert session(reader) == named_reader
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION),
+                  (OTHER_TENANT, OTHER_ORGANIZATION)):
+        query = "?" + urlencode(dict(zip(("tenant_id", "organization_id"), scope)))
+        # Selectors are irrelevant to the session, and unauthorized on a business read.
+        assert session(reader, scope=scope, query=query) == named_reader
+        assert request("/v1/articles", bearer=reader, scope=scope)[0] == 403
     assert session(platform) == {
         "actor_id": "263494cf-c105-473e-9843-38dd023d8a39",
         "grants": [],
         "platform_permissions": ["platform.health.read"],
     }
-    assert session(reader, scope=(OTHER_TENANT, OTHER_ORGANIZATION)) == {
-        "actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
-        "display_name": "Émilie Example",
-        "grants": [{
-            "tenant_id": TENANT,
-            "organization_id": ORGANIZATION,
-            "permissions": ["master-data.article.read"],
-        }],
-    }
+    assert session(reader) == named_reader
     assert session(writer) == first
-    status, headers, body = request(path, bearer=token(subject="unbound", name="Robin Example"))
+    status, headers, body = request(
+        path, bearer=token(subject="unbound", actor_id=ACTOR, name="Robin Example"),
+    )
     assert status == 403 and headers["Cache-Control"] == "no-store" and body is None
-    print("Verified session display names and account switching passed")
+    print("Verified session actor and scope names, scope denials and account switching passed")
 
 
 def main():

@@ -69,6 +69,56 @@ role. No extra authentication or database lookup is needed. To update or
 remove names, recreate Master Data with the revised file or without the
 setting. No schema migration is required.
 
+## Optional session company and tenant labels
+
+Set `MASTER_DATA_SESSION_SCOPE_NAMES` to the container path of a read-only JSON
+file. The [synthetic NovaMotion v2 mapping](../../contracts/examples/identity/novamotion-session-scope-names.json)
+contains all six exact tenant and organization pairs: Automation, Timber,
+Trading, Services, Components USA and Manufacturing China. To try it locally
+with the [disposable six-company identity profile](novamotion-company-catalog.md),
+add this to a local Compose overlay alongside `compose.yaml`:
+
+```yaml
+services:
+  master-data:
+    environment:
+      MASTER_DATA_SESSION_SCOPE_NAMES: /etc/erp4us/session-scope-names.json
+    volumes:
+      - ./contracts/examples/identity/novamotion-session-scope-names.json:/etc/erp4us/session-scope-names.json:ro
+```
+
+Recreate Master Data with the overlay and sign in with an existing synthetic
+principal that has a v2 company grant. For example, an Automation reader sees
+`NovaMotion / NovaMotion Automation`; a Services reader sees the Services
+label. A mapping entry alone grants no membership or business access. The
+labels also work without `MASTER_DATA_SESSION_DISPLAY_NAMES`; the optional
+account `display_name` continues to use its existing operator file.
+
+The scope-label file is a JSON array, at most 1 MiB, of objects with UUID
+`tenant_id` and `organization_id` fields and at least one of `tenant_name` and
+`organization_name`. Each label must be a string and follows the same
+trim, 120-Unicode-character limit and character rules as the account name.
+Null labels, unknown or duplicate fields, and duplicate pairs (including
+UUID spelling variations) are invalid. An unreadable or malformed configured
+file prevents startup with a generic error; the file path, IDs and labels are
+never included in that diagnostic. Restrict the file to trusted operators
+and approved display labels.
+
+[`GET /v1/session`](../../contracts/openapi/master-data-v1.yaml) adds these
+optional fields to each verified grant with an exact matching pair. Headers,
+query selectors and token attributes do not select or supply labels. Unmapped
+grants, missing labels and an unset or empty mapping omit the new fields; the
+grant IDs, order, permissions and existing authorization checks are unchanged.
+See the [named response fixture](../../contracts/examples/identity/verified-session-v1.json).
+Consumers should treat labels as transient plain text and use neutral scope
+labels when names are missing. Replace session state on credential changes
+and clear names on sign-out or failed verification. The response is `no-store`.
+
+To roll back, remove `MASTER_DATA_SESSION_SCOPE_NAMES` and its file mount
+and recreate Master Data. To rename a scope, replace the file and recreate
+Master Data; clients receive the current labels on their next verified session
+read. Neither action changes stored data or identity grants.
+
 ## Scoped business operations
 
 Supplier catalogue stewards need `master-data.supplier-catalog.import` to submit up to 20 bindings to `POST /v1/supplier-catalog:import`. Each entry supplies `supplierId`, exact `value`, and `articleId`; both records must be in the authorized scope and the partner must have the supplier role. Identical retries return `204`, including after an uncertain response. Contradictions return `409` without applying any new bindings. A temporary persistence failure may return `503`; retry the same batch, not a modified one. Lookups use `GET /v1/supplier-catalog?supplierId=<uuid>&value=<encoded-value>` with `master-data.supplier-catalog.read`. An absent binding and a binding in another scope both return `404`. The catalogue is included in whole-database Master Data backups; do not drop it when rolling back the app.
