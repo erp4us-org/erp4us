@@ -2716,6 +2716,7 @@ dependencies = [
  "erp4us-messaging",
  "erp4us-model-adapter",
  "erp4us-notifications",
+ "erp4us-service-runtime",
  "form_urlencoded",
  "futures-util",
  "hex",

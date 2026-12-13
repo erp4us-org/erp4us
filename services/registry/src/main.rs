@@ -14,6 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
 use lifecycle::{Approval, Phase, Transition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -211,13 +212,13 @@ async fn response_headers(mut response: Response) -> Response {
     response
 }
 
-fn required(name: &str) -> io::Result<String> {
-    env::var(name).map_err(|_| io::Error::other(format!("{name} is required")))
-}
-
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    tracing_subscriber::fmt().json().init();
+    // The observer fixture discovers the ephemeral port from the JSON startup log on stdout.
+    tracing_subscriber::fmt()
+        .json()
+        .try_init()
+        .map_err(|_| io::Error::other("Could not initialize Registry tracing"))?;
     match env::args().nth(1).as_deref() {
         None => {}
         Some("provision-model-ledger") => {
@@ -227,27 +228,28 @@ async fn main() -> io::Result<()> {
         }
         Some(_) => return Err(io::Error::other("Unknown command")),
     }
-    let (store, database) = Store::connect(&required("ERP4US_REGISTRY_MONGO_URI")?)
+    let uri = config::required("ERP4US_REGISTRY_MONGO_URI").map_err(io::Error::other)?;
+    let client = mongo::open_client(&uri, Duration::from_secs(5))
         .await
-        .map_err(|_| io::Error::other("Registry store configuration unavailable"))?;
+        .map_err(io::Error::other)?;
+    let database = client.database("registry");
     let registry = Arc::new(Registry {
         auth: Auth::load(
-            &required("ERP4US_IDENTITY_POLICY")?,
-            &required("ERP4US_ISSUER_JWKS")?,
+            &config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?,
+            &config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?,
         )?,
-        approval: Approval::load(&required("ERP4US_OBSERVER_APPROVAL")?)?,
-        store,
+        approval: Approval::load(
+            &config::required("ERP4US_OBSERVER_APPROVAL").map_err(io::Error::other)?,
+        )?,
+        store: Store::new(&database),
     });
-    let port = required("ERP4US_REGISTRY_PORT")?
-        .parse::<u16>()
-        .map_err(|_| io::Error::other("Invalid ERP4US_REGISTRY_PORT"))?;
+    let port = config::parse::<u16>("ERP4US_REGISTRY_PORT").map_err(io::Error::other)?;
     let workspace = workspace::load(registry.auth.clone())?;
-    let (notifications, worker) = notifications::load(registry.auth.clone(), database)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    tracing::info!(
-        port = listener.local_addr()?.port(),
-        "Observer registry listening"
-    );
+    let port = listener.local_addr()?.port();
+    let signal = ShutdownSignal::install()?;
+    let (notifications, worker) = notifications::load(registry.auth.clone(), database)?;
+    tracing::info!(port, "Observer registry listening");
     let result = axum::serve(
         listener,
         Router::new()
@@ -271,13 +273,14 @@ async fn main() -> io::Result<()> {
             .merge(notifications)
             .layer(middleware::map_response(response_headers)),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    .with_graceful_shutdown(signal.recv())
     .await;
     if let Some(worker) = worker {
         worker.abort();
         let _ = worker.await;
+    }
+    if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
+        tracing::warn!(%error, "Registry storage cleanup did not complete");
     }
     result
 }
