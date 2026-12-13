@@ -1,11 +1,12 @@
 //! HTTP routes for tests and the explicit synthetic receiving proof.
 
 use super::{
-    Binding, Organization, PurchaseLine, Reject, SalesLine,
+    Bin, Binding, Organization, PurchaseLine, Reject, SalesLine,
     application::{Failure, Line, Owner, Receiving},
     mongo::{self, Allocation, Intent, Post, Prepare, Saved, Store},
     source::{READ_PERMISSION, verified_scope},
 };
+use crate::warehouse::purchase_receipt::CountState;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
@@ -131,6 +132,8 @@ struct PrepareBody {
     pieces: String,
     #[serde(deserialize_with = "explicit_acknowledgment")]
     acknowledged_receipt_id: Option<String>,
+    #[serde(default, deserialize_with = "explicit_destination")]
+    destination: Option<BinInput>,
 }
 
 fn explicit_acknowledgment<'de, D: Deserializer<'de>>(
@@ -145,6 +148,32 @@ struct ConfirmBody {
     receipt_id: String,
     pieces: String,
     effective_accepted_at: Option<String>,
+    #[serde(default, deserialize_with = "explicit_destination")]
+    destination: Option<BinInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BinInput {
+    warehouse_id: String,
+    location_id: String,
+}
+
+impl TryFrom<BinInput> for Bin {
+    type Error = StatusCode;
+
+    fn try_from(input: BinInput) -> Result<Self, Self::Error> {
+        Ok(Self {
+            warehouse_id: id(&input.warehouse_id)?,
+            location_id: id(&input.location_id)?,
+        })
+    }
+}
+
+fn explicit_destination<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BinInput>, D::Error> {
+    BinInput::deserialize(deserializer).map(Some)
 }
 
 fn acceptance_time(value: &str) -> Result<DateTime, StatusCode> {
@@ -199,7 +228,13 @@ async fn prepare(
         .map(id)
         .transpose()?;
     let (status, intent) = match receiving
-        .prepare(line, ack, &input.pieces, state.peer)
+        .prepare(
+            line,
+            ack,
+            &input.pieces,
+            input.destination.map(Bin::try_from).transpose()?,
+            state.peer,
+        )
         .await?
     {
         Prepare::Created(intent) => (StatusCode::CREATED, intent),
@@ -240,6 +275,7 @@ async fn confirm(
             id(&input.receipt_id)?,
             &input.pieces,
             effective_accepted_at,
+            input.destination.map(Bin::try_from).transpose()?,
             state.peer,
         )
         .await?
@@ -270,8 +306,15 @@ async fn allocation(
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 enum IntentView {
-    Prepared { receipt_id: Uuid, pieces: String },
-    Confirmed { receipt: Box<ReceiptView> },
+    Prepared {
+        receipt_id: Uuid,
+        pieces: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        destination: Option<Bin>,
+    },
+    Confirmed {
+        receipt: Box<ReceiptView>,
+    },
 }
 
 impl TryFrom<Intent> for IntentView {
@@ -286,6 +329,7 @@ impl TryFrom<Intent> for IntentView {
             Ok(Self::Prepared {
                 receipt_id: intent.command.receipt_id,
                 pieces: intent.command.pieces.to_string(),
+                destination: intent.command.bin,
             })
         }
     }
@@ -297,6 +341,35 @@ struct ReceiptView {
     pieces: String,
     posted_at: String,
     allocation_after: AllocationView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination: Option<Bin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bin_stock: Option<BinStockView>,
+}
+
+#[derive(Serialize)]
+struct BinStockView {
+    before: Option<BinBalanceView>,
+    after: BinBalanceView,
+}
+
+#[derive(Serialize)]
+struct BinBalanceView {
+    physical: String,
+    reserved: String,
+    available: String,
+    stock_revision: i32,
+}
+
+impl From<CountState> for BinBalanceView {
+    fn from(state: CountState) -> Self {
+        Self {
+            physical: state.physical.to_string(),
+            reserved: state.reserved.to_string(),
+            available: (state.physical - state.reserved).to_string(),
+            stock_revision: state.stock_revision,
+        }
+    }
 }
 
 impl TryFrom<Saved> for ReceiptView {
@@ -312,6 +385,11 @@ impl TryFrom<Saved> for ReceiptView {
                 &receipt.effect.line.binding,
                 allocation,
             ),
+            destination: receipt.effect.command.bin,
+            bin_stock: receipt.bin_stock.map(|stock| BinStockView {
+                before: stock.before.map(BinBalanceView::from),
+                after: BinBalanceView::from(stock.after),
+            }),
         })
     }
 }
@@ -396,6 +474,7 @@ impl From<Reject> for Rejection {
             Reject::IntentChanged => Self::Conflict("receipt_intent_changed"),
             Reject::OverReceipt => Self::Conflict("over_receipt"),
             Reject::PlanIneligible => Self::Conflict("plan_ineligible"),
+            Reject::DestinationUnavailable => Self::Conflict("receipt_destination_unavailable"),
             Reject::InvalidSource | Reject::UnverifiedDestination | Reject::InvalidState => {
                 Self::from(UNAVAILABLE)
             }
@@ -473,6 +552,7 @@ mod tests {
             serde_json::to_value(IntentView::Prepared {
                 receipt_id: canonical,
                 pieces: "6".to_owned(),
+                destination: None,
             })
             .unwrap(),
             json!({"state": "prepared", "receipt_id": canonical, "pieces": "6"})

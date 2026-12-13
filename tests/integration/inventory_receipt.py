@@ -19,6 +19,7 @@ def main():
         'mongo_competing_lots_and_rollback_keep_all_effects_atomic',
         'mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_intent',
         'mongo_application_replays_before_contacting_the_owner',
+        'located::mongo_located_receipts_preserve_holds_and_share_the_pool_receipt_limit',
         'checkpoint::mongo_checkpoint_attests_only_committed_exact_line_history',
         'checkpoint::mongo_timing_reports_the_bound_without_returning_a_partial_history',
         'mongo_observes_committed_held_inputs_for_the_frozen_run',

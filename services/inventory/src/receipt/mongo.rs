@@ -17,7 +17,7 @@ use super::{
     PlanRow, PlanRowKey, Preparation, PrepareAction, PurchaseLine, ReceiptEffect, Reject,
     SalesLine, Selection, StockKey, check_confirmation, check_replay, post_new, prepare_action,
 };
-use crate::stock_admission;
+use crate::{stock_admission, warehouse::purchase_receipt as bins};
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{DateTime, Document, doc},
@@ -87,6 +87,12 @@ pub(super) struct Allocation {
     pub(super) open: i32,
     pub(super) held: i32,
     pub(super) shortage: i32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    located: i32,
+}
+
+fn is_zero(quantity: &i32) -> bool {
+    *quantity == 0
 }
 
 impl Allocation {
@@ -97,6 +103,7 @@ impl Allocation {
             open: effect.line_open,
             held: effect.plan_held,
             shortage: effect.plan_remaining_shortage,
+            located: effect.line.located,
         }
     }
 }
@@ -106,6 +113,7 @@ pub(super) struct Saved {
     pub(super) effect: ReceiptEffect,
     pub(super) posted_at: DateTime,
     pub(super) effective_accepted_at: Option<DateTime>,
+    pub(super) bin_stock: Option<bins::BinStock>,
     message_id: Uuid,
 }
 
@@ -175,9 +183,16 @@ enum Written {
 struct CheckedLot {
     effect: ReceiptEffect,
     waiting_filter: Document,
-    stock_filter: Document,
-    physical_on_hand: Option<i32>,
+    stock: PostingStock,
     previous_sequence: Option<i32>,
+}
+
+enum PostingStock {
+    Pool {
+        filter: Document,
+        physical_on_hand: Option<i32>,
+    },
+    Bin(Document),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -797,52 +812,94 @@ impl Store {
                 .as_ref()
                 .map_or(plan.original.held, |(_, allocation)| allocation.held),
         };
-        let balances = self.db.collection::<Document>("balances");
-        let stock = stock_key(&plan.key.stock);
-        let mut stock_filter = doc! {"_id": &stock, "schemaVersion": SCHEMA};
-        let mapped = if destination == &plan.key.stock {
-            self.guard_legacy_stock(session, &stock).await?;
-            balances
-                .find_one(stock_filter.clone())
-                .session(&mut *session)
-                .await?
-                .filter(|row| {
-                    row.get_document("_id") == Ok(&stock)
-                        && row.get_i32("schemaVersion") == Ok(SCHEMA)
-                        && row
-                            .get_i32("available")
-                            .is_ok_and(|available| available >= 0)
-                })
-        } else {
-            None
-        };
         let effect = post_new(
             command,
             &plan,
             &current,
             issued,
             exact,
-            mapped.as_ref().map(|_| destination),
+            (destination == &plan.key.stock).then_some(destination),
         )?;
-        let balance = mapped.ok_or(Reject::UnverifiedDestination)?;
-        let available = balance
-            .get_i32("available")
-            .map_err(|_| Reject::InvalidState)?;
-        stock_filter.insert("available", available);
-        let physical_on_hand = physical_after_receipt(
-            &balance,
-            available,
-            current.held,
-            effect.physical_increase(),
-            &mut stock_filter,
-        )?;
+        let bin = self
+            .lock_selected_bin(session, command, destination)
+            .await?;
+        let pool = stock_key(destination);
+        self.guard_legacy_stock(session, &pool).await?;
+        let mut filter = doc! {"_id": &pool, "schemaVersion": SCHEMA};
+        let balance = self
+            .db
+            .collection::<Document>("balances")
+            .find_one(filter.clone())
+            .session(&mut *session)
+            .await?
+            .filter(|row| {
+                row.get_document("_id") == Ok(&pool)
+                    && row.get_i32("schemaVersion") == Ok(SCHEMA)
+                    && row
+                        .get_i32("available")
+                        .is_ok_and(|available| available >= 0)
+            })
+            .ok_or(Reject::UnverifiedDestination)?;
+        let stock = if let Some(bin) = bin {
+            PostingStock::Bin(bin)
+        } else {
+            let available = balance
+                .get_i32("available")
+                .map_err(|_| Reject::InvalidState)?;
+            let located = exact.map_or(0, |line| line.located);
+            let pool_held = super::subtract(current.held, located).ok_or(Reject::InvalidState)?;
+            filter.insert("available", available);
+            let physical_on_hand = physical_after_receipt(
+                &balance,
+                available,
+                pool_held,
+                effect.physical_increase(),
+                &mut filter,
+            )?;
+            PostingStock::Pool {
+                filter,
+                physical_on_hand,
+            }
+        };
         Ok(CheckedLot {
             effect,
             waiting_filter,
-            stock_filter,
-            physical_on_hand,
+            stock,
             previous_sequence: old.map(|(_, allocation)| allocation.sequence),
         })
+    }
+
+    async fn lock_selected_bin(
+        &self,
+        session: &mut ClientSession,
+        command: Command,
+        destination: &StockKey,
+    ) -> Result<Option<Document>, Step> {
+        let Some(bin) = command.bin else {
+            return Ok(None);
+        };
+        if command.sales.scope.organization == crate::preview::AUTOMATION_WAREHOUSE.organization {
+            return Err(Reject::PlanIneligible.into());
+        }
+        if bin.warehouse_id != destination.warehouse {
+            return Err(Reject::NotFound.into());
+        }
+        let scope = erp4us_identity::Scope {
+            tenant: command.sales.scope.tenant,
+            organization: command.sales.scope.organization,
+            actor: command.actor,
+        };
+        bins::lock_destination(
+            &self.db,
+            session,
+            scope,
+            bin.warehouse_id,
+            bin.location_id,
+            &destination.item,
+        )
+        .await
+        .map(Some)
+        .map_err(bin_failure)
     }
 
     async fn apply_confirm(
@@ -871,8 +928,7 @@ impl Store {
         let CheckedLot {
             effect,
             waiting_filter,
-            stock_filter,
-            physical_on_hand,
+            stock,
             previous_sequence,
         } = self
             .check_lot(session, command, issued, destination)
@@ -882,32 +938,44 @@ impl Store {
         if effective_accepted_at.is_some_and(|accepted| accepted > posted_at) {
             return Err(Reject::InvalidCommand.into());
         }
+        let changes = doc! {"purchaseReceiptGuard": message_id.to_string()};
+        let reservations = self.db.collection::<Document>("reservations");
+        guard(&reservations, waiting_filter, changes.clone(), session).await?;
+        let bin_stock = match stock {
+            PostingStock::Pool {
+                filter,
+                physical_on_hand,
+            } => {
+                let mut changes = changes;
+                if let Some(pieces) = physical_on_hand {
+                    changes.insert("onHand", pieces);
+                }
+                let balances = self.db.collection::<Document>("balances");
+                guard(&balances, filter, changes, session).await?;
+                None
+            }
+            PostingStock::Bin(bin) => Some(
+                bins::receive(&self.db, session, &bin, effect.physical_increase())
+                    .await
+                    .map_err(bin_failure)?,
+            ),
+        };
         let saved = Saved {
             effect,
             posted_at,
             effective_accepted_at,
+            bin_stock,
             message_id,
         };
         let next = records::line_record(&saved.effect)?;
-        let mut receipt = records::receipt_record(&saved, &next, fact::encode(&saved, actor_kind)?);
+        let mut receipt =
+            records::receipt_record(&saved, &next, fact::encode(&saved, actor_kind)?)?;
         records::mark_confirmed(&intent, &mut receipt);
 
         let row = &saved.effect.line.binding.row.key;
         let row_id = row_key(row);
         let purchase = purchase_key(command.sales.scope, row.plan, command.purchase);
-        let reservations = self.db.collection::<Document>("reservations");
-        let balances = self.db.collection::<Document>("balances");
         let lines = self.db.collection::<Document>(LINES);
-
-        // Real writes guard against deletion/changes after the snapshot.
-        // A tracked lot increases on-hand in the same transaction as its
-        // ledger movement and allocation. Demand and free stock do not change.
-        let mut changes = doc! {"purchaseReceiptGuard": message_id.to_string()};
-        guard(&reservations, waiting_filter, changes.clone(), session).await?;
-        if let Some(pieces) = physical_on_hand {
-            changes.insert("onHand", pieces);
-        }
-        guard(&balances, stock_filter, changes, session).await?;
         if let Some(sequence) = previous_sequence {
             let changed = lines
                 .update_one(
@@ -958,6 +1026,14 @@ impl Store {
                     _ => error.into(),
                 },
             )
+    }
+}
+
+fn bin_failure(error: MongoError) -> Step {
+    match bins::denial(&error) {
+        Some(bins::Denied::Missing) => Reject::NotFound.into(),
+        Some(bins::Denied::Unavailable) => Reject::DestinationUnavailable.into(),
+        None => error.into(),
     }
 }
 

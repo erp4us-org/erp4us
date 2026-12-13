@@ -1,9 +1,11 @@
 """Reconcile both live owners on a fresh synthetic Compose stack."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import os
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from identity_fixture import ORGANIZATION, TENANT
@@ -19,6 +21,7 @@ from smoke import request, wait_until_ready
 
 READER = "synthetic-receipt-timing-reader"
 RECEIVER = "synthetic-receipt-timing-receiver"
+LOCATION_ADMIN = "synthetic-receipt-location-admin"
 FRIDAY = "2026-03-20T15:00:00Z"
 MONDAY = "2026-03-23T09:00:00Z"
 
@@ -122,27 +125,88 @@ def exercise():
     assert empty_assessment["posted_fulfillment_ratio"] == {"numerator_ea": 0, "denominator_ea": 10}
     assert empty_assessment["on_time_observed_ratio"] is None
 
-    def prepare(path, amount, previous=None):
-        return call(path + "/intent", origin=INVENTORY, subject=RECEIVER, statuses=(201,),
-                    body={"pieces": amount, "acknowledged_receipt_id": previous})["receipt_id"]
+    def prepare(path, amount, previous=None, **options):
+        body = {"pieces": amount, "acknowledged_receipt_id": previous, **options}
+        intent = call(path + "/intent", origin=INVENTORY, subject=RECEIVER, statuses=(201,), body=body)
+        assert intent.get("destination") == options.get("destination")
+        return intent["receipt_id"]
 
     def confirm(path, intent, statuses=(201,)):
         return call(path, origin=INVENTORY, subject=RECEIVER, body=intent, statuses=statuses)
 
+    # Adopt the saved plan's warehouse through the existing owner command.
+    manage("exec", "-T", "inventory", "/usr/local/bin/inventory", "provision-warehouse")
+    warehouse = plan["warehouse_id"]
+    location_root = f"/v1/inventory/warehouses/{warehouse}"
+    call("/v1/inventory/warehouses", origin=INVENTORY, subject=LOCATION_ADMIN, statuses=(201,),
+         body={"adopt_warehouse_id": warehouse, "code": "RECEIVING", "name": "Receiving"})
+
+    def make_bin(code, revision):
+        location = call(location_root + "/locations", origin=INVENTORY, subject=LOCATION_ADMIN,
+                        statuses=(201,), body={"expected_revision": revision, "code": code, "name": code})
+        return {"warehouse_id": warehouse, "location_id": location["id"]}
+
+    bin_a, bin_b = make_bin("BIN-A", 1), make_bin("BIN-B", 2)
+    item = {"sku": "NM-SENSOR", "revision": lines["NM-SENSOR"]["revision"]}
+    stock_path = location_root + "/stock?" + urlencode({k: v for k, v in item.items() if v is not None})
+
+    def stock(destination=None):
+        suffix = "" if destination is None else "&location_id=" + destination["location_id"]
+        return call(stock_path + suffix, origin=INVENTORY, subject=RECEIVER)
+
+    pool_before = stock()["buckets"]
+    first_command = {"pieces": "4", "acknowledged_receipt_id": None, "destination": bin_a}
+    call(receipts + "/intent", origin=INVENTORY, subject=READER, statuses=(403,), body=first_command)
+    for scope in FOREIGN_SCOPES:
+        call(receipts + "/intent", origin=INVENTORY, subject=RECEIVER, scope=scope,
+             statuses=(403,), body=first_command)
     # Enter the Monday lot first; physical order and ERP posting sequence differ.
-    first = prepare(receipts, "4")
+    first = prepare(receipts, "4", destination=bin_a)
     _, before_post = snapshot()
     assert before_post["checkpoint"]["through_receipt_sequence"] == 0
-    monday_post = confirm(receipts, {"receipt_id": first, "pieces": "4", "effective_accepted_at": MONDAY})
+    assert stock(bin_a)["total"] is None
+    monday = {"receipt_id": first, "pieces": "4", "effective_accepted_at": MONDAY}
+    confirm(receipts, monday, (409,))
+    monday_post = confirm(receipts, {**monday, "destination": bin_a})
     partial_explanation = explain()["assessment"]
     assert partial_explanation["posting_fulfillment"] == "partial"
     assert partial_explanation["posted_fulfillment_ratio"] == {"numerator_ea": 4, "denominator_ea": 10}
-    last = prepare(receipts, "6", first)
-    friday = {"receipt_id": last, "pieces": "6", "effective_accepted_at": FRIDAY}
-    friday_post = confirm(receipts, friday)
+    last = prepare(receipts, "6", first, destination=bin_b)
+    friday = {"receipt_id": last, "pieces": "6", "effective_accepted_at": FRIDAY, "destination": bin_b}
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        duplicate = list(workers.map(lambda _: confirm(receipts, friday, (200, 201)), range(2)))
+    friday_post = duplicate[0]
+    assert duplicate == [friday_post, friday_post]
     explained_before_retry = explain()
     assert confirm(receipts, friday, (200,)) == friday_post
     confirm(receipts, {**friday, "effective_accepted_at": MONDAY}, (409,))
+    confirm(receipts, {**friday, "destination": bin_a}, (409,))
+    excess = {"pieces": "1", "acknowledged_receipt_id": last}
+    for selection in ({}, {"destination": bin_b}):
+        assert call(receipts + "/intent", origin=INVENTORY, subject=RECEIVER, statuses=(409,),
+                    body={**excess, **selection}) == {"code": "over_receipt"}
+
+    def verify_stock_and_journal():
+        ids = {first, last}
+        journal = call(location_root + "/stock-movements?limit=50", origin=INVENTORY, subject=RECEIVER)
+        movements = [row for row in journal["rows"] if row["references"].get("receipt_id") in ids]
+        assert len(movements) == 2
+        assert [bucket for bucket in stock()["buckets"] if bucket["location_id"] is None] == pool_before
+        for destination, receipt, amount in ((bin_a, monday_post, "4"), (bin_b, friday_post, "6")):
+            row = next(row for row in movements if row["references"]["receipt_id"] == receipt["receipt_id"])
+            quantities = {"physical": amount, "reserved": amount, "available": "0"}
+            assert receipt["destination"] == destination
+            assert receipt["bin_stock"] == {"before": None, "after": {**quantities, "stock_revision": 1}}
+            bin_state = stock(destination)
+            assert bin_state["total"] == quantities
+            assert bin_state["count_snapshot"]["stock_revision"] == 1
+            assert row["kind"] == "purchase-receipt" and row["warehouse_delta"] == amount
+            assert row["source"] is None and row["destination"] == {"location_id": destination["location_id"]}
+            assert row["item"] == item
+            assert row["references"] == {"receipt_id": receipt["receipt_id"], "plan_id": plan["id"],
+                                         "purchase_order_id": po, "purchase_line_id": line_id}
+
+    verify_stock_and_journal()
 
     answer, timing = snapshot()
     assert answer["commitment_evidence"] == v21 == call(reliability, origin=PROCUREMENT, subject=READER)
@@ -185,6 +249,7 @@ def exercise():
     legacy_id = prepare(legacy_receipts, "1")
     legacy = {"receipt_id": legacy_id, "pieces": "1"}
     posting = confirm(legacy_receipts, legacy)
+    assert {"destination", "bin_stock"}.isdisjoint(posting)
     assert confirm(legacy_receipts, legacy, (200,)) == posting
     _, legacy_timing = snapshot(
         legacy_line + "/delivery-reliability/receipt-timing", legacy_receipts,
@@ -212,6 +277,8 @@ def exercise():
     finally:
         manage("start", "inventory")
     wait_until_ready(INVENTORY)
+    assert confirm(receipts, friday, (200,)) == friday_post
+    verify_stock_and_journal()
     manage("restart", "procurement")
     wait_until_ready(PROCUREMENT)
     recovered, recovered_timing = snapshot()

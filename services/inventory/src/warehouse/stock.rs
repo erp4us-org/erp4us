@@ -90,7 +90,9 @@ pub(super) struct CountSnapshot {
     pub stock_revision: i32,
 }
 
-pub(super) struct CountState {
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CountState {
     pub physical: i32,
     pub reserved: i32,
     pub stock_revision: i32,
@@ -370,6 +372,31 @@ pub(super) async fn shift(
     located: bool,
     delta: i32,
 ) -> Result<Shift> {
+    change(db, session, key, located, delta, delta).await
+}
+
+#[cfg(any(
+    test,
+    feature = "preview-receiving-proof",
+    feature = "preview-execution-proof"
+))]
+pub(super) async fn receive_held(
+    db: &Database,
+    session: &mut ClientSession,
+    key: &Document,
+    quantity: i32,
+) -> Result<Shift> {
+    change(db, session, key, true, 0, quantity).await
+}
+
+async fn change(
+    db: &Database,
+    session: &mut ClientSession,
+    key: &Document,
+    located: bool,
+    available_delta: i32,
+    physical_delta: i32,
+) -> Result<Shift> {
     let balances = store::balances(db);
     let selector = doc! {"_id": key};
     let current = balances
@@ -379,12 +406,17 @@ pub(super) async fn shift(
         .map(|row| Balance::read(&row, located))
         .transpose()?;
     let updated = match current {
-        Some(balance) => balance.change(delta, delta)?,
-        None if located && delta > 0 => Balance {
-            available: delta,
-            physical: Some(delta),
-            stock_revision: Some(0),
-        },
+        Some(balance) => balance.change(available_delta, physical_delta)?,
+        None if located
+            && (0..=physical_delta).contains(&available_delta)
+            && physical_delta > 0 =>
+        {
+            Balance {
+                available: available_delta,
+                physical: Some(physical_delta),
+                stock_revision: Some(0),
+            }
+        }
         None => return Err(Error::custom(Reject::Conflict)),
     };
     let after = write_balance(&balances, session, selector, updated, located).await?;

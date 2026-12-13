@@ -57,7 +57,9 @@ impl Store {
                 if line.binding.row != expected {
                     return Err(Reject::InvalidState.into());
                 }
-                Ok(allocation.held)
+                // This execution path consumes only unlocated stock.
+                crate::receipt::subtract(allocation.held, line.located)
+                    .ok_or_else(|| Reject::InvalidState.into())
             }
         }
     }

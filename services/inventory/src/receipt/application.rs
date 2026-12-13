@@ -2,7 +2,7 @@
 //! Compiled for tests or the explicit synthetic proof build only.
 
 use super::{
-    Command, Preparation, PurchaseLine, Reject, Selection, StockKey,
+    Bin, Command, Preparation, PurchaseLine, Reject, Selection, StockKey,
     mongo::{self, ActorKind, Checkpoint, Confirmation, Intent, Post, Prepare, Store, Timing},
     source::{Receiver, Selected},
 };
@@ -151,11 +151,13 @@ impl<'a> Receiving<'a> {
         line: Line,
         acknowledged: Option<Uuid>,
         pieces: &str,
+        bin: Option<Bin>,
         peer: Owner,
     ) -> Result<Prepare, Failure> {
         let selection = self.selection(line)?;
-        let request =
+        let mut request =
             Preparation::new(selection, acknowledged, pieces).map_err(Failure::Request)?;
+        request.bin = bin;
         if let Some(current) = self.store.prepare_replay(request).await? {
             return Ok(Prepare::Replay(current));
         }
@@ -172,9 +174,10 @@ impl<'a> Receiving<'a> {
         receipt: Uuid,
         pieces: &str,
         effective_accepted_at: Option<DateTime>,
+        bin: Option<Bin>,
         peer: Owner,
     ) -> Result<Post, Failure> {
-        let command = Command::new(
+        let mut command = Command::new(
             self.receiver.scope(),
             line.order,
             line.line,
@@ -183,6 +186,7 @@ impl<'a> Receiving<'a> {
             pieces,
         )
         .map_err(Failure::Request)?;
+        command.bin = bin;
         let confirmation = Confirmation {
             command,
             effective_accepted_at,

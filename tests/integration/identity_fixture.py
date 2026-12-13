@@ -437,7 +437,10 @@ def initialize():
             ("synthetic-receipt-timing-no-source", "80e2e43a-7056-4778-9d76-5c0eda5331ab",
              [PURCHASE_READ, inventory_read]),
             ("synthetic-receipt-timing-receiver", "348fc61f-a726-44a7-bcc7-54bd222ab97c",
-             [inventory_read, source_read, "inventory.purchase-receipt.post"]),
+             [inventory_read, source_read, "inventory.purchase-receipt.post",
+              "inventory.warehouse-stock.read", "inventory.warehouse-stock.journal.read"]),
+            ("synthetic-receipt-location-admin", "16043df1-d893-426c-ac05-e509497ea349",
+             ["inventory.warehouse.write"]),
         ):
             policy["principals"][subject] = {
                 "actor_id": actor, "grants": [{

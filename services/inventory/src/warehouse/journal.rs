@@ -314,6 +314,10 @@ struct References {
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    purchase_order_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purchase_line_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     posting_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dispatch_id: Option<Uuid>,
@@ -391,6 +395,17 @@ impl Movement {
 
     fn physical(document: &Document, key: &Document, kind: String, at: DateTime) -> Result<Self> {
         let quantity = document.get_i32("quantity").map_err(Error::custom)?;
+        let location_id = uuid(document, "locationId")?;
+        let purchase_order_id = uuid(document, "purchaseOrderId")?;
+        let purchase_line_id = uuid(document, "purchaseLineId")?;
+        if location_id.is_some()
+            && (kind != "purchase-receipt"
+                || quantity <= 0
+                || purchase_order_id.is_none()
+                || purchase_line_id.is_none())
+        {
+            return Err(Error::custom("Invalid located purchase receipt movement"));
+        }
         let plan = if key.contains_key("planId") {
             key
         } else {
@@ -409,12 +424,14 @@ impl Movement {
                 warehouse_id: None,
             }),
             destination: (quantity > 0).then_some(Endpoint {
-                location_id: None,
+                location_id,
                 warehouse_id: None,
             }),
             references: References {
                 receipt_id: uuid(key, "receiptId")?,
                 plan_id: uuid(plan, "planId")?,
+                purchase_order_id,
+                purchase_line_id,
                 posting_id: uuid(document, "postingId")?,
                 dispatch_id: uuid(key, "dispatchId")?,
                 ..References::default()

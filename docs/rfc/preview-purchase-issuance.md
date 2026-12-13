@@ -30,7 +30,7 @@ Inventory's test-only request adapter uses the original verified bearer and only
 
 The [proposed Inventory contract](../../contracts/openapi/inventory-v1.yaml) puts intent preparation and reopening at `/v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/intent`. A receiver prepares exact `pieces` with `acknowledged_receipt_id: null` for the first lot. Inventory assigns the receipt ID. `GET` reopens that actor's current intent for the exact selected line after sign-in, with no browser-held ID required. To prepare a distinct later lot, the receiver acknowledges the exact confirmed receipt ID; the old slot is replaced only if preparation succeeds. No other actor's current intent is visible by guessing its ID.
 
-Explicit confirmation posts `{ "receipt_id": "<uuid>", "pieces": "6" }` to the parent `/receipts` path. A new confirmation must match the actor's current prepared intent. Inventory verifies `inventory.purchase-receipt.post`, looks up the plan by exact scoped **Sales** order and line, and independently matches exactly one owner tuple by **both** purchase IDs. Missing plans/batches and unmatched or foreign tuples are indistinguishable from absence (`404` within the authorized scope). Denied grants or receiver separation fail with `403`; a malformed, inconsistent or unavailable owner response or unverifiable destination fails closed with `503`. Inventory selects a verified component stock mapping at its recorded plan warehouse: no supplied warehouse, implicit default, free-stock fallback or supplier transmission. Quantities are exact canonical whole `EA` strings, positive `1`–`1000000` per receipt; zero is only a possible remaining quantity.
+Explicit confirmation posts `{ "receipt_id": "<uuid>", "pieces": "6" }` to the parent `/receipts` path. A new confirmation must match the actor's current prepared intent. Inventory verifies `inventory.purchase-receipt.post`, looks up the plan by exact scoped **Sales** order and line, and independently matches exactly one owner tuple by **both** purchase IDs. Missing plans/batches and unmatched or foreign tuples are indistinguishable from absence (`404` within the authorized scope). Denied grants or receiver separation fail with `403`; a malformed, inconsistent or unavailable owner response or unverifiable stock mapping fails closed with `503`. Inventory verifies the component stock mapping in the warehouse pinned by the plan. Quantities are exact canonical whole `EA` strings, positive `1`–`1000000` per receipt; zero is only a possible remaining quantity.
 
 In one local transaction, recheck the command ID, purchase line's remaining balance and the linked plan row's eligibility against concurrent writes. The stored plan ID, SKU, revision and `EA` must match the issued source and its original positive buy row; the row must still be waiting, must have room for the **entire** allocation, and must not have closed, been released or entered an incompatible transition. Enforce one purchase line binding per buy row in this preview. For a new receipt against a verified line, reject a quantity above the order balance as `over_receipt` even if the row has also closed. Otherwise reject an ineligible plan, row or binding as `plan_ineligible`. A stock movement increases physical on-hand and the whole receipt is held for that row, not made available to another demand. Commit the immutable receipt and intent, movement, allocation/hold, updated line balance and sequence, and receipt fact/outbox atomically. A `409` never posts a partial effect. No shared DB, remote write or distributed transaction.
 
@@ -41,6 +41,45 @@ The first successful post returns `201`. After checking current Inventory author
 The [receiving controls](../../ui/src/purchase-receipt.html) use Inventory's durable intent, not a browser-generated receipt ID. The [browser fixtures](../../ui/tests/purchase-receipt.spec.ts) verify recovery by line after reload and sign-in, a distinct next lot, and denial on scope or credential changes. An absent or earlier intent while a write is uncertain does not confirm the outcome, nor does a newer allocation. Browser fixtures do not provision receiver rights or prove stock posting.
 
 **Confirmed recovery direction for this preview:** save a durable Inventory-owned receipt intent before confirmation and allow the same authorized actor in the same scope to reopen it after a browser failure. Creating or reopening the intent cannot hold or move stock or emit a receipt. The original line, quantity and receipt identity survive; a retry returns the original result or continues the same unresolved intent. A genuinely distinct lot is a new explicit action, not an automatic fallback. This choice replaces the browser-only recovery reference, which cannot help after device or storage loss. Neither a cumulative balance nor an absent record proves the outcome for an individual lot. No operator override, data retention rule or production grant is approved.
+
+### Select a bin for a posted lot (#577)
+
+In the non-Automation opt-in v1 proof, the receiver can choose an active stock
+location from the scoped warehouse layout. Use the existing warehouse read
+grant to discover the locations. The optional JSON `destination` contains
+`warehouse_id` (the plan's pinned warehouse) and `location_id` (the bin).
+Send it at preparation and echo it on confirmation; reopening returns the
+bound choice. Omitting it on both calls preserves the existing unlocated
+command and response. For example, on an issued line for 10 EA, prepare and
+confirm 4 EA in bin A, then explicitly acknowledge that receipt and prepare
+and confirm 6 EA in bin B. Issuance, preparation and retries do not post
+additional stock. A different warehouse or unknown bin is absent in this
+operation; an inactive bin cannot accept a new confirmation.
+
+The warehouse fence serializes confirmation with layout edits, transfers and
+stock counts. The same receipt transaction increments physical and held
+stock in the selected bin, leaves free stock unchanged and advances the bin's
+stock revision. The response retains that transaction's `bin_stock.before`
+and `bin_stock.after` evidence; `before: null` means there was no recorded
+balance for the exact item. The warehouse journal records a single positive
+purchase receipt with its destination and receipt, plan and purchase line
+references. Unlocated and bin lots both consume the same line limit.
+The existing receipt outbox and Procurement checkpoint keep their v1 shape.
+
+This slice uses the legacy issued whole-EA waiting-plan line, including an
+exact SKU and revision match. General purchasing, cross-warehouse receiving,
+pack/fractional units, ownership/valuation changes and Automation are outside
+the proof. The legacy production path can consume only its unlocated holds;
+the receiving and journal views can show the full linked receipt allocation.
+A release or consumption workflow for the bin-held quantities requires a
+location-aware owner command.
+
+No backfill is needed. Old receipts and line accumulators default to the
+unlocated representation. Once a located intent exists, keep a compatible
+Inventory binary for its confirmation and readback. Stop admitting new
+located intents when rolling back the proof; retain the receipt, allocation,
+layout, balance, journal and outbox records from the same backup point.
+Do not reconstruct or relocate committed receipts during rollback.
 
 ### Procurement observes committed receipts
 

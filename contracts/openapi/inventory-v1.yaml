@@ -1234,7 +1234,7 @@ paths:
         '400': { description: 'Missing, ambiguous or malformed scope selectors, invalid identifiers, malformed command or noncanonical quantity' }
         '401': { description: Missing or invalid Inventory bearer token }
         '403': { description: A current scoped grant is missing or the receiver fails separation }
-        '404': { description: No matching plan, issued purchase order/line or selected bin in the authorized scope and plan warehouse }
+        '404': { description: 'No matching plan, issued purchase order/line or selected bin in the authorized scope and plan warehouse' }
         '409':
           description: Acknowledgement cannot advance the current intent, input changed on retry, the line would be over-received, the plan/row is ineligible, or the bin cannot accept the lot. Does not replace the current intent.
           content:
