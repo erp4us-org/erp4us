@@ -898,6 +898,8 @@ paths:
         the plan is still waiting and execution has not posted. No free stock, expected purchases, prepared
         receipts or consumed holds count as current allocations. This observation does not establish build
         readiness or authorize a write. The historical shortage read is unchanged.
+        For a located receipt in the opt-in v1 proof, the exact confirmed lot and its active bin must
+        back the hold. Unverifiable bin evidence makes the snapshot unavailable.
       parameters:
         - $ref: '#/components/parameters/ReceiptTenant'
         - $ref: '#/components/parameters/ReceiptOrganization'
@@ -916,7 +918,7 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing required grant or outside the configured execution scope or warehouse }
         '404': { description: 'No material plan for this line in the authorized scope, or execution preview disabled' }
-        '409': { description: The selected plan ID does not match the stored plan; reopen the authorized material plan }
+        '409': { description: The selected plan ID changed or the located history exceeds the supported proof bound }
         '503': { description: No consistent Inventory snapshot or invalid or unverifiable evidence }
       externalDocs:
         description: Evidence sources and remaining owner gaps
@@ -937,6 +939,9 @@ paths:
         Supports only the bounded preview with one run per pinned assembly and unambiguous input ownership.
         The disposable Automation production profile reads the same frozen sale-linked plan and the holds updated by
         its v1 receipts, in the configured Automation warehouse.
+        In the non-Automation execution proof, also count the leaf row's own confirmed located receipt lots
+        backed by active bins in the pinned warehouse. Verify the contiguous receipt history (up to 50 receipts
+        per input with located lots) and held balances; do not substitute free or other allocated stock.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -1068,8 +1073,9 @@ paths:
         independently of Procurement. This does not alter the original material-plan snapshot or
         material-plan.netted event. The view exists once a receipt binds the specified line;
         before then absence is not an assertion about order existence, available stock or balance.
-        In the Automation production proof, after Inventory posts the run, this read no longer presents
-        the receipt allocation as an eligible hold. Use the receipt checkpoint for posted receipt history.
+        After Inventory posts an Automation run or consumes the row's located receipt holds, this read no
+        longer presents the receipt allocation as an eligible hold. Use the receipt checkpoint for posted
+        receipt history.
         Response JSON bodies are bounded to 16 KiB.
       responses:
         '200':
@@ -1083,7 +1089,7 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped purchase receipt read grant }
         '404': { description: No matching recorded purchase receipt allocation in the authorized scope }
-        '409': { description: Automation production has posted and the waiting-row allocation is no longer current }
+        '409': { description: Production has posted and the waiting-row allocation is no longer current }
         '503': { description: Inventory allocation state cannot be safely read }
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipts/checkpoint:
     parameters:
@@ -1782,14 +1788,16 @@ components:
           type: string
           pattern: '^(?:0|-?[1-9][0-9]{0,9})(?![\s\S])'
           description: Zero for moves inside the warehouse. A transfer between warehouses records the negative quantity on the issuing warehouse and the positive quantity on the receiving warehouse; other movements record the signed ledger quantity.
-        source: { $ref: '#/components/schemas/StockMovementEndpoint' }
+        source:
+          $ref: '#/components/schemas/StockMovementEndpoint'
+          description: A production consumption from a located receipt names its bin here and records a negative warehouse delta.
         destination:
           $ref: '#/components/schemas/StockMovementEndpoint'
           description: A located purchase receipt names its bin here and records a positive warehouse delta.
         references:
           type: object
           additionalProperties: false
-          description: Only the references recorded with this posting. A production posting can have several item rows.
+          description: Only the references recorded with this posting. A production posting can have several item rows, including one per consumed located receipt with both its receipt and posting IDs.
           properties:
             movement_id: { $ref: '#/components/schemas/CanonicalId' }
             receipt_id: { $ref: '#/components/schemas/CanonicalId' }

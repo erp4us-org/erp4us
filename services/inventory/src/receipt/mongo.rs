@@ -74,6 +74,7 @@ const LINES: &str = "purchase_receipt_lines";
 const RECEIPTS: &str = "purchase_receipts";
 const SLOTS: &str = "purchase_receipt_intent_slots";
 const LEDGER: &str = "stock_movements";
+const LOCATED_CONSUMPTION: &str = "locatedConsumptionPostingId";
 const DB_LIMIT: Duration = Duration::from_secs(5);
 const COMMIT_LIMIT: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: u32 = 5;
@@ -525,6 +526,9 @@ impl Store {
                 || line.binding.purchase != purchase
             {
                 return Err(Reject::InvalidState.into());
+            }
+            if document.contains_key(LOCATED_CONSUMPTION) {
+                return Err(Reject::PlanIneligible.into());
             }
             if line.binding.row.key.stock.warehouse == crate::preview::AUTOMATION_WAREHOUSE.id {
                 let reservation = self

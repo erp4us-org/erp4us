@@ -102,16 +102,21 @@ impl Store {
             };
             let mut holds = BTreeMap::new();
             for (item, &required) in &basis.requirements.inputs {
-                let held = match &item.revision {
+                let (pool, held) = match &item.revision {
                     None => {
-                        self.leaf_hold(session, &saved, execution, item, required)
-                            .await?
+                        let hold = self
+                            .leaf_hold(session, &saved, execution, item, required)
+                            .await?;
+                        let held = self
+                            .observe_leaf_hold(session, scope, execution, item, &hold)
+                            .await?;
+                        (hold.pool, held)
                     }
                     Some(_) => {
                         if basis.original_holds.get(item) != Some(&0) {
                             return Err(Reject::PlanIneligible.into());
                         }
-                        if self
+                        let held = if self
                             .child_hold(session, execution, item, output, required)
                             .await?
                             .is_some()
@@ -119,10 +124,11 @@ impl Store {
                             required
                         } else {
                             0
-                        }
+                        };
+                        (held, held)
                     }
                 };
-                if !read_stock(&balances, session, &execution.stock(item), held)
+                if !read_stock(&balances, session, &execution.stock(item), pool)
                     .await?
                     .consistent()
                 {

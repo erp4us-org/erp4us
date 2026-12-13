@@ -392,6 +392,9 @@ impl Movement {
     fn physical(document: &Document, key: &Document, kind: String, at: DateTime) -> Result<Self> {
         let quantity = document.get_i32("quantity").map_err(Error::custom)?;
         let location_id = uuid(document, "locationId")?;
+        let source_location_id = uuid(document, "sourceLocationId")?;
+        let receipt_id = uuid(key, "receiptId")?;
+        let posting_id = uuid(document, "postingId")?;
         let purchase_order_id = uuid(document, "purchaseOrderId")?;
         let purchase_line_id = uuid(document, "purchaseLineId")?;
         if location_id.is_some()
@@ -407,6 +410,17 @@ impl Movement {
         } else {
             document
         };
+        let plan_id = uuid(plan, "planId")?;
+        if source_location_id.is_some()
+            && (kind != "production-posting"
+                || quantity >= 0
+                || location_id.is_some()
+                || receipt_id.is_none()
+                || posting_id.is_none()
+                || plan_id.is_none())
+        {
+            return Err(Error::custom("Invalid located production consumption"));
+        }
         Ok(Self {
             kind,
             recorded_at: timestamp(at)?,
@@ -416,7 +430,7 @@ impl Movement {
             quantity: quantity.to_string(),
             warehouse_delta: quantity.to_string(),
             source: (quantity < 0).then_some(Endpoint {
-                location_id: None,
+                location_id: source_location_id,
                 warehouse_id: None,
             }),
             destination: (quantity > 0).then_some(Endpoint {
@@ -424,9 +438,9 @@ impl Movement {
                 warehouse_id: None,
             }),
             references: References {
-                receipt_id: uuid(key, "receiptId")?,
-                plan_id: uuid(plan, "planId")?,
-                posting_id: uuid(document, "postingId")?,
+                receipt_id,
+                plan_id,
+                posting_id,
                 dispatch_id: uuid(key, "dispatchId")?,
                 ..References::default()
             },
@@ -491,4 +505,30 @@ fn uuid(row: &Document, field: &str) -> Result<Option<Uuid>> {
     row.contains_key(field)
         .then(|| Uuid::parse_str(row.get_str(field).map_err(Error::custom)?).map_err(Error::custom))
         .transpose()
+}
+
+#[test]
+fn located_production_reports_the_receipt_and_source_bin_in_the_existing_journal_shape() {
+    let receipt = Uuid::new_v4();
+    let posting = Uuid::new_v4();
+    let location = Uuid::new_v4();
+    let plan = Uuid::new_v4();
+    let key = doc! {
+        "kind": "production-posting", "receiptId": receipt.to_string(),
+        "stock": {"unit": "EA", "catalogSku": "NM-SENSOR", "productRevision": Bson::Null},
+    };
+    let debit = doc! {
+        "sourceLocationId": location.to_string(), "postingId": posting.to_string(),
+        "planId": plan.to_string(), "quantity": -6, "actor": Uuid::new_v4().to_string(),
+    };
+    let movement =
+        Movement::physical(&debit, &key, "production-posting".into(), DateTime::now()).unwrap();
+    let row = serde_json::to_value(movement).unwrap();
+    assert_eq!(row["source"], serde_json::json!({"location_id": location}));
+    assert!(row["destination"].is_null());
+    assert_eq!(row["warehouse_delta"], "-6");
+    assert_eq!(
+        row["references"],
+        serde_json::json!({"receipt_id": receipt, "posting_id": posting, "plan_id": plan})
+    );
 }

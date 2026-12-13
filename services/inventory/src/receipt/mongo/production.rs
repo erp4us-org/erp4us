@@ -202,11 +202,21 @@ impl Store {
         let mut current = BTreeMap::new();
         let mut stock_keys = BTreeMap::new();
         let mut child_claims = Vec::new();
+        let mut located = BTreeMap::new();
+        let mut leaf_bins = BTreeMap::new();
         for (item, &required) in &run.inputs {
             let hold = match &item.revision {
                 None => {
-                    self.leaf_hold(session, &record, execution, item, required)
-                        .await?
+                    let hold = self
+                        .leaf_hold(session, &record, execution, item, required)
+                        .await?;
+                    let pool = hold.pool;
+                    let pieces = hold.located();
+                    if pieces > 0 {
+                        located.insert(item.clone(), pieces);
+                        leaf_bins.insert(item, hold);
+                    }
+                    pool
                 }
                 Some(_) => {
                     // The synthetic proof makes all ten pieces of each child.
@@ -223,7 +233,6 @@ impl Store {
                 }
             };
             let key = execution.stock(item);
-            self.guard_legacy_stock(session, &key).await?;
             current.insert(
                 item.clone(),
                 read_stock(&balances, session, &key, hold).await?,
@@ -231,7 +240,6 @@ impl Store {
             stock_keys.insert(item.clone(), key);
         }
         let output_key = execution.stock(&run.output);
-        self.guard_legacy_stock(session, &output_key).await?;
         // This first proof does not make a partially stocked child. A later
         // slice can bind both the original child hold and produced remainder.
         current.insert(
@@ -239,10 +247,12 @@ impl Store {
             read_stock(&balances, session, &output_key, 0).await?,
         );
         stock_keys.insert(run.output.clone(), output_key);
-        let posting = run.effect(&current).map_err(|error| match error {
-            posting::Reject::MissingHold => Reject::PlanIneligible,
-            _ => Reject::InvalidState,
-        })?;
+        let posting = run
+            .effect(&current, &located)
+            .map_err(|error| match error {
+                posting::Reject::MissingHold => Reject::PlanIneligible,
+                _ => Reject::InvalidState,
+            })?;
         let stamp = fact::Stamp {
             at: DateTime::now(),
             posting: Uuid::new_v4(),
@@ -276,6 +286,10 @@ impl Store {
                 saved.insert("salesHold", doc! {"pieces": produced.held});
             }
         }
+        for (item, hold) in leaf_bins {
+            self.consume_leaf_bins(session, scope, execution, item, hold, stamp)
+                .await?;
+        }
         // Real writes on the reservation and every touched physical balance
         // serialize with the receiving boundary and any competing stock write.
         guard(&reservations, waiting, reservation_change, session).await?;
@@ -293,6 +307,10 @@ impl Store {
                 .on_hand
                 .checked_sub(before.on_hand)
                 .ok_or(Reject::InvalidState)?;
+            self.guard_legacy_stock(session, stock).await?;
+            if quantity == 0 {
+                continue; // This input is fully funded by its located lots.
+            }
             guard(&balances,
                 doc! {"_id": stock, "schemaVersion": SCHEMA, "available": before.available, "onHand": before.on_hand},
                 doc! {"onHand": after.on_hand}, session,

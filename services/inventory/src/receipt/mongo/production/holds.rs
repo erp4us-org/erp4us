@@ -1,4 +1,31 @@
 use super::*;
+use erp4us_identity::Scope;
+
+pub(in crate::receipt::mongo) struct LeafHold {
+    pub(in crate::receipt::mongo) pool: i32,
+    lots: Vec<LocatedLot>,
+}
+
+struct LocatedLot {
+    receipt: Uuid,
+    location: Uuid,
+    pieces: i32,
+}
+
+impl LeafHold {
+    pub(super) fn located(&self) -> i32 {
+        self.lots.iter().map(|lot| lot.pieces).sum()
+    }
+
+    fn by_bin(&self) -> BTreeMap<Uuid, i32> {
+        // Every lot is positive and the sum was checked against the line head.
+        let mut quantities = BTreeMap::new();
+        for lot in &self.lots {
+            *quantities.entry(lot.location).or_default() += lot.pieces;
+        }
+        quantities
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::receipt::mongo) struct Execution {
@@ -8,12 +35,16 @@ pub(in crate::receipt::mongo) struct Execution {
 }
 
 impl Execution {
-    pub(in crate::receipt::mongo) fn stock(self, item: &Item) -> Document {
-        stock_key(&StockKey {
+    fn stock_identity(self, item: &Item) -> StockKey {
+        StockKey {
             scope: self.sales.scope,
             warehouse: self.warehouse,
             item: item.clone(),
-        })
+        }
+    }
+
+    pub(in crate::receipt::mongo) fn stock(self, item: &Item) -> Document {
+        stock_key(&self.stock_identity(item))
     }
 }
 
@@ -37,7 +68,7 @@ impl Store {
         scope: Execution,
         item: &Item,
         required: i32,
-    ) -> Result<i32, Step> {
+    ) -> Result<LeafHold, Step> {
         let (expected, _) = records::original(record, scope.sales, scope.plan, item)?;
         if expected.original.requested != required
             || expected.key.stock.warehouse != scope.warehouse
@@ -48,20 +79,120 @@ impl Store {
             .db
             .collection::<Document>(LINES)
             .find_one(doc! {"_id": row_key(&expected.key)})
-            .session(session)
+            .session(&mut *session)
             .await?;
-        match current {
-            None => Ok(expected.original.held),
-            Some(row) => {
-                let (line, allocation) = records::read_line(&row)?;
-                if line.binding.row != expected {
-                    return Err(Reject::InvalidState.into());
-                }
-                // This execution path consumes only unlocated stock.
-                crate::receipt::subtract(allocation.held, line.located)
-                    .ok_or_else(|| Reject::InvalidState.into())
-            }
+        let Some(row) = current else {
+            return Ok(LeafHold {
+                pool: expected.original.held,
+                lots: Vec::new(),
+            });
+        };
+        let (line, allocation) = records::read_line(&row)?;
+        if line.binding.row != expected {
+            return Err(Reject::InvalidState.into());
         }
+        if row.contains_key(LOCATED_CONSUMPTION) {
+            return Err(Reject::PlanIneligible.into());
+        }
+        let pool =
+            crate::receipt::subtract(allocation.held, line.located).ok_or(Reject::InvalidState)?;
+        if line.located == 0 {
+            return Ok(LeafHold {
+                pool,
+                lots: Vec::new(),
+            });
+        }
+        if scope.sales.scope.organization == crate::preview::AUTOMATION_WAREHOUSE.organization {
+            return Err(Reject::PlanIneligible.into());
+        }
+        let ReceiptHistory::Complete(receipts) = self
+            .receipt_history(session, &line.binding, line.sequence)
+            .await?
+        else {
+            return Err(Reject::PlanIneligible.into());
+        };
+        if receipts.last().map(|saved| &saved.effect.line) != Some(&line) {
+            return Err(Reject::InvalidState.into());
+        }
+        let lots = receipts
+            .into_iter()
+            .filter_map(|saved| {
+                let command = saved.effect.command;
+                command.bin.map(|bin| LocatedLot {
+                    receipt: command.receipt_id,
+                    location: bin.location_id,
+                    pieces: command.pieces,
+                })
+            })
+            .collect();
+        Ok(LeafHold { pool, lots })
+    }
+
+    pub(in crate::receipt::mongo) async fn observe_leaf_hold(
+        &self,
+        session: &mut ClientSession,
+        scope: Scope,
+        execution: Execution,
+        item: &Item,
+        hold: &LeafHold,
+    ) -> Result<i32, Step> {
+        bins::observe_held(
+            &self.db,
+            session,
+            scope,
+            execution.warehouse,
+            item,
+            &hold.by_bin(),
+        )
+        .await
+        .map_err(located_failure)?;
+        Ok(hold.pool + hold.located())
+    }
+
+    pub(super) async fn consume_leaf_bins(
+        &self,
+        session: &mut ClientSession,
+        scope: Scope,
+        execution: Execution,
+        item: &Item,
+        hold: LeafHold,
+        stamp: fact::Stamp,
+    ) -> Result<(), Step> {
+        bins::consume_held(
+            &self.db,
+            session,
+            scope,
+            execution.warehouse,
+            item,
+            &hold.by_bin(),
+        )
+        .await
+        .map_err(located_failure)?;
+        let row = row_key(&PlanRowKey {
+            sales: execution.sales,
+            plan: execution.plan,
+            stock: execution.stock_identity(item),
+        });
+        guard(
+            &self.db.collection::<Document>(LINES),
+            doc! {"_id": row, LOCATED_CONSUMPTION: {"$exists": false}},
+            doc! {LOCATED_CONSUMPTION: stamp.posting.to_string()},
+            session,
+        )
+        .await?;
+        let ledger = self.db.collection::<Document>(LEDGER);
+        let stock = execution.stock(item);
+        // The receipt key can fund only one located production debit. The
+        // immutable debit is also the consumption claim for that exact lot.
+        for lot in hold.lots {
+            ledger.insert_one(doc! {
+                "_id": {"stock": &stock, "kind": "production-posting", "receiptId": lot.receipt.to_string()},
+                "schemaVersion": SCHEMA, "postingId": stamp.posting.to_string(),
+                "planId": execution.plan.to_string(), "sourceLocationId": lot.location.to_string(),
+                "quantity": -lot.pieces, "createdAt": stamp.at, "actor": scope.actor.to_string(),
+            }).session(&mut *session).await?;
+        }
+        Ok(())
     }
 
     pub(in crate::receipt::mongo) async fn child_hold(
@@ -109,5 +240,12 @@ impl Store {
         // child posting/result stay immutable and replayable after consumption.
         Ok(Some(doc! {"_id": key, "schemaVersion": SCHEMA,
         "childPostingId": records::id(&posting, "postingId")?.to_string(), "pieces": required}))
+    }
+}
+
+fn located_failure(error: MongoError) -> Step {
+    match bins::denial(&error) {
+        Some(_) => Reject::InvalidState.into(),
+        None => error.into(),
     }
 }

@@ -102,6 +102,7 @@ fn binds_only_the_exact_plan_line_scope_and_measured_recipe() {
 
 #[test]
 fn child_inputs_are_consumed_and_all_outputs_stay_held_until_final_allocation() {
+    let unlocated = BTreeMap::new();
     let (event, plan) = fixture();
     let frame = bind(&event, &plan).unwrap();
     let plate = item("NM-ENDPLATE", None);
@@ -112,19 +113,26 @@ fn child_inputs_are_consumed_and_all_outputs_stay_held_until_final_allocation() 
         (item("NM-SCREW", None), stock(120, 0, 120)),
     ]);
     assert_eq!(
-        frame.effect(&before_frame).unwrap_err(),
+        frame.effect(&before_frame, &unlocated).unwrap_err(),
         Reject::MissingHold
     );
     before_frame.insert(plate.clone(), stock(21, 2, 20));
     assert_eq!(
-        frame.effect(&before_frame).unwrap_err(),
+        frame.effect(&before_frame, &unlocated).unwrap_err(),
         Reject::InvalidStock
     );
     before_frame.insert(plate.clone(), stock(26, 2, 20));
-    let after_frame = frame.effect(&before_frame).unwrap().balances;
+    let after_frame = frame.effect(&before_frame, &unlocated).unwrap().balances;
     assert_eq!(after_frame[&plate], stock(6, 2, 0)); // Preserves free 2 and the other holds of 4.
     assert_eq!(after_frame[&frame.output], stock(10, 0, 10));
-    assert_eq!(frame.effect(&after_frame).unwrap_err(), Reject::MissingHold);
+    before_frame.insert(plate.clone(), stock(6, 2, 0));
+    let located = BTreeMap::from([(plate.clone(), 20)]);
+    let after_located = frame.effect(&before_frame, &located).unwrap().balances;
+    assert_eq!(after_located, after_frame);
+    assert_eq!(
+        frame.effect(&after_frame, &unlocated).unwrap_err(),
+        Reject::MissingHold
+    );
 
     let (mut drive_event, _) = fixture();
     drive_event.payload.sku = "NM-1200".into();
@@ -135,10 +143,13 @@ fn child_inputs_are_consumed_and_all_outputs_stay_held_until_final_allocation() 
     }];
     let drive = bind(&drive_event, &plan).unwrap();
     let after_drive = drive
-        .effect(&BTreeMap::from([
-            (drive.output.clone(), stock(0, 0, 0)),
-            (item("NM-MOTOR", None), stock(10, 0, 10)),
-        ]))
+        .effect(
+            &BTreeMap::from([
+                (drive.output.clone(), stock(0, 0, 0)),
+                (item("NM-MOTOR", None), stock(10, 0, 10)),
+            ]),
+            &unlocated,
+        )
         .unwrap()
         .balances;
     assert_eq!(after_drive[&drive.output], stock(10, 0, 10));
@@ -161,11 +172,11 @@ fn child_inputs_are_consumed_and_all_outputs_stay_held_until_final_allocation() 
         (drive.output.clone(), stock(10, 0, 0)), // Not bound to this parent.
     ]);
     assert_eq!(
-        final_run.effect(&before_final).unwrap_err(),
+        final_run.effect(&before_final, &unlocated).unwrap_err(),
         Reject::MissingHold
     );
     before_final.insert(drive.output.clone(), after_drive[&drive.output]);
-    let posting = final_run.effect(&before_final).unwrap();
+    let posting = final_run.effect(&before_final, &unlocated).unwrap();
     let body = fact::encode(
         &posting,
         fact::Stamp {
@@ -186,7 +197,7 @@ fn child_inputs_are_consumed_and_all_outputs_stay_held_until_final_allocation() 
     assert_eq!(after_final[&final_run.output], stock(10, 0, 10));
     before_final.remove(&final_run.output);
     assert_eq!(
-        final_run.effect(&before_final).unwrap_err(),
+        final_run.effect(&before_final, &unlocated).unwrap_err(),
         Reject::UnknownStock
     );
 }
