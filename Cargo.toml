@@ -29,6 +29,7 @@ erp4us-notifications = { git = "https://github.com/erp4us-org/erp4us-sdk", rev =
 erp4us-owner-http = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "93fa8298c4cf6ef27f7d9200e773cb92b4dcfebd", version = "0.1.0" }
 erp4us-partner-catalog = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "93fa8298c4cf6ef27f7d9200e773cb92b4dcfebd", version = "0.1.0" }
 erp4us-procurement = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "93fa8298c4cf6ef27f7d9200e773cb92b4dcfebd", version = "0.1.0" }
+erp4us-s3 = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "e5a1034f11f2c30d913e8af72308d16025673c8f", version = "0.1.0" }
 erp4us-sales = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "93fa8298c4cf6ef27f7d9200e773cb92b4dcfebd", version = "0.1.0" }
 erp4us-service-runtime = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "93fa8298c4cf6ef27f7d9200e773cb92b4dcfebd", version = "0.1.0", features = ["json-tracing", "mongo"] }
 serde = { version = "=1.0.228", features = ["derive"] }

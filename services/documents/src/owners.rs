@@ -1,7 +1,7 @@
 //! Authorize business references through each owner's scoped APIs.
 //!
 //! A client-supplied `{kind, id}` is only a claim. Documents asks the owner of
-//! that kind to read the record with the caller's own credentials and scope; an
+//! that kind to read the record with the caller's own credentials and scope; a
 //! read never confers attach permission. Without a configured attach check,
 //! the owner can only authorize reads.
 use crate::model::Entity;

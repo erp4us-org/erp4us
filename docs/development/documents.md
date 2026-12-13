@@ -20,6 +20,12 @@ Every call is scoped by the verified tenant and organization. A permission that 
 
 ## Example: a motor datasheet
 
+Use the Article UUID returned by Master Data in the same tenant and organization.
+The Article steward needs `master-data.article.read`, `master-data.article.rename`
+and `documents.upload` to publish a version. With `documents.document.read` and
+`documents.version.read`, a reader with Article read access can find and download
+that version without edit grants.
+
 ```
 POST /v1/documents/uploads
   {"command_id":"ds-1","file_name":"motor.pdf","media_type":"application/pdf","size_bytes":360,
@@ -27,6 +33,7 @@ POST /v1/documents/uploads
 PUT  /v1/documents/uploads/{upload}/content        (Content-Type: application/pdf, the bytes)
 POST /v1/documents/uploads/{upload}/finalize       → 201 {document, version 1}
 POST /v1/documents/uploads  {…, "document_id":"<document>", "expected_version":1}   (revision B)
+GET  /v1/documents?entity_kind=article&entity_id=<article>
 POST /v1/documents/{document}/versions/1/download-grants → {grant, redeem_path, expires_at}
 POST /v1/documents/downloads/{id} {"grant":"…"}  → the verified bytes + X-Document-Sha256
 ```
@@ -46,13 +53,33 @@ POST /v1/documents/downloads/{id} {"grant":"…"}  → the verified bytes + X-Do
 | --- | --- |
 | `DOCUMENTS_MONGODB_URI` | MongoDB (replica set; database `documents`) |
 | `ERP4US_IDENTITY_POLICY`, `ERP4US_ISSUER_JWKS` | Shared identity verification (`erp4us-identity`) |
-| `DOCUMENTS_STORAGE_ENDPOINT`, `_BUCKET`, `_REGION`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY_FILE` | Private S3-compatible bucket (path style); the secret is read from a file |
-| `DOCUMENTS_ENTITY_OWNERS` | Private owner routes by kind; `{"article":{"host":"…","port":8080,"path":"/v1/articles/{id}"}}` is read-only. Add `attach_path` only for an owner that explicitly supports a scoped attach decision. |
+| `DOCUMENTS_STORAGE_ENDPOINT`, `_BUCKET`, `_REGION`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY_FILE` | Private S3-compatible bucket (path style); use a regular UTF-8 secret file of at most 4 KiB |
+| `DOCUMENTS_ENTITY_OWNERS` | File containing the private owner routes by kind; see the Article example below |
 | `DOCUMENTS_UPLOAD_TTL_SECONDS`, `DOCUMENTS_GRANT_TTL_SECONDS`, `DOCUMENTS_SWEEP_SECONDS` | Upload expiry (900 s), download expiry (60 s) and cleanup tick (30 s) by default. Terminal keys are rechecked after one hour. |
 | `DOCUMENTS_MAX_BYTES` | Per-file limit (default 10 MiB, at most 64 MiB) |
 | `ERP4US_BIND` | Listen address (default `127.0.0.1:8100`) |
 
-Configure each owner with its concrete read path (GET, 200) and optional attach path (GET, 204, a decision with no write). The owner must use the authenticated caller, tenant, organization and `{id}` to decide each action. A missing attach path denies attachment while leaving reads available. An owner 401, 403 or 404 hides the record; timeouts and unexpected statuses fail closed with 503. The test routes attach checks to a loopback, server-seeded fixture, after a real scoped Master Data read. There is no published Master Data, order or manufacturing attach endpoint in this change.
+```json
+{
+  "article": {
+    "host": "master-data",
+    "port": 8080,
+    "path": "/v1/articles/{id}",
+    "attach_path": "/v1/articles/{id}/document-attach-check"
+  }
+}
+```
+
+Set `host` and `port` to the trusted private Master Data listener. Documents
+requires GET 200 for owner reads. For attachment it also requires GET 204 from
+the [Master Data v1 decision](../../contracts/openapi/master-data-v1.yaml), which
+checks the caller and scoped Article without changing it. A missing `attach_path`
+leaves the owner read-only. Owner 401, 403 and 404 are hidden as 404 in Documents;
+timeouts and unexpected responses fail closed as 503. Enable `attach_path` after
+Master Data supports the decision; remove the setting before rolling that owner
+back to keep Article-backed reads available while disabling new attachments.
+
+Documents uses [`erp4us-s3` pinned at `e5a1034`](https://github.com/erp4us-org/erp4us-sdk/tree/e5a1034f11f2c30d913e8af72308d16025673c8f/crates/erp4us-s3) (Apache-2.0) over the existing AWS SDK dependencies. Each operation has one attempt; the connect deadline is 3 seconds and the operation deadline is 15 seconds, including the full GET body. If a PUT result is uncertain, repeat the Documents content request within the upload lifetime; Documents reconciles the claim and uses a fresh key when another PUT is needed. Roll back the Documents adapter and Cargo dependency/lock change together. The bucket, keys, Mongo records and API are compatible without data conversion.
 
 ## Retention, audit and recovery
 
@@ -67,12 +94,18 @@ cargo build --locked -p documents -p master-data
 python3 tests/integration/documents.py
 ```
 
-The test needs Docker. It starts a disposable MongoDB replica set, the digest-pinned Garage S3 store and the real Master Data and Documents binaries with synthetic identity. Run it from the repository root; with `jsonschema` and `PyYAML` installed it also validates live responses against the OpenAPI schemas.
+Run from the repository root with Docker and synthetic data. The existing CI
+`rust` job runs this suite on the PR merge tree for the submitted head. It
+starts a disposable MongoDB replica set, the digest-pinned Garage S3 store, and
+real Master Data and Documents binaries. It checks read-only and foreign-scope
+denials, owner permission withdrawal, competing and immutable versions, and
+interrupted writes with retry and orphan cleanup. With `jsonschema` and
+`PyYAML` installed it also validates live Documents responses against OpenAPI.
 
-## Missing shared capabilities (coordinated follow-up)
+## Follow-up
 
-- **Object storage.** `erp4us-sdk` has no shared S3 client; Documents carries its own small wrapper (as Master Data does for article images). A shared, reviewed storage crate would remove both copies.
-- **Owner attach contract.** Each real entity owner needs a published, scoped attach check before that kind can accept attachments outside the synthetic fixture.
+- **Article images ([#436](https://github.com/erp4us-org/erp4us/issues/436), [#511](https://github.com/erp4us-org/erp4us/issues/511)).** Review Master Data's unconditional PUT retry, uncertain writes and full-read deadline before migrating its separate image wrapper.
+- **Other entity kinds.** Each owner needs its own published, scoped attach decision before Documents can attach to that kind.
 - **Production storage.** The pinned Garage 1.0.1 fixture rejects anonymous reads but does not enforce conditional PUT. The service sends `If-None-Match: *` and reserves a distinct key for each single PUT so its safety does not depend on that header. The fixture still has an authenticated writer capable of overwriting bytes outside Documents; use a private, dedicated bucket and scoped storage identity. An exact production storage artifact and advisory, operational and recovery evidence still need qualification.
 - **Events.** No document events are published yet; consumers poll the directory.
 
