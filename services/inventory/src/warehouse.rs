@@ -7,6 +7,7 @@ pub(crate) mod order_admission;
 mod relocation;
 mod reservation;
 mod stock;
+mod stock_count;
 mod store;
 mod transfer;
 

@@ -19,6 +19,7 @@ pub(super) const PLACEMENT: &str = "location-placement";
 pub(super) const TRANSFER: &str = "location-transfer";
 pub(super) const REVERSAL: &str = "location-transfer-reversal";
 pub(super) const RECEIPT: &str = "location-transfer-receipt";
+pub(super) const COUNT_ADJUSTMENT: &str = "stock-count-adjustment";
 
 fn layouts(db: &Database) -> Collection<Document> {
     db.collection("warehouse_layouts")
@@ -47,7 +48,7 @@ pub(super) async fn reject_reused_movement_id(
     kind: &str,
     id: Uuid,
 ) -> Result<()> {
-    let other_kinds: Vec<_> = [PLACEMENT, TRANSFER, REVERSAL, RECEIPT]
+    let other_kinds: Vec<_> = [PLACEMENT, TRANSFER, REVERSAL, RECEIPT, COUNT_ADJUSTMENT]
         .into_iter()
         .filter(|other| *other != kind)
         .map(|other| movement_key(key, other, id))
@@ -129,6 +130,7 @@ pub(crate) async fn provision() -> io::Result<()> {
                     .chain([super::transfer::reversal_index()]),
             )
             .await?;
+        super::stock_count::provision(&db).await?;
         Ok::<(), Error>(())
     })
     .await

@@ -16,6 +16,7 @@ pub(super) const SCHEMA: i32 = 1;
 struct Balance {
     available: i32,
     physical: Option<i32>,
+    stock_revision: Option<i32>,
 }
 
 impl Balance {
@@ -34,9 +35,16 @@ impl Balance {
         if located && (row.get_i32("schemaVersion") != Ok(SCHEMA) || physical.is_none()) {
             return Err(invalid());
         }
+        let stock_revision = located
+            .then(|| match row.get("stockRevision") {
+                None => Ok(0), // Historical located balances have not been revised by this binary.
+                Some(revision) => revision.as_i32().filter(|n| *n > 0).ok_or_else(invalid),
+            })
+            .transpose()?;
         Ok(Self {
             available,
             physical,
+            stock_revision,
         })
     }
 
@@ -55,8 +63,49 @@ impl Balance {
         Ok(Balance {
             available,
             physical: Some(physical),
+            stock_revision: self.stock_revision,
         })
     }
+
+    fn count_state(&self) -> Result<CountState> {
+        let physical = self
+            .physical
+            .ok_or_else(|| Error::custom("Missing physical stock for count"))?;
+        let stock_revision = self
+            .stock_revision
+            .ok_or_else(|| Error::custom("Missing located stock revision"))?;
+        Ok(CountState {
+            physical,
+            reserved: physical - self.available,
+            stock_revision,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CountSnapshot {
+    pub warehouse_revision: i32,
+    pub stock_revision: i32,
+}
+
+pub(super) struct CountState {
+    pub physical: i32,
+    pub reserved: i32,
+    pub stock_revision: i32,
+}
+
+pub(super) async fn count_state(
+    db: &Database,
+    session: &mut ClientSession,
+    position: &Document,
+) -> Result<Option<CountState>> {
+    store::balances(db)
+        .find_one(doc! {"_id": position})
+        .session(session)
+        .await?
+        .map(|row| Balance::read(&row, true)?.count_state())
+        .transpose()
 }
 
 pub(super) fn stock_key(scope: Scope, warehouse: Uuid, item: &Item) -> CatalogStock<'_> {
@@ -76,6 +125,8 @@ pub(super) struct Observation {
     #[serde(flatten)]
     item: Item,
     unit: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count_snapshot: Option<CountSnapshot>,
     total: Option<Quantities>,
     buckets: Vec<Bucket>,
 }
@@ -87,7 +138,7 @@ struct Bucket {
     quantities: Quantities,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct Quantities {
     physical: Option<String>,
     reserved: Option<String>,
@@ -109,6 +160,10 @@ impl Quantities {
             i64::from(balance.available),
             balance.physical.map(i64::from),
         ))
+    }
+
+    pub(super) fn located(physical: i32, reserved: i32) -> Self {
+        Self::new(i64::from(physical - reserved), Some(i64::from(physical)))
     }
 }
 
@@ -160,6 +215,15 @@ pub(super) async fn observe(
     if layout.is_none() && by_location.is_empty() {
         return Err(Error::custom(Reject::Missing));
     }
+    let count_snapshot = location.and_then(|id| {
+        let layout = layout.as_ref()?;
+        let bin = layout.location(id).ok()?;
+        let stock_revision = by_location.get(&location)?.stock_revision?;
+        (layout.warehouse.active && bin.active).then_some(CountSnapshot {
+            warehouse_revision: layout.warehouse.revision,
+            stock_revision,
+        })
+    });
     let mut available = 0_i64;
     let mut physical = Some(0_i64);
     let buckets: Vec<_> = by_location
@@ -183,6 +247,7 @@ pub(super) async fn observe(
         location_id: location,
         item,
         unit: "EA",
+        count_snapshot,
         total: (!buckets.is_empty()).then(|| Quantities::new(available, physical)),
         buckets,
     })
@@ -307,6 +372,7 @@ pub(super) async fn shift(
         None if located && delta > 0 => Balance {
             available: delta,
             physical: Some(delta),
+            stock_revision: Some(0),
         },
         None => return Err(Error::custom(Reject::Conflict)),
     };
@@ -366,7 +432,13 @@ async fn write_balance(
     let physical = balance
         .physical
         .ok_or_else(|| Error::custom(Reject::Conflict))?;
-    let counters = doc! {"available": balance.available, "onHand": physical};
+    let mut counters = doc! {"available": balance.available, "onHand": physical};
+    if let Some(revision) = balance.stock_revision {
+        let next = revision
+            .checked_add(1)
+            .ok_or_else(|| Error::custom("Located stock revision exhausted"))?;
+        counters.insert("stockRevision", next);
+    }
     let result = balances
         .update_one(
             selector,

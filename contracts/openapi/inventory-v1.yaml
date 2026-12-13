@@ -284,6 +284,7 @@ paths:
         catalog identity in a majority-committed snapshot. Omitting revision selects the unrevisioned
         identity. Omitting location_id includes the whole warehouse, including the unlocated pool.
         Selecting a location returns direct evidence for that location, excluding descendants.
+        An active, explicitly selected location with a recorded balance also returns count_snapshot.
       parameters:
         - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ExecutionSku' } }
         - { in: query, name: revision, schema: { $ref: '#/components/schemas/ExecutionRevision' } }
@@ -404,6 +405,7 @@ paths:
         No balance, reservation or expected receipt is inferred to be a movement. An unknown
         warehouse with no journal in the verified scope returns an empty page. Each page is
         a committed snapshot; refresh from the first page to see newly posted movements.
+        For count adjustments, use getWarehouseStockCountReconciliation.
       parameters:
         - in: query
           name: after
@@ -424,6 +426,124 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped grant }
         '503': { description: Journal storage or indexes unavailable or movement evidence inconsistent }
+  /v1/inventory/warehouses/{warehouse_id}/stock-counts:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+    get:
+      operationId: listWarehouseStockCounts
+      description: >
+        Requires inventory.warehouse-stock.count.read. Counts are scoped to this warehouse
+        and ordered by ascending count UUID. Optionally select one exact position by passing
+        location_id and sku together, with revision omitted for an unrevisioned item.
+      parameters:
+        - { in: query, name: location_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: sku, schema: { $ref: '#/components/schemas/ExecutionSku' } }
+        - { in: query, name: revision, schema: { $ref: '#/components/schemas/ExecutionRevision' } }
+        - in: query
+          name: after
+          description: The previous next_after for this warehouse and filter.
+          schema: { $ref: '#/components/schemas/CanonicalId' }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 50, default: 50 } }
+      responses:
+        '200':
+          description: Recorded counts, with null next_after at the end.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows, next_after]
+                properties:
+                  rows: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/WarehouseStockCount' } }
+                  next_after: { $ref: '#/components/schemas/NullableLocationId' }
+        '400': { description: Invalid scope or query }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such warehouse or location in scope }
+        '503': { description: Storage or indexes unavailable }
+    post:
+      operationId: recordWarehouseStockCount
+      description: >
+        Requires inventory.warehouse-stock.count.record. Save a whole-EA physical observation of
+        one existing active bin position against the exact count_snapshot from the stock read
+        taken before counting. Variance is observed minus expected physical. No stock is posted.
+        Retry with identical intent, count UUID, verified actor and scope. On a stale snapshot,
+        refresh the position and recount before submitting a new intent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecordWarehouseStockCount' }
+      responses:
+        '200': { $ref: '#/components/responses/WarehouseStockCountResult' }
+        '201': { $ref: '#/components/responses/WarehouseStockCountResult' }
+        '400': { description: 'Invalid scope or command, including an unsupported unit' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: 'No such warehouse, location or balance in scope' }
+        '409': { $ref: '#/components/responses/WarehouseStockCountConflict' }
+        '413': { description: Body exceeds 1024 bytes }
+        '415': { description: JSON content type required }
+        '503': { description: Storage unavailable or balance evidence unsupported; retry identical intent }
+  /v1/inventory/warehouses/{warehouse_id}/stock-counts/{count_id}:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+      - $ref: '#/components/parameters/StockCountId'
+    get:
+      operationId: getWarehouseStockCount
+      description: Requires inventory.warehouse-stock.count.read. Reads the recorded observation and its posting status.
+      responses:
+        '200': { $ref: '#/components/responses/WarehouseStockCountResult' }
+        '400': { description: Invalid scope or identifier }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such count in scope }
+        '503': { description: Storage unavailable }
+  /v1/inventory/warehouses/{warehouse_id}/stock-counts/{count_id}/reconciliation:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+      - $ref: '#/components/parameters/StockCountId'
+    get:
+      operationId: getWarehouseStockCountReconciliation
+      description: Requires inventory.warehouse-stock.count.read. Reads the immutable count adjustment from the stock ledger.
+      responses:
+        '200': { $ref: '#/components/responses/WarehouseStockCountMovementResult' }
+        '400': { description: Invalid scope or identifier }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such posted reconciliation in scope }
+        '503': { description: Storage unavailable }
+    put:
+      operationId: reconcileWarehouseStockCount
+      description: >
+        Requires inventory.warehouse-stock.count.reconcile. Posts one signed physical adjustment
+        for the immutable count, at its recorded expected revisions. Preserves active holds and
+        does not affect the pool, valuation or expected receipts. No posting for a matching count.
+        Retry with the identical movement UUID, reason, verified actor and scope. A stale snapshot
+        requires a new count; a reservation conflict preserves the holds and original observation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReconcileWarehouseStockCount' }
+      responses:
+        '200': { $ref: '#/components/responses/WarehouseStockCountMovementResult' }
+        '201': { $ref: '#/components/responses/WarehouseStockCountMovementResult' }
+        '400': { description: Invalid scope or command }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such count in scope }
+        '409': { $ref: '#/components/responses/WarehouseStockCountConflict' }
+        '413': { description: Body exceeds 1024 bytes }
+        '415': { description: JSON content type required }
+        '503': { description: Storage unavailable or balance evidence unsupported; retry identical intent }
   /v1/inventory/warehouses/{warehouse_id}/stock-transfers:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -1086,6 +1206,11 @@ components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
   parameters:
+    StockCountId:
+      in: path
+      name: count_id
+      required: true
+      schema: { $ref: '#/components/schemas/CanonicalId' }
     WarehouseId:
       in: path
       name: warehouse_id
@@ -1144,6 +1269,33 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    WarehouseStockCountResult:
+      description: Recorded count with its current posting status. Status 201 records a new count.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/WarehouseStockCount' }
+    WarehouseStockCountMovementResult:
+      description: Immutable count adjustment. Status 201 posts a new movement.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/WarehouseStockCountMovement' }
+    WarehouseStockCountConflict:
+      description: No new count or reconciliation committed.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            properties:
+              code:
+                type: string
+                enum: [stale_snapshot, reservation_conflict, replay_conflict, inactive_position, no_discrepancy]
     OrderWarehouseSettlement:
       description: Immutable Inventory settlement (201 on first commit, 200 on exact replay).
       content:
@@ -1409,6 +1561,7 @@ components:
         sku: { $ref: '#/components/schemas/ExecutionSku' }
         revision: { $ref: '#/components/schemas/NullableStockRevision' }
         unit: { type: string, const: EA }
+        count_snapshot: { $ref: '#/components/schemas/WarehouseStockCountSnapshot' }
         total:
           description: Sum of the returned buckets, or null if none have been observed.
           oneOf:
@@ -1425,6 +1578,106 @@ components:
                 required: [location_id]
                 properties:
                   location_id: { $ref: '#/components/schemas/NullableLocationId', description: Null denotes the unlocated pool. }
+    WarehouseStockCountSnapshot:
+      type: object
+      additionalProperties: false
+      required: [warehouse_revision, stock_revision]
+      properties:
+        warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
+        stock_revision:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 2147483647
+          description: Monotonic revision of this exact located balance; zero is the historical baseline.
+    CountQuantity:
+      type: string
+      pattern: '^(?:0|[1-9][0-9]{0,9})(?![\s\S])'
+      description: Exact whole EA from 0 through 2147483647 as a canonical integer string.
+    CountVariance:
+      type: string
+      pattern: '^(?:0|-?[1-9][0-9]{0,9})(?![\s\S])'
+      description: Signed whole EA, observed physical quantity minus expected physical quantity.
+    RecordWarehouseStockCount:
+      type: object
+      additionalProperties: false
+      required: [count_id, location_id, sku, unit, snapshot, observed_physical, reason]
+      properties:
+        count_id: { $ref: '#/components/schemas/CanonicalId', description: Client-generated retry UUID scoped to the warehouse. }
+        location_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/NullableStockRevision' }
+        unit: { type: string, const: EA }
+        snapshot: { $ref: '#/components/schemas/WarehouseStockCountSnapshot' }
+        observed_physical: { $ref: '#/components/schemas/CountQuantity' }
+        reason: { $ref: '#/components/schemas/StockMovementText' }
+    WarehouseStockCount:
+      type: object
+      required: [count_id, warehouse_id, location_id, sku, revision, unit, snapshot, expected_physical, expected_reserved, observed_physical, variance, reason, actor, recorded_at, status, movement_id]
+      properties:
+        count_id: { $ref: '#/components/schemas/CanonicalId' }
+        warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+        location_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/NullableStockRevision' }
+        unit: { type: string, const: EA }
+        snapshot: { $ref: '#/components/schemas/WarehouseStockCountSnapshot' }
+        expected_physical: { $ref: '#/components/schemas/CountQuantity' }
+        expected_reserved: { $ref: '#/components/schemas/CountQuantity' }
+        observed_physical: { $ref: '#/components/schemas/CountQuantity' }
+        variance: { $ref: '#/components/schemas/CountVariance' }
+        reason: { $ref: '#/components/schemas/StockMovementText' }
+        actor: { $ref: '#/components/schemas/CanonicalId' }
+        recorded_at: { type: string, format: date-time }
+        status:
+          type: string
+          enum: [matched, discrepancy, reconciled]
+          description: Discrepancy is unposted historical evidence; current posting eligibility is checked by the owner at reconciliation.
+        movement_id: { $ref: '#/components/schemas/NullableLocationId', description: Null until a count adjustment posts. }
+      if:
+        properties:
+          status: { const: reconciled }
+      then:
+        properties:
+          movement_id: { $ref: '#/components/schemas/CanonicalId' }
+      else:
+        properties:
+          movement_id: { type: 'null' }
+    ReconcileWarehouseStockCount:
+      type: object
+      additionalProperties: false
+      required: [movement_id, reason]
+      properties:
+        movement_id: { $ref: '#/components/schemas/CanonicalId', description: Client-generated UUID, shared with the warehouse movement command namespace. }
+        reason: { $ref: '#/components/schemas/StockMovementText' }
+    WarehouseStockCountMovement:
+      type: object
+      required: [kind, movement_id, count_id, warehouse_id, location_id, sku, revision, unit, snapshot, recorded_at, actor, reason, warehouse_delta, before, after]
+      properties:
+        kind: { type: string, const: stock-count-adjustment }
+        movement_id: { $ref: '#/components/schemas/CanonicalId' }
+        count_id: { $ref: '#/components/schemas/CanonicalId' }
+        warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+        location_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/NullableStockRevision' }
+        unit: { type: string, const: EA }
+        snapshot: { $ref: '#/components/schemas/WarehouseStockCountSnapshot' }
+        recorded_at: { type: string, format: date-time }
+        actor: { $ref: '#/components/schemas/CanonicalId' }
+        reason: { $ref: '#/components/schemas/StockMovementText' }
+        warehouse_delta:
+          $ref: '#/components/schemas/CountVariance'
+          not: { const: '0' }
+        before: { $ref: '#/components/schemas/CountMovementQuantities' }
+        after: { $ref: '#/components/schemas/CountMovementQuantities' }
+    CountMovementQuantities:
+      type: object
+      required: [physical, reserved, available]
+      properties:
+        physical: { $ref: '#/components/schemas/CountQuantity' }
+        reserved: { $ref: '#/components/schemas/CountQuantity' }
+        available: { $ref: '#/components/schemas/CountQuantity' }
     NullableStockRevision:
       oneOf:
         - { type: 'null' }

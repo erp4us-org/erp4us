@@ -463,6 +463,51 @@ def check_warehouse_stock_api(inventory):
     assert not journal.is_valid({"rows": [row], "next_after": "not-an-owner-cursor"})
 
 
+def check_warehouse_stock_count_api(inventory):
+    base = "/v1/inventory/warehouses/{warehouse_id}/stock-counts"
+    assert set(inventory["paths"][base]["post"]["responses"]) == {
+        "200", "201", "400", "401", "403", "404", "409", "413", "415", "503",
+    }
+    assert set(inventory["paths"][base + "/{count_id}/reconciliation"]) == {"parameters", "get", "put"}
+    snapshot = {"warehouse_revision": 1, "stock_revision": 0}
+    stock = api_validator(inventory, "WarehouseStock")
+    answer = load(ROOT / "examples/inventory/warehouse-stock-v1.json")
+    stock.validate({**answer, "count_snapshot": snapshot})
+    assert not stock.is_valid({**answer, "count_snapshot": {"warehouse_revision": 1}})
+    position = {"location_id": str(uuid4()), "sku": "COUNT-1", "revision": None}
+    command = {"count_id": str(uuid4()), **position, "unit": "EA", "snapshot": snapshot,
+               "observed_physical": "0", "reason": "Physical shelf check"}
+    record = api_validator(inventory, "RecordWarehouseStockCount")
+    record.validate(command)
+    for fields in ({"unit": "KG"}, {"observed_physical": 0}, {"observed_physical": "-1"},
+                   {"observed_physical": "0.5"}, {"observed_physical": "00"},
+                   {"snapshot": {**snapshot, "stock_revision": -1}}, {"tenant_id": str(uuid4())}):
+        assert not record.is_valid({**command, **fields})
+    result = api_validator(inventory, "WarehouseStockCount")
+    count = {**command, "warehouse_id": str(uuid4()), "actor": str(uuid4()),
+             "recorded_at": "2026-12-01T10:00:00Z", "expected_physical": "20",
+             "expected_reserved": "0", "variance": "-20", "status": "discrepancy", "movement_id": None}
+    result.validate(count)
+    assert not result.is_valid({**count, "status": "reconciled"})
+    assert not result.is_valid({**count, "movement_id": str(uuid4())})
+    movement_schema = api_validator(inventory, "WarehouseStockCountMovement")
+    movement = {"kind": "stock-count-adjustment", "movement_id": str(uuid4()), "count_id": count["count_id"],
+                "warehouse_id": count["warehouse_id"], **position, "unit": "EA", "snapshot": snapshot,
+                "actor": str(uuid4()), "recorded_at": "2026-12-01T10:05:00Z", "reason": "Reviewed variance",
+                "warehouse_delta": "-20", "before": {"physical": "20", "available": "20", "reserved": "0"},
+                "after": {"physical": "0", "available": "0", "reserved": "0"}}
+    movement_schema.validate(movement)
+    result.validate({**count, "status": "reconciled", "movement_id": movement["movement_id"]})
+    assert not movement_schema.is_valid({**movement, "warehouse_delta": "0"})
+    legacy = api_validator(inventory, "WarehouseStockMovementPage")
+    assert not legacy.is_valid({"rows": [{
+        "kind": movement["kind"], "recorded_at": movement["recorded_at"], "actor": movement["actor"],
+        "item": {"sku": position["sku"], "revision": None}, "unit": "EA",
+        "quantity": "-20", "warehouse_delta": "-20", "source": {"location_id": position["location_id"]},
+        "destination": None, "references": {},
+    }], "next_after": None})
+
+
 def check_current_leaf_allocation_api(inventory):
     path = ("/v1/inventory/reservations/{order_id}/{line_id}/material-plan"
             "/{plan_id}/current-leaf-allocation")
@@ -1043,6 +1088,7 @@ check_execution_readiness_api(inventory_api)
 check_current_leaf_allocation_api(inventory_api)
 check_stock_threshold_api(inventory_api)
 check_warehouse_stock_api(inventory_api)
+check_warehouse_stock_count_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)

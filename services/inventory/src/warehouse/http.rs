@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::{future::Future, time::Duration};
 use uuid::Uuid;
 
+mod count;
+
 const READ: &str = "inventory.warehouse.read";
 const WRITE: &str = "inventory.warehouse.write";
 const STOCK_READ: &str = "inventory.warehouse-stock.read";
@@ -31,7 +33,7 @@ const READ_RESERVATION: &str = "inventory.warehouse-stock.reservation.read";
 const SETTLE_RESERVATION: &str = "inventory.warehouse-stock.settle";
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
-    router
+    count::routes(router)
         .route(
             "/v1/inventory/order-admissions/{order_id}/{line_id}",
             get(get_order_admission).put(admit_order),
@@ -92,15 +94,26 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
 }
 
 async fn bounded<T>(operation: impl Future<Output = MongoResult<T>>) -> Result<T, StatusCode> {
+    bounded_with(operation, storage_status).await
+}
+
+fn storage_status(error: mongodb::error::Error) -> StatusCode {
+    match error.get_custom::<Reject>() {
+        Some(Reject::Missing) => StatusCode::NOT_FOUND,
+        Some(Reject::Conflict) => StatusCode::CONFLICT,
+        Some(Reject::Invalid) => StatusCode::BAD_REQUEST,
+        None => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn bounded_with<T, E: From<StatusCode>>(
+    operation: impl Future<Output = MongoResult<T>>,
+    classify: impl FnOnce(mongodb::error::Error) -> E,
+) -> Result<T, E> {
     tokio::time::timeout(Duration::from_secs(8), operation)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(|error| match error.get_custom::<Reject>() {
-            Some(Reject::Missing) => StatusCode::NOT_FOUND,
-            Some(Reject::Conflict) => StatusCode::CONFLICT,
-            Some(Reject::Invalid) => StatusCode::BAD_REQUEST,
-            None => StatusCode::SERVICE_UNAVAILABLE,
-        })
+        .map_err(|_| E::from(StatusCode::SERVICE_UNAVAILABLE))?
+        .map_err(classify)
 }
 
 async fn get_order_admission(
