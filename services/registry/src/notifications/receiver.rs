@@ -54,6 +54,11 @@ impl Config {
         fn id(key: &str, value: &str) -> io::Result<uuid::Uuid> {
             canonical_id(value).map_err(|_| io::Error::other(format!("Invalid {key}")))
         }
+        // Keep broker settings present even when empty; connection failures are handled
+        // by the worker without taking down Registry HTTP.
+        fn required(key: &str) -> io::Result<String> {
+            env::var(key).map_err(|_| io::Error::other(format!("{key} is required")))
+        }
         let tenant = match env::var(TENANT) {
             Ok(value) => id(TENANT, &value)?,
             Err(env::VarError::NotPresent) => return Ok(None),
@@ -62,11 +67,11 @@ impl Config {
         Ok(Some(Self {
             producer: Scope {
                 tenant,
-                organization: id(ORGANIZATION, &crate::required(ORGANIZATION)?)?,
-                actor: id(ACTOR, &crate::required(ACTOR)?)?,
+                organization: id(ORGANIZATION, &required(ORGANIZATION)?)?,
+                actor: id(ACTOR, &required(ACTOR)?)?,
             },
-            url: crate::required("REGISTRY_SHORTAGE_NATS_URL")?,
-            password: crate::required("REGISTRY_SHORTAGE_NATS_PASSWORD")?,
+            url: required("REGISTRY_SHORTAGE_NATS_URL")?,
+            password: required("REGISTRY_SHORTAGE_NATS_PASSWORD")?,
         }))
     }
 }
