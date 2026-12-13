@@ -273,4 +273,6 @@ Historical bootstrap criteria for traceability. The [functional delivery sequenc
 
 Finance and controlling is sequenced after the core flow; full accounting is outside #16. Defer payroll, general-purpose workflow, WASM, marketplace and multi-region infrastructure until there is a concrete use case. Country-specific tax rules are extension work. No regulatory compliance is claimed.
 
+[Federated customer knowledge #248](https://github.com/erp4us-org/erp4us/issues/248) extends the Workspace toward live owner facts, authorized deterministic analytics and optional document retrieval. The [#249 Article evidence pilot](docs/rfc/federated-knowledge.md#article-evidence-pilot) exercises scoped references and owner reauthorization with fixtures in Registry. Joined document/ERP evidence and derived index operations remain proposed; this work follows the existing delivery sequence. Basic ERP and direct owner reads stay independent of model and retrieval providers.
+
 For business rationale, proposed M0–M7 phase gates and measurable acceptance cases, see the [requirements guide](docs/requirements/guide.md), [catalog index](docs/requirements/index.md) and [tracked backlog](docs/requirements/backlog.md). The order-to-procurement MVP remains the first cross-service outcome; a phase or capability entry is not a release promise.

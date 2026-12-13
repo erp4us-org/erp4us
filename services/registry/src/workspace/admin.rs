@@ -65,7 +65,7 @@ fn invalid_config() -> io::Error {
     io::Error::other("Invalid workspace intent configuration")
 }
 
-fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn read_config(path: &Path) -> io::Result<Vec<u8>> {
     if !path.metadata().map_err(|_| invalid_config())?.is_file() {
         return Err(invalid_config());
     }

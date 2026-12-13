@@ -104,18 +104,30 @@ def master_data(env, mongo_uri):
 def registry(env, *, forbidden_log_text=(), stop_signal=signal.SIGINT):
     with subprocess.Popen(
         [TARGET / "debug" / "registry"], stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT if forbidden_log_text else None, text=True, env=env,
+        stderr=subprocess.STDOUT if forbidden_log_text else None, env=env,
     ) as process:
         audit = []
-        startup_line = ""
+        startup_output = bytearray()
         try:
+            deadline = time.monotonic() + 10
+            pending = b""
+            port = None
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                assert selector.select(timeout=10), "Registry did not start"
-            startup_line = process.stdout.readline()
-            startup = json.loads(startup_line)
-            assert startup["fields"]["message"] == "Observer registry listening"
-            yield startup["fields"]["port"], audit
+                while port is None:
+                    remaining = deadline - time.monotonic()
+                    assert remaining > 0 and selector.select(remaining), "Registry did not start"
+                    # A warning and the listening event may arrive in the same pipe read.
+                    chunk = process.stdout.read1(4096)
+                    assert chunk, "Registry exited before reporting its listening port"
+                    startup_output.extend(chunk)
+                    *lines, pending = (pending + chunk).split(b"\n")
+                    for line in lines:
+                        fields = json.loads(line)["fields"]
+                        if fields.get("message") == "Observer registry listening":
+                            port = fields["port"]
+                            break
+            yield port, audit
         finally:
             if process.poll() is None:
                 process.send_signal(stop_signal)
@@ -125,10 +137,11 @@ def registry(env, *, forbidden_log_text=(), stop_signal=signal.SIGINT):
                 process.kill()
                 process.communicate()
                 raise
-            assert all(value not in startup_line + output for value in forbidden_log_text), (
+            log = (startup_output + output).decode()
+            assert all(value not in log for value in forbidden_log_text), (
                 "Registry logged private model configuration or input"
             )
-            for line in output.splitlines():
+            for line in log.splitlines():
                 fields = json.loads(line)["fields"]
                 if fields.get("event") == "observer_discovery_transition":
                     audit.append(fields)
