@@ -15,6 +15,7 @@ preview-execution-proof = [
 
 [dependencies]
 axum = "=0.8.9"
+erp4us-article-catalog = { workspace = true, features = ["hyper-transport"] }
 erp4us-identity.workspace = true
 erp4us-messaging = { workspace = true, optional = true }
 erp4us-owner-http = { workspace = true, features = ["hyper-transport"] }

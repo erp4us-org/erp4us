@@ -28,6 +28,18 @@ TENANT, COMPANY_A, COMPANY_B = identity.TENANT, identity.ORGANIZATION, identity.
 A, B = (TENANT, COMPANY_A), (TENANT, COMPANY_B)
 RELEASER, AUTHOR, READER = "synthetic-bom-releaser", "synthetic-bom-author", "synthetic-bom-reader"
 BOMS = "/v1/manufacturing/boms"
+LEGACY_PLANNER = "synthetic-bom-planner"
+LEGACY = "/v1/manufacturing/bom-revisions"
+
+
+def manufacturing_policy(directory):
+    policy = json.loads((identity.DIRECTORY / "identity-policy.json").read_text())
+    grant = next(grant for grant in policy["principals"][READER]["grants"]
+                 if grant["organization_id"] == COMPANY_B)
+    # Manufacturing admits this actor in B; the real peer's own policy still denies Article reads.
+    grant["permissions"] += ["manufacturing.bom-revision.create", "manufacturing.bom-revision.draft",
+                             "master-data.article.read"]
+    (Path(directory) / "manufacturing-policy.json").write_text(json.dumps(policy))
 
 
 @contextmanager
@@ -38,7 +50,7 @@ def manufacturing(mongo_uri, master_port, directory, log="manufacturing.log"):
     env = {
         "PATH": os.environ["PATH"], "MANUFACTURING_MONGODB_URI": mongo_uri,
         "MANUFACTURING_MASTER_DATA_ADDR": f"127.0.0.1:{master_port}",
-        "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
+        "ERP4US_IDENTITY_POLICY": str(Path(directory) / "manufacturing-policy.json"),
         "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
         "ERP4US_BIND": f"127.0.0.1:{port}",
     }
@@ -230,12 +242,20 @@ def authoring_checks(call, md):
     expect(call, 403, "POST", f"{BOMS}/KIT/A/release", {"expected_version": 5}, subject=AUTHOR)
     # Lifecycle: a blocked article cannot be added and blocks release of an existing draft.
     old = register(md, "OLD-USE", "Old use", scope=A)
+    replacement = register(md, "NEW-USE", "New use", scope=A)
+    md.ok(201, "PUT", f"/v1/articles/{old['id']}/substitutions/{replacement['id']}",
+          {"expected_revision": 0, "status": "approved", "preferred": True, "reason": "Compatible fixture"})
     expect(call, 200, "PUT", f"{BOMS}/KIT/A/lines/OLD-USE", {"expected_version": 5, "pieces": 1})
     md.ok(200, "POST", f"/v1/articles/{old['id']}/change-lifecycle",
           {"expected_revision": old["revision"], "lifecycle": "blocked", "reason": "Quality hold"})
     blocked = expect(call, 200, "POST", f"{BOMS}/KIT/A/validate", {}, subject=AUTHOR)
-    assert blocked["valid"] is False and any(i["code"] == "article_not_usable" and i["sku"] == "OLD-USE"
-                                                for i in blocked["issues"]), blocked
+    assert blocked["valid"] is False and {
+        i["code"] for i in blocked["issues"] if i["sku"] == "OLD-USE"
+    } == {"article_not_usable", "replacement_available"}, blocked
+    detail = expect(call, 200, "GET", f"{BOMS}/KIT/A?include=article-status", subject=AUTHOR)
+    old_line = next(line for line in detail["lines"] if line["sku"] == "OLD-USE")
+    assert old_line["article"] == {"lifecycle": "blocked", "new_document_use": "denied", "replacement_count": 1}
+    assert old_line["pieces"] == 1 and old_line["unit"] == "EA"
     released_blocked = expect(call, 422, "POST", f"{BOMS}/KIT/A/release", {"expected_version": 6}, error="release_blocked")
     assert any(i["code"] == "article_not_usable" for i in released_blocked["issues"])
     still_draft = expect(call, 200, "GET", f"{BOMS}/KIT/A", subject=AUTHOR)
@@ -259,10 +279,15 @@ def authoring_checks(call, md):
     expect(call, 409, "POST", "/v1/manufacturing/bom-revisions",
            {"sku": "KIT", "revision": "A", "components": [{"sku": "CLIP", "pieces": 1}]}, subject="synthetic-bom-planner")
     # A legacy-authored revision may pin a revision released through the new API.
-    register_articles(md, A, {"CASE": "Case"})
-    expect(call, 201, "POST", "/v1/manufacturing/bom-revisions",
-           {"sku": "CASE", "revision": "A", "components": [{"sku": "KIT", "revision": "A", "pieces": 2}]},
-           subject="synthetic-bom-planner")
+    output = register(md, "CASE", "Case", scope=A)
+    component = md.ok(200, "GET", "/v1/articles:find-by-sku?sku=KIT", scope=A)
+    recipe = expect(call, 201, "POST", LEGACY,
+                    {"sku": "CASE", "revision": "A", "components": [{"sku": "KIT", "revision": "A", "pieces": 2}]},
+                    subject=LEGACY_PLANNER)
+    assert recipe["article_id"] == output["id"] and recipe["name"] == output["name"]
+    assert recipe["components"] == [{
+        "sku": "KIT", "revision": "A", "pieces": 2, "article_id": component["id"], "name": component["name"],
+    }]
     expect(call, 409, "POST", BOMS, {"sku": "CASE", "revision": "A"}, error="pin_exists")
     case = expect(call, 200, "GET", "/v1/manufacturing/explosions?sku=CASE&revision=A&quantity=5")
     assert totals(case) == {"CLIP": "60"}
@@ -280,8 +305,50 @@ def authoring_checks(call, md):
     return old
 
 
-LEGACY_PLANNER = "synthetic-bom-planner"
-LEGACY = "/v1/manufacturing/bom-revisions"
+def article_read_checks(call, md):
+    # A legitimate similar result must never supply facts for the requested exact SKU.
+    near = register(md, "SCOPE-PART-M8", "Scope part M8", scope=A)
+    foreign = register(md, "SCOPE-PART", "Other company's exact part", scope=B)
+    path = "/v1/articles:find-by-sku?sku=SCOPE-PART"
+    catalog = "/v1/articles:catalog"
+    lookup = expect(md, 200, "GET", path, subject=AUTHOR, scope=B)
+    assert lookup["id"] == foreign["id"] and lookup["organization_id"] == COMPANY_B
+    expect(md, 404, "GET", path, subject=AUTHOR, scope=A)
+    matches = expect(md, 200, "POST", catalog, {"query": "SCOPE-PART", "limit": 10}, subject=AUTHOR)
+    assert near["id"] in {item["id"] for item in matches["items"]}, matches
+    assert all(item["sku"] != "SCOPE-PART" for item in matches["items"]), matches
+
+    def legacy(root, sku):
+        return {"sku": root, "revision": "SDK", "components": [{"sku": sku, "pieces": 2}]}
+
+    for rejected in ("scope-part", "SCOPE-PART", "NO-SUCH-PART"):
+        expect(call, 422, "POST", LEGACY, legacy("CASE", rejected), subject=LEGACY_PLANNER)
+        expect(call, 422, "POST", BOMS, {"sku": "CASE", "revision": "SDK", "lines": lines((rejected, 2, None))},
+               error="invalid_line" if rejected == "scope-part" else "article_missing")
+    expect(call, 404, "GET", f"{BOMS}/CASE/SDK", subject=AUTHOR)
+    expect(call, 404, "GET", f"{LEGACY}/CASE/SDK", subject=LEGACY_PLANNER)
+
+    # The same bearer and company pass Manufacturing's guards, then Master Data denies both reads.
+    expect(md, 403, "GET", path, subject=READER, scope=B)
+    expect(md, 403, "POST", catalog, {"query": "SCOPE-PART", "limit": 10}, subject=READER, scope=B)
+    expect(call, 403, "POST", LEGACY, legacy("SCOPE-PART", "CASE"), subject=READER, scope=B)
+    expect(call, 403, "POST", BOMS, {"sku": "SCOPE-PART", "revision": "SDK"},
+           subject=READER, scope=B, error="forbidden")
+    expect(call, 404, "GET", f"{BOMS}/SCOPE-PART/SDK", subject=AUTHOR, scope=B)
+    expect(call, 404, "GET", f"{LEGACY}/SCOPE-PART/SDK", subject=READER, scope=B)
+
+    # This SKU is registrable and exact-searchable, but the catalog requires a search term.
+    hyphens = register(md, "---", "Hyphen-only fixture", scope=B)
+    exact = expect(md, 200, "GET", "/v1/articles:find-by-sku?sku=---", subject=AUTHOR, scope=B)
+    assert exact["id"] == hyphens["id"]
+    query = {"query": "---", "limit": 10}
+    rejected = expect(md, 422, "POST", catalog, query, subject=AUTHOR, scope=B)
+    assert rejected == {"status": 422, "detail": "Invalid Article search query"}
+    expect(md, 403, "POST", catalog, query, subject=READER, scope=B)
+    command = {"sku": "---", "revision": "SDK"}
+    expect(call, 503, "POST", BOMS, command, subject=AUTHOR, scope=B, error="unavailable")
+    expect(call, 403, "POST", BOMS, command, subject=READER, scope=B, error="forbidden")
+    expect(call, 404, "GET", f"{BOMS}/---/SDK", subject=AUTHOR, scope=B)
 
 
 def race_once(call, sku, lag=0):
@@ -653,6 +720,7 @@ def main():
         identity.DIRECTORY = Path(directory) / "identity"
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
         identity.initialize()
+        manufacturing_policy(directory)
         with master_data(uris["master"], directory, None) as md_port:
             md = Client(md_port)
             with manufacturing(uris["manufacturing"], md_port, directory) as port:
@@ -666,20 +734,22 @@ def main():
                 revision_checks(call, md)
                 access_checks(call)
                 directory_checks(call)
+                article_read_checks(call, md)
                 sdk_reads(sdk_reader, port, directory)
-                snapshot = {
-                    "directory": expect(call, 200, "GET", f"{BOMS}?limit=100", subject=READER),
-                    "detail": expect(call, 200, "GET", f"{BOMS}/MACHINE-A/A", subject=READER),
-                    "explosion": expect(call, 200, "GET", "/v1/manufacturing/explosions?sku=MACHINE-A&revision=A&quantity=10", subject=READER),
-                    "where_used": expect(call, 200, "GET", "/v1/manufacturing/where-used/SCREW-M8", subject=READER),
+                reads = {
+                    "directory": (f"{BOMS}?limit=100", READER),
+                    "detail": (f"{BOMS}/MACHINE-A/A?include=article-status", AUTHOR),
+                    "explosion": ("/v1/manufacturing/explosions?sku=MACHINE-A&revision=A&quantity=10", READER),
+                    "where_used": ("/v1/manufacturing/where-used/SCREW-M8", READER),
                 }
-            # Restart: released and draft structures survive and answer identically.
+                snapshot = {key: expect(call, 200, "GET", path, subject=actor)
+                            for key, (path, actor) in reads.items()}
+        # Restart both owners: released structures, drafts and live facts survive and answer identically.
+        with master_data(uris["master"], directory, None, log="master-data-restart.log") as md_port:
             with manufacturing(uris["manufacturing"], md_port, directory, "restart.log") as port:
                 call = Client(port)
-                for key, path in (("directory", f"{BOMS}?limit=100"), ("detail", f"{BOMS}/MACHINE-A/A"),
-                                  ("explosion", "/v1/manufacturing/explosions?sku=MACHINE-A&revision=A&quantity=10"),
-                                  ("where_used", "/v1/manufacturing/where-used/SCREW-M8")):
-                    assert expect(call, 200, "GET", path, subject=READER) == snapshot[key], key
+                for key, (path, actor) in reads.items():
+                    assert expect(call, 200, "GET", path, subject=actor) == snapshot[key], key
                 assert expect(call, 200, "GET", f"{BOMS}/KIT/B", subject=AUTHOR)["status"] == "draft"
                 performance_report(call, mongo, internal["manufacturing"])
     print("Manufacturing BOM structure integration passed")

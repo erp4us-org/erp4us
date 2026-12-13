@@ -21,6 +21,7 @@ use axum::{
     routing::{get, post, put},
 };
 use engine::Recipes;
+use erp4us_article_catalog::{Lifecycle, NewDocumentUse};
 use erp4us_identity::Scope;
 use model::{BomDoc, Key, Line};
 use mongodb::bson::DateTime;
@@ -306,26 +307,19 @@ pub(crate) struct LineView {
 
 #[derive(Serialize, Clone)]
 pub(crate) struct ArticleView {
-    lifecycle: &'static str,
+    lifecycle: Lifecycle,
     new_document_use: &'static str,
     replacement_count: u32,
 }
 
 impl ArticleView {
     pub(crate) fn from_facts(facts: &crate::bom::article::Facts) -> Self {
-        use crate::bom::article::{Lifecycle, NewDocumentUse};
         Self {
-            lifecycle: match facts.lifecycle {
-                Lifecycle::Draft => "draft",
-                Lifecycle::Active => "active",
-                Lifecycle::PhaseOut => "phase_out",
-                Lifecycle::Obsolete => "obsolete",
-                Lifecycle::Blocked => "blocked",
-            },
+            lifecycle: facts.lifecycle,
             new_document_use: match facts.new_document_use {
                 NewDocumentUse::Allowed => "allowed",
                 NewDocumentUse::Discouraged => "discouraged",
-                NewDocumentUse::Denied => "denied",
+                _ => "denied",
             },
             replacement_count: facts.replacement_count,
         }
