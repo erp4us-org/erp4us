@@ -78,6 +78,7 @@ fn view(upload: &UploadRecord) -> UploadView {
         upload_id: upload.id.clone(),
         document_id: upload.document_id.clone(),
         state: match upload.state.as_str() {
+            STAGED | WRITING | STORED if expired(upload) => "expired",
             STAGED | WRITING => "staged",
             STORED => "stored",
             RELEASED => "released",

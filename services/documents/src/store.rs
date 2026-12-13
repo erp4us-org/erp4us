@@ -816,12 +816,37 @@ impl Store {
         filter: Document,
         limit: i64,
     ) -> mongodb::error::Result<Vec<UploadRecord>> {
-        let mut cursor = self.uploads.find(filter).limit(limit).await?;
+        // A full batch of unsuccessful deletes must not starve other candidates.
+        // Legacy rows without an attempt timestamp sort before previously tried rows.
+        let mut cursor = self
+            .uploads
+            .find(filter)
+            .sort(doc! { "cleanup_attempted_at": 1, "_id": 1 })
+            .limit(limit)
+            .await?;
         let mut items = Vec::new();
         while cursor.advance().await? {
             items.push(cursor.deserialize_current()?);
         }
         Ok(items)
+    }
+
+    pub(crate) async fn record_cleanup_attempt(
+        &self,
+        upload: &UploadRecord,
+    ) -> mongodb::error::Result<()> {
+        self.uploads
+            .update_one(
+                doc! {
+                    "_id": &upload.id,
+                    "tenant_id": &upload.tenant_id,
+                    "organization_id": &upload.organization_id,
+                    "state": &upload.state,
+                },
+                doc! { "$max": { "cleanup_attempted_at": DateTime::now() } },
+            )
+            .await
+            .map(drop)
     }
 
     pub(crate) async fn mark_first_delete(&self, id: &str) -> mongodb::error::Result<()> {

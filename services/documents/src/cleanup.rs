@@ -5,7 +5,10 @@
 //! exact key is deleted. A second deletion after a delay removes a late write
 //! that was already in flight. Terminal keys remain eligible for periodic
 //! rechecks because a server can finish a PUT after the client timed out.
-use crate::{http::App, model::UploadRecord};
+use crate::{
+    http::App,
+    model::{ABANDONED, CLEANED, UploadRecord},
+};
 use mongodb::bson::DateTime;
 use std::time::Duration;
 
@@ -18,7 +21,7 @@ pub(crate) async fn sweep_once(app: &App) -> mongodb::error::Result<usize> {
     let mut handled = 0;
     handled += app.store.abandon_expired(BATCH).await?.len();
     for upload in app.store.abandoned_pending_first(BATCH).await? {
-        if delete_abandoned(app, &upload).await {
+        if delete_unpublished(app, &upload).await? {
             app.store.mark_first_delete(&upload.id).await?;
             handled += 1;
         }
@@ -35,7 +38,7 @@ pub(crate) async fn sweep_once(app: &App) -> mongodb::error::Result<usize> {
         .cleaned_pending_recheck(recheck_before, BATCH)
         .await?;
     for upload in second.into_iter().chain(rechecks) {
-        if delete_abandoned(app, &upload).await {
+        if delete_unpublished(app, &upload).await? {
             app.store.mark_cleaned(&upload.id).await?;
             handled += 1;
         }
@@ -45,7 +48,7 @@ pub(crate) async fn sweep_once(app: &App) -> mongodb::error::Result<usize> {
         .released_with_discarded_keys(recheck_before, BATCH)
         .await?
     {
-        if delete_discarded(app, &upload).await {
+        if delete_unpublished(app, &upload).await? {
             app.store.mark_discarded_checked(&upload.id).await?;
             handled += 1;
         }
@@ -53,18 +56,20 @@ pub(crate) async fn sweep_once(app: &App) -> mongodb::error::Result<usize> {
     Ok(handled)
 }
 
-async fn delete_abandoned(app: &App, upload: &UploadRecord) -> bool {
-    app.storage.delete(&upload.storage_key).await.is_ok() && delete_discarded(app, upload).await
-}
-
-async fn delete_discarded(app: &App, upload: &UploadRecord) -> bool {
-    for key in &upload.discarded_keys {
-        // The current key on a released upload belongs to its immutable version.
-        if key != &upload.storage_key && app.storage.delete(key).await.is_err() {
-            return false;
-        }
+async fn delete_unpublished(app: &App, upload: &UploadRecord) -> mongodb::error::Result<bool> {
+    app.store.record_cleanup_attempt(upload).await?;
+    // The current key on a released upload belongs to its immutable version.
+    let current =
+        matches!(upload.state.as_str(), ABANDONED | CLEANED).then_some(&upload.storage_key);
+    let discarded = upload
+        .discarded_keys
+        .iter()
+        .filter(|key| *key != &upload.storage_key);
+    let mut deleted = true;
+    for key in current.into_iter().chain(discarded) {
+        deleted &= app.storage.delete(key).await.is_ok();
     }
-    true
+    Ok(deleted)
 }
 
 pub(crate) async fn sweep_forever(app: App, interval: Duration) {
