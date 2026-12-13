@@ -10,6 +10,7 @@ publish = false
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
+erp4us-service-runtime.workspace = true
 futures-util = "=0.3.32"
 hex = "=0.4.3"
 http-body-util = "=0.1.5"
@@ -24,7 +25,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "time"] }
 tracing = "=0.1.44"
-tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 url = "=2.5.9"
 uuid = { workspace = true, features = ["v4"] }
 
