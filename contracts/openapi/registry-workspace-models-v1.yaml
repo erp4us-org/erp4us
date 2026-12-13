@@ -137,6 +137,8 @@ paths:
           description: The role has no usable, eligible loopback mock.
         '429':
           description: A test is in progress or the process-wide cooldown has not elapsed.
+        '503':
+          description: The effective editable policy could not be read.
 components:
   securitySchemes:
     bearer:
@@ -280,6 +282,13 @@ components:
           type: boolean
         routes:
           $ref: '#/components/schemas/PolicyRoutes'
+      if:
+        properties:
+          enabled: { const: true }
+      then:
+        properties:
+          routes:
+            required: [assistant]
     ReplacePolicy:
       type: object
       additionalProperties: false
@@ -292,6 +301,13 @@ components:
           description: Explicit activation or deactivation. Activation requires an assistant route.
         routes:
           $ref: '#/components/schemas/PolicyRoutes'
+      if:
+        properties:
+          enabled: { const: true }
+      then:
+        properties:
+          routes:
+            required: [assistant]
     Policy:
       type: object
       required: [revision, saved, active, state, available_profiles]

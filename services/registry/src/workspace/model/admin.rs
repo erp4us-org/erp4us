@@ -2,7 +2,7 @@
 use super::{
     ASSISTANT_INPUT_TOKEN_CEILING, AllowedScope, BUDGET, BudgetConfig, Capability,
     CapabilityStatus, Config, ConfigError, Configuration, Cost, DEADLINE, Egress, Ledger,
-    Observation, PUBLIC_DEMO_CEILING_MICRO_EUR, Role,
+    Observation, PUBLIC_DEMO_CEILING_MICRO_EUR, Profile, Role, policy::Snapshot,
 };
 use crate::workspace::usage::{BalanceUnknown, MonthlyBalance};
 use erp4us_model_adapter::v1::{
@@ -31,7 +31,9 @@ impl OperatorModel {
         Self {
             scope: config.scope,
             endpoint_policy: config.egress,
-            profiles: ROLES.map(|role| ProfileSelection::new(config, role)),
+            profiles: ROLES.map(|role| {
+                ProfileSelection::for_id(config, role, config.routes.get(&role).map(String::as_str))
+            }),
             budget: config
                 .budget
                 .as_ref()
@@ -41,8 +43,12 @@ impl OperatorModel {
 }
 
 impl Configuration {
-    pub(in crate::workspace) fn operator_status(&self) -> impl Serialize + '_ {
-        let profiles = self.operator.profiles.each_ref().map(|selection| {
+    pub(in crate::workspace) fn operator_status(
+        &self,
+        snapshot: Option<&Snapshot>,
+    ) -> impl Serialize + '_ {
+        let profiles = self.operator.profiles.each_ref().map(|startup| {
+            let selection = self.effective_selection(startup, snapshot);
             let status = self.selected_status(selection);
             SelectedProfile {
                 selection,
@@ -57,23 +63,39 @@ impl Configuration {
         }
     }
 
+    fn effective_selection<'a>(
+        &'a self,
+        startup: &'a ProfileSelection,
+        snapshot: Option<&Snapshot>,
+    ) -> &'a ProfileSelection {
+        snapshot
+            .and_then(|snapshot| self.policy.as_ref()?.selection(snapshot, startup.role))
+            .unwrap_or(startup)
+    }
+
     fn selected_status(&self, selection: &ProfileSelection) -> CapabilityStatus {
         let reason = match selection.role {
             Role::Fast => self.chat_status().reason,
+            Role::Assistant | Role::Reasoning if self.policy.is_some() => None,
             Role::Assistant | Role::Reasoning => self.assistant_status().reason,
             Role::Embedding => self.embedding.reason,
         };
         CapabilityStatus::new(selection.profile_id.is_some(), reason)
     }
 
-    pub(in crate::workspace) fn connection_test(&self, role: Role) -> Option<&Probe> {
-        self.operator
+    pub(in crate::workspace) fn connection_test(
+        &self,
+        role: Role,
+        snapshot: Option<&Snapshot>,
+    ) -> Option<&Probe> {
+        let startup = self
+            .operator
             .profiles
             .iter()
-            .find(|item| item.role == role)
-            .filter(|item| self.selected_status(item).usable)?
-            .probe
-            .as_ref()
+            .find(|item| item.role == role)?;
+        let selection = self.effective_selection(startup, snapshot);
+        self.selected_status(selection).usable.then_some(())?;
+        selection.probe.as_ref()
     }
 }
 
@@ -94,7 +116,7 @@ struct SelectedProfile<'a> {
 }
 
 #[derive(Serialize)]
-struct ProfileSelection {
+pub(super) struct ProfileSelection {
     role: Role,
     profile_id: Option<String>,
     capability: Option<Capability>,
@@ -105,14 +127,13 @@ struct ProfileSelection {
 }
 
 impl ProfileSelection {
-    fn new(config: &Config, role: Role) -> Self {
-        let profile_id = config.routes.get(&role);
+    pub(super) fn for_id(config: &Config, role: Role, profile_id: Option<&str>) -> Self {
         let profile = profile_id.and_then(|id| config.profiles.get(id));
         let json_mode = matches!(role, Role::Assistant | Role::Reasoning)
             && profile.is_some_and(|profile| profile.json_mode);
         Self {
             role,
-            profile_id: profile_id.cloned(),
+            profile_id: profile_id.map(str::to_owned),
             capability: profile.map(|profile| profile.capability),
             provider: profile.and_then(|profile| {
                 let openai = profile.openai.as_ref()?;
@@ -127,7 +148,9 @@ impl ProfileSelection {
             embedding_dimensions: profile
                 .and_then(|profile| profile.embedding.as_ref())
                 .map(|settings| settings.dimensions),
-            probe: Probe::for_selection(config, role, json_mode),
+            probe: profile_id.zip(profile).and_then(|(id, profile)| {
+                Probe::for_selection(config, role, id, profile, json_mode)
+            }),
         }
     }
 }
@@ -138,8 +161,13 @@ pub(in crate::workspace) struct Probe {
 }
 
 impl Probe {
-    fn for_selection(config: &Config, role: Role, json_mode: bool) -> Option<Self> {
-        let (id, profile) = config.profile(role)?;
+    fn for_selection(
+        config: &Config,
+        role: Role,
+        id: &str,
+        profile: &Profile,
+        json_mode: bool,
+    ) -> Option<Self> {
         let openai = profile.openai.as_ref()?;
         if !profile.loopback_mock
             || profile.cost != Some(Cost::Free)

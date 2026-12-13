@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
 
-const DB_LIMIT: Duration = Duration::from_secs(5);
+pub(crate) const DB_LIMIT: Duration = Duration::from_secs(5);
 
 pub enum Failure {
     Missing,
@@ -50,7 +50,7 @@ fn approved_record(scope: Scope, approval: &Approval) -> Document {
     }
 }
 
-async fn bounded<T>(
+pub(crate) async fn bounded<T>(
     operation: impl IntoFuture<Output = mongodb::error::Result<T>>,
 ) -> Result<T, Error> {
     match tokio::time::timeout(DB_LIMIT, operation.into_future()).await {

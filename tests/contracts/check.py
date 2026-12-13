@@ -1103,7 +1103,8 @@ validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())
 model_admin_path = ROOT / "openapi/registry-workspace-models-v1.yaml"
 validate_url(model_admin_path.as_uri())
-model_budget = api_validator(yaml.safe_load(model_admin_path.read_text()), "Budget")
+model_admin = yaml.safe_load(model_admin_path.read_text())
+model_budget = api_validator(model_admin, "Budget")
 known_budget = {"currency": "EUR", "limit": "20.000000", "demo_ceiling": "20.000000",
                 "state": "known", "month": "2026-12", "spent": "12.000000",
                 "reserved": "4.000000", "available": "4.000000", "warning": True}
@@ -1113,6 +1114,16 @@ model_budget.validate(known_budget)
 model_budget.validate(unknown_budget)
 assert not model_budget.is_valid(known_budget | {"spent": 12})
 assert not model_budget.is_valid(unknown_budget | {"available": "0.000000"})
+policy_example = load(ROOT / "examples/registry/workspace-model-policy-v1.json")
+policy_view = api_validator(model_admin, "Policy")
+policy_view.validate(policy_example["read_before_edit"])
+policy_view.validate(policy_example["read_after_edit"])
+replace_policy = api_validator(model_admin, "ReplacePolicy")
+command = policy_example["replace"]
+replace_policy.validate(command)
+for invalid in ({"endpoint": "http://example.invalid"}, {"routes": {"fast": "local-assistant"}},
+                {"routes": {}}, {"expected_revision": "not-a-revision"}, {"monthly_limit_micro_eur": 0}):
+    assert not replace_policy.is_valid(command | invalid)
 validate_url((ROOT / "openapi/diagnostics-restart-preview-v1.yaml").as_uri())
 # Syntax validation of the proposed artifact views is not implementation evidence.
 validate_url((ROOT / "openapi/diagnostics-runtime-preview-v1.yaml").as_uri())

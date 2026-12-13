@@ -1,15 +1,15 @@
-//! Scoped administration of Registry's startup-managed model configuration.
-use super::{Config, model};
+//! Scoped administration of Registry model configuration.
+use super::{Config, model, model::policy};
 use axum::{
     Json, Router,
     body::to_bytes,
-    extract::{Path as RoutePath, Request, State, rejection::PathRejection},
+    extract::{DefaultBodyLimit, Path as RoutePath, Request, State, rejection::PathRejection},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use erp4us_identity::Auth;
+use erp4us_identity::{Auth, Scope};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -24,6 +24,7 @@ use tokio::{
 };
 
 const PERMISSION: &str = "registry.workspace-model.admin";
+const WRITE_POLICY: &str = "registry.workspace-model.policy.write";
 const CONFIG_LIMIT: u64 = 16 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -43,6 +44,10 @@ impl ConfigFile {
                 effective_digest: Sha256::digest(&bytes).into(),
             },
         ))
+    }
+
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.effective_digest
     }
 
     fn status(&self) -> FileStatus {
@@ -80,12 +85,12 @@ struct Admin {
     auth: Auth,
     model: Option<Arc<model::Configuration>>,
     file: Option<ConfigFile>,
-    reads: Arc<Semaphore>,
+    operations: Arc<Semaphore>,
     next_probe: Mutex<Option<Instant>>,
 }
 
 impl Admin {
-    fn authorize(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+    fn authorize(&self, headers: &HeaderMap) -> Result<Scope, StatusCode> {
         let scope = self
             .auth
             .authorize(headers, PERMISSION)
@@ -97,7 +102,28 @@ impl Admin {
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        Ok(())
+        Ok(scope)
+    }
+
+    fn policy(&self) -> Option<&policy::Policy> {
+        self.model.as_ref()?.policy.as_ref()
+    }
+
+    async fn policy_snapshot(&self, scope: Scope) -> Result<Option<policy::Snapshot>, StatusCode> {
+        match self.policy() {
+            Some(policy) => policy.read(scope).await.map(Some).map_err(policy_status),
+            None => Ok(None),
+        }
+    }
+}
+
+fn policy_status(error: policy::Failure) -> StatusCode {
+    match error {
+        policy::Failure::Malformed => StatusCode::BAD_REQUEST,
+        policy::Failure::Forbidden => StatusCode::FORBIDDEN,
+        policy::Failure::Conflict => StatusCode::CONFLICT,
+        policy::Failure::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
+        policy::Failure::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -121,11 +147,12 @@ async fn status(
     State(admin): State<Arc<Admin>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
-    admin.authorize(&headers)?;
+    let scope = admin.authorize(&headers)?;
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-    let permit = Arc::clone(&admin.reads)
+    let permit = Arc::clone(&admin.operations)
         .try_acquire_owned()
         .map_err(|_| unavailable)?;
+    let snapshot = admin.policy_snapshot(scope).await?;
     // Keep file I/O and the ledger mutex (also held during writes) off the executor.
     let read = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -138,7 +165,7 @@ async fn status(
             effective: admin
                 .model
                 .as_deref()
-                .map(model::Configuration::operator_status),
+                .map(|model| model.operator_status(snapshot.as_ref())),
         })
     });
     let body = timeout(REQUEST_DEADLINE, read)
@@ -147,6 +174,46 @@ async fn status(
         .map_err(|_| unavailable)?
         .map_err(|_| unavailable)?;
     Ok(Json(body))
+}
+
+async fn get_policy(
+    State(admin): State<Arc<Admin>>,
+    headers: HeaderMap,
+) -> Result<Json<policy::View>, StatusCode> {
+    let scope = admin.authorize(&headers)?;
+    let policy = admin.policy().ok_or(StatusCode::CONFLICT)?;
+    let _permit = admin
+        .operations
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let snapshot = policy.read(scope).await.map_err(policy_status)?;
+    Ok(Json(policy.view(snapshot)))
+}
+
+async fn replace_policy(
+    State(admin): State<Arc<Admin>>,
+    request: Request,
+) -> Result<Json<policy::View>, StatusCode> {
+    let scope = admin.authorize(request.headers())?;
+    admin
+        .auth
+        .authorize(request.headers(), WRITE_POLICY)
+        .map_err(crate::denial_status)?;
+    let policy = admin.policy().ok_or(StatusCode::CONFLICT)?;
+    let body: Box<RawValue> = crate::request_json(request).await?;
+    if !body.get().starts_with('{') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let command = serde_json::from_str(body.get()).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let _permit = admin
+        .operations
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let snapshot = policy
+        .replace(scope, command)
+        .await
+        .map_err(policy_status)?;
+    Ok(Json(policy.view(snapshot)))
 }
 
 #[derive(Serialize)]
@@ -159,12 +226,24 @@ async fn connection_test(
     role: Result<RoutePath<model::Role>, PathRejection>,
     request: Request,
 ) -> Result<Json<TestResult>, StatusCode> {
-    admin.authorize(request.headers())?;
+    let scope = admin.authorize(request.headers())?;
     let RoutePath(role) = role.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let snapshot = {
+        let _permit = admin
+            .policy()
+            .map(|_| {
+                admin
+                    .operations
+                    .try_acquire()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+            })
+            .transpose()?;
+        admin.policy_snapshot(scope).await?
+    };
     let probe = admin
         .model
         .as_ref()
-        .and_then(|model| model.connection_test(role))
+        .and_then(|model| model.connection_test(role, snapshot.as_ref()))
         .ok_or(StatusCode::CONFLICT)?;
     timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 0))
         .await
@@ -191,6 +270,12 @@ pub(super) fn router(
     Router::new()
         .route("/v1/admin/workspace-models", get(status))
         .route(
+            "/v1/admin/workspace-models/policy",
+            get(get_policy)
+                .put(replace_policy)
+                .layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/v1/admin/workspace-models/{role}/connection-test",
             post(connection_test),
         )
@@ -198,7 +283,7 @@ pub(super) fn router(
             auth,
             model,
             file,
-            reads: Arc::new(Semaphore::new(4)),
+            operations: Arc::new(Semaphore::new(4)),
             next_probe: Mutex::new(None),
         }))
 }

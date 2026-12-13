@@ -171,10 +171,15 @@ pub(super) enum Effort {
 }
 
 pub(super) struct Assistant<P> {
+    standard: Arc<Lane<P>>,
+    deep: Option<Arc<Lane<P>>>,
+    admission: Arc<Admission>,
+}
+
+/// Shared by every route selected from the same startup configuration.
+pub(super) struct Admission {
     allowed: AllowedScope,
     limits: Limits,
-    standard: Lane<P>,
-    deep: Option<Lane<P>>,
     ledger: Arc<Ledger>,
     sessions: Sessions,
     slots: Semaphore,
@@ -343,6 +348,20 @@ fn grounded(answer: &str, evidence: &[u8], steps: &[Step]) -> bool {
         .all(|token| known.contains(&token))
 }
 
+impl Admission {
+    pub(super) fn new(allowed: AllowedScope, limits: Limits, ledger: Arc<Ledger>) -> Self {
+        Self {
+            allowed,
+            slots: Semaphore::new(limits.max_concurrent as usize),
+            sessions: Sessions::new(limits.session_token_limit),
+            limits,
+            ledger,
+            window: Mutex::new(None),
+            last_observation: Mutex::new(None),
+        }
+    }
+}
+
 impl<P: ModelProvider> Assistant<P> {
     pub(super) fn new(
         allowed: AllowedScope,
@@ -351,33 +370,45 @@ impl<P: ModelProvider> Assistant<P> {
         deep: Option<Lane<P>>,
         ledger: Arc<Ledger>,
     ) -> Self {
+        Self::with_routes(
+            Arc::new(Admission::new(allowed, limits, ledger)),
+            Arc::new(standard),
+            deep.map(Arc::new),
+        )
+    }
+
+    pub(super) fn with_routes(
+        admission: Arc<Admission>,
+        standard: Arc<Lane<P>>,
+        deep: Option<Arc<Lane<P>>>,
+    ) -> Self {
         Self {
-            allowed,
-            slots: Semaphore::new(limits.max_concurrent as usize),
-            sessions: Sessions::new(limits.session_token_limit),
-            limits,
             standard,
             deep,
-            ledger,
-            window: Mutex::new(None),
-            last_observation: Mutex::new(None),
+            admission,
         }
     }
 
     pub(super) fn health(&self) -> Health {
+        let admission = &self.admission;
         Health {
             standard: true,
             deep: self.deep.is_some(),
-            monthly_limit_micro_eur: self.ledger.limit(),
-            reserved_micro_eur: self.ledger.reserved(),
-            persistent_ledger: self.ledger.is_persistent(),
-            last_observation: self.last_observation.lock().ok().and_then(|last| *last),
+            monthly_limit_micro_eur: admission.ledger.limit(),
+            reserved_micro_eur: admission.ledger.reserved(),
+            persistent_ledger: admission.ledger.is_persistent(),
+            last_observation: admission
+                .last_observation
+                .lock()
+                .ok()
+                .and_then(|last| *last),
         }
     }
 
     pub(super) async fn run(&self, owners: &Owners, request: Request<'_>) -> Result<Answer, Stop> {
         use Clarification::{AssistantLimit, ModelDisabled, ModelInvalid, ModelTimedOut};
-        if !self.allowed.includes(request.scope) {
+        let admission = &self.admission;
+        if !admission.allowed.includes(request.scope) {
             return Err(Stop::Clarify(ModelDisabled));
         }
         let lane = match request.effort {
@@ -396,16 +427,16 @@ impl<P: ModelProvider> Assistant<P> {
         if offered.is_empty() {
             return Err(Stop::Status(StatusCode::FORBIDDEN));
         }
-        let _slot = self
+        let _slot = admission
             .slots
             .try_acquire()
             .map_err(|_| Stop::Clarify(Clarification::ModelBudget))?;
-        let deadline = Instant::now() + Duration::from_millis(self.limits.deadline_ms);
+        let deadline = Instant::now() + Duration::from_millis(admission.limits.deadline_ms);
         let system = system_prompt(&offered);
         let mut steps: Vec<Step> = Vec::new();
         let mut seen = SeenIds::default();
         let mut usage = Usage::default();
-        for _ in 0..self.limits.max_model_calls {
+        for _ in 0..admission.limits.max_model_calls {
             let user = user_message(request.question, &steps).ok_or(Stop::Clarify(ModelInvalid))?;
             let text = self
                 .call(lane, &system, &user, &request, deadline, &mut usage)
@@ -415,7 +446,7 @@ impl<P: ModelProvider> Assistant<P> {
             match reply {
                 Reply::Unsupported {} => return Err(Stop::Clarify(Clarification::Unsupported)),
                 Reply::CallTool { tool, arguments } => {
-                    if steps.len() >= usize::from(self.limits.max_tool_calls) {
+                    if steps.len() >= usize::from(admission.limits.max_tool_calls) {
                         return Err(Stop::Clarify(AssistantLimit));
                     }
                     let invocation = tools::validate(&tool, &arguments, &offered, &seen)
@@ -490,7 +521,7 @@ impl<P: ModelProvider> Assistant<P> {
     ) -> Result<String, Clarification> {
         use Clarification::{ModelBudget, ModelDisabled, ModelInvalid, ModelTimedOut};
         let tokens = lane.tokens();
-        if usage.request_tokens + tokens > u64::from(self.limits.max_request_tokens) {
+        if usage.request_tokens + tokens > u64::from(self.admission.limits.max_request_tokens) {
             return Err(ModelBudget);
         }
         // A prompt the adapter would reject locally must not consume any budget.
@@ -499,7 +530,8 @@ impl<P: ModelProvider> Assistant<P> {
         }
         self.admit_rate()?;
         let actor = request.scope.actor;
-        self.sessions
+        self.admission
+            .sessions
             .reserve(actor, request.session, tokens)
             .map_err(|_| ModelBudget)?;
         // The ledger reservation happens inside the metered provider, for this and every
@@ -521,7 +553,7 @@ impl<P: ModelProvider> Assistant<P> {
                 pending(),
             )
             .await;
-        if let Ok(mut last) = self.last_observation.lock() {
+        if let Ok(mut last) = self.admission.last_observation.lock() {
             *last = Some(match &outcome {
                 Ok(ModelOutcome::Model(_)) => super::model::Observation::Responded,
                 Ok(ModelOutcome::DeterministicFallback(FallbackReason::TimedOut)) => {
@@ -546,8 +578,11 @@ impl<P: ModelProvider> Assistant<P> {
                         usage.output_tokens += u64::from(used.output_tokens);
                         billed = cost.min(billed);
                         let spent = u64::from(used.input_tokens) + u64::from(used.output_tokens);
-                        self.sessions
-                            .refund(actor, request.session, tokens.saturating_sub(spent));
+                        self.admission.sessions.refund(
+                            actor,
+                            request.session,
+                            tokens.saturating_sub(spent),
+                        );
                     }
                     _ => usage.unreported_calls += 1,
                 }
@@ -569,13 +604,17 @@ impl<P: ModelProvider> Assistant<P> {
     }
 
     fn admit_rate(&self) -> Result<(), Clarification> {
-        let mut window = self.window.lock().map_err(|_| Clarification::ModelBudget)?;
+        let mut window = self
+            .admission
+            .window
+            .lock()
+            .map_err(|_| Clarification::ModelBudget)?;
         let now = Instant::now();
         let (start, calls) = window.get_or_insert((now, 0));
         if now.duration_since(*start) >= WINDOW {
             (*start, *calls) = (now, 0);
         }
-        if *calls >= self.limits.model_calls_per_minute {
+        if *calls >= self.admission.limits.model_calls_per_minute {
             return Err(Clarification::ModelBudget);
         }
         *calls += 1;

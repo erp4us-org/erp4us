@@ -1,0 +1,46 @@
+{
+  "read_before_edit": {
+    "revision": "64ed6e5bb8424850b6d160a3d8b6760db9e2f798e7c543adbc6ea60c3c0be162",
+    "saved": null,
+    "active": {},
+    "state": "disabled",
+    "available_profiles": [
+      {
+        "profile_id": "local-assistant",
+        "capability": "text",
+        "eligible_roles": ["assistant", "reasoning"]
+      },
+      {
+        "profile_id": "local-reasoning",
+        "capability": "text",
+        "eligible_roles": ["assistant", "reasoning"]
+      }
+    ]
+  },
+  "replace": {
+    "expected_revision": "64ed6e5bb8424850b6d160a3d8b6760db9e2f798e7c543adbc6ea60c3c0be162",
+    "enabled": true,
+    "routes": {"assistant": "local-assistant", "reasoning": "local-reasoning"}
+  },
+  "read_after_edit": {
+    "revision": "c2d31b29079a47679dc216d540a3fed19b97b7f566d947718684257295091cd0",
+    "saved": {
+      "enabled": true,
+      "routes": {"assistant": "local-assistant", "reasoning": "local-reasoning"}
+    },
+    "active": {"assistant": "local-assistant", "reasoning": "local-reasoning"},
+    "state": "active",
+    "available_profiles": [
+      {
+        "profile_id": "local-assistant",
+        "capability": "text",
+        "eligible_roles": ["assistant", "reasoning"]
+      },
+      {
+        "profile_id": "local-reasoning",
+        "capability": "text",
+        "eligible_roles": ["assistant", "reasoning"]
+      }
+    ]
+  }
+}
