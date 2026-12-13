@@ -8,7 +8,7 @@ use super::{
 use crate::{
     App,
     bom::{
-        article::{self, Facts, Lifecycle, NewDocumentUse},
+        article::{self, Facts},
         valid_revision, valid_sku,
     },
     load_catalog, load_record,
@@ -18,6 +18,7 @@ use axum::{
     extract::{Path, Request, State},
     http::{StatusCode, Uri},
 };
+use erp4us_article_catalog::{Lifecycle, NewDocumentUse};
 use mongodb::bson::{Bson, DateTime, Document, Uuid as BsonUuid, doc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
@@ -176,7 +177,10 @@ fn usable(facts: Option<&Facts>, sku: &str) -> Reply<Facts> {
             format!("Article {sku} does not exist in this scope"),
         )
     })?;
-    if facts.new_document_use == NewDocumentUse::Denied {
+    if !matches!(
+        facts.new_document_use,
+        NewDocumentUse::Allowed | NewDocumentUse::Discouraged
+    ) {
         return Err(Api::invalid(
             "article_not_usable",
             format!(
@@ -739,7 +743,13 @@ async fn assess(
 
 fn article_issues(issues: &mut Vec<Issue>, sku: &str, facts: &Facts) {
     match facts.new_document_use {
-        NewDocumentUse::Denied => issues.push(Issue::error(
+        NewDocumentUse::Allowed => {}
+        NewDocumentUse::Discouraged => issues.push(Issue::warning(
+            "article_discouraged",
+            Some(sku),
+            format!("Article {sku} is being phased out; avoid new use"),
+        )),
+        _ => issues.push(Issue::error(
             "article_not_usable",
             Some(sku),
             format!(
@@ -747,12 +757,6 @@ fn article_issues(issues: &mut Vec<Issue>, sku: &str, facts: &Facts) {
                 ArticleLifecycle(facts.lifecycle)
             ),
         )),
-        NewDocumentUse::Discouraged => issues.push(Issue::warning(
-            "article_discouraged",
-            Some(sku),
-            format!("Article {sku} is being phased out; avoid new use"),
-        )),
-        NewDocumentUse::Allowed => {}
     }
     if facts.new_document_use != NewDocumentUse::Allowed && facts.replacement_count > 0 {
         issues.push(Issue::warning(
@@ -776,6 +780,7 @@ impl std::fmt::Display for ArticleLifecycle {
             Lifecycle::PhaseOut => "phasing out",
             Lifecycle::Obsolete => "obsolete",
             Lifecycle::Blocked => "blocked",
+            _ => "in an unsupported lifecycle",
         })
     }
 }
