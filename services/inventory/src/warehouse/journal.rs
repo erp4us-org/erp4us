@@ -506,3 +506,29 @@ fn uuid(row: &Document, field: &str) -> Result<Option<Uuid>> {
         .then(|| Uuid::parse_str(row.get_str(field).map_err(Error::custom)?).map_err(Error::custom))
         .transpose()
 }
+
+#[test]
+fn located_production_reports_the_receipt_and_source_bin_in_the_existing_journal_shape() {
+    let receipt = Uuid::new_v4();
+    let posting = Uuid::new_v4();
+    let location = Uuid::new_v4();
+    let plan = Uuid::new_v4();
+    let key = doc! {
+        "kind": "production-posting", "receiptId": receipt.to_string(),
+        "stock": {"unit": "EA", "catalogSku": "NM-SENSOR", "productRevision": Bson::Null},
+    };
+    let debit = doc! {
+        "sourceLocationId": location.to_string(), "postingId": posting.to_string(),
+        "planId": plan.to_string(), "quantity": -6, "actor": Uuid::new_v4().to_string(),
+    };
+    let movement =
+        Movement::physical(&debit, &key, "production-posting".into(), DateTime::now()).unwrap();
+    let row = serde_json::to_value(movement).unwrap();
+    assert_eq!(row["source"], serde_json::json!({"location_id": location}));
+    assert!(row["destination"].is_null());
+    assert_eq!(row["warehouse_delta"], "-6");
+    assert_eq!(
+        row["references"],
+        serde_json::json!({"receipt_id": receipt, "posting_id": posting, "plan_id": plan})
+    );
+}
