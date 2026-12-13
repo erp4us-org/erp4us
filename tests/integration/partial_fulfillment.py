@@ -3,7 +3,8 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from uuid import uuid4
+from urllib.parse import urlencode
+from uuid import UUID, uuid4
 
 from delivery import broker_probe, eventually
 from identity_fixture import ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
@@ -14,7 +15,9 @@ from sales_inventory import COMPOSE, INVENTORY, broker_request, by_event, manage
 from smoke import env, mongo_eval, request, wait_until_ready
 
 PARTIAL = "/v1/sales/partial-orders"
+DIRECTORY = "/v1/sales/order-directory"
 FOREIGN_SCOPES = ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION))
+EMPTY_PAGE = {"items": [], "next_after": None}
 
 
 def sales(path, expected, body=None, **options):
@@ -22,6 +25,95 @@ def sales(path, expected, body=None, **options):
                                origin=SALES, **options)
     assert status == expected, (path, status, expected)
     return value
+
+
+def combined(expected=200, *, options=None, **query):
+    return sales(f"{DIRECTORY}/combined?{urlencode(query)}", expected, **(options or {}))
+
+
+def verify_read_only(partial_input, confirm):
+    observer = token(subject="synthetic-sales-observer")
+    draft_path = f"{PARTIAL}/{partial_input['id']}"
+    draft = sales(draft_path, 200, bearer=observer)
+    entry = {"kind": "partial-delivery", "order_number": None, "order": draft}
+    assert combined(order_id=draft["id"], options={"bearer": observer}) == {
+        "items": [entry], "next_after": None,
+    }
+    new_input = partial_input | {"id": str(uuid4())}
+    sales(PARTIAL, 403, new_input, bearer=observer)
+    sales(f"{PARTIAL}/{new_input['id']}", 404, bearer=observer)
+    sales(draft_path + "/confirmation", 403, confirm, bearer=observer)
+    assert sales(draft_path, 200, bearer=observer) == draft
+
+
+def set_fixture_number(order, old, new):
+    # Fault injection in the disposable DB: normal confirmation shares one
+    # counter and cannot create this overlap. Modify only the selected record.
+    selector = {"_id.tenant_id": TENANT, "_id.organization_id": ORGANIZATION,
+                "_id.id": order["id"], "confirmation.number": old}
+    assert mongo_eval(COMPOSE, (
+        "print(db.getSiblingDB('sales').partial_orders.updateOne("
+        f"{json.dumps(selector)}, {{$set: {{'confirmation.number': {json.dumps(new)}}}}}).modifiedCount)"
+    )) == 1
+
+
+def verify_combined_directory(order):
+    order_id, number = order["id"], order["order_number"]
+    observer = {"bearer": token(subject="synthetic-sales-observer")}
+    partial = {"kind": "partial-delivery", "order_number": number, "order": order}
+    expected_partial = {"items": [partial], "next_after": None}
+    assert combined(order_number=number, options=observer) == expected_partial
+    assert sales(f"{DIRECTORY}?order_number={number}", 200) == EMPTY_PAGE
+    combined(401, order_number=number, options={"bearer": None})
+    combined(403, order_number=number, options={"bearer": token(subject="synthetic-reader")})
+    for foreign in FOREIGN_SCOPES:
+        options = {"bearer": token(subject=WRITER), "scope": foreign}
+        assert combined(order_number=number, options=options) == EMPTY_PAGE
+        assert combined(order_id=order_id, options=options) == EMPTY_PAGE
+        assert combined(limit=1, options=options) == EMPTY_PAGE
+
+    # The two kinds accept independent technical IDs. A colliding UUID must
+    # produce two rows, even with a page break between those rows.
+    legacy_input = {"id": order_id, "customer_id": order["customer"]["id"],
+                    "sku": SKU, "product_revision": "A", "pieces": "1"}
+    legacy_draft = sales(ORDERS, 201, legacy_input)
+    legacy = {"kind": "legacy", "order_number": None, "order": legacy_draft}
+    first = combined(order_id=order_id, limit=1)
+    assert first["items"] == [legacy] and first["next_after"] is not None
+    assert combined(order_id=order_id, limit=1, after=first["next_after"]) == expected_partial
+    before_id = UUID(int=UUID(order_id).int - 1)
+    first_in_list = combined(limit=1, after=f"{before_id}:partial-delivery")
+    assert first_in_list == first
+    assert combined(limit=1, after=first_in_list["next_after"])["items"] == [partial]
+    for query in ({"customer_id": order["customer"]["id"]}, {"customer_code": order["customer"]["code"]},
+                  {"sku": order["lines"][1]["sku"]}):
+        assert combined(limit=1, after=first["next_after"], **query)["items"] == [partial]
+    for query in ({"order_number": number, "after": first["next_after"]}, {"after": order_id},
+                  {"limit": 51}, {"order_number": number, "order_id": order_id}):
+        combined(400, **query)
+
+    confirm = {"command_id": str(uuid4()), "expected_revision": 1}
+    status, headers, legacy_order = request(f"{ORDERS}/{order_id}/confirmation", json.dumps(confirm).encode(),
+                                            origin=SALES)
+    assert status == 200 and legacy_order["status"] == "confirmed"
+    legacy_number = headers["Sales-Order-Number"]
+    assert legacy_number == f"SO-{int(number[3:]) + 1:08d}"
+    legacy_entry = {"order_number": legacy_number, "order": legacy_order}
+    legacy_lookup = f"{DIRECTORY}?order_number={legacy_number}"
+    assert sales(legacy_lookup, 200) == {"items": [legacy_entry], "next_after": None}
+    assert combined(order_number=legacy_number, options=observer) == {
+        "items": [{"kind": "legacy", **legacy_entry}], "next_after": None,
+    }
+    set_fixture_number(order, number, legacy_number)
+    try:
+        assert combined(409, order_number=legacy_number, limit=1, options=observer) == {
+            "code": "ambiguous_order_number",
+        }
+        assert sales(legacy_lookup, 200)["items"] == [legacy_entry]
+    finally:
+        set_fixture_number(order, legacy_number, number)
+    assert combined(order_number=number, options=observer) == expected_partial
+    print("Combined Sales directory: exact lookup, mixed pages, ambiguity and scoped reads")
 
 
 def warehouse(admission):
@@ -182,6 +274,7 @@ def main():
     order_path = PARTIAL + "/" + draft["id"]
     confirm_path = order_path + "/confirmation"
     confirm = {"command_id": str(uuid4()), "expected_revision": 1}
+    verify_read_only(draft_input, confirm)
     first, other = draft["lines"]
     assert first["id"] != other["id"]
     paths = [f"/order-admissions/{draft['id']}/{line['id']}/fulfillment" for line in (first, other)]
@@ -293,6 +386,7 @@ def main():
     assert sales(order_path, 200) == order
     assert order_sequence() == previous_sequence + 1
     print("Numbered two-line order: held, backordered, received and dispatched quantities reconcile after restart and replay")
+    verify_combined_directory(order)
 
 
 if __name__ == "__main__":

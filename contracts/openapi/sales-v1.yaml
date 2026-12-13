@@ -326,7 +326,7 @@ paths:
       operationId: searchSalesOrderDirectory
       description: >
         Requires sales.order.read in the verified tenant and organization. Use at most one exact,
-        case-sensitive filter. With no filter, lists all orders in the authorized scope. Customer
+        case-sensitive filter. With no filter, lists all single-line orders in the authorized scope. Customer
         code and SKU come from the captured snapshots. Use order_number for exact business-number
         lookup, or order_id to recover the projection by technical ID. A missing or foreign order
         returns an empty page. Results are ordered by technical order ID; continue with next_after
@@ -376,6 +376,77 @@ paths:
         '400': { description: 'Invalid scope, filter (including multiple filters), cursor or limit' }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing exact permission in this scope }
+        '503': { description: Storage unavailable }
+  /v1/sales/order-directory/combined:
+    get:
+      operationId: searchCombinedSalesOrderDirectory
+      description: >
+        Requires sales.order.read in the verified tenant and organization. Lists single-line
+        orders and, when ERP4US_PARTIAL_FULFILLMENT_REFERENCE is enabled on Sales, partial-delivery
+        orders. With no filter, lists all visible orders including drafts. Use at most one exact,
+        case-sensitive filter; sku matches any saved line. An exact order_number lookup needs no
+        technical ID and cannot be paginated. An unknown or out-of-scope value returns an empty page.
+        For other searches, sort by canonical order UUID ascending, then legacy before partial-delivery
+        for equal IDs. Continue with the exclusive next_after cursor, the same scope and the same filter.
+        Pages are not a frozen snapshot. Order status describes Sales confirmation only.
+      externalDocs:
+        url: ../sales-order-directory-v1.md
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - in: query
+          name: order_number
+          schema: { $ref: '#/components/schemas/OrderNumber' }
+        - in: query
+          name: order_id
+          schema: { $ref: '#/components/schemas/DirectoryUuid' }
+        - in: query
+          name: customer_id
+          schema: { $ref: '#/components/schemas/DirectoryUuid' }
+        - in: query
+          name: customer_code
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
+        - in: query
+          name: sku
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+        - in: query
+          name: after
+          description: The previous page's next_after. Omit for order_number lookups.
+          schema: { $ref: '#/components/schemas/CombinedDirectoryCursor' }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+      responses:
+        '200':
+          description: Scoped directory page
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, next_after]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 50
+                    items: { $ref: '#/components/schemas/CombinedDirectoryEntry' }
+                  next_after:
+                    oneOf:
+                      - $ref: '#/components/schemas/CombinedDirectoryCursor'
+                      - type: 'null'
+        '400': { description: 'Invalid scope, filter, cursor or limit' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing exact permission in this scope }
+        '409':
+          description: More than one visible order has the exact business number. No order is selected.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: { const: ambiguous_order_number }
         '503': { description: Storage unavailable }
   /v1/sales/orders/{order_id}/lines/{line_id}/dispatch:
     parameters:
@@ -667,6 +738,29 @@ components:
             - $ref: '#/components/schemas/OrderNumber'
             - type: 'null'
         order: { $ref: '#/components/schemas/Order' }
+    CombinedDirectoryCursor:
+      type: string
+      pattern: '^(?!00000000-0000-0000-0000-000000000000:)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:(legacy|partial-delivery)(?![\s\S])'
+    CombinedDirectoryEntry:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind, order_number, order]
+          properties:
+            kind: { const: legacy }
+            order_number: { $ref: '#/components/schemas/DirectoryEntry/properties/order_number' }
+            order: { $ref: '#/components/schemas/Order' }
+        - type: object
+          additionalProperties: false
+          required: [kind, order_number, order]
+          properties:
+            kind: { const: partial-delivery }
+            order_number:
+              description: The saved order number, or null for a draft.
+              oneOf:
+                - $ref: '#/components/schemas/OrderNumber'
+                - type: 'null'
+            order: { $ref: '#/components/schemas/PartialOrder' }
     CreateDraft:
       type: object
       additionalProperties: false

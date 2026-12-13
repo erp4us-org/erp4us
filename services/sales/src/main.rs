@@ -33,6 +33,7 @@ use uuid::Uuid;
 struct Sales {
     auth: Auth,
     orders: Store,
+    partial_orders_enabled: bool,
     #[cfg(feature = "preview-execution-proof")]
     execution: Option<preview::Execution>,
 }
@@ -287,9 +288,9 @@ async fn serve() -> io::Result<()> {
         .map_err(io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let signal = ShutdownSignal::install()?;
-    let partial = match env::var("ERP4US_PARTIAL_FULFILLMENT_REFERENCE").as_deref() {
-        Ok("1") => store::partial::router(),
-        Err(env::VarError::NotPresent) | Ok("0") => Router::new(),
+    let partial_orders_enabled = match env::var("ERP4US_PARTIAL_FULFILLMENT_REFERENCE").as_deref() {
+        Ok("1") => true,
+        Err(env::VarError::NotPresent) | Ok("0") => false,
         _ => {
             return Err(io::Error::other(
                 "Invalid partial fulfillment reference setting",
@@ -316,8 +317,16 @@ async fn serve() -> io::Result<()> {
         .route("/v1/sales/orders/{id}", get(detail))
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
         .route("/v1/sales/order-directory", get(directory::list))
+        .route(
+            "/v1/sales/order-directory/combined",
+            get(directory::combined),
+        )
         .merge(quotation::router())
-        .merge(partial)
+        .merge(if partial_orders_enabled {
+            store::partial::router()
+        } else {
+            Router::new()
+        })
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
@@ -336,6 +345,7 @@ async fn serve() -> io::Result<()> {
         .with_state(Sales {
             auth,
             orders,
+            partial_orders_enabled,
             #[cfg(feature = "preview-execution-proof")]
             execution,
         });

@@ -60,7 +60,7 @@ struct LineInput {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Order {
+pub(super) struct Order {
     #[serde(rename = "_id")]
     key: Document,
     tenant: String,
@@ -94,8 +94,8 @@ struct Fact {
 }
 
 #[derive(Serialize)]
-struct View {
-    id: Uuid,
+pub(crate) struct View {
+    pub(super) id: Uuid,
     status: &'static str,
     revision: u32,
     created_at: String,
@@ -105,15 +105,19 @@ struct View {
     currency: &'static str,
     total: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    order_number: Option<String>,
+    pub(super) order_number: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmed_at: Option<String>,
 }
 
 impl Order {
     fn response(self, status: StatusCode, saved_confirmation: bool) -> (StatusCode, Json<View>) {
+        (status, Json(self.into_view(saved_confirmation)))
+    }
+
+    pub(super) fn into_view(self, saved_confirmation: bool) -> View {
         let confirmation = self.confirmation.filter(|_| saved_confirmation);
-        let view = View {
+        View {
             id: self.input.id,
             status: if confirmation.is_some() {
                 "confirmed"
@@ -129,8 +133,7 @@ impl Order {
             total: self.total,
             order_number: confirmation.as_ref().map(|saved| saved.number.clone()),
             confirmed_at: confirmation.map(|saved| saved.confirmed_at),
-        };
-        (status, Json(view))
+        }
     }
 
     fn confirm_retry(&self, scope: Scope, input: &ConfirmOrder) -> bool {
@@ -143,7 +146,7 @@ impl Order {
     }
 }
 
-fn collection(db: &Database) -> Collection<Order> {
+pub(super) fn collection(db: &Database) -> Collection<Order> {
     db.collection_with_options(
         "partial_orders",
         CollectionOptions::builder()
@@ -154,7 +157,8 @@ fn collection(db: &Database) -> Collection<Order> {
 }
 
 pub(super) async fn index(db: &Database) -> MongoResult<()> {
-    collection(db)
+    let orders = collection(db);
+    orders
         .create_index(
             IndexModel::builder()
                 .keys(doc! {"tenant": 1, "confirmation.events.pending": 1})
@@ -165,6 +169,9 @@ pub(super) async fn index(db: &Database) -> MongoResult<()> {
                 )
                 .build(),
         )
+        .await?;
+    orders
+        .create_indexes(super::directory::partial_indexes())
         .await?;
     Ok(())
 }
