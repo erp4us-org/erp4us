@@ -801,30 +801,39 @@ async fn upload(
     let keys = [object_key.clone(), thumbnail_key.clone()];
     // The keys are recorded first so that a crash after the upload still
     // leads to deletion of the unreferenced objects.
-    if let Err(error) = cleanup::schedule(store.database(), &keys, cleanup::UPLOAD_GRACE).await {
-        return unavailable("schedule_article_image_cleanup", error);
+    match cleanup::reserve_upload(store.database(), &keys).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Image storage is temporarily unavailable",
+            );
+        }
+        Err(error) => return unavailable("schedule_article_image_cleanup", error),
     }
     let thumb = &image.thumbnail;
-    let stored = async {
-        storage
-            .put(&object_key, declared.media_type(), body.to_vec())
+    let written = async {
+        let original_digest = storage
+            .put_new(&object_key, declared.media_type(), body.to_vec())
             .await?;
-        storage
-            .put(
+        let thumbnail_digest = storage
+            .put_new(
                 &thumbnail_key,
                 thumb.format.media_type(),
                 thumb.bytes.clone(),
             )
-            .await
+            .await?;
+        Ok::<_, StorageError>((original_digest, thumbnail_digest))
     }
     .await;
-    if stored.is_err() {
-        discard(storage, store.database(), &keys).await;
+    let Ok((original_digest, thumbnail_digest)) = written else {
+        // A PUT may finish after the client gives up. Leave both keys for the
+        // grace-period sweep rather than deleting now and forgetting them.
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "Image storage is temporarily unavailable",
         );
-    }
+    };
     let record = ImageRecord {
         id: image_id,
         tenant_id: scope.tenant,
@@ -835,7 +844,7 @@ async fn upload(
         description: text,
         content_type: declared.media_type().to_owned(),
         size_bytes: i64::try_from(body.len()).unwrap_or(i64::MAX),
-        sha256: sha256_hex(&body),
+        sha256: original_digest,
         width: image.width,
         height: image.height,
         object_key: object_key.clone(),
@@ -843,7 +852,7 @@ async fn upload(
             object_key: thumbnail_key,
             content_type: thumb.format.media_type().to_owned(),
             size_bytes: i64::try_from(thumb.bytes.len()).unwrap_or(i64::MAX),
-            sha256: sha256_hex(&thumb.bytes),
+            sha256: thumbnail_digest,
             width: thumb.width,
             height: thumb.height,
         }),

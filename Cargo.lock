@@ -2164,10 +2164,10 @@ dependencies = [
 name = "master-data"
 version = "0.2.0"
 dependencies = [
- "aws-sdk-s3",
  "axum",
  "erp4us-identity",
  "erp4us-messaging",
+ "erp4us-s3",
  "erp4us-service-runtime",
  "image",
  "mongodb",
