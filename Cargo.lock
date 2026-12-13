@@ -2134,6 +2134,7 @@ dependencies = [
  "axum",
  "erp4us-identity",
  "erp4us-messaging",
+ "erp4us-service-runtime",
  "image",
  "mongodb",
  "serde",

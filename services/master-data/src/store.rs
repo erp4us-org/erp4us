@@ -2,7 +2,7 @@ use crate::article_search::{self, Query, Results};
 use crate::domain::{Article, ArticleNameMatches, ArticlePage, ArticleSummary, Scope};
 use crate::{object_storage::ObjectStorage, units::Unit};
 use mongodb::{
-    Client, ClientSession, Collection, Database, IndexModel,
+    ClientSession, Collection, Database, IndexModel,
     bson::{Bson, Document, doc, to_document},
     error::{Error, ErrorKind, WriteFailure},
     options::{Collation, Hint, IndexOptions, ReturnDocument},
@@ -46,8 +46,7 @@ impl Store {
         &self.articles
     }
 
-    pub(crate) async fn open(uri: &str) -> mongodb::error::Result<Self> {
-        let database = Client::with_uri_str(uri).await?.database("master_data");
+    pub(crate) async fn open(database: Database) -> mongodb::error::Result<Self> {
         crate::partners::ensure_index(&database).await?;
         crate::article_pack_rules::ensure_index(&database).await?;
         crate::article_unit_roles::ensure_index(&database).await?;
@@ -201,6 +200,7 @@ impl Store {
         }
     }
 
+    // Readiness retains the driver's configured timing, including during HTTP drain.
     pub(crate) async fn ping(&self) -> mongodb::error::Result<()> {
         self.database.run_command(doc! { "ping": 1 }).await?;
         Ok(())
