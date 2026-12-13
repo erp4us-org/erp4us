@@ -90,3 +90,93 @@ async fn get<T: DeserializeOwned>(
         _ => StatusCode::SERVICE_UNAVAILABLE,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing};
+    use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
+    use tokio::{net::TcpListener, task::JoinSet};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn catalog_get_preserves_scope_status_mapping_and_response_bounds() {
+        let scope = OwnerScope {
+            tenant_id: Uuid::from_u128(1),
+            organization_id: Uuid::from_u128(2),
+        };
+        let bearer = HeaderValue::from_static("Bearer synthetic-caller");
+        let path = "/v1/manufacturing/products";
+        let unavailable = Err(StatusCode::SERVICE_UNAVAILABLE);
+        for (case, status, expected) in [
+            ("at limit", StatusCode::OK, Ok(true)),
+            ("duplicate content type", StatusCode::OK, unavailable),
+            ("cacheable", StatusCode::OK, unavailable),
+            ("invalid JSON", StatusCode::OK, unavailable),
+            ("oversize", StatusCode::OK, unavailable),
+            (
+                "unauthenticated",
+                StatusCode::UNAUTHORIZED,
+                Err(StatusCode::UNAUTHORIZED),
+            ),
+            ("denied", StatusCode::FORBIDDEN, Err(StatusCode::FORBIDDEN)),
+            (
+                "missing",
+                StatusCode::NOT_FOUND,
+                Err(StatusCode::UNPROCESSABLE_ENTITY),
+            ),
+            ("conflict", StatusCode::CONFLICT, unavailable),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let app = Router::new().route(
+                path,
+                routing::get(move |headers: HeaderMap| async move {
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer synthetic-caller");
+                    assert_eq!(headers[TENANT_HEADER], scope.tenant_id.to_string());
+                    assert_eq!(
+                        headers[ORGANIZATION_HEADER],
+                        scope.organization_id.to_string()
+                    );
+                    // Non-200 replies have no JSON metadata and exceed the body cap.
+                    if status != StatusCode::OK {
+                        return (status, HeaderMap::new(), " ".repeat(64 * 1024 + 1));
+                    }
+                    let mut metadata = HeaderMap::new();
+                    metadata.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    metadata.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    let body = match case {
+                        "at limit" => format!("{:<width$}", "true", width = 64 * 1024),
+                        "oversize" => format!("{:<width$}", "true", width = 64 * 1024 + 1),
+                        "invalid JSON" => "{".into(),
+                        "duplicate content type" => {
+                            metadata.append(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            );
+                            "true".into()
+                        }
+                        "cacheable" => {
+                            metadata
+                                .insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+                            "true".into()
+                        }
+                        _ => unreachable!(),
+                    };
+                    (status, metadata, body)
+                }),
+            );
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async move { axum::serve(listener, app).await.unwrap() });
+            assert_eq!(
+                get(&address, &address, path.into(), &bearer, scope).await,
+                expected,
+                "{case}"
+            );
+            tasks.shutdown().await;
+        }
+    }
+}
