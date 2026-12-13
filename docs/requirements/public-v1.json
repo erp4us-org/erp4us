@@ -291,7 +291,8 @@
         45
       ],
       "prs": [
-        552
+        552,
+        589
       ],
       "tests": [
         "tests/integration/documents.py"

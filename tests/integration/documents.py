@@ -8,9 +8,12 @@ repository root:
     cargo build -p documents -p master-data && python3 tests/integration/documents.py
 """
 
+from base64 import urlsafe_b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
@@ -18,6 +21,7 @@ from pathlib import Path
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Thread
 from time import monotonic, perf_counter, sleep
 from uuid import uuid4
 
@@ -97,6 +101,65 @@ def pdf(label, pad=0):
 
 def digest(data):
     return sha256(data).hexdigest()
+
+
+class ArticleFixture(Client):
+    """Use real scoped Master Data reads and an explicit, synthetic attach policy."""
+
+    def __init__(self, port):
+        super().__init__(port)
+        self.attachable = set()
+        self.hidden = set()
+
+    def ok(self, expected, method, path, *args, **kwargs):
+        body = super().ok(expected, method, path, *args, **kwargs)
+        if path == "/v1/articles:register" and expected == 201:
+            self.attachable.add((*kwargs["scope"], body["id"]))
+        return body
+
+    @contextmanager
+    def owner(self):
+        fixture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                match = re.fullmatch(r"/v1/articles/([0-9a-f-]+)(/document-attach-check)?", self.path)
+                if match is None:
+                    self.send_error(404)
+                    return
+                entity, attach = match.groups()
+                forwarded = {name: self.headers[name] for name in (
+                    "Authorization", "X-Erp4us-Tenant", "X-Erp4us-Organization")}
+                upstream = HTTPConnection("127.0.0.1", fixture.port, timeout=2)
+                try:
+                    upstream.request("GET", f"/v1/articles/{entity}", headers=forwarded)
+                    status = upstream.getresponse().status
+                finally:
+                    upstream.close()
+                if status == 200 and entity in fixture.hidden:
+                    status = 404
+                if status == 200 and attach:
+                    # The forwarded bearer was verified by the real scoped owner read.
+                    claims = forwarded["Authorization"].split(".")[1]
+                    subject = json.loads(urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["sub"]
+                    reference = (forwarded["X-Erp4us-Tenant"], forwarded["X-Erp4us-Organization"], entity)
+                    status = 204 if subject == WHO["author"] and reference in fixture.attachable else 403
+                self.send_response(status)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                yield self, {"article": {"host": "127.0.0.1", "port": server.server_port,
+                                         "path": "/v1/articles/{id}",
+                                         "attach_path": "/v1/articles/{id}/document-attach-check"}}
+            finally:
+                server.shutdown()
+                worker.join()
 
 
 @contextmanager
@@ -224,10 +287,24 @@ def acceptance_flow(call, md, s3):
         "size_bytes": len(first), "sha256": digest(first), "document": document})
     upload_path = f"/v1/documents/uploads/{staged['upload_id']}"
     call.fails(409, "POST", upload_path + "/finalize")  # no content yet: checksum cannot be proven
-    call.ok(200, "PUT", upload_path + "/content", first, content_type="application/pdf")
+    with ThreadPoolExecutor(4) as pool:
+        writes = list(pool.map(lambda _: call("PUT", upload_path + "/content", first,
+                                              content_type="application/pdf")[0], range(4)))
+    assert 200 in writes and set(writes) <= {200, 409}, writes
     call.ok(200, "PUT", upload_path + "/content", first, content_type="application/pdf")  # replay
-    assert len(s3.keys()) == 1 and s3.get(s3.keys()[0]) == first
-    done = call.ok(201, "POST", upload_path + "/finalize")
+    (key,) = s3.keys()
+    anonymous = HTTPConnection("127.0.0.1", s3.port, timeout=5)
+    try:
+        anonymous.request("GET", f"/{s3.bucket}/{key}")
+        assert anonymous.getresponse().status in (401, 403)
+    finally:
+        anonymous.close()
+    assert s3.get(key) == first
+    with ThreadPoolExecutor(4) as pool:
+        finalizes = list(pool.map(lambda _: call("POST", upload_path + "/finalize"), range(4)))
+    assert sorted(status for status, _, _ in finalizes) == [200, 200, 200, 201], finalizes
+    done = next(body for status, _, body in finalizes if status == 201)
+    assert all(body == done for _, _, body in finalizes)
     assert done["version"]["version"] == 1 and done["version"]["sha256"] == digest(first)
     assert call.ok(200, "POST", upload_path + "/finalize") == done  # duplicate finalize
     doc_id = done["document"]["document_id"]
@@ -358,6 +435,9 @@ def grant_checks(call, doc_id, data):
     body = {"grant": grant["grant"]}
     call.fails(404, "POST", grant["redeem_path"], body, who="reader")  # copied by another actor
     call.fails(404, "POST", grant["redeem_path"], body, scope=(TENANT, COMPANY_B))
+    call.fails(404, "POST", grant["redeem_path"], body, scope=(OTHER_TENANT, COMPANY_A))
+    call.fails(404, "POST", f"/v1/documents/downloads/{uuid4()}", body)
+    assert grant["grant"] not in grant["redeem_path"]
     call.fails(404, "POST", grant["redeem_path"], {"grant": "0" * 64})
     call.fails(404, "POST", grant["redeem_path"], {"grant": "short"})
     call.fails(403, "POST", grant["redeem_path"], body, who="outsider")
@@ -388,7 +468,11 @@ def concurrency_checks(call, s3, doc_id):
     assert [v["version"] for v in versions] == list(range(1, current + 2))
     winner = next(u for u, (s, _, _) in zip(uploads, results) if s == 201)
     # A lost response is safe to repeat; losers stay rejected.
-    assert call("POST", f"/v1/documents/uploads/{winner}/finalize")[0] == 200
+    with ThreadPoolExecutor(4) as pool:
+        retry = list(pool.map(lambda _: call("POST", f"/v1/documents/uploads/{winner}/finalize"),
+                              range(4)))
+    assert {status for status, _, _ in retry} == {200}
+    assert {body["version"]["version"] for _, _, body in retry} == {current + 1}
     for u, (status, _, _) in zip(uploads, results):
         if status == 409:
             assert call.ok(200, "GET", f"/v1/documents/uploads/{u}")["state"] == "rejected"
@@ -424,10 +508,55 @@ def link_checks(call, md, doc_id, article):
         assert doc_id in [i["document_id"] for i in page["items"]]
     call.fails(404, "GET", f"/v1/documents?entity_kind=article&entity_id={uuid4()}")
     call.fails(404, "GET", f"/v1/documents?entity_kind=article&entity_id={other['id']}", who="blind")
+    grant = call.ok(201, "POST", f"/v1/documents/{doc_id}/versions/1/download-grants")
+    md.hidden.add(other["id"])
+    try:
+        call.fails(404, "GET", f"/v1/documents/{doc_id}")
+        call.fails(404, "POST", grant["redeem_path"], {"grant": grant["grant"]})
+        filtered = call.ok(200, "GET", f"/v1/documents?entity_kind=article&entity_id={article['id']}")
+        broad = call.ok(200, "GET", "/v1/documents", who="auditor")
+        for page in (filtered, broad):
+            assert doc_id not in {row["document_id"] for row in page["items"]}
+    finally:
+        md.hidden.remove(other["id"])
     removed = call.ok(200, "DELETE", f"/v1/documents/{doc_id}/links/article/{other['id']}?expected_revision={linked['revision']}")
     assert [r["id"] for r in removed["references"]] == [article["id"]]
     call.fails(409, "DELETE", f"/v1/documents/{doc_id}/links/article/{article['id']}?expected_revision={removed['revision']}")
     call.fails(404, "DELETE", f"/v1/documents/{doc_id}/links/article/{other['id']}?expected_revision={removed['revision']}")
+
+
+def attachment_checks(call, md, article, doc_id):
+    data = pdf("authorized before upload")
+    declaration = {"command_id": uuid4().hex, "file_name": "permissions.pdf",
+                   "media_type": "application/pdf", "size_bytes": len(data), "sha256": digest(data),
+                   "document": {"title": "Permission recovery", "references": [reference(article)]}}
+    staged = call.ok(201, "POST", "/v1/documents/uploads", declaration)
+    path = f"/v1/documents/uploads/{staged['upload_id']}"
+    reference_key = (TENANT, COMPANY_A, article["id"])
+    md.attachable.remove(reference_key)
+    try:
+        doc = call.ok(200, "GET", f"/v1/documents/{doc_id}")
+        call.fails(404, "POST", "/v1/documents/uploads", declaration)
+        call.fails(404, "POST", "/v1/documents/uploads", {**declaration, "command_id": uuid4().hex})
+        replacement = {key: value for key, value in declaration.items() if key != "document"}
+        call.fails(404, "POST", "/v1/documents/uploads", {
+            **replacement, "command_id": uuid4().hex, "document_id": doc_id,
+            "expected_version": doc["current"]["version"],
+        })
+        call.fails(404, "POST", f"/v1/documents/{doc_id}/links", {
+            "expected_revision": doc["revision"], "reference": reference(article),
+        })
+        call.fails(404, "PUT", path + "/content", data, content_type="application/pdf")
+    finally:
+        md.attachable.add(reference_key)
+    call.ok(200, "PUT", path + "/content", data, content_type="application/pdf")
+    md.attachable.remove(reference_key)
+    try:
+        call.fails(404, "POST", path + "/finalize")
+        call.fails(404, "GET", f"/v1/documents/{staged['document_id']}")
+    finally:
+        md.attachable.add(reference_key)
+    call.ok(201, "POST", path + "/finalize")
 
 
 def directory_checks(call, md, article):
@@ -484,6 +613,18 @@ def directory_checks(call, md, article):
     assert pages("&q=nomatchatall")[0] == []
     per_article, _ = pages(f"&entity_kind=article&entity_id={articles[0]['id']}", who="author")
     assert len(per_article) == BULK // len(articles)
+    base = "/v1/documents?limit=1"
+    first = call.ok(200, "GET", base + "&q=bulk", who="auditor")
+    cursor = first["next_cursor"]
+    call.fails(400, "GET", base + f"&q=winding&cursor={cursor}", who="auditor")
+    md.hidden.update(article["id"] for article in articles)
+    try:
+        hidden = call.ok(200, "GET", base + "&q=bulk", who="auditor")
+        assert hidden["items"] == [] and hidden["next_cursor"]
+        second = call.ok(200, "GET", base + f"&q=bulk&cursor={hidden['next_cursor']}", who="auditor")
+        assert second["items"] == [] and second["next_cursor"] != hidden["next_cursor"]
+    finally:
+        md.hidden.difference_update(article["id"] for article in articles)
     # A caller without directory access cannot enumerate the scope by guessing filters.
     call.fails(403, "GET", "/v1/documents?q=bulk", who="reader")
     return ids
@@ -532,7 +673,35 @@ def storage_outage_checks(call, s3, article):
     assert call("POST", grant["redeem_path"], {"grant": grant["grant"]})[0] == 200
 
 
-def owner_outage_checks(call, doc_id, md_port, directory, uri, s3):
+def uncertain_write_checks(call, s3, article, mongo, internal):
+    data = pdf("retry after storage acknowledgement was lost")
+    document = {"title": "Recover uncertain intake", "references": [reference(article)]}
+    staged, _ = call.upload(data, document=document, finalize=False)
+    upload_id = staged["upload_id"]
+    path = f"/v1/documents/uploads/{upload_id}"
+    selector = json.dumps({"_id": upload_id})
+    first_key = stored_objects(s3)[digest(data)]
+    # Model interruption after Garage accepted the bytes but before Mongo acknowledged the claim.
+    mongo_js(mongo, internal, f'd.document_uploads.updateOne({selector}, '
+             '{$set: {state: "writing", claim_until: new Date(0)}})')
+    call.ok(200, "PUT", path + "/content", data, content_type="application/pdf")
+    record = json.loads(mongo_js(mongo, internal,
+                                 f'print(JSON.stringify(d.document_uploads.findOne({selector})))'))
+    second_key = record["storage_key"]
+    assert record["discarded_keys"] == [first_key] and first_key != second_key
+    done = call.ok(201, "POST", path + "/finalize")
+    eventually(lambda: s3.get(first_key) is None, "discarded write cleanup", seconds=30)
+    # A transport that completes the old PUT much later cannot replace the released object's bytes.
+    s3.put(first_key, b"late old PUT")
+    mongo_js(mongo, internal,
+             f'd.document_uploads.updateOne({selector}, {{$set: {{cleanup_checked_at: new Date(0)}}}})')
+    eventually(lambda: s3.get(first_key) is None, "discarded write recheck", seconds=30)
+    assert s3.get(second_key) == data
+    _, status, _, downloaded = call.download(done["document"]["document_id"], 1)
+    assert status == 200 and downloaded == data
+
+
+def owner_outage_checks(doc_id, md_port, directory, uri, s3, article, data):
     """The service fails closed when an owner cannot answer."""
     dead = socket.socket()
     dead.bind(("127.0.0.1", 0))
@@ -547,37 +716,61 @@ def owner_outage_checks(call, doc_id, md_port, directory, uri, s3):
         assert down("POST", f"/v1/documents/{doc_id}/versions/1/download-grants")[0] == 503
     with documents(uri, directory, s3, {}, log="no-owners.log") as none_port:
         assert Docs(none_port)("GET", f"/v1/documents/{doc_id}")[0] == 404  # no owner can authorize it
+    with documents(uri, directory, s3, {"article": {"host": "127.0.0.1", "port": md_port,
+                                                     "path": "/v1/articles/{id}"}},
+                   log="owner-read-only.log") as read_port:
+        reader = Docs(read_port)
+        assert reader.download(doc_id, 1)[1] == 200
+        reader.fails(404, "POST", "/v1/documents/uploads", {
+            "command_id": uuid4().hex, "file_name": "read-only.pdf", "media_type": "application/pdf",
+            "size_bytes": len(data), "sha256": digest(data),
+            "document": {"title": "Read is not attach", "references": [reference(article)]},
+        })
 
 
-def interrupted_upload_checks(uri, directory, s3, owners, mongo, internal, article, released_keys):
+def interrupted_upload_checks(uri, directory, s3, owners, mongo, internal, article, doc_id, data):
+    released_keys = set(json.loads(mongo_js(mongo, internal, 'print(JSON.stringify(d.document_versions.distinct("storage_key")))')))
+    mongo_js(mongo, internal, 'd.document_uploads.updateMany({state: {$ne: "released"}}, {$set: {expires_at: new Date(0)}})')
     with documents(uri, directory, s3, owners, log="short.log", upload_ttl=3, sweep=1) as port:
         short = Docs(port)
+        eventually(lambda: set(s3.keys()) == released_keys, "earlier orphan removal", seconds=30)
         document = {"title": "Interrupted upload", "references": [reference(article)]}
         staged_only, _ = short.upload(pdf("never sent", pad=1), document=document, finalize=False, put=False)
-        stored_only, _ = short.upload(pdf("never finalized", pad=2), document=document, finalize=False)
-        keys = set(s3.keys()) - set(released_keys)
+        current = short.ok(200, "GET", f"/v1/documents/{doc_id}")["current"]["version"]
+        stored_only, _ = short.upload(pdf("never finalized", pad=2), document_id=doc_id,
+                                    expected_version=current, finalize=False)
+        keys = set(s3.keys()) - released_keys
         assert len(keys) == 1
-        sleep(4)
+        (key,) = keys
+        selector = json.dumps({"_id": stored_only["upload_id"]})
+        mongo_js(mongo, internal, f'd.document_uploads.updateOne({selector}, '
+                 '{$set: {state: "writing", expires_at: new Date(0), claim_until: new Date(Date.now() + 60000)}})')
+        eventually(lambda: short.ok(200, "GET", f"/v1/documents/uploads/{staged_only['upload_id']}")["state"] == "expired",
+                   "short upload expiration", seconds=15)
+        assert s3.get(key) is not None, "cleanup must wait for the in-flight write claim"
         # Expired uploads are terminal: they cannot be written or finalized.
         short.fails(410, "PUT", f"/v1/documents/uploads/{staged_only['upload_id']}/content", pdf("never sent", pad=1),
                     content_type="application/pdf")
         short.fails(410, "POST", f"/v1/documents/uploads/{stored_only['upload_id']}/finalize")
+        mongo_js(mongo, internal,
+                 f'd.document_uploads.updateOne({selector}, {{$set: {{claim_until: new Date(0)}}}})')
         eventually(lambda: not (set(s3.keys()) - set(released_keys)), "orphan removal", seconds=30)
         assert short.ok(200, "GET", f"/v1/documents/uploads/{stored_only['upload_id']}")["state"] == "expired"
-        # A late write for an abandoned attempt is removed by the delayed second pass.
-        record = mongo_js(mongo, internal, f'print(JSON.stringify(d.document_uploads.findOne({{_id:"{stored_only["upload_id"]}"}})))')
-        key = json.loads(record)["storage_key"]
-        eventually(lambda: json.loads(mongo_js(mongo, internal, f'print(JSON.stringify(d.document_uploads.findOne({{_id:"{stored_only["upload_id"]}"}}).state))')) == "cleaned",
-                   "tombstone pass", seconds=60)
-        s3.put(key, b"late write")
-        assert key in s3.keys()
-        # Released objects stay: nothing but unreleased attempts is ever reaped.
-        sleep(3)
-        assert set(released_keys) <= set(s3.keys())
-        states = json.loads(mongo_js(mongo, internal, 'print(JSON.stringify(d.document_uploads.distinct("state")))'))
-        assert "released" in states and "cleaned" in states, states
-        s3.put(key, b"")
-    return key
+        def record():
+            return json.loads(mongo_js(mongo, internal,
+                                       f'print(JSON.stringify(d.document_uploads.findOne({selector})))'))
+
+        assert key == record()["storage_key"]
+        s3.put(key, b"write arriving after first delete")
+        eventually(lambda: record()["state"] == "cleaned" and s3.get(key) is None,
+                   "late write removed by the second pass", seconds=60)
+        s3.put(key, b"write arriving after both deletes")
+        mongo_js(mongo, internal,
+                 f'd.document_uploads.updateOne({selector}, {{$set: {{cleanup_checked_at: new Date(0)}}}})')
+        eventually(lambda: set(s3.keys()) == released_keys, "tombstone recheck", seconds=30)
+        assert short.ok(200, "GET", f"/v1/documents/{doc_id}")["current"]["version"] == current
+        _, status, _, downloaded = short.download(doc_id, 1)
+        assert status == 200 and downloaded == data
 
 
 def persistence_snapshot(call, doc_id):
@@ -623,29 +816,29 @@ def main():
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
         identity.initialize()
         article_pim.BINARY = Path(os.getenv("MASTER_DATA_BINARY", "target/debug/master-data")).resolve()
-        with article_pim.master_data(uris["master_data"], directory, None, log="master-data.log") as md_port:
-            md = Client(md_port)
-            owners = {"article": {"host": "127.0.0.1", "port": md_port, "path": "/v1/articles/{id}"}}
+        with article_pim.master_data(uris["master_data"], directory, None, log="master-data.log") as md_port, \
+                ArticleFixture(md_port).owner() as (md, owners):
             with documents(uris["documents"], directory, s3, owners, log="documents.log") as port:
                 call = Docs(port)
                 assert call.client("GET", "/health/live", scope=None, bearer=False)[0] == 204
                 assert call.client("GET", "/health/ready", scope=None, bearer=False)[0] == 204
                 article, doc_id, first, second = acceptance_flow(call, md, s3)
-                released = set(s3.keys())
                 invalid_content_checks(call, s3, article)
                 authorization_checks(call, md, article, doc_id)
                 grant_checks(call, doc_id, first)
                 concurrency_checks(call, s3, doc_id)
                 link_checks(call, md, doc_id, article)
+                attachment_checks(call, md, article, doc_id)
                 storage_outage_checks(call, s3, article)
+                uncertain_write_checks(call, s3, article, mongo, internal["documents"])
                 tamper_check(call, s3, article)
                 directory_checks(call, md, article)
                 directory_performance(call)
                 audit_checks(call, doc_id)
                 snapshot = persistence_snapshot(call, doc_id)
-                released = set(stored_objects(s3).values())
-            interrupted_upload_checks(uris["documents"], directory, s3, owners, mongo, internal["documents"], article, released)
-            owner_outage_checks(Docs(0), doc_id, md_port, directory, uris["documents"], s3)
+            interrupted_upload_checks(uris["documents"], directory, s3, owners, mongo,
+                                      internal["documents"], article, doc_id, first)
+            owner_outage_checks(doc_id, md_port, directory, uris["documents"], s3, article, first)
 
             # Restart persistence: metadata, versions, audit and bytes survive.
             with documents(uris["documents"], directory, s3, owners, log="restart.log") as port:

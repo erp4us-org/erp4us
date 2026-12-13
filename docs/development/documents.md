@@ -1,6 +1,6 @@
 # Documents service
 
-The Documents service stores business documents (datasheets, drawings, certificates) as immutable, checksum-verified versions in private S3-compatible storage with metadata in its own MongoDB database. It implements DOC-001 (Roadmap 14, issue #17). The contract is [`documents-v1.yaml`](../../contracts/openapi/documents-v1.yaml). Only the Documents service, its contract, test and minimal wiring (workspace member, optional service-catalog entry, CI step) are added; no other service changes.
+The optional Documents service stores business documents such as motor datasheets as immutable, checksum-verified versions in private S3-compatible storage, with metadata in its own MongoDB database. This is the development slice for DOC-001 ([#17](https://github.com/erp4us-org/erp4us/issues/17)). The API is described in [`documents-v1.yaml`](../../contracts/openapi/documents-v1.yaml).
 
 ## What a user can do
 
@@ -9,8 +9,8 @@ The Documents service stores business documents (datasheets, drawings, certifica
 | Declare an upload (new document or new version) | `POST /v1/documents/uploads` | `documents.upload` |
 | Send the bytes, then publish | `PUT …/uploads/{id}/content`, `POST …/finalize` | `documents.upload` |
 | Open a document and its history | `GET /v1/documents/{id}`, `…/versions`, `…/versions/{n}` | `documents.document.read` |
-| Search, filter, sort, page | `GET /v1/documents` | `documents.document.read` (+ `documents.directory.read`, or an owner-authorized `entity_kind`/`entity_id`) |
-| Get a short-lived download | `POST …/versions/{n}/download-grants`, then `POST /v1/documents/downloads/redeem` | `documents.version.read` |
+| Search, filter, sort, page | `GET /v1/documents` | `documents.document.read` (+ `documents.directory.read`, or an owner-authorized `entity_kind`/`entity_id`); owner read required per result |
+| Get a short-lived download | `POST …/versions/{n}/download-grants`, then `POST` to the returned `redeem_path` | `documents.version.read` |
 | Edit title, description, category | `PATCH /v1/documents/{id}` | `documents.metadata.write` |
 | Add or remove a business reference | `POST …/links`, `DELETE …/links/{kind}/{id}` | `documents.link.write` |
 | Manage categories | `GET`/`POST /v1/documents/categories` | `documents.document.read` / `documents.category.manage` |
@@ -28,16 +28,16 @@ PUT  /v1/documents/uploads/{upload}/content        (Content-Type: application/pd
 POST /v1/documents/uploads/{upload}/finalize       → 201 {document, version 1}
 POST /v1/documents/uploads  {…, "document_id":"<document>", "expected_version":1}   (revision B)
 POST /v1/documents/{document}/versions/1/download-grants → {grant, redeem_path, expires_at}
-POST /v1/documents/downloads/redeem {"grant":"…"}  → the verified bytes + X-Document-Sha256
+POST /v1/documents/downloads/{id} {"grant":"…"}  → the verified bytes + X-Document-Sha256
 ```
 
 ## Rules
 
-- **References never authorize.** Each reference kind is mapped to its owner's read endpoint (`DOCUMENTS_ENTITY_OWNERS`, for example `article` to Master Data `GET /v1/articles/{id}`). The service forwards the caller's own bearer token and scope headers. Only a 200 allows; 401, 403, 404 and 422 hide the object; a timeout or any other answer fails closed with 503. A document is readable if at least one reference is authorized, and every new reference must be authorized. A kind without a configured owner is rejected, so a document cannot be attached to something nobody can authorize.
-- **Verified content.** Allowed types: PDF, PNG, JPEG, plain text, CSV, JSON, DOCX and XLSX. Size, SHA-256 and a structural check of the file are verified before the object is written and again at finalize and on every download. Bytes that no longer match are never served.
-- **Immutable versions.** Finalize writes the document, the next version and the audit row in one MongoDB transaction. Exactly one concurrent finalize wins a given `expected_version`. A repeated stage, content or finalize is a replay and returns the original result.
-- **Short-lived downloads.** Storage is never exposed. A grant is a random secret (only its hash is stored), bound to the actor, tenant and organization, and lives `DOCUMENTS_GRANT_TTL_SECONDS` (default 60, at most 900). Redeeming re-checks owner authorization. A copied grant is a 404 plus a denial audit row.
-- **Interrupted uploads.** An unreleased upload expires after `DOCUMENTS_UPLOAD_TTL_SECONDS` (default 900). A sweeper marks it abandoned, deletes its object, and deletes it again after a delay to catch a late write. Released objects are never touched. At most 20 live uploads per scope.
+- **Owner permissions.** Documents forwards the verified scope headers and caller's bearer over the configured private owner connection. Every current reference must pass the owner's read check for metadata, history, directory results and download. A change to links or content also requires the owner's separate attach check on all affected references. A scope-wide directory grant only permits traversal; hidden rows are skipped, and an unavailable owner fails the page closed. Follow `next_cursor` even after an empty page. Cursors expire after 15 minutes and are scoped to the requester and query.
+- **Verified content.** The declared media type must match the upload header. Accept PDF, PNG, JPEG, UTF-8 plain text/CSV and JSON; verify byte count, SHA-256 and the format checks before storing and at finalize. Download verifies the immutable release's length and hash before serving as an attachment. These format checks do not approve document content or scan for malware.
+- **Immutable versions.** Finalize writes the document, the next version and the audit row in one MongoDB transaction. Exactly one competing upload can publish the same next version. A retry of that upload returns its released version alongside the current readable document. A concurrent metadata/link edit asks the caller to retry finalization against the current references.
+- **Short-lived downloads.** A random path ID identifies the Documents URL; a separate secret in the POST body, the same actor and scope, and current owner authorization are required. The secret is stored only as a hash; the default lifetime is 60 seconds. No URL points to S3. Cross-scope use returns 404, and a copied grant in the same scope also records a denial.
+- **Interrupted uploads.** The default expiry is 15 minutes. Each write claim reserves an unused key. Retries after uncertain storage results allocate another key (up to eight claims per upload). A replaced claim cannot complete or overwrite the replacement. Cleanup atomically marks expired, unreleased uploads abandoned, deletes their exact keys, and retries after a delay. Superseded write keys remain eligible after a successful release and periodic rechecks catch later PUT completions. No cleanup path selects the key of a released version.
 - **Metadata concurrency.** `PATCH` and link changes carry `expected_revision`; a stale value returns 409. At most 10 references per document and at least one must remain.
 
 ## Configuration
@@ -47,9 +47,18 @@ POST /v1/documents/downloads/redeem {"grant":"…"}  → the verified bytes + X-
 | `DOCUMENTS_MONGODB_URI` | MongoDB (replica set; database `documents`) |
 | `ERP4US_IDENTITY_POLICY`, `ERP4US_ISSUER_JWKS` | Shared identity verification (`erp4us-identity`) |
 | `DOCUMENTS_STORAGE_ENDPOINT`, `_BUCKET`, `_REGION`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY_FILE` | Private S3-compatible bucket (path style); the secret is read from a file |
-| `DOCUMENTS_ENTITY_OWNERS` | JSON file: `{"article":{"host":"…","port":8080,"path":"/v1/articles/{id}"}}` |
+| `DOCUMENTS_ENTITY_OWNERS` | Private owner routes by kind; `{"article":{"host":"…","port":8080,"path":"/v1/articles/{id}"}}` is read-only. Add `attach_path` only for an owner that explicitly supports a scoped attach decision. |
+| `DOCUMENTS_UPLOAD_TTL_SECONDS`, `DOCUMENTS_GRANT_TTL_SECONDS`, `DOCUMENTS_SWEEP_SECONDS` | Upload expiry (900 s), download expiry (60 s) and cleanup tick (30 s) by default. Terminal keys are rechecked after one hour. |
 | `DOCUMENTS_MAX_BYTES` | Per-file limit (default 10 MiB, at most 64 MiB) |
 | `ERP4US_BIND` | Listen address (default `127.0.0.1:8100`) |
+
+Configure each owner with its concrete read path (GET, 200) and optional attach path (GET, 204, a decision with no write). The owner must use the authenticated caller, tenant, organization and `{id}` to decide each action. A missing attach path denies attachment while leaving reads available. An owner 401, 403 or 404 hides the record; timeouts and unexpected statuses fail closed with 503. The test routes attach checks to a loopback, server-seeded fixture, after a real scoped Master Data read. There is no published Master Data, order or manufacturing attach endpoint in this change.
+
+## Retention, audit and recovery
+
+- Keep released metadata, bytes and audit rows for the life of the disposable environment. Neither upload expiry nor S3 lifecycle rules should touch released objects. Keep expired upload records as replay and cleanup tombstones. Mongo removes expired download grants after a one-hour buffer and directory cursors after their expiry; access expires at the stored deadline regardless of TTL scheduling.
+- Version release and document/link edits commit their audit row atomically with the metadata. Upload, grant, redemption and denial activity is recorded on a best-effort basis and failures emit a redacted warning where the service can record it. An audit row records the action, scoped actor, timestamp, document/version and a bounded reason. It does not contain document bytes, S3 keys, or grant secrets. Restrict audit access to authorized document readers with `documents.audit.read`.
+- Preserve Mongo metadata and its referenced S3 objects together when restoring; suspend cleanup until both have been reconciled. Rollback of this optional service can stop its ingress and sweeper without changing another owner's data. The earlier unmerged draft's grants and directory cursors should be reissued; released documents retain their IDs and bytes. A pending upload with a now-disallowed MIME type expires without publishing.
 
 ## Run and test locally
 
@@ -58,15 +67,15 @@ cargo build --locked -p documents -p master-data
 python3 tests/integration/documents.py
 ```
 
-The test needs Docker. It starts a disposable MongoDB replica set, the digest-pinned Garage S3 store and the real Master Data and Documents binaries. Run it from the repository root; with `jsonschema` and `PyYAML` installed it also validates live responses against the OpenAPI schemas.
+The test needs Docker. It starts a disposable MongoDB replica set, the digest-pinned Garage S3 store and the real Master Data and Documents binaries with synthetic identity. Run it from the repository root; with `jsonschema` and `PyYAML` installed it also validates live responses against the OpenAPI schemas.
 
 ## Missing shared capabilities (coordinated follow-up)
 
 - **Object storage.** `erp4us-sdk` has no shared S3 client; Documents carries its own small wrapper (as Master Data does for article images). A shared, reviewed storage crate would remove both copies.
-- **Owner attach contract.** Owners expose only a per-object read endpoint. A dedicated "may attach documents to this object" check, and per-record read endpoints for kinds such as manufacturing records (Manufacturing has none), would make authorization precise. Until then only kinds with a configured owner endpoint can be referenced.
-- **Production storage.** The tested server is the Garage fixture. The candidate production S3 server has not passed the image scan, so no production storage is selected or deployed here. Create-only writes (`If-None-Match: *`) are sent, but uniqueness does not depend on them because every attempt writes a fresh key.
+- **Owner attach contract.** Each real entity owner needs a published, scoped attach check before that kind can accept attachments outside the synthetic fixture.
+- **Production storage.** The pinned Garage 1.0.1 fixture rejects anonymous reads but does not enforce conditional PUT. The service sends `If-None-Match: *` and reserves a distinct key for each single PUT so its safety does not depend on that header. The fixture still has an authenticated writer capable of overwriting bytes outside Documents; use a private, dedicated bucket and scoped storage identity. An exact production storage artifact and advisory, operational and recovery evidence still need qualification.
 - **Events.** No document events are published yet; consumers poll the directory.
 
 ## Not in scope
 
-OCR, email ingestion, AI classification and retrieval, retention and legal hold, malware scanning, thumbnails, release or deployment.
+OCR, email ingestion, AI classification and retrieval, real-data retention/legal hold, malware scanning, thumbnails, release and deployment.

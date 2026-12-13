@@ -17,7 +17,7 @@ use crate::{
     },
     owners::Verdict,
     storage::StorageError,
-    store::{Release, is_duplicate},
+    store::{Release, ReleaseDocument, is_duplicate},
 };
 use axum::{
     Extension,
@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 const MAX_LIVE_UPLOADS: u64 = 20;
 const CLAIM_SECONDS: u64 = 60;
+const MAX_WRITE_ATTEMPTS: i32 = 8;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -180,7 +181,7 @@ pub(crate) async fn stage(
         .await
         .map_err(db_error)?
     {
-        return replay(&existing, &declaration);
+        return replay(&app, &headers, scope, &existing, &declaration).await;
     }
     if let Some(existing_id) = request.document_id {
         let record = app
@@ -189,20 +190,16 @@ pub(crate) async fn stage(
             .await
             .map_err(db_error)?
             .ok_or_else(not_found)?;
-        readable(&app, &headers, scope, &record).await?;
+        attachable(&app, &headers, scope, &record).await?;
         if record.current_version != expected_version {
             return Err(conflict("The document has a newer version"));
         }
     } else if let Some(new) = &new_document {
-        match app
-            .owners
-            .all_allowed(&headers, scope, &new.references)
-            .await
-        {
-            Verdict::Allowed => {}
-            Verdict::Hidden => return Err(not_found()),
-            Verdict::Unavailable => return Err(unavailable()),
-        }
+        owner_result(
+            app.owners
+                .all_allowed(&headers, scope, &new.references, true)
+                .await,
+        )?;
     }
     if app.store.live_uploads(scope).await.map_err(db_error)? >= MAX_LIVE_UPLOADS {
         return Err(problem(
@@ -229,6 +226,8 @@ pub(crate) async fn stage(
         size_bytes: request.size_bytes,
         sha256: request.sha256,
         state: STAGED.into(),
+        write_attempts: Some(0),
+        discarded_keys: Vec::new(),
         claim_until: None,
         expires_at: DateTime::from_millis(
             now.timestamp_millis() + app.config.upload_ttl.as_millis() as i64,
@@ -248,7 +247,7 @@ pub(crate) async fn stage(
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| conflict("The command is being processed"))?;
-            return replay(&existing, &declaration);
+            return replay(&app, &headers, scope, &existing, &declaration).await;
         }
         Err(error) => return Err(db_error(error)),
     }
@@ -265,7 +264,14 @@ pub(crate) async fn stage(
     Ok(json(StatusCode::CREATED, &view(&upload)))
 }
 
-fn replay(existing: &UploadRecord, declaration: &str) -> Reply {
+async fn replay(
+    app: &App,
+    headers: &HeaderMap,
+    scope: Scope,
+    existing: &UploadRecord,
+    declaration: &str,
+) -> Reply {
+    authorize_upload(app, headers, scope, existing).await?;
     if existing.declaration == declaration {
         Ok(json(StatusCode::OK, &view(existing)))
     } else {
@@ -317,19 +323,70 @@ async fn normalize(app: &App, scope: Scope, new: NewDocumentRequest) -> Reply<Ne
     })
 }
 
-/// A document is readable only while an owner still authorizes one of its links.
+pub(crate) fn owner_result(verdict: Verdict) -> Reply<()> {
+    match verdict {
+        Verdict::Allowed => Ok(()),
+        Verdict::Hidden => Err(not_found()),
+        Verdict::Unavailable => Err(unavailable()),
+    }
+}
+
 pub(crate) async fn readable(
     app: &App,
     headers: &HeaderMap,
     scope: Scope,
     record: &DocumentRecord,
 ) -> Reply<()> {
-    let entities: Vec<Entity> = record.links.iter().filter_map(Link::entity).collect();
-    match app.owners.any_allowed(headers, scope, &entities).await {
-        Verdict::Allowed => Ok(()),
-        Verdict::Hidden => Err(not_found()),
-        Verdict::Unavailable => Err(unavailable()),
+    let entities = record.references().ok_or_else(not_found)?;
+    owner_result(
+        app.owners
+            .all_allowed(headers, scope, &entities, false)
+            .await,
+    )
+}
+
+pub(crate) async fn attachable(
+    app: &App,
+    headers: &HeaderMap,
+    scope: Scope,
+    record: &DocumentRecord,
+) -> Reply<()> {
+    let entities = record.references().ok_or_else(not_found)?;
+    owner_result(
+        app.owners
+            .all_allowed(headers, scope, &entities, true)
+            .await,
+    )
+}
+
+async fn authorize_upload(
+    app: &App,
+    headers: &HeaderMap,
+    scope: Scope,
+    upload: &UploadRecord,
+) -> Reply<Option<DocumentRecord>> {
+    if upload.state != RELEASED
+        && let Some(new) = &upload.new_document
+    {
+        owner_result(
+            app.owners
+                .all_allowed(headers, scope, &new.references, true)
+                .await,
+        )?;
+        return Ok(None);
     }
+    let record = app
+        .store
+        .document(scope, &upload.document_id)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(not_found)?;
+    if upload.state == RELEASED {
+        readable(app, headers, scope, &record).await?;
+    } else {
+        attachable(app, headers, scope, &record).await?;
+    }
+    Ok(Some(record))
 }
 
 pub(crate) async fn audit(
@@ -351,6 +408,7 @@ pub(crate) async fn status(
     State(app): State<App>,
     Extension(scope): Extension<Scope>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Reply {
     let id = parse_uuid(&id)?.to_string();
     let upload = app
@@ -359,6 +417,7 @@ pub(crate) async fn status(
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
+    authorize_upload(&app, &headers, scope, &upload).await?;
     Ok(json(StatusCode::OK, &view(&upload)))
 }
 
@@ -376,9 +435,9 @@ pub(crate) async fn content(
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
-    match upload.state.as_str() {
-        STORED | RELEASED => return Ok(json(StatusCode::OK, &view(&upload))),
-        _ => {}
+    authorize_upload(&app, &headers, scope, &upload).await?;
+    if upload.state == RELEASED {
+        return Ok(json(StatusCode::OK, &view(&upload)));
     }
     if let Some(response) = terminal(&upload) {
         return Err(response);
@@ -400,33 +459,37 @@ pub(crate) async fn content(
         return Err(invalid("The content checksum differs from the declaration"));
     }
     content::validate(&upload.media_type, &body).map_err(invalid)?;
+    if upload.state == STORED {
+        return Ok(json(StatusCode::OK, &view(&upload)));
+    }
+    if upload.write_attempts.unwrap_or(0) >= MAX_WRITE_ATTEMPTS {
+        return Err(conflict(
+            "The upload has reached its retry limit; stage a new upload",
+        ));
+    }
 
-    let claim_until = DateTime::from_millis(
-        DateTime::now().timestamp_millis() + Duration::from_secs(CLAIM_SECONDS).as_millis() as i64,
-    );
-    if !app
+    let Some(key) = app
         .store
-        .claim_for_write(scope, &id, claim_until)
+        .claim_for_write(scope, &upload, Duration::from_secs(CLAIM_SECONDS))
         .await
         .map_err(db_error)?
-    {
+    else {
         return Err(conflict("The upload is being written or is no longer open"));
-    }
+    };
     match app
         .storage
-        .put_new(&upload.storage_key, &upload.media_type, body.to_vec())
+        .put_new(&key, &upload.media_type, body.to_vec())
         .await
     {
-        // An existing object under this attempt's key holds the same validated bytes.
-        Ok(()) | Err(StorageError::Exists) => {}
+        Ok(()) => {}
         Err(_) => {
-            let _ = app.store.set_upload_state(&id, WRITING, STAGED, None).await;
+            let _ = app.store.finish_write(scope, &id, &key, false).await;
             return Err(unavailable_storage());
         }
     }
     if !app
         .store
-        .set_upload_state(&id, WRITING, STORED, None)
+        .finish_write(scope, &id, &key, true)
         .await
         .map_err(db_error)?
     {
@@ -464,44 +527,33 @@ struct Finalized {
     version: VersionView,
 }
 
-async fn finalized(app: &App, scope: Scope, upload: &UploadRecord, status: StatusCode) -> Reply {
-    let document = app
-        .store
-        .document(scope, &upload.document_id)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(not_found)?;
-    let version = app
-        .store
-        .version(scope, &upload.document_id, upload.version.unwrap_or(0))
-        .await
-        .map_err(db_error)?
-        .ok_or_else(not_found)?;
+fn finalized(document: &DocumentRecord, version: &VersionRecord, status: StatusCode) -> Reply {
     Ok(json(
         status,
         &Finalized {
-            document: DocumentView::from(&document),
-            version: VersionView::from(&version),
+            document: DocumentView::from(document),
+            version: VersionView::from(version),
         },
     ))
 }
 
-/// Replays authorize like a read: a released result is shown only while an owner
-/// still authorizes one of the document's references.
 async fn replay_released(
     app: &App,
-    headers: &HeaderMap,
     scope: Scope,
     upload: &UploadRecord,
+    document: &DocumentRecord,
 ) -> Reply {
-    let document = app
+    let version = app
         .store
-        .document(scope, &upload.document_id)
+        .version(
+            scope,
+            &upload.document_id,
+            upload.version.ok_or_else(not_found)?,
+        )
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
-    readable(app, headers, scope, &document).await?;
-    finalized(app, scope, upload, StatusCode::OK).await
+    finalized(document, &version, StatusCode::OK)
 }
 
 pub(crate) async fn finalize(
@@ -517,10 +569,15 @@ pub(crate) async fn finalize(
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
-    match upload.state.as_str() {
-        RELEASED => return replay_released(&app, &headers, scope, &upload).await,
-        STAGED | WRITING => return Err(conflict("The content has not been uploaded")),
-        _ => {}
+    let existing = authorize_upload(&app, &headers, scope, &upload).await?;
+    if upload.state == RELEASED {
+        return replay_released(
+            &app,
+            scope,
+            &upload,
+            existing.as_ref().ok_or_else(not_found)?,
+        )
+        .await;
     }
     if let Some(response) = terminal(&upload) {
         return Err(response);
@@ -528,38 +585,29 @@ pub(crate) async fn finalize(
     if expired(&upload) {
         return Err(problem(StatusCode::GONE, "The upload expired"));
     }
-
-    let existing = match &upload.new_document {
-        Some(new) => {
-            match app
-                .owners
-                .all_allowed(&headers, scope, &new.references)
-                .await
-            {
-                Verdict::Allowed => None,
-                Verdict::Hidden => return Err(not_found()),
-                Verdict::Unavailable => return Err(unavailable()),
-            }
-        }
-        None => {
-            let record = app
-                .store
-                .document(scope, &upload.document_id)
-                .await
-                .map_err(db_error)?
-                .ok_or_else(not_found)?;
-            readable(&app, &headers, scope, &record).await?;
-            if record.current_version != upload.expected_version {
-                return stale(&app, scope, &upload).await;
-            }
-            Some(record)
-        }
-    };
+    if upload.state != STORED {
+        return Err(conflict("The content has not been uploaded"));
+    }
+    if existing
+        .as_ref()
+        .is_some_and(|record| record.current_version != upload.expected_version)
+    {
+        return stale(&app, &headers, scope, &upload).await;
+    }
 
     let bytes = match app.storage.get(&upload.storage_key).await {
         Ok(bytes) => bytes,
         Err(StorageError::NotFound) => {
-            return reject(&app, scope, &upload, "The stored content is missing").await;
+            return reject(
+                &app,
+                &headers,
+                scope,
+                &upload,
+                invalid("The stored content is missing"),
+                "rejected",
+                "The stored content is missing",
+            )
+            .await;
         }
         Err(_) => return Err(unavailable_storage()),
     };
@@ -569,15 +617,21 @@ pub(crate) async fn finalize(
     {
         return reject(
             &app,
+            &headers,
             scope,
             &upload,
+            invalid("The stored content failed verification"),
+            "rejected",
             "The stored content failed verification",
         )
         .await;
     }
 
     let now = DateTime::now();
-    let version_number = upload.expected_version + 1;
+    let version_number = upload
+        .expected_version
+        .checked_add(1)
+        .ok_or_else(|| conflict("The document has reached its version limit"))?;
     let version = VersionRecord {
         id: format!("{}:{version_number}", upload.document_id),
         tenant_id: upload.tenant_id.clone(),
@@ -634,64 +688,106 @@ pub(crate) async fn finalize(
         "released",
         None,
     );
-    // A new version also refreshes the searchable file name for the directory.
-    let terms = existing
-        .as_ref()
-        .map(|record| search_terms(&record.title, &upload.file_name));
+    let document = match (new_record.as_ref(), existing.as_ref()) {
+        (Some(new), None) => ReleaseDocument::New(new),
+        (None, Some(current)) => ReleaseDocument::Existing(current),
+        _ => return Err(conflict("The upload has no valid document declaration")),
+    };
     let outcome = app
         .store
-        .release(scope, &upload, new_record.as_ref(), terms, &version, &entry)
+        .release(scope, &upload, document, &version, &entry)
         .await
         .map_err(db_error)?;
     match outcome {
-        Release::Released(number) => {
-            let mut released = upload.clone();
-            released.version = Some(number);
-            finalized(&app, scope, &released, StatusCode::CREATED).await
-        }
-        Release::NotStored => {
+        Release::Released(document) => finalized(&document, &version, StatusCode::CREATED),
+        Release::NotStored => finalize_replay_or_closed(&app, &headers, scope, &id).await,
+        Release::Changed => {
             let current = app
                 .store
-                .upload(scope, &id)
+                .document(scope, &upload.document_id)
                 .await
                 .map_err(db_error)?
                 .ok_or_else(not_found)?;
-            if current.state == RELEASED {
-                return replay_released(&app, &headers, scope, &current).await;
+            if current.current_version != upload.expected_version {
+                stale(&app, &headers, scope, &upload).await
+            } else {
+                Err(conflict("The document was edited; retry finalization"))
             }
-            Err(terminal(&current).unwrap_or_else(|| conflict("The upload is no longer open")))
         }
-        Release::Stale => stale(&app, scope, &upload).await,
     }
 }
 
-async fn reject(app: &App, scope: Scope, upload: &UploadRecord, reason: &'static str) -> Reply {
-    let _ = app.store.reject_stored(&upload.id, reason).await;
-    audit(
-        app,
-        scope,
-        &upload.document_id,
-        None,
-        "upload.finalize",
-        "rejected",
-        Some(reason),
-    )
-    .await;
-    Err(invalid(reason))
+async fn finalize_replay_or_closed(
+    app: &App,
+    headers: &HeaderMap,
+    scope: Scope,
+    id: &str,
+) -> Reply {
+    let current = app
+        .store
+        .upload(scope, id)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(not_found)?;
+    let document = authorize_upload(app, headers, scope, &current).await?;
+    if current.state == RELEASED {
+        return replay_released(
+            app,
+            scope,
+            &current,
+            document.as_ref().ok_or_else(not_found)?,
+        )
+        .await;
+    }
+    if let Some(response) = terminal(&current) {
+        return Err(response);
+    }
+    if expired(&current) {
+        return Err(problem(StatusCode::GONE, "The upload expired"));
+    }
+    Err(conflict("The upload is no longer open"))
 }
 
-async fn stale(app: &App, scope: Scope, upload: &UploadRecord) -> Reply {
-    let reason = "The document changed after this upload was staged";
-    let _ = app.store.reject_stored(&upload.id, reason).await;
+async fn reject(
+    app: &App,
+    headers: &HeaderMap,
+    scope: Scope,
+    upload: &UploadRecord,
+    response: Fail,
+    outcome: &str,
+    reason: &'static str,
+) -> Reply {
+    if !app
+        .store
+        .reject_stored(scope, &upload.id, reason)
+        .await
+        .map_err(db_error)?
+    {
+        return finalize_replay_or_closed(app, headers, scope, &upload.id).await;
+    }
     audit(
         app,
         scope,
         &upload.document_id,
         None,
         "upload.finalize",
-        "stale",
+        outcome,
         Some(reason),
     )
     .await;
-    Err(conflict(reason))
+    Err(response)
+}
+
+async fn stale(app: &App, headers: &HeaderMap, scope: Scope, upload: &UploadRecord) -> Reply {
+    let reason = "The document changed after this upload was staged";
+    reject(
+        app,
+        headers,
+        scope,
+        upload,
+        conflict(reason),
+        "stale",
+        reason,
+    )
+    .await
 }

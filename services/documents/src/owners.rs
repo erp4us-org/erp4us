@@ -1,9 +1,9 @@
-//! Authorize business references through each owner's published read API.
+//! Authorize business references through each owner's scoped APIs.
 //!
 //! A client-supplied `{kind, id}` is only a claim. Documents asks the owner of
 //! that kind to read the record with the caller's own credentials and scope; an
-//! authorized read is the only evidence accepted. Anything that is not a clear
-//! answer (timeout, 5xx, unexpected status) fails closed as `Unavailable`.
+//! read never confers attach permission. Without a configured attach check,
+//! the owner can only authorize reads.
 use crate::model::Entity;
 use axum::http::{HeaderMap, StatusCode, header};
 use erp4us_identity::Scope;
@@ -30,6 +30,8 @@ struct Owner {
     host: String,
     port: u16,
     path: String,
+    #[serde(default)]
+    attach_path: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -45,18 +47,29 @@ fn valid_host(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
+fn valid_path(path: &str) -> bool {
+    path.starts_with("/v1/")
+        && path.matches("{id}").count() == 1
+        && path
+            .replace("{id}", "")
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_".contains(&b))
+}
+
 impl Owners {
     pub(crate) fn parse(json: &str) -> io::Result<Self> {
         let by_kind: BTreeMap<String, Owner> = serde_json::from_str(json)
             .map_err(|_| io::Error::other("Invalid Documents entity owner configuration"))?;
         for (kind, owner) in &by_kind {
-            let path_ok = owner.path.starts_with("/v1/")
-                && owner.path.matches("{id}").count() == 1
-                && owner
-                    .path
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/-_{}".contains(&b));
-            if !crate::model::valid_kind(kind) || !valid_host(&owner.host) || !path_ok {
+            if !crate::model::valid_kind(kind)
+                || !valid_host(&owner.host)
+                || owner.port == 0
+                || !valid_path(&owner.path)
+                || owner
+                    .attach_path
+                    .as_ref()
+                    .is_some_and(|path| !valid_path(path) || path == &owner.path)
+            {
                 return Err(io::Error::other(
                     "Invalid Documents entity owner configuration",
                 ));
@@ -86,71 +99,75 @@ impl Owners {
         scope: Scope,
         entity: &Entity,
     ) -> Verdict {
+        self.check(headers, scope, entity, false).await
+    }
+
+    async fn check(
+        &self,
+        headers: &HeaderMap,
+        scope: Scope,
+        entity: &Entity,
+        attach: bool,
+    ) -> Verdict {
         let Some(owner) = self.by_kind.get(&entity.kind) else {
             return Verdict::Hidden;
         };
-        let path = owner.path.replace("{id}", &entity.id.to_string());
+        let Some(path) = (if attach {
+            owner.attach_path.as_deref()
+        } else {
+            Some(owner.path.as_str())
+        }) else {
+            return Verdict::Hidden;
+        };
+        let path = path.replace("{id}", &entity.id.to_string());
         match read_status(&owner.host, owner.port, &path, headers, scope).await {
-            Some(StatusCode::OK) => Verdict::Allowed,
-            Some(
-                StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::NOT_FOUND
-                | StatusCode::UNPROCESSABLE_ENTITY,
-            ) => Verdict::Hidden,
+            Some(StatusCode::OK) if !attach => Verdict::Allowed,
+            Some(StatusCode::NO_CONTENT) if attach => Verdict::Allowed,
+            Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
+                Verdict::Hidden
+            }
             _ => Verdict::Unavailable,
         }
     }
 
-    /// True when at least one entity is readable by the caller. Stops at the first
-    /// allowed owner answer; unavailable owners only matter if nothing allows.
-    pub(crate) async fn any_allowed(
+    pub(crate) async fn can_attach(
         &self,
         headers: &HeaderMap,
         scope: Scope,
-        entities: &[Entity],
+        entity: &Entity,
     ) -> Verdict {
-        let mut tasks = JoinSet::new();
-        for entity in entities {
-            let (owners, headers, entity) = (self.clone(), headers.clone(), entity.clone());
-            tasks.spawn(async move { owners.authorize(&headers, scope, &entity).await });
-        }
-        let mut unavailable = false;
-        while let Some(result) = tasks.join_next().await {
-            match result {
-                Ok(Verdict::Allowed) => return Verdict::Allowed,
-                Ok(Verdict::Hidden) => {}
-                _ => unavailable = true,
-            }
-        }
-        if unavailable {
-            Verdict::Unavailable
-        } else {
-            Verdict::Hidden
+        match self.authorize(headers, scope, entity).await {
+            Verdict::Allowed => self.check(headers, scope, entity, true).await,
+            other => other,
         }
     }
 
-    /// Every entity must be readable. The first non-allowed answer decides.
     pub(crate) async fn all_allowed(
         &self,
         headers: &HeaderMap,
         scope: Scope,
         entities: &[Entity],
+        attach: bool,
     ) -> Verdict {
+        if entities.is_empty() {
+            return Verdict::Hidden;
+        }
         let mut tasks = JoinSet::new();
         for entity in entities {
             let (owners, headers, entity) = (self.clone(), headers.clone(), entity.clone());
-            tasks.spawn(async move { owners.authorize(&headers, scope, &entity).await });
+            tasks.spawn(async move {
+                if attach {
+                    owners.can_attach(&headers, scope, &entity).await
+                } else {
+                    owners.authorize(&headers, scope, &entity).await
+                }
+            });
         }
         let mut verdict = Verdict::Allowed;
         while let Some(result) = tasks.join_next().await {
             match result {
                 Ok(Verdict::Allowed) => {}
-                Ok(Verdict::Hidden) => {
-                    if verdict == Verdict::Allowed {
-                        verdict = Verdict::Hidden;
-                    }
-                }
+                Ok(Verdict::Hidden) => return Verdict::Hidden,
                 _ => verdict = Verdict::Unavailable,
             }
         }
@@ -207,6 +224,8 @@ mod tests {
             r#"{"article":{"host":"h","port":1,"path":"/v1/{id}/{id}"}}"#,
             r#"{"article":{"host":"h","port":1,"path":"/v1/a/{id}?x=1"}}"#,
             r#"{"article":{"host":"h","port":1,"path":"/v1/a/{id}","extra":1}}"#,
+            r#"{"article":{"host":"h","port":1,"path":"/v1/a/{id}","attach_path":"/v1/a/{id}"}}"#,
+            r#"{"article":{"host":"h","port":1,"path":"/v1/a/{id}","attach_path":"/v1/a/{id}?attach"}}"#,
             "not json",
         ] {
             assert!(Owners::parse(bad).is_err(), "{bad}");

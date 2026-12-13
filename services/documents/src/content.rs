@@ -6,15 +6,13 @@
 use sha2::{Digest, Sha256};
 
 pub(crate) const PDF: &str = "application/pdf";
-pub(crate) const MEDIA_TYPES: [&str; 8] = [
+pub(crate) const MEDIA_TYPES: [&str; 6] = [
     PDF,
     "image/png",
     "image/jpeg",
     "text/plain",
     "text/csv",
     "application/json",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 ];
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -44,9 +42,6 @@ pub(crate) fn validate(media_type: &str, bytes: &[u8]) -> Result<(), &'static st
         "application/json" => serde_json::from_slice::<serde::de::IgnoredAny>(bytes)
             .map(drop)
             .map_err(|_| "The content is not valid JSON"),
-        _ if media_type.starts_with("application/vnd.openxmlformats-officedocument.") => {
-            office(bytes)
-        }
         _ => Err("Unsupported media type"),
     }
 }
@@ -161,18 +156,6 @@ fn text(bytes: &[u8]) -> Result<(), &'static str> {
     }
 }
 
-fn office(bytes: &[u8]) -> Result<(), &'static str> {
-    const INVALID: &str = "The content is not a structurally valid Office Open XML package";
-    let tail = &bytes[bytes.len().saturating_sub(65_557)..];
-    if !bytes.starts_with(b"PK\x03\x04")
-        || find(tail, b"PK\x05\x06").is_none()
-        || find(bytes, b"[Content_Types].xml").is_none()
-    {
-        return Err(INVALID);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,7 +234,7 @@ mod tests {
         assert!(
             validate(
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                b"PK\x03\x04nothing"
+                b"PK\x03\x04[Content_Types].xmlPK\x05\x06"
             )
             .is_err()
         );

@@ -25,7 +25,7 @@ use uuid::Uuid;
 #[derive(Serialize)]
 struct GrantView {
     grant: String,
-    redeem_path: &'static str,
+    redeem_path: String,
     expires_at: String,
 }
 
@@ -49,11 +49,13 @@ pub(crate) async fn grant(
         .map_err(db_error)?
         .ok_or_else(not_found)?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let download_id = Uuid::new_v4().to_string();
     let now = DateTime::now().timestamp_millis();
     let ttl = app.config.grant_ttl.as_millis() as i64;
     let expires_at = DateTime::from_millis(now + ttl);
     let stored = GrantRecord {
         id: content::sha256_hex(token.as_bytes()),
+        download_id: download_id.clone(),
         tenant_id: scope.tenant.to_string(),
         organization_id: scope.organization.to_string(),
         actor_id: scope.actor.to_string(),
@@ -77,7 +79,7 @@ pub(crate) async fn grant(
         StatusCode::CREATED,
         &GrantView {
             grant: token,
-            redeem_path: "/v1/documents/downloads/redeem",
+            redeem_path: format!("/v1/documents/downloads/{download_id}"),
             expires_at: rfc3339(expires_at),
         },
     ))
@@ -119,6 +121,7 @@ fn attachment(name: &str) -> HeaderValue {
 pub(crate) async fn redeem(
     State(app): State<App>,
     Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Reply {
@@ -127,17 +130,13 @@ pub(crate) async fn redeem(
         return Err(not_found());
     }
     let hash = content::sha256_hex(request.grant.as_bytes());
+    let download_id = parse_uuid(&id)?.to_string();
     let grant = app
         .store
-        .grant(&hash)
+        .grant(scope, &download_id, &hash)
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
-    if grant.tenant_id != scope.tenant.to_string()
-        || grant.organization_id != scope.organization.to_string()
-    {
-        return Err(not_found());
-    }
     if grant.actor_id != scope.actor.to_string() {
         let entry = AuditRecord::new(
             scope,
@@ -151,9 +150,7 @@ pub(crate) async fn redeem(
         return Err(not_found());
     }
     // Only the bound actor learns that the grant expired.
-    if grant.expires_at <= DateTime::now() {
-        return Err(problem(StatusCode::GONE, "The download grant expired"));
-    }
+    unexpired(&grant)?;
     let record = app
         .store
         .document(scope, &grant.document_id)
@@ -198,6 +195,17 @@ pub(crate) async fn redeem(
             "The stored document failed its integrity check",
         ));
     }
+    unexpired(&grant)?;
+    let current = app
+        .store
+        .document(scope, &record.id)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(not_found)?;
+    if current.revision != record.revision {
+        readable(&app, &headers, scope, &current).await?;
+    }
+    unexpired(&grant)?;
     audit(
         &app,
         scope,
@@ -208,6 +216,7 @@ pub(crate) async fn redeem(
         None,
     )
     .await;
+    unexpired(&grant)?;
     let mut response = (StatusCode::OK, Body::from(bytes)).into_response();
     let map = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&version.media_type) {
@@ -222,4 +231,11 @@ pub(crate) async fn redeem(
         map.insert("X-Document-Sha256", value);
     }
     Ok(no_store(response))
+}
+
+fn unexpired(grant: &GrantRecord) -> Reply<()> {
+    if grant.expires_at <= DateTime::now() {
+        return Err(problem(StatusCode::GONE, "The download grant expired"));
+    }
+    Ok(())
 }

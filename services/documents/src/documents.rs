@@ -1,5 +1,6 @@
 //! Document directory, metadata, versions, references, categories and audit.
 use crate::{
+    content::sha256_hex,
     http::{
         App, Reply, conflict, db_error, invalid, json, not_found, parse_json, parse_uuid, require,
         unavailable,
@@ -10,8 +11,8 @@ use crate::{
         title, valid_category_code, valid_kind,
     },
     owners::Verdict,
-    store::{Mutation, is_duplicate, link_update},
-    uploads::{audit, readable},
+    store::{DirectoryPosition, is_duplicate, link_update},
+    uploads::{attachable, audit, owner_result, readable},
 };
 use axum::{
     Extension,
@@ -20,8 +21,9 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use erp4us_identity::Scope;
-use mongodb::bson::{DateTime, Document, doc};
+use mongodb::bson::{Bson, DateTime, Document, doc};
 use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
 const DEFAULT_LIMIT: i64 = 25;
@@ -98,6 +100,7 @@ pub(crate) async fn directory(
     };
     let mut filter = scoped(scope);
     let mut all: Vec<Document> = Vec::new();
+    let mut authorized = HashMap::new();
 
     match (&query.entity_kind, query.entity_id) {
         (Some(kind), Some(id)) => {
@@ -108,11 +111,10 @@ pub(crate) async fn directory(
                 kind: kind.clone(),
                 id,
             };
-            match app.owners.authorize(&headers, scope, &entity).await {
-                Verdict::Allowed => all.push(doc! { "link_keys": entity.key() }),
-                Verdict::Hidden => return Err(not_found()),
-                Verdict::Unavailable => return Err(unavailable()),
-            }
+            owner_result(app.owners.authorize(&headers, scope, &entity).await)?;
+            let key = entity.key();
+            all.push(doc! { "link_keys": &key });
+            authorized.insert(key, Verdict::Allowed);
         }
         (None, None) => {
             // Without an owner-authorized entity the whole scope is listed, which
@@ -149,29 +151,26 @@ pub(crate) async fn directory(
     if let Some(media_type) = &query.media_type {
         filter.insert("current.media_type", media_type);
     }
-    if let Some(cursor) = &query.cursor {
-        let cursor = decode(cursor)
-            .filter(|cursor| cursor.sort == sort)
-            .ok_or_else(|| bad_request("Invalid cursor"))?;
-        let key = match field {
-            "title_key" => cursor
-                .key
-                .as_str()
-                .map(|text| mongodb::bson::Bson::String(text.to_owned())),
-            _ => cursor
-                .key
-                .as_i64()
-                .map(|millis| mongodb::bson::Bson::DateTime(DateTime::from_millis(millis))),
-        }
-        .ok_or_else(|| bad_request("Invalid cursor"))?;
-        let op = if direction == 1 { "$gt" } else { "$lt" };
-        all.push(doc! { "$or": [
-            { field: { op: key.clone() } },
-            { field: key, "_id": { op: &cursor.id } },
-        ] });
-    }
     if !all.is_empty() {
         filter.insert("$and", all);
+    }
+    let query_key = sha256_hex(format!("{sort}:{filter}").as_bytes());
+    if let Some(cursor) = &query.cursor {
+        let id = Uuid::try_parse(cursor).map_err(|_| bad_request("Invalid cursor"))?;
+        let position = app
+            .store
+            .directory_position(scope, &id.to_string(), &query_key)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| bad_request("Invalid or expired cursor"))?;
+        let op = if direction == 1 { "$gt" } else { "$lt" };
+        filter.insert(
+            "$or",
+            vec![
+                doc! { field: { op: position.key.clone() } },
+                doc! { field: position.key, "_id": { op: position.id } },
+            ],
+        );
     }
     let mut items = app
         .store
@@ -182,27 +181,66 @@ pub(crate) async fn directory(
         )
         .await
         .map_err(db_error)?;
-    let next_cursor = if items.len() as i64 > limit {
+    let more = items.len() as i64 > limit;
+    if more {
         items.truncate(limit as usize);
+    }
+    let position = if more {
         items.last().map(|last| {
             let key = match field {
-                "title_key" => serde_json::Value::String(last.title_key.clone()),
-                "created_at" => last.created_at.timestamp_millis().into(),
-                _ => last.updated_at.timestamp_millis().into(),
+                "title_key" => Bson::String(last.title_key.clone()),
+                "created_at" => Bson::DateTime(last.created_at),
+                _ => Bson::DateTime(last.updated_at),
             };
-            encode(&Cursor {
-                sort: sort.to_owned(),
+            DirectoryPosition {
                 key,
                 id: last.id.clone(),
-            })
+            }
         })
     } else {
         None
     };
+    let visible = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut visible = Vec::new();
+        'documents: for record in &items {
+            let Some(references) = record.references().filter(|refs| !refs.is_empty()) else {
+                continue;
+            };
+            for entity in references {
+                let key = entity.key();
+                let verdict = match authorized.get(&key) {
+                    Some(verdict) => *verdict,
+                    None => {
+                        let verdict = app.owners.authorize(&headers, scope, &entity).await;
+                        authorized.insert(key, verdict);
+                        verdict
+                    }
+                };
+                match verdict {
+                    Verdict::Allowed => {}
+                    Verdict::Hidden => continue 'documents,
+                    Verdict::Unavailable => return Err(unavailable()),
+                }
+            }
+            visible.push(DocumentView::from(record));
+        }
+        Ok(visible)
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    let next_cursor = match position {
+        Some(position) => Some(
+            app.store
+                .save_directory_position(scope, &query_key, position)
+                .await
+                .map_err(db_error)?,
+        ),
+        None => None,
+    };
     Ok(json(
         StatusCode::OK,
         &Page {
-            items: items.iter().map(DocumentView::from).collect(),
+            items: visible,
             next_cursor,
         },
     ))
@@ -251,6 +289,9 @@ pub(crate) async fn patch_document(
         return Err(invalid("Provide title, description or category"));
     }
     let record = load(&app, &headers, scope, &id).await?;
+    if record.revision != request.expected_revision {
+        return Err(conflict("The document revision is stale"));
+    }
     let mut set = doc! { "updated_at": DateTime::now(), "updated_by": scope.actor.to_string() };
     let mut unset = Document::new();
     if let Some(value) = &request.title {
@@ -307,16 +348,8 @@ pub(crate) async fn patch_document(
         .await
         .map_err(db_error)?
     {
-        Mutation::Done => {
-            let updated = app
-                .store
-                .document(scope, &record.id)
-                .await
-                .map_err(db_error)?
-                .ok_or_else(not_found)?;
-            Ok(json(StatusCode::OK, &DocumentView::from(&updated)))
-        }
-        Mutation::NoMatch => Err(conflict("The document revision is stale")),
+        Some(updated) => Ok(json(StatusCode::OK, &DocumentView::from(&updated))),
+        None => Err(conflict("The document revision is stale")),
     }
 }
 
@@ -374,15 +407,15 @@ pub(crate) async fn add_link(
         return Err(invalid("No owner is configured for this reference kind"));
     }
     let record = load(&app, &headers, scope, &id).await?;
-    match app
-        .owners
-        .authorize(&headers, scope, &request.reference)
-        .await
-    {
-        Verdict::Allowed => {}
-        Verdict::Hidden => return Err(not_found()),
-        Verdict::Unavailable => return Err(unavailable()),
+    if record.revision != request.expected_revision {
+        return Err(conflict("The document revision is stale"));
     }
+    attachable(&app, &headers, scope, &record).await?;
+    owner_result(
+        app.owners
+            .can_attach(&headers, scope, &request.reference)
+            .await,
+    )?;
     let key = request.reference.key();
     if record.link_keys.contains(&key) {
         return Ok(json(StatusCode::OK, &DocumentView::from(&record)));
@@ -401,7 +434,7 @@ pub(crate) async fn add_link(
         "$set",
         doc! { "updated_at": DateTime::now(), "updated_by": scope.actor.to_string() },
     );
-    let entry = AuditRecord::new(scope, &record.id, None, "link.add", "added", Some(&key));
+    let entry = AuditRecord::new(scope, &record.id, None, "link.add", "added", None);
     let extra = doc! { "link_keys": { "$ne": &key }, "link_keys.9": { "$exists": false } };
     mutate_links(
         &app,
@@ -432,6 +465,10 @@ pub(crate) async fn remove_link(
     };
     entity.validate().map_err(|_| not_found())?;
     let record = load(&app, &headers, scope, &id).await?;
+    if record.revision != expected_revision {
+        return Err(conflict("The document revision is stale"));
+    }
+    attachable(&app, &headers, scope, &record).await?;
     let key = entity.key();
     if !record.link_keys.contains(&key) {
         return Err(not_found());
@@ -446,14 +483,7 @@ pub(crate) async fn remove_link(
         },
         "$set": { "updated_at": DateTime::now(), "updated_by": scope.actor.to_string() },
     };
-    let entry = AuditRecord::new(
-        scope,
-        &record.id,
-        None,
-        "link.remove",
-        "removed",
-        Some(&key),
-    );
+    let entry = AuditRecord::new(scope, &record.id, None, "link.remove", "removed", None);
     let extra = doc! { "link_keys": &key, "link_keys.1": { "$exists": true } };
     mutate_links(
         &app,
@@ -482,16 +512,8 @@ async fn mutate_links(
         .await
         .map_err(db_error)?
     {
-        Mutation::Done => {
-            let updated = app
-                .store
-                .document(scope, &record.id)
-                .await
-                .map_err(db_error)?
-                .ok_or_else(not_found)?;
-            Ok(json(StatusCode::OK, &DocumentView::from(&updated)))
-        }
-        Mutation::NoMatch => Err(conflict(
+        Some(updated) => Ok(json(StatusCode::OK, &DocumentView::from(&updated))),
+        None => Err(conflict(
             "The document revision is stale or the change no longer applies",
         )),
     }

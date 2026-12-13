@@ -184,6 +184,12 @@ pub(crate) struct DocumentRecord {
     pub(crate) updated_by: String,
 }
 
+impl DocumentRecord {
+    pub(crate) fn references(&self) -> Option<Vec<Entity>> {
+        self.links.iter().map(Link::entity).collect()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct VersionRecord {
     #[serde(rename = "_id")]
@@ -228,6 +234,10 @@ pub(crate) struct UploadRecord {
     pub(crate) sha256: String,
     pub(crate) storage_key: String,
     pub(crate) state: String,
+    #[serde(default)]
+    pub(crate) write_attempts: Option<i32>,
+    #[serde(default)]
+    pub(crate) discarded_keys: Vec<String>,
     pub(crate) claim_until: Option<DateTime>,
     pub(crate) expires_at: DateTime,
     pub(crate) created_at: DateTime,
@@ -254,6 +264,7 @@ pub(crate) struct CategoryRecord {
 pub(crate) struct GrantRecord {
     #[serde(rename = "_id")]
     pub(crate) id: String,
+    pub(crate) download_id: String,
     pub(crate) tenant_id: String,
     pub(crate) organization_id: String,
     pub(crate) actor_id: String,

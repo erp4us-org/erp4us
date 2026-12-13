@@ -9,8 +9,9 @@ mod storage;
 mod store;
 mod uploads;
 
+use erp4us_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
 use std::{env, io, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, signal};
+use tokio::net::TcpListener;
 
 const HARD_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -27,13 +28,13 @@ fn number(name: &str, default: u64, min: u64, max: u64) -> io::Result<u64> {
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    tracing_subscriber::fmt().json().init();
-    let uri = env::var("DOCUMENTS_MONGODB_URI")
-        .map_err(|_| io::Error::other("DOCUMENTS_MONGODB_URI is required"))?;
-    let identity_policy = env::var("ERP4US_IDENTITY_POLICY")
-        .map_err(|_| io::Error::other("ERP4US_IDENTITY_POLICY is required"))?;
-    let issuer_keys = env::var("ERP4US_ISSUER_JWKS")
-        .map_err(|_| io::Error::other("ERP4US_ISSUER_JWKS is required"))?;
+    tracing_subscriber::fmt()
+        .json()
+        .try_init()
+        .map_err(|_| io::Error::other("Could not initialize Documents tracing"))?;
+    let uri = config::required("DOCUMENTS_MONGODB_URI").map_err(io::Error::other)?;
+    let identity_policy = config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?;
+    let issuer_keys = config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?;
     let auth = erp4us_identity::Auth::load(&identity_policy, &issuer_keys)?;
     let max_bytes = number(
         "DOCUMENTS_MAX_BYTES",
@@ -50,7 +51,7 @@ async fn main() -> io::Result<()> {
     let app = http::App {
         store: store::Store::open(&uri)
             .await
-            .map_err(|_| io::Error::other("Cannot open the Documents MongoDB database"))?,
+            .map_err(|_| io::Error::other("Cannot initialize the Documents MongoDB database"))?,
         storage: Arc::new(storage::Storage::from_env(max_bytes)?),
         owners: Arc::new(owners::Owners::from_env()?),
         auth,
@@ -61,26 +62,17 @@ async fn main() -> io::Result<()> {
         .parse()
         .map_err(|_| io::Error::other("ERP4US_BIND must be a socket address"))?;
     let listener = TcpListener::bind(address).await?;
+    let signal = ShutdownSignal::install()?;
     tracing::info!(address = %listener.local_addr()?, "Documents listening");
+    let client = app.store.client().clone();
     let sweeper = tokio::spawn(cleanup::sweep_forever(app.clone(), sweep));
     let result = axum::serve(listener, http::router(app))
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(signal.recv())
         .await;
     sweeper.abort();
+    let _ = sweeper.await;
+    if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
+        tracing::warn!(%error, "Documents storage cleanup did not complete");
+    }
     result
-}
-
-async fn shutdown() {
-    let ctrl_c = async {
-        let _ = signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut stream) = signal::unix::signal(signal::unix::SignalKind::terminate()) {
-            stream.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! { () = ctrl_c => {}, () = terminate => {} }
 }

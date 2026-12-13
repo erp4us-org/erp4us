@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: erp4us Documents
   version: 1.0.0
-  description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound grant redeemed at this service. A reference never grants access; the owning service of each referenced object must authorize the caller. If an owner cannot answer, the request fails closed.
+  description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound URL and grant redeemed at this service. All current references must be readable to return a document or its versions. Upload and link changes additionally require separate attach authorization for the affected references. If an owner cannot answer, the request fails closed.
 security:
   - AccessToken: []
 paths:
@@ -12,7 +12,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
     post:
       operationId: stageDocumentUpload
-      description: Requires documents.upload. Declares a new document or a new version and its expected checksum, size and media type. A repeated command_id with the identical declaration returns the original upload with 200; a different declaration returns 409. A new document needs every reference authorized by its owner; a new version needs read access through an existing reference and an unchanged current version.
+      description: Requires documents.upload and owner read and attach authorization for every proposed or current reference. Declares a new document or a new version and its expected checksum, size and media type. A repeated command_id with the identical declaration returns the original upload with 200 after authorization; a different declaration returns 409. A new version needs an unchanged current version.
       requestBody:
         required: true
         content:
@@ -33,7 +33,7 @@ paths:
       - $ref: '#/components/parameters/Id'
     get:
       operationId: getDocumentUpload
-      description: Requires documents.upload. Only the staging actor can read an upload, to recover after an interruption.
+      description: Requires documents.upload. Only the staging actor can read an upload, to recover after an interruption. Active or expired attempts require current read and attach authorization; released attempts require current read authorization.
       responses:
         '200': { $ref: '#/components/responses/Upload' }
         default: { $ref: '#/components/responses/Failure' }
@@ -44,7 +44,7 @@ paths:
       - $ref: '#/components/parameters/Id'
     put:
       operationId: putDocumentUploadContent
-      description: Requires documents.upload. The Content-Type must equal the declared media type. Size, SHA-256 and the file structure are verified before anything is stored; a rejected body leaves the upload staged for another attempt. Repeating a successful write returns 200.
+      description: Requires documents.upload and current owner read and attach authorization. The Content-Type must equal the declared media type. Size, SHA-256 and the file structure are verified before anything is stored; a rejected body leaves the upload staged for another attempt. Repeating a successful write returns 200, subject to current read authorization if already released.
       requestBody:
         required: true
         content:
@@ -57,6 +57,7 @@ paths:
           application/json: { schema: { type: string, format: binary } }
       responses:
         '200': { $ref: '#/components/responses/Upload' }
+        '409': { description: A write is in flight or the upload reached its retry limit }
         '410': { description: The upload expired }
         '413': { description: The content exceeds the configured maximum }
         '422': { description: 'Content type, size, checksum or structure differs from the declaration' }
@@ -69,7 +70,7 @@ paths:
       - $ref: '#/components/parameters/Id'
     post:
       operationId: finalizeDocumentUpload
-      description: Requires documents.upload. Re-verifies the stored bytes, then atomically publishes the immutable version, the document record and an audit entry. A repeated finalize by the same actor returns the original result with 200. Exactly one concurrent finalize wins a given expected version; the others are rejected with 409.
+      description: Requires documents.upload and current owner read and attach authorization. Re-verifies the stored bytes, then atomically publishes the immutable version, the document record and an audit entry. A repeated finalize by the same actor returns the released version and current readable document with 200. Exactly one concurrent finalize wins a given expected version; other uploads for that version are rejected with 409.
       responses:
         '201': { $ref: '#/components/responses/Released' }
         '200': { $ref: '#/components/responses/Released' }
@@ -84,7 +85,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
     get:
       operationId: listDocuments
-      description: Requires documents.document.read. Listing the whole scope also requires documents.directory.read; filtering by an entity needs that entity authorized by its owner and lists only its documents. Text search matches word prefixes of the title, description and file names. The opaque cursor is stable for the chosen sort.
+      description: Requires documents.document.read. Listing the whole scope also requires documents.directory.read; filtering by an entity requires owner read authorization for that entity. In either mode, rows require current owner read authorization for all of their references. Text search matches word prefixes of the title and current file name. Follow next_cursor even after a short or empty page; each page scans a bounded number of candidates. The opaque cursor is bound to the actor, scope and filters and expires after 15 minutes.
       parameters:
         - in: query
           name: q
@@ -188,7 +189,7 @@ paths:
       - $ref: '#/components/parameters/VersionNumber'
     post:
       operationId: createDocumentDownloadGrant
-      description: Requires documents.version.read and owner authorization. The grant is short-lived and bound to the requesting actor, tenant and organization; the service stores only its hash.
+      description: Requires documents.version.read and owner read authorization. The short-lived Documents URL and grant are bound to the requesting actor, tenant and organization. The service stores only a hash of the grant secret.
       responses:
         '201':
           description: A short-lived grant
@@ -196,13 +197,14 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/DownloadGrant' }
         default: { $ref: '#/components/responses/Failure' }
-  /v1/documents/downloads/redeem:
+  /v1/documents/downloads/{id}:
     parameters:
       - $ref: '#/components/parameters/Tenant'
       - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
     post:
       operationId: redeemDocumentDownloadGrant
-      description: Requires documents.version.read. A grant used by another actor, tenant or organization is not found and leaves a denial audit entry. Owner authorization and the stored SHA-256 are verified again before bytes are returned; a mismatch is never served.
+      description: Requires documents.version.read and the grant secret in the POST body. An unmatched URL or grant, or one used by another actor, tenant or organization, returns 404. Copy attempts within the same tenant and organization leave a denial audit entry. Owner authorization and the stored SHA-256 are verified again before bytes are returned; the URL must still be unexpired.
       requestBody:
         required: true
         content:
@@ -228,7 +230,7 @@ paths:
       - $ref: '#/components/parameters/Id'
     post:
       operationId: addDocumentLink
-      description: Requires documents.link.write. The new reference must be authorized by its owner. Adding an existing reference is idempotent. A document has at most 10 references.
+      description: Requires documents.link.write and owner read and attach authorization for all current references and the new reference. Adding an existing reference with the current revision is idempotent. A document has at most 10 references.
       requestBody:
         required: true
         content:
@@ -254,7 +256,7 @@ paths:
         schema: { type: string, format: uuid }
     delete:
       operationId: removeDocumentLink
-      description: Requires documents.link.write. At least one reference must remain.
+      description: Requires documents.link.write and owner read and attach authorization for all current references, including the one being removed. At least one reference must remain.
       parameters:
         - in: query
           name: expected_revision
@@ -379,8 +381,6 @@ components:
         - text/plain
         - text/csv
         - application/json
-        - application/vnd.openxmlformats-officedocument.wordprocessingml.document
-        - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
     Reference:
       type: object
       required: [kind, id]
@@ -506,7 +506,7 @@ components:
       additionalProperties: false
       properties:
         grant: { type: string, pattern: '^[0-9a-f]{64}$', description: 'A secret bearer value. Never log or share it.' }
-        redeem_path: { type: string }
+        redeem_path: { type: string, description: 'Relative Documents URL for POST redemption. The ID in the path is not a credential.' }
         expires_at: { type: string, format: date-time }
     RedeemGrant:
       type: object

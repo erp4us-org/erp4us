@@ -6,16 +6,19 @@
 use crate::model::{
     ABANDONED, AuditRecord, CLEANED, CategoryRecord, DocumentRecord, GrantRecord, Link,
     MAX_CATEGORIES, REJECTED, RELEASED, STAGED, STORED, UploadRecord, VersionRecord, WRITING,
-    scoped,
+    scoped, search_terms,
 };
 use erp4us_identity::Scope;
+use erp4us_service_runtime::mongo;
 use mongodb::{
     Client, Collection, Database, IndexModel,
-    bson::{DateTime, Document, doc},
+    bson::{Bson, DateTime, Document, doc},
     error::{Error, ErrorKind, WriteFailure},
     options::{ClientOptions, IndexOptions, ReturnDocument},
 };
-use std::time::Duration;
+use serde::{Deserialize, Serialize};
+use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
 
 const TRANSACTION_ATTEMPTS: usize = 3;
 
@@ -28,26 +31,32 @@ pub(crate) struct Store {
     categories: Collection<CategoryRecord>,
     grants: Collection<GrantRecord>,
     audit: Collection<AuditRecord>,
+    directory_cursors: Collection<Document>,
+    ping: Arc<mongo::Ping>,
 }
 
 pub(crate) fn is_duplicate(error: &Error) -> bool {
     matches!(error.kind.as_ref(), ErrorKind::Write(WriteFailure::WriteError(e)) if e.code == 11000)
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Release {
-    Released(i64),
+    Released(Box<DocumentRecord>),
     /// The upload is no longer `stored` and unexpired for this actor.
     NotStored,
-    /// The document moved past the version this upload was staged against.
-    Stale,
+    /// The document changed after its references were authorized.
+    Changed,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Mutation {
-    Done,
-    /// No document matched; the caller classifies why with a read.
-    NoMatch,
+#[derive(Clone, Copy)]
+pub(crate) enum ReleaseDocument<'a> {
+    New(&'a DocumentRecord),
+    Existing(&'a DocumentRecord),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DirectoryPosition {
+    pub(crate) key: Bson,
+    pub(crate) id: String,
 }
 
 fn index(keys: Document, unique: bool, name: &str) -> IndexModel {
@@ -62,6 +71,13 @@ fn index(keys: Document, unique: bool, name: &str) -> IndexModel {
         .build()
 }
 
+fn upload_filter(scope: Scope, id: &str) -> Document {
+    let mut filter = scoped(scope);
+    filter.insert("_id", id);
+    filter.insert("actor_id", scope.actor.to_string());
+    filter
+}
+
 impl Store {
     pub(crate) async fn open(uri: &str) -> mongodb::error::Result<Self> {
         let mut options = ClientOptions::parse(uri).await?;
@@ -74,6 +90,8 @@ impl Store {
             categories: database.collection("document_categories"),
             grants: database.collection("download_grants"),
             audit: database.collection("document_audit"),
+            directory_cursors: database.collection("document_directory_cursors"),
+            ping: Arc::new(mongo::Ping::new(database.clone())),
             database,
         };
         store.ensure_indexes().await?;
@@ -139,6 +157,28 @@ impl Store {
                     false,
                     "uploads_sweep_v1",
                 ),
+                index(
+                    doc! { "state": 1, "first_delete_at": 1 },
+                    false,
+                    "uploads_first_delete_v1",
+                ),
+                index(
+                    doc! { "state": 1, "cleanup_checked_at": 1 },
+                    false,
+                    "uploads_cleanup_recheck_v1",
+                ),
+                IndexModel::builder()
+                    .keys(doc! { "cleanup_checked_at": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("uploads_discarded_recheck_v1".to_owned())
+                            .partial_filter_expression(doc! {
+                                "state": RELEASED,
+                                "discarded_keys.0": { "$exists": true },
+                            })
+                            .build(),
+                    )
+                    .build(),
             ])
             .await?;
         self.categories
@@ -164,14 +204,26 @@ impl Store {
                     .build(),
             )
             .await?;
+        self.directory_cursors
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "expires_at": 1 })
+                    .options(IndexOptions::builder().expire_after(Duration::ZERO).build())
+                    .build(),
+            )
+            .await?;
         Ok(())
     }
 
-    pub(crate) async fn ping(&self) -> mongodb::error::Result<()> {
-        self.database
-            .run_command(doc! { "ping": 1 })
-            .await
-            .map(drop)
+    pub(crate) fn client(&self) -> &Client {
+        self.database.client()
+    }
+
+    pub(crate) async fn ready(&self) -> bool {
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), self.ping.check()).await,
+            Ok(Ok(()))
+        )
     }
 
     pub(crate) async fn audit(&self, record: &AuditRecord) -> mongodb::error::Result<()> {
@@ -200,10 +252,7 @@ impl Store {
         scope: Scope,
         id: &str,
     ) -> mongodb::error::Result<Option<UploadRecord>> {
-        let mut filter = scoped(scope);
-        filter.insert("_id", id);
-        filter.insert("actor_id", scope.actor.to_string());
-        self.uploads.find_one(filter).await
+        self.uploads.find_one(upload_filter(scope, id)).await
     }
 
     pub(crate) async fn live_uploads(&self, scope: Scope) -> mongodb::error::Result<u64> {
@@ -219,13 +268,22 @@ impl Store {
     pub(crate) async fn claim_for_write(
         &self,
         scope: Scope,
-        id: &str,
-        claim_until: DateTime,
-    ) -> mongodb::error::Result<bool> {
+        upload: &UploadRecord,
+        duration: Duration,
+    ) -> mongodb::error::Result<Option<String>> {
         let now = DateTime::now();
-        let mut filter = scoped(scope);
-        filter.insert("_id", id);
-        filter.insert("actor_id", scope.actor.to_string());
+        let claim_until =
+            DateTime::from_millis(now.timestamp_millis() + duration.as_millis() as i64);
+        let key = format!(
+            "{}/{}/{}/{}",
+            scope.tenant,
+            scope.organization,
+            upload.id,
+            Uuid::new_v4()
+        );
+        let mut filter = upload_filter(scope, &upload.id);
+        // The observed key also fences a claim whose predecessor timed out.
+        filter.insert("storage_key", &upload.storage_key);
         filter.insert("expires_at", doc! { "$gt": now });
         filter.insert(
             "$or",
@@ -234,31 +292,40 @@ impl Store {
                 doc! { "state": WRITING, "claim_until": { "$lt": now } },
             ],
         );
+        let mut update = doc! { "$set": {
+            "state": WRITING,
+            "claim_until": claim_until,
+            "storage_key": &key,
+            "write_attempts": upload.write_attempts.unwrap_or(0) + 1,
+        } };
+        // An upload staged by the original draft may have written its original key.
+        if upload.write_attempts != Some(0) {
+            update.insert("$push", doc! { "discarded_keys": &upload.storage_key });
+        }
+        let result = self.uploads.update_one(filter, update).await?;
+        Ok((result.matched_count == 1).then_some(key))
+    }
+
+    pub(crate) async fn finish_write(
+        &self,
+        scope: Scope,
+        id: &str,
+        key: &str,
+        stored: bool,
+    ) -> mongodb::error::Result<bool> {
+        let now = DateTime::now();
+        let mut filter = upload_filter(scope, id);
+        filter.insert("state", WRITING);
+        filter.insert("storage_key", key);
+        filter.insert("claim_until", doc! { "$gt": now });
+        filter.insert("expires_at", doc! { "$gt": now });
+        let state = if stored { STORED } else { STAGED };
         Ok(self
             .uploads
             .update_one(
                 filter,
-                doc! { "$set": { "state": WRITING, "claim_until": claim_until } },
+                doc! { "$set": { "state": state, "claim_until": Bson::Null } },
             )
-            .await?
-            .matched_count
-            == 1)
-    }
-
-    pub(crate) async fn set_upload_state(
-        &self,
-        id: &str,
-        from: &str,
-        to: &str,
-        reason: Option<&str>,
-    ) -> mongodb::error::Result<bool> {
-        let mut set = doc! { "state": to, "claim_until": mongodb::bson::Bson::Null };
-        if let Some(reason) = reason {
-            set.insert("reason", reason);
-        }
-        Ok(self
-            .uploads
-            .update_one(doc! { "_id": id, "state": from }, doc! { "$set": set })
             .await?
             .matched_count
             == 1)
@@ -267,11 +334,22 @@ impl Store {
     /// A stored upload that failed verification is rejected exactly once.
     pub(crate) async fn reject_stored(
         &self,
+        scope: Scope,
         id: &str,
         reason: &str,
     ) -> mongodb::error::Result<bool> {
-        self.set_upload_state(id, STORED, REJECTED, Some(reason))
-            .await
+        let mut filter = upload_filter(scope, id);
+        filter.insert("state", STORED);
+        filter.insert("expires_at", doc! { "$gt": DateTime::now() });
+        Ok(self
+            .uploads
+            .update_one(
+                filter,
+                doc! { "$set": { "state": REJECTED, "reason": reason } },
+            )
+            .await?
+            .matched_count
+            == 1)
     }
 
     // --- finalization --------------------------------------------------
@@ -282,8 +360,7 @@ impl Store {
         &self,
         scope: Scope,
         upload: &UploadRecord,
-        document: Option<&DocumentRecord>,
-        terms: Option<Vec<String>>,
+        document: ReleaseDocument<'_>,
         version: &VersionRecord,
         audit: &AuditRecord,
     ) -> mongodb::error::Result<Release> {
@@ -291,7 +368,7 @@ impl Store {
         loop {
             attempt += 1;
             match self
-                .try_release(scope, upload, document, terms.clone(), version, audit)
+                .try_release(scope, upload, document, version, audit)
                 .await
             {
                 Err(error)
@@ -306,8 +383,7 @@ impl Store {
         &self,
         scope: Scope,
         upload: &UploadRecord,
-        document: Option<&DocumentRecord>,
-        terms: Option<Vec<String>>,
+        document: ReleaseDocument<'_>,
         version: &VersionRecord,
         audit: &AuditRecord,
     ) -> mongodb::error::Result<Release> {
@@ -319,6 +395,7 @@ impl Store {
             filter.insert("_id", &upload.id);
             filter.insert("actor_id", scope.actor.to_string());
             filter.insert("state", STORED);
+            filter.insert("storage_key", &upload.storage_key);
             filter.insert("expires_at", doc! { "$gt": now });
             let released = self
                 .uploads
@@ -335,17 +412,19 @@ impl Store {
             if released.matched_count != 1 {
                 return Ok(Release::NotStored);
             }
-            match document {
-                Some(new) => {
+            let released_document = match document {
+                ReleaseDocument::New(new) => {
                     self.documents.insert_one(new).session(&mut session).await?;
+                    new.clone()
                 }
-                None => {
+                ReleaseDocument::Existing(current) => {
                     let mut filter = scoped(scope);
                     filter.insert("_id", &upload.document_id);
                     filter.insert("current_version", upload.expected_version);
-                    let updated = self
+                    filter.insert("revision", current.revision);
+                    let Some(updated) = self
                         .documents
-                        .update_one(
+                        .find_one_and_update(
                             filter,
                             doc! {
                                 "$set": {
@@ -357,30 +436,32 @@ impl Store {
                                     },
                                     "updated_at": now,
                                     "updated_by": scope.actor.to_string(),
-                                    "search_terms": terms.clone().unwrap_or_default(),
+                                    "search_terms": search_terms(&current.title, &version.file_name),
                                 },
                                 "$inc": { "revision": 1 },
                             },
                         )
+                        .return_document(ReturnDocument::After)
                         .session(&mut session)
-                        .await?;
-                    if updated.matched_count != 1 {
-                        return Ok(Release::Stale);
-                    }
+                        .await?
+                    else {
+                        return Ok(Release::Changed);
+                    };
+                    updated
                 }
-            }
+            };
             self.versions
                 .insert_one(version)
                 .session(&mut session)
                 .await?;
             self.audit.insert_one(audit).session(&mut session).await?;
-            Ok(Release::Released(version.version))
+            Ok(Release::Released(Box::new(released_document)))
         }
         .await;
         match result {
-            Ok(Release::Released(version)) => {
+            Ok(Release::Released(document)) => {
                 session.commit_transaction().await?;
-                Ok(Release::Released(version))
+                Ok(Release::Released(document))
             }
             Ok(other) => {
                 let _ = session.abort_transaction().await;
@@ -394,6 +475,46 @@ impl Store {
     }
 
     // --- documents -----------------------------------------------------
+
+    pub(crate) async fn save_directory_position(
+        &self,
+        scope: Scope,
+        query: &str,
+        position: DirectoryPosition,
+    ) -> mongodb::error::Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let mut record = scoped(scope);
+        record.insert("_id", &id);
+        record.insert("actor_id", scope.actor.to_string());
+        record.insert("query", query);
+        record.insert(
+            "expires_at",
+            DateTime::from_millis(DateTime::now().timestamp_millis() + 900_000),
+        );
+        record.insert("position", mongodb::bson::to_bson(&position)?);
+        self.directory_cursors.insert_one(record).await?;
+        Ok(id)
+    }
+
+    pub(crate) async fn directory_position(
+        &self,
+        scope: Scope,
+        id: &str,
+        query: &str,
+    ) -> mongodb::error::Result<Option<DirectoryPosition>> {
+        let mut filter = scoped(scope);
+        filter.insert("_id", id);
+        filter.insert("actor_id", scope.actor.to_string());
+        filter.insert("query", query);
+        filter.insert("expires_at", doc! { "$gt": DateTime::now() });
+        self.directory_cursors
+            .find_one(filter)
+            .await?
+            .and_then(|mut record| record.remove("position"))
+            .map(mongodb::bson::from_bson)
+            .transpose()
+            .map_err(Into::into)
+    }
 
     pub(crate) async fn document(
         &self,
@@ -434,7 +555,7 @@ impl Store {
         extra_filter: Document,
         update: Document,
         audit: &AuditRecord,
-    ) -> mongodb::error::Result<Mutation> {
+    ) -> mongodb::error::Result<Option<DocumentRecord>> {
         let mut filter = scoped(scope);
         filter.insert("_id", id);
         filter.insert("revision", expected_revision);
@@ -446,29 +567,30 @@ impl Store {
             attempt += 1;
             let mut session = self.database.client().start_session().await?;
             session.start_transaction().await?;
-            let result: mongodb::error::Result<Mutation> = async {
-                let updated = self
+            let result: mongodb::error::Result<Option<DocumentRecord>> = async {
+                let Some(updated) = self
                     .documents
-                    .update_one(filter.clone(), update.clone())
+                    .find_one_and_update(filter.clone(), update.clone())
+                    .return_document(ReturnDocument::After)
                     .session(&mut session)
-                    .await?;
-                if updated.matched_count != 1 {
-                    return Ok(Mutation::NoMatch);
-                }
+                    .await?
+                else {
+                    return Ok(None);
+                };
                 self.audit.insert_one(audit).session(&mut session).await?;
-                Ok(Mutation::Done)
+                Ok(Some(updated))
             }
             .await;
             match result {
-                Ok(Mutation::Done) => match session.commit_transaction().await {
+                Ok(Some(updated)) => match session.commit_transaction().await {
                     Err(error)
                         if attempt < TRANSACTION_ATTEMPTS
                             && error.contains_label("TransientTransactionError") => {}
-                    other => return other.map(|()| Mutation::Done),
+                    other => return other.map(|()| Some(updated)),
                 },
-                Ok(other) => {
+                Ok(None) => {
                     let _ = session.abort_transaction().await;
-                    return Ok(other);
+                    return Ok(None);
                 }
                 Err(error) => {
                     let _ = session.abort_transaction().await;
@@ -579,8 +701,16 @@ impl Store {
         self.grants.insert_one(grant).await.map(drop)
     }
 
-    pub(crate) async fn grant(&self, hash: &str) -> mongodb::error::Result<Option<GrantRecord>> {
-        self.grants.find_one(doc! { "_id": hash }).await
+    pub(crate) async fn grant(
+        &self,
+        scope: Scope,
+        download_id: &str,
+        hash: &str,
+    ) -> mongodb::error::Result<Option<GrantRecord>> {
+        let mut filter = scoped(scope);
+        filter.insert("_id", hash);
+        filter.insert("download_id", download_id);
+        self.grants.find_one(filter).await
     }
 
     // --- sweeper ---------------------------------------------------------
@@ -651,6 +781,36 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn cleaned_pending_recheck(
+        &self,
+        before: DateTime,
+        limit: i64,
+    ) -> mongodb::error::Result<Vec<UploadRecord>> {
+        self.uploads_where(
+            doc! { "state": CLEANED, "$or": [
+                { "cleanup_checked_at": Bson::Null },
+                { "cleanup_checked_at": { "$lt": before } },
+            ] },
+            limit,
+        )
+        .await
+    }
+
+    pub(crate) async fn released_with_discarded_keys(
+        &self,
+        before: DateTime,
+        limit: i64,
+    ) -> mongodb::error::Result<Vec<UploadRecord>> {
+        self.uploads_where(
+            doc! { "state": RELEASED, "discarded_keys.0": { "$exists": true }, "$or": [
+                { "cleanup_checked_at": Bson::Null },
+                { "cleanup_checked_at": { "$lt": before } },
+            ] },
+            limit,
+        )
+        .await
+    }
+
     async fn uploads_where(
         &self,
         filter: Document,
@@ -667,7 +827,7 @@ impl Store {
     pub(crate) async fn mark_first_delete(&self, id: &str) -> mongodb::error::Result<()> {
         self.uploads
             .update_one(
-                doc! { "_id": id, "state": ABANDONED },
+                doc! { "_id": id, "state": ABANDONED, "first_delete_at": Bson::Null },
                 doc! { "$set": { "first_delete_at": DateTime::now() } },
             )
             .await
@@ -677,8 +837,18 @@ impl Store {
     pub(crate) async fn mark_cleaned(&self, id: &str) -> mongodb::error::Result<()> {
         self.uploads
             .update_one(
-                doc! { "_id": id, "state": ABANDONED },
-                doc! { "$set": { "state": CLEANED } },
+                doc! { "_id": id, "state": { "$in": [ABANDONED, CLEANED] } },
+                doc! { "$set": { "state": CLEANED, "cleanup_checked_at": DateTime::now() } },
+            )
+            .await
+            .map(drop)
+    }
+
+    pub(crate) async fn mark_discarded_checked(&self, id: &str) -> mongodb::error::Result<()> {
+        self.uploads
+            .update_one(
+                doc! { "_id": id, "state": RELEASED },
+                doc! { "$set": { "cleanup_checked_at": DateTime::now() } },
             )
             .await
             .map(drop)

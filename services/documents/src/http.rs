@@ -189,8 +189,8 @@ async fn authorize(
 }
 
 async fn ready(State(app): State<App>) -> StatusCode {
-    let (store, storage) = tokio::join!(app.store.ping(), app.storage.ping());
-    if store.is_ok() && storage.is_ok() {
+    let (store, storage) = tokio::join!(app.store.ready(), app.storage.ping());
+    if store && storage.is_ok() {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -229,7 +229,7 @@ pub(crate) fn router(app: App) -> Router {
                 .merge(post(d::create_category).route_layer(guard("documents.category.manage"))),
         )
         .route(
-            "/v1/documents/downloads/redeem",
+            "/v1/documents/downloads/{id}",
             post(dl::redeem).route_layer(guard("documents.version.read")),
         )
         .route(

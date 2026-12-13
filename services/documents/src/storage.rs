@@ -2,8 +2,8 @@
 //!
 //! Requests go through the AWS SDK for Rust, as in Master Data's Article image
 //! storage; the endpoint is operator-selected and path-style. Keys are chosen by
-//! the service for one upload attempt and never returned to clients. Writes are
-//! create-only (`If-None-Match: *`) and never replace an object. Credentials
+//! the service for one claimed write and never returned to clients. Writes use
+//! `If-None-Match: *` and never reuse a key after an uncertain PUT. Credentials
 //! stay server-side and are not logged or printed by `Debug`.
 use aws_sdk_s3::{
     Client,
@@ -139,7 +139,9 @@ impl Storage {
             // The service verifies its own SHA-256 of the exact bytes.
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
-            .retry_config(RetryConfig::standard().with_max_attempts(2))
+            // A retry is a new application claim. Do not retry a PUT at the
+            // transport layer against a potentially live key.
+            .retry_config(RetryConfig::standard().with_max_attempts(1))
             .timeout_config(
                 TimeoutConfig::builder()
                     .connect_timeout(CONNECT_TIMEOUT)
@@ -183,12 +185,21 @@ impl Storage {
             .await
             .map(drop)
             .map_err(|error| match status(&error) {
-                Some(409 | 412) => StorageError::Exists,
+                Some(412) => StorageError::Exists,
                 _ => failed("write", &error),
             })
     }
 
     pub(crate) async fn get(&self, key: &str) -> Result<Vec<u8>, StorageError> {
+        tokio::time::timeout(OPERATION_TIMEOUT, self.read_bytes(key))
+            .await
+            .map_err(|_| {
+                tracing::warn!("Object storage read timed out");
+                StorageError::Unavailable
+            })?
+    }
+
+    async fn read_bytes(&self, key: &str) -> Result<Vec<u8>, StorageError> {
         let output = self
             .client
             .get_object()

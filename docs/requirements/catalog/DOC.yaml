@@ -30,6 +30,7 @@
   - 45
   prs:
   - 552
+  - 589
   contracts:
   - contracts/openapi/documents-v1.yaml
   tests:
