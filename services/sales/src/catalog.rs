@@ -149,8 +149,8 @@ mod tests {
                     );
                     metadata.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
                     let body = match case {
-                        "at limit" => format!("{:<width$}", "true", width = 64 * 1024),
-                        "oversize" => format!("{:<width$}", "true", width = 64 * 1024 + 1),
+                        "at limit" => format!("true{}", " ".repeat(64 * 1024 - 4)),
+                        "oversize" => format!("true{}", " ".repeat(64 * 1024 - 3)),
                         "invalid JSON" => "{".into(),
                         "duplicate content type" => {
                             metadata.append(
