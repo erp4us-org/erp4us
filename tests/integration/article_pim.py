@@ -87,18 +87,39 @@ WEBP = base64.b64decode(
 )
 
 
+def server_environment(mongo_uri, port):
+    return {
+        "PATH": os.environ["PATH"], "MASTER_DATA_MONGODB_URI": mongo_uri,
+        "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
+        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "ERP4US_BIND": f"127.0.0.1:{port}",
+    }
+
+
+def invalid_startup_checks(mongo_uri):
+    marker = "synthetic-private-config"
+    cases = (
+        ("MASTER_DATA_MONGODB_URI", "", "MASTER_DATA_MONGODB_URI"),
+        ("MASTER_DATA_MONGODB_URI", f"wrong-scheme://{marker}@127.0.0.1", "InvalidConfiguration"),
+        ("ERP4US_BIND", marker, "ERP4US_BIND must be a socket address"),
+        ("MASTER_DATA_IMAGE_STORAGE_ENDPOINT", "http://127.0.0.1:3900",
+         "MASTER_DATA_IMAGE_STORAGE_BUCKET is required"),
+    )
+    for key, value, diagnostic in cases:
+        env = server_environment(mongo_uri, 0)
+        env[key] = value
+        result = subprocess.run([str(BINARY)], env=env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 1 and diagnostic in result.stderr, (key, result.returncode)
+        assert marker not in result.stderr + result.stdout, (key, "configuration leaked")
+
+
 @contextmanager
 def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None,
                 startup_timeout=30):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    env = {
-        "PATH": os.environ["PATH"], "MASTER_DATA_MONGODB_URI": mongo_uri,
-        "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
-        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
-        "ERP4US_BIND": f"127.0.0.1:{port}",
-    }
+    env = server_environment(mongo_uri, port)
     if s3 is not None:
         secret_file = Path(directory) / "s3-secret"
         secret_file.write_text(secret or s3.secret_key)
@@ -136,8 +157,11 @@ def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None,
                     sleep(0.1)
             print(f"Master Data listening after {monotonic() - started:.1f}s ({log})", flush=True)
             yield port
+            proc.terminate()
+            assert proc.wait(timeout=10) == 0, f"Master Data failed to drain on SIGTERM ({log})"
         finally:
-            proc.kill()
+            if proc.poll() is None:
+                proc.kill()
     if s3 is not None:
         assert s3.secret_key not in output.read_text(), "secret leaked into service log"
 
@@ -769,6 +793,7 @@ def main():
         with master_data(uri, directory, s3, startup_timeout=60) as port:
             call = Client(port)
             started = perf_counter()
+            call.ok(204, "GET", "/health/ready", bearer=False)
             assert call.ok(200, "GET", "/v1/articles/" + "00000000-0538-4000-8000-000000000001")["sku"] == "BULK-00001"
             bulk_checks(call)
             performance_report(call, mongo, internal)
@@ -816,6 +841,7 @@ def main():
         # Optional storage: everything but image bytes keeps working without S3.
         with master_data(uri, directory, None, log="no-storage.log") as port:
             call = Client(port)
+            call.ok(204, "GET", "/health/ready", bearer=False)
             listing = call.ok(200, "GET", f"/v1/articles/{image_article['id']}/images")
             assert listing["storage"]["configured"] is False and len(listing["items"]) == 2
             assert call("GET", f"/v1/articles/{image_article['id']}/images/{primary}/content")[0] == 503
@@ -825,6 +851,7 @@ def main():
             assert call.ok(200, "POST", f"/v1/articles/{fresh['id']}/change-lifecycle",
                            {"expected_revision": 1, "lifecycle": "blocked", "reason": "Test"})["lifecycle"] == "blocked"
             assert catalog(call, query="without storage")["items"][0]["sku"] == "NO-STORAGE-1"
+        invalid_startup_checks(uri)
     print("Master Data article PIM integration passed")
 
 
