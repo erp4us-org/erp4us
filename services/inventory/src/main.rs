@@ -1,6 +1,8 @@
 //! Inventory runtime plus the preserved trusted, one-shot stock fixture adapter.
+use erp4us_service_runtime::telemetry;
+use futures_util::FutureExt;
 use mongodb::{
-    Client, ClientSession, Collection, Database,
+    Client, ClientSession, Database,
     bson::{DateTime, Document, doc},
     error::Error,
 };
@@ -16,8 +18,13 @@ mod cancellation;
 mod consumer;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod dispatch;
+#[cfg(test)]
+#[path = "../../../tests/integration/exact_handoff_broker.rs"]
+mod exact_handoff_broker;
+mod legacy_stock;
 mod material_plan;
 mod netting;
+mod owner_http;
 mod preview;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod production_wire;
@@ -28,6 +35,13 @@ mod query;
     feature = "preview-receiving-proof"
 ))]
 mod receipt;
+#[cfg(test)]
+#[path = "../../../tests/integration/receipt_transport.rs"]
+mod receipt_transport_fixture;
+mod stock_admission;
+mod stock_identity;
+mod stock_threshold;
+mod warehouse;
 
 #[derive(Deserialize)]
 #[serde(tag = "contract", deny_unknown_fields, rename_all_fields = "camelCase")]
@@ -44,8 +58,9 @@ enum Command {
     #[serde(rename = "cancel-stock-line.v1")]
     Cancel { order_id: Uuid, line_id: Uuid },
 }
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
 enum Unit {
+    #[default]
     #[serde(rename = "EA")]
     Each,
 }
@@ -67,33 +82,22 @@ async fn reserve(
     stock_key: Document,
     requested: i32,
 ) -> mongodb::error::Result<Allocation> {
-    let stock = db.collection::<Document>("balances");
-    let reservations = db.collection::<Document>("reservations");
-    let mut session = db.client().start_session().await?;
-    session
-        .start_transaction()
-        .and_run2(async |session| {
-            allocate(
-                session,
-                &stock,
-                &reservations,
-                &stock_key,
-                &line_key,
-                requested,
-            )
-            .await
-        })
-        .await
+    stock_admission::transaction(
+        &db,
+        (&db, stock_key, line_key),
+        |session, (db, stock, line)| allocate(session, db, stock, line, requested).boxed(),
+    )
+    .await
 }
 
 async fn allocate(
     session: &mut ClientSession,
-    stock: &Collection<Document>,
-    reservations: &Collection<Document>,
+    db: &Database,
     stock_key: &Document,
     line_key: &Document,
     requested: i32,
 ) -> mongodb::error::Result<Allocation> {
+    let reservations = db.collection::<Document>("reservations");
     let line_filter = doc! { "_id": line_key };
     if let Some(old) = reservations
         .find_one(line_filter)
@@ -108,6 +112,8 @@ async fn allocate(
             outstanding: old.get_i32("outstanding").map_err(Error::custom)?,
         });
     }
+    stock_admission::legacy(db, stock_key, session).await?;
+    let stock = db.collection::<Document>("balances");
     let stock_filter = doc! { "_id": stock_key };
     let balance = stock
         .find_one(stock_filter.clone())
@@ -115,13 +121,10 @@ async fn allocate(
         .await?;
     let available = balance
         .as_ref()
-        .map(|b| b.get_i32("available"))
+        .map(legacy_stock::available)
         .transpose()
         .map_err(Error::custom)?
         .unwrap_or(0);
-    if available < 0 {
-        return Err(Error::custom("invalid stock balance"));
-    }
     let reserved = requested.min(available);
     let outstanding = requested - reserved;
     if reserved > 0 {
@@ -135,7 +138,11 @@ async fn allocate(
         "reserved": reserved, "outstanding": outstanding, "schemaVersion": 1,
         "createdAt": DateTime::now(), "actor": "inventory.local-fixture",
     };
-    reservations.insert_one(record).session(session).await?;
+    reservations
+        .insert_one(record)
+        .session(session)
+        .await
+        .map_err(stock_admission::retry_first_write)?;
     Ok(Allocation {
         reserved,
         outstanding,
@@ -162,39 +169,113 @@ async fn run() -> Result<(), &'static str> {
     }
     let command: Command =
         serde_json::from_slice(&bytes).map_err(|_| "invalid Inventory command")?;
-    let db = Client::with_uri_str(uri)
+    let client = Client::with_uri_str(uri)
         .await
-        .map_err(|_| "invalid Inventory connection")?
-        .database("inventory");
-    let reply = match command {
-        Command::Confirmed {order_id, line_id, warehouse_id, article_id, unit: Unit::Each, quantity} => {
-            if quantity <= 0 { return Err("quantity must be positive"); }
-            let key = line_key(&scope, order_id, line_id);
-            let mut stock_key = scope;
-            stock_key.extend(doc! { "warehouseId": warehouse_id.to_string(), "articleId": article_id.to_string(), "unit": "EA" });
-            let allocation = reserve(db, key, stock_key, quantity).await.map_err(|_| "reservation not acknowledged")?;
-            serde_json::to_string(&allocation)
-        }
-        Command::Cancel {order_id, line_id} => {
-            let release = cancellation::cancel(&db, line_key(&scope, order_id, line_id)).await.map_err(|_| "cancellation not acknowledged")?;
-            serde_json::to_string(&release)
-        }
-    }.map_err(|_| "cannot encode result")?;
+        .map_err(|_| "invalid Inventory connection")?;
+    let reply = async {
+        let db = client.database("inventory");
+        let encoded = match command {
+            Command::Confirmed {
+                order_id,
+                line_id,
+                warehouse_id,
+                article_id,
+                unit: Unit::Each,
+                quantity,
+            } => {
+                if quantity <= 0 {
+                    return Err("quantity must be positive");
+                }
+                let key = line_key(&scope, order_id, line_id);
+                let mut stock_key = scope;
+                stock_key.extend(doc! {
+                    "warehouseId": warehouse_id.to_string(),
+                    "articleId": article_id.to_string(),
+                    "unit": "EA",
+                });
+                let allocation = reserve(db, key, stock_key, quantity)
+                    .await
+                    .map_err(|_| "reservation not acknowledged")?;
+                serde_json::to_string(&allocation)
+            }
+            Command::Cancel { order_id, line_id } => {
+                let release = cancellation::cancel(&db, line_key(&scope, order_id, line_id))
+                    .await
+                    .map_err(|_| "cancellation not acknowledged")?;
+                serde_json::to_string(&release)
+            }
+        };
+        encoded.map_err(|_| "cannot encode result")
+    }
+    .await;
+    // Let the driver finish session cleanup before Tokio tears down its pool workers.
+    client.shutdown().await;
+    let reply = reply?;
     println!("{reply}");
     Ok(())
 }
 async fn run_role(mode: Option<&str>) -> io::Result<()> {
     let execution = preview::execution_warehouse()?;
+    let automation = preview::automation_warehouse()?;
+    let production = preview::automation_production_enabled(automation, execution)?;
+    if let Some(warehouse) = automation {
+        if execution.is_some() {
+            return Err(io::Error::other(
+                "Inventory proof modes are mutually exclusive",
+            ));
+        }
+        return match mode {
+            Some("serve") => query::serve(None, Some(warehouse), production).await,
+            Some("seed-preview") => preview::seed(Some(warehouse)).await,
+            Some("provision-consumer") => consumer::provision(warehouse).await,
+            Some("consume") => consumer::consume(warehouse).await,
+            Some("relay-plans") => material_plan::handoff::relay(warehouse).await,
+            #[cfg(feature = "preview-receiving-proof")]
+            Some("relay-automation-receipts") => {
+                query::require_receiving_proof()?;
+                receipt::relay_automation_receipts(warehouse).await
+            }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("automation-production-provision") if production => {
+                receipt::execution::provision_production(warehouse).await
+            }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("automation-production-worker") if production => {
+                receipt::execution::run_production(warehouse).await
+            }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("execution-provision") if production => {
+                receipt::execution::Role::Provision.run(warehouse).await
+            }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("dispatch-worker") if production => {
+                receipt::execution::Role::Dispatch.run(warehouse).await
+            }
+            #[cfg(feature = "preview-execution-proof")]
+            Some("dispatch-result-relay") if production => {
+                receipt::execution::Role::DispatchRelay.run(warehouse).await
+            }
+            _ => Err(io::Error::other(
+                "Unsupported Inventory Automation proof role",
+            )),
+        };
+    }
     match mode {
         None if execution.is_some() => Err(io::Error::other(
             "Inventory execution requires an explicit role",
         )),
         None => run().await.map_err(io::Error::other),
-        Some("serve") => query::serve(execution).await,
+        Some("serve") => query::serve(execution, None, false).await,
+        Some("provision-stock-threshold") => stock_threshold::provision().await,
+        Some("provision-warehouse") => warehouse::provision().await,
         Some("seed-preview") => preview::seed(execution).await,
-        Some("provision-consumer") => consumer::provision().await,
-        Some("consume") => consumer::consume().await,
-        Some("relay-plans") => material_plan::handoff::relay().await,
+        Some("provision-consumer") => consumer::provision(preview::Warehouse::load_legacy()?).await,
+        Some("consume") => consumer::consume(preview::Warehouse::load_legacy()?).await,
+        Some("relay-plans") => {
+            material_plan::handoff::relay(preview::Warehouse::load_legacy()?).await
+        }
+        Some("relay-exact-plans") => material_plan::relay_exact().await,
+        Some("relay-shortage-notifications") => material_plan::shortage_notification::run().await,
         Some(_role) => {
             #[cfg(feature = "preview-execution-proof")]
             if let Some(role) = receipt::execution::Role::from_arg(_role) {
@@ -211,8 +292,11 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let mode = env::args().nth(1);
-    if mode.is_some() {
-        tracing_subscriber::fmt().json().init();
+    if mode.is_some()
+        && let Err(error) = telemetry::init_json()
+    {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
     }
     match run_role(mode.as_deref()).await {
         Ok(()) => ExitCode::SUCCESS,

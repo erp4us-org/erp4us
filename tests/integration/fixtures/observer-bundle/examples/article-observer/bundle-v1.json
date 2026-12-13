@@ -1,0 +1,13 @@
+{
+  "bundleVersion": "1",
+  "backendRepository": "erp4us-org/erp4us",
+  "backendRevision": "54c17254677c7159e20c502fc682baeb0cc23194",
+  "files": {
+    "examples/article-observer/health.openapi.json": "0c64439ae3dd9677b509d4355a3551c96d9a5696cf1d85c09cbbf9313faf7a74",
+    "examples/article-observer/manifest.json": "49df64cd7c0df4d3bb646a5aefc9d09091e1ef20441abae6c2fce7fa01d05d68",
+    "examples/article-observer/service-manifest-v1.schema.json": "95c8049085101f7822dc8eca1b1b31e4110677410190d49428e511f75b186d97",
+    "examples/nats/article-registered-v1.json": "c82e174cd7e8b6176e966082b81720eab53a2c14f2c31054521cf66e79434245",
+    "schemas/nats-article-registered-v1.json": "ee89d81666c6288db759a1e4837d05449fea25d81ee6db37e9e064a13f978960",
+    "schemas/nats-envelope-v1.json": "ec56ac2f3e14bb92d4e36d38f46c8afd8ac7c43942a8bdda38c817634d25eeb3"
+  }
+}

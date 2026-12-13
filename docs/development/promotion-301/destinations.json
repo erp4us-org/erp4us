@@ -1,0 +1,10 @@
+{
+  "article-delivery": "ghcr.io/erp4us-org/erp4us-runtime-article-delivery",
+  "diagnostics": "ghcr.io/erp4us-org/erp4us-runtime-diagnostics",
+  "inventory": "ghcr.io/erp4us-org/erp4us-runtime-inventory",
+  "manufacturing": "ghcr.io/erp4us-org/erp4us-runtime-manufacturing",
+  "master-data": "ghcr.io/erp4us-org/erp4us-runtime-master-data",
+  "procurement": "ghcr.io/erp4us-org/erp4us-runtime-procurement",
+  "registry": "ghcr.io/erp4us-org/erp4us-runtime-registry",
+  "sales": "ghcr.io/erp4us-org/erp4us-runtime-sales"
+}

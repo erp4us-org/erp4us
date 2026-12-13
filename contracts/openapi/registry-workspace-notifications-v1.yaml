@@ -1,0 +1,167 @@
+openapi: 3.1.0
+info:
+  title: Workspace Inventory shortage inbox
+  version: 1.0.0
+  description: >
+    Opt-in Registry projection of Inventory's frozen material shortage alerts.
+    All operations require inventory.material-plan.read and manufacturing.plan.read
+    in the selected tenant and company; personal state is bound to the verified actor.
+    Responses are non-cacheable. Inventory remains the owner of shortage evidence.
+security:
+  - bearer: []
+paths:
+  /v1/workspace/notifications:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listWorkspaceNotifications
+      description: >
+        Newest occurrence first to millisecond precision, breaking ties by descending notification ID.
+        Follow nextCursor with the same scope. Pages are live and can change on expiry
+        or arrival of events; a cursor grants no access. Empty means no retained alerts
+        on this page of the caught-up projection.
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+        - in: query
+          name: cursor
+          schema: { $ref: '#/components/schemas/Cursor' }
+      responses:
+        '200':
+          description: A page of retained alerts and the caller's personal state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Page' }
+        '400': { description: Invalid scope selector or query }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing grant or outside the inbox's configured company }
+        '429': { description: Too many concurrent inbox requests }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/workspace/notifications/count:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: countWorkspaceNotifications
+      responses:
+        '200':
+          description: Total and unread counts among up to the 1,000 most recent retained alerts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Count' }
+        '400': { description: Invalid scope selector }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing grant or outside the inbox's configured company }
+        '429': { description: Too many concurrent inbox requests }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/workspace/notifications/{notificationId}/state:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - in: path
+        name: notificationId
+        required: true
+        schema: { $ref: '#/components/schemas/Id' }
+    put:
+      operationId: advanceWorkspaceNotificationState
+      description: >
+        Idempotently advances only the verified caller's state from unread to read
+        or acknowledged. Acknowledgment implies read; a later read cannot undo
+        acknowledgment. This does not resolve a shortage or update an owner record.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [state]
+              properties:
+                state: { enum: [read, acknowledged] }
+      responses:
+        '204': { description: Personal state advanced or already at the requested state or higher }
+        '400': { description: 'Invalid scope selector, notification ID or JSON' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing grant or outside the inbox's configured company }
+        '404': { description: No retained notification with this ID in the verified scope }
+        '408': { description: Deadline reading the request body }
+        '413': { description: Request body exceeds 256 bytes }
+        '415': { description: Expected JSON content type }
+        '422': { description: Unsupported state or request shape }
+        '429': { description: Too many concurrent inbox requests }
+        '503': { $ref: '#/components/responses/Unavailable' }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  parameters:
+    Tenant:
+      { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/Id' } }
+    Organization:
+      { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/Id' } }
+  responses:
+    Unavailable:
+      description: >
+        Inbox disabled, waiting on broker catch-up, or the broker or durable projection could not
+        be verified. Treat this as unavailable; do not render an empty inbox or zero count.
+  schemas:
+    Id:
+      type: string
+      format: uuid
+      pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
+      not: { const: '00000000-0000-0000-0000-000000000000' }
+    Cursor:
+      type: string
+      minLength: 1
+      maxLength: 64
+      description: Opaque position returned by the inbox.
+    Page:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items: { $ref: '#/components/schemas/Notification' }
+        nextCursor:
+          anyOf:
+            - $ref: '#/components/schemas/Cursor'
+            - type: 'null'
+    Count:
+      type: object
+      required: [total, unread, truncated]
+      properties:
+        total: { type: integer, minimum: 0, maximum: 1000 }
+        unread: { type: integer, minimum: 0, maximum: 1000 }
+        truncated:
+          type: boolean
+          description: True if older retained alerts were excluded; unread may be a lower bound.
+    Notification:
+      type: object
+      required: [id, code, category, severity, occurredAt, correlationId, parameters, evidence, state]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        code: { const: inventory.material-shortage }
+        category: { const: business-alert }
+        severity: { const: warning }
+        occurredAt: { type: string, format: date-time }
+        correlationId: { $ref: '#/components/schemas/Id' }
+        parameters:
+          type: object
+          required: [uncoveredMaterials]
+          properties:
+            uncoveredMaterials: { type: integer, minimum: 1, maximum: 256 }
+        evidence:
+          type: object
+          required: [kind, orderId, lineId, planId, path]
+          properties:
+            kind: { const: frozen-material-shortages }
+            orderId: { $ref: '#/components/schemas/Id' }
+            lineId: { $ref: '#/components/schemas/Id' }
+            planId: { $ref: '#/components/schemas/Id' }
+            path:
+              type: string
+              description: Relative path to Inventory's separately authorized historical evidence.
+              pattern: '^/v1/inventory/reservations/[a-f0-9-]+/[a-f0-9-]+/material-plan/[a-f0-9-]+/shortages$'
+        state: { enum: [unread, read, acknowledged] }

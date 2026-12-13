@@ -1,0 +1,25 @@
+[
+  {
+    "tenant_id": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+    "organization_id": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
+    "tenant_name": "NovaMotion",
+    "organization_name": "NovaMotion Drives"
+  },
+  {
+    "tenant_id": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+    "organization_id": "8af68084-19d6-4e31-8203-f9f4708b9bee",
+    "tenant_name": "NovaMotion",
+    "organization_name": "NovaMotion Field Service"
+  },
+  {
+    "tenant_id": "a260610d-ebcf-4bb7-b871-9d221ace30a8",
+    "organization_id": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
+    "tenant_name": "External Example"
+  },
+  {
+    "tenant_id": "a260610d-ebcf-4bb7-b871-9d221ace30a8",
+    "organization_id": "8af68084-19d6-4e31-8203-f9f4708b9bee",
+    "tenant_name": "External Example",
+    "organization_name": "Unassigned Example"
+  }
+]

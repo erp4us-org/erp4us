@@ -124,7 +124,7 @@
       "status": "proposed",
       "priority": "P2",
       "milestone": "M4",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-01",
         "SC-03"
@@ -138,7 +138,11 @@
         "UOM-001"
       ],
       "issues": [
-        46
+        46,
+        438,
+        439,
+        440,
+        441
       ],
       "prs": [],
       "tests": [],
@@ -286,8 +290,13 @@
         17,
         45
       ],
-      "prs": [],
-      "tests": [],
+      "prs": [
+        552,
+        589
+      ],
+      "tests": [
+        "tests/integration/documents.py"
+      ],
       "evidence": []
     },
     {
@@ -965,7 +974,7 @@
       "status": "proposed",
       "priority": "P2",
       "milestone": "M4",
-      "revision": 1,
+      "revision": 2,
       "scenarios": [
         "SC-02",
         "SC-03",
@@ -985,7 +994,8 @@
         "UOM-001"
       ],
       "issues": [
-        46
+        46,
+        441
       ],
       "prs": [],
       "tests": [],
@@ -1420,10 +1430,20 @@
       ],
       "issues": [
         41,
-        53
+        53,
+        435,
+        436,
+        437,
+        463,
+        504
       ],
-      "prs": [],
-      "tests": [],
+      "prs": [
+        464
+      ],
+      "tests": [
+        "tests/contracts/check.py",
+        "tests/integration/article_classification.py"
+      ],
       "evidence": []
     },
     {
@@ -1609,7 +1629,9 @@
         "INV-001"
       ],
       "issues": [
-        47
+        47,
+        439,
+        440
       ],
       "prs": [],
       "tests": [],

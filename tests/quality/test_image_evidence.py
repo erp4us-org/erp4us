@@ -7,13 +7,13 @@ from hashlib import sha256
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts/quality/image-evidence.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/quality/image_evidence.py"
 SPEC = importlib.util.spec_from_file_location("image_evidence", SCRIPT)
 evidence = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(evidence)
 
 
-def build_archive(*, omit_sbom=False, wrong_subject=False):
+def build_archive(*, omit_sbom=False, wrong_subject=False, arch="arm64", config=None):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         def add(name, raw):
@@ -27,8 +27,11 @@ def build_archive(*, omit_sbom=False, wrong_subject=False):
             add(f"blobs/sha256/{digest}", raw)
             return {"digest": f"sha256:{digest}", "mediaType": media_type, "size": len(raw)}
 
-        image = blob({"schemaVersion": 2, "layers": []})
-        image["platform"] = {"os": "linux", "architecture": "arm64", "variant": "v8"}
+        manifest = {"schemaVersion": 2, "layers": []}
+        if config is not None:
+            manifest["config"] = blob(config, "application/vnd.oci.image.config.v1+json")
+        image = blob(manifest)
+        image["platform"] = {"os": "linux", "architecture": arch}
         digest = image["digest"]
         predicates = ["https://slsa.dev/provenance/v1"]
         if not omit_sbom:

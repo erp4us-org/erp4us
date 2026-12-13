@@ -8,6 +8,13 @@ use uuid::Uuid;
 
 pub(super) const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
 const SOURCE: &str = "erp4us.inventory";
+pub(super) const AUTOMATION_SCOPE: Scope = Scope {
+    tenant_id: uuid::uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5"),
+    organization_id: uuid::uuid!("feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1"),
+};
+// The v1 fact has no destination field. This binding is valid only for the
+// isolated publisher/consumer pair and its single configured warehouse.
+pub(super) const AUTOMATION_WAREHOUSE: Uuid = uuid::uuid!("a295097f-937a-4fcb-99c8-6bf86ca3ad98");
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +166,28 @@ pub(super) struct AuthorizedPlan {
     pub message_id: Uuid,
     pub plan: PlanNetted,
     pub origin: Origin,
+    pub warehouse_id: Option<Uuid>,
+}
+
+impl AuthorizedPlan {
+    pub(super) fn bind_automation(&mut self) -> bool {
+        if self.scope != AUTOMATION_SCOPE
+            || self.origin.actor_kind != "user"
+            || !self.plan.is_automation()
+        {
+            return false;
+        }
+        self.warehouse_id = Some(AUTOMATION_WAREHOUSE);
+        true
+    }
+}
+
+impl PlanNetted {
+    pub(super) fn is_automation(&self) -> bool {
+        self.bom.sku == "NM2-AUT-00002"
+            && self.bom.revision == "A"
+            && matches!(self.buy_rows.as_slice(), [row] if row.key() == ("NM2-AUT-00001", None) && row.pieces == "4")
+    }
 }
 
 pub(super) fn decode(
@@ -196,6 +225,7 @@ pub(super) fn decode(
         message_id: event.message_id,
         plan: event.payload,
         origin,
+        warehouse_id: None,
     })
 }
 
@@ -243,7 +273,7 @@ pub(super) mod tests {
         }
     }
 
-    fn headers(sample: &Value) -> HeaderMap {
+    pub(crate) fn headers(sample: &Value) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert("Content-Type", "application/json");
         for (header, key) in [

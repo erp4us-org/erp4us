@@ -11,6 +11,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from pathlib import Path
 from uuid import UUID, uuid4
+from article_classification import exercise as exercise_classification, verify_persisted as verify_classification
+from classified_article_search import exercise as exercise_classified_search
 from identity_fixture import (ACTOR, EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION,
                               OTHER_TENANT, TENANT, token)
 
@@ -25,8 +27,8 @@ FOREIGN_ARTICLE_SCOPES = (
 
 
 def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION), *,
-            origin=base, timeout=7, method=None):
-    headers = {"Accept": "application/json"}
+            origin=base, timeout=7, method=None, extra_headers=None):
+    headers = {"Accept": "application/json", **(extra_headers or {})}
     if bearer is DEFAULT_BEARER:
         bearer = token()
     if bearer is not None:
@@ -45,8 +47,8 @@ def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION)
         return response.status, response.headers, json.loads(body) if body else None
 
 
-def wait_until_ready(origin=base):
-    deadline = time.monotonic() + 60
+def wait_until_ready(origin=base, *, timeout=60):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             if request("/health/ready", bearer=None, origin=origin)[0] == 204:
@@ -156,7 +158,7 @@ def verify_units():
     print("Master Data unit registration and scope checks passed")
 
 
-def verify_restore(compose, path, article, payload):
+def verify_restore(compose, path, article, payload, classification):
     target = [*compose, "-p", f"erp4us-restore-{uuid4().hex}"]
     port = os.getenv("ERP4US_RESTORE_PORT", "8081")
     config = json.loads(subprocess.check_output([*compose, "config", "--format", "json"], text=True))
@@ -179,8 +181,11 @@ def verify_restore(compose, path, article, payload):
                 [*target, "up", "--wait", "--wait-timeout", "90", "mongo", "mongo-init"],
                 env=target_env, check=True,
             )
+            # Restore authoritative records without the derived discovery collections.
+            # This also represents a backup from before discovery was introduced.
             restore = mongo_tool(target, "mongorestore", "--archive", "--stopOnError",
-                                 "--nsInclude=master_data.*")
+                                 "--nsInclude=master_data.*", "--nsExclude=master_data.article_class_current",
+                                 "--nsExclude=master_data.article_classification_current")
             assert mongo_eval(target, count_articles, process_env=target_env) == 0
             corrupt = subprocess.run(
                 restore, input=b"invalid archive header", stderr=subprocess.PIPE, env=target_env,
@@ -196,12 +201,22 @@ def verify_restore(compose, path, article, payload):
             )
             origin = f"http://127.0.0.1:{port}"
             wait_until_ready(origin)
+            if "--session-display-names" in sys.argv:
+                status, _, configured = request("/v1/session", scope=None)
+                assert status == 200 and configured.pop("display_name") == "Robin Example"
+                for grant in configured["grants"]:
+                    grant.pop("tenant_name", None)
+                    grant.pop("organization_name", None)
+                status, headers, unconfigured = request("/v1/session", scope=None, origin=origin)
+                assert status == 200 and headers["Cache-Control"] == "no-store"
+                assert unconfigured == configured
             status, _, restored = request(path, origin=origin)
             assert status == 200 and restored == article
             assert request("/v1/articles:register", payload, origin=origin)[0] == 409
             assert mongo_eval(target, count_articles, process_env=target_env) == snapshot_count
             assert mongo_eval(compose, count_articles) == snapshot_count
             assert request(path)[2] == article
+            verify_classification(request, classification, origin=origin)
             recovery_seconds = time.monotonic() - recovery_started
             print(f"Master Data recovery passed: invalid archive rejected; {snapshot_count} articles "
                   f"in source and target; backup {backup_seconds:.1f}s, rehearsal {recovery_seconds:.1f}s")
@@ -332,7 +347,7 @@ def verify_rename(path, original, writer, reader):
     assert request(path, bearer=reader)[2] == winner
 
 
-def verify_supplier_catalog(original, writer, reader, foreign_article_ids):
+def verify_supplier_catalog(compose, original, writer, reader, foreign_article_ids):
     steward = token(subject="synthetic-catalog-steward")
     endpoint = "/v1/supplier-catalog"
 
@@ -346,6 +361,11 @@ def verify_supplier_catalog(original, writer, reader, foreign_article_ids):
 
     def find(supplier, value="77", scope=(TENANT, ORGANIZATION), *, bearer=steward):
         return request(f"{endpoint}?supplierId={supplier}&value={value}", bearer=bearer, scope=scope)
+
+    def preview(supplier, *lines, bearer=steward, scope=(TENANT, ORGANIZATION)):
+        csv = "\n".join(("supplier_item_id,price,currency,unit,effective_date", *lines))
+        payload = json.dumps({"supplierId": supplier, "csv": csv}).encode()
+        return request(f"{endpoint}:preview-prices", payload, bearer, scope)
 
     suffix = uuid4().hex[:12].upper()
     a, b, customer = [
@@ -380,14 +400,146 @@ def verify_supplier_catalog(original, writer, reader, foreign_article_ids):
     assert find(a, "55")[0] == 404
     assert find(a)[2] == {"articleId": original["id"]}
     assert find(b)[2] == find(a, "077")[2] == {"articleId": other}
+    external_binding = {"supplierId": foreign_supplier, "value": "77", "articleId": foreign_article_ids[0]}
+    assert import_bindings(external_binding, scope=(TENANT, OTHER_ORGANIZATION))[0] == 204
     for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION)):
         status, _, denied = find(a, scope=scope)
         assert status == 404 and denied == find(str(uuid4()), scope=scope)[2]
         assert import_bindings(first, scope=scope)[0] == 404
 
+    line = "77,12.50,EUR,EA,2027-03-17"
+    assert preview(a, line, bearer=None)[0] == 401
+    assert preview(a, line, bearer=reader)[0] == 403
+    assert preview(a, line, bearer=writer, scope=(TENANT, OTHER_ORGANIZATION))[0] == 403
+    before = request(f"/v1/articles/{original['id']}", bearer=reader)[2]
+    collection_counts = (
+        "print(JSON.stringify(['articles', 'partners', 'supplier_catalog', 'outbox']"
+        ".map(name => db.getCollection(name).countDocuments({}))))"
+    )
+    counts_before = mongo_eval(compose, collection_counts) if "--outbox" in sys.argv else None
+    invalid = "77,=1+2,EUR,EA,2027-03-17"
+    conflict = "077,12.50,EUR,EA,2027-03-18"
+    unknown = "55,1.00,EUR,EA,2027-03-17"
+    rows = (line, line, invalid, "077,12.50,EUR,EA,2027-03-17", conflict, unknown)
+    status, headers, result = preview(a, *rows)
+    assert status == 200 and headers["Cache-Control"] == "no-store"
+    assert result["supplierId"] == a
+    assert [(row["sourceLine"], row["source"]) for row in result["rows"]] == list(enumerate(rows, 2))
+    assert result["rows"][0]["proposed"] == {
+        "supplierItemId": "77", "price": "12.50", "currency": "EUR",
+        "unit": "EA", "effectiveDate": "2027-03-17",
+    }
+    assert [row["outcome"] for row in result["rows"]] == [
+        {"status": "currentPriceUnknown", "articleId": original["id"],
+         "mappingSource": "master-data.supplier-catalog"},
+        {"status": "duplicateRow"},
+        {"status": "invalidRow", "reason": "price"},
+        {"status": "conflictingRows"}, {"status": "conflictingRows"},
+        {"status": "mappingNotFound"},
+    ]
+    assert "proposed" not in result["rows"][2]
+    assert preview(a, *rows)[2] == result
+    assert preview(b, line)[2]["rows"][0]["outcome"]["articleId"] == other
+    assert preview(foreign_supplier, line, scope=(TENANT, OTHER_ORGANIZATION))[2]["rows"][0][
+        "outcome"]["articleId"] == foreign_article_ids[0]
+    missing = [{"status": "mappingNotFound"}]
+    for supplier, scope in ((foreign_supplier, (TENANT, ORGANIZATION)),
+                            (a, (TENANT, OTHER_ORGANIZATION)),
+                            (a, (OTHER_TENANT, EXTERNAL_ORGANIZATION))):
+        assert [row["outcome"] for row in preview(supplier, line, scope=scope)[2]["rows"]] == missing
+    assert preview(a)[0] == 422
+    assert preview(a, *[line] * 21)[0] == 422
+    assert preview(a, "X" * 4096)[0] == 413
+    assert request(f"/v1/articles/{original['id']}", bearer=reader)[2] == before
+    assert find(a)[2] == {"articleId": original["id"]}
+    assert find(a, "55")[0] == 404
+
+    if "--outbox" in sys.argv:
+        assert mongo_eval(compose, collection_counts) == counts_before
+        # A storage fault must not leak its details or yield an apparently complete preview.
+        key = json.dumps({"_id": {"tenant": TENANT, "organization": ORGANIZATION,
+                                  "supplier": a, "scheme": "supplier-catalog", "value": "77"}})
+
+        def set_target(article_id):
+            update = json.dumps({"$set": {"articleId": article_id}})
+            return mongo_eval(compose, f"print(db.supplier_catalog.updateOne({key}, {update}).matchedCount)")
+
+        try:
+            assert set_target("unreadable") == 1
+            status, _, unavailable = preview(a, line, unknown, invalid)
+            assert status == 200
+            assert [row["outcome"] for row in unavailable["rows"]] == [
+                {"status": "mappingUnavailable"}, {"status": "mappingUnavailable"},
+                {"status": "invalidRow", "reason": "price"},
+            ]
+        finally:
+            assert set_target(original["id"]) == 1
+        assert preview(a, *rows)[2] == result
+
+
+def verify_session_names():
+    path = "/v1/session"
+    named_reader = json.loads(
+        (Path(__file__).resolve().parents[2] / "contracts/examples/identity/verified-session-v1.json")
+        .read_text(encoding="utf-8")
+    )
+    writer = token(name="Ignored Claim", display_name="Ignored Claim")
+    reader = token(
+        subject="synthetic-reader", actor_id=ACTOR, display_name="Ignored Claim",
+        tenant_name="Ignored Tenant", organization_name="Ignored Company",
+        grants=[{"tenant_id": OTHER_TENANT, "organization_id": OTHER_ORGANIZATION,
+                 "permissions": ["master-data.article.read"]}],
+    )
+    platform = token(subject="synthetic-platform", name="Ignored Claim", preferred_username="ignored")
+
+    def session(bearer, scope=None, query=""):
+        status, headers, body = request(path + query, bearer=bearer, scope=scope)
+        assert status == 200 and headers["Cache-Control"] == "no-store"
+        return body
+
+    first = session(writer)
+    assert first["actor_id"] == ACTOR and first["display_name"] == "Robin Example"
+    assert [
+        (grant["tenant_id"], grant["organization_id"], grant.get("tenant_name"),
+         grant.get("organization_name"))
+        for grant in first["grants"]
+    ] == [
+        (TENANT, ORGANIZATION, "NovaMotion", "NovaMotion Drives"),
+        (TENANT, OTHER_ORGANIZATION, "NovaMotion", "NovaMotion Field Service"),
+        (OTHER_TENANT, ORGANIZATION, "External Example", None),
+        (OTHER_TENANT, EXTERNAL_ORGANIZATION, None, None),
+    ]
+    assert "organization_name" not in first["grants"][2]
+    assert set(first["grants"][3]) == {"tenant_id", "organization_id", "permissions"}
+
+    assert session(reader) == named_reader
+    for scope in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION),
+                  (OTHER_TENANT, OTHER_ORGANIZATION)):
+        query = "?" + urlencode(dict(zip(("tenant_id", "organization_id"), scope)))
+        # Selectors are irrelevant to the session, and unauthorized on a business read.
+        assert session(reader, scope=scope, query=query) == named_reader
+        assert request("/v1/articles", bearer=reader, scope=scope)[0] == 403
+    assert session(platform) == {
+        "actor_id": "263494cf-c105-473e-9843-38dd023d8a39",
+        "grants": [],
+        "platform_permissions": ["platform.health.read"],
+    }
+    assert session(reader) == named_reader
+    assert session(writer) == first
+    status, headers, body = request(
+        path, bearer=token(subject="unbound", actor_id=ACTOR, name="Robin Example"),
+    )
+    assert status == 403 and headers["Cache-Control"] == "no-store" and body is None
+    print("Verified session actor and scope names, scope denials and account switching passed")
+
 
 def main():
     compose = [os.environ["COMPOSE_BIN"]] if "COMPOSE_BIN" in os.environ else ["docker", "compose"]
+
+    def restart(*, timeout=60):
+        subprocess.run([*compose, "restart", "master-data"], check=True)
+        wait_until_ready(timeout=timeout)
+
     wait_until_ready()
     assert request("/health/live", bearer=None)[0] == 204
     collection = "/v1/articles:register"
@@ -398,12 +550,17 @@ def main():
     separate_writer = token(subject="synthetic-registration")
     signed_data, signature = writer.rsplit(".", 1)
     altered_signature = ("B" if signature[0] == "A" else "A") + signature[1:]
+    if "--session-display-names" in sys.argv:
+        verify_session_names()
     for unauthorized in (None, "not-a-token", token(iss="https://other.invalid"),
                          token(aud="different-api"), token(exp=int(time.time()) - 1),
                          token(nbf=int(time.time()) + 600), token(header_type="JWT", typ="ID"),
                          f"{signed_data}.{altered_signature}"):
         status, headers, _ = request(collection, payload, bearer=unauthorized)
         assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
+        status, headers, body = request("/v1/session", bearer=unauthorized, scope=None)
+        assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
+        assert headers["Cache-Control"] == "no-store" and body is None
     assert request(collection, payload, writer, None)[0] == 400
     assert request(collection, payload, writer, ("not-a-uuid", ORGANIZATION))[0] == 400
     assert request(collection, payload, token(subject="unbound"))[0] == 403
@@ -454,21 +611,26 @@ def main():
     assert status == problem["status"] == 409
     assert headers.get_content_type() == "application/problem+json"
     name_path, name_result = verify_name_lookup(reader, writer, separate_writer)
+    classification = exercise_classification(request)
     if "--restart" in sys.argv:
-        subprocess.run([*compose, "restart", "master-data"], check=True)
-        wait_until_ready()
+        restart()
         assert request(path, bearer=token())[2] == body
         assert request(sku_path, bearer=token(subject="synthetic-reader"))[2] == body
         assert request(name_path, bearer=token(subject="synthetic-reader"))[2] == name_result
+        verify_classification(request, classification)
     if "--outbox" in sys.argv:
         verify_lookup_failure(compose, reader)
         verify_outbox(compose, body, traceparent)
     if "--units" in sys.argv:
         verify_units()
     if "--restore" in sys.argv:
-        verify_restore(compose, path, body, payload)
+        verify_restore(compose, path, body, payload, classification)
+    exercise_classified_search(
+        request, mongo=lambda code: mongo_eval(compose, code),
+        restart=(lambda: restart(timeout=120)) if "--restart" in sys.argv else None,
+    )
     verify_rename(path, body, writer, reader)
-    verify_supplier_catalog(body, writer, reader, foreign_article_ids)
+    verify_supplier_catalog(compose, body, writer, reader, foreign_article_ids)
     print("Master Data HTTP smoke passed" + (" (including restart)" if "--restart" in sys.argv else ""))
 
 

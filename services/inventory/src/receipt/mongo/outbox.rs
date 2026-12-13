@@ -1,4 +1,4 @@
-//! Test-only delivery of an exact committed receipt. No runtime relay or broker grants.
+//! Deliver a committed receipt without changing its identity or owner bytes.
 
 use super::{COMMIT_LIMIT, DB_LIMIT, Organization, RECEIPTS, Store, fact, majority_write, records};
 use erp4us_messaging::{Envelope, JetStream};
@@ -11,6 +11,91 @@ pub(super) enum Failure {
     Storage,
     InvalidFact,
     NotAcknowledged,
+}
+
+#[cfg(feature = "preview-receiving-proof")]
+pub(crate) async fn relay_automation_receipts(
+    warehouse: crate::preview::Warehouse,
+) -> std::io::Result<()> {
+    use crate::preview;
+    use erp4us_messaging::{ConnectOptions, Connection};
+    use mongodb::{IndexModel, options::IndexOptions};
+    use std::{io, time::Duration};
+    use tokio::time::sleep;
+
+    let unavailable = || io::Error::other("Inventory Automation receipt relay unavailable");
+    let store = Store::open(&preview::open().await?)
+        .await
+        .map_err(|_| unavailable())?;
+    let destination = warehouse.stock_key(preview::AUTOMATION_COMPONENT, None);
+    let pending = store.majority_read(RECEIPTS);
+    timeout(
+        DB_LIMIT,
+        pending
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {"destination": 1, "postedAt": 1, "_id": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .partial_filter_expression(
+                                doc! {"state": "confirmed", "outbox.pending": true},
+                            )
+                            .build(),
+                    )
+                    .build(),
+            )
+            .into_future(),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?;
+
+    let connection = Connection::connect(
+        &preview::required("NATS_URL")?,
+        ConnectOptions::with_user_and_password(
+            "inventory_automation_receipts".into(),
+            preview::required("NATS_PASSWORD")?,
+        )
+        .custom_inbox_prefix("_INBOX.inventory-automation-receipts")
+        .connection_timeout(COMMIT_LIMIT),
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    let jetstream = connection.jetstream(COMMIT_LIMIT);
+    let scope = Organization {
+        tenant: warehouse.tenant,
+        organization: warehouse.organization,
+    };
+    loop {
+        let next = timeout(
+            DB_LIMIT,
+            pending
+                .find_one(doc! {
+                    "destination": &destination,
+                    "state": "confirmed", "outbox.pending": true,
+                })
+                .sort(doc! {"postedAt": 1, "_id": 1})
+                .max_time(DB_LIMIT)
+                .into_future(),
+        )
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+        let Some(row) = next else {
+            sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        let key = row.get_document("_id").map_err(|_| unavailable())?;
+        let receipt = Uuid::try_parse(key.get_str("receiptId").map_err(|_| unavailable())?)
+            .map_err(|_| unavailable())?;
+        if *key != records::receipt_ref(scope, receipt) {
+            return Err(unavailable());
+        }
+        store
+            .publish_pending_receipt(scope, receipt, &jetstream, Some(&destination))
+            .await
+            .map_err(|_| unavailable())?;
+    }
 }
 
 pub(super) fn decode(
@@ -62,15 +147,17 @@ impl Store {
         scope: Organization,
         receipt: Uuid,
         jetstream: &JetStream,
+        destination: Option<&Document>,
     ) -> Result<Option<(u64, bool)>, Failure> {
         let identity = records::receipt_ref(scope, receipt);
         let pending = self.majority_read(RECEIPTS);
+        let mut filter = doc! {"_id": &identity, "state": "confirmed", "outbox.pending": true};
+        if let Some(destination) = destination {
+            filter.insert("destination", destination);
+        }
         let row = timeout(
             DB_LIMIT,
-            pending
-                .find_one(doc! {"_id": &identity, "state": "confirmed", "outbox.pending": true})
-                .max_time(DB_LIMIT)
-                .into_future(),
+            pending.find_one(filter).max_time(DB_LIMIT).into_future(),
         )
         .await
         .map_err(|_| Failure::Storage)?

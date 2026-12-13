@@ -49,19 +49,18 @@ impl VerifiedShipComplete {
     fn from_confirmed(order: &SavedOrder) -> Option<Self> {
         use crate::{domain::ShipmentTerms, preview};
 
+        let execution = preview::Execution::for_order(&order.tenant_id, &order.organization_id)?;
         let confirmation = order.confirmation.as_ref()?;
-        if order.tenant_id != preview::TENANT.to_string()
-            || order.organization_id != preview::ORGANIZATION.to_string()
-            || confirmation.shipment_terms != Some(ShipmentTerms::ShipComplete)
+        if confirmation.shipment_terms != Some(ShipmentTerms::ShipComplete)
             || order.shipment_terms != confirmation.shipment_terms
-            || !order.draft.matches_preview_dispatch_line(&order.input)
+            || !execution.matches_draft(&order.draft, &order.input)
         {
             return None;
         }
         Some(Self {
             line: LineKey {
                 tenant_id: preview::TENANT,
-                organization_id: preview::ORGANIZATION,
+                organization_id: execution.organization(),
                 order_id: order.draft.id,
                 line_id: order.draft.confirmation_payload().line_id,
             },
@@ -283,11 +282,11 @@ pub(crate) async fn router(
 }
 
 #[cfg(feature = "preview-execution-proof")]
-pub(crate) async fn relay(store: Store) -> io::Result<()> {
-    persistence::relay::run(&open(&store).await?).await
+pub(crate) async fn relay(store: Store, organization: Uuid) -> io::Result<()> {
+    persistence::relay::run(&open(&store).await?, organization).await
 }
 
 #[cfg(feature = "preview-execution-proof")]
-pub(crate) async fn consume(store: Store) -> io::Result<()> {
-    persistence::posting::receive::run(&open(&store).await?).await
+pub(crate) async fn consume(store: Store, organization: Uuid) -> io::Result<()> {
+    persistence::posting::receive::run(&open(&store).await?, organization).await
 }

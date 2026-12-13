@@ -60,7 +60,8 @@ RUN archive=/src/quarkus/dist/target/keycloak-26.8.2.tar.gz \
        done < /tmp/guava-entries
 
 # Use the upstream runtime assembly without inheriting the affected server layers.
-FROM registry.access.redhat.com/ubi9/ubi@sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd AS assemble
+# Both runtime bases carry the Red Hat glibc fix for CVE-2026-136270.
+FROM registry.access.redhat.com/ubi9/ubi@sha256:b53a088876cc7b894a4facb45f9e9833bd13f33c017208932ad24d263314c7b9 AS assemble
 RUN dnf install -y tar gzip
 COPY --from=source /src/quarkus/dist/target/keycloak-26.8.2.tar.gz /tmp/keycloak.tar.gz
 COPY --from=source /src/quarkus/container/ubi-null.sh /tmp/ubi-null.sh
@@ -68,9 +69,10 @@ RUN mkdir /opt/keycloak \
     && tar -xzf /tmp/keycloak.tar.gz --strip-components=1 -C /opt/keycloak \
     && mkdir -p /opt/keycloak/data \
     && chmod -R g+rwX /opt/keycloak \
-    && bash /tmp/ubi-null.sh java-21-openjdk-headless glibc-langpack-en findutils
+    && bash /tmp/ubi-null.sh java-21-openjdk-headless glibc-langpack-en findutils \
+    && rpm --root /tmp/null/rootfs -q glibc glibc-langpack-en
 
-FROM registry.access.redhat.com/ubi9/ubi-micro@sha256:dbd325b96bcd432dd42816d31412bdf1dc0fb973b79ed310344bc23c76c068db
+FROM registry.access.redhat.com/ubi9/ubi-micro@sha256:9a20f9b755ac6d976f5259bc482b244d61afc340fd3b435f4465d5b4c7ba6d50
 ENV LANG=en_US.UTF-8 KC_RUN_IN_CONTAINER=true
 COPY --from=assemble /tmp/null/rootfs/ /
 COPY --from=assemble --chown=1000:0 /opt/keycloak /opt/keycloak

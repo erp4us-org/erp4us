@@ -34,7 +34,7 @@ fn gross_tree(seed: &Value, sku: &str, revision: &str, pieces: i32) -> Vec<Value
             let children = part["revision"]
                 .as_str()
                 .map_or_else(Vec::new, |revision| gross_tree(seed, sku, revision, total));
-            json!({"sku": sku, "revision": part["revision"], "pieces": total.to_string(), "children": children})
+            json!({"sku": sku, "name": sku, "revision": part["revision"], "pieces": total.to_string(), "children": children})
         })
         .collect()
 }
@@ -117,7 +117,7 @@ impl Scenario<'_> {
             let command = intent.command;
             let Post::Created(saved) = self
                 .store
-                .post(command, &issued, &destination, ActorKind::User)
+                .post(command.into(), &issued, &destination, ActorKind::User)
                 .await
                 .unwrap()
             else {
@@ -129,7 +129,7 @@ impl Scenario<'_> {
             );
             assert_eq!(
                 self.store
-                    .post(command, &issued, &destination, ActorKind::User)
+                    .post(command.into(), &issued, &destination, ActorKind::User)
                     .await,
                 Ok(Post::Replay(saved))
             );
@@ -217,7 +217,7 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
         .unwrap();
     let root = gross_tree(&seed, MODULE, "A", PIECES);
     let gross = serde_json::from_value(json!({
-        "sku": MODULE, "revision": "A", "pieces": PIECES.to_string(), "tree": &root,
+        "sku": MODULE, "revision": "A", "pieces": PIECES.to_string(), "tree": &root, "materials": [],
     }))
     .unwrap();
     let scope = erp4us_identity::Scope {
@@ -388,11 +388,11 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
     let balances = store.majority_read("balances");
     let ledger = store.majority_read(LEDGER);
     let scenario_stock = crate::netting::items(
-        &serde_json::from_value::<crate::netting::GrossPlan>(json!({
-            "sku": MODULE, "revision": "A", "pieces": PIECES.to_string(), "tree": root,
-        }))
-        .unwrap()
-        .checked(
+        &crate::netting::checked(
+            serde_json::from_value(json!({
+                "sku": MODULE, "revision": "A", "pieces": PIECES.to_string(), "tree": root, "materials": [],
+            }))
+            .unwrap(),
             &Item {
                 sku: MODULE.into(),
                 revision: Some("A".into()),

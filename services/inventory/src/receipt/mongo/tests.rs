@@ -1,12 +1,12 @@
 use super::*;
-use crate::{netting::Item, preview::Warehouse};
+use crate::{netting::Item, preview::Warehouse, receipt_transport_fixture};
 use erp4us_messaging::{Contract, Delivery, Envelope, stream};
 use mongodb::{Client, bson, bson::Bson, options::DatabaseOptions};
 use serde_json::{Value, json};
 
+mod checkpoint;
+mod located;
 mod novamotion;
-#[path = "../../../../../tests/integration/receipt_transport.rs"]
-mod transport;
 
 const SCOPE: erp4us_identity::Scope = erp4us_identity::Scope {
     tenant: Uuid::from_u128(1),
@@ -280,6 +280,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
             State(Inventory {
                 db: db.clone(),
                 auth: fixture_auth(SCOPE, None, grants),
+                stock_warehouse: None,
             }),
             fixture_headers(scope),
             Ok(Path((
@@ -420,7 +421,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
     assert_eq!(frozen().await, explanation);
     assert_eq!(physical().await, 8);
     let Post::Created(first_result) = store
-        .post(first, &issued, &destination, ActorKind::User)
+        .post(first.into(), &issued, &destination, ActorKind::User)
         .await
         .unwrap()
     else {
@@ -432,7 +433,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
     assert_eq!(physical().await, 14);
     assert_eq!(
         store
-            .post(first, &issued, &destination, ActorKind::User)
+            .post(first.into(), &issued, &destination, ActorKind::User)
             .await,
         Ok(Post::Replay(first_result))
     );
@@ -443,7 +444,7 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
     assert_ne!(first.receipt_id, second.receipt_id);
     assert!(matches!(
         store
-            .post(second, &issued, &destination, ActorKind::User)
+            .post(second.into(), &issued, &destination, ActorKind::User)
             .await
             .unwrap(),
         Post::Created(_)
@@ -639,6 +640,20 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     let profiles = warehouse.stock_key("NM-PROFILE", None);
     let screws = warehouse.stock_key("NM-SCREW", None);
     let balances = store.majority_read("balances");
+    // Same exact item, but held under a separate bin commitment. Neither
+    // the two receipts nor the production event (including replay) may
+    // fulfill demand from this bin or change its quantities.
+    let located_plates = doc! {
+        "_id": crate::stock_identity::CatalogStock {
+            tenant: SCOPE.tenant,
+            organization: SCOPE.organization,
+            warehouse: WAREHOUSE,
+            sku: &plates.item.sku,
+            revision: plates.item.revision.as_deref(),
+        }.located_balance_id(Uuid::new_v4()),
+        "schemaVersion": SCHEMA, "onHand": 5, "available": 0,
+    };
+    balances.insert_one(&located_plates).await.unwrap();
     for (key, opening) in [(&frames, 0), (&profiles, 20), (&screws, 120)] {
         crate::preview::seed_balance(&db, key.clone(), opening, true)
             .await
@@ -665,7 +680,9 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     let issued = source(command, &plates.item);
     let first = prepare_new(&store, command, None, &plates).await;
     assert!(matches!(
-        store.post(first, &issued, &plates, ActorKind::User).await,
+        store
+            .post(first.into(), &issued, &plates, ActorKind::User)
+            .await,
         Ok(Post::Created(_))
     ));
     assert_eq!(on_hand(&plate_key).await, 14);
@@ -675,10 +692,19 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     );
     let second = prepare_new(&store, command, Some(first.receipt_id), &plates).await;
     assert!(matches!(
-        store.post(second, &issued, &plates, ActorKind::User).await,
+        store
+            .post(second.into(), &issued, &plates, ActorKind::User)
+            .await,
         Ok(Post::Created(_))
     ));
     assert_eq!(on_hand(&plate_key).await, 20);
+    let wrong_warehouse = Store::for_execution(&db, Uuid::new_v4());
+    assert_eq!(
+        wrong_warehouse.post_production_proof(delivery()).await,
+        Err(Failure::Rejected(Reject::UnverifiedDestination))
+    );
+    assert_eq!(on_hand(&plate_key).await, 20);
+    assert_eq!(on_hand(&frames).await, 0);
 
     // Last ledger insert fails, after earlier physical changes have been staged.
     let ledger = store.majority_read(LEDGER);
@@ -803,6 +829,13 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     assert_eq!(
         plans.find_one(doc! {"_id": &sales}).await.unwrap(),
         Some(plan)
+    );
+    assert_eq!(
+        balances
+            .find_one(doc! {"_id": located_plates.get_document("_id").unwrap()})
+            .await
+            .unwrap(),
+        Some(located_plates)
     );
     if drop_database {
         db.drop().await.unwrap();
@@ -1105,6 +1138,8 @@ fn saved_fixture() -> Saved {
         )
         .unwrap(),
         posted_at: DateTime::from_millis(1_796_000_000_001),
+        effective_accepted_at: None,
+        bin_stock: None,
         message_id: Uuid::from_u128(20),
     }
 }
@@ -1118,7 +1153,8 @@ fn receipt_outbox_refuses_mismatched_body_and_scope_before_publication() {
         &saved,
         &records::line_record(&saved.effect).unwrap(),
         fact::encode(&saved, ActorKind::User).unwrap(),
-    );
+    )
+    .unwrap();
     records::mark_confirmed(
         &Intent {
             command,
@@ -1161,7 +1197,8 @@ fn bsons_round_trip_original_intent_time_and_scoped_binding() {
         &saved,
         &line,
         fact::encode(&saved, ActorKind::User).unwrap(),
-    );
+    )
+    .unwrap();
     let doc: Document = bson::from_slice(&bson::to_vec(&encoded).unwrap()).unwrap();
     assert_eq!(records::read_saved(command, &doc).unwrap(), saved);
     assert_eq!(
@@ -1273,7 +1310,8 @@ fn bson_intent_round_trips_without_fabricating_a_receipt_or_replay_result() {
         &saved,
         &records::line_record(&saved.effect).unwrap(),
         fact::encode(&saved, ActorKind::User).unwrap(),
-    );
+    )
+    .unwrap();
     // The later lot records its predecessor, even if the quantity is the same.
     let intent = Intent {
         acknowledged: Some(Uuid::from_u128(99)),
@@ -1479,7 +1517,7 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
         .await
         .unwrap();
     assert_eq!(
-        store.replay(first).await,
+        store.replay(first.into()).await,
         Err(Failure::Rejected(Reject::NotFound))
     );
     assert_eq!(
@@ -1490,9 +1528,9 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
     let competing = prepare_new(&store, competing, None, &destination).await;
     let other_receiver_source = source(competing, &destination.item);
     let (a, b) = tokio::join!(
-        store.post(first, &issued, &destination, ActorKind::User),
+        store.post(first.into(), &issued, &destination, ActorKind::User),
         store.post(
-            competing,
+            competing.into(),
             &other_receiver_source,
             &destination,
             ActorKind::User
@@ -1537,16 +1575,19 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
     );
     assert_eq!(
         store
-            .replay(Command {
-                pieces: 6,
-                ..winner
-            })
+            .replay(
+                Command {
+                    pieces: 6,
+                    ..winner
+                }
+                .into()
+            )
             .await,
         Err(Failure::Rejected(Reject::IntentChanged))
     );
     assert_eq!(
         store
-            .post(winner, &other_row, &screws, ActorKind::User)
+            .post(winner.into(), &other_row, &screws, ActorKind::User)
             .await
             .unwrap(),
         Post::Replay(original)
@@ -1578,11 +1619,11 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
         .unwrap();
     assert_eq!(
         store
-            .post(final_lot, &issued, &destination, ActorKind::User)
+            .post(final_lot.into(), &issued, &destination, ActorKind::User)
             .await,
         Err(Failure::Unavailable)
     );
-    assert_eq!(store.replay(final_lot).await.unwrap(), None);
+    assert_eq!(store.replay(final_lot.into()).await.unwrap(), None);
     assert_eq!(
         receipts
             .count_documents(doc! {"outbox.pending": true})
@@ -1621,7 +1662,7 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
         .unwrap();
     assert_eq!(
         store
-            .post(final_lot, &issued, &destination, ActorKind::User)
+            .post(final_lot.into(), &issued, &destination, ActorKind::User)
             .await,
         Err(Failure::Rejected(Reject::PlanIneligible))
     );
@@ -1631,7 +1672,7 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
         .unwrap();
     assert!(matches!(
         store
-            .post(final_lot, &issued, &destination, ActorKind::User)
+            .post(final_lot.into(), &issued, &destination, ActorKind::User)
             .await
             .unwrap(),
         Post::Created(_)
@@ -1672,28 +1713,34 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
         Err(Failure::Rejected(Reject::OverReceipt))
     );
     assert_eq!(
-        store.replay(winner).await,
+        store.replay(winner.into()).await,
         Err(Failure::Rejected(Reject::IntentNotCurrent))
     );
     assert_eq!(
         store
-            .replay(Command {
-                actor: Uuid::from_u128(99),
-                ..winner
-            })
+            .replay(
+                Command {
+                    actor: Uuid::from_u128(99),
+                    ..winner
+                }
+                .into()
+            )
             .await,
         Err(Failure::Rejected(Reject::NotFound))
     );
     assert_eq!(
         store
-            .replay(command(
-                erp4us_identity::Scope {
-                    organization: Uuid::from_u128(99),
-                    ..SCOPE
-                },
-                winner.receipt_id.as_u128(),
-                "7"
-            ))
+            .replay(
+                command(
+                    erp4us_identity::Scope {
+                        organization: Uuid::from_u128(99),
+                        ..SCOPE
+                    },
+                    winner.receipt_id.as_u128(),
+                    "7"
+                )
+                .into()
+            )
             .await,
         Err(Failure::Rejected(Reject::NotFound))
     );
@@ -1848,13 +1895,13 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
     ] {
         assert_eq!(store.reopen(foreign.selection()).await.unwrap(), None);
         assert_eq!(
-            store.replay(foreign).await,
+            store.replay(foreign.into()).await,
             Err(Failure::Rejected(Reject::NotFound))
         );
         assert_eq!(
             store
                 .post(
-                    foreign,
+                    foreign.into(),
                     &source(foreign, &destination.item),
                     &destination,
                     ActorKind::User
@@ -1871,14 +1918,14 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
         ..first
     };
     assert_eq!(
-        store.replay(changed_line).await,
+        store.replay(changed_line.into()).await,
         Err(Failure::Rejected(Reject::IntentChanged))
     );
     let different_item = stock(first, "NM-SCREW");
     assert_eq!(
         store
             .post(
-                first,
+                first.into(),
                 &source(first, &different_item.item),
                 &different_item,
                 ActorKind::User
@@ -1886,11 +1933,11 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
             .await,
         Err(Failure::Rejected(Reject::InvalidSource)),
     );
-    assert_eq!(store.replay(first).await.unwrap(), None);
+    assert_eq!(store.replay(first.into()).await.unwrap(), None);
 
     let (a, b) = tokio::join!(
-        store.post(first, &issued, &destination, ActorKind::User),
-        store.post(first, &issued, &destination, ActorKind::User),
+        store.post(first.into(), &issued, &destination, ActorKind::User),
+        store.post(first.into(), &issued, &destination, ActorKind::User),
     );
     let original = match (a.unwrap(), b.unwrap()) {
         (Post::Created(saved), Post::Replay(retry))
@@ -1907,7 +1954,10 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
         .update_one(reservation_key.clone(), doc! {"$set": {"outstanding": 0}})
         .await
         .unwrap();
-    assert_eq!(store.replay(first).await.unwrap().as_ref(), Some(&original));
+    assert_eq!(
+        store.replay(first.into()).await.unwrap().as_ref(),
+        Some(&original)
+    );
     assert_eq!(
         store
             .reopen(first.selection())
@@ -1932,7 +1982,10 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
         store.prepare(later_request, &issued, &destination).await,
         Err(Failure::Rejected(Reject::PlanIneligible)),
     );
-    assert_eq!(store.replay(first).await.unwrap().as_ref(), Some(&original));
+    assert_eq!(
+        store.replay(first.into()).await.unwrap().as_ref(),
+        Some(&original)
+    );
     reservations
         .update_one(reservation_key, doc! {"$set": {"outstanding": 10}})
         .await
@@ -1956,8 +2009,8 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
         Err(Failure::Rejected(Reject::IntentNotCurrent))
     );
     let (late, new) = tokio::join!(
-        store.post(first, &issued, &destination, ActorKind::User),
-        store.post(second, &issued, &destination, ActorKind::User),
+        store.post(first.into(), &issued, &destination, ActorKind::User),
+        store.post(second.into(), &issued, &destination, ActorKind::User),
     );
     assert_eq!(late, Err(Failure::Rejected(Reject::IntentNotCurrent)));
     let Post::Created(final_receipt) = new.unwrap() else {
@@ -2017,78 +2070,31 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     };
     use axum::{
         Json, Router,
-        body::Bytes,
-        http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+        http::{HeaderMap, Method, StatusCode, header},
         routing::get,
     };
-    use http_body_util::{BodyExt, Full, Limited};
-    use hyper_util::rt::TokioIo;
-    use std::{
-        net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::{net::TcpListener, task::JoinSet};
-
-    async fn call(
-        address: SocketAddr,
-        method: Method,
-        path: &str,
-        headers: HeaderMap,
-        body: Option<Value>,
-    ) -> (StatusCode, HeaderMap, Value) {
-        timeout(Duration::from_secs(10), async {
-            let mut request = Request::builder()
-                .method(method)
-                .uri(path)
-                .body(Full::new(Bytes::from(body.map_or_else(Vec::new, |data| {
-                    serde_json::to_vec(&data).unwrap()
-                }))))
-                .unwrap();
-            *request.headers_mut() = headers;
-            for (name, value) in [
-                (header::HOST, "inventory"),
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CONNECTION, "close"),
-            ] {
-                request
-                    .headers_mut()
-                    .insert(name, HeaderValue::from_static(value));
-            }
-            let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(
-                tokio::net::TcpStream::connect(address).await.unwrap(),
-            ))
-            .await
-            .unwrap();
-            let mut tasks = JoinSet::new();
-            tasks.spawn(driver);
-            let (parts, body) = sender.send_request(request).await.unwrap().into_parts();
-            let bytes = Limited::new(body, 16 * 1024)
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes).unwrap()
-            };
-            assert_eq!(
-                parts.headers.get(header::CACHE_CONTROL).unwrap(),
-                "no-store",
-            );
-            (parts.status, parts.headers, body)
-        })
-        .await
-        .unwrap()
-    }
 
     const POST: &str = "inventory.purchase-receipt.post";
     const SOURCE: &str = "procurement.purchase-order.receipt-source.read";
+    const FRIDAY: &str = "2026-11-27T15:00:00Z";
+    const MONDAY: &str = "2026-11-30T09:00:00Z";
     let (uri, db, drop_database) = receipt_fixture().await;
     let store = Store::open(&db).await.unwrap();
     let sample = command(SCOPE, 11, "6");
     let stock = stock(sample, "NM-ENDPLATE");
     seed_waiting_endplates(&db, sample, &stock_key(&stock)).await;
+    db.collection::<Document>("material_plans")
+        .update_one(
+            doc! {"_id": sales_key(sample.sales)},
+            doc! {"$set": {
+                "plan.materials.0.requested": "18", "plan.materials.0.uncovered": "10",
+            }},
+        )
+        .await
+        .unwrap();
+    let friday = Some(DateTime::parse_rfc3339_str(FRIDAY).unwrap());
     let line = Line {
         order: ORDER,
         line: LINE,
@@ -2112,13 +2118,16 @@ async fn mongo_application_replays_before_contacting_the_owner() {
                 if !online.load(Ordering::Relaxed) {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
-                Ok(Json(json!({
-                    "plan_id": PLAN,
-                    "lines": [{
-                        "purchase_order_id": PURCHASE.order, "purchase_line_id": PURCHASE.line,
-                        "sku":"NM-ENDPLATE","revision":null,"unit":"EA","ordered_pieces":"12"
-                    }]
-                })))
+                Ok((
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "plan_id": PLAN,
+                        "lines": [{
+                            "purchase_order_id": PURCHASE.order, "purchase_line_id": PURCHASE.line,
+                            "sku":"NM-ENDPLATE","revision":null,"unit":"EA","ordered_pieces":"10"
+                        }]
+                    })),
+                ))
             }
         }),
     );
@@ -2133,13 +2142,14 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         ..line
     };
     assert_eq!(
-        received.prepare(missing, None, "6", peer).await,
+        received.prepare(missing, None, "6", None, peer).await,
         Err(application::Failure::Storage(Failure::Rejected(
             Reject::NotFound
         )))
     );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    let Prepare::Created(pending) = received.prepare(line, None, "6", peer).await.unwrap() else {
+    let Prepare::Created(pending) = received.prepare(line, None, "6", None, peer).await.unwrap()
+    else {
         panic!("expected a newly prepared intent");
     };
     assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -2148,7 +2158,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         Some(&pending)
     );
     assert_eq!(
-        received.prepare(line, None, "6", peer).await,
+        received.prepare(line, None, "6", None, peer).await,
         Ok(Prepare::Replay(pending))
     );
     let intent = received.reopen(line).await.unwrap().unwrap();
@@ -2156,7 +2166,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     online.store(false, Ordering::Relaxed);
     assert_eq!(
         received
-            .confirm(line, intent.command.receipt_id, "6", peer)
+            .confirm(line, intent.command.receipt_id, "6", friday, None, peer)
             .await,
         Err(application::Failure::Owner(StatusCode::SERVICE_UNAVAILABLE))
     );
@@ -2172,14 +2182,16 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     let intent = received.reopen(line).await.unwrap().unwrap();
     online.store(true, Ordering::Relaxed);
     let Post::Created(original) = received
-        .confirm(line, intent.command.receipt_id, "6", peer)
+        .confirm(line, intent.command.receipt_id, "6", friday, None, peer)
         .await
         .unwrap()
     else {
         panic!("expected the original confirmed lot");
     };
     assert_eq!(original.effect.plan_held, 14);
-    assert_eq!(original.effect.line_open, 6);
+    assert_eq!(original.effect.line_open, 4);
+    assert_eq!(original.effective_accepted_at, friday);
+    assert!(Some(original.posted_at) > friday);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     // Reconstruct Inventory's client and authenticate the same actor again. The
     // original command and snapshot must survive while the owner is offline.
@@ -2193,7 +2205,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     assert_eq!(after.confirmed.as_deref(), Some(&original));
     assert_eq!(
         received
-            .confirm(line, intent.command.receipt_id, "6", peer)
+            .confirm(line, intent.command.receipt_id, "6", friday, None, peer)
             .await,
         Ok(Post::Replay(original)),
     );
@@ -2211,6 +2223,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         recovered.clone(),
         fixture_auth(SCOPE, None, &[POST, "inventory.purchase-receipt.read"]),
         peer,
+        None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -2224,6 +2237,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         call(address, Method::GET, &intent_path, HeaderMap::new(), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(headers.get(header::WWW_AUTHENTICATE).unwrap(), "Bearer");
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert_eq!(body, Value::Null);
     let (status, _, body) = call(
         address,
@@ -2257,12 +2271,30 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         Method::POST,
         &receipt_path,
         fixture_headers(SCOPE),
-        Some(json!({"receipt_id": intent.command.receipt_id, "pieces": "6"})),
+        Some(json!({
+            "receipt_id": intent.command.receipt_id, "pieces": "6",
+            "effective_accepted_at": "2026-11-27T16:00:00+01:00"
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replayed, body["receipt"]);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+    for changed in [
+        json!({"receipt_id": intent.command.receipt_id, "pieces": "6"}),
+        json!({"receipt_id": intent.command.receipt_id, "pieces": "6", "effective_accepted_at": MONDAY}),
+    ] {
+        let (status, _, body) = call(
+            address,
+            Method::POST,
+            &receipt_path,
+            fixture_headers(SCOPE),
+            Some(changed),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "receipt_intent_changed");
+    }
     let (status, _, _) = call(
         address,
         Method::POST,
@@ -2285,41 +2317,255 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+    let checkpoint_path = format!("{receipt_path}/checkpoint");
+    let timing_path = format!("{receipt_path}/timing");
+    let get_timing = |scope| {
+        call(
+            address,
+            Method::GET,
+            &timing_path,
+            fixture_headers(scope),
+            None,
+        )
+    };
+    let get_checkpoint = |scope| {
+        call(
+            address,
+            Method::GET,
+            &checkpoint_path,
+            fixture_headers(scope),
+            None,
+        )
+    };
+    let (status, _, body) = get_checkpoint(SCOPE).await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::SERVICE_UNAVAILABLE, Value::Null)
+    );
+    let (status, _, body) = get_timing(SCOPE).await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::SERVICE_UNAVAILABLE, Value::Null)
+    );
     online.store(true, Ordering::Relaxed);
+    let (status, _, mut body) = get_checkpoint(SCOPE).await;
+    assert_eq!(status, StatusCode::OK);
+    let observed_at = body.as_object_mut().unwrap().remove("observed_at").unwrap();
+    assert!(DateTime::parse_rfc3339_str(observed_at.as_str().unwrap()).is_ok());
+    assert_eq!(
+        body,
+        json!({
+            "tenant_id": SCOPE.tenant, "organization_id": SCOPE.organization,
+            "order_id": ORDER, "line_id": LINE, "plan_id": PLAN,
+            "purchase_order_id": PURCHASE.order, "purchase_line_id": PURCHASE.line,
+            "sku": "NM-ENDPLATE", "revision": null, "unit": "EA",
+            "accepted_pieces": "6", "through_receipt_sequence": 1, "completeness": "complete"
+        })
+    );
+    for scope in [
+        erp4us_identity::Scope {
+            tenant: PLAN,
+            ..SCOPE
+        },
+        erp4us_identity::Scope {
+            organization: PLAN,
+            ..SCOPE
+        },
+    ] {
+        let (status, _, body) = get_checkpoint(scope).await;
+        assert_eq!((status, body), (StatusCode::FORBIDDEN, Value::Null));
+        let (status, _, body) = get_timing(scope).await;
+        assert_eq!((status, body), (StatusCode::FORBIDDEN, Value::Null));
+    }
+    let foreign = checkpoint_path.replace(&PURCHASE.line.to_string(), &PLAN.to_string());
+    let (status, _, body) =
+        call(address, Method::GET, &foreign, fixture_headers(SCOPE), None).await;
+    assert_eq!((status, body), (StatusCode::NOT_FOUND, Value::Null));
+    let foreign = timing_path.replace(&PURCHASE.line.to_string(), &PLAN.to_string());
+    let (status, _, body) =
+        call(address, Method::GET, &foreign, fixture_headers(SCOPE), None).await;
+    assert_eq!((status, body), (StatusCode::NOT_FOUND, Value::Null));
+    let calls_before_second = calls.load(Ordering::Relaxed);
+    let (status, _, body) = call(
+        address,
+        Method::GET,
+        &format!("{timing_path}?as_of={FRIDAY}"),
+        fixture_headers(SCOPE),
+        None,
+    )
+    .await;
+    assert_eq!((status, body), (StatusCode::BAD_REQUEST, Value::Null));
+    assert!(matches!(
+        application::timing(&recovered, &inventory, &fixture_headers(SCOPE), line, peer).await,
+        Err(application::Failure::Owner(StatusCode::FORBIDDEN))
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), calls_before_second);
     let (status, _, prepared) = call(
         address,
         Method::POST,
         &intent_path,
         fixture_headers(SCOPE),
-        Some(json!({"pieces": "6", "acknowledged_receipt_id": intent.command.receipt_id})),
+        Some(json!({"pieces": "4", "acknowledged_receipt_id": intent.command.receipt_id})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(prepared["state"], "prepared");
-    assert_ne!(prepared["receipt_id"], body["receipt"]["receipt_id"]);
+    let original_receipt_id = intent.command.receipt_id.to_string();
+    assert_ne!(prepared["receipt_id"], original_receipt_id);
+    let (status, _, before_post) = get_timing(SCOPE).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before_post["checkpoint"]["through_receipt_sequence"], 1);
+    assert_eq!(before_post["receipts"].as_array().unwrap().len(), 1);
+    let (status, _, _) = call(
+        address,
+        Method::POST,
+        &receipt_path,
+        fixture_headers(SCOPE),
+        Some(json!({
+            "receipt_id": prepared["receipt_id"], "pieces": prepared["pieces"],
+            "effective_accepted_at": "9999-12-31T23:59:59Z",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _, posted) = call(
         address,
         Method::POST,
         &receipt_path,
         fixture_headers(SCOPE),
-        Some(json!({"receipt_id": prepared["receipt_id"], "pieces": prepared["pieces"]})),
+        Some(json!({
+            "receipt_id": prepared["receipt_id"], "pieces": prepared["pieces"],
+            "effective_accepted_at": MONDAY,
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(posted["allocation_after"]["through_receipt_sequence"], 2);
-    assert_eq!(posted["allocation_after"]["plan_held_pieces"], "20");
+    assert_eq!(posted["allocation_after"]["plan_held_pieces"], "18");
     assert_eq!(posted["allocation_after"]["line_open_pieces"], "0");
-    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    assert_eq!(calls.load(Ordering::Relaxed), calls_before_second + 4);
+
+    // Neither a negative lot nor an intent with a reversal reference may rewrite the history.
+    for invalid in [
+        json!({"receipt_id": prepared["receipt_id"], "pieces": "-4"}),
+        json!({"receipt_id": prepared["receipt_id"], "pieces": "4", "reverses_receipt_id": original_receipt_id}),
+    ] {
+        let (status, _, _) = call(
+            address,
+            Method::POST,
+            &receipt_path,
+            fixture_headers(SCOPE),
+            Some(invalid),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, _, _) = call(
+        address,
+        Method::PATCH,
+        &receipt_path,
+        fixture_headers(SCOPE),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, _, timing) = get_timing(SCOPE).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(timing["record_completeness"], "complete");
+    assert_eq!(timing["effective_time_completeness"], "complete");
+    assert_eq!(timing["source"], "inventory_confirmed_purchase_receipts");
+    assert_eq!(timing["corrections"], "unsupported");
+    assert_eq!(timing["checkpoint"]["accepted_pieces"], "10");
+    assert_eq!(timing["checkpoint"]["through_receipt_sequence"], 2);
+    assert_eq!(
+        timing["receipts"],
+        json!([
+            {
+                "receipt_id": original_receipt_id, "sequence": 1, "pieces": "6",
+                "posted_at": replayed["posted_at"], "effective_accepted_at": FRIDAY,
+                "effective_time_source": "receiver_attested"
+            },
+            {
+                "receipt_id": posted["receipt_id"], "sequence": 2, "pieces": "4",
+                "posted_at": posted["posted_at"], "effective_accepted_at": MONDAY,
+                "effective_time_source": "receiver_attested"
+            },
+        ])
+    );
+    assert_eq!(
+        recovered
+            .majority_read(LEDGER)
+            .count_documents(doc! {"_id.kind": "purchase-receipt"})
+            .await
+            .unwrap(),
+        2,
+    );
     tasks.shutdown().await;
     if drop_database {
         db.drop().await.unwrap();
     }
 }
 
+async fn call(
+    address: std::net::SocketAddr,
+    method: axum::http::Method,
+    path: &str,
+    headers: axum::http::HeaderMap,
+    body: Option<Value>,
+) -> (axum::http::StatusCode, axum::http::HeaderMap, Value) {
+    use axum::{
+        body::Bytes,
+        http::{HeaderValue, Request, header},
+    };
+    use http_body_util::{BodyExt, Full, Limited};
+    use hyper_util::rt::TokioIo;
+
+    timeout(Duration::from_secs(10), async {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Full::new(Bytes::from(body.map_or_else(Vec::new, |data| {
+                serde_json::to_vec(&data).unwrap()
+            }))))
+            .unwrap();
+        *request.headers_mut() = headers;
+        for (name, value) in [
+            (header::HOST, "inventory"),
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CONNECTION, "close"),
+        ] {
+            request
+                .headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+        }
+        let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+        ))
+        .await
+        .unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(driver);
+        let (parts, body) = sender.send_request(request).await.unwrap().into_parts();
+        let bytes = Limited::new(body, 16 * 1024)
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (parts.status, parts.headers, body)
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires disposable loopback Mongo replica set and empty JetStream; run before Procurement transport test"]
 async fn receipt_transport_publish_committed_inventory_outbox() {
-    let (db, jetstream, drop_database) = transport::connect("inventory").await;
+    let (db, jetstream, drop_database) = receipt_transport_fixture::connect("inventory").await;
     let ops = jetstream.operations();
     assert_eq!(
         ops.query_account().await.unwrap().streams,
@@ -2348,7 +2594,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
         };
         let command = intent.command;
         let Post::Created(saved) = store
-            .post(command, &issued, &destination, ActorKind::User)
+            .post(command.into(), &issued, &destination, ActorKind::User)
             .await
             .unwrap()
         else {
@@ -2379,7 +2625,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
     let scope = first.sales.scope;
     assert_eq!(
         store
-            .publish_pending_receipt(scope, committed[0].0.receipt_id, &jetstream)
+            .publish_pending_receipt(scope, committed[0].0.receipt_id, &jetstream, None)
             .await,
         Err(outbox::Failure::NotAcknowledged),
         "a failed broker acknowledgement must leave the original receipt pending",
@@ -2390,7 +2636,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
     };
     assert_eq!(
         store
-            .publish_pending_receipt(foreign, committed[0].0.receipt_id, &jetstream)
+            .publish_pending_receipt(foreign, committed[0].0.receipt_id, &jetstream, None)
             .await,
         Ok(None),
     );
@@ -2400,7 +2646,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
     };
     ops.create_stream(stream::Config {
         name: name.into(),
-        description: Some(transport::STREAM_MARKER.into()),
+        description: Some(receipt_transport_fixture::STREAM_MARKER.into()),
         subjects: vec![committed[0].1.subject().unwrap()],
         storage: stream::StorageType::Memory,
         max_messages: 3,
@@ -2416,14 +2662,14 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
         let receipt = command.receipt_id;
         assert_eq!(
             store
-                .publish_pending_receipt(scope, receipt, &jetstream)
+                .publish_pending_receipt(scope, receipt, &jetstream, None)
                 .await
                 .unwrap(),
             Some((sequence, false)),
         );
         assert_eq!(
             store
-                .publish_pending_receipt(scope, receipt, &jetstream)
+                .publish_pending_receipt(scope, receipt, &jetstream, None)
                 .await
                 .unwrap(),
             None,

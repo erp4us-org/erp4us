@@ -7,19 +7,21 @@ use crate::{
     partners,
     purchase_batch::{Intent as IssueIntent, IssueFailure, IssuedBatch},
     purchase_store, required,
-    terms::{Command, Decision, Failure, Terms},
+    terms::{Command, Decision, Failure, ReviewedLine, Terms},
     terms_store,
 };
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    Extension, Json, Router,
+    extract::{
+        DefaultBodyLimit, FromRequest, Path, Query, Request, State, rejection::QueryRejection,
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
 use erp4us_identity::{Auth, Denial, ORGANIZATION_HEADER, TENANT_HEADER};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{env, future::Future, io, sync::Arc, time::Duration};
 use tokio::{
     sync::Semaphore,
@@ -27,9 +29,21 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod configured_quote_http;
+pub(crate) mod exact_handoff;
+#[cfg(test)]
+mod exact_read;
+#[cfg(test)]
+pub(crate) mod exact_write;
+mod expected_supply_http;
+mod line_lifecycle_http;
+mod line_lifecycle_store;
 mod manual_draft_http;
 mod manual_preview_http;
+mod purchase_directory_http;
+mod receipt_timing;
 mod supplier_confirmation_http;
+mod supplier_quote_http;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -44,11 +58,15 @@ const READ_PARTNERS_PERMISSION: &str = "master-data.partner.read";
 const READ_PURCHASE_PERMISSION: &str = "procurement.purchase-order.read";
 const ISSUE_PURCHASE_PERMISSION: &str = "procurement.purchase-order.issue";
 const READ_RECEIPT_SOURCE_PERMISSION: &str = "procurement.purchase-order.receipt-source.read";
+const PURCHASE_ORDER_NUMBERS_HEADER: &str = "purchase-order-numbers";
 
 #[derive(Clone)]
 struct Api {
     store: Store,
     manual_drafts: crate::manual_drafts::store::Store,
+    supplier_quotes: crate::supplier_quotes::store::Store,
+    configured_supplier_quotes: crate::supplier_quotes::store::Store,
+    supplier_quote_review_key: Option<Arc<crate::supplier_quotes::review::ReviewKey>>,
     terms: terms_store::Store,
     approvals: approval_store::Store,
     budget_policy: Option<Arc<Policy>>,
@@ -231,6 +249,44 @@ async fn latest_terms(
     )
     .await?;
     Ok(Json(terms))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TermsSelection {
+    expected_revision: Option<i32>,
+}
+
+async fn reviewed_terms(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(plan): Path<String>,
+    query: Result<Query<TermsSelection>, QueryRejection>,
+) -> Result<Json<Terms<ReviewedLine>>, StatusCode> {
+    let scope = authorize(&api.auth, &headers, READ_PERMISSION)?;
+    let id = canonical_uuid(&plan).ok_or(StatusCode::BAD_REQUEST)?;
+    let Query(selection) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if selection
+        .expected_revision
+        .is_some_and(|revision| revision <= 0)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let deadline = Instant::now() + LOOKUP_TIMEOUT;
+    bounded(&api.operations, deadline, async move {
+        api.terms
+            .reviewed_latest(
+                &api.store,
+                scope.into(),
+                id,
+                selection.expected_revision,
+                deadline,
+            )
+            .await?
+            .map(Json)
+            .ok_or(StatusCode::NOT_FOUND)
+    })
+    .await
 }
 
 async fn save_terms(
@@ -460,7 +516,7 @@ async fn issue_purchase_batch(
     State(api): State<Api>,
     Path(plan): Path<String>,
     request: Request,
-) -> Result<(StatusCode, Json<IssuedBatch>), StatusCode> {
+) -> Result<(StatusCode, HeaderMap, Json<IssuedBatch>), StatusCode> {
     let identity = purchase_identity(&api.auth, request.headers(), true)?;
     let plan_id = canonical_uuid(&plan).ok_or(StatusCode::BAD_REQUEST)?;
     let Json(JsonObject(intent)) = Json::<JsonObject<IssueIntent>>::from_request(request, &api)
@@ -489,21 +545,98 @@ async fn issue_purchase_batch(
             purchase_store::Saved::Created(batch) => (StatusCode::CREATED, batch),
             purchase_store::Saved::Replay(batch) => (StatusCode::OK, batch),
         };
-        Ok((status, Json(batch.try_into()?)))
+        let body = IssuedBatch::try_from(batch)?;
+        let mut headers = HeaderMap::new();
+        if let Some(numbers) = body
+            .purchase_orders
+            .iter()
+            .map(|order| order.purchase_order_number.as_deref())
+            .collect::<Option<Vec<_>>>()
+        {
+            headers.insert(
+                PURCHASE_ORDER_NUMBERS_HEADER,
+                HeaderValue::from_str(&numbers.join(","))
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            );
+        }
+        Ok((status, headers, Json(body)))
     })
     .await
 }
 
+async fn get_receipt_status(
+    State(api): State<Api>,
+    Extension(observer): Extension<crate::receipt_projection::Observer>,
+    headers: HeaderMap,
+    Path(target): Path<crate::supplier_confirmation::Target>,
+) -> Result<Json<crate::receipt_projection::View>, StatusCode> {
+    let identity = purchase_identity(&api.auth, &headers, false)?;
+    bounded(
+        &api.operations,
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move {
+            observer
+                .read(&api.store, identity.into(), target)
+                .await
+                .map(Json)
+        },
+    )
+    .await
+}
+
 pub(super) async fn serve() -> io::Result<()> {
+    let automation_receipts = crate::receipt_projection::enabled()?;
+    let lifecycle_enabled = line_lifecycle_http::enabled(
+        env::var("ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref(),
+    )?;
+    let receipt_timing_enabled =
+        match env::var("ERP4US_PROCUREMENT_RECEIPT_TIMING_PROOF").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            _ => {
+                return Err(io::Error::other(
+                    "Invalid Procurement receipt timing proof setting",
+                ));
+            }
+        };
+    let delivery_explanation_enabled =
+        match env::var("ERP4US_PROCUREMENT_DELIVERY_EXPLANATION_PROOF").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            _ => {
+                return Err(io::Error::other(
+                    "Invalid Procurement delivery explanation proof setting",
+                ));
+            }
+        };
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
     )?;
     let budget_policy = budget_approvals::load_policy()?.map(Arc::new);
     let store = Store::open().await?;
+    let receipt_observer = if automation_receipts {
+        Some(crate::receipt_projection::Observer::open(store.database()).await?)
+    } else {
+        None
+    };
+    let receipt_status = if let Some(observer) = &receipt_observer {
+        Router::new().route(
+            "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/receipt-status",
+            get(get_receipt_status).layer(Extension(observer.clone())),
+        )
+    } else {
+        Router::new()
+    };
+    let lifecycle = line_lifecycle_http::routes(lifecycle_enabled, store.database());
     let terms = store.open_terms().await?;
     let approvals = store.open_approvals().await?;
     let manual_drafts = store.open_manual_drafts().await?;
+    let supplier_quotes = crate::supplier_quotes::store::Store::open(store.database()).await?;
+    let configured_supplier_quotes =
+        crate::supplier_quotes::store::Store::open_configured(store.database()).await?;
+    let supplier_quote_review_key =
+        crate::supplier_quotes::review::ReviewKey::load()?.map(Arc::new);
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
     let ready_operations = operations.clone();
@@ -536,12 +669,26 @@ pub(super) async fn serve() -> io::Result<()> {
             .route("/v1/procurement/proposals/by-plan/{plan_id}", get(lookup))
             .merge(manual_draft_http::routes())
             .merge(manual_preview_http::routes())
+            .merge(supplier_quote_http::routes())
+            .merge(configured_quote_http::routes())
             .merge(supplier_confirmation_http::routes())
+            .merge(supplier_confirmation_http::observed_delivery_routes(
+                receipt_timing_enabled,
+                delivery_explanation_enabled,
+            ))
+            .merge(expected_supply_http::routes())
+            .merge(purchase_directory_http::routes(receipt_observer))
+            .merge(receipt_status)
+            .merge(lifecycle)
             .route(
                 "/v1/procurement/proposals/by-plan/{plan_id}/terms",
                 get(latest_terms)
                     .post(save_terms)
                     .layer(DefaultBodyLimit::max(TERMS_BODY_LIMIT)),
+            )
+            .route(
+                "/v2/procurement/proposals/by-plan/{plan_id}/terms",
+                get(reviewed_terms),
             )
             .route(
                 "/v1/procurement/proposals/by-plan/{plan_id}/approval",
@@ -575,6 +722,9 @@ pub(super) async fn serve() -> io::Result<()> {
             .with_state(Api {
                 store,
                 manual_drafts,
+                supplier_quotes,
+                configured_supplier_quotes,
+                supplier_quote_review_key,
                 terms,
                 approvals,
                 budget_policy,
@@ -588,6 +738,18 @@ pub(super) async fn serve() -> io::Result<()> {
 #[cfg(test)]
 #[path = "query/receipt_source_tests.rs"]
 mod receipt_source_tests;
+
+#[cfg(test)]
+#[path = "query/expected_supply_tests.rs"]
+mod expected_supply_tests;
+
+#[cfg(test)]
+#[path = "query/line_lifecycle_tests.rs"]
+mod line_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "query/purchase_directory_tests.rs"]
+mod purchase_directory_tests;
 
 #[cfg(test)]
 mod tests {

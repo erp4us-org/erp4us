@@ -37,12 +37,7 @@ pub(crate) struct Unit {
 impl Unit {
     fn register(scope: Scope, command: RegisterUnit) -> Result<Self, &'static str> {
         let code = command.code;
-        if !(1..=16).contains(&code.len())
-            || !code.as_bytes()[0].is_ascii_uppercase()
-            || !code
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
-        {
+        if !valid_code(&code) {
             return Err(
                 "Unit code must start with an uppercase ASCII letter and contain 1-16 uppercase letters, digits or hyphens",
             );
@@ -69,6 +64,42 @@ impl Unit {
             code: self.code,
         }
     }
+}
+
+pub(crate) async fn seed_preview(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    code: &str,
+) -> std::io::Result<()> {
+    use std::io::Error;
+    let unit = Unit {
+        id,
+        ..Unit::register(scope, RegisterUnit { code: code.into() }).map_err(Error::other)?
+    };
+    match store.insert_unit(&unit).await {
+        Ok(()) => Ok(()),
+        Err(InsertError::Conflict) => {
+            let existing = store
+                .get_unit(scope, id)
+                .await
+                .map_err(|_| Error::other("Cannot verify NovaMotion unit replay"))?;
+            if existing.is_some_and(|existing| existing.code == code) {
+                Ok(())
+            } else {
+                Err(Error::other("NovaMotion unit seed identity conflict"))
+            }
+        }
+        Err(InsertError::Database(_)) => Err(Error::other("Cannot persist NovaMotion unit seed")),
+    }
+}
+
+pub(crate) fn valid_code(code: &str) -> bool {
+    (1..=16).contains(&code.len())
+        && code.as_bytes()[0].is_ascii_uppercase()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[derive(Serialize)]

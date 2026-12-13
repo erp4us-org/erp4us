@@ -95,7 +95,9 @@ def check_revision_race(proposal, terms):
     }).encode()
     lines = [{"sku": row["sku"], "revision": row["revision"], "supplier_id": row["supplier"]["id"],
               "unit_price": row["unit_price"]} for row in terms["lines"]]
-    lines[0]["unit_price"] = "60.00" if lines[0]["unit_price"] != "60.00" else "61.00"
+    # Keep the end-plate quote compatible and the total above the budget-stage threshold.
+    motor = next(row for row in lines if row["sku"] == "NM-MOTOR")
+    motor["unit_price"] = "160.00" if motor["unit_price"] != "160.00" else "161.00"
     edit = json.dumps({"command_id": str(uuid4()), "expected_revision": terms["revision"], "lines": lines}).encode()
     with ThreadPoolExecutor(max_workers=2) as pool:
         approved = pool.submit(request, f"{base}/approval", approve, bearer=department, origin=PROCUREMENT, timeout=11)

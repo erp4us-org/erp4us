@@ -1,4 +1,4 @@
-"""Validate portable erp4us skill metadata and local guidance links."""
+"""Validate agent guidance."""
 
 from pathlib import Path
 import re
@@ -20,6 +20,7 @@ TOOL_ROOTS = (".claude/skills", ".copilot/skills", ".github/skills", ".opencode/
 AGENT_DOCS = (
     "AGENTS.md", "CLAUDE.md", "services/AGENTS.md", "ui/AGENTS.md",
     "infrastructure/AGENTS.md", "contracts/AGENTS.md", ".github/copilot-instructions.md",
+    "crates/erpctl/AGENTS.md",
     "CONTRIBUTING.md", ".github/PULL_REQUEST_TEMPLATE.md",
 )
 

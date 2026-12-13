@@ -1,6 +1,6 @@
 use crate::{
-    Scope, purchase_store, supplier_confirmation_store,
-    terms::{Command, Decision, Failure, Saved, Terms},
+    Scope, drafts, purchase_store, supplier_confirmation_store, supplier_quotes,
+    terms::{Command, Decision, Failure, ReviewedLine, Saved, Terms, configured_quote},
 };
 use futures_util::future::BoxFuture;
 use mongodb::{
@@ -16,7 +16,7 @@ use mongodb::{
     },
 };
 use serde::Serialize;
-use std::{io, time::Duration};
+use std::{collections::HashMap, io, time::Duration};
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
@@ -92,7 +92,7 @@ impl<F> From<MongoError> for TransactionError<F> {
 }
 
 impl WriteGuard {
-    async fn open(db: &Database) -> io::Result<Self> {
+    pub(super) async fn open(db: &Database) -> io::Result<Self> {
         // Initialize on upgrade as well as a fresh database; the guard has
         // only its built-in unique _id index.
         ensure_collection(db, GUARDS)
@@ -312,7 +312,7 @@ impl Store {
             .max_time(DB_TIMEOUT)
             .sort(doc! {"terms.revision": -1})
             .await
-            .map(|stored| stored.map(|saved| saved.terms))
+            .map(|stored| stored.map(|saved| saved.terms.into_response()))
             .map_err(|_| Failure::Unavailable)
     }
 
@@ -327,6 +327,184 @@ impl Store {
             .max_time(DB_TIMEOUT)
             .sort(doc! {"terms.revision": -1})
             .session(session)
+            .await
+    }
+
+    pub(super) async fn at_revision(
+        &self,
+        scope: Scope,
+        plan_id: Uuid,
+        revision: i32,
+    ) -> Result<Option<Saved>, Failure> {
+        let mut key = scope_key(scope, plan_id);
+        key.insert("terms.revision", revision);
+        self.revisions
+            .find_one(key)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)
+    }
+
+    pub(super) async fn selection_replay(
+        &self,
+        scope: Scope,
+        plan_id: Uuid,
+        actor: Uuid,
+        command: &configured_quote::Command,
+    ) -> Result<Option<configured_quote::Selection>, Failure> {
+        let mut key = scope_key(scope, plan_id);
+        key.insert("commandId", command.command_id.to_string());
+        self.revisions
+            .find_one(key)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .map(|saved| saved.quote_selection_replay(command, actor, scope))
+            .transpose()
+    }
+
+    pub(super) async fn select_quote(
+        &self,
+        drafts: &drafts::Store,
+        plan_id: Uuid,
+        identity: erp4us_identity::Scope,
+        command: &configured_quote::Command,
+        quote: supplier_quotes::Draft,
+        deadline: Instant,
+    ) -> Result<(bool, configured_quote::Selection), Failure> {
+        let scope = identity.into();
+        let mut key = scope_key(scope, plan_id);
+        key.insert("commandId", command.command_id.to_string());
+        self.guard
+            .write(
+                (scope, plan_id),
+                deadline,
+                Failure::Unavailable,
+                &(
+                    self,
+                    drafts,
+                    scope,
+                    plan_id,
+                    identity.actor,
+                    command,
+                    key,
+                    quote,
+                ),
+                |(store, drafts, scope, plan, actor, command, key, quote), session| {
+                    Box::pin(async move {
+                        if let Some(saved) = store
+                            .revisions
+                            .find_one(key.clone())
+                            .max_time(DB_TIMEOUT)
+                            .session(&mut *session)
+                            .await?
+                        {
+                            return saved
+                                .quote_selection_replay(command, *actor, *scope)
+                                .map(|selection| (false, selection))
+                                .map_err(TransactionError::Rule);
+                        }
+                        if store
+                            .purchases
+                            .exists(*scope, *plan, Some(&mut *session))
+                            .await?
+                        {
+                            return Err(TransactionError::Rule(Failure::Conflict));
+                        }
+                        let latest = store
+                            .latest_in(*scope, *plan, session)
+                            .await?
+                            .ok_or(TransactionError::Rule(Failure::Unavailable))?;
+                        let draft = drafts
+                            .get_in(*scope, *plan, session)
+                            .await?
+                            .ok_or(TransactionError::Rule(Failure::Unavailable))?;
+                        let (saved, selection) = latest
+                            .select_quote(&draft, *scope, *actor, command, quote.clone())
+                            .map_err(TransactionError::Rule)?;
+                        store.insert_revision(*scope, &saved, session).await?;
+                        Ok((true, selection))
+                    })
+                },
+            )
+            .await
+    }
+
+    async fn insert_revision(
+        &self,
+        scope: Scope,
+        saved: &Saved,
+        session: &mut ClientSession,
+    ) -> Result<(), TransactionError<Failure>> {
+        let document = mongodb::bson::to_document(&Record {
+            tenant_id: scope.tenant_id,
+            organization_id: scope.organization_id,
+            value: saved,
+        })
+        .map_err(|_| TransactionError::Rule(Failure::Unavailable))?;
+        self.revisions
+            .clone_with_type::<Document>()
+            .insert_one(document)
+            .session(session)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn reviewed_latest(
+        &self,
+        drafts: &drafts::Store,
+        scope: Scope,
+        plan_id: Uuid,
+        expected_revision: Option<i32>,
+        deadline: Instant,
+    ) -> Result<Option<Terms<ReviewedLine>>, Failure> {
+        self.guard
+            .snapshot(
+                deadline,
+                Failure::Unavailable,
+                &(self, drafts, scope, plan_id, expected_revision),
+                |&(store, drafts, scope, plan_id, expected_revision), session| {
+                    Box::pin(async move {
+                        let Some(saved) = store.latest_in(scope, plan_id, session).await? else {
+                            return Ok(None);
+                        };
+                        let draft = drafts
+                            .get_in(scope, plan_id, session)
+                            .await?
+                            .ok_or(TransactionError::Rule(Failure::Unavailable))?;
+                        let revisions = saved
+                            .delivery_evidence_revisions(&draft)
+                            .map_err(TransactionError::Rule)?;
+                        if expected_revision
+                            .is_some_and(|expected| expected != saved.terms.revision)
+                        {
+                            return Err(TransactionError::Rule(Failure::Conflict));
+                        }
+                        let mut history = HashMap::new();
+                        if !revisions.is_empty() {
+                            let mut key = scope_key(scope, plan_id);
+                            key.insert(
+                                "terms.revision",
+                                doc! {"$in": revisions.into_iter().collect::<Vec<_>>()},
+                            );
+                            let mut cursor = store
+                                .revisions
+                                .find(key)
+                                .max_time(DB_TIMEOUT)
+                                .session(&mut *session)
+                                .await?;
+                            while cursor.advance(&mut *session).await? {
+                                let record = cursor.deserialize_current()?;
+                                history.insert(record.terms.revision, record);
+                            }
+                        }
+                        saved
+                            .review_delivery(&draft, history)
+                            .map(Some)
+                            .map_err(TransactionError::Rule)
+                    })
+                },
+            )
             .await
     }
 
@@ -370,30 +548,15 @@ impl Store {
         deadline: Instant,
     ) -> Result<Save, Failure> {
         let plan_id = saved.terms.plan_id;
-        let document = mongodb::bson::to_document(&Record {
-            tenant_id: scope.tenant_id,
-            organization_id: scope.organization_id,
-            value: &saved,
-        })
-        .map_err(|_| Failure::Unavailable)?;
         let mut key = scope_key(scope, plan_id);
         key.insert("commandId", command.command_id.to_string());
-        let replay = self
-            .guard
+        self.guard
             .write(
                 (scope, plan_id),
                 deadline,
                 Failure::Unavailable,
-                &(
-                    self,
-                    scope,
-                    plan_id,
-                    command,
-                    saved.terms.revision,
-                    key,
-                    document,
-                ),
-                |(store, scope, plan_id, command, proposed_revision, key, document), session| {
+                &(self, scope, plan_id, command, key, saved),
+                |(store, scope, plan_id, command, key, saved), session| {
                     Box::pin(async move {
                         let latest = store.latest_in(*scope, *plan_id, session).await?;
                         let receipt = store
@@ -403,11 +566,11 @@ impl Store {
                             .session(&mut *session)
                             .await?;
                         match command
-                            .decide(latest.map_or(0, |r| r.terms.revision), receipt)
+                            .decide(latest.as_ref().map_or(0, |r| r.terms.revision), receipt)
                             .map_err(TransactionError::Rule)?
                         {
-                            Decision::Replay(terms) => Ok(Some(terms)),
-                            Decision::Create(revision) if revision == *proposed_revision => {
+                            Decision::Replay(terms) => Ok(Save::Replay(terms)),
+                            Decision::Create(revision) if revision == saved.terms.revision => {
                                 if store
                                     .purchases
                                     .exists(*scope, *plan_id, Some(&mut *session))
@@ -415,24 +578,20 @@ impl Store {
                                 {
                                     return Err(TransactionError::Rule(Failure::Conflict));
                                 }
-                                store
-                                    .revisions
-                                    .clone_with_type::<Document>()
-                                    .insert_one(document.clone())
-                                    .session(&mut *session)
-                                    .await?;
-                                Ok(None)
+                                // Carry only from the predecessor checked under the issuance guard.
+                                let mut saved = saved.clone();
+                                if let Some(previous) = latest {
+                                    saved.preserve_omitted_requests(&previous);
+                                }
+                                store.insert_revision(*scope, &saved, session).await?;
+                                Ok(Save::Created(saved.terms.into_response()))
                             }
                             Decision::Create(_) => Err(TransactionError::Rule(Failure::Conflict)),
                         }
                     })
                 },
             )
-            .await?;
-        Ok(match replay {
-            Some(terms) => Save::Replay(terms),
-            None => Save::Created(saved.terms),
-        })
+            .await
     }
 }
 

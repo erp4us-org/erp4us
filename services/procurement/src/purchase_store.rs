@@ -1,6 +1,7 @@
 use crate::{
     Scope, approval_store, budget_approvals, budget_policy, drafts,
     purchase_batch::{Batch, Intent, Issuance, IssueFailure, ReceiptSource},
+    supplier_confirmation::Target,
     terms,
     terms_store::{self, DB_TIMEOUT, TransactionError, majority_collection, scoped_plan},
 };
@@ -8,15 +9,31 @@ use mongodb::{
     ClientSession, Collection, Database,
     bson::{self, Document, doc},
     error::Error as MongoError,
+    options::ReturnDocument,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-const BATCHES: &str = "issued_purchase_batches";
+pub(super) const BATCHES: &str = "issued_purchase_batches";
+pub(super) const SEQUENCES: &str = "purchase_order_sequences";
+
+pub(super) mod directory;
 
 #[derive(Clone)]
-pub(super) struct Store(Collection<Record>);
+pub(super) struct Store {
+    batches: Collection<Document>,
+    sequences: Collection<Sequence>,
+}
+
+#[derive(Deserialize)]
+struct Sequence {
+    last: i64,
+}
+
+fn sequence_key(scope: Scope) -> Document {
+    doc! {"tenantId": scope.tenant_id.to_string(), "organizationId": scope.organization_id.to_string()}
+}
 
 pub(super) struct Issue<'a> {
     pub drafts: &'a drafts::Store,
@@ -35,7 +52,7 @@ pub(super) enum Saved {
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Record {
+pub(super) struct Record {
     schema_version: i32,
     batch: Batch,
     approved_terms: terms::Saved,
@@ -46,7 +63,41 @@ fn key(scope: Scope, plan_id: Uuid) -> Document {
     doc! {"_id": scoped_plan(scope, plan_id)}
 }
 
+fn legacy_record(document: Document) -> Result<Record, IssueFailure> {
+    match (
+        document.get("planningPath"),
+        document.get_i32("schemaVersion"),
+    ) {
+        (Some(bson::Bson::String(path)), Ok(2)) if path == "exact-v2" => {
+            Err(IssueFailure::NotFound)
+        }
+        (None, Ok(1)) if !document.contains_key("issuedOrder") => {
+            bson::from_document(document).map_err(|_| IssueFailure::Unavailable)
+        }
+        _ => Err(IssueFailure::Unavailable),
+    }
+}
+
 impl Record {
+    pub(super) fn batch(&self) -> &Batch {
+        &self.batch
+    }
+
+    pub(super) fn requested_delivery(
+        &self,
+        scope: Scope,
+        target: Target,
+    ) -> Result<Option<terms::RequestedDelivery>, IssueFailure> {
+        self.check_plan(target.plan_id)?;
+        self.batch.verified_requested_delivery(
+            scope,
+            &self.approved_terms,
+            &self.approval_decisions,
+            target.purchase_order_id,
+            target.purchase_line_id,
+        )
+    }
+
     fn check_plan(&self, plan_id: Uuid) -> Result<(), IssueFailure> {
         if self.schema_version != 1 || self.batch.plan_id() != plan_id {
             return Err(IssueFailure::Unavailable);
@@ -87,22 +138,43 @@ impl Store {
         terms_store::ensure_collection(db, BATCHES)
             .await
             .map_err(|_| std::io::Error::other("Cannot initialize Procurement purchase batches"))?;
-        Ok(Self(
-            db.collection_with_options(BATCHES, majority_collection()),
-        ))
+        terms_store::ensure_collection(db, SEQUENCES)
+            .await
+            .map_err(|_| {
+                std::io::Error::other("Cannot initialize Procurement purchase sequences")
+            })?;
+        let batches = db.collection_with_options(BATCHES, majority_collection());
+        directory::create_indexes(&batches)
+            .await
+            .map_err(|_| std::io::Error::other("Cannot index Procurement purchase orders"))?;
+        Ok(Self {
+            batches,
+            sequences: db.collection_with_options(SEQUENCES, majority_collection()),
+        })
     }
 
     async fn find(&self, scope: Scope, plan_id: Uuid) -> Result<Record, IssueFailure> {
-        self.0
+        self.batches
             .find_one(key(scope, plan_id))
             .max_time(DB_TIMEOUT)
             .await
             .map_err(|_| IssueFailure::Unavailable)?
             .ok_or(IssueFailure::NotFound)
+            .and_then(legacy_record)
     }
 
     pub(super) async fn get(&self, scope: Scope, plan_id: Uuid) -> Result<Batch, IssueFailure> {
         self.find(scope, plan_id).await?.checked_batch(plan_id)
+    }
+
+    pub(super) async fn issued_record(
+        &self,
+        scope: Scope,
+        plan_id: Uuid,
+    ) -> Result<Record, IssueFailure> {
+        let record = self.find(scope, plan_id).await?;
+        record.check_plan(plan_id)?;
+        Ok(record)
     }
 
     pub(super) async fn receipt_source(
@@ -121,8 +193,8 @@ impl Store {
         plan_id: Uuid,
         session: Option<&mut ClientSession>,
     ) -> Result<bool, MongoError> {
-        let collection = self.0.clone_with_type::<Document>();
-        let find = collection
+        let find = self
+            .batches
             .find_one(key(scope, plan_id))
             .projection(doc! {"_id": 1})
             .max_time(DB_TIMEOUT);
@@ -139,6 +211,27 @@ impl Store {
         deadline: Instant,
     ) -> Result<Saved, IssueFailure> {
         let scope = issue.identity.into();
+        if !self
+            .exists(scope, issue.plan_id, None)
+            .await
+            .map_err(|_| IssueFailure::Unavailable)?
+        {
+            // Initialize outside the transaction so first issuances in the same
+            // scope can contend on an existing row. This does not allocate a number.
+            let result = self
+                .sequences
+                .update_one(
+                    doc! {"_id": sequence_key(scope)},
+                    doc! {"$setOnInsert": {"last": 0_i64}},
+                )
+                .upsert(true)
+                .await;
+            if let Err(error) = result
+                && !terms_store::duplicate_key(&error)
+            {
+                return Err(IssueFailure::Unavailable);
+            }
+        }
         issue
             .terms
             .guard()
@@ -161,15 +254,15 @@ impl Store {
         let plan_id = issue.plan_id;
         // Only the authorized original actor/command/intent can replay. Do not
         // re-form the batch or require the old policy to remain configured.
-        if let Some(record) = self
-            .0
+        if let Some(document) = self
+            .batches
             .find_one(key(scope, plan_id))
             .max_time(DB_TIMEOUT)
             .session(&mut *session)
             .await?
         {
-            return record
-                .checked_batch(plan_id)
+            return legacy_record(document)
+                .and_then(|record| record.checked_batch(plan_id))
                 .and_then(|batch| batch.replay(issue.intent, issue.identity.actor))
                 .map(Saved::Replay)
                 .map_err(TransactionError::Rule);
@@ -196,9 +289,19 @@ impl Store {
             .get_in(scope, plan_id, session)
             .await?
             .ok_or(TransactionError::Rule(IssueFailure::Unavailable))?;
-        let batch = attempt
+        let mut batch = attempt
             .form(&draft, &approval_decisions)
             .map_err(TransactionError::Rule)?;
+        let count = batch.order_count();
+        let sequence = self.sequences.find_one_and_update(
+            doc! {"_id": sequence_key(scope), "last": {"$type": "long", "$gte": 0_i64, "$lte": i64::MAX - count}},
+            doc! {"$inc": {"last": count}},
+        )
+            .return_document(ReturnDocument::After)
+            .session(&mut *session)
+            .await?
+            .ok_or(TransactionError::Rule(IssueFailure::Unavailable))?;
+        batch.assign_numbers_through(sequence.last);
         let record = Record {
             schema_version: 1,
             batch,
@@ -208,17 +311,13 @@ impl Store {
         // The batch is also the command receipt. All assigned IDs, historical
         // values and the exact authorization/approval provenance commit together.
         let document = record.to_document(scope).map_err(TransactionError::Rule)?;
-        self.0
-            .clone_with_type::<Document>()
-            .insert_one(document)
-            .session(session)
-            .await?;
+        self.batches.insert_one(document).session(session).await?;
         Ok(Saved::Created(record.batch))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::purchase_batch::{
         IssuedBatch,
@@ -227,7 +326,7 @@ mod tests {
     use mongodb::bson::Bson;
     use serde_json::json;
 
-    fn receipt_fixture() -> (Scope, Uuid, Document) {
+    pub(crate) fn receipt_fixture() -> (Scope, Uuid, Document) {
         let (scope, draft, approved_terms, policy, intent, decisions) = approval_fixture();
         let plan = draft.plan.plan_id;
         let batch = Issuance::new(scope, &approved_terms, Some(&policy), intent, ISSUER)
@@ -253,6 +352,25 @@ mod tests {
 
     fn decisions(document: &mut Document) -> &mut Vec<Bson> {
         document.get_array_mut("approvalDecisions").unwrap()
+    }
+
+    #[test]
+    fn legacy_reader_never_decodes_an_exact_marked_batch_even_with_legacy_fields() {
+        let (_, _, mut document) = receipt_fixture();
+        assert!(legacy_record(document.clone()).is_ok());
+        document.insert("issuedOrder", doc! {});
+        assert_eq!(
+            legacy_record(document.clone()).unwrap_err(),
+            IssueFailure::Unavailable,
+        );
+        document.remove("issuedOrder");
+        document.insert("planningPath", "exact-v2");
+        assert_eq!(
+            legacy_record(document.clone()).unwrap_err(),
+            IssueFailure::Unavailable,
+        );
+        document.insert("schemaVersion", 2);
+        assert_eq!(legacy_record(document).unwrap_err(), IssueFailure::NotFound);
     }
 
     #[test]

@@ -15,6 +15,31 @@ Both `publish` jobs recorded a successful push and GitHub Actions attestation. T
 
 **Anonymous access:** for each exact package path, a request to the GHCR token endpoint with `repository:erp4us-org/<package>:pull` and no credentials returned HTTP 401. Neither the `source-<commit>` tag nor the digest manifest could be fetched anonymously from this environment. The hosted authenticated reads establish access for those workflows; the 401 does not establish package visibility or current digest retrievability for an external operator.
 
+### Pull-only alpha: Preview identity qualification
+
+The [#303](https://github.com/erp4us-org/erp4us/issues/303) recheck on 2026-12-07 confirmed that the **published Linux amd64 identity pin in the table still passes authenticated qualification, but is blocked for anonymous pull-only intake**.
+
+- [Main `compose-oidc` at `e9125cd1f0cc8a954e5404e45aa8009646fa2c8a`](https://github.com/erp4us-org/erp4us/actions/runs/47762610847/job/146441071034) verified the GitHub Actions SLSA v1 attestation from the existing Preview publisher on `refs/heads/main` at `014ce2eae7cfba52aae415027e45597f6591be14`, pulled the pinned digest, and checked `linux/amd64`. The changed-source build was skipped. Real Keycloak browser sign-in and receiving passed, as did the unchanged Trivy gate on the exact image ID run by Compose.
+- The repository Attestations API returned a statement for the same subject name, digest, workflow and source. This was an independent metadata check; the hosted job performed signature verification.
+- An anonymous Docker pull using an empty client configuration failed at the digest manifest with `unauthorized`. The anonymous token endpoint returned HTTP 401 for `erp4us-org/preview-keycloak`; the organization Packages metadata endpoint returned HTTP 403 with the task's GitHub access. These responses do not establish the package's configured visibility. [A later successful run of the same publisher](https://github.com/erp4us-org/erp4us/actions/runs/47664927610/job/146130612623) also targeted this package; a new dispatch to the same destination does not grant anonymous access.
+
+The package owner must enable anonymous pulls for the qualified Preview package, or designate an approved anonymously readable Preview destination. For a different destination, require provenance for the new subject name and exact digest, and repeat the existing exact-image OIDC and Trivy checks. Once access is available, repeat this pull and digest/platform readback on a disposable Linux amd64 daemon with an empty image cache and no registry credentials:
+
+```sh
+(
+  set -eu
+  image=ghcr.io/erp4us-org/preview-keycloak@sha256:6516ee25d7eb95cc6eaf222eace815333314d8f52ddae74fcbcaf7d6d1cd9520
+  DOCKER_CONFIG=$(mktemp -d)
+  export DOCKER_CONFIG
+  trap 'rmdir "$DOCKER_CONFIG"' EXIT
+  docker pull --platform linux/amd64 "$image"
+  docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" | grep -Fx "$image"
+  test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+)
+```
+
+Attach the successful readback to #303 before handing the pin to [Platform #81](https://github.com/erp4us-org/erp4us-platform/issues/81). Do not use the authenticated CI result as evidence of anonymous access.
+
 ## Upstream runtime images
 
 | Upstream producer and consumer | Compose index pin | Anonymous observation |

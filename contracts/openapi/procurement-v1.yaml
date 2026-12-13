@@ -1,11 +1,436 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.4.0
+  version: 1.10.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
 paths:
+  /v1/procurement/purchase-orders:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: listPurchaseOrders
+      description: >
+        Requires procurement.purchase-order.read and a verified actor in the selected
+        tenant and organization. Lists v1 issued purchase orders only. Each supplied
+        filter must match the same order, and a SKU match returns all its frozen lines.
+        No supplier or Article lookup is performed. Sort is ascending canonical plan
+        UUID, then ascending purchase order UUID. Pass next_cursor as after with the
+        same filters and scope; pages do not form a point-in-time snapshot.
+        Responses are not cacheable.
+      parameters:
+        - { in: query, name: purchase_order_number, schema: { $ref: '#/components/schemas/PurchaseOrderNumber' } }
+        - { in: query, name: purchase_order_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: supplier_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: supplier_code, schema: { type: string, pattern: '^[A-Z0-9-]{1,32}$' } }
+        - { in: query, name: sku, schema: { $ref: '#/components/schemas/Sku' } }
+        - { in: query, name: state, schema: { type: string, const: issued } }
+        - { in: query, name: after, schema: { $ref: '#/components/schemas/PurchaseOrderCursor' } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 25, default: 10 } }
+      responses:
+        '200':
+          description: A scoped page. No matches returns an empty page.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 25
+                    items: { $ref: '#/components/schemas/PurchaseOrderDirectoryEntry' }
+                  next_cursor:
+                    oneOf:
+                      - { $ref: '#/components/schemas/PurchaseOrderCursor' }
+                      - { type: 'null' }
+        '400': { description: 'Invalid query, cursor or scope selectors.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant or actor. }
+        '503': { description: 'Storage unavailable, capacity exhausted or stored evidence invalid.' }
+  /v1/procurement/proposals/by-plan/{plan_id}/configured-quote-drafts:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: plan_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: findPlannedLineConfiguredQuoteDrafts
+      description: >
+        Requires procurement.proposal.read, procurement.supplier-quote-draft.read and
+        master-data.article.read in the verified tenant and organization. The exact SKU
+        and material revision must identify a buy line on the scoped plan. Procurement
+        resolves its Article via the scoped Master Data exact-SKU lookup and finds saved
+        configured quote drafts for that Article, optionally restricted to one supplier.
+        Returned commercial terms are frozen at save. The lookup does not verify current
+        unit roles, supplier status, quote validity or eligibility for selection or issuance.
+        It does not change any draft or plan. Responses are not cacheable.
+      parameters:
+        - in: query
+          name: sku
+          required: true
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,64}$' }
+        - in: query
+          name: revision
+          description: Exact planned material revision. Omit only for a line with no material revision.
+          schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' }
+        - in: query
+          name: supplier_id
+          schema: { $ref: '#/components/schemas/CanonicalId' }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 20, default: 20 }
+      responses:
+        '200':
+          description: Frozen saved quotes in ascending draft ID order. No scoped Article or no saved matches returns an empty list.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, truncated]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 20
+                    items: { $ref: '#/components/schemas/ConfiguredQuoteDraftSummary' }
+                  truncated:
+                    type: boolean
+                    description: More matches exist than the requested limit. Refine by supplier to narrow the result.
+        '400': { description: 'Invalid query, plan ID or scope selectors.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant or actor. }
+        '404': { description: No plan or exact buy line in the verified scope. }
+        '503': { description: 'Owner or persistence unavailable, capacity exhausted or stored evidence invalid.' }
+  /v1/procurement/proposals/by-plan/{plan_id}/terms/configured-quote:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: plan_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: readPlannedLineConfiguredQuotes
+      description: >
+        Requires procurement.proposal.read and procurement.supplier-quote-draft.read.
+        Returns the exact selected evidence for the specified terms revision, including
+        historical revisions, without consulting mutable Article or supplier data.
+      parameters:
+        - { in: query, name: terms_revision, required: true, schema: { type: integer, minimum: 1, maximum: 2147483647 } }
+      responses:
+        '200':
+          description: The selected lines in plan order, or an empty array if none.
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 32
+                items: { $ref: '#/components/schemas/PlannedLineConfiguredQuote' }
+        '400': { description: Invalid request shape or scope selectors. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant or actor. }
+        '404': { description: Terms revision not found in the verified scope. }
+        '503': { description: Persistence unavailable or invalid stored evidence. }
+    post:
+      operationId: selectPlannedLineConfiguredQuote
+      description: >
+        Explicitly select a saved configured-unit quote on one actual planned buy line.
+        Requires procurement.proposal.terms.write, procurement.supplier-quote-draft.read,
+        master-data.article.read, master-data.article-unit-roles.read and master-data.partner.read.
+        The stock quantity must exactly equal the planned whole EA quantity. The supplier
+        must match the terms, and the scoped Article for the SKU and its current unit roles
+        must match the frozen quote. Selection creates a new terms revision, invalidating
+        earlier approvals; it does not change legacy amounts, approve, issue or post stock.
+        Approval and issuance of the selected revision require the same exact EUR price per
+        one EA and the same line total. Other price bases are retained for review only.
+        A later ordinary terms edit starts a new revision without quote selections.
+        The command ID shares the regular terms namespace for the verified scope and plan.
+        Request bodies are limited to 2048 bytes.
+        An identical command from the same actor returns its original result, even after
+        a subsequent edit, role change or issuance. Responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SelectPlannedLineConfiguredQuote' }
+      responses:
+        '200': { $ref: '#/components/responses/PlannedLineConfiguredQuote' }
+        '201': { $ref: '#/components/responses/PlannedLineConfiguredQuote' }
+        '400': { description: Invalid request shape or scope selectors. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant or actor. }
+        '404': { description: Terms or configured quote not found in the verified scope. }
+        '409': { description: 'Stale terms or Article evidence, issued plan, mismatched line, or command reused with different intent or actor.' }
+        '503': { description: 'Owner or persistence unavailable, capacity exhausted or uncertain write; retry the identical command.' }
+  /v1/procurement/supplier-quote-draft-preview:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: previewSupplierQuoteDraft
+      description: >
+        Read-only calculation using the current scoped Article pack rule and supplier.
+        Requires procurement.supplier-quote-draft.write, master-data.article-pack-rule.read
+        and master-data.partner.read in the selected scope at both owners. Does not reserve
+        a rule revision or create a draft. Review the quote and use the returned rule ID
+        and revision in a separate explicit save. Responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+      responses:
+        '200':
+          description: Owner-calculated evidence for review.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierQuoteCalculation' }
+        '400': { description: 'Invalid request shape, unsupported currency, scope selectors or IDs.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '404': { description: No Article pack rule in this scope. }
+        '422': { description: 'Invalid quantity, unit, quote reference, price or supplier, or unrepresentable result.' }
+        '503': { description: 'Owner unavailable, capacity exhausted or invalid owner response.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getSupplierQuoteDraft
+      description: Requires procurement.supplier-quote-draft.read. Returns the frozen snapshot without a Master Data lookup. Responses are not cacheable.
+      responses:
+        '200': { $ref: '#/components/responses/SupplierQuoteDraft' }
+        '400': { description: Invalid scope selectors or draft ID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant. }
+        '404': { description: Draft not found in the verified scope. }
+        '503': { description: Persistence unavailable or capacity exhausted. }
+    post:
+      operationId: saveSupplierQuoteDraft
+      description: >
+        Explicitly saves one non-binding quote with the same grants as preview. The
+        client-generated draft ID is also the retry key within the verified scope.
+        The first successful insert fixes the terms, rule, exact result and rounding
+        evidence. Repeat the same ID and body as the same actor for the original
+        result, even if the rule changes. A different actor or body conflicts.
+        For a new draft the reviewed rule ID and revision must match the current
+        snapshot read from Master Data during this operation. No purchase issuance
+        or stock posting. This draft cannot be used with the existing issuance API.
+        Responses are not cacheable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SaveSupplierQuoteDraft' }
+      responses:
+        '200': { $ref: '#/components/responses/SupplierQuoteDraft' }
+        '201': { $ref: '#/components/responses/SupplierQuoteDraft' }
+        '400': { description: 'Invalid request shape, unsupported currency, scope selectors or IDs.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '404': { description: No Article pack rule in this scope. }
+        '409': { description: Stale reviewed rule or draft ID already bound to different terms or actor. }
+        '422': { description: 'Invalid quantity, unit, quote reference, price or supplier, or unrepresentable result.' }
+        '503': { description: 'Owner or persistence unavailable, capacity exhausted or uncertain write; retry the identical command.' }
+  /v1/procurement/supplier-quote-draft-preview/policy-versioned:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: previewPolicyVersionedSupplierQuoteDraft
+      description: >
+        Read-only preview using the current scoped Article pack rule and supplier.
+        Requires procurement.supplier-quote-draft.write, master-data.article-pack-rule.read
+        and master-data.partner.read in the selected scope. The owner selects policy
+        supplier-quote-net-line revision 2 (half-up, ties away from zero), and rounds
+        the exact net once at currency scale. The client supplies only the quote terms.
+        No draft or reservation is created. This preview cannot be saved as reviewed
+        through the legacy save operation, which calculates with revision 1.
+        Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+      responses:
+        '200':
+          description: Owner-calculated revision 2 evidence for review.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyVersionedSupplierQuoteCalculation'
+                properties:
+                  rounding:
+                    properties:
+                      revision: { const: 2 }
+        '400': { description: 'Invalid request shape, unsupported currency, scope selectors or IDs.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '404': { description: No Article pack rule in this scope. }
+        '422': { description: 'Invalid quantity, unit, quote reference, price or supplier, or unrepresentable result.' }
+        '503': { description: 'Owner unavailable, capacity exhausted or invalid owner response.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getPolicyVersionedSupplierQuoteDraft
+      description: >
+        Requires procurement.supplier-quote-draft.read in the selected scope. Returns
+        the original stored draft and its frozen terms, rule, exact ratio and posted
+        amount. Accepts the known revision 1 (half-even) and revision 2 (half-up)
+        policy tuples at currency scale. Does not consult current Master Data.
+      responses:
+        '200':
+          description: The original saved non-binding draft and its frozen calculation.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyVersionedSupplierQuoteDraft' }
+        '400': { description: Invalid scope selectors or draft ID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant. }
+        '404': { description: Draft not found in the verified scope. }
+        '503': { description: 'Persistence unavailable, capacity exhausted, or stored policy evidence unsupported or inconsistent.' }
+    post:
+      operationId: savePolicyVersionedSupplierQuoteDraft
+      description: >
+        Explicitly saves the reviewed revision 2 quote as a non-binding draft.
+        Requires procurement.supplier-quote-draft.write, master-data.article-pack-rule.read,
+        and master-data.partner.read in the selected scope. Send the original terms and
+        token from the draft-specific preview. Procurement checks the current evidence
+        before a first write. The draft ID is the scoped retry key; the same actor,
+        terms and token get the original snapshot before any Master Data lookup,
+        including when first writes are disabled. Re-preview and explicitly confirm
+        on a stale review. No purchase issuance or stock posting. Body limit 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SavePolicyVersionedSupplierQuoteDraft' }
+      responses:
+        '200': { $ref: '#/components/responses/SavedHalfUpSupplierQuoteDraft' }
+        '201': { $ref: '#/components/responses/SavedHalfUpSupplierQuoteDraft' }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '409': { description: 'Reviewed evidence is stale or mismatched, or the scoped draft ID is already bound to another command or actor.' }
+        '503': { description: 'First writes disabled, dependency unavailable, capacity exhausted or uncertain write; retry the identical command.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned/preview:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: reviewPolicyVersionedSupplierQuoteDraft
+      description: >
+        Read-only preview for an intended draft ID. Requires the same scoped grants
+        as save. The owner selects revision 2 and binds the exact calculation to
+        the verified actor, scope and draft ID in an opaque review token. It creates
+        no draft and makes no reservation. Clients should display the returned
+        calculation before requesting explicit save. Body limit 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+      responses:
+        '200':
+          description: The exact revision 2 calculation and its review token.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierQuoteReview' }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '404': { description: No Article pack rule in this scope. }
+        '422': { description: 'Invalid terms or supplier, or unrepresentable result.' }
+        '503': { description: 'First writes disabled, owner unavailable, capacity exhausted or invalid owner response.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}/configured-units:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getConfiguredSupplierQuoteDraft
+      description: Requires procurement.supplier-quote-draft.read. Returns the frozen configured-unit draft without consulting Master Data. Only configured-unit drafts are visible here.
+      responses:
+        '200': { $ref: '#/components/responses/ConfiguredSupplierQuoteDraft' }
+        '400': { description: Invalid scope selectors or draft ID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped read grant. }
+        '404': { description: No configured-unit draft with this ID in the verified scope. }
+        '503': { description: 'Persistence unavailable or stored evidence invalid.' }
+    post:
+      operationId: saveConfiguredSupplierQuoteDraft
+      description: >
+        Explicitly save a non-binding draft with the original terms and token from
+        configured-units/preview. Requires procurement.supplier-quote-draft.write,
+        master-data.article-unit-roles.read and master-data.partner.read.
+        The first save rechecks scoped owner evidence; a changed role revision or pinned
+        rule requires fresh review. The same verified actor, scope, ID, terms and token
+        replay the saved result before looking up current evidence. Configured-unit IDs
+        are separate from IDs on the older quote paths. Body limit 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SavePolicyVersionedSupplierQuoteDraft' }
+      responses:
+        '200': { $ref: '#/components/responses/ConfiguredSupplierQuoteDraft' }
+        '201': { $ref: '#/components/responses/ConfiguredSupplierQuoteDraft' }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '409': { description: Stale or mismatched review or draft ID reused for different intent. }
+        '503': { description: 'First writes disabled, dependency unavailable or uncertain outcome; retry the identical command.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}/configured-units/preview:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: reviewConfiguredSupplierQuoteDraft
+      description: >
+        Read-only review under the same grants as configured-unit save. Submit complete
+        terms regardless of how they were entered or extracted. The owner uses the current
+        Article role revision with its pinned purchase ratio, or 1 for an inherited
+        purchase unit. The order quantity must be an exact multiple of the purchase
+        increment; the converted stock quantity and price basis must be exact multiples
+        of their respective unit increments. Values and results are bounded and
+        conversion is never rounded. No fallback to a legacy pack rule. Body limit 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+      responses:
+        '200':
+          description: The configured-unit calculation and actor-, scope- and draft-bound review token.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [calculation, review_token]
+                properties:
+                  calculation: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation' }
+                  review_token: { $ref: '#/components/schemas/SupplierQuoteReviewToken' }
+        '400': { description: 'Invalid body, scope selectors or draft ID.' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped grant at either owner. }
+        '404': { description: Article unit roles are unknown in the verified scope; there is no converted result. }
+        '422': { description: 'Invalid terms or supplier, or result outside the configured increments or numeric limits.' }
+        '503': { description: 'Review disabled, owner unavailable, capacity exhausted or invalid owner evidence.' }
   /v1/procurement/manual-draft-preview:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -162,6 +587,12 @@ paths:
         be included exactly once with its exact SKU and revision, including explicit
         null for an unrevisioned row. Procurement uses the original quantities and units,
         snapshots scoped partners with the supplier role, and computes exact EUR totals.
+        An optional requested_delivery_date records the buyer's calendar date for that
+        exact row. Omit it to preserve the preceding revision's request and provenance,
+        or leave the request unknown on the first revision. Explicit null is invalid.
+        The date is bound to the approved revision before being copied to issuance.
+        It is not returned in existing v1 responses. An ordinary edit starts a new
+        revision without configured quote selections; existing selections remain historical.
         This saves the entire set of terms as a new revision, starting at 1, without
         modifying the proposal or its draft status. No approval, supplier communication,
         order, receipt, or spend results. Command IDs are scoped to tenant, organization
@@ -187,7 +618,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/PurchaseTerms' }
         '400':
-          description: Invalid scope, plan reference, malformed or oversized JSON command, exact row set, price or supplier (missing, outside the authorized scope or not a supplier)
+          description: Invalid scope, plan reference, malformed or oversized JSON command, exact row set, price, requested delivery date or supplier (missing, outside the authorized scope or not a supplier)
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing required scoped grant in Procurement or Master Data }
         '404': { description: No proposal for that plan in the authorized scope }
@@ -219,6 +650,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped read grant }
         '404': { description: No saved proposal terms for the plan in the authorized scope }
+        '409': { description: Current terms have quote evidence that cannot be approved under the legacy price basis or total. }
         '503': { description: No applicable policy or approval storage is unavailable }
     post:
       operationId: recordBudgetApprovalStage
@@ -245,7 +677,7 @@ paths:
         '403': { description: Missing grant or actor is not permitted by the separation rule }
         '404': { description: No saved proposal terms in the authorized scope }
         '409':
-          description: 'Reviewed terms or policy changed, stage is not the next eligible stage, or command ID was used with different intent'
+          description: 'Reviewed terms or policy changed, price evidence is review-only, stage is not eligible, or command ID was reused with different intent'
         '503': { description: 'No applicable policy, storage unavailable, or write outcome uncertain' }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders:
     parameters:
@@ -279,7 +711,12 @@ paths:
         Revalidates the current exact terms and configured policy and requires every approval stage
         for the complete draft total before grouping by verified supplier. At most one immutable
         batch per scoped plan. The same authorized actor and identical command replay the original
-        batch; changed intent or another issue attempt conflicts. This does not transmit to a supplier,
+        batch; changed intent or another issue attempt conflicts. Each supplier order
+        in a new batch gets an immutable Procurement number in the same commit, returned
+        in Purchase-Order-Numbers on issue and replay. Existing batches are not renumbered. A compatible selected
+        quote is frozen on the issued line; the v1 response and receipt-source projection
+        retain their existing fields and meaning. Review-only price evidence blocks issuance.
+        This does not transmit to a supplier,
         reserve a budget balance, receive goods, or post inventory.
       requestBody:
         required: true
@@ -293,6 +730,7 @@ paths:
             Cache-Control:
               required: true
               schema: { type: string, const: no-store }
+            Purchase-Order-Numbers: { $ref: '#/components/headers/PurchaseOrderNumbers' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/IssuedPurchaseBatch' }
@@ -302,7 +740,7 @@ paths:
         '403': { description: Missing scoped issue/read grant or issuer is the terms preparer }
         '404': { description: No saved terms for the plan in the authorized scope }
         '409':
-          description: 'Incomplete approvals, stale terms or policy, changed command intent, or plan already issued'
+          description: 'Incomplete approvals, review-only price evidence, stale terms or policy, changed command intent, or plan already issued'
         '503': { description: 'No applicable policy, storage unavailable, or commit outcome uncertain' }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview:
     parameters:
@@ -317,8 +755,8 @@ paths:
         Within the issued batch for this plan, matches an exact supplier code from
         the issuance snapshot, purchase order UUID and purchase line UUID. The
         text does not authenticate the supplier. Exposes issued quantity for
-        comparison, with no inferred requested or prior confirmed date (the
-        issued batch has neither). Read the separate supplier-confirmation
+        comparison, without exposing the original requested or prior confirmed
+        date in v1. Read the separate supplier-confirmation
         resource for the current confirmed date and its revision. Even a complete match is non-binding: this
         review saves nothing, generates no command and calls no other service.
         Identical input against the same issued batch has the same result.
@@ -410,6 +848,73 @@ paths:
         '404': { description: No matching issued line in the verified scope }
         '409': { description: 'Stale revision, supplier or quantity mismatch, or conflicting command ID reuse' }
         '503': { description: Operation capacity exhausted or persistence unavailable; retry the identical command }
+  /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/expected-supply:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/ReceiptPlan'
+      - name: sku
+        in: query
+        required: true
+        schema: { $ref: '#/components/schemas/Sku' }
+        description: Exact SKU; the only supported query parameter.
+    get:
+      operationId: getPreviewExpectedPurchaseSupply
+      description: >
+        Bounded local preview evidence for one exact SKU and one issued batch selected by
+        plan ID in the verified tenant and organization. Requires procurement.purchase-order.read.
+        No warehouse mapping exists in Procurement issuance; a warehouse filter is not supported.
+        Lines are sorted by purchase order and line IDs, with one row per issued tuple;
+        different revisions are separate. No totals are inferred. An empty set means no matching
+        issued line in this batch only. Receipt and cancellation/closure evidence are not available
+        in this runtime, so the open balance is unavailable even when there is an issued line.
+        Rows describe issuance, not an open-order list. Dates come only from recorded supplier
+        confirmations. Neither the order nor a date establishes receipt, allocation or readiness.
+      responses:
+        '200':
+          description: Scoped issuance and delivery-date evidence; outstanding quantity unavailable
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExpectedPurchaseSupply' }
+        '400': { description: 'Invalid scope selectors, plan identifier or query' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No issued batch for this plan in the authorized scope }
+        '503': { description: Owner data cannot be read or verified within the operation limit }
+  /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/lifecycle:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/ReceiptPlan'
+      - $ref: '#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: '#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getPreviewPurchaseLineLifecycle
+      description: >
+        Local proof enabled explicitly by the Procurement operator. Requires
+        procurement.purchase-order.read in the verified tenant and organization.
+        Identifies exactly one immutable issued line under the selected plan.
+        May include an explicit synthetic Procurement fixture attestation.
+        Absent, expired or future-dated attestations are omitted. Operational
+        lifecycle and outstanding quantity remain unavailable. Issuance
+        observation time does not establish lifecycle or receipt freshness.
+        No receipt projection or Inventory checkpoint is consulted and no
+        transition is exposed.
+      responses:
+        '200':
+          description: Exact issued line with explicit unavailable lifecycle and balance
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseLineLifecycleEvidence' }
+        '400': { description: Invalid scope selectors or plan/purchase order/purchase line identifiers }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: Proof disabled or no matching visible issued line in the selected plan and scope }
+        '503': { description: Procurement cannot read or verify the proof data within the operation limit }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/receipt-source:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -452,7 +957,7 @@ paths:
       operationId: getPreviewPurchaseReceiptStatus
       x-contract-status: proposed
       description: >
-        Proposed local preview, not implemented. Requires procurement.purchase-order.read and
+        Local preview enabled only in the isolated Automation receipt proof. Requires procurement.purchase-order.read and
         visibility of this issued line in the verified scope. A separate, eventually consistent read;
         issuance and receipt-source responses remain immutable. Status is derived from committed
         Inventory receipt facts only. An observed balance is as of an applied per-line sequence,
@@ -469,7 +974,7 @@ paths:
               schema: { $ref: '#/components/schemas/PurchaseReceiptStatus' }
         '400': { description: Invalid scope selectors or plan/purchase order/purchase line identifiers }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { description: Missing scoped purchase order read grant }
+        '403': { description: Missing scoped purchase order read grant or outside the opted-in Automation scope }
         '404': { description: No matching visible issued order and line in the authorized plan and scope }
         '503': { description: Procurement cannot safely read the issued line or its projection state }
 components:
@@ -504,10 +1009,49 @@ components:
       required: true
       schema: { $ref: '#/components/schemas/CanonicalId' }
   headers:
+    PurchaseOrderNumbers:
+      description: >
+        Comma-separated numbers in the same order as the purchase_orders array.
+        Returned by POST on first issue and exact replay of a numbered batch.
+        Omitted for historical unnumbered batches and on GET.
+      schema: { type: string, pattern: '^PO-[0-9]{8,19}(,PO-[0-9]{8,19}){0,31}$' }
     ReceiptNoStore:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    PlannedLineConfiguredQuote:
+      description: Frozen exact commercial evidence selected on the planned line.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PlannedLineConfiguredQuote' }
+    ConfiguredSupplierQuoteDraft:
+      description: Frozen non-binding quote with configured Article unit evidence.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [draft_id, status, calculation]
+            properties:
+              draft_id: { $ref: '#/components/schemas/CanonicalId' }
+              status: { const: draft }
+              calculation: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation' }
+    SavedHalfUpSupplierQuoteDraft:
+      description: The original saved non-binding revision 2 draft.
+      headers:
+        Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PolicyVersionedSupplierQuoteDraft'
+            properties:
+              calculation: { $ref: '#/components/schemas/HalfUpSupplierQuoteCalculation' }
+    SupplierQuoteDraft:
+      description: The original saved non-binding draft and its frozen calculation.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SupplierQuoteDraft' }
     ManualDraft:
       description: Non-binding manual draft snapshot; 201 is a new revision and 200 is a read or replay.
       headers:
@@ -530,6 +1074,7 @@ components:
     IssuedPurchaseBatch:
       description: Persisted local purchase order batch and original exact commercial snapshots
       headers:
+        Purchase-Order-Numbers: { $ref: '#/components/headers/PurchaseOrderNumbers' }
         Cache-Control:
           required: true
           schema: { type: string, const: no-store }
@@ -537,6 +1082,198 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/IssuedPurchaseBatch' }
   schemas:
+    ConfiguredQuoteDraftSummary:
+      type: object
+      additionalProperties: false
+      required: [draft_id, article_id, supplier_id, quote_reference, quantity, stock_quantity, unit_price, rounded_net]
+      properties:
+        draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        supplier_id: { $ref: '#/components/schemas/CanonicalId' }
+        quote_reference: { $ref: '#/components/schemas/SupplierQuoteTerms/properties/quote_reference' }
+        quantity: { $ref: '#/components/schemas/SupplierQuoteTerms/properties/quantity' }
+        stock_quantity: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation/properties/stock_quantity' }
+        unit_price: { $ref: '#/components/schemas/SupplierQuoteTerms/properties/unit_price' }
+        rounded_net: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation/properties/rounded_net' }
+    SelectPlannedLineConfiguredQuote:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_revision, sku, revision, quote_draft_id]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { type: integer, minimum: 1, maximum: 2147483647 }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}$' }
+        revision: { type: [string, 'null'], pattern: '^[A-Za-z0-9._-]{1,32}$' }
+        quote_draft_id: { $ref: '#/components/schemas/CanonicalId' }
+    PlannedLineConfiguredQuote:
+      type: object
+      additionalProperties: false
+      required: [plan_id, terms_revision, sku, revision, quote_draft_id, calculation, compatible_with_issuance]
+      properties:
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        terms_revision: { type: integer, minimum: 1, maximum: 2147483647 }
+        sku: { type: string }
+        revision: { type: [string, 'null'] }
+        quote_draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        calculation: { $ref: '#/components/schemas/ConfiguredSupplierQuoteCalculation' }
+        compatible_with_issuance:
+          type: boolean
+          description: The selected evidence is representable without changing legacy commercial or stock meaning. This does not imply approval.
+    SupplierQuoteTerms:
+      type: object
+      additionalProperties: false
+      required: [article_id, supplier_id, quote_reference, quantity, unit_price]
+      properties:
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        supplier_id: { $ref: '#/components/schemas/CanonicalId' }
+        quote_reference: { type: string, minLength: 1, maxLength: 240, description: Nonblank supplier quote reference, preserved as entered. }
+        quantity:
+          $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+          description: Positive purchase quantity at the rule's purchase scale, exactly representable at stock scale after conversion.
+          properties:
+            value: { pattern: '^[0-9]', not: { const: '0' } }
+        unit_price:
+          $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice'
+          description: Nonnegative price with a positive basis in the stock or purchase unit at the matching configured scale.
+          properties:
+            amount: { pattern: '^[0-9]' }
+            currency: { enum: [EUR, USD, CHF, GBP, CNY] }
+    SaveSupplierQuoteDraft:
+      type: object
+      additionalProperties: false
+      required: [terms, rule_id, rule_revision]
+      properties:
+        terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+        rule_id: { $ref: '#/components/schemas/CanonicalId' }
+        rule_revision: { $ref: 'master-data-v1.yaml#/components/schemas/PackRevision' }
+    SupplierQuoteReviewToken:
+      type: string
+      minLength: 64
+      maxLength: 64
+      pattern: '^[0-9a-f]{64}(?![\s\S])'
+      description: Opaque owner-issued confirmation of the reviewed evidence. Preserve it exactly.
+    SavePolicyVersionedSupplierQuoteDraft:
+      type: object
+      additionalProperties: false
+      required: [terms, review_token]
+      properties:
+        terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+        review_token: { $ref: '#/components/schemas/SupplierQuoteReviewToken' }
+    SupplierQuoteReview:
+      type: object
+      additionalProperties: false
+      required: [calculation, review_token]
+      properties:
+        calculation: { $ref: '#/components/schemas/HalfUpSupplierQuoteCalculation' }
+        review_token: { $ref: '#/components/schemas/SupplierQuoteReviewToken' }
+    HalfUpSupplierQuoteCalculation:
+      $ref: '#/components/schemas/PolicyVersionedSupplierQuoteCalculation'
+      properties:
+        rounding:
+          properties:
+            revision: { const: 2 }
+    SupplierQuoteCalculation:
+      type: object
+      required: [terms, supplier, pack_rule, stock_quantity, unrounded_net, rounded_net, rounding]
+      properties:
+        terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+        supplier:
+          type: object
+          required: [id, code, name]
+          properties:
+            id: { $ref: '#/components/schemas/CanonicalId' }
+            code: { type: string }
+            name: { type: string }
+        pack_rule: { $ref: 'master-data-v1.yaml#/components/schemas/ArticlePackRule' }
+        stock_quantity: { $ref: '../schemas/business-values-v1.json#/$defs/Quantity' }
+        unrounded_net:
+          type: object
+          required: [numerator, denominator, decimal]
+          description: Reduced exact ratio in the quoted currency, with decimal text when it terminates. Intermediate precision may exceed the input scale.
+          properties:
+            numerator: { type: string, pattern: '^(0|[1-9][0-9]*)(?![\s\S])' }
+            denominator: { type: string, pattern: '^[1-9][0-9]*(?![\s\S])' }
+            decimal:
+              type: [string, 'null']
+              pattern: '^(0|[1-9][0-9]*)(\.[0-9]*[1-9])?(?![\s\S])'
+        rounded_net:
+          $ref: '../schemas/business-values-v1.json#/$defs/Money'
+          description: Net line amount rounded once to the quoted currency's minor unit.
+        rounding:
+          type: object
+          required: [policy, revision, mode, scale]
+          properties:
+            policy: { const: supplier-quote-net-line }
+            revision: { const: 1 }
+            mode: { const: half-even }
+            scale: { const: 2 }
+    SupplierQuoteDraft:
+      type: object
+      required: [draft_id, status, calculation]
+      properties:
+        draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        status: { const: draft }
+        calculation: { $ref: '#/components/schemas/SupplierQuoteCalculation' }
+    PolicyVersionedSupplierQuoteCalculation:
+      type: object
+      required: [terms, supplier, pack_rule, stock_quantity, unrounded_net, rounded_net, rounding]
+      properties:
+        terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+        supplier: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/supplier' }
+        pack_rule: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/pack_rule' }
+        stock_quantity: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/stock_quantity' }
+        unrounded_net: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/unrounded_net' }
+        rounded_net:
+          $ref: '#/components/schemas/SupplierQuoteCalculation/properties/rounded_net'
+          description: The net in the same currency as terms.unit_price, rounded once at currency scale.
+          properties:
+            currency: { enum: [EUR, USD, CHF, GBP, CNY] }
+        rounding:
+          type: object
+          required: [policy, revision, mode, scale]
+          properties:
+            policy: { const: supplier-quote-net-line }
+            scale: { const: 2, description: Minor-unit scale for EUR, USD, CHF, GBP and CNY. }
+          oneOf:
+            - properties:
+                revision: { const: 1 }
+                mode: { const: half-even }
+            - properties:
+                revision: { const: 2 }
+                mode: { const: half-up }
+    ConfiguredSupplierQuoteCalculation:
+      type: object
+      additionalProperties: false
+      required: [terms, supplier, unit_roles, stock_quantity, unrounded_net, rounded_net, rounding]
+      properties:
+        terms: { $ref: '#/components/schemas/SupplierQuoteTerms' }
+        supplier: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/supplier' }
+        unit_roles:
+          type: object
+          description: Frozen scoped stock and purchase evidence from the reviewed Article role revision. The pinned rule reference is absent for an inherited purchase unit.
+          required: [article_id, tenant_id, organization_id, revision, stock, purchase]
+          properties:
+            article_id: { $ref: '#/components/schemas/CanonicalId' }
+            tenant_id: { $ref: '#/components/schemas/CanonicalId' }
+            organization_id: { $ref: '#/components/schemas/CanonicalId' }
+            revision: { $ref: 'master-data-v1.yaml#/components/schemas/PackRevision' }
+            stock: { $ref: 'master-data-v1.yaml#/components/schemas/ArticleStockUnit' }
+            purchase: { $ref: 'master-data-v1.yaml#/components/schemas/ArticleTradeUnit' }
+            purchase_pack_rule: { $ref: 'master-data-v1.yaml#/components/schemas/ArticleUnitRoles/properties/purchase_pack_rule' }
+        stock_quantity: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/stock_quantity' }
+        unrounded_net: { $ref: '#/components/schemas/SupplierQuoteCalculation/properties/unrounded_net' }
+        rounded_net: { $ref: '#/components/schemas/PolicyVersionedSupplierQuoteCalculation/properties/rounded_net' }
+        rounding:
+          $ref: '#/components/schemas/PolicyVersionedSupplierQuoteCalculation/properties/rounding'
+          properties:
+            revision: { const: 2 }
+    PolicyVersionedSupplierQuoteDraft:
+      type: object
+      required: [draft_id, status, calculation]
+      properties:
+        draft_id: { $ref: '#/components/schemas/CanonicalId' }
+        status: { const: draft }
+        calculation: { $ref: '#/components/schemas/PolicyVersionedSupplierQuoteCalculation' }
     ManualDraftDescription:
       type: string
       minLength: 1
@@ -806,6 +1543,60 @@ components:
               revision: { $ref: '#/components/schemas/OptionalRevision' }
               unit: { type: string, const: EA }
               ordered_pieces: { $ref: '#/components/schemas/Pieces' }
+    PurchaseLineLifecycleEvidence:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, organization_id, plan_id, order_id, line_id, batch_id, purchase_order_id, purchase_line_id, sku, revision, unit, ordered_pieces, issued_at, issuance_observed_at, lifecycle_status, balance_status, outstanding_pieces]
+      properties:
+        tenant_id: { $ref: '#/components/schemas/CanonicalId' }
+        organization_id: { $ref: '#/components/schemas/CanonicalId' }
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        order_id:
+          $ref: '#/components/schemas/CanonicalId'
+          description: Source Sales order ID from issuance.
+        line_id:
+          $ref: '#/components/schemas/CanonicalId'
+          description: Source Sales line ID from issuance.
+        batch_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_line_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/Sku' }
+        revision: { $ref: '#/components/schemas/OptionalRevision' }
+        unit: { const: EA }
+        ordered_pieces:
+          $ref: '#/components/schemas/Pieces'
+          description: Original immutable issued quantity.
+        issued_at: { type: string, format: date-time }
+        issuance_observed_at:
+          type: string
+          format: date-time
+          description: UTC time after reading issuance; no lifecycle revision, receipt watermark, or shared snapshot.
+        lifecycle_status: { const: unavailable }
+        lifecycle_attestation:
+          $ref: '#/components/schemas/SyntheticPurchaseLineLifecycleAttestation'
+        balance_status: { const: unavailable }
+        outstanding_pieces: { type: 'null' }
+    SyntheticPurchaseLineLifecycleAttestation:
+      type: object
+      additionalProperties: false
+      description: >
+        Immutable synthetic assertion bound to the enclosing tenant,
+        organization, plan, batch, purchase order and line. Revision 1 is local
+        to this fixture fact and conveys no compatibility with an Inventory
+        checkpoint. This is not operational closure or cancellation.
+      required: [state, revision, source, source_id, recorded_at, valid_until]
+      properties:
+        state: { type: string, enum: [closed, cancelled] }
+        revision: { type: integer, const: 1 }
+        source: { const: synthetic_procurement_fixture }
+        source_id:
+          $ref: '#/components/schemas/CanonicalId'
+          description: Stable fixture assertion reference scoped to the enclosing issued line.
+        recorded_at: { type: string, format: date-time }
+        valid_until:
+          type: string
+          format: date-time
+          description: Exclusive end of fixture visibility, not a balance freshness guarantee.
     PurchaseReceiptStatus:
       type: object
       additionalProperties: false
@@ -907,6 +1698,11 @@ components:
               revision: { $ref: '#/components/schemas/OptionalRevision' }
               supplier_id: { $ref: '#/components/schemas/CanonicalId' }
               unit_price: { $ref: '#/components/schemas/UnitPrice' }
+              requested_delivery_date:
+                type: string
+                format: date
+                pattern: '^(?!0000)[0-9]{4}-[0-9]{2}-[0-9]{2}(?![\s\S])'
+                description: Buyer-requested calendar date (YYYY-MM-DD). Omit to keep the preceding request, if any. Presence and value are part of command replay identity.
     PurchaseTerms:
       type: object
       additionalProperties: false
@@ -997,7 +1793,7 @@ components:
       required: [revision, requested_delivery_date, confirmed_delivery_date]
       properties:
         revision: { type: integer, minimum: 0, maximum: 2147483647 }
-        requested_delivery_date: { type: 'null', description: Unknown; the issued snapshot does not contain a requested date. }
+        requested_delivery_date: { type: 'null', description: Unavailable in the v1 response, even if issuance has a stored buyer request. }
         confirmed_delivery_date:
           oneOf: [{ $ref: '#/components/schemas/SupplierCalendarDate' }, { type: 'null' }]
     ApplySupplierConfirmation:
@@ -1126,6 +1922,54 @@ components:
                     revision: { $ref: '#/components/schemas/OptionalRevision' }
                     unit: { const: EA }
                     ordered_pieces: { $ref: '#/components/schemas/Pieces' }
+    ExpectedPurchaseSupply:
+      type: object
+      additionalProperties: false
+      required: [plan_id, batch_id, sku, issued_at, observed_at, balance_status, outstanding_pieces, lines]
+      properties:
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        batch_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/Sku' }
+        issued_at: { type: string, format: date-time }
+        observed_at:
+          type: string
+          format: date-time
+          description: UTC time after reading the issuance and per-line dates; not a receipt watermark or a shared snapshot.
+        balance_status: { const: unavailable }
+        outstanding_pieces: { type: 'null' }
+        lines:
+          type: array
+          maxItems: 32
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/ExpectedPurchaseSupplyLine' }
+    ExpectedPurchaseSupplyLine:
+      type: object
+      additionalProperties: false
+      required: [purchase_order_id, purchase_line_id, sku, revision, unit, ordered_pieces, delivery]
+      properties:
+        purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_line_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/Sku' }
+        revision: { $ref: '#/components/schemas/OptionalRevision' }
+        unit: { const: EA }
+        ordered_pieces:
+          $ref: '#/components/schemas/Pieces'
+          description: Immutable issued pieces; never the remaining quantity.
+        delivery:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: { const: unknown }
+            - type: object
+              additionalProperties: false
+              required: [status, confirmed_delivery_date, confirmation_revision, recorded_at]
+              properties:
+                status: { const: confirmed }
+                confirmed_delivery_date: { type: string, format: date }
+                confirmation_revision: { type: integer, minimum: 1 }
+                recorded_at: { type: string, format: date-time }
     IssuedPurchaseLine:
       type: object
       additionalProperties: false
@@ -1138,6 +1982,49 @@ components:
         pieces: { $ref: '#/components/schemas/Pieces' }
         unit_price: { $ref: '#/components/schemas/UnitPrice' }
         line_total: { $ref: '#/components/schemas/Amount' }
+    PurchaseOrderNumber:
+      type: string
+      pattern: '^PO-[0-9]{8,19}$'
+      description: Immutable business reference within the issuing tenant and organization.
+    PurchaseOrderCursor:
+      type: string
+      minLength: 73
+      maxLength: 73
+      description: Opaque continuation token issued by Procurement.
+    PurchaseOrderDirectoryEntry:
+      type: object
+      additionalProperties: false
+      required: [plan_id, batch_id, issued_at, state, currency, purchase_order_number, order, receipt_evidence]
+      properties:
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        batch_id: { $ref: '#/components/schemas/CanonicalId' }
+        issued_at: { type: string, format: date-time }
+        state: { type: string, const: issued }
+        currency: { type: string, const: EUR }
+        purchase_order_number:
+          description: Null for historical orders issued without a number.
+          oneOf:
+            - { $ref: '#/components/schemas/PurchaseOrderNumber' }
+            - { type: 'null' }
+        order: { $ref: '#/components/schemas/IssuedPurchaseOrder' }
+        receipt_evidence:
+          description: >
+            One item per issued line. Observation is eventually consistent and is
+            available only for supported lines in the opted-in Automation scope.
+            This does not establish a remaining quantity or lifecycle transition.
+          type: array
+          maxItems: 32
+          items: { $ref: '#/components/schemas/PurchaseOrderDirectoryReceiptEvidence' }
+    PurchaseOrderDirectoryReceiptEvidence:
+      type: object
+      additionalProperties: false
+      required: [purchase_line_id, state, received_pieces, through_receipt_sequence, projected_at]
+      properties:
+        purchase_line_id: { $ref: '#/components/schemas/CanonicalId' }
+        state: { type: string, enum: [unknown, observed] }
+        received_pieces: { type: [string, 'null'], pattern: '^[1-9][0-9]*$' }
+        through_receipt_sequence: { type: [integer, 'null'], minimum: 1 }
+        projected_at: { type: [string, 'null'], format: date-time }
     IssuedPurchaseOrder:
       type: object
       additionalProperties: false

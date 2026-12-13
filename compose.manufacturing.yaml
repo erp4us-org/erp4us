@@ -53,12 +53,12 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-  master-data-seed:
+  master-data-seed: &master-data-seed
     profiles: ["seed"]
     image: ${ERP4US_MASTER_DATA_IMAGE:-${COMPOSE_PROJECT_NAME:-erp4us}-master-data}
     command: ["seed-preview-partners"]
     environment:
-      MASTER_DATA_MONGODB_URI: mongodb://master_data_app:${DEV_MASTER_DATA_PASSWORD:?Run sh scripts/init-dev.sh first}@mongo:27017/master_data?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
+      MASTER_DATA_MONGODB_URI: &seed-master-data-uri mongodb://master_data_app:${DEV_MASTER_DATA_PASSWORD:?Run sh scripts/init-dev.sh first}@mongo:27017/master_data?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
       ERP4US_SEED_TENANT: ddcae139-c1e8-47d2-8b48-349cb6f30ce5
       ERP4US_SEED_ORGANIZATION: 3e793fb5-75a7-45f6-8f66-45a58fcec674
       ERP4US_SEED_ACTOR: "242a290f-4bbc-438e-aefe-e3697a8bcd16"
@@ -70,3 +70,10 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+  master-data-catalog-seed:
+    <<: *master-data-seed
+    profiles: ["disposable-catalog"]
+    command: ["seed-preview-catalog-v1"]
+    environment:
+      MASTER_DATA_MONGODB_URI: *seed-master-data-uri
+      ERP4US_DISPOSABLE_CATALOG_SEED: "1"

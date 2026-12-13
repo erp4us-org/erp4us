@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "backend": {
+    "run_id": 47722895378,
+    "run_attempt": 1,
+    "commit": "c4885cc69580ee82af80343aeb8cb99f80ede924",
+    "event": "push",
+    "artifact_id": 16018529185,
+    "artifact_digest": "sha256:1ed2e3819ede450539f5450e2500031b079fdc0cf4331637a3d36adca63f8b79"
+  },
+  "ui": {
+    "run_id": 47722905808,
+    "run_attempt": 1,
+    "commit": "29f8f1d5c02dbf3efb8b97cff8ee3645f5592459",
+    "event": "push",
+    "artifact_id": 16018793497,
+    "artifact_digest": "sha256:6be8cc26d0bae69eb9fe1118a102cb098111f333d6a48f885d38b6ba4eda8ef6"
+  },
+  "destinations_digest": "sha256:f45fb1ffec7069b59abc2b60f08e3497767df826a5f07021b71ea9734a2ed236"
+}

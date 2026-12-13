@@ -1,0 +1,61 @@
+"""Validate the service inventory and generate CI matrices from one catalog."""
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+EXECUTION_PROOF = "ERP4US_EXECUTION_PROOF_BUILD=1"
+AUTOMATION_IMAGES = (
+    ("inventory", "inventory-receiving-proof", f"ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=1\n{EXECUTION_PROOF}"),
+    ("manufacturing", "manufacturing-automation-proof", EXECUTION_PROOF),
+    ("sales", "sales-automation-proof", EXECUTION_PROOF),
+)
+
+
+def read_catalog(root=ROOT):
+    entries = json.loads((root / "services/catalog.json").read_text())
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Expected a nonempty service catalog")
+    names = set()
+    for entry in entries:
+        name = entry["service"]
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) or name in names:
+            raise ValueError(f"Invalid or duplicate service: {name}")
+        names.add(name)
+        arch = entry["architectures"]
+        if arch not in (["amd64"], ["amd64", "arm64"]):
+            raise ValueError(f"Unsupported architectures: {name}")
+        if "optional" in entry and (entry["optional"] is not True or arch != ["amd64"]):
+            raise ValueError(f"Optional runtime must be amd64 only: {name}")
+    actual = {p.parent.name for p in (root / "services").glob("*/Dockerfile")}
+    if names != actual:
+        raise ValueError(f"Service catalog mismatch: missing={sorted(actual - names)}, extra={sorted(names - actual)}")
+    if not any("arm64" in e["architectures"] for e in entries):
+        raise ValueError("Expected at least one ARM runtime")
+    return entries
+
+
+def main():
+    entries = [entry for entry in read_catalog() if not entry.get("optional")]
+    if sys.argv[1:] == ["names"]:
+        print("\n".join(e["service"] for e in entries))
+    elif sys.argv[1:] == ["proof-names"]:
+        print("\n".join(image for _, image, _ in AUTOMATION_IMAGES))
+    elif not sys.argv[1:]:
+        runtime = [{"service": e["service"], "image": e["service"]} for e in entries]
+        proofs = [
+            {"service": service, "image": image, "proof-args": args}
+            for service, image, args in AUTOMATION_IMAGES
+        ]
+        print("compose=" + json.dumps({"include": runtime + proofs}, separators=(",", ":")))
+        print("arm=" + json.dumps({"include": [
+            {"service": e["service"], "arch": "arm64", "runner": "ubuntu-24.04-arm"}
+            for e in entries if "arm64" in e["architectures"]
+        ]}, separators=(",", ":")))
+    else:
+        raise ValueError("Use no arguments for matrices, 'names' for services or 'proof-names' for Automation images")
+
+
+if __name__ == "__main__":
+    main()

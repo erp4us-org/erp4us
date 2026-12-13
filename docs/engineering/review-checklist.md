@@ -17,4 +17,4 @@ Report each finding with path/line, consequence and a proposed fix or proof:
 - **Minor:** focused improvement; fix or track if deliberately deferred.
 - **Suggestion:** optional improvement.
 
-Prefer independent review for large or security-critical changes. A second agent is useful for different evidence, not as approval. Accepted architecture, security, governance and release decisions still require the [existing maintainer process](../../GOVERNANCE.md).
+Use the [normal PR review](agent-workflow.md#definition-of-done). Seek additional independent review when distinct expertise or evidence is needed. Architecture, security, governance and release decisions still follow the [existing maintainer process](../../GOVERNANCE.md).

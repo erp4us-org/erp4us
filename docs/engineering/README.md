@@ -5,7 +5,7 @@ One project, one engineering standard, many contributors and agents. This direct
 ## Precedence
 
 1. Accepted architecture decisions and security policies: [ADRs](../adr/), the [threat model](../architecture/threat-model.md), [security policy](../../SECURITY.md), and applicable organization policies.
-2. [Engineering principles](principles.md).
+2. [Engineering principles](principles.md) and [engineering and release stages](release-stages.md).
 3. Language and technology standards: [Rust](rust.md), [TypeScript and Angular](frontend.md), [infrastructure and tooling](infrastructure.md).
 4. Domain and service standards: [services, persistence and operations](services.md), [contracts and messaging](contracts.md), [security and testing](verification.md).
 5. [Agent and contributor workflow](agent-workflow.md).

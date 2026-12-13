@@ -28,6 +28,7 @@ pub(super) fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
         message_id: event.message_id,
         envelope_json: serde_json::to_string(&event).unwrap(),
         pending: false,
+        order_number: None,
         shipment_terms: None,
     });
     let request = Request::new(
@@ -105,7 +106,9 @@ fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() 
         command_id: Uuid::new_v4(),
         expected_revision: 1,
     };
-    let confirm = |order: &SavedOrder| Confirmation::new(order, creator, &command, None).unwrap();
+    let confirm = |order: &SavedOrder| {
+        Confirmation::new(order, creator, &command, None, "SO-00000001".into()).unwrap()
+    };
 
     let mut prior = atlas_draft(creator, "CUS-ATLAS", None);
     prior.confirmation = Some(confirm(&prior));

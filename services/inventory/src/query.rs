@@ -1,6 +1,6 @@
-use crate::{line_key, material_plan, preview};
+use crate::{line_key, material_plan, preview, stock_threshold};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -8,18 +8,59 @@ use axum::{
     routing::get,
 };
 use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_service_runtime::{
+    config,
+    lifecycle::{Lifecycle, ShutdownSignal},
+    mongo::{self, Ping},
+};
 use mongodb::{
     Database,
     bson::{Document, doc},
 };
 use serde::Serialize;
-use std::{env, io};
+use std::{env, io, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone)]
 pub(super) struct Inventory {
     pub db: Database,
     pub auth: Auth,
+    pub stock_warehouse: Option<preview::Warehouse>,
+}
+
+impl Inventory {
+    pub(super) fn reservation_filter(
+        &self,
+        scope: Scope,
+        line: &Document,
+    ) -> Result<Document, StatusCode> {
+        let mut filter = doc! {"_id": line, "sourceEventId": {"$exists": true}};
+        if let Some(warehouse) = self.automation_warehouse_for(scope)? {
+            filter.insert(
+                "stock",
+                warehouse.stock_key(
+                    preview::AUTOMATION_PRODUCT,
+                    Some(preview::AUTOMATION_REVISION),
+                ),
+            );
+        }
+        Ok(filter)
+    }
+
+    pub(super) fn automation_warehouse_for(
+        &self,
+        scope: Scope,
+    ) -> Result<Option<preview::Warehouse>, StatusCode> {
+        let warehouse = self
+            .stock_warehouse
+            .filter(|warehouse| *warehouse == preview::AUTOMATION_WAREHOUSE);
+        if warehouse.is_some_and(|warehouse| {
+            scope.tenant != warehouse.tenant || scope.organization != warehouse.organization
+        }) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(warehouse)
+    }
 }
 
 pub(super) fn authorize(
@@ -88,8 +129,9 @@ async fn lookup(
         order,
         line,
     );
+    let selector = state.reservation_filter(scope, &key)?;
     let row = preview::reservations(&state.db)
-        .find_one(doc! {"_id": key, "sourceEventId": {"$exists": true}})
+        .find_one(selector)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -108,30 +150,41 @@ fn proof_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
     }
 }
 
-pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<()> {
+#[cfg(feature = "preview-receiving-proof")]
+pub(super) fn require_receiving_proof() -> io::Result<()> {
+    if proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())? {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "Inventory receipt relay requires the receiving proof opt-in",
+        ))
+    }
+}
+
+pub(super) async fn serve(
+    execution: Option<preview::Warehouse>,
+    automation: Option<preview::Warehouse>,
+    automation_production: bool,
+) -> io::Result<()> {
     let receiving_proof = proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())?;
     let auth = Auth::load(
         &preview::required("ERP4US_IDENTITY_POLICY")?,
         &preview::required("ERP4US_ISSUER_JWKS")?,
     )?;
-    let db = if execution.is_some() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), preview::open())
-            .await
-            .map_err(|_| {
-                io::Error::other("Inventory execution storage configuration timed out")
-            })??
-    } else {
-        preview::open().await?
-    };
+    let db = preview::open().await?;
+    let client = db.client().clone();
     #[cfg(feature = "preview-execution-proof")]
     let readiness = execution
+        .or(automation.filter(|_| automation_production))
         .map(|warehouse| crate::receipt::execution::readiness_router(&db, auth.clone(), warehouse));
+    #[cfg(not(feature = "preview-execution-proof"))]
+    let _ = automation_production;
     #[cfg(any(
         feature = "preview-receiving-proof",
         feature = "preview-execution-proof"
     ))]
     let proof = if receiving_proof {
-        Some(crate::receipt::proof_router(&db, auth.clone()).await?)
+        Some(crate::receipt::proof_router(&db, auth.clone(), automation).await?)
     } else {
         None
     };
@@ -140,15 +193,24 @@ pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<(
         feature = "preview-execution-proof"
     )))]
     let _ = receiving_proof;
-    let ready = db.clone();
-    let bind = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8093".into());
-    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let lifecycle = Lifecycle::default();
+    let probe_lifecycle = lifecycle.clone();
+    let ping = Arc::new(Ping::new(db.clone()));
+    let shortage_notifications = if automation.is_none() {
+        material_plan::shortage_notification::configured_scope()?
+    } else {
+        None
+    };
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/health/ready",
             get(move || async move {
-                if ready.run_command(doc! {"ping": 1}).await.is_ok() {
+                if probe_lifecycle
+                    .readiness(Duration::from_secs(1), async || ping.check().await)
+                    .await
+                    .is_ok()
+                {
                     StatusCode::NO_CONTENT
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -159,18 +221,28 @@ pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<(
             "/v1/inventory/reservations/{order_id}/{line_id}",
             get(lookup),
         )
+        .route(stock_threshold::PATH, get(stock_threshold::get))
         .route(
             "/v1/inventory/reservations/{order_id}/{line_id}/material-plan",
-            get(material_plan::get).post(material_plan::create),
-        )
-        .route(
-            material_plan::shortages::PATH,
-            get(material_plan::shortages::get),
-        )
-        .route(
-            "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff",
-            get(material_plan::handoff::get).post(material_plan::handoff::send),
-        )
+            get(material_plan::get)
+                .post(material_plan::create)
+                .layer(Extension(shortage_notifications)),
+        );
+    let router = router.route(
+        "/v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff",
+        get(material_plan::handoff::get).post(material_plan::handoff::send),
+    );
+    let router = if automation.is_some() {
+        router
+    } else {
+        crate::warehouse::routes(router)
+            .layer(Extension(crate::warehouse::order_admission::sales_peer()?))
+            .route(
+                material_plan::shortages::PATH,
+                get(material_plan::shortages::get),
+            )
+    };
+    let router = router
         .layer(DefaultBodyLimit::max(1024))
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
@@ -186,7 +258,13 @@ pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<(
                 response
             },
         ))
-        .with_state(Inventory { db, auth });
+        .with_state(Inventory {
+            db,
+            auth,
+            stock_warehouse: automation
+                .or(execution)
+                .or_else(|| preview::Warehouse::load_legacy().ok()),
+        });
     #[cfg(any(
         feature = "preview-receiving-proof",
         feature = "preview-execution-proof"
@@ -200,7 +278,22 @@ pub(super) async fn serve(execution: Option<preview::Warehouse>) -> io::Result<(
         Some(readiness) => router.merge(readiness),
         None => router,
     };
-    axum::serve(listener, router).await
+    // Keep hostnames as well as numeric bind addresses.
+    let bind = config::parse_or("ERP4US_BIND", String::from("127.0.0.1:8093"))
+        .map_err(io::Error::other)?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let signal = ShutdownSignal::install()?;
+    lifecycle.mark_started();
+    let result = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            signal.recv().await;
+            lifecycle.begin_shutdown();
+        })
+        .await;
+    if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
+        tracing::warn!(%error, "Inventory storage cleanup did not complete");
+    }
+    result
 }
 
 #[cfg(test)]

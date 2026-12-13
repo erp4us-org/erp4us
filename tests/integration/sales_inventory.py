@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from delivery import broker_probe, eventually
 from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, token
-from sales_confirmation import SUBJECT, STREAM, js_query
+from sales_confirmation import SUBJECT, STREAM, js_query, mongo_confirmation
 from sales_drafts import ORDERS, ORIGIN as SALES, post
 from smoke import env, mongo_eval, request, wait_until_ready
 
@@ -56,6 +56,31 @@ def by_event(order, collection):
     key = {"tenantId": TENANT, "organizationId": ORGANIZATION, "messageId": order["confirmation_event_id"]}
     return mongo_eval(COMPOSE, "print(db.getSiblingDB('inventory')."
                       f"{collection}.countDocuments({{_id: {json.dumps(key)}}}))")
+
+
+def replay_confirmation(order):
+    """Model loss of the acknowledgement update after a successful publish."""
+    eventually(lambda: mongo_confirmation(order["id"]).get("published_at"),
+               "original acknowledgement persisted by Sales")
+    previous_sequence = js_query("INFO", {})["state"]["last_seq"]
+    selector = {"tenant_id": TENANT, "organization_id": ORGANIZATION, "draft.id": order["id"],
+                "confirmation.message_id": order["confirmation_event_id"], "confirmation.pending": False}
+    manage("stop", "sales-relay")
+    try:
+        assert mongo_eval(COMPOSE, "print(db.getSiblingDB('sales').orders.updateOne("
+                          f"{json.dumps(selector)}, {{$set: {{'confirmation.pending': true}},"
+                          "$unset: {'confirmation.published_at': ''}}).modifiedCount)") == 1
+        sleep(2.1)
+    finally:
+        manage("start", "sales-relay")
+
+    def replay_sequence():
+        response = js_query("MSG.GET", {"last_by_subj": SUBJECT})["message"]
+        envelope = json.loads(base64.b64decode(response["data"]))
+        if response["seq"] > previous_sequence and envelope["messageId"] == order["confirmation_event_id"]:
+            return response["seq"]
+
+    return eventually(replay_sequence, "broker replay with stable message ID")
 
 
 def warehouse_quantity():
@@ -137,23 +162,7 @@ def main():
     # A later replay should produce another broker sequence but no new allocation.
     winner = next(order for order, row in zip(competing, outcomes, strict=True) if row["reserved"] == "6")
     before = lookup(winner)[2]
-    selector = {"tenant_id": TENANT, "organization_id": ORGANIZATION, "draft.id": winner["id"],
-                "confirmation.message_id": winner["confirmation_event_id"], "confirmation.pending": False}
-    manage("stop", "sales-relay")
-    try:
-        assert mongo_eval(COMPOSE, "print(db.getSiblingDB('sales').orders.updateOne("
-                          f"{json.dumps(selector)}, {{$set: {{'confirmation.pending': true}},"
-                          "$unset: {'confirmation.published_at': ''}}).modifiedCount)") == 1
-        sleep(2.1)
-    finally:
-        manage("start", "sales-relay")
-
-    def replay_sequence():
-        response = js_query("MSG.GET", {"last_by_subj": SUBJECT})["message"]
-        envelope = json.loads(base64.b64decode(response["data"]))
-        return response["seq"] if envelope["messageId"] == winner["confirmation_event_id"] else None
-
-    replayed = eventually(replay_sequence, "broker replay with stable message ID")
+    replayed = replay_confirmation(winner)
     eventually(lambda: broker_request(f"$JS.API.CONSUMER.INFO.{STREAM}.inventory-sales-v1", {})
                ["ack_floor"]["stream_seq"] >= replayed, "Inventory acknowledgement after replay")
     assert by_event(winner, "sales_inbox") == 1 and lookup(winner)[2] == before

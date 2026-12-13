@@ -18,6 +18,9 @@ ORIGIN = "http://127.0.0.1:4200"
 EXECUTION_REALM = "erp4us-execution"
 EXECUTION_ISSUER = f"https://127.0.0.1:19443/realms/{EXECUTION_REALM}"
 EXECUTION_ORIGIN = "http://127.0.0.1:14200"
+SCOPED_DEMO_REALM = "erp4us-alpha3-demo"
+SCOPED_DEMO_ISSUER = f"https://127.0.0.1:9443/realms/{SCOPED_DEMO_REALM}"
+SCOPED_DEMO_PROFILE = ROOT / "contracts/examples/identity/alpha3-scoped-demo-principal.json"
 CLIENT = "erp4us-workspace"
 AUDIENCE = "erp4us-master-data"
 NOVA = ("ddcae139-c1e8-47d2-8b48-349cb6f30ce5", "3e793fb5-75a7-45f6-8f66-45a58fcec674")
@@ -31,8 +34,15 @@ APPROVERS = {
 BUDGET_PREVIEW = os.getenv("ERP4US_PREVIEW_BUDGET_APPROVALS") == "1"
 ISSUANCE_PREVIEW = os.getenv("ERP4US_PREVIEW_PURCHASE_ISSUANCE") == "1"
 RECEIVING_PREVIEW = os.getenv("ERP4US_PREVIEW_RECEIVING") == "1"
+SUPPLIER_QUOTE_PROOF = os.getenv("ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF") == "1"
+MATERIAL_EVIDENCE_PROOF = os.getenv("ERP4US_PREVIEW_MATERIAL_EVIDENCE_PROOF") == "1"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
+PACK_READ = "master-data.article-pack-rule.read"
+PACK_WRITE = "master-data.article-pack-rule.write"
+QUOTE_READ = "procurement.supplier-quote-draft.read"
+QUOTE_WRITE = "procurement.supplier-quote-draft.write"
+CATALOG_STEWARD = ("catalog-steward", "bcd39949-bac3-4fdb-ae0c-18af79e2b9d1")
 EXECUTION_ROLES = {
     "manufacturing-releaser": ("a14f4575-645d-464d-b761-e934a411ce34", [
         "sales.order.read", "inventory.material-plan.read", "inventory.production-readiness.read",
@@ -43,6 +53,13 @@ EXECUTION_ROLES = {
     ]),
     "sales-dispatcher": ("e10bb4e1-669c-46c9-94c9-a5b00b6d6851", [
         "sales.order.read", "inventory.reservation.read", "sales.order.dispatch",
+    ]),
+}
+MATERIAL_EVIDENCE_ROLE = {
+    "material-evidence-planner": ("1d227475-9d43-46db-af55-58a20d8b15ce", [
+        "inventory.material-plan.read",
+        "manufacturing.plan.read",
+        "inventory.production-readiness.read",
     ]),
 }
 if BUDGET_PREVIEW:
@@ -62,6 +79,12 @@ def save(path, value, mode=0o600):
 
 def grant(scope, permissions):
     return {"tenant_id": scope[0], "organization_id": scope[1], "permissions": permissions}
+
+
+def execution_roles(issuer):
+    if issuer == EXECUTION_ISSUER and MATERIAL_EVIDENCE_PROOF:
+        return EXECUTION_ROLES | MATERIAL_EVIDENCE_ROLE
+    return EXECUTION_ROLES
 
 
 def identity_policy(issuer=ISSUER, *, execution=False):
@@ -99,29 +122,52 @@ def identity_policy(issuer=ISSUER, *, execution=False):
             "procurement.purchase-order.receipt-source.read",
             "inventory.purchase-receipt.read", "inventory.purchase-receipt.post",
         ])]}
+    if issuer == ISSUER and not execution and SUPPLIER_QUOTE_PROOF:
+        principals[USERS["production"]]["grants"][0]["permissions"].extend([
+            PACK_READ, QUOTE_READ, QUOTE_WRITE,
+        ])
+        _, steward = CATALOG_STEWARD
+        principals[steward] = {"actor_id": steward, "grants": [grant(NOVA, [
+            PACK_READ, PACK_WRITE, "master-data.unit.register",
+        ])]}
     if execution:
-        for subject, permissions in EXECUTION_ROLES.values():
+        for subject, permissions in execution_roles(issuer).values():
             principals[subject] = {"actor_id": subject, "grants": [grant(NOVA, permissions)]}
     return {"issuer": issuer, "audience": AUDIENCE, "principals": principals}
 
 
-def prepare(demo=DEMO, *, execution=False):
-    if RECEIVING_PREVIEW and not (BUDGET_PREVIEW and ISSUANCE_PREVIEW):
-        raise SystemExit("The receiving test realm requires both the budget and purchase issuance preview options")
-    if ISSUANCE_PREVIEW and not BUDGET_PREVIEW:
-        raise SystemExit("The purchase issuance preview requires ERP4US_PREVIEW_BUDGET_APPROVALS=1")
-    if execution and not RECEIVING_PREVIEW:
-        raise SystemExit("The isolated execution realm requires the receiving proof")
-    issuer = EXECUTION_ISSUER if execution else ISSUER
-    origin = EXECUTION_ORIGIN if execution else ORIGIN
-    realm = EXECUTION_REALM if execution else "erp4us-preview"
+def preview_accounts(execution):
     users = dict(USERS)
     if execution:
-        users.update((name, subject) for name, (subject, _) in EXECUTION_ROLES.items())
-    policy = identity_policy(issuer, execution=execution)
+        users.update((name, subject) for name, (subject, _) in execution_roles(EXECUTION_ISSUER).items())
+    elif SUPPLIER_QUOTE_PROOF:
+        username, subject = CATALOG_STEWARD
+        users[username] = subject
+    return users
+
+
+def prepare(demo=DEMO, *, execution=False, scoped_demo=False):
+    if scoped_demo:
+        realm, origin = SCOPED_DEMO_REALM, ORIGIN
+        principal = json.loads(SCOPED_DEMO_PROFILE.read_text())
+        subject = principal["actor_id"]
+        users = {"demo": subject}
+        policy = {"issuer": SCOPED_DEMO_ISSUER, "audience": AUDIENCE, "principals": {subject: principal}}
+    else:
+        if RECEIVING_PREVIEW and not (BUDGET_PREVIEW and ISSUANCE_PREVIEW):
+            raise SystemExit("The receiving test realm requires both the budget and purchase issuance preview options")
+        if ISSUANCE_PREVIEW and not BUDGET_PREVIEW:
+            raise SystemExit("The purchase issuance preview requires ERP4US_PREVIEW_BUDGET_APPROVALS=1")
+        if execution and not RECEIVING_PREVIEW:
+            raise SystemExit("The isolated execution realm requires the receiving proof")
+        issuer = EXECUTION_ISSUER if execution else ISSUER
+        origin = EXECUTION_ORIGIN if execution else ORIGIN
+        realm = EXECUTION_REALM if execution else "erp4us-preview"
+        users = preview_accounts(execution)
+        policy = identity_policy(issuer, execution=execution)
     if demo.exists():
-        if execution:
-            raise SystemExit("The isolated execution realm must start in a fresh directory")
+        if execution or scoped_demo:
+            raise SystemExit("The isolated realm must start in a fresh directory")
         if not (demo / "credentials.json").is_file():
             raise SystemExit("Incomplete preview identity directory; inspect it before retrying")
         if set(json.loads((demo / "credentials.json").read_text())) != users.keys():
@@ -169,8 +215,10 @@ def prepare(demo=DEMO, *, execution=False):
     save(demo / "credentials.json", credentials)
 
 
-def configure(demo=DEMO, *, execution=False):
+def configure(demo=DEMO, *, execution=False, scoped_demo=False):
     issuer = EXECUTION_ISSUER if execution else ISSUER
+    if scoped_demo:
+        issuer = SCOPED_DEMO_ISSUER
     if json.loads((demo / "identity-policy.json").read_text())["issuer"] != issuer:
         raise SystemExit("The identity directory belongs to another preview")
     context = ssl.create_default_context(cafile=demo / "provider/localhost.crt")
@@ -183,7 +231,9 @@ def configure(demo=DEMO, *, execution=False):
             if any(key.get("alg") == "RS256" and key.get("use") == "sig" for key in data["keys"]):
                 save(demo / "issuer-jwks.json", data, 0o644)
                 config = {"issuer": issuer, "clientId": CLIENT}
-                if execution:
+                if scoped_demo:
+                    save(demo / "demo-oidc.json", config)
+                elif execution:
                     save(demo / "demo-oidc.json", dict(config, executionPreview=True))
                 else:
                     save(ROOT / "ui/public/demo-oidc.json", config, 0o644)
@@ -199,12 +249,16 @@ if __name__ == "__main__":
         prepare()
     elif sys.argv[1:] == ["configure"]:
         configure()
-    elif len(sys.argv) == 3 and sys.argv[1] in ("prepare-execution", "configure-execution"):
+    elif len(sys.argv) == 3 and sys.argv[1] in (
+        "prepare-execution", "configure-execution", "prepare-scoped-demo", "configure-scoped-demo",
+    ):
+        command = sys.argv[1]
         directory = Path(sys.argv[2]).resolve()
         if (directory.is_relative_to(DEMO.resolve()) or not directory.parent.is_dir()
                 or directory.parent.stat().st_mode & 0o077):
             raise SystemExit("Use a separate identity directory under a private temporary directory")
-        action = prepare if sys.argv[1] == "prepare-execution" else configure
-        action(directory, execution=True)
+        action = prepare if command.startswith("prepare-") else configure
+        action(directory, execution=command.endswith("-execution"),
+               scoped_demo=command.endswith("-scoped-demo"))
     else:
-        raise SystemExit("Usage: preview-identity.py prepare|configure|prepare-execution DIR|configure-execution DIR")
+        raise SystemExit("Usage: preview-identity.py prepare|configure|{prepare,configure}-{execution,scoped-demo} DIR")

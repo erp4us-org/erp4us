@@ -19,11 +19,23 @@ def main():
         'mongo_competing_lots_and_rollback_keep_all_effects_atomic',
         'mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_intent',
         'mongo_application_replays_before_contacting_the_owner',
+        'located::mongo_located_receipts_preserve_holds_and_share_the_pool_receipt_limit',
+        'checkpoint::mongo_checkpoint_attests_only_committed_exact_line_history',
+        'checkpoint::mongo_timing_reports_the_bound_without_returning_a_partial_history',
         'mongo_observes_committed_held_inputs_for_the_frozen_run',
         'mongo_posts_leaf_production_once_and_recovers_the_original_result',
         'mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales',
         novamotion,
-    )) + (acl,)
+    )) + (
+        'material_plan::exact::tests::scoped_owner_reads_exact_evidence_without_registering_a_route',
+        'material_plan::exact::saved::owner::tests::mongo_admits_exact_plans_and_replays_allocations',
+        'material_plan::exact::saved::owner::tests::mongo_legacy_stock_writes_refuse_an_unsupported_balance_version',
+        'stock_admission::tests::mongo_missing_balance_admission_serializes_with_legacy_zero_allocation',
+        'stock_admission::tests::mongo_refuses_pre_guard_stock_evidence',
+        'material_plan::exact::saved::receiving::tests::mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay',
+        'material_plan::exact::saved::receiving::tests::mongo_exact_confirmation_competes_with_legacy_zero_allocation',
+        acl,
+    )
     cargo = ['cargo', 'test', '--locked', '-p', 'inventory']
     # Check the exact names before starting Docker: libtest succeeds if zero match.
     ignored = subprocess.check_output(

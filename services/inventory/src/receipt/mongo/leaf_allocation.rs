@@ -68,6 +68,7 @@ impl Store {
             let frozen =
                 shortages::decode(&saved, order, line, selected).map_err(|error| match error {
                     FrozenError::Changed => Reject::PlanIneligible,
+                    FrozenError::Unsupported => Reject::NotFound,
                     FrozenError::Invalid => Reject::InvalidState,
                 })?;
             let snapshot_time = session.snapshot_time().ok_or(Reject::InvalidState)?;
@@ -79,7 +80,7 @@ impl Store {
                 warehouse,
             };
             let allocation = self
-                .read_leaf_allocation(session, execution, &saved, plan, &frozen)
+                .read_leaf_allocation(session, scope, execution, &saved, plan, &frozen)
                 .await?;
             Ok(LeafSnapshot {
                 observed_at,
@@ -94,6 +95,7 @@ impl Store {
     async fn read_leaf_allocation(
         &self,
         session: &mut ClientSession,
+        scope: Scope,
         execution: Execution,
         saved: &Document,
         plan: &Document,
@@ -155,10 +157,13 @@ impl Store {
             if item.revision.is_some() {
                 continue;
             }
-            let held = self
+            let hold = self
                 .leaf_hold(session, saved, execution, item, net.requested)
                 .await?;
-            let stock = read_stock(&balances, session, &execution.stock(item), held).await?;
+            let stock = read_stock(&balances, session, &execution.stock(item), hold.pool).await?;
+            let held = self
+                .observe_leaf_hold(session, scope, execution, item, &hold)
+                .await?;
             if !stock.consistent() || held > net.requested {
                 return Err(Reject::InvalidState.into());
             }

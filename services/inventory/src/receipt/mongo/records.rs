@@ -7,7 +7,8 @@ use crate::{
     line_key,
     netting::{Item, MAX_PIECES, positive},
     preview::{Warehouse, scoped},
-    receipt::{add, subtract},
+    receipt::{Bin, add, subtract},
+    warehouse::purchase_receipt::BinStock,
 };
 use mongodb::bson::{self, Bson, Document, doc};
 use uuid::Uuid;
@@ -85,11 +86,15 @@ pub(super) fn read_head(selection: Selection, document: &Document) -> Result<Uui
 }
 
 fn intent_binding(intent: &Intent, state: &str) -> Document {
+    let mut destination = stock_key(&intent.destination);
+    if let Some(bin) = intent.command.bin {
+        destination.insert("locationId", bin.location_id.to_string());
+    }
     doc! {
         "selectionKey": selection_key(intent.command.selection()),
         "acknowledgedReceiptId": intent.acknowledged.map(|id| id.to_string()),
         "planId": intent.plan.to_string(),
-        "destination": stock_key(&intent.destination),
+        "destination": destination,
         "state": state,
     }
 }
@@ -120,6 +125,17 @@ pub(super) fn read_intent(
         return Err(Reject::InvalidState);
     }
     let key = field(document.get_document("selectionKey"))?;
+    let stock = field(document.get_document("destination"))?;
+    let warehouse_id = id(stock, "warehouseId")?;
+    let bin = stock
+        .contains_key("locationId")
+        .then(|| {
+            id(stock, "locationId").map(|location_id| Bin {
+                warehouse_id,
+                location_id,
+            })
+        })
+        .transpose()?;
     let command = Command {
         sales: SalesLine {
             scope,
@@ -133,6 +149,7 @@ pub(super) fn read_intent(
         receipt_id,
         actor,
         pieces: field(document.get_i32("pieces"))?,
+        bin,
     };
     if !((1..=MAX_PIECES).contains(&command.pieces) && *key == selection_key(command.selection())) {
         return Err(Reject::InvalidState);
@@ -146,20 +163,28 @@ pub(super) fn read_intent(
         return Err(Reject::InvalidState);
     }
     let plan = id(document, "planId")?;
-    let stock = field(document.get_document("destination"))?;
     let destination = StockKey {
         scope,
-        warehouse: id(stock, "warehouseId")?,
+        warehouse: warehouse_id,
         item: parse_item(stock, "catalogSku", "productRevision")?,
     };
-    if *stock != stock_key(&destination) {
+    let mut pool = stock.clone();
+    pool.remove("locationId");
+    if pool != stock_key(&destination) {
         return Err(Reject::InvalidState);
     }
     let confirmed = match field(document.get_str("state"))? {
         "prepared"
-            if ["lineAtPosting", "heldPieces", "postedAt", "outbox"]
-                .iter()
-                .all(|key| !document.contains_key(key)) =>
+            if [
+                "lineAtPosting",
+                "heldPieces",
+                "postedAt",
+                "effectiveAcceptedAt",
+                "outbox",
+                "binStock",
+            ]
+            .iter()
+            .all(|key| !document.contains_key(key)) =>
         {
             None
         }
@@ -227,6 +252,12 @@ pub(super) fn plan_header(
     record: &Document,
     sales: SalesLine,
 ) -> Result<(&Document, Uuid, Uuid), Reject> {
+    use crate::material_plan::{PathError, require_legacy};
+
+    require_legacy(record).map_err(|error| match error {
+        PathError::OtherMajor => Reject::NotFound,
+        PathError::Invalid => Reject::InvalidState,
+    })?;
     version(record)?;
     let key = sales_key(sales);
     let plan = field(record.get_document("plan"))?;
@@ -396,6 +427,7 @@ pub(super) fn read_line(document: &Document) -> Result<(LineState, Allocation), 
     if add(original.held, original.buy) != Some(original.requested)
         || !(1..=original.buy).contains(&allocation.allocated)
         || !(1..=allocation.allocated).contains(&allocation.sequence)
+        || !(0..=allocation.allocated).contains(&allocation.located)
         || subtract(original.buy, allocation.allocated) != Some(allocation.open)
         || add(original.held, allocation.allocated) != Some(allocation.held)
         || subtract(original.requested, allocation.held) != Some(allocation.shortage)
@@ -413,21 +445,33 @@ pub(super) fn read_line(document: &Document) -> Result<(LineState, Allocation), 
             },
             allocated: allocation.allocated,
             sequence: allocation.sequence,
+            located: allocation.located,
         },
         allocation,
     ))
 }
 
-pub(super) fn receipt_record(saved: &Saved, line: &Document, envelope: String) -> Document {
+pub(super) fn receipt_record(
+    saved: &Saved,
+    line: &Document,
+    envelope: String,
+) -> Result<Document, Reject> {
     let command = saved.effect.command;
-    doc! {
+    let mut record = doc! {
         "_id": receipt_key(command), "schemaVersion": SCHEMA,
         "actorId": command.actor.to_string(), "pieces": command.pieces,
         "heldPieces": saved.effect.hold_increase(), "postedAt": saved.posted_at,
         "lineAtPosting": line, "outbox": {
             "messageId": saved.message_id.to_string(), "pending": true, "envelope": envelope,
         },
+    };
+    if let Some(accepted) = saved.effective_accepted_at {
+        record.insert("effectiveAcceptedAt", accepted);
     }
+    if let Some(bin_stock) = &saved.bin_stock {
+        record.insert("binStock", field(bson::to_document(bin_stock))?);
+    }
+    Ok(record)
 }
 
 pub(super) fn read_saved(command: Command, document: &Document) -> Result<Saved, Reject> {
@@ -449,6 +493,17 @@ pub(super) fn read_saved(command: Command, document: &Document) -> Result<Saved,
     {
         return Err(Reject::InvalidState);
     }
+    let bin_stock = match (command.bin, document.get("binStock")) {
+        (None, None) if pieces <= allocation.allocated - allocation.located => None,
+        (Some(_), Some(Bson::Document(bin_stock))) if pieces <= allocation.located => {
+            let stock: BinStock = field(bson::from_document(bin_stock.clone()))?;
+            if !stock.matches(pieces) {
+                return Err(Reject::InvalidState);
+            }
+            Some(stock)
+        }
+        _ => return Err(Reject::InvalidState),
+    };
     let effect = ReceiptEffect {
         command: Command {
             sales: line.binding.row.key.sales,
@@ -456,6 +511,7 @@ pub(super) fn read_saved(command: Command, document: &Document) -> Result<Saved,
             receipt_id: command.receipt_id,
             actor,
             pieces,
+            bin: command.bin,
         },
         line,
         line_open: allocation.open,
@@ -463,9 +519,17 @@ pub(super) fn read_saved(command: Command, document: &Document) -> Result<Saved,
         plan_remaining_shortage: allocation.shortage,
     };
     check_replay(command, Some(&effect))?;
+    let posted_at = *field(document.get_datetime("postedAt"))?;
+    let effective_accepted_at = match document.get("effectiveAcceptedAt") {
+        None => None,
+        Some(Bson::DateTime(accepted)) if *accepted <= posted_at => Some(*accepted),
+        Some(_) => return Err(Reject::InvalidState),
+    };
     Ok(Saved {
         effect,
-        posted_at: *field(document.get_datetime("postedAt"))?,
+        posted_at,
+        effective_accepted_at,
+        bin_stock,
         message_id,
     })
 }
@@ -473,12 +537,20 @@ pub(super) fn read_saved(command: Command, document: &Document) -> Result<Saved,
 pub(super) fn movement(saved: &Saved) -> Document {
     let command = saved.effect.command;
     let row = &saved.effect.line.binding.row.key;
-    doc! {
+    let mut movement = doc! {
         "_id": {
             "stock": stock_key(&row.stock), "kind": "purchase-receipt",
             "receiptId": command.receipt_id.to_string(),
         },
         "quantity": saved.effect.physical_increase(), "actor": command.actor.to_string(),
         "createdAt": saved.posted_at, "planId": row.plan.to_string(), "schemaVersion": SCHEMA,
+    };
+    if let Some(bin) = command.bin {
+        movement.extend(doc! {
+            "locationId": bin.location_id.to_string(),
+            "purchaseOrderId": command.purchase.order.to_string(),
+            "purchaseLineId": command.purchase.line.to_string(),
+        });
     }
+    movement
 }

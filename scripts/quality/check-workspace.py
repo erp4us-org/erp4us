@@ -40,15 +40,9 @@ def check(metadata, tracked_manifests):
             target_owner = service_owner(target.relative_to(root)) if target and target.is_relative_to(root) else None
             if target_owner is not None and target_owner != service_owner(relative):
                 errors.append(f"{relative}: must not depend on service-owned package {dependency['name']}")
-            if dependency["name"] == "async-nats" and relative != Path("crates/erp4us-messaging/Cargo.toml"):
+            if dependency["name"] == "async-nats":
                 errors.append(f"{relative}: use erp4us-messaging instead of direct async-nats")
-    # Keep only the two SDK snapshots on disk during the coordinated cutover.
-    sdk_snapshots = set()
-    for name in ("erp4us-identity", "erp4us-messaging"):
-        dependency = workspace.get("dependencies", {}).get(name)
-        if isinstance(dependency, dict) and dependency.get("git") == "https://github.com/erp4us-org/erp4us-sdk":
-            sdk_snapshots.add(Path("crates", name, "Cargo.toml"))
-    for path in sorted(set(tracked_manifests) - workspace_manifests - sdk_snapshots):
+    for path in sorted(set(tracked_manifests) - workspace_manifests):
         errors.append(f"{path}: include this first-party crate in the workspace")
     return errors
 

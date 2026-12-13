@@ -1,4 +1,4 @@
-use super::{CONFLICT, Plan, READ, UNAVAILABLE, key};
+use super::{CONFLICT, Plan, READ, UNAVAILABLE, key, legacy_record, plan_filter};
 use crate::{
     netting::{Item, positive},
     preview::{self, Warehouse},
@@ -26,15 +26,15 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-const SEND: &str = "inventory.material-plan.send";
+pub(super) const SEND: &str = "inventory.material-plan.send";
 const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-const SOURCE: &str = "erp4us.inventory";
-const DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const SOURCE: &str = "erp4us.inventory";
+pub(super) const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_ROWS: usize = 32;
 // Leave room for the shared envelope headers inside the broker's 8 KiB HPUB limit.
-const MAX_PAYLOAD: usize = 7 * 1024;
+pub(super) const MAX_PAYLOAD: usize = 7 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct NettedPlan {
     plan_id: Uuid,
@@ -44,13 +44,13 @@ struct NettedPlan {
     buy_rows: Vec<BuyRow>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Bom {
     sku: String,
     revision: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct BuyRow {
     #[serde(flatten)]
     item: Item,
@@ -96,6 +96,13 @@ impl Contract for NettedPlan {
 }
 
 impl NettedPlan {
+    fn is_automation_shortage(&self) -> bool {
+        self.bom.sku == preview::AUTOMATION_PRODUCT
+            && self.bom.revision == preview::AUTOMATION_REVISION
+            && matches!(self.buy_rows.as_slice(), [row] if row.item.sku == "NM2-AUT-00001"
+                && row.item.revision.is_none() && row.unit == "EA" && row.pieces == "4")
+    }
+
     fn project(plan: &Plan) -> Self {
         let mut buy_rows: Vec<_> = plan
             .materials
@@ -122,11 +129,11 @@ impl NettedPlan {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Handoff {
+pub(super) struct Handoff {
     #[serde(with = "uuid::serde::hyphenated")]
-    event_id: Uuid,
-    pending: bool,
-    envelope: String,
+    pub(super) event_id: Uuid,
+    pub(super) pending: bool,
+    pub(super) envelope: String,
 }
 
 #[derive(Deserialize)]
@@ -154,7 +161,7 @@ fn view(plan_id: Uuid, handoff: Handoff) -> View {
     }
 }
 
-fn records(db: &Database) -> Collection<PreparedPlan> {
+fn records(db: &Database) -> Collection<Document> {
     db.collection("material_plans")
 }
 
@@ -165,13 +172,17 @@ pub(crate) async fn get(
 ) -> Result<Json<View>, StatusCode> {
     let scope = authorize(&state.auth, &headers, READ)?;
     let id = key(scope, order, line)?;
-    let (plan, handoff) = records(&state.db)
-        .find_one(doc! {"_id": id})
+    let selector = plan_filter(&id, state.automation_warehouse_for(scope)?);
+    let record = records(&state.db)
+        .find_one(selector)
         .await
         .map_err(|_| UNAVAILABLE)?
-        .and_then(|record| record.handoff.map(|handoff| (record.plan.id, handoff)))
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(view(plan, handoff)))
+    let record: PreparedPlan = legacy_record(record)?;
+    Ok(Json(view(
+        record.plan.id,
+        record.handoff.ok_or(StatusCode::NOT_FOUND)?,
+    )))
 }
 
 pub(crate) async fn send(
@@ -185,16 +196,37 @@ pub(crate) async fn send(
         return Err(StatusCode::BAD_REQUEST);
     }
     let id = key(scope, order, line)?;
+    let automation = state.automation_warehouse_for(scope)?;
+    let selector = plan_filter(&id, automation);
     let records = records(&state.db);
-    let record = records
-        .find_one(doc! {"_id": &id})
+    let row = records
+        .find_one(selector.clone())
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    let mut guard = selector.clone();
+    guard.insert("handoff", doc! {"$exists": false});
+    guard.insert(
+        "planningPath",
+        row.get("planningPath")
+            .cloned()
+            .unwrap_or_else(|| doc! {"$exists": false}.into()),
+    );
+    let record: PreparedPlan = legacy_record(row)?;
+    if record.plan.warehouse_id == preview::AUTOMATION_WAREHOUSE.id && automation.is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let payload = NettedPlan::project(&record.plan);
+    if automation.is_some()
+        && (payload.order_id != order
+            || payload.line_id != line
+            || !payload.is_automation_shortage())
+    {
+        return Err(CONFLICT);
+    }
     if let Some(handoff) = record.handoff {
         return Ok((StatusCode::OK, Json(view(record.plan.id, handoff))));
     }
-    let payload = NettedPlan::project(&record.plan);
     payload.validate().map_err(|_| CONFLICT)?;
     let correlation = sales_correlation(&state.db, scope, record.plan.source_event_id).await?;
     let event = envelope(scope, payload, record.plan.source_event_id, correlation)?;
@@ -209,31 +241,30 @@ pub(crate) async fn send(
     };
     let set = bson::to_document(&handoff).map_err(|_| UNAVAILABLE)?;
     if let Some(saved) = records
-        .find_one_and_update(
-            doc! {"_id": &id, "handoff": {"$exists": false}},
-            doc! {"$set": {"handoff": set}},
-        )
+        .find_one_and_update(guard, doc! {"$set": {"handoff": set}})
         .return_document(ReturnDocument::After)
         .await
         .map_err(|_| UNAVAILABLE)?
     {
+        let saved: PreparedPlan = legacy_record(saved)?;
         return Ok((
             StatusCode::CREATED,
             Json(view(saved.plan.id, saved.handoff.ok_or(UNAVAILABLE)?)),
         ));
     }
     let saved = records
-        .find_one(doc! {"_id": id})
+        .find_one(selector)
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(UNAVAILABLE)?;
+    let saved: PreparedPlan = legacy_record(saved)?;
     Ok((
         StatusCode::OK,
         Json(view(saved.plan.id, saved.handoff.ok_or(UNAVAILABLE)?)),
     ))
 }
 
-async fn sales_correlation(
+pub(super) async fn sales_correlation(
     db: &Database,
     scope: IdentityScope,
     source: Uuid,
@@ -249,19 +280,20 @@ async fn sales_correlation(
     Uuid::try_parse(row.get_str("correlationId").map_err(|_| UNAVAILABLE)?).map_err(|_| UNAVAILABLE)
 }
 
-fn envelope(
+pub(super) fn envelope<T: Contract>(
     scope: IdentityScope,
-    payload: NettedPlan,
+    payload: T,
     causation: Uuid,
     correlation: Uuid,
-) -> Result<Envelope<NettedPlan>, StatusCode> {
+) -> Result<Envelope<T>, StatusCode> {
+    let schema = Version::parse(T::SCHEMA_VERSION).map_err(|_| UNAVAILABLE)?;
     let event = Envelope {
         message_id: Uuid::new_v4(),
-        message_type: NettedPlan::ROUTE
-            .subject(1, Scope::Tenant(scope.tenant), 1)
+        message_type: T::ROUTE
+            .subject(1, Scope::Tenant(scope.tenant), schema.major)
             .map_err(|_| UNAVAILABLE)?,
         protocol_version: Version::new(1, 0, 0),
-        schema_version: Version::new(1, 0, 0),
+        schema_version: schema,
         service_version: Version::parse(env!("CARGO_PKG_VERSION")).map_err(|_| UNAVAILABLE)?,
         timestamp: OffsetDateTime::now_utc()
             .format(&Rfc3339)
@@ -283,8 +315,7 @@ fn envelope(
     Ok(event)
 }
 
-pub(crate) async fn relay() -> io::Result<()> {
-    let scope = Warehouse::load()?;
+pub(crate) async fn relay(scope: Warehouse) -> io::Result<()> {
     let db = preview::open().await?;
     let broker = Connection::connect(
         &preview::required("NATS_URL")?,
@@ -306,16 +337,23 @@ pub(crate) async fn relay() -> io::Result<()> {
             .options(IndexOptions::builder().partial_filter_expression(doc! {"handoff.pending": true}).build())
             .build(),
     ).await.map_err(|_| io::Error::other("Could not initialize Inventory plan outbox index"))?;
-    let idle = Duration::from_millis(300);
-    let mut backoff = idle;
-    loop {
-        let result: Result<bool, &'static str> = async {
-            let Some(row) = rows.find_one(doc! {
-                "_id.tenantId": scope.tenant.to_string(), "_id.organizationId": scope.organization.to_string(),
-                "handoff.pending": true,
-            }).sort(doc! {"handoff.event_id": 1}).await.map_err(|_| "read")? else { return Ok(false); };
-            let id = row.get_document("_id").map_err(|_| "identity")?;
-            let record: PreparedPlan = bson::from_document(row.clone()).map_err(|_| "decode")?;
+    let automation = scope == preview::AUTOMATION_WAREHOUSE;
+    let mut pending_plans = doc! {
+        "_id.tenantId": scope.tenant.to_string(),
+        "_id.organizationId": scope.organization.to_string(),
+        "handoff.pending": true,
+        "$or": [
+            {"planningPath": {"$exists": false}},
+            {"planningPath": "legacy-v1"},
+        ],
+    };
+    if automation {
+        pending_plans.insert("plan.warehouse_id", scope.id.to_string());
+    }
+    poll(async || {
+            let Some(row) = rows.find_one(pending_plans.clone()).sort(doc! {"handoff.event_id": 1}).await.map_err(|_| "read")? else { return Ok(false); };
+            let id = row.get_document("_id").map_err(|_| "identity")?.clone();
+            let record: PreparedPlan = legacy_record(row).map_err(|_| "decode")?;
             let pending = record.handoff.ok_or("handoff")?;
             let event: Envelope<NettedPlan> = serde_json::from_str(&pending.envelope).map_err(|_| "envelope")?;
             if event.tenant_id != Some(scope.tenant) || event.organization_id != Some(scope.organization)
@@ -324,14 +362,31 @@ pub(crate) async fn relay() -> io::Result<()> {
             {
                 return Err("identity");
             }
+            if automation && (!event.payload.is_automation_shortage()
+                || event.payload != NettedPlan::project(&record.plan)
+                || id.get_str("orderId") != Ok(&record.plan.order_id.to_string())
+                || id.get_str("lineId") != Ok(&record.plan.line_id.to_string())
+                || !event.actor.as_ref().is_some_and(|actor| actor.kind == "user"
+                    && Uuid::try_parse(&actor.id).is_ok_and(|id| !id.is_nil())))
+            {
+                return Err("automation-identity");
+            }
             timeout(DEADLINE, jetstream.publish(&event)).await.map_err(|_| "timeout")?.map_err(|_| "ack")?;
             rows.update_one(doc! {
                 "_id": id, "handoff.event_id": pending.event_id.to_string(), "handoff.pending": true,
             }, doc! {"$set": {"handoff.pending": false, "handoff.published_at": DateTime::now()}})
                 .await.map_err(|_| "mark")?;
             Ok(true)
-        }.await;
-        match result {
+    }).await
+}
+
+pub(super) async fn poll(
+    mut step: impl AsyncFnMut() -> Result<bool, &'static str>,
+) -> io::Result<()> {
+    let idle = Duration::from_millis(300);
+    let mut backoff = idle;
+    loop {
+        match step().await {
             Ok(true) => backoff = idle,
             Ok(false) => {
                 backoff = idle;

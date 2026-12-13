@@ -1,4 +1,8 @@
-use std::{net::SocketAddr, num::NonZeroU32, time::Duration};
+use std::{
+    net::SocketAddr,
+    num::{NonZeroU16, NonZeroU32},
+    time::Duration,
+};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{
@@ -6,6 +10,7 @@ use hyper::{
     body::{Body, Bytes},
     client::conn::http1,
     header::{self, HeaderValue},
+    rt::{Read, Write},
 };
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
@@ -21,21 +26,38 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
 
+mod https;
+pub use https::TrustedHttps;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenAiConfigError {
     InvalidEndpoint,
     InvalidModel,
     InvalidCredential,
+    InvalidTrustAnchor,
 }
 
-/// One operator-approved, loopback-only Chat Completions profile.
+/// One operator-approved Chat Completions profile.
 /// Credentials and endpoint configuration are private and deliberately not Debug.
 pub struct OpenAiProvider {
-    endpoint: SocketAddr,
+    endpoint: Endpoint,
     profile_id: String,
     model: String,
     endpoint_max_input_tokens: NonZeroU32,
     authorization: Option<HeaderValue>,
+    capability: Capability,
+}
+
+/// A profile is either a chat model or an embedding model, never both.
+#[derive(Clone, Copy)]
+enum Capability {
+    Chat { json_mode: bool },
+    Embedding { dimensions: NonZeroU16 },
+}
+
+enum Endpoint {
+    Loopback(SocketAddr),
+    Https(TrustedHttps),
 }
 
 impl OpenAiProvider {
@@ -53,6 +75,39 @@ impl OpenAiProvider {
         if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
             return Err(OpenAiConfigError::InvalidEndpoint);
         }
+        Self::profile(
+            Endpoint::Loopback(endpoint),
+            profile_id,
+            model,
+            endpoint_max_input_tokens,
+            bearer_token,
+        )
+    }
+
+    /// The same verified input and completion limits apply to the HTTPS profile.
+    pub fn new_https(
+        endpoint: TrustedHttps,
+        profile_id: String,
+        model: String,
+        endpoint_max_input_tokens: NonZeroU32,
+        bearer_token: &str,
+    ) -> Result<Self, OpenAiConfigError> {
+        Self::profile(
+            Endpoint::Https(endpoint),
+            profile_id,
+            model,
+            endpoint_max_input_tokens,
+            Some(bearer_token),
+        )
+    }
+
+    fn profile(
+        endpoint: Endpoint,
+        profile_id: String,
+        model: String,
+        endpoint_max_input_tokens: NonZeroU32,
+        bearer_token: Option<&str>,
+    ) -> Result<Self, OpenAiConfigError> {
         if [&profile_id, &model]
             .into_iter()
             .any(|value| value.trim().is_empty() || value.len() > 256)
@@ -66,12 +121,33 @@ impl OpenAiProvider {
             model,
             endpoint_max_input_tokens,
             authorization,
+            capability: Capability::Chat { json_mode: false },
         })
     }
 
-    fn request(
+    /// Ask the endpoint for a JSON object (`response_format: json_object`).
+    /// Only enable this for endpoints the operator verified to accept it; the
+    /// caller still validates the returned text. No effect on embedding profiles.
+    #[must_use]
+    pub fn with_json_mode(mut self) -> Self {
+        if let Capability::Chat { json_mode } = &mut self.capability {
+            *json_mode = true;
+        }
+        self
+    }
+
+    /// Turn this profile into an embedding model with a fixed output dimension.
+    /// It then calls only `POST /v1/embeddings` and never generates text.
+    #[must_use]
+    pub fn into_embedding(mut self, dimensions: NonZeroU16) -> Self {
+        self.capability = Capability::Embedding { dimensions };
+        self
+    }
+
+    fn chat_request(
         &self,
-        prompt: &str,
+        messages: &[Message<'_>],
+        json_mode: bool,
         budget: CallBudget,
     ) -> Result<Request<Full<Bytes>>, ProviderError> {
         // Plain Chat Completions has no preflight input count or per-call input
@@ -79,25 +155,56 @@ impl OpenAiProvider {
         if budget.max_input_tokens < self.endpoint_max_input_tokens.get()
             || budget.max_output_tokens == 0
             || budget.max_output_bytes == 0
-            || prompt.len() > budget.max_input_bytes.min(MAX_REQUEST_BYTES)
+            || messages
+                .iter()
+                .map(|message| message.content.len())
+                .sum::<usize>()
+                > budget.max_input_bytes.min(MAX_REQUEST_BYTES)
         {
             return Err(ProviderError::BudgetExceeded);
         }
         let body = serde_json::to_vec(&ChatRequest {
             model: &self.model,
-            messages: [Message {
-                role: "user",
-                content: prompt,
-            }],
+            messages,
             max_completion_tokens: budget.max_output_tokens,
             stream: false,
+            response_format: json_mode.then_some(ResponseFormat {
+                kind: "json_object",
+            }),
         })
         .map_err(|_| ProviderError::Unavailable)?;
+        self.post("/v1/chat/completions", body)
+    }
+
+    fn embedding_request(
+        &self,
+        text: &str,
+        budget: CallBudget,
+    ) -> Result<Request<Full<Bytes>>, ProviderError> {
+        if budget.max_input_tokens < self.endpoint_max_input_tokens.get()
+            || text.len() > budget.max_input_bytes.min(MAX_REQUEST_BYTES)
+        {
+            return Err(ProviderError::BudgetExceeded);
+        }
+        let body = serde_json::to_vec(&EmbeddingRequest {
+            model: &self.model,
+            input: text,
+            encoding_format: "float",
+        })
+        .map_err(|_| ProviderError::Unavailable)?;
+        self.post("/v1/embeddings", body)
+    }
+
+    fn post(&self, path: &str, body: Vec<u8>) -> Result<Request<Full<Bytes>>, ProviderError> {
         if body.len() > MAX_REQUEST_BYTES {
             return Err(ProviderError::BudgetExceeded);
         }
-        let mut request = Request::post("/v1/chat/completions")
-            .header(header::HOST, self.endpoint.to_string())
+        let host = match &self.endpoint {
+            Endpoint::Loopback(socket) => socket.to_string(),
+            Endpoint::Https(https) => https.authority().into(),
+        };
+        let mut request = Request::post(path)
+            .header(header::HOST, host)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONNECTION, "close")
             .body(Full::new(Bytes::from(body)))
@@ -111,54 +218,68 @@ impl OpenAiProvider {
     }
 
     async fn exchange(&self, request: Request<Full<Bytes>>) -> Result<Bytes, ProviderError> {
-        // A literal socket, with no DNS, proxy, redirect or retry logic.
-        let socket = TcpStream::connect(self.endpoint)
-            .await
-            .map_err(|_| ProviderError::Unavailable)?;
-        let (mut sender, connection) = http1::Builder::new()
-            .max_buf_size(16 * 1024)
-            .handshake(TokioIo::new(socket))
+        // Both transports use a literal socket, with no DNS, proxy, redirect or retry logic.
+        match &self.endpoint {
+            Endpoint::Loopback(endpoint) => {
+                let socket = TcpStream::connect(endpoint)
+                    .await
+                    .map_err(|_| ProviderError::Unavailable)?;
+                exchange_http(TokioIo::new(socket), request).await
+            }
+            Endpoint::Https(https) => {
+                exchange_http(TokioIo::new(https.connect().await?), request).await
+            }
+        }
+    }
+}
+
+async fn exchange_http(
+    socket: impl Read + Write + Unpin,
+    request: Request<Full<Bytes>>,
+) -> Result<Bytes, ProviderError> {
+    let (mut sender, connection) = http1::Builder::new()
+        .max_buf_size(16 * 1024)
+        .handshake(socket)
+        .await
+        .map_err(transport_error)?;
+    let exchange = async move {
+        let response = sender
+            .send_request(request)
             .await
             .map_err(transport_error)?;
-        let exchange = async move {
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(transport_error)?;
-            match response.status() {
-                StatusCode::OK => {}
-                StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
-                    return Err(ProviderError::TimedOut);
-                }
-                status if status.is_redirection() || status.is_success() => {
-                    return Err(ProviderError::MalformedResult);
-                }
-                _ => return Err(ProviderError::Unavailable),
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
+                return Err(ProviderError::TimedOut);
             }
-            let body = response.into_body();
-            if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
-                return Err(ProviderError::BudgetExceeded);
+            status if status.is_redirection() || status.is_success() => {
+                return Err(ProviderError::MalformedResult);
             }
-            Limited::new(body, MAX_RESPONSE_BYTES)
-                .collect()
-                .await
-                .map(|body| body.to_bytes())
-                .map_err(|error| {
-                    if error.is::<LengthLimitError>() {
-                        ProviderError::BudgetExceeded
-                    } else {
-                        ProviderError::MalformedResult
-                    }
-                })
-        };
-        // Drive the connection inside the call, so dropping the call also drops
-        // the socket. When the driver completes, the exchange can drain its
-        // buffered result or observe the closed channel.
-        tokio::pin!(exchange);
-        tokio::select! {
-            result = &mut exchange => result,
-            _ = connection => exchange.await,
+            _ => return Err(ProviderError::Unavailable),
         }
+        let body = response.into_body();
+        if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
+            return Err(ProviderError::BudgetExceeded);
+        }
+        Limited::new(body, MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map(|body| body.to_bytes())
+            .map_err(|error| {
+                if error.is::<LengthLimitError>() {
+                    ProviderError::BudgetExceeded
+                } else {
+                    ProviderError::MalformedResult
+                }
+            })
+    };
+    // Drive the connection inside the call, so dropping the call also drops
+    // the socket. When the driver completes, the exchange can drain its
+    // buffered result or observe the closed channel.
+    tokio::pin!(exchange);
+    tokio::select! {
+        result = &mut exchange => result,
+        _ = connection => exchange.await,
     }
 }
 
@@ -166,9 +287,12 @@ impl ModelProvider for OpenAiProvider {
     fn descriptor(&self) -> ModelDescriptor<'_> {
         ModelDescriptor {
             model_id: &self.profile_id,
-            generation: true,
+            generation: matches!(self.capability, Capability::Chat { .. }),
             structured_proposals: false,
-            embedding_dimensions: None,
+            embedding_dimensions: match self.capability {
+                Capability::Embedding { dimensions } => Some(dimensions),
+                Capability::Chat { .. } => None,
+            },
         }
     }
 
@@ -177,14 +301,49 @@ impl ModelProvider for OpenAiProvider {
         request: ModelRequest<'_>,
         budget: CallBudget,
     ) -> Result<ProviderResponse, ProviderError> {
-        let ModelRequest::Generate { prompt } = request else {
-            return Err(ProviderError::UnsupportedCapability);
+        let http = match (request, self.capability) {
+            (ModelRequest::Generate { prompt }, Capability::Chat { json_mode }) => self
+                .chat_request(
+                    &[Message {
+                        role: "user",
+                        content: prompt,
+                    }],
+                    json_mode,
+                    budget,
+                )?,
+            (ModelRequest::Chat { system, user }, Capability::Chat { json_mode }) => self
+                .chat_request(
+                    &[
+                        Message {
+                            role: "system",
+                            content: system,
+                        },
+                        Message {
+                            role: "user",
+                            content: user,
+                        },
+                    ],
+                    json_mode,
+                    budget,
+                )?,
+            (ModelRequest::Embed { text }, Capability::Embedding { .. }) => {
+                self.embedding_request(text, budget)?
+            }
+            _ => return Err(ProviderError::UnsupportedCapability),
         };
-        let request = self.request(prompt, budget)?;
-        let body = timeout(TRANSPORT_TIMEOUT, self.exchange(request))
+        let body = timeout(TRANSPORT_TIMEOUT, self.exchange(http))
             .await
             .map_err(|_| ProviderError::TimedOut)??;
-        decode(&body, self.endpoint_max_input_tokens.get(), budget)
+        let response = match self.capability {
+            Capability::Chat { .. } => decode(&body, self.endpoint_max_input_tokens.get(), budget)?,
+            Capability::Embedding { dimensions } => {
+                decode_embedding(&body, dimensions, self.endpoint_max_input_tokens.get())?
+            }
+        };
+        if matches!(self.endpoint, Endpoint::Https(_)) && response.usage.is_none() {
+            return Err(ProviderError::MalformedResult);
+        }
+        Ok(response)
     }
 }
 
@@ -217,9 +376,24 @@ fn transport_error(error: hyper::Error) -> ProviderError {
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    messages: [Message<'a>; 1],
+    messages: &'a [Message<'a>],
     max_completion_tokens: u32,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormat>,
+}
+
+#[derive(Serialize)]
+struct ResponseFormat {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct EmbeddingRequest<'a> {
+    model: &'a str,
+    input: &'a str,
+    encoding_format: &'static str,
 }
 
 #[derive(Serialize)]
@@ -235,6 +409,19 @@ fn decode(
 ) -> Result<ProviderResponse, ProviderError> {
     let response: Value =
         serde_json::from_slice(body).map_err(|_| ProviderError::MalformedResult)?;
+    let usage = match response.get("usage") {
+        None | Some(Value::Null) => None,
+        Some(usage) => Some(TokenUsage {
+            input_tokens: token_count(usage, "prompt_tokens")?,
+            output_tokens: token_count(usage, "completion_tokens")?,
+        }),
+    };
+    if let Some(usage) = usage
+        && (usage.input_tokens > endpoint_max_input_tokens
+            || usage.output_tokens > budget.max_output_tokens)
+    {
+        return Err(ProviderError::UsageOutsideBounds(usage));
+    }
     let Some([choice]) = response
         .get("choices")
         .and_then(Value::as_array)
@@ -267,19 +454,7 @@ fn decode(
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
         .ok_or(ProviderError::MalformedResult)?;
-    let usage = match response.get("usage") {
-        None | Some(Value::Null) => None,
-        Some(usage) => Some(TokenUsage {
-            input_tokens: token_count(usage, "prompt_tokens")?,
-            output_tokens: token_count(usage, "completion_tokens")?,
-        }),
-    };
-    if content.len() > budget.max_output_bytes
-        || usage.is_some_and(|usage| {
-            usage.input_tokens > endpoint_max_input_tokens
-                || usage.output_tokens > budget.max_output_tokens
-        })
-    {
+    if content.len() > budget.max_output_bytes {
         return Err(ProviderError::BudgetExceeded);
     }
     Ok(ProviderResponse {
@@ -288,8 +463,56 @@ fn decode(
     })
 }
 
+fn decode_embedding(
+    body: &[u8],
+    dimensions: NonZeroU16,
+    endpoint_max_input_tokens: u32,
+) -> Result<ProviderResponse, ProviderError> {
+    let response: Value =
+        serde_json::from_slice(body).map_err(|_| ProviderError::MalformedResult)?;
+    let usage = match response.get("usage") {
+        None | Some(Value::Null) => None,
+        Some(usage) => Some(TokenUsage {
+            input_tokens: token_count(usage, "prompt_tokens")?,
+            output_tokens: 0,
+        }),
+    };
+    if let Some(usage) = usage
+        && usage.input_tokens > endpoint_max_input_tokens
+    {
+        return Err(ProviderError::UsageOutsideBounds(usage));
+    }
+    let Some([item]) = response
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return Err(ProviderError::MalformedResult);
+    };
+    let values = item
+        .get("embedding")
+        .and_then(Value::as_array)
+        .filter(|values| values.len() == usize::from(dimensions.get()))
+        .ok_or(ProviderError::MalformedResult)?;
+    let embedding = values
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .map(|number| number as f32)
+                .filter(|number| number.is_finite())
+                .ok_or(ProviderError::MalformedResult)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ProviderResponse {
+        output: ProviderOutput::Embedding(embedding),
+        usage,
+    })
+}
+
+/// Compatible servers (vLLM, LiteLLM) often send `null` or an empty list when no tool was called.
 fn absent_or_null(value: Option<&Value>) -> bool {
-    value.is_none_or(Value::is_null)
+    value.is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
 }
 
 fn token_count(usage: &Value, key: &str) -> Result<u32, ProviderError> {

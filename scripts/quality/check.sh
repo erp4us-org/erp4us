@@ -33,14 +33,17 @@ check_ui() (
 )
 
 check_contracts() {
+    run 'Make the pinned SDK commit available and verify the vendored schemas against their bundles.' sh scripts/quality/check-nats-envelope.sh
     run 'Install tests/contracts/requirements.txt and fix the contract or fixture.' python3 tests/contracts/check.py
     run 'Fix the Solution Designer draft contract or fixture.' python3 -m unittest discover -s tests/contracts/solution_discovery -v
+    run 'Fix the synthetic cost forecast fixture.' python3 -m unittest discover -s tests/contracts/cost_forecast -v
+    run 'Fix the synthetic capacity fixture.' python3 -m unittest discover -s tests/contracts/capacity -v
     run 'Validate the source records and regenerate the requirements index.' python3 tests/requirements/check.py
     run 'Inspect the failing catalog or impact fixture.' python3 -m unittest discover -s tests/requirements
 }
 
 check_guidance() {
-    run 'Install tests/contracts/requirements.txt; fix the skill metadata or broken link.' python3 scripts/quality/check-guidance.py
+    run 'Check guidance links and skill metadata.' python3 scripts/quality/check-guidance.py
     run 'Inspect the failing isolated engineering check fixture.' python3 -m unittest discover -s tests/quality
 }
 

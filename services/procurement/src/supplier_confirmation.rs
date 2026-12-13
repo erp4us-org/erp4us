@@ -1,9 +1,10 @@
 //! Pasted evidence and the explicit action that records a reviewed date.
 
 use crate::{
+    delivery_date::DeliveryDate,
     material_plan::{canonical_id, canonical_uuid, pieces},
     purchase_batch::{Batch, ConfirmationLine, IssueFailure},
-    terms::Supplier,
+    terms::{RequestedDelivery, Supplier},
 };
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
@@ -69,9 +70,48 @@ impl Command {
 #[derive(Default, Serialize)]
 pub(super) struct State {
     revision: i32,
-    // The issued snapshot has no requested date.
+    // The v1 response exposes no buyer request, even when issuance has one.
     requested_delivery_date: Option<()>,
     confirmed_delivery_date: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct StateV2 {
+    revision: i32,
+    requested_delivery: Option<RequestedDeliveryEvidence>,
+    confirmed_delivery_date: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RequestedDeliveryEvidence {
+    date: DeliveryDate,
+    actor_id: Uuid,
+    terms_revision: i32,
+}
+
+impl StateV2 {
+    pub(super) fn new(
+        requested_delivery: Option<RequestedDelivery>,
+        current: DeliveryEvidence,
+    ) -> Self {
+        let (revision, confirmed_delivery_date) = match current {
+            DeliveryEvidence::Unknown => (0, None),
+            DeliveryEvidence::Confirmed {
+                confirmation_revision,
+                confirmed_delivery_date,
+                ..
+            } => (confirmation_revision, Some(confirmed_delivery_date)),
+        };
+        Self {
+            revision,
+            requested_delivery: requested_delivery.map(|request| RequestedDeliveryEvidence {
+                date: request.date,
+                actor_id: request.actor_id,
+                terms_revision: request.terms_revision,
+            }),
+            confirmed_delivery_date,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -91,6 +131,44 @@ impl Recorded {
             requested_delivery_date: None,
             confirmed_delivery_date: Some(self.confirmed_delivery_date),
         }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum DeliveryEvidence {
+    Unknown,
+    Confirmed {
+        confirmed_delivery_date: String,
+        confirmation_revision: i32,
+        recorded_at: String,
+    },
+}
+
+impl Recorded {
+    pub(super) fn delivery_evidence(
+        self,
+        command: &Command,
+        ordered_pieces: &str,
+        issued_at: DateTime,
+    ) -> Result<DeliveryEvidence, IssueFailure> {
+        let recorded_at = DateTime::parse_rfc3339_str(&self.recorded_at)
+            .map_err(|_| IssueFailure::Unavailable)?;
+        if self.command_id != command.command_id
+            || self.revision < 1
+            || Some(self.revision) != command.expected_revision.checked_add(1)
+            || self.confirmed_delivery_date != command.confirmed_delivery_date
+            || command.confirmed_pieces != ordered_pieces
+            || delivery_date(&self.confirmed_delivery_date).is_none()
+            || !(issued_at..=DateTime::now()).contains(&recorded_at)
+        {
+            return Err(IssueFailure::Unavailable);
+        }
+        Ok(DeliveryEvidence::Confirmed {
+            confirmed_delivery_date: self.confirmed_delivery_date,
+            confirmation_revision: self.revision,
+            recorded_at: self.recorded_at,
+        })
     }
 }
 
@@ -166,6 +244,21 @@ pub(super) struct Review {
     plan_id: Uuid,
     extracted: Confirmation,
     resolution: Resolution,
+}
+
+impl Review {
+    pub(super) fn matched_line(&self) -> Option<&ConfirmationLine> {
+        match &self.resolution {
+            Resolution::Matched { line, .. } => Some(line),
+            Resolution::IncompleteReferences | Resolution::NoMatch => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct ReviewV2 {
+    pub(super) review: Review,
+    pub(super) current_confirmation: Option<StateV2>,
 }
 
 #[derive(Serialize)]
@@ -255,19 +348,7 @@ fn quantity(value: &str) -> Option<String> {
 }
 
 fn delivery_date(value: &str) -> Option<String> {
-    let (year, remainder) = value.split_once('-')?;
-    let (month, day) = remainder.split_once('-')?;
-    if year == "0000"
-        || [(year, 4), (month, 2), (day, 2)]
-            .iter()
-            .any(|(part, width)| part.len() != *width || !part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    // Validate the calendar with the existing date parser; retain only the date, without a timezone.
-    DateTime::parse_rfc3339_str(format!("{value}T00:00:00Z"))
-        .ok()
-        .map(|_| value.to_owned())
+    DeliveryDate::parse(value).map(|date| date.into_string())
 }
 
 #[cfg(test)]

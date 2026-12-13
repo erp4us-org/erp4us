@@ -144,13 +144,16 @@ impl<'a> Relay<'a> {
 }
 
 #[cfg(feature = "preview-execution-proof")]
-pub(in crate::store::dispatch) async fn run(store: &DispatchStore) -> std::io::Result<()> {
+pub(in crate::store::dispatch) async fn run(
+    store: &DispatchStore,
+    organization: Uuid,
+) -> std::io::Result<()> {
     use crate::preview;
     use std::{io, time::Duration};
     use tokio::time::sleep;
 
     let broker = preview::connect("sales_dispatch_relay").await?;
-    let relay = Relay::open(store, preview::TENANT, preview::ORGANIZATION)
+    let relay = Relay::open(store, preview::TENANT, organization)
         .await
         .map_err(|_| io::Error::other("Could not initialize Sales dispatch relay"))?;
     let idle = Duration::from_millis(300);

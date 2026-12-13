@@ -1,0 +1,212 @@
+{
+  "artifacts": {
+    "backend": {
+      "candidate_index_sha256": "5a8065b1574ba245815b8d020252f05c0f20f788d05aa48f43bc209b79552fb2",
+      "digest": "sha256:1ed2e3819ede450539f5450e2500031b079fdc0cf4331637a3d36adca63f8b79",
+      "expires_at": "2026-12-14T00:45:47Z",
+      "id": 16018529185,
+      "jobs": {
+        "backend-runtime-candidate": 146319590291,
+        "quality-gate": 146319506651
+      },
+      "name": "backend-runtime-linux-amd64-c4885cc69580ee82af80343aeb8cb99f80ede924-1",
+      "source": {
+        "commit": "c4885cc69580ee82af80343aeb8cb99f80ede924",
+        "event": "push",
+        "ref": "refs/heads/main",
+        "repository": "erp4us-org/erp4us",
+        "run_attempt": "1",
+        "run_id": "47722895378"
+      },
+      "workflow": ".github/workflows/ci.yml"
+    },
+    "ui": {
+      "digest": "sha256:6be8cc26d0bae69eb9fe1118a102cb098111f333d6a48f885d38b6ba4eda8ef6",
+      "expires_at": "2026-12-14T00:47:08Z",
+      "id": 16018793497,
+      "jobs": {
+        "backend-compatibility-gate": 146320038748,
+        "main-runtime-candidate": 146320075499,
+        "manufacturing-sales-procurement (static-runtime)": 146317317111,
+        "real-oidc (static-runtime)": 146317317093,
+        "runtime-image": 146314428602,
+        "runtime-verification": 146314716768
+      },
+      "name": "ui-runtime-candidate-linux-amd64-29f8f1d5c02dbf3efb8b97cff8ee3645f5592459",
+      "source": {
+        "commit": "29f8f1d5c02dbf3efb8b97cff8ee3645f5592459",
+        "event": "push",
+        "ref": "refs/heads/main",
+        "repository": "erp4us-org/erp4us-ui",
+        "run_attempt": "1",
+        "run_id": "47722905808"
+      },
+      "workflow": ".github/workflows/backend-compatibility.yml"
+    }
+  },
+  "destinations_digest": "sha256:f45fb1ffec7069b59abc2b60f08e3497767df826a5f07021b71ea9734a2ed236",
+  "disposition": "preflight-only",
+  "excluded_roles": {
+    "registry": "Not supplied by these producers; separate qualification required"
+  },
+  "images": [
+    {
+      "archive": "article-delivery/image.oci.tar",
+      "artifact": "backend",
+      "config_digest": "sha256:92db56deb39f1c1ae6c2a63e71516858a84e6bee3fa7604e397cdc8919d9ef53",
+      "destination_repository": "registry.example.invalid/erp4us/article-delivery",
+      "expected_reference": "registry.example.invalid/erp4us/article-delivery@sha256:357d54f1390aec2f9dbb104267fd8c7f7521d55637ab665fe55d31c31a24ba8b",
+      "manifest_digest": "sha256:357d54f1390aec2f9dbb104267fd8c7f7521d55637ab665fe55d31c31a24ba8b",
+      "platform": "linux/amd64",
+      "role": "article-delivery",
+      "sha256": {
+        "article-delivery/image-digest.txt": "01b8dd7c32519cddafb7457f9947029ef813b92be1fff70f1c478f4b0fcea386",
+        "article-delivery/image.oci.tar": "959c09758a82431481d197403bc0f475dda7deedf653d7612538f5c2ef5134ec",
+        "article-delivery/provenance.intoto.json": "74d37473b9ee85c3fddc3be30d4bbfe795e8c74962a53858f6557647382ff89a",
+        "article-delivery/receipt.json": "eedcb7bd0cbb4b17df93de1d5ebb4cf631bf66ea7203c9bcbd8e2b375c58136e",
+        "article-delivery/sbom.spdx.intoto.json": "850a220854d96c9592065c1f53664f4b453f513735a2cfa2be5ffd672d34d76e",
+        "article-delivery/source-commit.txt": "744e49783339c8cbacc6b23f2fbf91956a3247df7a6495819e58d186ebe60971",
+        "article-delivery/trivy.json": "e6d7100bab2070e33de62f56a5aa14c0474c031c29750d3239397a1569dd9848"
+      }
+    },
+    {
+      "archive": "diagnostics/image.oci.tar",
+      "artifact": "backend",
+      "config_digest": "sha256:af605fbdd6d64980351652b8117287d1911e062717b029a1a85e862d97e1a434",
+      "destination_repository": "registry.example.invalid/erp4us/diagnostics",
+      "expected_reference": "registry.example.invalid/erp4us/diagnostics@sha256:381329e7e37bb13527a25234eb4cde11a12f6a592c7c60c94367c8f6862e19a8",
+      "manifest_digest": "sha256:381329e7e37bb13527a25234eb4cde11a12f6a592c7c60c94367c8f6862e19a8",
+      "platform": "linux/amd64",
+      "role": "diagnostics",
+      "sha256": {
+        "diagnostics/image-digest.txt": "5c4c20af50cae3675f44e8e24e8b180a673cbe2af4fd3a949f3654901f35d16e",
+        "diagnostics/image.oci.tar": "d59008679be559933641ea0a537e6aaf45b94a7a70a18828cd2837701d1a1bf0",
+        "diagnostics/provenance.intoto.json": "04f7f149e49ba46c74e153026519b64d667bfbd736830497cec11fa119192bfa",
+        "diagnostics/receipt.json": "00e734b5edf95c60678d7dad1ffbbe7f1594ab5016b2ac0efce1682db0cfd195",
+        "diagnostics/sbom.spdx.intoto.json": "03903b17404337f93d22984de6c1e7a236b0c45a09d5fa70c5215825c73bdd8b",
+        "diagnostics/source-commit.txt": "744e49783339c8cbacc6b23f2fbf91956a3247df7a6495819e58d186ebe60971",
+        "diagnostics/trivy.json": "8253953f15c5e97af5232d7e9da6ee9b044fa811caa8c85f861da64ad38142f3"
+      }
+    },
+    {
+      "archive": "inventory/image.oci.tar",
+      "artifact": "backend",
+      "config_digest": "sha256:5d3c33920f9fdc5d7a6178476797666f1d2e4044abbf48d40257065e78d202d3",
+      "destination_repository": "registry.example.invalid/erp4us/inventory",
+      "expected_reference": "registry.example.invalid/erp4us/inventory@sha256:132e51119d13c480baefaadc61b6428cf544d316946f5df30e9cd35fd45f1522",
+      "manifest_digest": "sha256:132e51119d13c480baefaadc61b6428cf544d316946f5df30e9cd35fd45f1522",
+      "platform": "linux/amd64",
+      "role": "inventory",
+      "sha256": {
+        "inventory/image-digest.txt": "e9e6af786ba5d9c8f7e2407b9825d7abdf4e51aeacf6f9ef120221a92a956b1f",
+        "inventory/image.oci.tar": "524bb05dd91003d0d6625cc47cdf9c24f33c01f3d0dd9cad158295cfc48864f6",
+        "inventory/provenance.intoto.json": "66f6f934f8bd1737710d4d291fa5117c5a06ad3d82e6d68686df7ee034e45975",
+        "inventory/receipt.json": "4ad8523ca3dfbe20dd2f0850f033906851c79c0fc35f4f36b72b94bcc0cf5beb",
+        "inventory/sbom.spdx.intoto.json": "e9115369ea32d0195c58b19a5154e6044e738a281b7dd664d080a6dc47c49140",
+        "inventory/source-commit.txt": "744e49783339c8cbacc6b23f2fbf91956a3247df7a6495819e58d186ebe60971",
+        "inventory/trivy.json": "7dc4cf7c91bfd0dc181051f9670ac7156f0fe49dc0ff023b08270c533b480952"
+      }
+    },
+    {
+      "archive": "manufacturing/image.oci.tar",
+      "artifact": "backend",
+      "config_digest": "sha256:e9685b4901afc97029876602b895ff501d4b1e3df713295c1847a331a27ef107",
+      "destination_repository": "registry.example.invalid/erp4us/manufacturing",
+      "expected_reference": "registry.example.invalid/erp4us/manufacturing@sha256:ebfeeb08891861dbb5329ebd2543b3c2c9375cd807e078bcd81551044e9b7db9",
+      "manifest_digest": "sha256:ebfeeb08891861dbb5329ebd2543b3c2c9375cd807e078bcd81551044e9b7db9",
+      "platform": "linux/amd64",
+      "role": "manufacturing",
+      "sha256": {
+        "manufacturing/image-digest.txt": "0305df256da3ac58a16a82170fce6d9fbf881439321e3a1ba23edc7bc9eecd5e",
+        "manufacturing/image.oci.tar": "a85bf079d17e8f60106a7354876d56d65f0fc555aba3dc6f0bde209de58847f7",
+        "manufacturing/provenance.intoto.json": "7a94d246c7fcad5681a3be9aedb0d8f16323454a6bb7535568bcf43052094e0a",
+        "manufacturing/receipt.json": "47972ad0ce095db3b1cb8b87c773de5b00dac26bc1d2c52a7720e4e8e3064e9d",
+        "manufacturing/sbom.spdx.intoto.json": "2cba6423bab452dc5395177d8c339799b4b1c8d7669e18dd319125fa76d07ca2",
+        "manufacturing/source-commit.txt": "744e49783339c8cbacc6b23f2fbf91956a3247df7a6495819e58d186ebe60971",
+        "manufacturing/trivy.json": "442ce14d31b5572faa2419192168adc092f8064d63a80d3436aa324857be4330"
+      }
+    },
+    {
+      "archive": "master-data/image.oci.tar",
+      "artifact": "backend",
+      "config_digest": "sha256:78ea3bf58972450c10a0a2f33d473fb85c9df339e8da1f7050918f862c500d65",
+      "destination_repository": "registry.example.invalid/erp4us/master-data",
+      "expected_reference": "registry.example.invalid/erp4us/master-data@sha256:bdd81e8a620d54b1895f801d4eb60b6e07981c0a88a901c177fe6172b7a46279",
+      "manifest_digest": "sha256:bdd81e8a620d54b1895f801d4eb60b6e07981c0a88a901c177fe6172b7a46279",
+      "platform": "linux/amd64",
+      "role": "master-data",
+      "sha256": {
+        "master-data/image-digest.txt": "4ff98dd3d3051438ec276f43cc264119b2a35c0491f6db084ee0d0d9b61edacd",
+        "master-data/image.oci.tar": "55474a2f4c9d7f8c4c606b65203fe326ef2b853bf98839df0677d9f2eabfc28a",
+        "master-data/provenance.intoto.json": "41a151df2a5247f00cc2a2f383a0417ac69686a61271ccc7b77b0af12c23ebe4",
+        "master-data/receipt.json": "c819905815be275efe262c96afdf63d5cc20a14e1ece1e324e003ba8e04c8416",
+        "master-data/sbom.spdx.intoto.json": "dd2712b733200c78945015c3c7f2885fc06fd715fbb5633e11b6e9d8a77c3b43",
+        "master-data/source-commit.txt": "744e49783339c8cbacc6b23f2fbf91956a3247df7a6495819e58d186ebe60971",
+        "master-data/trivy.json": "67e459a6626868ae258e1df5db46102dd6ac2dce1f43f6c5615b77ba86c26322"
+      }
+    },
+    {
+      "archive": "procurement/image.oci.tar",
+      "artifact": "backend",
+      "config_digest": "sha256:de131d4a0c97546de08838280e7c0aa1d986fee8ab03ea7e2fda2c72cdc13dc5",
+      "destination_repository": "registry.example.invalid/erp4us/procurement",
+      "expected_reference": "registry.example.invalid/erp4us/procurement@sha256:ecc2d04642ddcf10d639652f8ea51ea471b2891f40edc80ab0f453d08a3007d7",
+      "manifest_digest": "sha256:ecc2d04642ddcf10d639652f8ea51ea471b2891f40edc80ab0f453d08a3007d7",
+      "platform": "linux/amd64",
+      "role": "procurement",
+      "sha256": {
+        "procurement/image-digest.txt": "81cce82adb98f5e1cfece353bfa3e44a34367271b9014ec18311031d9813419c",
+        "procurement/image.oci.tar": "8753a36af339ee07feebcd5f1523d2301f04b520dfbda3ccc975ae912acb550b",
+        "procurement/provenance.intoto.json": "e255443c76d01759b25c3fc30175a3a43fa49872d3c3441ab6f17dbb18372ff1",
+        "procurement/receipt.json": "86896b8378f4b6cc1a7dd5acb462f39fd773f858082f3e09769fcd73e769d0e6",
+        "procurement/sbom.spdx.intoto.json": "70fd10ad62c16ff5f0a5db29efdd39aeee7f2306d4f23738afbeb3138c4ea084",
+        "procurement/source-commit.txt": "744e49783339c8cbacc6b23f2fbf91956a3247df7a6495819e58d186ebe60971",
+        "procurement/trivy.json": "98aae0dfb83b2a814fac202996a4b3ae9fc389dd7f96d4f1ee1a16d1ec7d41fb"
+      }
+    },
+    {
+      "archive": "sales/image.oci.tar",
+      "artifact": "backend",
+      "config_digest": "sha256:c761c15386724802ea32d1715cdaa776ba15f5b9795090f07160d3426faa3431",
+      "destination_repository": "registry.example.invalid/erp4us/sales",
+      "expected_reference": "registry.example.invalid/erp4us/sales@sha256:3844020c139b85cd7282cac352d35189c0818977328f42225f0f3c31f973f6fa",
+      "manifest_digest": "sha256:3844020c139b85cd7282cac352d35189c0818977328f42225f0f3c31f973f6fa",
+      "platform": "linux/amd64",
+      "role": "sales",
+      "sha256": {
+        "sales/image-digest.txt": "63cc29f5f83979f009e6f3a1424d7ac28421e8a74c16422d3f415b6379641bcb",
+        "sales/image.oci.tar": "eb804d32ddd3a76cac0bd628bc586cfad9cd24e2b8ed73d6eb4e563d21b6d081",
+        "sales/provenance.intoto.json": "6859e979829b4f77e5a3fc4327efaafbf7fcc314604b4c0ec755ebc4345d1cc2",
+        "sales/receipt.json": "13bb1703ebdbb5ca57a78d006db859528403caa79868864a54ac68f90a653f7a",
+        "sales/sbom.spdx.intoto.json": "bde39facd6db968a9cd32b929e5131813afbe1a77f17b99a5d0c5a262612db45",
+        "sales/source-commit.txt": "744e49783339c8cbacc6b23f2fbf91956a3247df7a6495819e58d186ebe60971",
+        "sales/trivy.json": "94dc5ff3cb03f65cfd8e671cf63d4d1c1e820bec0d965faa49c5ec4b2530c36f"
+      }
+    },
+    {
+      "archive": "runtime/ui.oci.tar",
+      "artifact": "ui",
+      "config_digest": "sha256:efe740384a0e9cd353f2b05643ef8747dfc44acef5d0ab10e1a15f0d8ac466ae",
+      "destination_repository": "registry.example.invalid/erp4us/workspace-ui",
+      "expected_reference": "registry.example.invalid/erp4us/workspace-ui@sha256:fde694b9dead2158fcd369609411017f1345fb530158556c605f9480e4afb652",
+      "manifest_digest": "sha256:fde694b9dead2158fcd369609411017f1345fb530158556c605f9480e4afb652",
+      "platform": "linux/amd64",
+      "role": "workspace-ui",
+      "sha256": {
+        "runtime/archive.sha256": "5a43135c37c74f62f4040c9db071dc78ed3b2cd5233773e10b694e25170d1648",
+        "runtime/image-config-digest.txt": "e9366674ed9489fb7f5e63d4b4fd619b4ab824bde4e47804fe99c20b1b79c609",
+        "runtime/image-digest.txt": "6947564b1c0bba6eaa2c0e2d889b6d9031701fe45f0a78d06f7fbfd123aae6f1",
+        "runtime/provenance.intoto.json": "65e632b6805fb9ecb56db3fa93ae9f0c1719bddbfc53d42950118aee511f4f48",
+        "runtime/sbom.spdx.intoto.json": "2b83b30f6e8d92db8403f7f08f3831450a4eba5f17a67acf2e060ea7ed096672",
+        "runtime/source-commit.txt": "9d5fdcd4a7db917b7902675168a7ee83939817c53bd2385e066bb3abf3a2c59a",
+        "runtime/ui.oci.tar": "a530e6870d6f850efd7931bc602271653825ae299a43e6a41522ccfe865a96b6",
+        "scan/image-config-digest.txt": "e9366674ed9489fb7f5e63d4b4fd619b4ab824bde4e47804fe99c20b1b79c609",
+        "scan/image-digest.txt": "6947564b1c0bba6eaa2c0e2d889b6d9031701fe45f0a78d06f7fbfd123aae6f1",
+        "scan/source-commit.txt": "9d5fdcd4a7db917b7902675168a7ee83939817c53bd2385e066bb3abf3a2c59a",
+        "scan/trivy.json": "0a156a3460ec45547b0dbaa0bb81da4bc92072e966baff536cb993ba2fd5f010",
+        "workflow-run.txt": "15ca6e147877e89382286c84d927ce6daa46a8c1070f03b87e564d73fcebb2ef"
+      }
+    }
+  ],
+  "schema_version": 1
+}

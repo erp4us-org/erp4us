@@ -6,7 +6,7 @@ use crate::{
     budget_policy::Policy,
     drafts::Draft,
     material_plan::{BuyRow, canonical_id, revision, sku},
-    terms::{Cents, Currency, MAX_LINES, Saved, Supplier},
+    terms::{Cents, Currency, MAX_LINES, RequestedDelivery, Saved, StoredLine, Supplier},
 };
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,8 @@ pub(super) struct Batch {
 struct Order {
     #[serde(with = "canonical_id")]
     order_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    purchase_order_number: Option<String>,
     supplier: Supplier,
     total: Cents,
     lines: Vec<Line>,
@@ -119,12 +121,16 @@ struct Line {
     row: BuyRow,
     unit_price: Cents,
     line_total: Cents,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_delivery: Option<RequestedDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configured_quote: Option<crate::supplier_quotes::Draft>,
 }
 
 struct Group<'a> {
     supplier: &'a Supplier,
     total: Cents,
-    lines: Vec<(&'a BuyRow, Cents, Cents)>,
+    lines: Vec<&'a StoredLine>,
 }
 
 /// A new attempt bound to the latest terms and configured policy. Checking
@@ -183,40 +189,43 @@ impl<'a> Issuance<'a> {
 // internal issuance receipt or its audit data.
 #[derive(Debug, Serialize)]
 pub(super) struct IssuedBatch {
-    batch_id: Uuid,
-    plan_id: Uuid,
+    pub(super) batch_id: Uuid,
+    pub(super) plan_id: Uuid,
     proposal_id: Uuid,
     order_id: Uuid,
     line_id: Uuid,
     terms_revision: i32,
     policy_id: Uuid,
     policy_revision: i32,
-    state: IssuedState,
-    currency: Currency,
+    pub(super) state: IssuedState,
+    pub(super) currency: Currency,
     total: Cents,
-    issued_at: String,
-    purchase_orders: Vec<IssuedOrder>,
+    pub(super) issued_at: String,
+    pub(super) purchase_orders: Vec<IssuedOrder>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum IssuedState {
+#[derive(Clone, Copy)]
+pub(super) enum IssuedState {
     Issued,
 }
 
 #[derive(Debug, Serialize)]
-struct IssuedOrder {
-    purchase_order_id: Uuid,
-    supplier: Supplier,
+pub(super) struct IssuedOrder {
+    pub(super) purchase_order_id: Uuid,
+    #[serde(skip)]
+    pub(super) purchase_order_number: Option<String>,
+    pub(super) supplier: Supplier,
     total: Cents,
-    lines: Vec<IssuedLine>,
+    pub(super) lines: Vec<IssuedLine>,
 }
 
 #[derive(Debug, Serialize)]
-struct IssuedLine {
-    purchase_line_id: Uuid,
+pub(super) struct IssuedLine {
+    pub(super) purchase_line_id: Uuid,
     #[serde(flatten)]
-    row: BuyRow,
+    pub(super) row: BuyRow,
     unit_price: Cents,
     line_total: Cents,
 }
@@ -225,27 +234,27 @@ struct IssuedLine {
 #[derive(Debug, Serialize)]
 pub(super) struct ReceiptSource {
     plan_id: Uuid,
-    lines: Vec<ReceiptSourceLine>,
+    pub(super) lines: Vec<ReceiptSourceLine>,
 }
 
 #[derive(Debug, Serialize)]
-struct ReceiptSourceLine {
-    purchase_order_id: Uuid,
-    purchase_line_id: Uuid,
-    sku: String,
+pub(super) struct ReceiptSourceLine {
+    pub(super) purchase_order_id: Uuid,
+    pub(super) purchase_line_id: Uuid,
+    pub(super) sku: String,
     revision: Option<String>,
     unit: &'static str,
-    ordered_pieces: String,
+    pub(super) ordered_pieces: String,
 }
 
 #[derive(Serialize)]
 pub(super) struct ConfirmationLine {
-    purchase_order_id: Uuid,
-    purchase_line_id: Uuid,
+    pub(super) purchase_order_id: Uuid,
+    pub(super) purchase_line_id: Uuid,
     pub(super) supplier: Supplier,
-    sku: String,
-    revision: Option<String>,
-    unit: &'static str,
+    pub(super) sku: String,
+    pub(super) revision: Option<String>,
+    pub(super) unit: &'static str,
     pub(super) ordered_pieces: String,
 }
 
@@ -296,17 +305,20 @@ impl Batch {
             let lines = group
                 .lines
                 .into_iter()
-                .map(|(row, unit_price, line_total)| {
+                .map(|stored| {
                     Ok(Line {
                         line_id: fresh_id()?,
-                        row: row.clone(),
-                        unit_price,
-                        line_total,
+                        row: stored.line.original.clone(),
+                        unit_price: stored.line.unit_price.0,
+                        line_total: stored.line.line_total,
+                        requested_delivery: stored.requested_delivery.clone(),
+                        configured_quote: stored.configured_quote.clone(),
                     })
                 })
                 .collect::<Result<_, _>>()?;
             orders.push(Order {
                 order_id,
+                purchase_order_number: None,
                 supplier: group.supplier.clone(),
                 total: group.total,
                 lines,
@@ -330,13 +342,35 @@ impl Batch {
         self.origin
     }
 
-    #[cfg(test)]
-    fn batch_id(&self) -> Uuid {
+    pub(super) fn batch_id(&self) -> Uuid {
         self.batch_id
+    }
+
+    pub(super) fn issued_at(&self) -> DateTime {
+        self.origin.issued_at
     }
 
     pub(super) fn plan_id(&self) -> Uuid {
         self.plan_id
+    }
+
+    pub(super) fn order_count(&self) -> i64 {
+        // A batch is bounded to 32 buy lines and at most one order per line.
+        self.orders.len() as i64
+    }
+
+    pub(super) fn assign_numbers_through(&mut self, last: i64) {
+        let first = last - self.order_count() + 1;
+        for (order, number) in self.orders.iter_mut().zip(first..=last) {
+            order.purchase_order_number = Some(format!("PO-{number:08}"));
+        }
+    }
+
+    pub(super) fn source_sales_line(&self) -> Result<(Uuid, Uuid), IssueFailure> {
+        if self.source_order_id.is_nil() || self.source_line_id.is_nil() {
+            return Err(IssueFailure::Unavailable);
+        }
+        Ok((self.source_order_id, self.source_line_id))
     }
 
     pub(super) fn confirmation_line(
@@ -355,18 +389,11 @@ impl Batch {
         order_id: Uuid,
         line_id: Uuid,
     ) -> Result<Option<ConfirmationLine>, IssueFailure> {
-        let mut matches = self
-            .orders
-            .iter()
-            .filter(|order| order.order_id == order_id)
-            .flat_map(|order| order.lines.iter().map(move |line| (order, line)))
-            .filter(|(_, line)| line.line_id == line_id);
-        let Some((order, line)) = matches.next() else {
+        let Some((order, line)) = self.find_line(order_id, line_id)? else {
             return Ok(None);
         };
         let (item, pin) = line.row.key();
-        if matches.next().is_some()
-            || !valid_supplier(&order.supplier)
+        if !valid_supplier(&order.supplier)
             || !sku(item)
             || pin.is_some_and(|value| !revision(value))
         {
@@ -387,6 +414,24 @@ impl Batch {
         }))
     }
 
+    fn find_line(
+        &self,
+        order_id: Uuid,
+        line_id: Uuid,
+    ) -> Result<Option<(&Order, &Line)>, IssueFailure> {
+        let mut matches = self
+            .orders
+            .iter()
+            .filter(|order| order.order_id == order_id)
+            .flat_map(|order| order.lines.iter().map(move |line| (order, line)))
+            .filter(|(_, line)| line.line_id == line_id);
+        let found = matches.next();
+        if matches.next().is_some() {
+            return Err(IssueFailure::Unavailable);
+        }
+        Ok(found)
+    }
+
     pub(super) fn replay(self, intent: Intent, actor_id: Uuid) -> Result<Self, IssueFailure> {
         if self.origin.intent != intent || self.origin.actor_id != actor_id {
             return Err(IssueFailure::Conflict);
@@ -401,6 +446,40 @@ impl Batch {
         decisions: &[Record],
         receiver: Uuid,
     ) -> Result<ReceiptSource, IssueFailure> {
+        self.check_historical_issuance(scope, saved, decisions)?;
+        let source = self.receipt_source()?;
+        if receiver.is_nil()
+            || receiver == saved.actor_id
+            || receiver == self.origin.actor_id
+            || decisions.iter().any(|record| receiver == record.actor_id())
+        {
+            return Err(IssueFailure::Forbidden);
+        }
+        Ok(source)
+    }
+
+    pub(super) fn verified_requested_delivery(
+        &self,
+        scope: Scope,
+        saved: &Saved,
+        decisions: &[Record],
+        order_id: Uuid,
+        line_id: Uuid,
+    ) -> Result<Option<RequestedDelivery>, IssueFailure> {
+        let (_, line) = self
+            .find_line(order_id, line_id)?
+            .ok_or(IssueFailure::NotFound)?;
+        self.check_historical_issuance(scope, saved, decisions)?;
+        self.receipt_source()?;
+        Ok(line.requested_delivery.clone())
+    }
+
+    fn check_historical_issuance(
+        &self,
+        scope: Scope,
+        saved: &Saved,
+        decisions: &[Record],
+    ) -> Result<(), IssueFailure> {
         if !saved.has_valid_revision()
             || saved.terms.plan_id != self.plan_id
             || saved.terms.proposal_id != self.proposal_id
@@ -444,25 +523,22 @@ impl Batch {
                 let mut lines: Vec<_> = order.lines.iter().collect();
                 lines.sort_unstable_by_key(|line| line.row.key());
                 lines.iter().zip(group.lines).all(|(line, expected)| {
-                    (&line.row, line.unit_price, line.line_total) == expected
+                    line.row == expected.line.original
+                        && line.unit_price == expected.line.unit_price.0
+                        && line.line_total == expected.line.line_total
+                        && line.requested_delivery == expected.requested_delivery
+                        && line.configured_quote == expected.configured_quote
                 })
             })
         {
             return Err(IssueFailure::Unavailable);
         }
 
-        let source = self.receipt_source()?;
-        if receiver.is_nil()
-            || receiver == saved.actor_id
-            || receiver == self.origin.actor_id
-            || decisions.iter().any(|record| receiver == record.actor_id())
-        {
-            return Err(IssueFailure::Forbidden);
-        }
-        Ok(source)
+        Ok(())
     }
 
-    fn receipt_source(&self) -> Result<ReceiptSource, IssueFailure> {
+    // Structural validation shared by separately authorized owner reads.
+    pub(super) fn receipt_source(&self) -> Result<ReceiptSource, IssueFailure> {
         if self.plan_id.is_nil() || self.batch_id.is_nil() {
             return Err(IssueFailure::Unavailable);
         }
@@ -523,34 +599,41 @@ fn approved_groups<'a>(
         return Err(Failure::InvalidSnapshot);
     }
     // The saved snapshot is normally sorted. Canonicalize independently of storage order.
-    let mut lines: Vec<_> = lines.collect();
-    lines.sort_unstable_by_key(|(row, ..)| row.key());
-    if !lines.iter().all(|(row, ..)| {
-        let (item, rev) = row.key();
+    let mut lines: Vec<_> = lines.iter().collect();
+    lines.sort_unstable_by_key(|stored| stored.line.original.key());
+    if !lines.iter().all(|stored| {
+        let (item, rev) = stored.line.original.key();
         sku(item) && rev.is_none_or(revision)
     }) {
         return Err(Failure::InvalidLineKey);
     }
     if lines
         .windows(2)
-        .any(|pair| pair[0].0.key() == pair[1].0.key())
+        .any(|pair| pair[0].line.original.key() == pair[1].line.original.key())
     {
         return Err(Failure::DuplicateLineKey);
     }
     if let Some(rows) = expected_rows {
         let mut planned: Vec<_> = rows.iter().collect();
         planned.sort_unstable_by_key(|row| row.key());
-        if !lines.iter().map(|(row, ..)| *row).eq(planned) {
+        if !lines.iter().map(|stored| &stored.line.original).eq(planned) {
             return Err(Failure::InvalidSnapshot);
         }
     }
     let mut groups = BTreeMap::new();
-    for (row, supplier, unit_price, line_total) in lines {
-        let pieces = row.whole_pieces().ok_or(Failure::InvalidSnapshot)?;
-        if unit_price
+    for stored in lines {
+        let line = &stored.line;
+        let supplier = &line.supplier;
+        let pieces = line
+            .original
+            .whole_pieces()
+            .ok_or(Failure::InvalidSnapshot)?;
+        if line
+            .unit_price
+            .0
             .checked_mul(pieces)
             .map_err(|_| Failure::Overflow)?
-            != line_total
+            != line.line_total
         {
             return Err(Failure::InconsistentTotal);
         }
@@ -567,9 +650,9 @@ fn approved_groups<'a>(
         }
         group.total = group
             .total
-            .checked_add(line_total)
+            .checked_add(line.line_total)
             .map_err(|_| Failure::Overflow)?;
-        group.lines.push((row, unit_price, line_total));
+        group.lines.push(stored);
     }
     let total = groups.values().try_fold(Cents::ZERO, |total, group| {
         total
@@ -608,6 +691,7 @@ impl TryFrom<Batch> for IssuedBatch {
                 .into_iter()
                 .map(|order| IssuedOrder {
                     purchase_order_id: order.order_id,
+                    purchase_order_number: order.purchase_order_number,
                     supplier: order.supplier,
                     total: order.total,
                     lines: order
@@ -663,7 +747,14 @@ pub(super) mod tests {
     };
 
     fn fixture(split: bool) -> (Draft, Saved, [Supplier; 2]) {
-        let draft = Draft::new(&read(&serde_json::from_str(FIXTURE).unwrap()).unwrap());
+        fixture_for_plan(split, None)
+    }
+
+    fn fixture_for_plan(split: bool, plan: Option<Uuid>) -> (Draft, Saved, [Supplier; 2]) {
+        let mut draft = Draft::new(&read(&serde_json::from_str(FIXTURE).unwrap()).unwrap());
+        if let Some(plan_id) = plan {
+            draft.plan.plan_id = plan_id;
+        }
         let suppliers = [9, 8].map(|n| Supplier {
             id: Uuid::from_u128(n),
             code: format!("SUP-{n}"),
@@ -705,6 +796,43 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn issuance_round_trips_the_request_only_on_its_line_across_supplier_groups() {
+        let (draft, saved, _) = fixture(true);
+        let mut stored = serde_json::to_value(&saved).unwrap();
+        let request = json!({
+            "date": "2027-03-12",
+            "terms_revision": 1,
+            "actor_id": saved.actor_id,
+        });
+        stored["terms"]["lines"][0]["requested_delivery"] = request.clone();
+        let dated: Saved = serde_json::from_value(stored).unwrap();
+        let issued = Batch::form(&draft, &dated, ORIGIN, APPROVED, Uuid::new_v4).unwrap();
+        let bson = mongodb::bson::to_document(&issued).unwrap();
+        let restarted: Batch = mongodb::bson::from_document(bson).unwrap();
+        assert_eq!(restarted, issued);
+        let target = draft.plan.buy_rows[0].key();
+        for line in restarted.orders.iter().flat_map(|order| &order.lines) {
+            let actual = serde_json::to_value(&line.requested_delivery).unwrap();
+            let expected = if line.row.key() == target {
+                &request
+            } else {
+                &Value::Null
+            };
+            assert_eq!(&actual, expected);
+        }
+        let original = Batch::form(&draft, &saved, ORIGIN, APPROVED, Uuid::new_v4).unwrap();
+        let legacy: Batch =
+            mongodb::bson::from_document(mongodb::bson::to_document(&original).unwrap()).unwrap();
+        assert!(
+            legacy
+                .orders
+                .iter()
+                .flat_map(|order| &order.lines)
+                .all(|line| line.requested_delivery.is_none())
+        );
+    }
+
+    #[test]
     fn confirmation_matches_only_a_line_of_the_exact_issued_order_and_supplier() {
         let (draft, terms, _) = fixture(true);
         let mut ids = ids();
@@ -726,8 +854,22 @@ pub(super) mod tests {
     }
 
     pub(crate) fn approval_fixture() -> (Scope, Draft, Saved, Policy, Intent, [Record; 2]) {
-        let scope = read(&serde_json::from_str(FIXTURE).unwrap()).unwrap().scope;
         let (draft, saved, _) = fixture(true);
+        approve_fixture(draft, saved)
+    }
+
+    pub(crate) fn approval_fixture_for_plan(
+        plan: Uuid,
+    ) -> (Scope, Draft, Saved, Policy, Intent, [Record; 2]) {
+        let (draft, saved, _) = fixture_for_plan(true, Some(plan));
+        approve_fixture(draft, saved)
+    }
+
+    fn approve_fixture(
+        draft: Draft,
+        saved: Saved,
+    ) -> (Scope, Draft, Saved, Policy, Intent, [Record; 2]) {
+        let scope = read(&serde_json::from_str(FIXTURE).unwrap()).unwrap().scope;
         let policy = policy();
         let review = Review::new(scope, &saved, Some(&policy)).unwrap();
         let (terms_revision, policy_id, policy_revision) = review.version();
@@ -748,6 +890,152 @@ pub(super) mod tests {
             )
             .unwrap();
         (scope, draft, saved, policy, intent, [first, second])
+    }
+
+    #[test]
+    fn configured_quote_selection_freezes_only_a_compatible_projection() {
+        let (scope, draft, saved, policy, old_intent, _) = approval_fixture();
+        let original = saved.terms.issuance_lines()[0].line.clone();
+        let (sku, pin) = original.original.key();
+        let mut quote: Value = serde_json::from_str(include_str!(
+            "../../../contracts/examples/procurement/supplier-quote-configured-units.json"
+        ))
+        .unwrap();
+        let calculation = &mut quote["calculation"];
+        calculation["supplier"] = json!(original.supplier);
+        calculation["terms"]["supplier_id"] = json!(original.supplier.id);
+        calculation["unit_roles"]["tenant_id"] = json!(scope.tenant_id);
+        calculation["unit_roles"]["organization_id"] = json!(scope.organization_id);
+        calculation["unit_roles"]["purchase"]["stock_per_unit"] = json!("6");
+        calculation["stock_quantity"]["value"] = json!("12");
+        calculation["terms"]["unit_price"] = json!({
+            "amount": "30.1", "currency": "EUR", "per": {"value": "1", "unit": "EA"},
+        });
+        calculation["unrounded_net"] =
+            json!({"numerator":"1806", "denominator":"5", "decimal":"361.2"});
+        calculation["rounded_net"]["amount"] = json!("361.20");
+        let choose: crate::terms::configured_quote::Command = serde_json::from_value(json!({
+            "command_id": Uuid::new_v4(), "expected_revision": 1,
+            "sku": sku, "revision": pin, "quote_draft_id": quote["draft_id"],
+        }))
+        .unwrap();
+        let actor = saved.actor_id;
+        let choose_quote = |scope, quote| {
+            saved.clone().select_quote(
+                &draft,
+                scope,
+                actor,
+                &choose,
+                serde_json::from_value(quote).unwrap(),
+            )
+        };
+        for stock in [
+            json!({"value":"12","unit":"KG"}),
+            json!({"value":"12.5","unit":"EA"}),
+        ] {
+            let mut mismatch = quote.clone();
+            mismatch["calculation"]["stock_quantity"] = stock;
+            assert!(matches!(
+                choose_quote(scope, mismatch),
+                Err(crate::terms::Failure::Conflict)
+            ));
+        }
+        assert!(matches!(
+            choose_quote(
+                Scope {
+                    organization_id: Uuid::new_v4(),
+                    ..scope
+                },
+                quote.clone()
+            ),
+            Err(crate::terms::Failure::Unavailable)
+        ));
+        let mut per_case = quote.clone();
+        per_case["calculation"]["terms"]["unit_price"] = json!({
+            "amount": "180.6", "currency": "EUR", "per": {"value": "1", "unit": "CASE"},
+        });
+        let (review_only, evidence) = choose_quote(scope, per_case).unwrap();
+        assert_eq!(json!(evidence)["compatible_with_issuance"], false);
+        assert_eq!(
+            mongodb::bson::to_document(&review_only)
+                .unwrap()
+                .get_i32("schemaVersion"),
+            Ok(2)
+        );
+        assert!(matches!(
+            Review::new(scope, &review_only, Some(&policy)),
+            Err(budget_approvals::Failure::Conflict)
+        ));
+
+        let (selected, evidence) = choose_quote(scope, quote.clone()).unwrap();
+        assert_eq!(json!(evidence)["compatible_with_issuance"], true);
+        let selected: Saved =
+            mongodb::bson::from_document(mongodb::bson::to_document(&selected).unwrap()).unwrap();
+        assert_eq!(
+            json!(
+                selected
+                    .quote_selection_replay(&choose, actor, scope)
+                    .unwrap()
+            ),
+            json!(evidence)
+        );
+        assert!(matches!(
+            selected.quote_selection_replay(&choose, ISSUER, scope),
+            Err(crate::terms::Failure::Conflict)
+        ));
+        assert!(matches!(
+            Issuance::new(scope, &selected, Some(&policy), old_intent, ISSUER),
+            Err(IssueFailure::Conflict)
+        ));
+        let legacy = Batch::form(&draft, &saved, ORIGIN, APPROVED, {
+            let mut ids = ids();
+            move || ids.next().unwrap()
+        })
+        .unwrap();
+        let (_, draft, selected, _, intent, approved) = approve_fixture(draft, selected);
+        let batch = Batch::form(
+            &draft,
+            &selected,
+            Origin {
+                intent,
+                actor_id: ISSUER,
+                ..ORIGIN
+            },
+            APPROVED,
+            {
+                let mut ids = ids();
+                move || ids.next().unwrap()
+            },
+        )
+        .unwrap();
+        let document = mongodb::bson::to_document(&batch).unwrap();
+        let mut restored: Batch = mongodb::bson::from_document(document).unwrap();
+        let receiver = Uuid::from_u128(11);
+        assert_eq!(
+            json!(
+                restored
+                    .receipt_source_for(scope, &selected, &approved, receiver)
+                    .unwrap()
+            ),
+            json!(legacy.receipt_source().unwrap())
+        );
+        let issued_line = restored
+            .orders
+            .iter_mut()
+            .flat_map(|order| &mut order.lines)
+            .find(|line| line.row == original.original)
+            .unwrap();
+        assert_eq!(json!(issued_line.configured_quote), quote);
+        issued_line.configured_quote = None;
+        assert!(matches!(
+            restored.receipt_source_for(scope, &selected, &approved, receiver),
+            Err(IssueFailure::Unavailable)
+        ));
+        let replay = batch.replay(intent, ISSUER).unwrap();
+        assert_eq!(
+            json!(IssuedBatch::try_from(replay).unwrap())["total"],
+            "1882.40"
+        );
     }
 
     #[test]
@@ -844,6 +1132,90 @@ pub(super) mod tests {
                 .unwrap_err(),
             IssueFailure::Forbidden,
         );
+    }
+
+    #[test]
+    fn receipt_source_requires_the_original_requested_delivery_snapshot() {
+        let (scope, draft, saved, policy, intent, decisions) = approval_fixture();
+        let receiver = Uuid::from_u128(11);
+        let legacy = Issuance::new(scope, &saved, Some(&policy), intent, ISSUER)
+            .unwrap()
+            .form(&draft, &decisions)
+            .unwrap();
+        let legacy: Batch =
+            mongodb::bson::from_document(mongodb::bson::to_document(&legacy).unwrap()).unwrap();
+        assert!(
+            legacy
+                .receipt_source_for(scope, &saved, &decisions, receiver)
+                .is_ok()
+        );
+        let legacy_order = &legacy.orders[0];
+        assert_eq!(
+            legacy.verified_requested_delivery(
+                scope,
+                &saved,
+                &decisions,
+                legacy_order.order_id,
+                legacy_order.lines[0].line_id,
+            ),
+            Ok(None)
+        );
+
+        let mut stored = serde_json::to_value(&saved).unwrap();
+        let request = json!({
+            "date": "2027-03-12",
+            "terms_revision": saved.terms.revision,
+            "actor_id": saved.actor_id,
+        });
+        stored["terms"]["lines"][0]["requested_delivery"] = request.clone();
+        let (scope, draft, saved, policy, intent, decisions) =
+            approve_fixture(draft, serde_json::from_value(stored).unwrap());
+        let mut batch = Issuance::new(scope, &saved, Some(&policy), intent, ISSUER)
+            .unwrap()
+            .form(&draft, &decisions)
+            .unwrap();
+        let receipt_source =
+            |batch: &Batch| batch.receipt_source_for(scope, &saved, &decisions, receiver);
+        assert!(receipt_source(&batch).is_ok());
+
+        let target = saved.terms.issuance_lines()[0].line.original.key();
+        let (order, line) = batch
+            .orders
+            .iter()
+            .flat_map(|order| order.lines.iter().map(move |line| (order, line)))
+            .find(|(_, line)| line.row.key() == target)
+            .unwrap();
+        let (order_id, line_id) = (order.order_id, line.line_id);
+        let verified = |batch: &Batch| {
+            batch.verified_requested_delivery(scope, &saved, &decisions, order_id, line_id)
+        };
+        assert_eq!(json!(verified(&batch).unwrap()), request);
+
+        let changed_requests = [
+            ("date", json!("2027-03-13")),
+            ("terms_revision", json!(saved.terms.revision + 1)),
+            ("actor_id", json!(receiver)),
+        ]
+        .map(|(field, value)| {
+            let mut changed = request.clone();
+            changed[field] = value;
+            (field, Some(serde_json::from_value(changed).unwrap()))
+        });
+        for (case, requested_delivery) in changed_requests.into_iter().chain([("missing", None)]) {
+            batch
+                .orders
+                .iter_mut()
+                .flat_map(|order| &mut order.lines)
+                .find(|line| line.row.key() == target)
+                .unwrap()
+                .requested_delivery = requested_delivery;
+            assert_eq!(
+                receipt_source(&batch).unwrap_err(),
+                IssueFailure::Unavailable,
+                "{case}"
+            );
+            assert_eq!(verified(&batch), Err(IssueFailure::Unavailable), "{case}");
+        }
     }
 
     #[test]

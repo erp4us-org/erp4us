@@ -1,0 +1,26 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Python Article observer health",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/health/live": {
+      "get": {
+        "operationId": "getLiveness",
+        "responses": {
+          "200": {"description": "Health endpoint is serving; empty body."}
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "operationId": "getReadiness",
+        "responses": {
+          "200": {"description": "Observer is bound and ready; empty body."},
+          "503": {"description": "Observer is starting or stopping; empty body."}
+        }
+      }
+    }
+  }
+}

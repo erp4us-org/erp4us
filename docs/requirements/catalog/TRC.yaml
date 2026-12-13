@@ -32,6 +32,8 @@
   - BD-010
   issues:
   - 47
+  - 439
+  - 440
   prs: []
   contracts: []
   tests: []

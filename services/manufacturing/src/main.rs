@@ -1,6 +1,9 @@
+mod bom;
 mod domain;
+mod priced_product_seed;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod run_release;
+mod structure;
 
 use axum::{
     Json, Router,
@@ -11,7 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use domain::{Catalog, Demand, PlanError};
-use erp4us_identity::{Auth, Denial};
+use erp4us_identity::{Auth, Denial, Scope};
 use mongodb::{
     Client, Collection, Database,
     bson::{self, Document, doc},
@@ -25,12 +28,16 @@ const PLAN_READ: &str = "manufacturing.plan.read";
 #[derive(Deserialize)]
 struct Record {
     catalog: Catalog,
+    #[serde(default, rename = "authoredRecipes")]
+    authored_recipes: Vec<domain::Recipe>,
 }
 
 #[derive(Clone)]
 struct App {
     auth: Auth,
     catalogs: Collection<Record>,
+    boms: Collection<structure::model::BomDoc>,
+    claims: Collection<Document>,
 }
 
 #[tokio::main]
@@ -43,10 +50,15 @@ async fn main() -> io::Result<()> {
         .database("manufacturing");
     match env::args().nth(1).as_deref() {
         Some("seed-preview") => seed(database.collection("catalogs")).await,
-        #[cfg(feature = "preview-execution-proof")]
-        Some("completion-relay") if execution_enabled()? => {
-            run_release::runtime::completion_relay(database).await
+        Some("seed-preview-automation-product") => {
+            priced_product_seed::seed(database.collection("catalogs")).await
         }
+        #[cfg(feature = "preview-execution-proof")]
+        Some("completion-relay") => {
+            let scope = execution_scope()?.ok_or_else(execution_required)?;
+            run_release::runtime::completion_relay(database, scope).await
+        }
+        #[cfg(not(feature = "preview-execution-proof"))]
         Some("completion-relay") => Err(execution_required()),
         None => serve(database).await,
         Some(_) => Err(io::Error::other("Unknown manufacturing command")),
@@ -55,7 +67,7 @@ async fn main() -> io::Result<()> {
 
 fn execution_required() -> io::Error {
     io::Error::other(
-        "Manufacturing execution requires the proof build and ERP4US_PREVIEW_EXECUTION=1",
+        "Manufacturing execution requires the proof build and an explicit execution opt-in",
     )
 }
 
@@ -67,26 +79,50 @@ fn execution_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
     }
 }
 
-fn execution_enabled() -> io::Result<bool> {
-    execution_setting(env::var("ERP4US_PREVIEW_EXECUTION").as_deref())
+fn execution_mode() -> io::Result<(bool, bool)> {
+    let legacy = execution_setting(env::var("ERP4US_PREVIEW_EXECUTION").as_deref())?;
+    let automation = execution_setting(env::var("ERP4US_AUTOMATION_PRODUCTION_PROOF").as_deref())?;
+    if legacy && automation {
+        return Err(io::Error::other(
+            "Manufacturing execution proof modes are mutually exclusive",
+        ));
+    }
+    Ok((legacy, automation))
+}
+
+#[cfg(feature = "preview-execution-proof")]
+fn execution_scope() -> io::Result<Option<(Uuid, Uuid)>> {
+    let (legacy, automation) = execution_mode()?;
+    Ok(if legacy {
+        Some(run_release::PREVIEW_SCOPE)
+    } else {
+        automation.then_some(run_release::AUTOMATION_SCOPE)
+    })
 }
 
 async fn serve(database: Database) -> io::Result<()> {
-    let execution = execution_enabled()?;
+    #[cfg(not(feature = "preview-execution-proof"))]
+    execution_mode()?;
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
         &required("ERP4US_ISSUER_JWKS")?,
     )?;
     #[cfg(feature = "preview-execution-proof")]
-    let execution_routes = if execution {
-        Some(run_release::runtime::router(database.clone(), auth.clone()).await?)
+    let execution_routes = if let Some(scope) = execution_scope()? {
+        Some(run_release::runtime::router(database.clone(), auth.clone(), scope).await?)
     } else {
         None
     };
-    #[cfg(not(feature = "preview-execution-proof"))]
-    let _ = execution;
 
     let catalogs = database.collection("catalogs");
+    let boms = database.collection("bom_revisions");
+    let claims = database.collection("bom_pin_claims");
+    structure::store::ensure_indexes(&boms)
+        .await
+        .map_err(storage_failure)?;
+    structure::store::ensure_claim_index(&claims)
+        .await
+        .map_err(storage_failure)?;
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route(
@@ -100,6 +136,8 @@ async fn serve(database: Database) -> io::Result<()> {
         )
         .route("/v1/manufacturing/products", get(products))
         .route("/v1/manufacturing/requirements:preview", post(plan))
+        .merge(bom::routes())
+        .merge(structure::routes())
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
                 let mut response: Response = next.run(request).await;
@@ -115,7 +153,12 @@ async fn serve(database: Database) -> io::Result<()> {
             },
         ))
         .layer(DefaultBodyLimit::max(4096))
-        .with_state(App { auth, catalogs });
+        .with_state(App {
+            auth,
+            catalogs,
+            boms,
+            claims,
+        });
     #[cfg(feature = "preview-execution-proof")]
     let router = match execution_routes {
         Some(routes) => router.merge(routes),
@@ -177,15 +220,16 @@ fn scope_filter(tenant: Uuid, organization: Uuid) -> Document {
     doc! { "_id": { "tenant": tenant.to_string(), "organization": organization.to_string() } }
 }
 
-async fn load(app: App, headers: HeaderMap) -> Result<Catalog, StatusCode> {
-    let scope = app
-        .auth
-        .authorize(&headers, PLAN_READ)
+fn authorize(auth: &Auth, headers: &HeaderMap, permission: &str) -> Result<Scope, StatusCode> {
+    auth.authorize(headers, permission)
         .map_err(|denial| match denial {
             Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
             Denial::InvalidScope => StatusCode::BAD_REQUEST,
             Denial::Forbidden => StatusCode::FORBIDDEN,
-        })?;
+        })
+}
+
+async fn load_record(app: &App, scope: Scope) -> Result<Option<Record>, StatusCode> {
     app.catalogs
         .find_one(scope_filter(scope.tenant, scope.organization))
         .await
@@ -194,8 +238,51 @@ async fn load(app: App, headers: HeaderMap) -> Result<Catalog, StatusCode> {
                 eprintln!("erp4us-diagnostic-v1 plan_read_unavailable");
             }
             StatusCode::SERVICE_UNAVAILABLE
-        })?
-        .map(|record| record.catalog)
+        })
+}
+
+/// The legacy catalog plus the released structure revisions below `roots`.
+async fn load_catalog(
+    app: &App,
+    scope: Scope,
+    roots: Vec<(String, String)>,
+) -> Result<Option<Catalog>, StatusCode> {
+    let record = load_record(app, scope).await?;
+    let mut catalog = record.map(|mut record| {
+        record.catalog.recipes.extend(record.authored_recipes);
+        record.catalog
+    });
+    if !roots.is_empty() {
+        let known = |key: &(String, String)| {
+            catalog
+                .as_ref()
+                .and_then(|catalog| catalog.pins_of(&key.0, &key.1))
+        };
+        let released = structure::store::closure(&app.boms, scope, roots, &known)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if !released.is_empty() {
+            let catalog = catalog.get_or_insert_with(Catalog::default);
+            for document in released.values() {
+                catalog.recipes.push(
+                    document
+                        .to_recipe()
+                        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+                );
+            }
+        }
+    }
+    Ok(catalog)
+}
+
+async fn load(
+    app: App,
+    headers: HeaderMap,
+    roots: Vec<(String, String)>,
+) -> Result<Catalog, StatusCode> {
+    let scope = authorize(&app.auth, &headers, PLAN_READ)?;
+    load_catalog(&app, scope, roots)
+        .await?
         .ok_or(StatusCode::NOT_FOUND)
 }
 
@@ -203,7 +290,7 @@ async fn products(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<domain::Product>>, StatusCode> {
-    Ok(Json(load(app, headers).await?.products))
+    Ok(Json(load(app, headers, Vec::new()).await?.products))
 }
 
 async fn plan(
@@ -211,7 +298,8 @@ async fn plan(
     headers: HeaderMap,
     Json(request): Json<Demand>,
 ) -> Result<Json<domain::Plan>, StatusCode> {
-    load(app, headers)
+    let root = request.key();
+    load(app, headers, vec![root])
         .await?
         .plan(request)
         .map(Json)

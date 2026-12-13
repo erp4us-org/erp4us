@@ -1,0 +1,12 @@
+{
+  "warehouse_id": "4d078148-bdd6-4f62-81dd-64ee7aa8967a",
+  "location_id": null,
+  "sku": "BOOK-1",
+  "revision": "A",
+  "unit": "EA",
+  "total": { "physical": "10", "reserved": "4", "available": "6" },
+  "buckets": [
+    { "location_id": null, "physical": "4", "reserved": "4", "available": "0" },
+    { "location_id": "0303498a-5ecf-49fd-946a-9b733b1d1752", "physical": "6", "reserved": "0", "available": "6" }
+  ]
+}

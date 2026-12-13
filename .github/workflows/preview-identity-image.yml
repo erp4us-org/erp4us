@@ -5,6 +5,7 @@ on:
       - 'compose.yaml'
       - 'compose.preview-identity.yaml'
       - 'infrastructure/preview-identity/**'
+      - 'infrastructure/preview-identity-dev/**'
       - '.github/workflows/preview-identity-image.yml'
       - 'scripts/install-dependency-scanner.sh'
       - 'scripts/scan-preview-identity.sh'

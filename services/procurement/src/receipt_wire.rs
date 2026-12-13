@@ -1,5 +1,4 @@
-//! Verify the proposed receipt wire fixture independently of Inventory types.
-//! This does not configure a consumer or authorize publication.
+//! Verify the v1 receipt independently of Inventory types and broker ACLs.
 
 use crate::{
     Scope,
@@ -64,21 +63,20 @@ impl Contract for ReceiptPosted {
 
 /// `scope` must come from the consumer's trusted tenant + organization policy.
 /// This is message validation, not establishment of an Inventory broker identity.
+pub(super) fn subject(scope: Scope) -> Result<String, Error> {
+    ReceiptPosted::ROUTE.subject(1, SubjectScope::Tenant(scope.tenant_id), 1)
+}
+
 pub(super) fn decode(
     scope: Scope,
-    subject: &str,
+    route: &str,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Option<Envelope<ReceiptPosted>> {
-    if body.len() > MAX_BODY_BYTES
-        || ReceiptPosted::ROUTE
-            .subject(1, SubjectScope::Tenant(scope.tenant_id), 1)
-            .ok()?
-            != subject
-    {
+    if body.len() > MAX_BODY_BYTES || subject(scope).ok()? != route {
         return None;
     }
-    let event = Envelope::<ReceiptPosted>::decode(subject, headers, body).ok()?;
+    let event = Envelope::<ReceiptPosted>::decode(route, headers, body).ok()?;
     if event.source_service != "erp4us.inventory"
         || event.tenant_id != Some(scope.tenant_id)
         || event.organization_id != Some(scope.organization_id)

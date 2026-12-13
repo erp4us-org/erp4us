@@ -33,16 +33,16 @@ impl Reference {
             && !self.value.trim().is_empty()
             && !self.value.chars().any(char::is_control)
     }
+}
 
-    fn key(&self, scope: Scope) -> Document {
-        doc! { "_id": {
-            "tenant": scope.tenant.to_string(),
-            "organization": scope.organization.to_string(),
-            "supplier": self.supplier_id.to_string(),
-            "scheme": "supplier-catalog",
-            "value": &self.value,
-        }}
-    }
+fn key(scope: Scope, supplier_id: Uuid, value: &str) -> Document {
+    doc! { "_id": {
+        "tenant": scope.tenant.to_string(),
+        "organization": scope.organization.to_string(),
+        "supplier": supplier_id.to_string(),
+        "scheme": "supplier-catalog",
+        "value": value,
+    }}
 }
 
 #[derive(Deserialize)]
@@ -82,6 +82,18 @@ fn collection(store: &Store) -> Collection<Target> {
     store.database().collection("supplier_catalog")
 }
 
+pub(crate) async fn lookup(
+    store: &Store,
+    scope: Scope,
+    supplier_id: Uuid,
+    value: &str,
+) -> Result<Option<Uuid>, Error> {
+    Ok(collection(store)
+        .find_one(key(scope, supplier_id, value))
+        .await?
+        .map(|target| target.article_id))
+}
+
 async fn import_batch(
     store: &Store,
     scope: Scope,
@@ -112,7 +124,7 @@ async fn stage_batch(
         {
             return Err(Failure::MissingReference);
         }
-        let key = Reference { supplier_id, value }.key(scope);
+        let key = key(scope, supplier_id, &value);
         match catalog.find_one(key.clone()).session(&mut *session).await? {
             Some(target) if target.article_id != article_id => return Err(Failure::Conflict),
             Some(_) => {}
@@ -195,8 +207,8 @@ pub(crate) async fn find(
     if !reference.valid() {
         return problem(StatusCode::BAD_REQUEST, "Invalid supplier catalogue query");
     }
-    match collection(&store).find_one(reference.key(scope)).await {
-        Ok(Some(target)) => Json(target).into_response(),
+    match lookup(&store, scope, reference.supplier_id, &reference.value).await {
+        Ok(Some(article_id)) => Json(Target { article_id }).into_response(),
         Ok(None) => problem(
             StatusCode::NOT_FOUND,
             "Supplier catalogue binding not found",

@@ -1,0 +1,445 @@
+openapi: 3.1.0
+info:
+  title: erp4us Procurement review API
+  version: 2.3.0
+security:
+  - AccessToken: []
+paths:
+  /v2/procurement/proposals/by-plan/{plan_id}/terms:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+    get:
+      operationId: getDraftPurchaseTermsByPlanV2
+      description: >
+        Requires procurement.proposal.read in the verified tenant and organization.
+        Returns the latest saved terms and the buyer's request state for every exact
+        SKU and material revision, from one coherent snapshot. Use the returned terms
+        revision as expected_revision for a separate, explicit v1 save. A conflict
+        requires reading and reviewing again. No approval or issuance is performed.
+        This read uses stored supplier and price snapshots and does not consult Master Data.
+      parameters:
+        - in: query
+          name: expected_revision
+          description: If supplied, require this revision to still be the latest saved terms revision.
+          schema: { $ref: './procurement-v1.yaml#/components/schemas/PositiveRevision' }
+      responses:
+        '200':
+          description: Latest saved terms with verified buyer request evidence for each line
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DraftPurchaseTerms' }
+        '400': { description: 'Invalid scope selectors, plan ID or query parameters' }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped proposal read grant }
+        '404': { description: No saved terms for this plan in the verified scope }
+        '409': { description: Latest saved terms revision differs from expected_revision }
+        '503': { description: Operation capacity exhausted or stored evidence invalid or unavailable }
+  /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+    post:
+      operationId: previewSupplierConfirmationV2
+      description: >
+        Requires procurement.purchase-order.read in the verified tenant and organization.
+        Uses the v1 paste format and limits (8192-byte JSON body, 4096-byte text, 32 lines),
+        extraction, line-number evidence and exact supplier/order/line match. The text
+        does not authenticate the supplier. For a match, adds the current confirmation
+        revision and date, and the original request verified against the approved
+        issuance evidence. The proposed date is review.extracted.proposed_delivery_date;
+        it is not saved. A missing, invalid or ambiguous proposal date stays unknown.
+        Dates contain no time or timezone. Consumers may subtract the requested date
+        from the proposed date as calendar days when both are known for this line:
+        2027-03-17 minus 2027-03-12 is five calendar days later.
+        This preview saves nothing, generates no command and calls no other service.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './procurement-v1.yaml#/components/schemas/PreviewSupplierConfirmation' }
+      responses:
+        '200':
+          description: Source evidence and review gaps, with current state only for an exact match
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierConfirmationReview' }
+        '400': { description: 'Invalid scope selectors, plan ID, JSON object or paste limits' }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No issued batch for this plan in the verified scope }
+        '503': { description: Review capacity exhausted or stored evidence invalid or unavailable }
+  /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getSupplierConfirmationV2
+      description: >
+        Requires procurement.purchase-order.read in the verified tenant and organization.
+        Returns the exact issued line's verified original request and current supplier
+        confirmation. Use the returned confirmation revision as expected_revision for a
+        separately reviewed v1 apply command. A v1 conflict requires reading and reviewing again.
+      responses:
+        '200':
+          description: Current supplier confirmation state with original buyer request evidence
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierConfirmationState' }
+        '400': { description: Invalid scope selectors or path IDs }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No matching issued line in the verified scope }
+        '503': { description: Operation capacity exhausted or stored evidence invalid or unavailable }
+  /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getPurchaseLineDeliveryReliabilityV2
+      description: >
+        Requires procurement.purchase-order.read in the verified tenant and organization.
+        Reads one exact immutable issued line, the verified buyer-requested date and the
+        first and latest buyer-reviewed supplier confirmations. Accepts no query parameters
+        or historical cutoff. The assessment is unknown: Inventory's committed checkpoint
+        has no per-receipt acceptance timeline or cutoff watermark, and the supplier date
+        has no business timezone. No on-time quantity, in-full result or due/open status
+        is asserted. This operation neither reads from Inventory nor changes any business state.
+      responses:
+        '200':
+          description: Exact issued line and its confirmation evidence, with explicit unknown reliability
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseLineDeliveryReliability' }
+        '400': { description: 'Invalid scope selectors, path IDs or unexpected query parameters' }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: No matching issued line in the verified scope }
+        '503': { description: Operation capacity exhausted or stored evidence invalid or unavailable }
+  /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability/receipt-timing:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: getPurchaseLineDeliveryReliabilityReceiptTimingV2
+      x-contract-status: proposed
+      description: >
+        Opt-in read of verified commitments and Inventory posting evidence for one exact
+        issued line. Requires scoped procurement.purchase-order.read. Receipt evidence
+        additionally requires inventory.purchase-receipt.read and
+        procurement.purchase-order.receipt-source.read for the same caller and scope,
+        including existing issuance separation rules. The Inventory observation must
+        fall within this owner HTTP round trip. No query parameters or historical
+        cutoff. No on-time, in-full, due/open or historical completeness assertion.
+      responses:
+        '200':
+          description: The v2.1 commitment evidence plus a validated Inventory timing snapshot or null
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseLineReliabilityWithReceiptTiming' }
+        '400': { description: 'Invalid scope selectors, path IDs or unexpected query parameters' }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: 'Proof disabled or no matching issued line in the verified scope' }
+        '503': { description: Operation capacity exhausted or Procurement evidence invalid or unavailable }
+  /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/delivery-reliability/explanation:
+    parameters:
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptTenant'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptOrganization'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPlan'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseOrder'
+      - $ref: './procurement-v1.yaml#/components/parameters/ReceiptPurchaseLine'
+    get:
+      operationId: explainObservedPurchaseLineDeliveryV2
+      x-contract-status: proposed
+      description: >
+        Repo-local opt-in read using the v2.2 evidence and its existing grants.
+        Requires scoped procurement.purchase-order.read. Receipt facts additionally
+        require inventory.purchase-receipt.read and procurement.purchase-order.receipt-source.read,
+        including existing issuance separation rules. Compares receiver-attested posted
+        quantities with the original recorded supplier promise under a proposed local
+        end-of-day rule. The Inventory checkpoint's observed_at is the only observation
+        cutoff. No other query parameters, historical reconstruction or business writes.
+      parameters:
+        - in: query
+          name: business_zone
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+          description: Explicit IANA time zone name for this evaluation; no default or numeric offset.
+      responses:
+        '200':
+          description: Authorized evidence and a bounded explanation of the observed posting snapshot
+          headers:
+            Cache-Control: { $ref: './procurement-v1.yaml#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ObservedPurchaseLineDelivery' }
+        '400': { description: 'Invalid scope selectors, path IDs, missing or invalid zone, or unexpected query parameters' }
+        '401': { $ref: './procurement-v1.yaml#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant }
+        '404': { description: 'Explanation disabled or no matching issued line in the verified scope' }
+        '503': { description: Operation capacity exhausted or Procurement evidence invalid or unavailable }
+components:
+  securitySchemes:
+    AccessToken: { $ref: './procurement-v1.yaml#/components/securitySchemes/AccessToken' }
+  schemas:
+    ObservedPurchaseLineDelivery:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, organization_id, evidence, assessment]
+      properties:
+        tenant_id: { $ref: './procurement-v1.yaml#/components/schemas/CanonicalId' }
+        organization_id: { $ref: './procurement-v1.yaml#/components/schemas/CanonicalId' }
+        evidence:
+          $ref: '#/components/schemas/PurchaseLineReliabilityWithReceiptTiming'
+          description: Original and latest commitments, exact issued line and optional Inventory checkpoint and lot provenance.
+        assessment:
+          type: object
+          additionalProperties: false
+          required: [definition, business_zone, exclusive_deadline_utc, business_observation_date, promise_window, posting_fulfillment, posted_fulfillment_ratio, on_time_observed_ratio, late_observed_ea, timing_evidence]
+          properties:
+            definition:
+              const: observed-purchase-line-delivery/1-proposal
+              description: Uses only original_confirmation (revision 1). The latest confirmation remains separate evidence.
+            business_zone: { type: string, minLength: 1, maxLength: 64 }
+            exclusive_deadline_utc:
+              type: [string, 'null']
+              format: date-time
+              description: Start of the day following the original promised date in business_zone, or null when the boundary cannot be evaluated from this observation. Acceptance exactly at the boundary is late.
+            business_observation_date:
+              type: [string, 'null']
+              format: date
+              description: Local date of the validated Inventory checkpoint observation when the promise boundary is available.
+            promise_window:
+              enum: [unknown, not_yet_due, deadline_passed]
+              description: Comparison of observation and exclusive deadline only; conveys no lifecycle state.
+            posting_fulfillment: { enum: [unknown, no_postings, partial, full] }
+            posted_fulfillment_ratio:
+              description: Posted accepted EA over immutable ordered EA; null without a reconciled posting snapshot.
+              oneOf:
+                - $ref: '#/components/schemas/ObservedEaRatio'
+                - type: 'null'
+            on_time_observed_ratio:
+              description: Attested EA accepted strictly before the deadline over immutable ordered EA. Null unless all posted lots have attested acceptance instants and the deadline is known.
+              oneOf:
+                - $ref: '#/components/schemas/ObservedEaRatio'
+                - type: 'null'
+            late_observed_ea:
+              type: [integer, 'null']
+              minimum: 0
+              maximum: 1000000
+              description: Posted EA minus observed on-time EA, null when the timing split is unknown.
+            timing_evidence:
+              enum: [receipt_source_unavailable, original_promise_unrecorded, business_boundary_unavailable, no_receipts, incomplete, complete]
+              description: Complete refers only to the nonempty set of posted lots in the observed checkpoint. No overdue-open, cancellation, historical OTIF or supplier metric is asserted.
+          if: { properties: { timing_evidence: { const: complete } } }
+          then:
+            properties:
+              on_time_observed_ratio: { type: object }
+              late_observed_ea: { type: integer }
+          else:
+            properties:
+              on_time_observed_ratio: { type: 'null' }
+              late_observed_ea: { type: 'null' }
+      if: { properties: { evidence: { properties: { receipt_timing: { type: 'null' } } } } }
+      then:
+        properties:
+          assessment:
+            properties:
+              timing_evidence: { const: receipt_source_unavailable }
+              posting_fulfillment: { const: unknown }
+              posted_fulfillment_ratio: { type: 'null' }
+    ObservedEaRatio:
+      type: object
+      additionalProperties: false
+      required: [numerator_ea, denominator_ea]
+      properties:
+        numerator_ea: { type: integer, minimum: 0, maximum: 1000000 }
+        denominator_ea: { type: integer, minimum: 1, maximum: 1000000 }
+    PurchaseLineReliabilityWithReceiptTiming:
+      type: object
+      additionalProperties: false
+      required: [commitment_evidence, receipt_timing]
+      properties:
+        commitment_evidence: { $ref: '#/components/schemas/PurchaseLineDeliveryReliability' }
+        receipt_timing:
+          description: >
+            Reconciled Inventory posting snapshot for this exact scoped line, with the
+            owner observation time and posting sequence. Null if unavailable, unauthorized,
+            out of the round-trip window, incompatible, inconsistent or over 50 lots.
+            A complete posting snapshot can contain legacy lots whose physical acceptance
+            is unknown; their effective_accepted_at is null and never inferred from posted_at.
+            An empty list attests no recorded postings in this snapshot only.
+          oneOf:
+            - $ref: './inventory-v1.yaml#/components/schemas/PurchaseReceiptTiming'
+              properties:
+                record_completeness: { const: complete }
+                effective_time_completeness: { enum: [complete, incomplete, no_receipts] }
+            - type: 'null'
+    PurchaseLineDeliveryReliability:
+      type: object
+      additionalProperties: false
+      required: [plan_id, batch_id, line, requested_delivery, original_confirmation, latest_confirmation, assessment_version, status, unavailable_sources]
+      properties:
+        plan_id: { $ref: './procurement-v1.yaml#/components/schemas/CanonicalId' }
+        batch_id: { $ref: './procurement-v1.yaml#/components/schemas/CanonicalId' }
+        line: { $ref: './procurement-v1.yaml#/components/schemas/SupplierConfirmationReview/properties/resolution/oneOf/1/properties/line' }
+        requested_delivery:
+          description: The original buyer request verified against approved issuance, or null if unrecorded.
+          oneOf:
+            - $ref: '#/components/schemas/RequestedDelivery'
+            - type: 'null'
+        original_confirmation:
+          description: Revision 1, the first recorded supplier commitment for the whole line; null if unrecorded.
+          oneOf:
+            - $ref: '#/components/schemas/RecordedSupplierCommitment'
+              properties:
+                revision: { const: 1 }
+            - type: 'null'
+        latest_confirmation:
+          description: Latest recorded confirmation, null if unrecorded. Equal to original at revision 1. A later revision may restate the same date and does not replace the original baseline.
+          oneOf:
+            - $ref: '#/components/schemas/RecordedSupplierCommitment'
+            - type: 'null'
+        assessment_version: { type: integer, const: 1 }
+        status: { type: string, const: unknown }
+        unavailable_sources:
+          description: Required sources for evaluating the confirmed date against actual accepted deliveries at a cutoff.
+          const: [accepted_receipt_timeline_at_cutoff, business_date_cutoff]
+      if: { properties: { original_confirmation: { type: 'null' } } }
+      then: { properties: { latest_confirmation: { type: 'null' } } }
+      else: { properties: { latest_confirmation: { type: object } } }
+    RecordedSupplierCommitment:
+      type: object
+      additionalProperties: false
+      required: [revision, confirmed_delivery_date, recorded_at, actor_id, command_id]
+      properties:
+        revision: { $ref: './procurement-v1.yaml#/components/schemas/PositiveRevision' }
+        confirmed_delivery_date: { $ref: './procurement-v1.yaml#/components/schemas/SupplierCalendarDate' }
+        recorded_at:
+          type: string
+          format: date-time
+          description: UTC time the buyer recorded the revision; not the time the supplier made the promise.
+        actor_id:
+          $ref: './procurement-v1.yaml#/components/schemas/CanonicalId'
+          description: Verified buyer who recorded the confirmation. The recorded evidence does not authenticate the supplier.
+        command_id: { $ref: './procurement-v1.yaml#/components/schemas/CanonicalId' }
+    DraftPurchaseTerms:
+      type: object
+      additionalProperties: false
+      required: [proposal_id, plan_id, status, revision, currency, lines, total]
+      properties:
+        proposal_id: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/proposal_id' }
+        plan_id: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/plan_id' }
+        status: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/status' }
+        revision: { $ref: './procurement-v1.yaml#/components/schemas/PositiveRevision' }
+        currency: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/currency' }
+        total: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/total' }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 32
+          description: Sorted by SKU, then material revision (null first), covering all immutable shortage rows.
+          items:
+            type: object
+            additionalProperties: false
+            required: [sku, revision, unit, pieces, supplier, unit_price, line_total, requested_delivery]
+            properties:
+              sku: { $ref: './procurement-v1.yaml#/components/schemas/Sku' }
+              revision: { $ref: './procurement-v1.yaml#/components/schemas/OptionalRevision' }
+              unit: { type: string, const: EA }
+              pieces: { $ref: './procurement-v1.yaml#/components/schemas/Pieces' }
+              supplier: { $ref: './procurement-v1.yaml#/components/schemas/PurchaseTerms/properties/lines/items/properties/supplier' }
+              unit_price: { $ref: './procurement-v1.yaml#/components/schemas/UnitPrice' }
+              line_total: { $ref: './procurement-v1.yaml#/components/schemas/Amount' }
+              requested_delivery:
+                description: >
+                  Buyer request for this exact row at the returned terms revision. Null means
+                  no request was recorded. Omission on save retains any previous request and its
+                  original actor and source revision; the source revision cannot be newer than
+                  the returned terms revision. Incomplete or contradictory evidence fails the
+                  entire read rather than returning a null date or a partial set of lines.
+                oneOf:
+                  - $ref: '#/components/schemas/RequestedDelivery'
+                  - type: 'null'
+    SupplierConfirmationState:
+      type: object
+      additionalProperties: false
+      required: [revision, requested_delivery, confirmed_delivery_date]
+      properties:
+        revision:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+          description: Current line confirmation revision, or zero when no confirmation has been recorded.
+        requested_delivery:
+          description: >
+            Immutable buyer request from the issued line, verified against its approved terms
+            snapshot; null if no request was recorded. No date is inferred from the paste or
+            from any other line, owner or date.
+          oneOf:
+            - $ref: '#/components/schemas/RequestedDelivery'
+            - type: 'null'
+        confirmed_delivery_date:
+          description: Current supplier-confirmed calendar date, or null when no confirmation has been recorded.
+          oneOf:
+            - $ref: './procurement-v1.yaml#/components/schemas/SupplierCalendarDate'
+            - type: 'null'
+      if: { properties: { revision: { const: 0 } } }
+      then: { properties: { confirmed_delivery_date: { type: 'null' } } }
+      else: { properties: { confirmed_delivery_date: { type: string } } }
+    RequestedDelivery:
+      type: object
+      additionalProperties: false
+      required: [date, actor_id, terms_revision]
+      properties:
+        date:
+          $ref: './procurement-v1.yaml#/components/schemas/SupplierCalendarDate'
+          description: Buyer's requested calendar date, without time or timezone.
+        actor_id:
+          $ref: './procurement-v1.yaml#/components/schemas/CanonicalId'
+          description: Verified actor who recorded the original buyer request.
+        terms_revision:
+          $ref: './procurement-v1.yaml#/components/schemas/PositiveRevision'
+          description: Terms revision where the request was recorded; can precede the revision that carries it.
+    SupplierConfirmationReview:
+      type: object
+      additionalProperties: false
+      required: [review, current_confirmation]
+      properties:
+        review: { $ref: './procurement-v1.yaml#/components/schemas/SupplierConfirmationReview' }
+        current_confirmation:
+          description: State at the time of this preview for the exact matched line; null when there is no match.
+          oneOf:
+            - $ref: '#/components/schemas/SupplierConfirmationState'
+            - type: 'null'
+      if:
+        properties:
+          review:
+            properties:
+              resolution:
+                properties:
+                  status: { const: matched }
+      then: { properties: { current_confirmation: { type: object } } }
+      else: { properties: { current_confirmation: { type: 'null' } } }

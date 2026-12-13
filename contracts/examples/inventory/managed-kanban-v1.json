@@ -1,0 +1,58 @@
+{
+  "setup": {
+    "expected_revision": 0,
+    "active": true,
+    "terms": {
+      "source": {
+        "warehouse_id": "10000000-0000-4000-8000-000000000001",
+        "location_id": "10000000-0000-4000-8000-000000000002"
+      },
+      "destination": {
+        "warehouse_id": "20000000-0000-4000-8000-000000000001",
+        "location_id": "20000000-0000-4000-8000-000000000002"
+      },
+      "sku": "FERRULE",
+      "revision": "A",
+      "unit": "EA",
+      "container_quantity": "1000"
+    }
+  },
+  "signal": {
+    "request_id": "30000000-0000-4000-8000-000000000001",
+    "point_id": "30000000-0000-4000-8000-000000000002",
+    "expected_point_revision": 1
+  },
+  "fulfill": {
+    "source_snapshot": { "warehouse_revision": 3, "stock_revision": 4 },
+    "destination_snapshot": { "warehouse_revision": 2, "stock_revision": 0 }
+  },
+  "completed": {
+    "request_id": "30000000-0000-4000-8000-000000000001",
+    "point_id": "30000000-0000-4000-8000-000000000002",
+    "point_revision": 1,
+    "terms": {
+      "source": {
+        "warehouse_id": "10000000-0000-4000-8000-000000000001",
+        "location_id": "10000000-0000-4000-8000-000000000002"
+      },
+      "destination": {
+        "warehouse_id": "20000000-0000-4000-8000-000000000001",
+        "location_id": "20000000-0000-4000-8000-000000000002"
+      },
+      "sku": "FERRULE",
+      "revision": "A",
+      "unit": "EA",
+      "container_quantity": "1000"
+    },
+    "status": "completed",
+    "signaled_by": "40000000-0000-4000-8000-000000000001",
+    "signaled_at": "2026-12-13T10:00:00Z",
+    "completion": {
+      "movement_id": "50000000-0000-4000-8000-000000000001",
+      "fulfilled_by": "40000000-0000-4000-8000-000000000002",
+      "fulfilled_at": "2026-12-13T10:10:00Z",
+      "source_snapshot": { "warehouse_revision": 3, "stock_revision": 4 },
+      "destination_snapshot": { "warehouse_revision": 2, "stock_revision": 0 }
+    }
+  }
+}

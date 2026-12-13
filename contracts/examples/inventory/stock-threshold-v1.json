@@ -1,0 +1,13 @@
+{
+  "warehouse_id": "49e7372b-0b8d-4363-b610-99ce38348825",
+  "unit": "EA",
+  "threshold": "10",
+  "observed_at": "2026-11-28T09:00:00Z",
+  "rows": [
+    {"sku": "NM-1000", "revision": "A", "available": "0", "physical": "0", "held": "0"},
+    {"sku": "NM-ENDPLATE", "revision": null, "available": "4", "physical": "12", "held": "8"},
+    {"sku": "NM-ENDPLATE", "revision": "B", "available": "4", "physical": "4", "held": "0"},
+    {"sku": "NM-SCREW", "revision": null, "available": "4", "physical": "6", "held": "2"},
+    {"sku": "NM-SENSOR", "revision": null, "available": "8"}
+  ]
+}

@@ -1,6 +1,7 @@
-//! Read-only application health, deliberately independent of the host runtime.
+//! Diagnostic observations and the restricted demonstrator restart owner boundary.
 mod heartbeat;
 mod preview;
+mod restart;
 
 use axum::{
     Json, Router,
@@ -321,6 +322,7 @@ async fn main() -> io::Result<()> {
         Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(io::Error::other(error)),
     };
+    let restart = restart::routes(auth.clone());
     let (broker, heartbeat) = heartbeat::Observer::connect(
         &required("NATS_URL")?,
         ConnectOptions::with_user_and_password(
@@ -350,7 +352,8 @@ async fn main() -> io::Result<()> {
                 heartbeat,
                 probes: Arc::new(Semaphore::new(4)),
                 preview,
-            }),
+            })
+            .merge(restart),
     )
     .await
 }

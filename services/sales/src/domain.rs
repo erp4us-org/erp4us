@@ -43,11 +43,6 @@ impl CreateDraft {
         }
         pieces(&self.pieces)
     }
-
-    #[cfg(feature = "preview-execution-proof")]
-    pub(crate) fn is_preview_dispatch_line(&self) -> bool {
-        self.sku == "NM-1000" && self.product_revision == "A" && self.pieces == "10"
-    }
 }
 
 pub(crate) fn valid_sku(value: &str) -> bool {
@@ -74,7 +69,7 @@ pub(crate) fn pieces(value: &str) -> Option<u16> {
     value.parse().ok().filter(|n| (1..=1000).contains(n))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Address {
     street: String,
     postal_code: String,
@@ -82,7 +77,7 @@ pub(crate) struct Address {
     country: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Profile {
     contact: String,
     address: Address,
@@ -92,17 +87,18 @@ pub(crate) struct Profile {
     language: String,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct Partner {
-    id: Uuid,
-    revision: u32,
-    code: String,
-    name: String,
-    roles: Vec<String>,
-    profile: Option<Profile>,
+impl From<erp4us_partner_catalog::Address> for Address {
+    fn from(address: erp4us_partner_catalog::Address) -> Self {
+        Self {
+            street: address.street,
+            postal_code: address.postal_code,
+            city: address.city,
+            country: address.country,
+        }
+    }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Customer {
     #[serde(with = "uuid::serde::hyphenated")]
     id: Uuid,
@@ -112,23 +108,38 @@ pub(crate) struct Customer {
     profile: Profile,
 }
 
-impl Partner {
-    pub(crate) fn customer(self, expected: Uuid) -> Option<Customer> {
-        let profile = self.profile.filter(|profile| profile.currency == "EUR")?;
-        (self.id == expected
-            && self.revision > 0
-            && self.roles.iter().any(|role| role == "customer"))
-        .then_some(Customer {
-            id: self.id,
-            revision: self.revision,
-            code: self.code,
-            name: self.name,
-            profile,
+impl Customer {
+    pub(crate) fn from_partner(
+        partner: erp4us_partner_catalog::Partner,
+        expected: Uuid,
+    ) -> Option<Self> {
+        let profile = partner
+            .profile
+            .filter(|profile| profile.details.currency == "EUR")?;
+        (partner.id == expected
+            && partner.revision > 0
+            && partner
+                .roles
+                .contains(&erp4us_partner_catalog::Role::Customer))
+        .then_some(Self {
+            id: partner.id,
+            revision: partner.revision,
+            code: partner.code,
+            name: partner.name,
+            profile: Profile {
+                contact: profile.details.contact,
+                address: profile.address.into(),
+                delivery_address: profile.delivery_address.into(),
+                payment_days: profile.details.payment_days,
+                currency: profile.details.currency,
+                language: profile.details.language,
+            },
         })
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Product {
     pub sku: String,
     pub revision: String,
@@ -136,10 +147,10 @@ pub(crate) struct Product {
     price_eur: String,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Line {
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Line {
     #[serde(with = "uuid::serde::hyphenated")]
-    id: Uuid,
+    pub(crate) id: Uuid,
     sku: String,
     product_revision: String,
     name: String,
@@ -163,7 +174,7 @@ enum Status {
     Confirmed,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 enum Currency {
     #[serde(rename = "EUR")]
     Eur,
@@ -176,14 +187,30 @@ pub(crate) struct Draft {
     status: Status,
     revision: u32,
     created_at: String,
-    customer: Customer,
-    line: Line,
-    currency: Currency,
-    total: String,
+    #[serde(flatten)]
+    offer: CommercialSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmation_event_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_quotation: Option<QuotationSource>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct CommercialSnapshot {
+    customer: Customer,
+    line: Line,
+    currency: Currency,
+    total: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct QuotationSource {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub id: Uuid,
+    pub quotation_number: String,
+    pub accepted_revision: u32,
 }
 
 // Unit prices are capped at 9,999,999.99 EUR and at most 1000 EA, so totals
@@ -203,6 +230,69 @@ fn unit_cents(decimal: &str) -> Option<u64> {
     Some(euros.parse::<u64>().ok()? * 100 + cents.parse::<u64>().ok()?)
 }
 
+impl CommercialSnapshot {
+    pub(crate) fn order_input(&self, id: Uuid) -> CreateDraft {
+        CreateDraft {
+            id,
+            customer_id: self.customer.id,
+            sku: self.line.sku.clone(),
+            product_revision: self.line.product_revision.clone(),
+            pieces: self.line.pieces.clone(),
+            shipment_terms: self.line.shipment_terms,
+        }
+    }
+
+    pub(crate) fn new(
+        input: &CreateDraft,
+        quantity: u16,
+        customer: Customer,
+        product: Product,
+    ) -> Option<Self> {
+        let (line, total) = Line::priced(product, input.pieces.clone(), quantity)?;
+        Some(Self {
+            customer,
+            line,
+            currency: Currency::Eur,
+            total: format_eur(total),
+        })
+    }
+}
+
+pub(crate) fn format_eur(cents: u64) -> String {
+    format!("{}.{:02}", cents / 100, cents % 100)
+}
+
+impl Line {
+    pub(crate) fn priced(product: Product, pieces: String, quantity: u16) -> Option<(Self, u64)> {
+        let total = unit_cents(&product.price_eur)?.checked_mul(u64::from(quantity))?;
+        Some((
+            Self {
+                id: Uuid::new_v4(),
+                sku: product.sku,
+                product_revision: product.revision,
+                name: product.name,
+                unit: Unit::Each,
+                pieces,
+                unit_price: product.price_eur,
+                shipment_terms: None,
+            },
+            total,
+        ))
+    }
+
+    pub(crate) fn confirmation_payload(&self, order_id: Uuid) -> crate::delivery::ConfirmedOrder {
+        crate::delivery::ConfirmedOrder {
+            order_id,
+            revision: 2,
+            line_id: self.id,
+            sku: self.sku.clone(),
+            product_revision: self.product_revision.clone(),
+            unit: self.unit,
+            pieces: self.pieces.clone(),
+        }
+    }
+}
+
 impl Draft {
     pub(crate) fn new(
         input: &CreateDraft,
@@ -211,56 +301,60 @@ impl Draft {
         product: Product,
         created_at: String,
     ) -> Option<Self> {
-        let total = unit_cents(&product.price_eur)?.checked_mul(u64::from(quantity))?;
-        Some(Self {
-            id: input.id,
+        let offer = CommercialSnapshot::new(input, quantity, customer, product)?;
+        Some(Self::from_snapshot(input.id, offer, created_at))
+    }
+
+    fn from_snapshot(id: Uuid, offer: CommercialSnapshot, created_at: String) -> Self {
+        Self {
+            id,
             status: Status::Draft,
             revision: 1,
             created_at,
-            customer,
-            line: Line {
-                id: Uuid::new_v4(),
-                sku: product.sku,
-                product_revision: product.revision,
-                name: product.name,
-                unit: Unit::Each,
-                pieces: input.pieces.clone(),
-                unit_price: product.price_eur,
-                shipment_terms: None,
-            },
-            currency: Currency::Eur,
-            total: format!("{}.{:02}", total / 100, total % 100),
+            offer,
             confirmed_at: None,
             confirmation_event_id: None,
-        })
-    }
-
-    pub(crate) fn confirmation_payload(&self) -> crate::delivery::ConfirmedOrder {
-        crate::delivery::ConfirmedOrder {
-            order_id: self.id,
-            revision: 2,
-            line_id: self.line.id,
-            sku: self.line.sku.clone(),
-            product_revision: self.line.product_revision.clone(),
-            unit: self.line.unit,
-            pieces: self.line.pieces.clone(),
+            source_quotation: None,
         }
     }
 
+    pub(crate) fn from_quotation(
+        id: Uuid,
+        mut offer: CommercialSnapshot,
+        created_at: String,
+        source: QuotationSource,
+    ) -> Self {
+        offer.line.id = Uuid::new_v4();
+        let mut order = Self::from_snapshot(id, offer, created_at);
+        order.source_quotation = Some(source);
+        order
+    }
+
+    pub(crate) fn has_quotation_source(&self) -> bool {
+        self.source_quotation.is_some()
+    }
+
+    pub(crate) fn confirmation_payload(&self) -> crate::delivery::ConfirmedOrder {
+        self.offer.line.confirmation_payload(self.id)
+    }
+
     pub(crate) fn with_shipment_terms(mut self, terms: Option<ShipmentTerms>) -> Self {
-        self.line.shipment_terms = terms;
+        self.offer.line.shipment_terms = terms;
         self
     }
 
     #[cfg(feature = "preview-execution-proof")]
-    pub(crate) fn matches_preview_dispatch_line(&self, input: &CreateDraft) -> bool {
-        input.is_preview_dispatch_line()
-            && self.id == input.id
-            && self.customer.id == input.customer_id
-            && self.customer.code == "CUS-ATLAS"
-            && self.line.sku == input.sku
-            && self.line.product_revision == input.product_revision
-            && self.line.pieces == input.pieces
+    pub(crate) fn matches_dispatch_snapshot(
+        &self,
+        input: &CreateDraft,
+        customer_code: &str,
+    ) -> bool {
+        self.id == input.id
+            && self.offer.customer.id == input.customer_id
+            && self.offer.customer.code == customer_code
+            && self.offer.line.sku == input.sku
+            && self.offer.line.product_revision == input.product_revision
+            && self.offer.line.pieces == input.pieces
     }
 
     pub(crate) fn confirmed(mut self, timestamp: String, message_id: Uuid) -> Self {

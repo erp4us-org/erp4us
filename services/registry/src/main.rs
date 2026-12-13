@@ -1,0 +1,286 @@
+//! Backend proof of scoped discovery and lifecycle intent for a reviewed observer.
+mod bundle;
+mod lifecycle;
+mod notifications;
+mod store;
+mod workspace;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
+use lifecycle::{Approval, Phase, Transition};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::{env, io, net::Ipv4Addr, sync::Arc, time::Duration};
+use store::{Failure, Record, Store};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+const MANAGE: &str = "registry.observer.manage";
+const DISCOVER: &str = "registry.observer.discover";
+
+struct Registry {
+    auth: Auth,
+    approval: Approval,
+    store: Store,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Discovery<'a> {
+    publisher_id: &'a str,
+    bundle_sha256: &'a str,
+    manifest: &'a Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Registration<'a> {
+    revision: Uuid,
+    phase: Phase,
+    #[serde(flatten)]
+    metadata: Discovery<'a>,
+    observed_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_blocker: Option<&'static str>,
+}
+
+impl<'a> Discovery<'a> {
+    fn from_record(record: &'a Record) -> Self {
+        Self {
+            publisher_id: &record.publisher_id,
+            bundle_sha256: &record.bundle_sha256,
+            manifest: &record.manifest,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Change {
+    expected_revision: Uuid,
+}
+
+impl Registry {
+    fn operator(&self, headers: &HeaderMap) -> Result<Scope, StatusCode> {
+        let scope = self
+            .auth
+            .authorize(headers, MANAGE)
+            .map_err(denial_status)?;
+        self.approval
+            .matches_operator(scope)
+            .then_some(scope)
+            .ok_or(StatusCode::FORBIDDEN)
+    }
+}
+
+fn registration_json(record: &Record) -> Json<Registration<'_>> {
+    Json(Registration {
+        revision: record.revision,
+        phase: record.phase,
+        metadata: Discovery::from_record(record),
+        observed_state: "unknown",
+        // Article Registered v1 routes by tenant alone. No organization-scoped
+        // runtime grant can be derived from this registration or its phase.
+        runtime_blocker: (record.phase == Phase::Active)
+            .then_some("organization_isolation_unavailable"),
+    })
+}
+
+fn store_status(failure: Failure) -> StatusCode {
+    match failure {
+        Failure::Missing => StatusCode::NOT_FOUND,
+        Failure::Conflict => StatusCode::CONFLICT,
+        Failure::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn denial_status(denial: Denial) -> StatusCode {
+    match denial {
+        Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
+        Denial::InvalidScope => StatusCode::BAD_REQUEST,
+        Denial::Forbidden => StatusCode::FORBIDDEN,
+    }
+}
+
+async fn request_json<T: DeserializeOwned>(request: Request) -> Result<T, StatusCode> {
+    let Json(body) = tokio::time::timeout(Duration::from_secs(5), Json::from_request(request, &()))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|error| error.status())?;
+    Ok(body)
+}
+
+async fn register(
+    State(registry): State<Arc<Registry>>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let scope = registry.operator(request.headers())?;
+    let submission: bundle::Submission = request_json(request).await?;
+    if submission.publisher_id != registry.approval.publisher_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let manifest = submission
+        .verify(&registry.approval.bundle_sha256)
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let (record, created) = registry
+        .store
+        .register(scope, &registry.approval, manifest)
+        .await
+        .map_err(store_status)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, registration_json(&record)).into_response())
+}
+
+async fn registration(
+    State(registry): State<Arc<Registry>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let scope = registry.operator(&headers)?;
+    let record = registry
+        .store
+        .get(scope, &registry.approval)
+        .await
+        .map_err(store_status)?;
+    Ok(registration_json(&record).into_response())
+}
+
+async fn discover(
+    State(registry): State<Arc<Registry>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let scope = registry
+        .auth
+        .authorize(&headers, DISCOVER)
+        .map_err(denial_status)?;
+    if !registry.approval.matches_scope(scope) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let record = registry
+        .store
+        .get(scope, &registry.approval)
+        .await
+        .map_err(store_status)?;
+    if record.phase != Phase::Active {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(Discovery::from_record(&record)).into_response())
+}
+
+async fn change(
+    registry: Arc<Registry>,
+    request: Request,
+    transition: Transition,
+) -> Result<Response, StatusCode> {
+    let scope = registry.operator(request.headers())?;
+    let change: Change = request_json(request).await?;
+    let record = registry
+        .store
+        .transition(
+            scope,
+            &registry.approval,
+            transition,
+            change.expected_revision,
+        )
+        .await
+        .map_err(store_status)?;
+    Ok(registration_json(&record).into_response())
+}
+
+async fn response_headers(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    if response.status() == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer"),
+        );
+    }
+    response
+}
+
+#[tokio::main]
+async fn main() -> io::Result<()> {
+    // The observer fixture discovers the ephemeral port from the JSON startup log on stdout.
+    tracing_subscriber::fmt()
+        .json()
+        .try_init()
+        .map_err(|_| io::Error::other("Could not initialize Registry tracing"))?;
+    match env::args().nth(1).as_deref() {
+        None => {}
+        Some("provision-model-ledger") => {
+            let path = workspace::provision_ledger()?;
+            tracing::info!(ledger = %path.display(), "Model budget ledger provisioned");
+            return Ok(());
+        }
+        Some(_) => return Err(io::Error::other("Unknown command")),
+    }
+    let uri = config::required("ERP4US_REGISTRY_MONGO_URI").map_err(io::Error::other)?;
+    let client = mongo::open_client(&uri, Duration::from_secs(5))
+        .await
+        .map_err(io::Error::other)?;
+    let database = client.database("registry");
+    let registry = Arc::new(Registry {
+        auth: Auth::load(
+            &config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?,
+            &config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?,
+        )?,
+        approval: Approval::load(
+            &config::required("ERP4US_OBSERVER_APPROVAL").map_err(io::Error::other)?,
+        )?,
+        store: Store::new(&database),
+    });
+    let port = config::parse::<u16>("ERP4US_REGISTRY_PORT").map_err(io::Error::other)?;
+    let workspace = workspace::load(registry.auth.clone(), &database)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let port = listener.local_addr()?.port();
+    let signal = ShutdownSignal::install()?;
+    let (notifications, worker) = notifications::load(registry.auth.clone(), database)?;
+    tracing::info!(port, "Observer registry listening");
+    let result = axum::serve(
+        listener,
+        Router::new()
+            .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/v1/registry/observer", get(discover))
+            .route(
+                "/v1/registry/observer/registration",
+                get(registration).post(register),
+            )
+            .route(
+                "/v1/registry/observer/activate",
+                post(|State(registry), request| change(registry, request, Transition::Activate)),
+            )
+            .route(
+                "/v1/registry/observer/deactivate",
+                post(|State(registry), request| change(registry, request, Transition::Deactivate)),
+            )
+            .layer(DefaultBodyLimit::max(64 * 1024))
+            .with_state(registry)
+            .merge(workspace)
+            .merge(notifications)
+            .layer(middleware::map_response(response_headers)),
+    )
+    .with_graceful_shutdown(signal.recv())
+    .await;
+    if let Some(worker) = worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
+        tracing::warn!(%error, "Registry storage cleanup did not complete");
+    }
+    result
+}

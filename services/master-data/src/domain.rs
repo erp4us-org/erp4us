@@ -56,22 +56,43 @@ pub(crate) struct Article {
     pub(crate) created_at: OffsetDateTime,
     pub(crate) sku: String,
     pub(crate) name: String,
+    /// Absent for Articles that were never managed; readers treat that as an
+    /// active, regular Article.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) management: Option<crate::article_management::Management>,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct ArticleNameMatch {
+pub(crate) struct ArticleSummary {
     #[serde(rename(deserialize = "_id"), with = "uuid::serde::hyphenated")]
-    id: Uuid,
-    sku: String,
-    name: String,
-    revision: u32,
+    pub(crate) id: Uuid,
+    pub(crate) sku: String,
+    pub(crate) name: String,
+    pub(crate) revision: u32,
+}
+
+impl From<Article> for ArticleSummary {
+    fn from(article: Article) -> Self {
+        Self {
+            id: article.id,
+            sku: article.sku,
+            name: article.name,
+            revision: article.revision,
+        }
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ArticleNameMatches {
-    pub(crate) matches: Vec<ArticleNameMatch>,
+    pub(crate) matches: Vec<ArticleSummary>,
     pub(crate) has_more: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ArticlePage {
+    pub(crate) items: Vec<ArticleSummary>,
+    pub(crate) next_after: Option<String>,
 }
 
 impl Article {
@@ -90,6 +111,7 @@ impl Article {
             created_at: OffsetDateTime::now_utc(),
             sku,
             name,
+            management: None,
         })
     }
 }

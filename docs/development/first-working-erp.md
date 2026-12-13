@@ -20,7 +20,70 @@ docker compose -p erp4us-manufacturing -f compose.yaml -f compose.manufacturing.
 python3 tests/integration/manufacturing.py
 ```
 
-The synthetic issuer is only for automated fixture tests, not user authentication. Run `npm ci` then `npm start` from `ui/`; `ERP4US_MANUFACTURING_E2E=1 npm run test:e2e` exercises the planning view through the running API. The [manufacturing contract](../../contracts/openapi/manufacturing-v1.yaml) documents the two scoped operations. Stop the isolated project with its same Compose files and project name. No migration touches existing Master Data, Inventory or Procurement state.
+The synthetic issuer is only for automated fixture tests, not user authentication. Run `npm ci` then `npm start` from `ui/`; `ERP4US_MANUFACTURING_E2E=1 npm run test:e2e` exercises the planning view through the running API. Stop the isolated project with its same Compose files and project name.
+
+### Author, explode and trace BOM structures
+
+Revision-aware drafts, release, a BOM directory, multi-level explosion and where-used paths are described in [BOM structures](bom-structure.md). The simple write below remains supported.
+
+### Author a planning BOM without seed data
+
+In the [Manufacturing v1 API](../../contracts/openapi/manufacturing-v1.yaml), a planner with `manufacturing.bom-revision.create` and `master-data.article.read` in the same scope can `POST /v1/manufacturing/bom-revisions`. For example, register `FIELD-KIT` and `FIELD-CLIP` in Master Data, then send `{"sku":"FIELD-KIT","revision":"A","components":[{"sku":"FIELD-CLIP","pieces":4}]}`. With `manufacturing.plan.read`, read `/v1/manufacturing/bom-revisions/FIELD-KIT/A` and preview three kits with `{"sku":"FIELD-KIT","revision":"A","pieces":"3"}` to obtain 12 clips. Supply a component revision to pin an existing recipe in the same scope. A service-only Article needs no BOM; no definitions are created from the Article catalog automatically.
+
+The first successful write initializes an empty planning catalog if needed. Subsequent writes only append new pins; duplicate pins (including seeded recipes) return `409`. If a write response is lost, read back the exact pin. Existing catalogs need no migration. Existing previews remain compatible; authored BOMs do not enter the priced Sales product list. If the service is rolled back to before authoring, keep the catalog data intact; authored read and preview require the updated service.
+
+## Browse the optional NovaMotion Article catalog
+
+The demo operator can browse finished products, assemblies and parts, then open
+the Article by UUID. Use `GET /v1/articles` with `master-data.article.read` in the
+selected tenant and organization. For example, start with
+`?sku_prefix=NM-&limit=4`, then send the response's `next_after` as `after` with
+the same filters and scope. Use `name` for an exact name match. The
+[Master Data contract](../../contracts/openapi/master-data-v1.yaml) defines the
+limits and ordering. An empty `items` page is a successful read; a `503` means
+the read could not provide evidence and must not be shown as an empty catalog.
+Existing exact lookup and Article detail routes still work independently.
+
+After starting the **disposable local** `erp4us-preview` project with
+`scripts/demo-start.sh`, opt into the
+[v1 Article fixture](../../services/master-data/src/novamotion-articles-v1.json):
+
+```sh
+docker compose --project-name erp4us-preview --env-file .erp4us-preview/compose.env \
+  -f compose.yaml -f compose.manufacturing.yaml --profile disposable-catalog \
+  run --rm --no-deps master-data-catalog-seed
+```
+
+The seed inserts fixed Article identities, initial revision and creation
+timestamp under the NovaMotion scope. Replaying a seed preserves existing
+records with the same identity, including owner-side edits, and does not add
+duplicate registration events. A different Article with the same SKU is a
+conflict; the seed does not overwrite it. Each successful insert is atomic with
+its registration event; a retry after interruption can resume at missing rows.
+Normal startup and the existing partner seed do not import the optional catalog.
+To reproduce the starting data, use the existing
+`sh scripts/demo-reset.sh --discard-preview-data` **only** on the disposable
+preview, start it again, and explicitly rerun the catalog seed. Continue to omit
+the optional seed if rolling back the demo slice.
+
+The shared scenario key is the SKU. Manufacturing still owns product revision
+`A`, including `NM-1000/A` with `NM-1100/A` and `NM-1200/A` subassemblies, and
+`NM-2000/A` with `NM-1100/A`. Resolve planning evidence at
+`POST /v1/manufacturing/requirements:preview` with its separate grant and an
+explicit product revision. The catalog's numeric `revision` tracks edits to the
+Article. `SVC-COMMISSION` is a service-only Article example with no manufacturing
+structure or stock evidence. Its presence does not imply it can be ordered in
+the physical Sales preview.
+
+For linked orders, suppliers and shortages, run the opt-in
+[NovaMotion v1 order scenario](novamotion-order-scenario.md) against the disposable
+HTTP integration fixture, or continue with the browser owner steps below. Atlas
+orders `NM-1000/A`, Inventory records the actual residual shortage, and
+Procurement can receive the authorized handoff.
+Owner checks and the optional seed are exercised by
+[`preview_catalog.py`](../../tests/integration/preview_catalog.py); UI
+coordination belongs to the [workspace track](https://github.com/erp4us-org/erp4us/issues/191)
+and the [existing exact-name Article flow](https://github.com/erp4us-org/erp4us-ui/issues/35).
 
 ## Try the real browser login
 

@@ -1,0 +1,178 @@
+use super::{Api, LOOKUP_TIMEOUT, before, bounded, purchase_identity};
+use crate::{
+    material_plan::{canonical_uuid, sku},
+    purchase_store::directory::{Entry, Position, Search},
+    receipt_projection::{Observer, automation_scope},
+    supplier_confirmation::Target,
+    terms::Supplier,
+};
+use axum::{
+    Json, Router,
+    extract::{Query, State, rejection::QueryRejection},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+pub(super) fn routes(observer: Option<Observer>) -> Router<Api> {
+    Router::new().route(
+        "/v1/procurement/purchase-orders",
+        get(move |state, headers, query| read(state, headers, query, observer)),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    purchase_order_number: Option<String>,
+    purchase_order_id: Option<String>,
+    supplier_id: Option<String>,
+    supplier_code: Option<String>,
+    sku: Option<String>,
+    #[serde(rename = "state")]
+    _state: Option<StateFilter>,
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StateFilter {
+    Issued,
+}
+
+fn id(value: &str) -> Result<Uuid, StatusCode> {
+    canonical_uuid(value).ok_or(StatusCode::BAD_REQUEST)
+}
+
+impl Selection {
+    fn validate(self) -> Result<(Search, Option<Position>, usize), StatusCode> {
+        let limit = self.limit.unwrap_or(10);
+        if !(1..=25).contains(&limit)
+            || self.purchase_order_number.as_deref().is_some_and(|number| {
+                !number.strip_prefix("PO-").is_some_and(|digits| {
+                    (8..=19).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+            || self
+                .supplier_code
+                .as_deref()
+                .is_some_and(|code| !Supplier::valid_code(code))
+            || self.sku.as_deref().is_some_and(|value| !sku(value))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let after = self
+            .after
+            .as_deref()
+            .map(|cursor| {
+                let (plan, order) = cursor.split_once(':').ok_or(StatusCode::BAD_REQUEST)?;
+                Ok::<_, StatusCode>(Position {
+                    plan_id: id(plan)?,
+                    order_id: id(order)?,
+                })
+            })
+            .transpose()?;
+        Ok((
+            Search {
+                number: self.purchase_order_number,
+                order_id: self.purchase_order_id.as_deref().map(id).transpose()?,
+                supplier_id: self.supplier_id.as_deref().map(id).transpose()?,
+                supplier_code: self.supplier_code,
+                sku: self.sku,
+            },
+            after,
+            limit,
+        ))
+    }
+}
+
+#[derive(Serialize)]
+struct Page {
+    items: Vec<Item>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Item {
+    #[serde(flatten)]
+    entry: Entry,
+    receipt_evidence: Vec<ReceiptEvidence>,
+}
+
+#[derive(Serialize)]
+struct ReceiptEvidence {
+    purchase_line_id: Uuid,
+    state: &'static str,
+    received_pieces: Option<String>,
+    through_receipt_sequence: Option<u32>,
+    projected_at: Option<String>,
+}
+
+async fn read(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<Selection>, QueryRejection>,
+    observer: Option<Observer>,
+) -> Result<Json<Page>, StatusCode> {
+    let scope = purchase_identity(&api.auth, &headers, false)?.into();
+    let Query(selection) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (search, after, limit) = selection.validate()?;
+    let deadline = Instant::now() + LOOKUP_TIMEOUT;
+    bounded(&api.operations.clone(), deadline, async move {
+        let mut entries = api
+            .terms
+            .purchases()
+            .directory(scope, search, after, limit)
+            .await?;
+        let more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_cursor = entries
+            .last()
+            .filter(|_| more)
+            .map(|entry| entry.position().encode());
+        let observer = observer
+            .as_ref()
+            .filter(|_| automation_scope(scope).is_ok());
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut receipt_evidence = Vec::with_capacity(entry.order.lines.len());
+            for line in &entry.order.lines {
+                let mut evidence = ReceiptEvidence {
+                    purchase_line_id: line.purchase_line_id,
+                    state: "unknown",
+                    received_pieces: None,
+                    through_receipt_sequence: None,
+                    projected_at: None,
+                };
+                if let Some(observer) = observer {
+                    before(deadline)?;
+                    let target = Target {
+                        plan_id: entry.plan_id,
+                        purchase_order_id: entry.order.purchase_order_id,
+                        purchase_line_id: line.purchase_line_id,
+                    };
+                    match observer.read(&api.store, scope, target).await {
+                        Ok(view) => {
+                            evidence.state = view.state;
+                            evidence.received_pieces = view.received_pieces;
+                            evidence.through_receipt_sequence = view.through_receipt_sequence;
+                            evidence.projected_at = view.projected_at;
+                        }
+                        Err(StatusCode::NOT_FOUND) => {} // Not part of the opted-in proof.
+                        Err(error) => return Err(error),
+                    }
+                }
+                receipt_evidence.push(evidence);
+            }
+            items.push(Item {
+                entry,
+                receipt_evidence,
+            });
+        }
+        Ok(Json(Page { items, next_cursor }))
+    })
+    .await
+}
