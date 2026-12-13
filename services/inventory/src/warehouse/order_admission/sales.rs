@@ -2,7 +2,7 @@ use super::ConfirmedLine;
 use crate::{netting, owner_http};
 use axum::http::{HeaderValue, StatusCode, uri::Authority};
 use erp4us_identity::Scope;
-use erp4us_owner_http::{AsyncScopedTransport, Scope as OwnerScope};
+use erp4us_owner_http::{AsyncScopedTransport, Scope as OwnerScope, hyper_transport::Peer};
 use erp4us_sales::{AsyncClient, Error, Order, OrderState};
 use erp4us_service_runtime::config::{self, ConfigError};
 use std::io;
@@ -80,15 +80,10 @@ pub(crate) async fn read_confirmed(
         tenant_id: scope.tenant,
         organization_id: scope.organization,
     };
+    let peer = Peer::new(peer.as_str(), peer.as_str(), owner_http::OWNER_TIMEOUT)
+        .map_err(|_| UNAVAILABLE)?;
     let transport = AsyncScopedTransport::new(scope, |scope, request, max_bytes| {
-        owner_http::get(
-            peer.as_str(),
-            peer.as_str(),
-            &bearer,
-            scope,
-            request,
-            max_bytes,
-        )
+        peer.send(&bearer, scope, request, max_bytes, &[200])
     });
     let snapshot = AsyncClient::with_transport(transport)
         .order(order)
