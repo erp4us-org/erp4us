@@ -1,0 +1,500 @@
+//! A count freezes physical evidence; only a separate reconciliation can
+//! post its signed variance. Both commands serialize with located writers.
+use super::{Layout, Reject, journal, stock, store};
+use crate::{netting::Item, stock_admission};
+use erp4us_identity::Scope;
+use futures_util::{FutureExt, TryStreamExt};
+use mongodb::{
+    ClientSession, Collection, Database, IndexModel,
+    bson::{self, DateTime, Document, doc},
+    error::{Error, Result},
+    options::{Hint, IndexOptions},
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const SCHEMA: i32 = 1;
+const WAREHOUSE_INDEX: &str = "stock_counts_warehouse_v1";
+const POSITION_INDEX: &str = "stock_counts_position_v1";
+const UNIT: &str = "EA";
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Conflict {
+    StaleSnapshot,
+    ReservationConflict,
+    ReplayConflict,
+    InactivePosition,
+    NoDiscrepancy,
+}
+
+fn conflict(reason: Conflict) -> Error {
+    Error::custom(reason)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Position {
+    pub location_id: Uuid,
+    #[serde(flatten)]
+    pub item: Item,
+}
+
+pub(super) struct Record {
+    pub count_id: Uuid,
+    pub position: Position,
+    pub snapshot: stock::CountSnapshot,
+    pub observed: i32,
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reconcile {
+    pub movement_id: Uuid,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Matched,
+    Discrepancy,
+    Reconciled,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Observation {
+    count_id: Uuid,
+    warehouse_id: Uuid,
+    #[serde(flatten)]
+    position: Position,
+    unit: String,
+    snapshot: stock::CountSnapshot,
+    expected_physical: String,
+    expected_reserved: String,
+    observed_physical: String,
+    variance: String,
+    reason: String,
+    actor: Uuid,
+    recorded_at: String,
+}
+
+#[derive(Deserialize)]
+struct Saved {
+    observation: Observation,
+    movement_id: Option<Uuid>,
+    #[serde(rename = "schemaVersion")]
+    schema_version: i32,
+}
+
+#[derive(Serialize)]
+pub(super) struct Count {
+    #[serde(flatten)]
+    observation: Observation,
+    movement_id: Option<Uuid>,
+    status: Status,
+}
+
+impl Saved {
+    fn view(self) -> Count {
+        let status = match (self.movement_id, self.observation.variance.as_str()) {
+            (Some(_), _) => Status::Reconciled,
+            (None, "0") => Status::Matched,
+            (None, _) => Status::Discrepancy,
+        };
+        Count {
+            observation: self.observation,
+            movement_id: self.movement_id,
+            status,
+        }
+    }
+
+    fn decode(row: Document) -> Result<Self> {
+        let saved: Self = bson::from_document(row).map_err(Error::custom)?;
+        if saved.schema_version != SCHEMA || saved.observation.unit != UNIT {
+            return Err(Error::custom("Unsupported stock count"));
+        }
+        Ok(saved)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Movement {
+    kind: String,
+    movement_id: Uuid,
+    count_id: Uuid,
+    warehouse_id: Uuid,
+    #[serde(flatten)]
+    position: Position,
+    unit: String,
+    snapshot: stock::CountSnapshot,
+    recorded_at: String,
+    actor: Uuid,
+    reason: String,
+    warehouse_delta: String,
+    before: stock::Quantities,
+    after: stock::Quantities,
+}
+
+pub(super) fn quantity(text: &str) -> Option<i32> {
+    let value: i32 = text.parse().ok()?;
+    (value >= 0 && value.to_string() == text).then_some(value)
+}
+
+fn counts(db: &Database) -> Collection<Document> {
+    db.collection("stock_counts")
+}
+
+pub(super) async fn provision(db: &Database) -> Result<()> {
+    let scope_prefix = doc! {"_id.tenantId": 1, "_id.organizationId": 1, "_id.warehouseId": 1};
+    let indexes = [
+        (WAREHOUSE_INDEX, doc! {}),
+        (
+            POSITION_INDEX,
+            doc! {"observation.location_id": 1, "observation.sku": 1, "observation.revision": 1},
+        ),
+    ];
+    counts(db)
+        .create_indexes(indexes.map(|(name, position)| {
+            let mut keys = scope_prefix.clone();
+            keys.extend(position);
+            keys.insert("_id.countId", 1);
+            IndexModel::builder()
+                .keys(keys)
+                .options(IndexOptions::builder().name(name.to_owned()).build())
+                .build()
+        }))
+        .await?;
+    Ok(())
+}
+
+fn count_key(key: &Document, count_id: Uuid) -> Document {
+    let mut scoped = key.clone();
+    scoped.insert("countId", count_id.to_string());
+    scoped
+}
+
+pub(super) async fn read(db: &Database, scope: Scope, warehouse: Uuid, id: Uuid) -> Result<Count> {
+    let key = count_key(&store::key(scope, warehouse), id);
+    load(db, &key, None).await.map(Saved::view)
+}
+
+async fn load(db: &Database, key: &Document, session: Option<&mut ClientSession>) -> Result<Saved> {
+    let collection = counts(db);
+    let query = collection.find_one(doc! {"_id": key});
+    let row = match session {
+        Some(session) => query.session(session).await?,
+        None => query.await?,
+    };
+    Saved::decode(row.ok_or_else(|| Error::custom(Reject::Missing))?)
+}
+
+#[derive(Serialize)]
+pub(super) struct Page {
+    rows: Vec<Count>,
+    next_after: Option<Uuid>,
+}
+
+pub(super) async fn list(
+    db: &Database,
+    scope: Scope,
+    warehouse: Uuid,
+    position: Option<Position>,
+    after: Option<Uuid>,
+    limit: usize,
+) -> Result<Page> {
+    let key = store::key(scope, warehouse);
+    let layout = store::load(db, &key).await?;
+    let mut filter = store::scoped_warehouse(&key);
+    let index = if let Some(position) = position {
+        layout
+            .location(position.location_id)
+            .map_err(Error::custom)?;
+        filter.extend(doc! {
+            "observation.location_id": position.location_id.to_string(),
+            "observation.sku": position.item.sku,
+            "observation.revision": position.item.revision,
+        });
+        POSITION_INDEX
+    } else {
+        WAREHOUSE_INDEX
+    };
+    if let Some(after) = after {
+        filter.insert("_id.countId", doc! {"$gt": after.to_string()});
+    }
+    let mut cursor = counts(db)
+        .find(filter)
+        .hint(Hint::Name(index.into()))
+        .sort(doc! {"_id.countId": 1})
+        .limit((limit + 1) as i64)
+        .await?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.try_next().await? {
+        rows.push(Saved::decode(row)?.view());
+    }
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let next_after = rows
+        .last()
+        .filter(|_| has_more)
+        .map(|row| row.observation.count_id);
+    Ok(Page { rows, next_after })
+}
+
+fn validate_layout(layout: &Layout, position: &Position, revision: i32) -> Result<()> {
+    let location = layout
+        .location(position.location_id)
+        .map_err(Error::custom)?;
+    if !layout.warehouse.active || !location.active {
+        return Err(conflict(Conflict::InactivePosition));
+    }
+    if layout.warehouse.revision != revision {
+        return Err(conflict(Conflict::StaleSnapshot));
+    }
+    Ok(())
+}
+
+pub(super) async fn record(
+    db: &Database,
+    scope: Scope,
+    warehouse: Uuid,
+    command: Record,
+) -> Result<(Count, bool)> {
+    stock_admission::transaction(db, (db, scope, warehouse, command), |session, ctx| {
+        let (db, scope, warehouse, command) = ctx;
+        record_once(db, session, *scope, *warehouse, command).boxed()
+    })
+    .await
+}
+
+async fn record_once(
+    db: &Database,
+    session: &mut ClientSession,
+    scope: Scope,
+    warehouse: Uuid,
+    command: &Record,
+) -> Result<(Count, bool)> {
+    let key = store::key(scope, warehouse);
+    let layout = store::load_for_update(db, &key, session).await?;
+    let id = count_key(&key, command.count_id);
+    let observed_physical = command.observed.to_string();
+    let collection = counts(db);
+    if let Some(row) = collection
+        .find_one(doc! {"_id": &id})
+        .session(&mut *session)
+        .await?
+    {
+        let saved = Saved::decode(row)?;
+        let observation = &saved.observation;
+        if observation.actor == scope.actor
+            && observation.position == command.position
+            && observation.snapshot == command.snapshot
+            && observation.observed_physical == observed_physical
+            && observation.reason == command.reason
+        {
+            return Ok((saved.view(), false));
+        }
+        return Err(conflict(Conflict::ReplayConflict));
+    }
+    validate_layout(
+        &layout,
+        &command.position,
+        command.snapshot.warehouse_revision,
+    )?;
+    let position = stock::stock_key(scope, warehouse, &command.position.item)
+        .located_balance_id(command.position.location_id);
+    let balance = stock::count_state(db, session, &position)
+        .await?
+        .ok_or_else(|| Error::custom(Reject::Missing))?;
+    if balance.stock_revision != command.snapshot.stock_revision {
+        return Err(conflict(Conflict::StaleSnapshot));
+    }
+    let observation = Observation {
+        count_id: command.count_id,
+        warehouse_id: warehouse,
+        position: command.position.clone(),
+        unit: UNIT.to_owned(),
+        snapshot: command.snapshot,
+        expected_physical: balance.physical.to_string(),
+        expected_reserved: balance.reserved.to_string(),
+        observed_physical,
+        variance: (command.observed - balance.physical).to_string(),
+        reason: command.reason.clone(),
+        actor: scope.actor,
+        recorded_at: journal::timestamp(DateTime::now())?,
+    };
+    collection
+        .insert_one(doc! {
+            "_id": id, "schemaVersion": SCHEMA, "observation": bson::to_document(&observation).map_err(Error::custom)?,
+        })
+        .session(session)
+        .await?;
+    Ok((
+        Saved {
+            observation,
+            movement_id: None,
+            schema_version: SCHEMA,
+        }
+        .view(),
+        true,
+    ))
+}
+
+pub(super) async fn read_movement(
+    db: &Database,
+    scope: Scope,
+    warehouse: Uuid,
+    id: Uuid,
+) -> Result<Movement> {
+    let key = store::key(scope, warehouse);
+    // Read the pointer and the ledger row at one committed snapshot.
+    let mut session = db.client().start_session().snapshot(true).await?;
+    let saved = load(db, &count_key(&key, id), Some(&mut session)).await?;
+    get_movement(db, &mut session, &key, &saved).await
+}
+
+async fn get_movement(
+    db: &Database,
+    session: &mut ClientSession,
+    key: &Document,
+    saved: &Saved,
+) -> Result<Movement> {
+    let movement_id = saved
+        .movement_id
+        .ok_or_else(|| Error::custom(Reject::Missing))?;
+    let id = store::movement_key(key, store::COUNT_ADJUSTMENT, movement_id);
+    let row = store::ledger(db)
+        .find_one(doc! {"_id": id, "schemaVersion": SCHEMA})
+        .session(session)
+        .await?
+        .ok_or_else(|| Error::custom("Missing posted count adjustment"))?;
+    let movement: Movement =
+        bson::from_document(row.get_document("movement").map_err(Error::custom)?.clone())
+            .map_err(Error::custom)?;
+    if movement.count_id != saved.observation.count_id || movement.movement_id != movement_id {
+        return Err(Error::custom("Invalid count adjustment reference"));
+    }
+    Ok(movement)
+}
+
+pub(super) async fn reconcile(
+    db: &Database,
+    scope: Scope,
+    warehouse: Uuid,
+    count_id: Uuid,
+    command: Reconcile,
+) -> Result<(Movement, bool)> {
+    stock_admission::transaction(
+        db,
+        (db, scope, warehouse, count_id, command),
+        |session, (db, scope, warehouse, count_id, command)| {
+            reconcile_once(db, session, *scope, *warehouse, *count_id, command).boxed()
+        },
+    )
+    .await
+}
+
+async fn reconcile_once(
+    db: &Database,
+    session: &mut ClientSession,
+    scope: Scope,
+    warehouse: Uuid,
+    count_id: Uuid,
+    command: &Reconcile,
+) -> Result<(Movement, bool)> {
+    let key = store::key(scope, warehouse);
+    let layout = store::load_for_update(db, &key, session).await?;
+    let id = count_key(&key, count_id);
+    let saved = load(db, &id, Some(session)).await?;
+    if saved.movement_id.is_some() {
+        let movement = get_movement(db, session, &key, &saved).await?;
+        if movement.movement_id == command.movement_id
+            && movement.actor == scope.actor
+            && movement.reason == command.reason
+        {
+            return Ok((movement, false));
+        }
+        return Err(conflict(Conflict::ReplayConflict));
+    }
+    let count = saved.observation;
+    if count.variance == "0" {
+        return Err(conflict(Conflict::NoDiscrepancy));
+    }
+    validate_layout(&layout, &count.position, count.snapshot.warehouse_revision)?;
+    let position = stock::stock_key(scope, warehouse, &count.position.item)
+        .located_balance_id(count.position.location_id);
+    let balance = stock::count_state(db, session, &position)
+        .await?
+        .ok_or_else(|| conflict(Conflict::StaleSnapshot))?;
+    let observed = quantity(&count.observed_physical)
+        .ok_or_else(|| Error::custom("Invalid stored observation"))?;
+    // Give the approver the concrete reservation blocker even when the hold
+    // was created after counting. Releasing it still requires a recount.
+    if observed < balance.reserved {
+        return Err(conflict(Conflict::ReservationConflict));
+    }
+    if balance.stock_revision != count.snapshot.stock_revision
+        || count.expected_physical != balance.physical.to_string()
+        || count.expected_reserved != balance.reserved.to_string()
+    {
+        return Err(conflict(Conflict::StaleSnapshot));
+    }
+    let ledger = store::ledger(db);
+    let movement_key = store::movement_key(&key, store::COUNT_ADJUSTMENT, command.movement_id);
+    if ledger
+        .find_one(doc! {"_id": &movement_key})
+        .session(&mut *session)
+        .await?
+        .is_some()
+    {
+        return Err(conflict(Conflict::ReplayConflict));
+    }
+    store::reject_reused_movement_id(
+        &ledger,
+        session,
+        &key,
+        store::COUNT_ADJUSTMENT,
+        command.movement_id,
+    )
+    .await
+    .map_err(|error| {
+        if error.get_custom::<Reject>() == Some(&Reject::Conflict) {
+            conflict(Conflict::ReplayConflict)
+        } else {
+            error
+        }
+    })?;
+    let delta = observed - balance.physical;
+    let now = DateTime::now();
+    let movement = Movement {
+        kind: store::COUNT_ADJUSTMENT.to_owned(),
+        movement_id: command.movement_id,
+        count_id,
+        warehouse_id: warehouse,
+        position: count.position,
+        unit: UNIT.to_owned(),
+        snapshot: count.snapshot,
+        recorded_at: journal::timestamp(now)?,
+        actor: scope.actor,
+        reason: command.reason.clone(),
+        warehouse_delta: delta.to_string(),
+        before: stock::Quantities::located(balance.physical, balance.reserved),
+        after: stock::Quantities::located(observed, balance.reserved),
+    };
+    stock::shift(db, session, &position, true, delta).await?;
+    ledger
+        .insert_one(doc! {
+            "_id": movement_key, "schemaVersion": SCHEMA, "createdAt": now, "quantity": delta,
+            "movement": bson::to_document(&movement).map_err(Error::custom)?,
+        })
+        .session(&mut *session)
+        .await?;
+    counts(db)
+        .update_one(
+            doc! {"_id": id},
+            doc! {"$set": {"movement_id": command.movement_id.to_string()}},
+        )
+        .session(session)
+        .await?;
+    Ok((movement, true))
+}

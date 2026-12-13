@@ -41,7 +41,8 @@ def request(port, path, status, *, method="GET", body=None, subject="synthetic-w
             method, path, reply.status, status, data,
         )
         assert reply.getheader("Cache-Control") == "no-store"
-        return reply.status, json.loads(data) if reply.status in (200, 201) else None
+        is_json = reply.getheader("Content-Type", "").startswith("application/json")
+        return reply.status, json.loads(data) if is_json else None
     finally:
         conn.close()
 

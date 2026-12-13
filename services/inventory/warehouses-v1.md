@@ -1,6 +1,6 @@
 # Inventory warehouse layout and stock
 
-Refs #526, #528, #530, #445, #24, #322, #345. An inventory steward can configure a
+Refs #526, #528, #530, #573, #445, #24, #322, #345. An inventory steward can configure a
 warehouse, move verified free stock between bins and correct a wrong move.
 A stock viewer can distinguish located stock from the unlocated pool and
 trace posted quantities to their business references. A service-only
@@ -234,6 +234,64 @@ quantity and signed physical delta for the settlement. The allocation result
 always reports the original allocation and shortage; only an unsettled
 allocation is still held. `business_reference` is audit text, not an
 authorization grant or a validated Sales/Manufacturing order link.
+
+## Count and reconcile a bin
+
+| Method and path | Grant | Result |
+|---|---|---|
+| `GET /warehouses/{warehouse_id}/stock?location_id=…&sku=…` | `inventory.warehouse-stock.read` | For an existing balance at the selected active location, `count_snapshot` accompanies physical, reserved and free stock. |
+| `POST /warehouses/{warehouse_id}/stock-counts` | `inventory.warehouse-stock.count.record` | Saves the observation and signed variance; `201` on first commit, `200` on replay. |
+| `GET /warehouses/{warehouse_id}/stock-counts` | `inventory.warehouse-stock.count.read` | Count evidence in ascending UUID order, with `limit` (1–50, default 50) and `after` from `next_after`. Pass `location_id` and `sku` together to select one position; optionally add its `revision`. |
+| `GET /warehouses/{warehouse_id}/stock-counts/{count_id}` | `inventory.warehouse-stock.count.read` | Saved count and posting status. |
+| `PUT /warehouses/{warehouse_id}/stock-counts/{count_id}/reconciliation` | `inventory.warehouse-stock.count.reconcile` | Posts one adjustment with `movement_id` and `reason`; `201` on first commit, `200` on replay. |
+| `GET /warehouses/{warehouse_id}/stock-counts/{count_id}/reconciliation` | `inventory.warehouse-stock.count.read` | Posted ledger movement with signed delta, actor, recording time, reason, original snapshot revisions and before/after quantities. `404` until posted. |
+
+Select one exact catalog position using Stock Directory or the warehouse
+stock read. Read the exact bin before counting. Copy the `count_snapshot`
+(warehouse layout revision and balance revision) into the submission with
+the bin and catalog identity, a new `count_id`, `unit: "EA"`, the canonical
+whole-EA string `observed_physical`, and a reason. A recorded zero is valid.
+If the stock read has no balance evidence, there is nothing to reconcile:
+this workflow does not create a stock position. Unlocated pools and
+fractional, lot/serial and special stock are outside this workflow.
+
+For example, with 20 EA on record and 18 physically present, the worker saves
+an observation with variance `"-2"`. Stock still shows 20 EA. An actor with
+the reconciliation grant reviews the observation and explicitly posts the
+adjustment, after which the count links to a single `stock-count-adjustment`
+movement and stock shows 18 EA. A `matched` count needs no movement.
+`discrepancy` reports historical evidence awaiting resolution and does not
+promise the balance is still eligible to post. A fresh read cannot retroactively
+make an old observation current. Use the count's reconciliation link for
+adjustment audit; the existing v1 movement journal keeps its closed set of
+movement kinds for existing readers. Corrections use a new physical count
+and, if needed, a new compensating adjustment; posted records are retained.
+
+Keep the original identifiers, intent and verified actors for retries after
+an uncertain result. On `409`, `stale_snapshot` requires a fresh snapshot and
+recount, including if movements changed the bin and later restored its
+original quantities. `reservation_conflict` means the observed physical
+quantity cannot cover the current holds; the owner preserves both the
+observation and the holds. Resolve the commitment separately and recount.
+`replay_conflict` means a changed or already-posted command or a reused
+movement ID; read the saved facts before starting another action.
+`inactive_position` means the bin is no longer eligible, and `no_discrepancy`
+means there is nothing to post. The usual scoped `403` and `404` rules apply.
+The adjustment changes physical and free stock by the same signed amount
+without changing reservations, expected receipts, valuation or any other
+position.
+
+Re-run `provision-warehouse` to create the scoped count indexes. Existing
+located balances start at revision zero without a backfill. All located
+balance writes advance that position's revision under the existing warehouse
+fence. The adjustment, updated balance and count's movement reference commit
+together. Include `stock_counts` with layouts, balances and `stock_movements`
+in the same backup/restore point and retain them together for audit and replay.
+Upgrade all Inventory writers before enabling count grants. An older binary
+can continue using the balances but cannot serve count records or advance
+stock revisions. A rollback with intervening old-writer activity requires
+fresh stock observations and new count IDs before resuming; never reconcile
+previously unposted counts after that interval.
 
 ## Storage and compatibility
 
