@@ -732,7 +732,7 @@ paths:
         Does not accept a tenant or organization selector.
       responses:
         '200':
-          description: Actor, optional display name and permission grants. Not cacheable.
+          description: Verified actor and permission grants with optional display labels. Not cacheable.
           content:
             application/json:
               schema:
@@ -759,6 +759,22 @@ paths:
                         tenant_id: { type: string, format: uuid }
                         organization_id: { type: string, format: uuid }
                         permissions: { type: array, items: { type: string } }
+                        tenant_name:
+                          type: string
+                          minLength: 1
+                          maxLength: 120
+                          description: >
+                            Operator-configured plain-text tenant label for this exact
+                            tenant_id and organization_id grant. Omitted if not configured.
+                            For display only; it confers no permissions.
+                        organization_name:
+                          type: string
+                          minLength: 1
+                          maxLength: 120
+                          description: >
+                            Operator-configured plain-text organization label for this exact
+                            tenant_id and organization_id grant. Omitted if not configured.
+                            For display only; it confers no permissions.
         '401': { description: Missing or invalid access token }
         '403': { description: No operator grant policy for the principal }
   /v1/articles:

@@ -57,6 +57,7 @@ async fn main() -> io::Result<()> {
     let session = session::Session::load(
         auth.clone(),
         env::var_os("MASTER_DATA_SESSION_DISPLAY_NAMES").as_deref(),
+        env::var_os("MASTER_DATA_SESSION_SCOPE_NAMES").as_deref(),
     )?;
     let store = open_store(&uri)
         .await?
