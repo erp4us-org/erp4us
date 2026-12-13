@@ -995,6 +995,39 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/document-attach-check:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: checkArticleDocumentAttachment
+      description: >
+        Check whether the authenticated actor may attach a document to this Article.
+        Requires both `master-data.article.read` and the existing Article editor grant
+        `master-data.article.rename` in the verified tenant and organization.
+        This decision does not change the Article, create a link or grant access to
+        Documents. The Documents service checks its own permissions and owns the write.
+        The decision is for this request only; responses are not cacheable.
+      responses:
+        '204':
+          description: The Article exists in the verified scope and attachment is permitted by its owner. No body.
+          headers:
+            Cache-Control:
+              required: true
+              schema: { type: string, const: no-store }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: The Article is absent from the verified scope. Foreign and unknown IDs are indistinguishable.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles:find-by-sku:
     parameters:
       - $ref: '#/components/parameters/Tenant'

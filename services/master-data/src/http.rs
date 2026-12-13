@@ -25,6 +25,9 @@ use time::OffsetDateTime;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+const ARTICLE_READ: &str = "master-data.article.read";
+const ARTICLE_RENAME: &str = "master-data.article.rename";
+
 pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Router {
     Router::new()
         .merge(crate::classification::routes(auth.clone()))
@@ -114,14 +117,26 @@ pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Rou
         .route(
             "/v1/articles/{id}",
             get(find).layer(middleware::from_fn_with_state(
-                (auth.clone(), "master-data.article.read"),
+                (auth.clone(), ARTICLE_READ),
                 authorize,
             )),
         )
         .route(
+            "/v1/articles/{id}/document-attach-check",
+            get(check_document_attachment)
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), ARTICLE_RENAME),
+                    authorize,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), ARTICLE_READ),
+                    authorize,
+                )),
+        )
+        .route(
             "/v1/articles/{id}/rename",
             post(rename).layer(middleware::from_fn_with_state(
-                (auth.clone(), "master-data.article.rename"),
+                (auth.clone(), ARTICLE_RENAME),
                 authorize,
             )),
         )
@@ -348,6 +363,21 @@ async fn find(
         return problem(StatusCode::BAD_REQUEST, "Invalid article ID");
     };
     article_response(store.get(scope, id).await, "find_article")
+}
+
+async fn check_document_attachment(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid article ID");
+    };
+    match store.get(scope, id).await {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => problem(StatusCode::NOT_FOUND, "Article not found"),
+        Err(error) => unavailable("check_article_document_attachment", error),
+    }
 }
 
 #[derive(Deserialize)]
