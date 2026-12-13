@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from uuid import UUID, uuid5
 
 
 DIRECTORY = Path(os.getenv("ERP4US_TEST_IDENTITY_DIR", ".dev-auth"))
@@ -26,21 +27,59 @@ PURCHASE_ISSUE = "procurement.purchase-order.issue"
 CONFIRMATION_WRITE = "procurement.purchase-order.confirmation.write"
 MANUAL_DRAFT_READ = "procurement.manual-draft.read"
 MANUAL_DRAFT_WRITE = "procurement.manual-draft.write"
+PACK_READ = "master-data.article-pack-rule.read"
+PACK_WRITE = "master-data.article-pack-rule.write"
+UNIT_ROLES_READ = "master-data.article-unit-roles.read"
+UNIT_ROLES_WRITE = "master-data.article-unit-roles.write"
+CLASSIFICATION_READ = "master-data.classification.read"
+CLASSIFICATION_DEFINE = "master-data.classification.define"
+CLASSIFICATION_ASSIGN = "master-data.classification.assign"
+ARTICLE_STEWARD_ACTOR = "6f1d6f0e-5a93-4f15-9d0c-3d3a2c0b8a11"
+ARTICLE_STEWARD_PERMISSIONS = [
+    "master-data.article.read", "master-data.article.register", "master-data.article.rename",
+    "master-data.article-lifecycle.write", "master-data.article-policy.write",
+    "master-data.article-substitution.read", "master-data.article-substitution.write",
+    "master-data.article-image.read", "master-data.article-image.write",
+    CLASSIFICATION_READ,
+]
+QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
+                     PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
+SCOPED_DEMO_SUBJECT = "synthetic-alpha3-demo"
+
+
+def scoped_demo_principal():
+    # The standalone Registry driver imports this module without a source tree.
+    profile = Path(__file__).resolve().parents[2] / "contracts/examples/identity/alpha3-scoped-demo-principal.json"
+    return json.loads(profile.read_text(encoding="utf-8"))
+
+
+def company_reader(company):
+    return f"synthetic-{company['prefix'].lower()}-reader"
+
+
+def company_buyer(company):
+    return f"synthetic-{company['prefix'].lower()}-buyer"
+
+
+def company_catalog():
+    # The standalone Registry driver imports this module without a source tree.
+    catalog = Path(__file__).resolve().parents[2] / "services/master-data/src/novamotion-companies-v2.json"
+    return json.loads(catalog.read_text(encoding="utf-8"))
 
 
 def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=")
 
 
-def token(*, subject="synthetic-writer", header_type="at+jwt", **overrides):
+def token(*, subject="synthetic-writer", header_type="at+jwt", key=None, **overrides):
     now = int(time.time())
     header = {"alg": "RS256", "kid": "synthetic-rsa", "typ": header_type}
     claims = {"sub": subject, "iss": ISSUER, "aud": AUDIENCE, "iat": now,
               "exp": now + 300, **overrides}
     data = b".".join(b64(json.dumps(part).encode()) for part in (header, claims))
     signature = subprocess.check_output(
-        ["openssl", "dgst", "-sha256", "-sign", KEY], input=data
+        ["openssl", "dgst", "-sha256", "-sign", KEY if key is None else key], input=data
     )
     return (data + b"." + b64(signature)).decode()
 
@@ -50,16 +89,23 @@ def grant(tenant, organization, *actions):
             "permissions": [f"master-data.article.{action}" for action in actions]}
 
 
+def create_issuer(key):
+    subprocess.run(["openssl", "genpkey", "-quiet", "-algorithm", "RSA", "-pkeyopt",
+                    "rsa_keygen_bits:2048", "-pkeyopt", "rsa_keygen_pubexp:65537",
+                    "-out", key], check=True)
+    modulus = subprocess.check_output(["openssl", "rsa", "-in", key, "-noout", "-modulus"])
+    return {"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "synthetic-rsa",
+                      "n": b64(bytes.fromhex(modulus.decode().split("=")[1])).decode(),
+                      "e": "AQAB"}]}
+
+
 def initialize():
     os.umask(0o077)
     DIRECTORY.mkdir()
-    subprocess.run(["openssl", "genpkey", "-quiet", "-algorithm", "RSA", "-pkeyopt",
-                    "rsa_keygen_bits:2048", "-pkeyopt", "rsa_keygen_pubexp:65537",
-                    "-out", KEY], check=True)
-    modulus = subprocess.check_output(["openssl", "rsa", "-in", KEY, "-noout", "-modulus"])
-    jwks = {"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "synthetic-rsa",
-                      "n": b64(bytes.fromhex(modulus.decode().split("=")[1])).decode(),
-                      "e": "AQAB"}]}
+    jwks = create_issuer(KEY)
+    quote_permissions = ["sales.quotation.read", "sales.quotation.draft.write",
+                         "sales.quotation.issue", "sales.quotation.record-decision",
+                         "sales.quotation.convert"]
     policy = {"issuer": ISSUER, "audience": AUDIENCE, "principals": {
         "synthetic-writer": {"actor_id": ACTOR, "grants": [
             {
@@ -69,11 +115,15 @@ def initialize():
                                 for action in ("read", "register")] + [
                     "master-data.article.rename", *CATALOG_PERMISSIONS,
                     "master-data.partner.addresses.write", "master-data.partner.roles.assign",
+                    "master-data.partner.details.write",
                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
+                    *quote_permissions,
                     "sales.order.confirm", "inventory.reservation.read",
                     "inventory.material-plan.read", "inventory.material-plan.create",
                     "inventory.material-plan.send", "procurement.proposal.read",
                     "procurement.proposal.terms.write", PURCHASE_READ, MANUAL_DRAFT_READ, MANUAL_DRAFT_WRITE,
+                    "procurement.supplier-quote-draft.read", "procurement.supplier-quote-draft.write",
+                    PACK_READ, PACK_WRITE, UNIT_ROLES_READ, UNIT_ROLES_WRITE,
                 ],
             },
             grant(TENANT, OTHER_ORGANIZATION, "read"),
@@ -84,6 +134,105 @@ def initialize():
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
+        "synthetic-admission-operator": {
+            "actor_id": "2e9fd52c-ece3-4f5c-b605-ad659bbd4ed7",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization, "permissions": [
+                    "sales.order.read", "inventory.reservation.read", "inventory.warehouse.read",
+                    "inventory.warehouse.write", "inventory.warehouse-stock.read",
+                    "inventory.warehouse-stock.place", "inventory.warehouse-stock.reserve",
+                    "inventory.warehouse-stock.settle",
+                ]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
+        "synthetic-admission-no-sales": {
+            "actor_id": "676a2371-a3e0-4067-a989-f59c6a9c047d",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["inventory.warehouse-stock.reserve"]}],
+        },
+        "synthetic-article-steward": {
+            "actor_id": ARTICLE_STEWARD_ACTOR,
+            "grants": [
+                {"tenant_id": TENANT, "organization_id": organization,
+                 "permissions": ARTICLE_STEWARD_PERMISSIONS}
+                for organization in (ORGANIZATION, OTHER_ORGANIZATION)
+            ],
+        },
+        "synthetic-article-image-reader": {
+            "actor_id": "0b8c7a52-9a1f-4a3e-8d57-1c9e5f7a2d34",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["master-data.article-image.read"]}],
+        },
+        "synthetic-article-catalog-reader": {
+            "actor_id": "c2a7e1d4-33b0-4e0b-9f6a-71c4d8a5b6e2",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["master-data.article.read"]}],
+        },
+        "synthetic-order-settlement-operator": {
+            "actor_id": "678c5499-ffd0-42dd-9ace-cfd5330a1886",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["inventory.warehouse-stock.settle"]}],
+        },
+        "synthetic-classification-reader": {
+            "actor_id": "ad4009d3-a482-4849-b1fb-818678297f72",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [CLASSIFICATION_READ]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
+        "synthetic-classification-steward": {
+            "actor_id": "1e55aa6b-db32-4fb9-896e-a6fad9055221",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [CLASSIFICATION_DEFINE, "master-data.unit.register"]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
+        "synthetic-classified-catalog-reader": {
+            "actor_id": "411a7e4c-934e-4e8d-ae2e-86db9beb7f38",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [CLASSIFICATION_READ, "master-data.article.read"]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
+        "synthetic-classification-assigner": {
+            "actor_id": "bd7224af-7e55-4870-96ae-5d07739330dd",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [CLASSIFICATION_ASSIGN]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
+        "synthetic-saved-quote-reader": {
+            "actor_id": "8696017a-75ff-4cd7-8fa9-ae80140099d4",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["procurement.proposal.read", "procurement.supplier-quote-draft.read",
+                                        "master-data.article.read"]}],
+        },
+        "synthetic-unit-role-reader": {
+            "actor_id": "b73d10bc-c10b-492a-95af-65248aa4d09e",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization, "permissions": [UNIT_ROLES_READ]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
+        "synthetic-foreign-unit-steward": {
+            "actor_id": "bfb35bcd-23d2-48ba-8d0d-2eb090acabf5",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": ["master-data.unit.register", UNIT_ROLES_WRITE]}
+                for tenant, organization in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
         "synthetic-editor": {"actor_id": "e5bcb9d0-9865-4333-be75-d0a76a099af1",
                              "grants": [grant(TENANT, ORGANIZATION, "read", "rename"),
                                         grant(TENANT, OTHER_ORGANIZATION, "rename"),
@@ -99,6 +248,30 @@ def initialize():
         "synthetic-sales-observer": {"actor_id": "9c8188df-9a86-4359-84a8-fd9df8eb0966",
                                      "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                                                  "permissions": ["sales.order.read"]}]},
+        "synthetic-sales-without-partner-read": {
+            "actor_id": "6f3f0d44-3910-4679-8aa4-145792f78dc2",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["sales.order.draft.create", "manufacturing.plan.read"]}],
+        },
+        "synthetic-sales-without-plan-read": {
+            "actor_id": "34d942c4-ee0d-405d-bd1f-3e892810df97",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["sales.order.draft.create", "master-data.partner.read"]}],
+        },
+        "synthetic-quotation-observer": {
+            "actor_id": "471eb82f-06b0-4b14-a2e4-af0eeeb6786d",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["sales.quotation.read", "sales.quotation.convert"]}],
+        },
+        "synthetic-quotation-operator": {
+            "actor_id": "37bdb3b5-31a4-4e07-9c20-54a479e86145",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [*quote_permissions, "sales.order.read", "sales.order.draft.create"]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ],
+        },
         "synthetic-planning-reader": {
             "actor_id": "55842668-c776-45ae-8387-5418cb0306a4",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
@@ -117,6 +290,24 @@ def initialize():
                 ]}
                 for tenant, organization in ((TENANT, ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],
+        },
+        **{
+            subject: {
+                "actor_id": actor,
+                "grants": [
+                    {"tenant_id": TENANT, "organization_id": organization, "permissions": permissions}
+                    for organization in (ORGANIZATION, OTHER_ORGANIZATION)
+                ],
+            }
+            for subject, actor, permissions in (
+                ("synthetic-bom-reader", "6f1d0e62-3b6c-4a55-9b0e-4d0a8a1c7e01",
+                 ["manufacturing.plan.read"]),
+                ("synthetic-bom-author", "6f1d0e62-3b6c-4a55-9b0e-4d0a8a1c7e02",
+                 ["manufacturing.plan.read", "manufacturing.bom-revision.draft", "master-data.article.read"]),
+                ("synthetic-bom-releaser", "6f1d0e62-3b6c-4a55-9b0e-4d0a8a1c7e03",
+                 ["manufacturing.plan.read", "manufacturing.bom-revision.draft",
+                  "manufacturing.bom-revision.release", "master-data.article.read"]),
+            )
         },
         "synthetic-procurement-observer": {
             "actor_id": "280fd531-8e7a-4dea-a555-a12636f56c0b",
@@ -141,6 +332,25 @@ def initialize():
                                              (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],
         },
+        "synthetic-quote-buyer": {
+            "actor_id": "d24c1d9a-f386-41c5-aeea-624e0b2404ea",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization, "permissions": QUOTE_PERMISSIONS}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
+        "synthetic-configured-quote-buyer": {
+            "actor_id": "d98eab4d-6a17-4d19-8f52-38d918adb335",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization,
+                 "permissions": [permission for permission in QUOTE_PERMISSIONS if permission != PACK_READ]
+                 + [UNIT_ROLES_READ, "master-data.article.read", "procurement.proposal.read",
+                    "procurement.proposal.terms.write"]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, EXTERNAL_ORGANIZATION))
+            ],
+        },
         "synthetic-foreign-supplier-writer": {
             "actor_id": "9d588e80-4f8e-4e59-b10c-25fbd9feb4e7",
             "grants": [{"tenant_id": TENANT, "organization_id": OTHER_ORGANIZATION,
@@ -152,6 +362,7 @@ def initialize():
                 {"tenant_id": tenant, "organization_id": organization,
                  "permissions": ["master-data.partner.read", "master-data.partner.register",
                                  "master-data.partner.addresses.write", "master-data.partner.roles.assign",
+                                 "master-data.partner.details.write",
                                  "master-data.unit.read", "master-data.unit.register"]}
                 for tenant, organization in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION))
             ],
@@ -192,6 +403,11 @@ def initialize():
                                     (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],
         },
+        "synthetic-planned-quote-receiver": {
+            "actor_id": "c0da636a-9c2d-4362-9fb5-310aaeb50446",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["procurement.purchase-order.receipt-source.read"]}],
+        },
         "synthetic-confirmation-buyer": {
             "actor_id": "ace8ab00-15d7-435e-8ee2-c136858be102",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
@@ -221,13 +437,78 @@ def initialize():
             ("synthetic-receipt-timing-no-source", "80e2e43a-7056-4778-9d76-5c0eda5331ab",
              [PURCHASE_READ, inventory_read]),
             ("synthetic-receipt-timing-receiver", "348fc61f-a726-44a7-bcc7-54bd222ab97c",
-             [inventory_read, source_read, "inventory.purchase-receipt.post"]),
+             [inventory_read, source_read, "inventory.purchase-receipt.post",
+              "inventory.warehouse-stock.read", "inventory.warehouse-stock.journal.read"]),
+            ("synthetic-receipt-location-admin", "16043df1-d893-426c-ac05-e509497ea349",
+             ["inventory.warehouse.write"]),
         ):
             policy["principals"][subject] = {
                 "actor_id": actor, "grants": [{
                     "tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": permissions,
                 }],
             }
+
+    if os.getenv("ERP4US_TEST_NOVAMOTION_V2") == "1":
+        profile = company_catalog()
+        for company in profile["companies"]:
+            organization = company["organization"]
+            if company["prefix"] == "NM2-AUT":
+                for role, permissions in (
+                    ("planner", ["manufacturing.plan.read", "manufacturing.bom-revision.create",
+                                 "master-data.article.read"]),
+                    ("seller", ["manufacturing.plan.read", "sales.order.draft.create",
+                                "sales.order.read", "master-data.partner.read"]),
+                    ("confirmer", ["sales.order.read", "sales.order.confirm"]),
+                    ("allocator", ["manufacturing.plan.read", "inventory.reservation.read",
+                                   "inventory.material-plan.read", "inventory.material-plan.create",
+                                   "inventory.stock-threshold.read"]),
+                    ("handoff-check", ["inventory.material-plan.send"]),
+                    ("proposal-reader", ["procurement.proposal.read", PURCHASE_READ]),
+                    ("unit-role-steward", [UNIT_ROLES_WRITE]),
+                    ("department-approver", ["procurement.proposal.read", "procurement.approval.department"]),
+                    ("budget-approver", ["procurement.proposal.read", "procurement.approval.budget"]),
+                    ("purchase-issuer", [PURCHASE_READ, PURCHASE_ISSUE]),
+                    ("receipt-source-reader", ["procurement.purchase-order.receipt-source.read"]),
+                    ("receiver", ["inventory.purchase-receipt.post", "inventory.purchase-receipt.read",
+                                  "procurement.purchase-order.receipt-source.read"]),
+                    ("run-releaser", ["manufacturing.production-run.read", "manufacturing.production-run.release",
+                                      "inventory.material-plan.read", "inventory.production-readiness.read"]),
+                    ("run-completer", ["manufacturing.production-run.read", "manufacturing.production-run.complete"]),
+                    ("dispatcher", ["sales.order.read", "sales.order.dispatch"]),
+                ):
+                    subject = f"synthetic-automation-{role}"
+                    policy["principals"][subject] = {
+                        "actor_id": str(uuid5(UUID(organization), subject)),
+                        "grants": [{
+                            "tenant_id": profile["tenant"], "organization_id": organization,
+                            "permissions": permissions,
+                        }],
+                    }
+            policy["principals"][company_reader(company)] = {
+                "actor_id": str(uuid5(UUID(organization), "synthetic-company-reader")),
+                "grants": [{
+                    "tenant_id": profile["tenant"], "organization_id": organization,
+                    "permissions": [f"master-data.{resource}.read"
+                                    for resource in ("article", "partner", "unit",
+                                                     "article-unit-roles")],
+                }],
+            }
+            if company["catalog"] == "goods":
+                policy["principals"][company_buyer(company)] = {
+                    "actor_id": str(uuid5(UUID(organization), "synthetic-company-buyer")),
+                    "grants": [{
+                        "tenant_id": profile["tenant"], "organization_id": organization,
+                        "permissions": ["master-data.partner.read", UNIT_ROLES_READ, *CATALOG_PERMISSIONS,
+                                        "procurement.supplier-quote-draft.read",
+                                        "procurement.supplier-quote-draft.write"] + (
+                            ["master-data.article.read", "procurement.proposal.read", "procurement.proposal.terms.write"]
+                            if company["prefix"] == "NM2-AUT" else []
+                        ),
+                    }],
+                }
+
+    if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1":
+        policy["principals"][SCOPED_DEMO_SUBJECT] = scoped_demo_principal()
 
     for filename, contents in (("issuer-jwks.json", jwks), ("identity-policy.json", policy)):
         path = DIRECTORY / filename

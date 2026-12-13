@@ -71,6 +71,13 @@ struct Command {
     receipt_id: Uuid,
     actor: Uuid,
     pieces: i32,
+    bin: Option<Bin>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+struct Bin {
+    warehouse_id: Uuid,
+    location_id: Uuid,
 }
 
 impl Command {
@@ -94,6 +101,7 @@ impl Command {
             receipt_id,
             actor: scope.actor,
             pieces: positive(pieces).ok_or(Reject::InvalidCommand)?,
+            bin: None,
         })
     }
 
@@ -115,6 +123,7 @@ struct Preparation {
     selection: Selection,
     acknowledged: Option<Uuid>,
     pieces: i32,
+    bin: Option<Bin>,
 }
 
 impl Preparation {
@@ -126,6 +135,7 @@ impl Preparation {
             selection,
             acknowledged,
             pieces: positive(pieces).ok_or(Reject::InvalidCommand)?,
+            bin: None,
         })
     }
 
@@ -136,6 +146,7 @@ impl Preparation {
             actor: self.selection.actor,
             receipt_id,
             pieces: self.pieces,
+            bin: self.bin,
         }
     }
 }
@@ -161,7 +172,7 @@ fn prepare_action(
         return Err(Reject::InvalidState);
     }
     if request.acknowledged == prior_ack {
-        return if request.pieces == command.pieces {
+        return if request.pieces == command.pieces && request.bin == command.bin {
             Ok(PrepareAction::Replay)
         } else {
             Err(Reject::IntentChanged)
@@ -262,6 +273,7 @@ struct LineState {
     binding: Binding,
     allocated: i32,
     sequence: i32,
+    located: i32,
 }
 
 /// One decision for the complete receipt: a physical movement, its full row
@@ -293,6 +305,7 @@ enum Reject {
     NotFound,
     InvalidSource,
     UnverifiedDestination,
+    DestinationUnavailable,
     InvalidState,
     OverReceipt,
     PlanIneligible,
@@ -353,7 +366,7 @@ fn post_new(
         return Err(Reject::InvalidState);
     }
 
-    let (allocated, sequence) = match line {
+    let (allocated, sequence, located) = match line {
         Some(line) => {
             let bound = &line.binding.row;
             if bound.key.sales.scope != issued.scope
@@ -363,14 +376,15 @@ fn post_new(
                 || bound.original.buy != issued.ordered
                 || !(1..=issued.ordered).contains(&line.allocated)
                 || !(1..=line.allocated).contains(&line.sequence)
+                || !(0..=line.allocated).contains(&line.located)
             {
                 return Err(Reject::InvalidState);
             }
-            (line.allocated, line.sequence)
+            (line.allocated, line.sequence, line.located)
         }
         // A missing balance for an already-bound line is not a fresh line.
         None if current.purchase == Some(command.purchase) => return Err(Reject::InvalidState),
-        None => (0, 0),
+        None => (0, 0, 0),
     };
     let open = subtract(issued.ordered, allocated).ok_or(Reject::InvalidState)?;
     if command.pieces > open {
@@ -414,6 +428,11 @@ fn post_new(
     }
     let room = subtract(original.requested, current.held).ok_or(Reject::InvalidState)?;
     let remaining = subtract(room, command.pieces).ok_or(Reject::PlanIneligible)?;
+    let located_increase = if command.bin.is_some() {
+        command.pieces
+    } else {
+        0
+    };
 
     Ok(ReceiptEffect {
         command,
@@ -421,6 +440,7 @@ fn post_new(
             binding,
             allocated: add(allocated, command.pieces).ok_or(Reject::InvalidState)?,
             sequence: add(sequence, 1).ok_or(Reject::InvalidState)?,
+            located: add(located, located_increase).ok_or(Reject::InvalidState)?,
         },
         line_open: subtract(open, command.pieces).ok_or(Reject::InvalidState)?,
         plan_held: add(current.held, command.pieces).ok_or(Reject::InvalidState)?,
@@ -449,6 +469,11 @@ pub(super) mod execution;
 mod http;
 mod mongo;
 mod source;
+#[cfg(test)]
+pub(crate) use source::Receiver as SourceReceiver;
+
+#[cfg(test)]
+pub(crate) use source::{fixture_auth, fixture_headers};
 
 #[cfg(any(
     feature = "preview-receiving-proof",
@@ -457,9 +482,20 @@ mod source;
 pub(super) async fn proof_router(
     db: &mongodb::Database,
     auth: erp4us_identity::Auth,
+    automation: Option<crate::preview::Warehouse>,
 ) -> std::io::Result<axum::Router> {
     let store = mongo::Store::open(db)
         .await
         .map_err(|_| std::io::Error::other("Unable to initialize the receiving proof store"))?;
-    Ok(http::router(store, auth, application::Owner::Preview))
+    Ok(http::router(
+        store,
+        auth,
+        application::Owner::Preview {
+            automation: automation.is_some(),
+        },
+        automation,
+    ))
 }
+
+#[cfg(feature = "preview-receiving-proof")]
+pub(super) use mongo::relay_automation_receipts;

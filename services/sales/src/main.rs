@@ -1,8 +1,10 @@
 mod catalog;
 mod delivery;
+mod directory;
 mod domain;
 #[cfg(feature = "preview-execution-proof")]
 mod preview;
+mod quotation;
 mod store;
 
 use axum::{
@@ -15,9 +17,14 @@ use axum::{
 };
 use domain::{CreateDraft, Draft};
 use erp4us_identity::{Auth, Denial, Scope};
-use mongodb::Client;
+use erp4us_service_runtime::{
+    config,
+    lifecycle::{Lifecycle, ShutdownSignal},
+    mongo::{self, Ping},
+    telemetry,
+};
 use serde::{Deserialize, Serialize};
-use std::{env, io};
+use std::{env, io, sync::Arc, time::Duration};
 use store::{Confirm, ConfirmOrder, Insert, SavedOrder, Store};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -27,7 +34,7 @@ struct Sales {
     auth: Auth,
     orders: Store,
     #[cfg(feature = "preview-execution-proof")]
-    execution: bool,
+    execution: Option<preview::Execution>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +48,16 @@ struct PageQuery {
 struct Page {
     items: Vec<Draft>,
     next_after: Option<Uuid>,
+}
+
+impl PageQuery {
+    fn bounds(&self) -> Result<(Option<Uuid>, usize), StatusCode> {
+        let limit = self.limit.unwrap_or(25);
+        if !(1..=50).contains(&limit) || self.after.is_some_and(|id| id.is_nil()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok((self.after, usize::from(limit)))
+    }
 }
 
 const READ: &str = "sales.order.read";
@@ -63,19 +80,23 @@ async fn create(
 ) -> Result<(StatusCode, Json<Draft>), StatusCode> {
     let scope = scope(&app.auth, &headers, CREATE)?;
     let Json(input) = input.map_err(command_rejection)?;
+    #[cfg(not(feature = "preview-execution-proof"))]
     if input.shipment_terms.is_some() {
-        #[cfg(not(feature = "preview-execution-proof"))]
         return Err(StatusCode::BAD_REQUEST);
-        #[cfg(feature = "preview-execution-proof")]
-        {
-            if !app.execution {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            if !preview::matches_scope(scope) || !input.is_preview_dispatch_line() {
-                return Err(StatusCode::UNPROCESSABLE_ENTITY);
-            }
-        }
     }
+    #[cfg(feature = "preview-execution-proof")]
+    let shipment_execution = if input.shipment_terms.is_some() {
+        let execution = app.execution.ok_or(StatusCode::BAD_REQUEST)?;
+        if scope.tenant != preview::TENANT
+            || scope.organization != execution.organization()
+            || !execution.accepts(&input)
+        {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        Some(execution)
+    } else {
+        None
+    };
     let quantity = input.quantity().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     // An identical retry returns the original snapshots even if an upstream owner is down.
     if let Some(old) = app.orders.get(scope, input.id).await.map_err(storage)? {
@@ -88,7 +109,7 @@ async fn create(
     let draft = Draft::new(&input, quantity, customer, product, created_at)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     #[cfg(feature = "preview-execution-proof")]
-    if input.shipment_terms.is_some() && !draft.matches_preview_dispatch_line(&input) {
+    if shipment_execution.is_some_and(|execution| !execution.matches_draft(&draft, &input)) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let order = SavedOrder::new(scope, input, draft);
@@ -122,7 +143,7 @@ async fn confirm(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     input: Result<Json<ConfirmOrder>, JsonRejection>,
-) -> Result<Json<Draft>, StatusCode> {
+) -> Result<(HeaderMap, Json<Draft>), StatusCode> {
     let scope = scope(&app.auth, &headers, CONFIRM)?;
     let Json(input) = input.map_err(command_rejection)?;
     if id.is_nil() || input.command_id.is_nil() || input.expected_revision == 0 {
@@ -139,7 +160,15 @@ async fn confirm(
         .await
         .map_err(storage)?
     {
-        Confirm::Saved(order) => Ok(Json(*order)),
+        Confirm::Saved(entry) => {
+            let mut headers = HeaderMap::new();
+            if let Some(number) = entry.order_number {
+                let value =
+                    HeaderValue::try_from(number).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                headers.insert("sales-order-number", value);
+            }
+            Ok((headers, Json(entry.order)))
+        }
         Confirm::Missing => Err(StatusCode::NOT_FOUND),
         Confirm::Conflict => Err(StatusCode::CONFLICT),
     }
@@ -180,13 +209,10 @@ async fn list(
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page>, StatusCode> {
     let scope = scope(&app.auth, &headers, READ)?;
-    let limit = query.limit.unwrap_or(25);
-    if !(1..=50).contains(&limit) || query.after.is_some_and(|id| id.is_nil()) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let (after, limit) = query.bounds()?;
     let (items, next_after) = app
         .orders
-        .page(scope, query.after, usize::from(limit))
+        .page(scope, after, limit)
         .await
         .map_err(storage)?;
     Ok(Json(Page { items, next_after }))
@@ -196,25 +222,29 @@ fn storage(_: mongodb::error::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 
-fn required(key: &str) -> io::Result<String> {
-    env::var(key).map_err(|_| io::Error::other(format!("{key} is required")))
+fn required(key: &'static str) -> io::Result<String> {
+    config::required(key).map_err(io::Error::other)
 }
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    tracing_subscriber::fmt().json().init();
+    telemetry::init_json().map_err(io::Error::other)?;
     match env::args().nth(1).as_deref() {
         None => serve().await,
         Some("relay") => delivery::relay(open_orders().await?).await,
         #[cfg(feature = "preview-execution-proof")]
-        Some("execution-provision") if preview::enabled() => store::dispatch::provision().await,
-        #[cfg(feature = "preview-execution-proof")]
-        Some("dispatch-relay") if preview::enabled() => {
-            store::dispatch::relay(open_orders().await?).await
-        }
-        #[cfg(feature = "preview-execution-proof")]
-        Some("dispatch-result-worker") if preview::enabled() => {
-            store::dispatch::consume(open_orders().await?).await
+        Some(role @ ("execution-provision" | "dispatch-relay" | "dispatch-result-worker")) => {
+            let execution = preview::Execution::configured()?.ok_or_else(|| {
+                io::Error::other("Sales execution requires an enabled proof profile")
+            })?;
+            let organization = execution.organization();
+            match role {
+                "execution-provision" => store::dispatch::provision(organization).await,
+                "dispatch-relay" => {
+                    store::dispatch::relay(open_orders().await?, organization).await
+                }
+                _ => store::dispatch::consume(open_orders().await?, organization).await,
+            }
         }
         Some(_) => Err(io::Error::other("Unknown or disabled Sales role")),
     }
@@ -222,9 +252,9 @@ async fn main() -> io::Result<()> {
 
 async fn open_orders() -> io::Result<Store> {
     let uri = required("SALES_MONGODB_URI")?;
-    let db = Client::with_uri_str(uri)
+    let db = mongo::open_client(&uri, Duration::from_secs(5))
         .await
-        .map_err(|_| io::Error::other("Invalid Sales storage configuration"))?
+        .map_err(io::Error::other)?
         .database("sales");
     Store::open(db)
         .await
@@ -233,7 +263,9 @@ async fn open_orders() -> io::Result<Store> {
 
 async fn serve() -> io::Result<()> {
     #[cfg(feature = "preview-execution-proof")]
-    let dispatcher = preview::enabled().then(preview::dispatcher).transpose()?;
+    let execution = preview::Execution::configured()?;
+    #[cfg(feature = "preview-execution-proof")]
+    let dispatcher = execution.map(preview::dispatcher).transpose()?;
     let orders = open_orders().await?;
     let auth = Auth::load(
         &required("ERP4US_IDENTITY_POLICY")?,
@@ -244,17 +276,24 @@ async fn serve() -> io::Result<()> {
         Some(binding) => store::dispatch::router(auth.clone(), &orders, binding).await?,
         None => Router::new(),
     };
-    let ready = orders.clone();
-    let listener = tokio::net::TcpListener::bind(
-        env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8092".into()),
-    )
-    .await?;
+    let client = orders.database().client().clone();
+    let ping = Arc::new(Ping::new(orders.database().clone()));
+    let lifecycle = Lifecycle::default();
+    let probe_lifecycle = lifecycle.clone();
+    let bind = config::parse_or("ERP4US_BIND", String::from("127.0.0.1:8092"))
+        .map_err(io::Error::other)?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let signal = ShutdownSignal::install()?;
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/health/ready",
             get(move || async move {
-                if ready.ready().await {
+                if probe_lifecycle
+                    .readiness(Duration::from_secs(1), async || ping.check().await)
+                    .await
+                    .is_ok()
+                {
                     StatusCode::NO_CONTENT
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -264,6 +303,8 @@ async fn serve() -> io::Result<()> {
         .route("/v1/sales/orders", get(list).post(create))
         .route("/v1/sales/orders/{id}", get(detail))
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
+        .route("/v1/sales/order-directory", get(directory::list))
+        .merge(quotation::router())
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
@@ -283,10 +324,20 @@ async fn serve() -> io::Result<()> {
             auth,
             orders,
             #[cfg(feature = "preview-execution-proof")]
-            execution: dispatcher.is_some(),
+            execution,
         });
     #[cfg(feature = "preview-execution-proof")]
     let router = router.merge(dispatch);
+    lifecycle.mark_started();
     tracing::info!("Sales listening");
-    axum::serve(listener, router).await
+    let result = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            signal.recv().await;
+            lifecycle.begin_shutdown();
+        })
+        .await;
+    if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
+        tracing::warn!(%error, "Sales storage cleanup did not complete");
+    }
+    result
 }

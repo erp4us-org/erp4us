@@ -14,3 +14,5 @@ tar -xf "$scratch/contracts.tar" -C "$scratch"
 printf 'Verifying the NATS envelope against SDK %s\n' "$revision"
 python3 -B "$scratch/contracts/verify_nats_bundle.py" \
     --vendored-envelope contracts/schemas/nats-envelope-v1.json
+python3 -B "$scratch/contracts/verify_business_values_bundle.py" \
+    --vendored-schema contracts/schemas/business-values-v1.json

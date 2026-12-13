@@ -1,4 +1,4 @@
-mod article;
+pub(crate) mod article;
 
 use crate::{
     App, PLAN_READ, authorize,
@@ -12,10 +12,7 @@ use axum::{
     routing::{get, post},
 };
 use erp4us_identity::Scope;
-use mongodb::{
-    bson::{self, DateTime, Uuid as BsonUuid, doc},
-    error::{ErrorKind, WriteFailure},
-};
+use mongodb::bson::{self, DateTime, Document, Uuid as BsonUuid, doc};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 use uuid::Uuid;
@@ -95,14 +92,14 @@ impl Revision {
     }
 }
 
-fn valid_sku(sku: &str) -> bool {
+pub(crate) fn valid_sku(sku: &str) -> bool {
     (1..=32).contains(&sku.len())
         && sku
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn valid_revision(revision: &str) -> bool {
+pub(crate) fn valid_revision(revision: &str) -> bool {
     (1..=32).contains(&revision.len())
         && !matches!(revision, "." | "..")
         && revision
@@ -171,8 +168,18 @@ async fn create(
         .await
         .map_err(|error| error.status())?;
     command.validate()?;
-    let mut catalog = load_catalog(&app, scope).await?.unwrap_or_default();
-    if catalog.has_pin(&command.sku, &command.revision) {
+    let roots = command
+        .components
+        .iter()
+        .filter_map(|pin| Some((pin.sku.clone(), pin.revision.clone()?)))
+        .collect();
+    let mut catalog = load_catalog(&app, scope, roots).await?.unwrap_or_default();
+    if catalog.has_pin(&command.sku, &command.revision)
+        || crate::structure::store::get(&app.boms, scope, &command.sku, &command.revision)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .is_some()
+    {
         return Err(StatusCode::CONFLICT);
     }
     let recipe = tokio::time::timeout(Duration::from_secs(3), command.resolve(&bearer, scope))
@@ -182,11 +189,22 @@ async fn create(
         .append(recipe)
         .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     let response = Revision::from_recipe(recipe)?;
-    save(&app, scope, recipe).await?;
+    let key = (recipe.sku.clone(), recipe.revision.clone());
+    // The claim shared with the draft API and the catalog write commit in one transaction.
+    let (filter, update) = catalog_append(scope, recipe)?;
+    let write = crate::structure::store::Write::Legacy(&app.catalogs, filter, update);
+    let created = crate::structure::store::create_claimed(&app.claims, scope, &key, write)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if !created {
+        return Err(StatusCode::CONFLICT);
+    }
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-async fn save(app: &App, scope: Scope, recipe: &Recipe) -> Result<(), StatusCode> {
+/// Appends only while the pin is free. A pin already in this scope's catalog fails the filter, so the
+/// upsert hits the scope's unique index and reports a duplicate, which the caller maps to a conflict.
+fn catalog_append(scope: Scope, recipe: &Recipe) -> Result<(Document, Document), StatusCode> {
     let pin = doc! { "sku": &recipe.sku, "revision": &recipe.revision };
     let mut filter = scope_filter(scope.tenant, scope.organization);
     for field in ["catalog.recipes", "catalog.products", "authoredRecipes"] {
@@ -197,29 +215,7 @@ async fn save(app: &App, scope: Scope, recipe: &Recipe) -> Result<(), StatusCode
         "$push": { "authoredRecipes": payload },
         "$setOnInsert": { "catalog": { "products": [], "recipes": [] }, "schemaVersion": 1 },
     };
-    match app
-        .catalogs
-        .update_one(filter.clone(), update.clone())
-        .upsert(true)
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(error) if matches!(&*error.kind, ErrorKind::Write(WriteFailure::WriteError(write)) if write.code == 11000) =>
-        {
-            // A concurrent first write may have initialized this scope. Append only if
-            // the pin is still free. Validated dependencies cannot change or disappear.
-            let result = app
-                .catalogs
-                .update_one(filter, update)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if result.matched_count == 0 {
-                return Err(StatusCode::CONFLICT);
-            }
-            Ok(())
-        }
-        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
-    }
+    Ok((filter, update))
 }
 
 async fn read(
@@ -231,7 +227,7 @@ async fn read(
     if !valid_sku(&sku) || !valid_revision(&revision) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let catalog = load_catalog(&app, scope)
+    let catalog = load_catalog(&app, scope, vec![(sku.clone(), revision.clone())])
         .await?
         .ok_or(StatusCode::NOT_FOUND)?;
     let recipe = catalog

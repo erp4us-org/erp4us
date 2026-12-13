@@ -28,9 +28,9 @@
   issues:
   - 16
   - 41
-  prs: &id003 []
-  contracts: &id004 []
-  tests: &id005 []
+  prs: []
+  contracts: []
+  tests: []
   evidence: &id006 []
   questions:
   - What evidence proves digital delivery?
@@ -64,9 +64,18 @@
   issues:
   - 41
   - 53
-  prs: *id003
-  contracts: *id004
-  tests: *id005
+  - 435
+  - 436
+  - 437
+  - 463
+  - 504
+  prs:
+  - 464
+  contracts:
+  - contracts/openapi/master-data-v1.yaml
+  tests:
+  - tests/contracts/check.py
+  - tests/integration/article_classification.py
   evidence: *id006
   questions:
   - Which definition wins when two applicable classifications declare conflicting cardinality?

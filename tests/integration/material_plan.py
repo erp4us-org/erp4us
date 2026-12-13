@@ -65,12 +65,20 @@ def main():
     assert plan(scope=(OTHER_TENANT, EXTERNAL_ORGANIZATION))[0] == 404
     # The trusted legacy fixture must not cancel a live line that already holds
     # components; cancellation needs a future operation that releases the plan.
+    inventory = subprocess.check_output(
+        [*COMPOSE, "ps", "-q", "inventory"], text=True, timeout=15,
+    ).strip()
+    assert inventory, "Inventory container is not running"
+    # Capture the fixture's exit status and streams directly from the container.
     cancel = subprocess.run([
-        *COMPOSE, "exec", "-T", "-e", f"INVENTORY_TENANT_ID={TENANT}",
-        "-e", f"INVENTORY_ORGANIZATION_ID={ORGANIZATION}", "inventory", "/usr/local/bin/inventory",
+        "docker", "exec", "-i", "-e", f"INVENTORY_TENANT_ID={TENANT}",
+        "-e", f"INVENTORY_ORGANIZATION_ID={ORGANIZATION}", inventory, "/usr/local/bin/inventory",
     ], input=json.dumps({"contract": "cancel-stock-line.v1", "orderId": order["id"],
                         "lineId": order["line"]["id"]}), text=True, capture_output=True, timeout=15)
-    assert cancel.returncode == 1 and cancel.stderr.strip() == "cancellation not acknowledged"
+    assert cancel.returncode == 1 and cancel.stderr.strip() == "cancellation not acknowledged", (
+        f"Expected Inventory to reject cancelling a planned line; exit={cancel.returncode}, "
+        f"stderr={cancel.stderr.strip()!r}"
+    )
     assert committed_reservation(order)["outstanding"] == "10"
 
     manage("stop", "manufacturing")

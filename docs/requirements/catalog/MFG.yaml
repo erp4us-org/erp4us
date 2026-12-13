@@ -1,6 +1,6 @@
 - id: MFG-001
   title: Reconcile measured outputs rather than assumed yield
-  description: Record actual inputs, multiple outputs and unexplained differences separately from plan.
+  description: Record actual inputs, measured yields and unexplained differences at each revisioned production stage separately from plan.
   rationale: A single finished-item quantity loses co-product and waste evidence.
   type: business
   domain: MFG
@@ -22,6 +22,12 @@
   acceptance:
   - For 100 kg input record 70 kg recovery and 25 kg residue; show 5 kg variance without silently changing either
     output.
+  - For a partial batch, post authorized actual consumption, outputs, scrap and rework with exact item units and
+    explicit WIP or stock transitions. Replay adds no movement; an out-of-scope actor is denied.
+  - For timber processing, record boards, co-products and reusable offcuts with their measured quantities.
+    Preserve sawdust and unexplained loss separately, without inventing a conversion.
+  - Consume stockable blanks in a subsequent order without double booking. Trace lots and serials both ways through
+    splits, merges and nested assemblies, preserving provenance. A routing-only operation requires no stock SKU.
   scenarios:
   - SC-02
   - SC-03
@@ -34,10 +40,11 @@
   - BD-009
   issues:
   - 46
+  - 441
   prs: []
   contracts: []
   tests: []
   evidence: []
   questions:
   - What tolerances require approval?
-  revision: 1
+  revision: 2

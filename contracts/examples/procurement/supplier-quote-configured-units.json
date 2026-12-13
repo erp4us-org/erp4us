@@ -1,0 +1,27 @@
+{
+  "draft_id": "084230ae-1bf0-4ff7-9a9d-cd80269b1a1d",
+  "status": "draft",
+  "calculation": {
+    "terms": {
+      "article_id": "30c9748a-99e0-4b79-a841-72168b19cc1f",
+      "supplier_id": "72b1be8d-8070-4b28-a03e-b4067a76c063",
+      "quote_reference": "Q-42",
+      "quantity": {"value": "2", "unit": "CASE"},
+      "unit_price": {"amount": "0.45", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}
+    },
+    "supplier": {"id": "72b1be8d-8070-4b28-a03e-b4067a76c063", "code": "SUP-42", "name": "Fixture Supplier"},
+    "unit_roles": {
+      "article_id": "30c9748a-99e0-4b79-a841-72168b19cc1f",
+      "tenant_id": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+      "organization_id": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
+      "revision": 1,
+      "stock": {"unit": "EA", "increment": "1"},
+      "purchase": {"unit": "CASE", "increment": "1", "stock_per_unit": "12"},
+      "purchase_pack_rule": {"rule_id": "fcff343f-6507-48d0-a6c1-f5c90bfe05cc", "revision": 1}
+    },
+    "stock_quantity": {"value": "24", "unit": "EA"},
+    "unrounded_net": {"numerator": "27", "denominator": "250", "decimal": "0.108"},
+    "rounded_net": {"amount": "0.11", "currency": "EUR"},
+    "rounding": {"policy": "supplier-quote-net-line", "revision": 2, "mode": "half-up", "scale": 2}
+  }
+}

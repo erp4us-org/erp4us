@@ -5,7 +5,31 @@ import os
 import sys
 
 
-def check(event, needs):
+COMPOSE_LANES = ("compose-core", "compose-business", "compose-novamotion", "compose-oidc")
+
+
+def check_compose(event, needs, attempt):
+    errors = check_results(needs, {
+        "impact": "success" if event == "pull_request" else "skipped",
+        "compose-images": "success",
+        **dict.fromkeys(COMPOSE_LANES, "success"),
+    })
+    for lane in COMPOSE_LANES:
+        job = needs.get(lane, {})
+        if job.get("result") == "success" and job.get("outputs", {}).get("attempt") != attempt:
+            errors.append(f"{lane}: evidence must come from attempt {attempt}; re-run all jobs")
+    return errors
+
+
+def check_results(needs, expected_results):
+    return [
+        f"{name}: expected {expected}, got {actual}"
+        for name, expected in expected_results.items()
+        if (actual := needs.get(name, {}).get("result", "missing")) != expected
+    ]
+
+
+def check(event, needs, attempt):
     impact = needs["impact"]
     result = {"infra": "success", "contracts": "success"}
     result["impact"] = "success" if event == "pull_request" else "skipped"
@@ -17,18 +41,26 @@ def check(event, needs):
         )
         result[group] = "skipped" if skip else "success"
     result["compose-images"] = result["compose"]
-    result["compose-oidc"] = result["compose"]
+    result.update(dict.fromkeys(COMPOSE_LANES, result["compose"]))
     result["service-images"] = result["rust"]
     result["registry-image"] = result["rust"]
-    return [
-        f"{name}: expected {expected}, got {actual}"
-        for name, expected in result.items()
-        if (actual := needs[name]["result"]) != expected
-    ]
+    errors = check_results(needs, result)
+    if (result["compose"] == "success" and needs.get("compose", {}).get("result") == "success"
+            and needs["compose"].get("outputs", {}).get("attempt") != attempt):
+        errors.append(f"compose: evidence must come from attempt {attempt}; re-run all jobs")
+    return errors
 
 
 if __name__ == "__main__":
-    errors = check(os.environ["GITHUB_EVENT_NAME"], json.loads(os.environ["NEEDS_JSON"]))
+    event = os.environ["GITHUB_EVENT_NAME"]
+    needs = json.loads(os.environ["NEEDS_JSON"])
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    if sys.argv[1:] == ["compose"]:
+        errors = check_compose(event, needs, attempt)
+    elif not sys.argv[1:]:
+        errors = check(event, needs, attempt)
+    else:
+        sys.exit("Expected no arguments for the quality gate, or 'compose'")
     if errors:
         print("\n".join(errors), file=sys.stderr)
         sys.exit(1)

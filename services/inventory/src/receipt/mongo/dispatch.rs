@@ -6,7 +6,10 @@ use super::{
     receive::PostingAccess,
     *,
 };
-use crate::{dispatch as domain, preview::Warehouse};
+use crate::{
+    dispatch as domain,
+    preview::{AUTOMATION_PRODUCT, AUTOMATION_REVISION, AUTOMATION_WAREHOUSE, Warehouse},
+};
 use erp4us_messaging::HeaderMap;
 
 pub(super) const DISPATCHES: &str = "dispatch_stock_postings";
@@ -83,7 +86,7 @@ impl Store {
                             .map_err(|_| Failure::Unavailable)?;
                         match step {
                             Step::Rejected(reason) => return Err(Failure::Rejected(reason)),
-                            Step::Database(error) if transient(&error) => {}
+                            Step::Database(error) if retry_stock_transaction(&error) => {}
                             Step::Database(_) => return Err(Failure::Unavailable),
                         }
                     }
@@ -149,14 +152,6 @@ impl Store {
             return Err(Reject::NotFound.into());
         }
 
-        // This storage proof covers the approved NovaMotion ship-complete
-        // line. It does not infer other physical hold categories from on-hand.
-        if command.item.sku != "NM-1000"
-            || command.item.revision.as_deref() != Some("A")
-            || command.pieces != 10
-        {
-            return Err(Reject::PlanIneligible.into());
-        }
         let reservations = self.db.collection::<Document>("reservations");
         let reservation = reservations
             .find_one(doc! {"_id": &line})
@@ -175,10 +170,22 @@ impl Store {
             organization: sales.scope.organization,
             id: warehouse,
         };
+        // Keep both isolated fixtures pinned to their own produced line.
+        let (sku, revision, pieces) = if warehouse == AUTOMATION_WAREHOUSE {
+            (AUTOMATION_PRODUCT, AUTOMATION_REVISION, 3)
+        } else {
+            ("NM-1000", "A", 10)
+        };
+        if command.item.sku != sku
+            || command.item.revision.as_deref() != Some(revision)
+            || command.pieces != pieces
+        {
+            return Err(Reject::PlanIneligible.into());
+        }
         if *stock != warehouse.stock_key(&command.item.sku, command.item.revision.as_deref()) {
             return Err(Reject::InvalidState.into());
         }
-        let production_key = posting_key(sales, plan, "NM-1000", "A");
+        let production_key = posting_key(sales, plan, sku, revision);
         if !self
             .db
             .collection::<Document>(POSTINGS)
@@ -191,6 +198,7 @@ impl Store {
                     && row.get_document("reservationKey") == Ok(&line)
                     && records::id(&row, "warehouseId") == Ok(warehouse.id)
                     && records::id(&row, "postingId") == Ok(production_id)
+                    && records::id(&row, "runId").is_ok()
                     && row
                         .get_document("salesHold")
                         .ok()
@@ -234,6 +242,7 @@ impl Store {
             outstanding,
         };
         let balances = self.db.collection::<Document>("balances");
+        self.guard_legacy_stock(session, stock).await?;
         let current = production::read_stock(&balances, session, stock, held).await?;
         // A known fresh warehouse and fully pegged root have no additional
         // stock partition in this proof. Refuse data outside that boundary.

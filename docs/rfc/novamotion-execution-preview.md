@@ -68,6 +68,45 @@ The [full-quantity Inventory integration case](../../services/inventory/src/rece
 
 The final-posting test also uses a [test-only JetStream pull adapter](../../services/inventory/src/receipt/mongo/receive.rs) on the exact-filter durable. The adapter refuses a mismatched tenant filter, quarantines a foreign organization with a majority-confirmed payload-free reference, and sends a delayed retry for a well-formed delivery whose plan is absent. It confirms the broker acknowledgement after Inventory commits; reopening the broker and Mongo clients and replaying the delivery preserves the original posting. The test publishes a synthetic Manufacturing event to a disposable broker, independently of the Manufacturing relay proof. Production credentials, the full cross-owner runtime and browser permissions remain separate gates.
 
+#### Consume located receipt holds (#579)
+
+In the non-Automation v1 execution proof, a waiting leaf can use its own
+confirmed receipt lots in active bins in the pinned warehouse. For a buy row
+of 10 EA, a confirmed 4 EA in bin A leaves 6 EA missing; a confirmed 6 EA in
+bin B can satisfy the row. The same release and distinct completion actors
+use the existing endpoints and grants. An authorized Manufacturing completion
+still travels on the exact v1 subject with the original measured inputs;
+neither actor supplies stock sources, and the stock-posted event keeps its
+shape. Inventory resolves the sources again at posting.
+
+Inventory checks the exact plan row and issued purchase line against its own
+confirmed receipt history (at most 50 receipts per input with located lots),
+then verifies each bin's current backing stock. An inactive bin, inconsistent
+evidence or an incomplete input prevents posting. Shared inputs between
+different runs remain unsupported. The same reservation, warehouse fence and
+transaction protect consumption, output, journal and replay checkpoint.
+Each located receipt produces one negative `production-posting` journal row
+with its source bin, receipt ID and the shared posting and plan IDs. Physical
+and reserved stock decrease together; available stock and the original
+receipt and purchase history are unchanged. Any unlocated portion keeps the
+existing pool posting behavior. There is no stock transfer or ownership change.
+After a located row is consumed, its current allocation read returns
+`409 plan_ineligible`. The committed receipt checkpoint and exact receipt
+replay still report the original posting evidence.
+
+This is a source-built Preview path: Inventory uses `preview-receiving-proof`
+and `preview-execution-proof` with `ERP4US_INVENTORY_RECEIVING_PROOF=1` and
+`ERP4US_PREVIEW_EXECUTION=1`. Manufacturing uses `preview-execution-proof`
+with `ERP4US_PREVIEW_EXECUTION=1`. Use the existing scoped actor bindings,
+legacy warehouse and exact broker roles.
+Standard images and Automation do not gain located-receipt execution.
+Normal operation needs reviewed runtime images, activation with scoped grants
+and broker bindings, and operational qualification of the warehouse and
+recovery path. No backfill is required for old pool records. For rollback,
+stop new execution, preserve the owner and broker checkpoints and retain a
+compatible journal reader for the source-bin evidence. Replaying a committed
+completion must never reconstruct or reopen a consumed receipt.
+
 ### Proposed loopback activation boundary
 
 Use a fresh disposable warehouse and opt-in execution build; the existing browser receiving proof uses a normal seed image that does not initialize physical on-hand. Do not reuse its volumes or enable execution in the default demo. The existing Inventory read contract, Manufacturing release and completion contracts, and exact JetStream route are sufficient to prepare the flow. The gateway and browser do not get broker credentials or a direct stock-write route.

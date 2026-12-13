@@ -19,6 +19,25 @@ pub(crate) fn readiness_router(db: &Database, auth: Auth, warehouse: Warehouse) 
     http::readiness::router(Store::for_execution(db, warehouse.id), auth, warehouse)
 }
 
+pub(crate) async fn provision_production(warehouse: Warehouse) -> io::Result<()> {
+    let broker = connect("provisioner").await?;
+    Intake::Production
+        .provision(organization(warehouse), &broker)
+        .await
+        .map_err(receive_error)
+}
+
+pub(crate) async fn run_production(warehouse: Warehouse) -> io::Result<()> {
+    worker(warehouse, organization(warehouse), Intake::Production).await
+}
+
+fn organization(warehouse: Warehouse) -> Organization {
+    Organization {
+        tenant: warehouse.tenant,
+        organization: warehouse.organization,
+    }
+}
+
 pub(crate) enum Role {
     Provision,
     Production,
@@ -38,10 +57,7 @@ impl Role {
     }
 
     pub(crate) async fn run(self, warehouse: Warehouse) -> io::Result<()> {
-        let allowed = Organization {
-            tenant: warehouse.tenant,
-            organization: warehouse.organization,
-        };
+        let allowed = organization(warehouse);
         match self {
             Self::Provision => {
                 let broker = connect("provisioner").await?;

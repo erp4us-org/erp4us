@@ -4,15 +4,24 @@ The [CI workflow](../../.github/workflows/ci.yml) validates changes; it does not
 
 Open a draft before costly local integration and use the hosted checks selected for that PR. Main pushes, merge groups, manual dispatches, and weekly monitoring always run the full system suite, including restart, backup/restore, JetStream, UI, and supply-chain checks. PR branches do not have a second `push` pipeline. Concurrency cancels superseded runs for the same event and ref; a main push still validates the integrated tree. Infrastructure image advisories retain their separate digest-change and weekly checks. The [backend runtime candidate runbook](backend-runtime-candidates.md) describes the main-only OCI archive handoff. Candidate publication, product release and exposure are separate decisions under the [stage policy](../engineering/release-stages.md).
 
-When Compose checks are selected, `compose-images` builds seven backend images once in parallel on Linux amd64: Master Data, Article Delivery, Inventory, Procurement, Manufacturing, Sales and Diagnostics. Both `compose` and `compose-oidc` download the compressed images from the same workflow run and verify the source commit, archive checksum, platform, revision label, runtime configuration and layer identities before using them. The transfer artifacts expire after two days. The `compose` job runs the [synthetic bootstrap and recovery demo](recovery-demo.md) and scans the exact Manufacturing, Diagnostics, Sales, Inventory and Procurement images it uses.
+When Compose checks are selected, `compose-images` produces the seven default backend images once in parallel on Linux amd64: Master Data, Article Delivery, Inventory, Procurement, Manufacturing, Sales and Diagnostics. Three additional entries build the feature-enabled Inventory, Manufacturing and Sales images used only by the NovaMotion Automation proof. The lanes verify the image transfers from the same run and attempt before loading them. Diagnostics uses the original OCI archive and platform manifest, and [can skip its build on canonical main](backend-runtime-candidates.md#standard-diagnostics-reuse-499). The other transfers verify the revision, runtime configuration and layer identities. The transfers expire after two days.
+
+| Lane | State and assertions |
+| --- | --- |
+| `compose-core` | The [synthetic bootstrap and recovery demo](recovery-demo.md), including restart, outbox, units, session names and restore, then Article delivery, broker and configuration checks. Also owns the optional Article measurement and dispatch-only installer rehearsal. |
+| `compose-business` | Starts a fresh Article delivery/JetStream stack. The Manufacturing and Master Data seeds and Inventory stock seed feed one joined live Sales → Inventory → Procurement flow, with diagnostics before downstream consumer registration. Angular checks, npm audit and synthetic browser tests run here against the live stack. The runtime scans still inspect the exact images used by these Compose services; Docker transfers verify config and layers but may change the OCI manifest/index identity. |
+| `compose-novamotion` | Seeds and replays v1 cost evidence in a fresh project. The v2 Automation proof uses the retained v1 order, material plan and stock to verify isolation and replay. After the joined Automation execution, dispatch and scoped Demo, the lane removes and checks the volumes before testing empty v2 catalogs, reseed and scale. |
+| `compose-oidc` | Receipt timing and the existing real-Keycloak browser flow, including scope/role denials. Separate projects isolate synthetic timing from Preview browser state. |
+
+Each lane gets its own GitHub-hosted Docker daemon, loopback ports, named Compose project and newly generated synthetic credentials. Only the image artifacts cross runners. The protected `compose` context joins the four lane results and their attempt outputs. `quality-gate` verifies the join and checks the selected matrices and lanes. Use **Re-run all jobs** when retrying a Compose run; a partial retry cannot use prior-attempt artifacts or lane results.
 
 `compose-oidc` builds a separate synthetic Inventory receiving proof image. If the publisher's identity build inputs still match the qualified pin, the job verifies the published Keycloak candidate's provenance and pulls its exact amd64 digest with read-only access. Changed inputs use the [independent development source recipe](identity.md#reference-image-qualification), which has separate provenance and retains the Maven transport fallback. The job exercises real preview sign-in and receiving in the browser and scans the exact identity image it ran. The independent [Preview identity advisory workflow](../../.github/workflows/preview-identity-image.yml) builds and scans the development recipe used by the local launcher; infrastructure image advisories also remain separate.
 
-The shared runtime image action covers all seven images in the amd64 `compose-images` matrix and, when Rust checks are selected, Master Data, Article Delivery, Inventory and Procurement in the native arm64 `service-images` matrix. It checks architecture, source revision, entrypoint, non-root user and executable permissions and rejects fixable high and critical findings in the final runtime. The arm64 checks do not include a live arm64 Compose drill. `quality-gate` requires the selected matrices and both selected Compose jobs to succeed. See the [first successful main run with the parallel matrix](https://github.com/erp4us-org/erp4us/actions/runs/47161844160) and the [main baseline, attempt 2](https://github.com/erp4us-org/erp4us/actions/runs/47344582122/attempts/2) at `8d772c3773f2af8b51f9cfa739e4ddfe67d553f9`.
+The shared runtime image action covers all seven default amd64 images and, when Rust checks are selected, Master Data, Article Delivery, Inventory and Procurement in the native arm64 `service-images` matrix. It checks architecture, source revision, entrypoint, non-root user and executable permissions and rejects fixable high and critical findings in the final runtime. The arm64 checks do not include a live arm64 Compose drill.
 
 The separate [`registry-image` job](registry-runtime-candidate.md) runs on amd64 when Rust checks are selected. It uses the same image action and scans and exercises the exact image in an isolated synthetic workspace smoke. It does not change the business image matrices or bundle.
 
-For each passing build that uses the shared action, `image-evidence-<service>-linux-<arch>` contains the OCI platform manifest digest, source commit, SPDX SBOM and BuildKit SLSA provenance statement. Both statements must describe that exact manifest. PR runs test the merge tree; their `source-commit.txt` identifies that tree. Evidence artifacts expire after seven days. The SPDX inventory describes the final image and can miss dependencies statically linked into executables; the Cargo advisory and license checks remain independent. These BuildKit attestations are unsigned CI evidence. The CI workflow does not push backend images to GHCR, and PR artifacts are never promoted to registry candidates.
+For each passing image that uses the shared action, `image-evidence-<service>-linux-<arch>` (with `-<attempt>` for the default Compose images) contains the OCI platform manifest digest, original build commit, SPDX SBOM and BuildKit SLSA provenance statement. Both statements must describe that exact manifest. PR runs build and test the merge tree; their `source-commit.txt` identifies that tree. Evidence artifacts expire after seven days. The SPDX inventory describes the final image and can miss dependencies statically linked into executables; the Cargo advisory and license checks remain independent. These BuildKit attestations are unsigned CI evidence. The CI workflow does not push backend images to GHCR, and PR artifacts are never promoted to registry candidates.
 
 ### Main-only GHCR candidates
 
@@ -26,9 +35,10 @@ The builder and Preview identity publishers run on `main` after pushes affecting
 These are build-tool and Preview identity candidates. Publication does not release the platform, deploy an environment, or satisfy the MVP acceptance checks. Release publication, release tags and deployment require separate maintainer approval; see [#1](https://github.com/erp4us-org/erp4us/issues/1).
 
 The [backend development promotion](promotion-301/README.md) is a separate
-manual-only workflow on canonical `main`. It re-verifies and re-scans the
-reviewed archive inputs before copying existing OCI bytes to GHCR, and records
-digest-based registry readback. Its default dispatch is read-only.
+manual-only workflow on canonical `main`. The dispatch supplies the exact
+reviewed archive identities. It re-verifies and re-scans those inputs before
+copying existing OCI bytes to GHCR, and records digest-based registry readback.
+Its default dispatch is read-only.
 
 ### Actions approval and default-branch rules
 
@@ -49,6 +59,166 @@ All caches are disposable and may be evicted. No credentials, `.env`, private re
 Master Data and Article Delivery temporarily install the Bookworm PAM security update during the runtime build because the published base does not yet include the fix for CVE-2025-6020. Once an official pinned base contains the fix, remove the package upgrade layer and run the same release-image advisory gate.
 
 ## Baseline and measurement
+
+### Compose lanes (#473)
+
+The successful pre-split attempts below ran the same Compose assertions. Times come from the Actions jobs API. Gate elapsed is from workflow start through `quality-gate` completion; runner time is the sum of job wall times through that gate, excluding main-only packaging and skipped jobs. Queue is job creation to start, after dependency waits; the first runner started three seconds after workflow start in both attempts.
+
+| Metric | [Main 48636991501](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/attempts/1) | [PR 48628864644](https://github.com/erp4us-org/erp4us/actions/runs/48628864644/attempts/1) |
+| --- | ---: | ---: |
+| Gate elapsed | 28:02 | 29:33 |
+| Runner time through gate | 70:24 | 68:54 |
+| Slowest default image matrix row | 2:37 (Inventory) | 2:43 (Sales) |
+| Serialized `compose` job | 25:05 | 26:26 |
+| `compose-oidc` job | 5:57 | 6:50 |
+| Per-job queue range | 1–5 s | 2–4 s |
+| Recovery bootstrap / Article delivery / config | 43 / 89 / 43 s | 31 / 85 / 41 s |
+| Material plan through issuance / synthetic browser | 215 / 65 s | 208 / 79 s |
+| NovaMotion v1 / v2 including Automation, reset and scale | 32 / 440 s | 27 / 415 s |
+| Serial Automation image builds (Inventory / Manufacturing / Sales) | 93 / 133 / 56 s | 99 / 188 / 135 s |
+
+Each normal image transfer used about 41–47 MB (312 MB total per consumer). Save plus upload took 2–5 seconds per row; download plus verified load took 9–11 seconds per consumer. The existing npm restore steps took 1–4 seconds. The main Automation build logs show BuildKit cache imports and cached compilation vertices, yet the three build steps still consumed 282 seconds together. The split adds three proof transfers and extra runner setup while allowing the live lanes to overlap.
+
+In the [first split PR attempt](https://github.com/erp4us-org/erp4us/actions/runs/48652725289/attempts/1), all ten matrix rows succeeded. The three proof rows took 1:49, 3:05 and 1:40 respectively (including setup and transfer); their compressed artifacts totaled 137 MB. The four live lanes each queued for two seconds after the matrix. The 3:05 Manufacturing proof row became the matrix prerequisite, compared with the slowest pre-split PR row at 2:43. This is a partial observation; elapsed and runner-time comparisons require a completed successful attempt.
+
+#### Completed split comparison (#475)
+
+[#474](https://github.com/erp4us-org/erp4us/pull/474) merged at `77d581e7cee0ebfc7de93e5ac12cd3705dc2264c`. All selected jobs passed in the compared attempts. Durations are minutes:seconds except where noted. Total elapsed and runner time also include main-only packaging; elapsed ends at the last successful job's completion. Runner time sums job wall times without billing rounding.
+
+| Metric | Baseline PR | [Split PR 48655743634](https://github.com/erp4us-org/erp4us/actions/runs/48655743634/attempts/1) | Baseline main | [Split main 48662258723](https://github.com/erp4us-org/erp4us/actions/runs/48662258723/attempts/1) |
+| --- | ---: | ---: | ---: | ---: |
+| Gate elapsed | 29:33 | 13:29 | 28:02 | 12:18 |
+| Runner time through gate | 68:54 | 54:49 | 70:24 | 55:28 |
+| Total elapsed | 29:33 | 13:29 | 28:43 | 12:56 |
+| Total runner time | 68:54 | 54:49 | 71:29 | 56:16 |
+| Slowest default image matrix row | 2:43 | 1:13 | 2:37 | 1:17 |
+| Slowest split proof matrix row | — | 2:49 | — | 2:37 |
+| Serialized Compose / split business lane | 26:26 | 9:25 | 25:05 | 9:04 |
+| Core / NovaMotion lanes | — | 3:27 / 8:43 | — | 3:50 / 8:33 |
+| OIDC lane | 6:50 | 4:27 | 5:57 | 4:31 |
+| Per-job queue range | 2–4 s | 2–5 s | 1–5 s | 1–4 s |
+
+Gate elapsed fell by 16:04 on the PR and 15:44 on main; gate runner time fell by 14:05 and 14:56 respectively. The business lane finished last in both split attempts. The longest matrix prerequisite was the Manufacturing proof row. Uploads took 1–3 s per row except the main Inventory proof at 12 s. The composite setup step (including download and verified load) took 17–26 s per PR lane and 23–47 s on main; the jobs API reports it as one step, so those numbers are not transfer-only times. NovaMotion v2 took 449 s on the split PR and 415 s on split main; purchase planning and issuance took 205 s and 204 s. Cache and runner conditions also varied, so the differences are observed savings, not isolated causal estimates.
+
+Collect job and step timestamps with `gh api --paginate "repos/erp4us-org/erp4us/actions/runs/<run>/attempts/<attempt>/jobs?per_page=100"`. Keep PR read-only cache runs and main cache-export runs separate. Report p50/p95 only after collecting enough comparable successful samples.
+
+### Development promotion baseline (#475)
+
+In the Alpha.3 Backend sample, the selected [producer](https://github.com/erp4us-org/erp4us/actions/runs/48636991501/attempts/1) started at 20:11:24 UTC; both candidate ZIPs existed by 20:39:53. The [#472 pin PR CI](https://github.com/erp4us-org/erp4us/actions/runs/48643219891/attempts/1) took 25:01 elapsed and 51:06 runner time. Its [main CI](https://github.com/erp4us-org/erp4us/actions/runs/48648149990/attempts/1) took 28:07 elapsed and 55:04 runner time, overlapping approval and publication. Both repeated the seven default image build jobs and the three serial Automation proof builds; cache reuse may have avoided recompilation. Neither supplied the promoted ZIPs.
+
+The [read-only dispatch](https://github.com/erp4us-org/erp4us/actions/runs/48648256974/attempts/1) took 0:41 elapsed / 0:37 runner time. The [publish dispatch](https://github.com/erp4us-org/erp4us/actions/runs/48648688387/attempts/1) took 2:14 elapsed / 2:09 runner time to successful completion at 21:14:37. That is **34:44 from the later qualified ZIP**, or **1:03:13 from producer start**, to the completed Backend receipt. Promotion re-scanned and copied existing images; it built none. These times do not include Workspace publication, Platform assembly or joint verification.
+
+Dispatch-time selection removes both pin-only CI runs from future candidate selection, without shortening required source CI or changing the scan and approval procedure. The 106:10 runner minutes for the historic pin PR and main runs illustrate the work avoided; the main run was concurrent and is not additive elapsed time. The first authorized use should record ZIP readiness, dispatches, approval waits and receipt times. To measure a complete development candidate, also record the later of Backend and Workspace qualification, the selected set, and Platform joint-verification completion. The 15–30 minute target from already qualified images is aspirational; there is no measured post-change publication or complete candidate yet.
+
+### Incremental publication (#496)
+
+Two successful canonical producer samples differed only in `ROADMAP.md`:
+[48691183079](https://github.com/erp4us-org/erp4us/actions/runs/48691183079/attempts/1)
+and [48698376397](https://github.com/erp4us-org/erp4us/actions/runs/48698376397/attempts/1).
+Elapsed from merge ([#481](https://github.com/erp4us-org/erp4us/pull/481),
+[#484](https://github.com/erp4us-org/erp4us/pull/484)) to the Backend ZIP was
+12:37 and 13:06, respectively (3 s and 2 s from merge to run creation).
+The standard Sales build/scan jobs took 1:26 and 1:10; the final packaging
+jobs queued for two and one seconds and ran for 0:11 and 0:13.
+These are producer samples; neither includes dispatch, approval wait,
+promotion, or a Workspace/Platform install.
+
+Local read-only selection of these explicit attempts took **7.9 s** for
+metadata. Fetching and verifying the original
+[previous ZIP](https://github.com/erp4us-org/erp4us/actions/runs/48691183079/artifacts/16477327324)
+and [selected ZIP](https://github.com/erp4us-org/erp4us/actions/runs/48698376397/artifacts/16480786320)
+took **5:19** over the sandbox connection (708 MB combined). With both ZIPs
+already local, verification took **9.0 s**. All seven roles selected the
+older digest, preserving the original build and newer selection identities.
+Trivy 0.76.2 passed all seven older OCI layouts in **2.4 s** with a warm local
+cache. These numbers measure preflight and scan on one pair; they do not
+establish hosted transfer or publication savings. The current-only
+schema 1 handoff over the same selected ZIP was byte-identical to the
+pre-change publisher's handoff.
+
+The [incremental selector](promotion-301/README.md#incremental-selection-496)
+eliminates manual copying of Actions IDs and digest fields. Rehearsals can
+queue independently of the serialized publisher. The existing dry-run
+review, fresh scan and approved publication dispatch remain in place.
+On reuse the selector pays for the earlier archive download and can avoid
+registry copies when the original tags already match. Queue and publish
+savings cannot be measured without an authorized dispatch. The first
+authorized measurement should capture merge, CI start, ZIP readiness,
+selector, both dispatch queues, dry-run finish, approval, final readback,
+Workspace readiness, and exact-set pull-only verification. The 10–20 min
+individual-service and 30–45 min coherent-candidate targets are not
+verified.
+
+### Diagnostics producer reuse measurement (#501)
+
+The [first canonical main attempt with reuse enabled](https://github.com/erp4us-org/erp4us/actions/runs/48792350022/attempts/1)
+at `fe7294ca0e10d8ff3cad6cddef9c3a807fce8f18` found no matching input and
+built Diagnostics. The [row log](https://github.com/erp4us-org/erp4us/actions/runs/48792350022/job/150008627145)
+shows both Cargo compilation vertices hit BuildKit cache. Its new
+[staging ZIP](https://github.com/erp4us-org/erp4us/actions/runs/48792350022/artifacts/16526481385)
+is 47,429,933 bytes, digest
+`sha256:35c04eac2b065dc8c4a9a6d8155a3c21a2e6cf1f3b32ffe259ab0a6f6f55d778`,
+and expires at 2026-12-13 13:29:38 UTC. The archive's recorded Linux amd64
+manifest is `sha256:0036926a46e4550f0d2dd9e9bdb01bda5a43cf7bf988cff1414f8d05f6082e23`.
+The staging artifact is eligible only after the whole producer attempt passes
+and only for matching inputs.
+
+The samples below use ten matrix rows, the same Compose lane structure and
+the default cache namespace on canonical main. Matrix elapsed is from the
+first row's start to the last row's completion; runner time sums row wall
+times without billing rounding. Gate timing uses the same convention as
+the split comparison above. Runner load and source revisions differ.
+
+| Metric | [#474 fresh baseline](https://github.com/erp4us-org/erp4us/actions/runs/48662258723/attempts/1) | [Recent fresh](https://github.com/erp4us-org/erp4us/actions/runs/48758573973/attempts/1) | [Pre-pilot fresh](https://github.com/erp4us-org/erp4us/actions/runs/48782305855/attempts/1) | [Pilot seed, fresh](https://github.com/erp4us-org/erp4us/actions/runs/48792350022/attempts/1) |
+|---|---:|---:|---:|---:|
+| Matrix elapsed | 2:38 | 2:16 | 2:31 | 2:15 |
+| Matrix runner time | 14:18 | 14:01 | 14:11 | 14:08 |
+| Diagnostics row | 1:10 | 1:04 | 1:08 | 1:06 |
+| Diagnostics build, native verification and scan composite | 0:23 | 0:22 | 0:23 | 0:21 |
+| Gate elapsed | 12:18 | 12:21 | 12:38 | pending at measurement |
+| Runner time through gate | 55:28 | 57:28 | 58:24 | pending at measurement |
+
+Manufacturing Automation was the last matrix prerequisite in all four
+samples; the business lane finished last in the three completed gate
+samples. Diagnostics finished 1:09 before the final matrix row in the
+pilot seed. Its selection miss took under a second in the log; the warm
+BuildKit action took about 10 seconds, with a further 9 seconds for Buildx
+setup and 7 for Buildx cleanup. Locally, a read-only ZIP fetch took 32.1
+seconds; hash, extraction and role receipt verification took another 0.4
+seconds with the ZIP on disk, excluding Docker load, scan and job metadata
+lookup. This sandbox transfer already exceeded the avoided hosted BuildKit
+and Buildx steps in that sample. The network paths differ, so it does not
+establish a hosted runner-time regression or saving. Keep the one-role pilot
+and compare hosted hit overhead before expanding archive retrieval.
+
+The context reduction removes 12 tracked files (43,052 bytes) from the
+shared SDK compatibility snapshots. The [first #502 Diagnostics PR row](https://github.com/erp4us-org/erp4us/actions/runs/48792966052/job/150010699570)
+built and scanned successfully and reported 2.71 MB of context vs 2.75 MB
+in the pilot seed. Both `COPY . .` vertices ran on that PR after the change.
+This is context evidence; PR and main cache modes differ and the row timing
+is not a savings estimate.
+
+No naturally occurring unchanged qualified main run was available at
+measurement; zero skipped BuildKit builds were observed. The existing
+read-only [CI dispatch](https://github.com/erp4us-org/erp4us/actions/workflows/ci.yml)
+is `main`, `cache_namespace=v1`, `article_baseline=false`
+(`gh workflow run ci.yml --ref main -f cache_namespace=v1 -f article_baseline=false`).
+Use it only while a matching successful attempt's fresh staging artifact is
+unexpired. After a context change, first let a canonical run seed the new
+context; the prior ZIP cannot prove it. `benchmark-v1` disables selection
+and uses a different cache namespace, so a cold benchmark is not a matched
+warm fallback. This rehearsal was not dispatched for #501.
+
+On a hit, record selector duration (including download, validation and
+load), the skipped BuildKit step, fresh scan and `-reused` staging receipt,
+and verify the selected manifest was loaded in all Compose lanes. Compare
+matrix elapsed, summed runner time and gate critical path with a fresh
+default-namespace run under comparable conditions. If hosted retrieval plus
+validation is slower than the warm build's avoided work, prefer the warm
+build for this role rather than adding selectors. Receipt and exact-image
+checks apply in either case.
+
+### Historical baseline
 
 Times below exclude the wait before Actions starts. These are complete successful runs on GitHub-hosted runners before this change.
 

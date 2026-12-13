@@ -1,0 +1,151 @@
+//! Deterministic multi-level explosion of one explicitly chosen released revision.
+use super::{
+    Api, Issue, Reply,
+    engine::{Total, TreeNode, explode, label},
+    model::{BomDoc, Source, Status},
+    parse_as_of, path_key, query, recipes, require, store, within,
+};
+use crate::{App, PLAN_READ, bom::valid_sku};
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode, Uri},
+};
+use serde::{Deserialize, Serialize};
+
+const MAX_QUANTITY: u64 = 1_000_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Params {
+    sku: String,
+    revision: Option<String>,
+    quantity: Option<String>,
+    view: Option<String>,
+    as_of: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Root {
+    sku: String,
+    revision: String,
+    identifier: String,
+    name: String,
+    source: Source,
+}
+
+#[derive(Serialize)]
+pub(super) struct Explosion {
+    /// Gross BOM requirement: no stock, reservation, receipt or purchasing is considered.
+    basis: &'static str,
+    root: Root,
+    quantity: String,
+    unit: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    as_of: Option<String>,
+    edges: usize,
+    depth: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tree: Option<Vec<TreeNode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    materials: Option<Vec<Total>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assemblies: Option<Vec<Total>>,
+}
+
+pub(super) async fn explode_revision(
+    State(app): State<App>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Reply<Json<Explosion>> {
+    let scope = require(&app, &headers, PLAN_READ)?;
+    let params: Params = query(&uri)?;
+    let as_of = parse_as_of(params.as_of.as_deref())?;
+    let invalid = |detail: &'static str| Api::new(StatusCode::BAD_REQUEST, "invalid_query", detail);
+    if !valid_sku(&params.sku) {
+        return Err(invalid("Invalid sku"));
+    }
+    let quantity = match params.quantity.as_deref() {
+        None => 1,
+        Some(text) => text
+            .parse::<u64>()
+            .ok()
+            .filter(|value| {
+                (1..=MAX_QUANTITY).contains(value) && text.bytes().all(|b| b.is_ascii_digit())
+            })
+            .ok_or_else(|| invalid("quantity must be a whole number from 1 to 1000000"))?,
+    };
+    let (tree, materials, assemblies) = match params.view.as_deref() {
+        None | Some("full") => (true, true, true),
+        Some("tree") => (true, false, false),
+        Some("summary") => (false, true, true),
+        _ => return Err(invalid("view must be full, tree or summary")),
+    };
+    if let Some(revision) = &params.revision {
+        path_key(&params.sku, revision)?;
+    }
+    within(async {
+        let mut candidates: Vec<BomDoc> = recipes(&app, scope, Vec::new())
+            .await?
+            .into_values()
+            .filter(|document| document.sku == params.sku)
+            .collect();
+        let mut filter = store::base(scope);
+        filter.insert("sku", &params.sku);
+        filter.insert("status", Status::Released.name());
+        candidates.extend(store::collect(&app.boms, filter).await?);
+        let root = match &params.revision {
+            Some(revision) => candidates
+                .into_iter()
+                .find(|document| document.revision == *revision)
+                .ok_or_else(|| Api::not_found("No such released BOM revision"))?,
+            None => {
+                candidates.retain(|document| document.applicable(as_of));
+                match candidates.len() {
+                    0 => return Err(Api::not_found("No applicable released BOM revision")),
+                    1 => candidates.remove(0),
+                    _ => {
+                        let issues = candidates
+                            .iter()
+                            .map(|document| {
+                                let mut issue = Issue::error(
+                                    "candidate_revision",
+                                    Some(&document.sku),
+                                    format!("{} is applicable", label(&document.key())),
+                                );
+                                issue.revision = Some(document.revision.clone());
+                                issue
+                            })
+                            .collect();
+                        return Err(Api::conflict(
+                            "ambiguous_revision",
+                            "Several released revisions apply; choose one with the revision parameter",
+                        )
+                        .with_issues(issues));
+                    }
+                }
+            }
+        };
+        let all = recipes(&app, scope, root.pinned().collect()).await?;
+        let result = explode(&all, &root, quantity, as_of)?;
+        Ok(Json(Explosion {
+            basis: "gross",
+            root: Root {
+                identifier: label(&root.key()),
+                sku: root.sku.clone(),
+                revision: root.revision.clone(),
+                name: root.name.clone(),
+                source: root.source,
+            },
+            quantity: quantity.to_string(),
+            unit: super::model::UNIT,
+            as_of: params.as_of.clone(),
+            edges: result.edges,
+            depth: result.depth,
+            tree: tree.then_some(result.tree),
+            materials: materials.then_some(result.materials),
+            assemblies: assemblies.then_some(result.assemblies),
+        }))
+    })
+    .await
+}

@@ -5,6 +5,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+EXECUTION_PROOF = "ERP4US_EXECUTION_PROOF_BUILD=1"
+AUTOMATION_IMAGES = (
+    ("inventory", "inventory-receiving-proof", f"ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=1\n{EXECUTION_PROOF}"),
+    ("manufacturing", "manufacturing-automation-proof", EXECUTION_PROOF),
+    ("sales", "sales-automation-proof", EXECUTION_PROOF),
+)
 
 
 def read_catalog(root=ROOT):
@@ -34,16 +40,21 @@ def main():
     entries = [entry for entry in read_catalog() if not entry.get("optional")]
     if sys.argv[1:] == ["names"]:
         print("\n".join(e["service"] for e in entries))
+    elif sys.argv[1:] == ["proof-names"]:
+        print("\n".join(image for _, image, _ in AUTOMATION_IMAGES))
     elif not sys.argv[1:]:
-        print("compose=" + json.dumps({"include": [
-            {"service": e["service"]} for e in entries
-        ]}, separators=(",", ":")))
+        runtime = [{"service": e["service"], "image": e["service"]} for e in entries]
+        proofs = [
+            {"service": service, "image": image, "proof-args": args}
+            for service, image, args in AUTOMATION_IMAGES
+        ]
+        print("compose=" + json.dumps({"include": runtime + proofs}, separators=(",", ":")))
         print("arm=" + json.dumps({"include": [
             {"service": e["service"], "arch": "arm64", "runner": "ubuntu-24.04-arm"}
             for e in entries if "arm64" in e["architectures"]
         ]}, separators=(",", ":")))
     else:
-        raise ValueError("Use no arguments for matrices or 'names' for the service list")
+        raise ValueError("Use no arguments for matrices, 'names' for services or 'proof-names' for Automation images")
 
 
 if __name__ == "__main__":

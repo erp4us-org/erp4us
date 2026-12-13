@@ -1,5 +1,4 @@
 use super::{
-    PREVIEW_SCOPE,
     completion::{
         fact::ActorKind,
         store::{Store, relay::Relay},
@@ -40,12 +39,14 @@ fn check_inventory_peer(raw: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn completer(raw: &str) -> io::Result<CompletionActorBinding> {
+fn completer(
+    raw: &str,
+    (tenant, organization): (Uuid, Uuid),
+) -> io::Result<CompletionActorBinding> {
     let actor = Uuid::try_parse(raw)
         .ok()
         .filter(|id| !id.is_nil() && id.to_string() == raw)
         .ok_or_else(|| io::Error::other("Invalid ERP4US_MFG_COMPLETER_ACTOR_ID"))?;
-    let (tenant, organization) = PREVIEW_SCOPE;
     Ok(CompletionActorBinding {
         scope: Scope {
             tenant,
@@ -56,20 +57,23 @@ fn completer(raw: &str) -> io::Result<CompletionActorBinding> {
     })
 }
 
-pub(crate) async fn router(db: Database, auth: Auth) -> io::Result<Router> {
+pub(crate) async fn router(db: Database, auth: Auth, scope: (Uuid, Uuid)) -> io::Result<Router> {
     check_inventory_peer(&required("ERP4US_INVENTORY_PEER")?)?;
-    let binding = completer(&required("ERP4US_MFG_COMPLETER_ACTOR_ID")?)?;
+    let binding = completer(&required("ERP4US_MFG_COMPLETER_ACTOR_ID")?, scope)?;
     let store = open_store(db).await?;
     Ok(http::router(
         store,
         auth,
-        PREVIEW_SCOPE,
+        scope,
         |request| peer::observe(INVENTORY_PEER, request),
         vec![binding],
     ))
 }
 
-pub(crate) async fn completion_relay(db: Database) -> io::Result<()> {
+pub(crate) async fn completion_relay(
+    db: Database,
+    (tenant, organization): (Uuid, Uuid),
+) -> io::Result<()> {
     let url = required("NATS_URL")?;
     let password = required("NATS_PASSWORD")?;
     if url.contains('@') || password.is_empty() {
@@ -108,7 +112,6 @@ pub(crate) async fn completion_relay(db: Database) -> io::Result<()> {
         biased;
         result = shutdown => result,
         result = async {
-            let (tenant, organization) = PREVIEW_SCOPE;
             let relay = Relay::open(&store, tenant, organization).await
                 .map_err(|_| io::Error::other("Could not initialize Manufacturing completion outbox"))?;
             tracing::info!("Manufacturing completion relay started");
@@ -142,6 +145,7 @@ async fn shutdown() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run_release::AUTOMATION_SCOPE;
 
     #[test]
     fn inventory_peer_is_fixed_to_the_isolated_service() {
@@ -162,15 +166,15 @@ mod tests {
     #[test]
     fn completer_needs_a_canonical_non_nil_uuid_and_is_attributed_as_user() {
         let id = Uuid::new_v4();
-        let binding = completer(&id.to_string()).unwrap();
+        let binding = completer(&id.to_string(), AUTOMATION_SCOPE).unwrap();
         assert_eq!(binding.scope.actor, id);
         assert_eq!(
             (binding.scope.tenant, binding.scope.organization),
-            PREVIEW_SCOPE
+            AUTOMATION_SCOPE
         );
         assert_eq!(binding.kind, ActorKind::User);
-        assert!(completer(&id.simple().to_string()).is_err());
-        assert!(completer(&Uuid::nil().to_string()).is_err());
-        assert!(completer(" ").is_err());
+        assert!(completer(&id.simple().to_string(), AUTOMATION_SCOPE).is_err());
+        assert!(completer(&Uuid::nil().to_string(), AUTOMATION_SCOPE).is_err());
+        assert!(completer(" ", AUTOMATION_SCOPE).is_err());
     }
 }

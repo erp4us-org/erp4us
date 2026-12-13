@@ -1,32 +1,37 @@
 use crate::{
     line_key,
-    netting::{self, GrossPlan, Item, NetError, NetRow, Node},
+    netting::{self, Item, NetError, NetRow, Node},
+    owner_http,
     preview::{self, Warehouse},
     query::{Inventory, authorize},
+    stock_admission,
 };
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
 };
 use erp4us_identity::Scope;
+use erp4us_manufacturing::{
+    GROSS_REQUIREMENTS_PATH, GrossRequirements, GrossRequirementsDemand, WholeEa,
+};
+use erp4us_owner_http::{Method, Request, Scope as OwnerScope};
 use futures_util::FutureExt;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::Request;
-use hyper_util::rt::TokioIo;
 use mongodb::{
     ClientSession, Collection, Database,
     bson::{self, Bson, Document, doc},
-    error::Error,
+    error::{Error, Result as MongoResult},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
+mod exact;
+pub(crate) use exact::saved::relay::run as relay_exact;
 pub(super) mod handoff;
+pub(super) mod shortage_notification;
 pub(super) mod shortages;
 
 #[cfg(any(test, feature = "preview-execution-proof"))]
@@ -100,6 +105,64 @@ struct Record {
     plan: Plan,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlanPath {
+    Legacy,
+    Exact,
+}
+
+pub(crate) enum PathError {
+    OtherMajor,
+    Invalid,
+}
+
+impl From<PathError> for StatusCode {
+    fn from(error: PathError) -> Self {
+        match error {
+            PathError::OtherMajor => Self::NOT_FOUND,
+            PathError::Invalid => UNAVAILABLE,
+        }
+    }
+}
+
+fn plan_path(record: &Document) -> Result<PlanPath, PathError> {
+    let path = match record.get("planningPath") {
+        None => Ok(PlanPath::Legacy),
+        Some(Bson::String(path)) if path == "legacy-v1" => Ok(PlanPath::Legacy),
+        Some(Bson::String(path)) if path == "exact-v2" => Ok(PlanPath::Exact),
+        _ => Err(PathError::Invalid),
+    }?;
+    match (path, record.get("schemaVersion")) {
+        (PlanPath::Legacy, None | Some(Bson::Int32(1)))
+        | (PlanPath::Exact, Some(Bson::Int32(2))) => Ok(path),
+        _ => Err(PathError::Invalid),
+    }
+}
+
+pub(crate) fn require_legacy(record: &Document) -> Result<(), PathError> {
+    match plan_path(record)? {
+        PlanPath::Legacy
+            if !record.contains_key("exactPlan") && !record.contains_key("exactSavedPlan") =>
+        {
+            Ok(())
+        }
+        PlanPath::Legacy => Err(PathError::Invalid),
+        PlanPath::Exact => Err(PathError::OtherMajor),
+    }
+}
+
+fn legacy_record<T: serde::de::DeserializeOwned>(record: Document) -> Result<T, StatusCode> {
+    require_legacy(&record)?;
+    bson::from_document(record).map_err(|_| UNAVAILABLE)
+}
+
+fn admitted_path(record: &Document, requested: PlanPath) -> Result<(), StatusCode> {
+    if plan_path(record)? != requested {
+        return Err(CONFLICT);
+    }
+    Ok(())
+}
+
 struct Demand {
     order: Uuid,
     line: Uuid,
@@ -159,29 +222,77 @@ fn key(scope: Scope, order: Uuid, line: Uuid) -> Result<Document, StatusCode> {
     ))
 }
 
-fn plans(db: &Database) -> Collection<Record> {
+fn plans(db: &Database) -> Collection<Document> {
     db.collection("material_plans")
+}
+
+fn plan_filter(id: &Document, automation: Option<Warehouse>) -> Document {
+    let mut filter = doc! {"_id": id};
+    if let Some(warehouse) = automation {
+        filter.insert("plan.warehouse_id", warehouse.id.to_string());
+    }
+    filter
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum PlanView {
+    Legacy(Plan),
+    Exact(exact::Plan),
+    ExactSaved(exact::saved::View),
 }
 
 pub(super) async fn get(
     State(state): State<Inventory>,
     headers: HeaderMap,
     Path((order, line)): Path<(Uuid, Uuid)>,
-) -> Result<Json<Plan>, StatusCode> {
-    let scope = authorize(&state.auth, &headers, READ)?;
+) -> Result<Json<PlanView>, StatusCode> {
+    read(&state, &headers, order, line, PlanPath::Legacy)
+        .await
+        .map(Json)
+}
+
+async fn read(
+    state: &Inventory,
+    headers: &HeaderMap,
+    order: Uuid,
+    line: Uuid,
+    path: PlanPath,
+) -> Result<PlanView, StatusCode> {
+    let scope = authorize(&state.auth, headers, READ)?;
     let id = key(scope, order, line)?;
-    plans(&state.db)
-        .find_one(doc! {"_id": id})
+    let selector = plan_filter(&id, state.automation_warehouse_for(scope)?);
+    let record = plans(&state.db)
+        .find_one(selector)
         .await
         .map_err(|_| UNAVAILABLE)?
-        .map(|record| Json(record.plan))
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    project(record, order, line, path)
+}
+
+fn project(
+    record: Document,
+    order: Uuid,
+    line: Uuid,
+    path: PlanPath,
+) -> Result<PlanView, StatusCode> {
+    if plan_path(&record)? != path {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    match path {
+        PlanPath::Legacy => Ok(PlanView::Legacy(legacy_record::<Record>(record)?.plan)),
+        PlanPath::Exact if record.contains_key("exactSavedPlan") => {
+            exact::saved::read(&record, order, line).map(PlanView::ExactSaved)
+        }
+        PlanPath::Exact => exact::read(record, order, line).map(PlanView::Exact),
+    }
 }
 
 pub(super) async fn create(
     State(state): State<Inventory>,
     headers: HeaderMap,
     Path((order, line)): Path<(Uuid, Uuid)>,
+    Extension(notification_scope): Extension<Option<Scope>>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Plan>), StatusCode> {
     let scope = authorize(&state.auth, &headers, CREATE)?;
@@ -190,32 +301,33 @@ pub(super) async fn create(
         return Err(StatusCode::BAD_REQUEST);
     }
     let id = key(scope, order, line)?;
+    let automation = state.automation_warehouse_for(scope)?;
+    let selector = plan_filter(&id, automation);
     if let Some(record) = plans(&state.db)
-        .find_one(doc! {"_id": &id})
+        .find_one(selector)
         .await
         .map_err(|_| UNAVAILABLE)?
     {
-        return Ok((StatusCode::OK, Json(record.plan)));
+        admitted_path(&record, PlanPath::Legacy)?;
+        return Ok((StatusCode::OK, Json(legacy_record::<Record>(record)?.plan)));
     }
+    let selector = state.reservation_filter(scope, &id)?;
     let row = preview::reservations(&state.db)
-        .find_one(doc! {"_id": &id, "sourceEventId": {"$exists": true}})
+        .find_one(selector)
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let demand = Demand::read(scope, order, line, &row).ok_or(UNAVAILABLE)?;
+    if demand.warehouse == preview::AUTOMATION_WAREHOUSE && automation.is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if demand.pieces == 0 || row.contains_key("cancellation") {
         return Err(CONFLICT);
     }
     let tree = fetch_pinned(&headers, scope, &demand).await?;
-    let (plan, created) = persist(&state.db, scope, id, &demand, &tree)
+    let (plan, created) = persist(&state.db, scope, id, &demand, &tree, notification_scope)
         .await
-        .map_err(|error| match error.get_custom::<PlanningFailure>() {
-            Some(
-                PlanningFailure::LineChanged
-                | PlanningFailure::Net(NetError::InvalidStructure | NetError::QuantityLimit),
-            ) => CONFLICT,
-            _ => UNAVAILABLE,
-        })?;
+        .map_err(planning_status)?;
     Ok((
         if created {
             StatusCode::CREATED
@@ -226,6 +338,19 @@ pub(super) async fn create(
     ))
 }
 
+fn planning_status(error: Error) -> StatusCode {
+    if let Some(status) = error.get_custom::<StatusCode>() {
+        return *status;
+    }
+    match error.get_custom::<PlanningFailure>() {
+        Some(
+            PlanningFailure::LineChanged
+            | PlanningFailure::Net(NetError::InvalidStructure | NetError::QuantityLimit),
+        ) => CONFLICT,
+        _ => UNAVAILABLE,
+    }
+}
+
 async fn fetch_pinned(
     headers: &HeaderMap,
     scope: Scope,
@@ -234,55 +359,33 @@ async fn fetch_pinned(
     let bearer = headers
         .get(header::AUTHORIZATION)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let document = serde_json::to_vec(&serde_json::json!({
-        "sku": &demand.root.sku, "revision": &demand.root.revision, "pieces": demand.pieces.to_string(),
-    })).map_err(|_| UNAVAILABLE)?;
-    let request = Request::post("/v1/manufacturing/requirements:preview")
-        .header(header::HOST, "manufacturing")
-        .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, bearer)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(erp4us_identity::TENANT_HEADER, scope.tenant.to_string())
-        .header(
-            erp4us_identity::ORGANIZATION_HEADER,
-            scope.organization.to_string(),
-        )
-        .body(Full::new(Bytes::from(document)))
+    let revision = demand.root.revision.as_deref().ok_or(UNAVAILABLE)?;
+    let pieces = NonZeroU64::try_from(u64::try_from(demand.pieces).map_err(|_| UNAVAILABLE)?)
         .map_err(|_| UNAVAILABLE)?;
-    timeout(Duration::from_secs(3), async move {
-        // Fixed Compose peer and path; there is no browser-provided destination or redirect.
-        let socket = TcpStream::connect(("manufacturing", 8090))
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        let mut task = JoinSet::new();
-        task.spawn(connection);
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        match response.status() {
-            StatusCode::OK => {
-                let body = Limited::new(response.into_body(), 262_144)
-                    .collect()
-                    .await
-                    .map_err(|_| UNAVAILABLE)?;
-                let plan: GrossPlan =
-                    serde_json::from_slice(&body.to_bytes()).map_err(|_| UNAVAILABLE)?;
-                plan.checked(&demand.root, demand.pieces)
-                    .map_err(|_| CONFLICT)
-            }
-            StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => {
-                Err(CONFLICT)
-            }
-            status @ (StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => Err(status),
-            _ => Err(UNAVAILABLE),
+    let preview = GrossRequirementsDemand::new(&demand.root.sku, revision, WholeEa::new(pieces))
+        .map_err(|_| UNAVAILABLE)?;
+    let request = Request::encode(Method::Post, GROSS_REQUIREMENTS_PATH.into(), Some(&preview))
+        .map_err(|_| UNAVAILABLE)?;
+    let scope = OwnerScope {
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+    };
+    let peer = owner_http::peer("manufacturing:8090", "manufacturing")?;
+    let reply = peer
+        .send(bearer, scope, request, 256 * 1024, &[200])
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    match StatusCode::from_u16(reply.response.status).map_err(|_| UNAVAILABLE)? {
+        StatusCode::OK => {
+            let plan: GrossRequirements = reply.response.decode().map_err(|_| UNAVAILABLE)?;
+            netting::checked(plan, &demand.root, demand.pieces).map_err(|_| CONFLICT)
         }
-    })
-    .await
-    .map_err(|_| UNAVAILABLE)?
+        StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => {
+            Err(CONFLICT)
+        }
+        status @ (StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => Err(status),
+        _ => Err(UNAVAILABLE),
+    }
 }
 
 async fn persist(
@@ -291,6 +394,7 @@ async fn persist(
     id: Document,
     demand: &Demand,
     tree: &[Node],
+    notification_scope: Option<Scope>,
 ) -> mongodb::error::Result<(Plan, bool)> {
     let plan_id = Uuid::new_v4();
     let created_at = OffsetDateTime::now_utc()
@@ -310,6 +414,7 @@ async fn persist(
         plans: plans(db),
         reservations: preview::reservations(db),
         balances: db.collection("balances"),
+        db,
         id,
         demand,
         tree,
@@ -318,18 +423,16 @@ async fn persist(
         plan_id,
         created_at,
         actor: scope.actor,
+        notification_scope,
     };
-    let mut session = db.client().start_session().await?;
-    session
-        .start_transaction()
-        .and_run(ctx, |session, ctx| commit_plan(session, ctx).boxed())
-        .await
+    stock_admission::transaction(db, ctx, |session, ctx| commit_plan(session, ctx).boxed()).await
 }
 
 struct PlanTransaction<'a> {
-    plans: Collection<Record>,
+    plans: Collection<Document>,
     reservations: Collection<Document>,
     balances: Collection<Document>,
+    db: &'a Database,
     id: Document,
     demand: &'a Demand,
     tree: &'a [Node],
@@ -338,6 +441,7 @@ struct PlanTransaction<'a> {
     plan_id: Uuid,
     created_at: String,
     actor: Uuid,
+    notification_scope: Option<Scope>,
 }
 
 #[cfg(test)]
@@ -346,7 +450,7 @@ pub(crate) async fn plan_for_execution_fixture(
     scope: Scope,
     order: Uuid,
     line: Uuid,
-    gross: GrossPlan,
+    gross: GrossRequirements,
 ) -> Uuid {
     let id = key(scope, order, line).unwrap();
     let row = preview::reservations(db)
@@ -355,38 +459,21 @@ pub(crate) async fn plan_for_execution_fixture(
         .unwrap()
         .unwrap();
     let demand = Demand::read(scope, order, line, &row).unwrap();
-    let tree = gross.checked(&demand.root, demand.pieces).unwrap();
-    let (plan, created) = persist(db, scope, id, &demand, &tree).await.unwrap();
+    let tree = netting::checked(gross, &demand.root, demand.pieces).unwrap();
+    let (plan, created) = persist(db, scope, id, &demand, &tree, None).await.unwrap();
     assert!(created);
     plan.id
 }
 
-async fn commit_plan(
+async fn claim_reservation(
     session: &mut ClientSession,
-    ctx: &PlanTransaction<'_>,
-) -> mongodb::error::Result<(Plan, bool)> {
-    let PlanTransaction {
-        plans,
-        reservations,
-        balances,
-        id,
-        demand,
-        tree,
-        stock_keys,
-        selectors,
-        plan_id,
-        created_at,
-        actor,
-    } = ctx;
-    if let Some(existing) = plans
-        .find_one(doc! {"_id": id})
-        .session(&mut *session)
-        .await?
-    {
-        return Ok((existing.plan, false));
-    }
-    // The input must still be the exact open reservation used to resolve
-    // the pinned BOM. Writing the same row serializes competing commands.
+    reservations: &Collection<Document>,
+    id: &Document,
+    demand: &Demand,
+    plan_id: Uuid,
+) -> MongoResult<()> {
+    // Both planning paths serialize on the same open reservation and insert
+    // under the same material_plans _id in this transaction.
     let claimed = reservations
         .update_one(
             doc! {
@@ -400,6 +487,47 @@ async fn commit_plan(
         .await?;
     if claimed.matched_count != 1 {
         return Err(Error::custom(PlanningFailure::LineChanged));
+    }
+    Ok(())
+}
+
+async fn commit_plan(
+    session: &mut ClientSession,
+    ctx: &PlanTransaction<'_>,
+) -> mongodb::error::Result<(Plan, bool)> {
+    let PlanTransaction {
+        plans,
+        reservations,
+        balances,
+        db,
+        id,
+        demand,
+        tree,
+        stock_keys,
+        selectors,
+        plan_id,
+        created_at,
+        actor,
+        notification_scope,
+    } = ctx;
+    if let Some(existing) = plans
+        .find_one(doc! {"_id": id})
+        .session(&mut *session)
+        .await?
+    {
+        admitted_path(&existing, PlanPath::Legacy).map_err(Error::custom)?;
+        let record: Record = legacy_record(existing).map_err(Error::custom)?;
+        if demand.warehouse == preview::AUTOMATION_WAREHOUSE
+            && record.plan.warehouse_id != demand.warehouse.id
+        {
+            return Err(Error::custom(PlanningFailure::LineChanged));
+        }
+        return Ok((record.plan, false));
+    }
+    claim_reservation(session, reservations, id, demand, *plan_id).await?;
+    stock_admission::legacy(db, &demand.source_stock, session).await?;
+    for stock in selectors {
+        stock_admission::legacy(db, stock, session).await?;
     }
     let mut available = BTreeMap::new();
     let mut cursor = balances
@@ -418,7 +546,10 @@ async fn commit_plan(
             sku: key.get_str("catalogSku").map_err(Error::custom)?.into(),
             revision,
         };
-        available.insert(item, row.get_i32("available").map_err(Error::custom)?);
+        available.insert(
+            item,
+            crate::legacy_stock::available(&row).map_err(Error::custom)?,
+        );
     }
     let rows = netting::allocate(tree, demand.pieces, available)
         .map_err(|error| Error::custom(PlanningFailure::Net(error)))?;
@@ -472,15 +603,22 @@ async fn commit_plan(
         production,
         materials,
     };
-    plans
-        .clone_with_type::<Document>()
-        .insert_one(doc! {
-            "_id": id, "schemaVersion": 1, "createdBy": actor.to_string(),
-            "structure": bson::to_bson(tree).map_err(Error::custom)?,
-            "plan": bson::to_document(&plan).map_err(Error::custom)?,
-        })
-        .session(session)
-        .await?;
+    let mut record = doc! {
+        "_id": id, "schemaVersion": 1, "planningPath": "legacy-v1", "createdBy": actor.to_string(),
+        "structure": bson::to_bson(tree).map_err(Error::custom)?,
+        "plan": bson::to_document(&plan).map_err(Error::custom)?,
+    };
+    if let Some(scope) = notification_scope
+        && scope.tenant == demand.warehouse.tenant
+        && scope.organization == demand.warehouse.organization
+        && let Some(pending) = shortage_notification::prepare(db, session, *scope, &plan).await?
+    {
+        record.insert(
+            "shortageNotification",
+            bson::to_document(&pending).map_err(Error::custom)?,
+        );
+    }
+    plans.insert_one(record).session(session).await?;
     Ok((plan, true))
 }
 
@@ -501,7 +639,20 @@ mod tests {
         let plan: Plan = serde_json::from_value(view.clone()).unwrap();
         let record = doc! { "plan": bson::to_document(&plan).unwrap() };
         let wire = bson::to_vec(&record).unwrap();
-        let decoded: Record = bson::from_slice(&wire).unwrap();
+        let decoded: Record = legacy_record(bson::from_slice(&wire).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(decoded.plan).unwrap(), view);
+
+        let mut marked = record;
+        marked.insert("planningPath", "legacy-v1");
+        assert!(legacy_record::<Record>(marked.clone()).is_ok());
+        // Even a numerically compatible plan cannot be read in the wrong major.
+        marked.insert("planningPath", "exact-v2");
+        marked.insert("schemaVersion", 2);
+        assert_eq!(
+            legacy_record::<Record>(marked.clone()).err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        marked.insert("planningPath", Bson::Null);
+        assert_eq!(legacy_record::<Record>(marked).err(), Some(UNAVAILABLE));
     }
 }

@@ -100,9 +100,17 @@ jobs:
           "$RUNNER_TEMP/observer-venv/bin/python" tests/integration/observer_registry.py
       - name: Check the explicitly opt-in receiving proof binary
         run: cargo clippy --locked -p inventory --all-targets --features preview-receiving-proof -- -D warnings
+      - name: Check the joined production proof binaries
+        run: |
+          cargo clippy --locked -p inventory --all-targets --features preview-receiving-proof,preview-execution-proof -- -D warnings
+          cargo clippy --locked -p manufacturing --all-targets --features preview-execution-proof -- -D warnings
       - name: Exercise Inventory reservation and replay on a replica set
         run: cargo build --locked -p inventory && python3 tests/integration/inventory.py
+      - name: Exercise the scoped Workspace shortage inbox on MongoDB and JetStream
+        run: '"$RUNNER_TEMP/observer-venv/bin/python" tests/integration/workspace_shortage_inbox.py'
       - name: Exercise authorized workspace intent with synthetic HTTP and pinned HTTPS models
+        env:
+          ERP4US_TEST_SCOPED_DEMO: '1'
         run: '"$RUNNER_TEMP/observer-venv/bin/python" tests/integration/workspace_intent.py'
       - name: Exercise Inventory receipt atomicity and durable recovery on replica sets
         run: python3 tests/integration/inventory_receipt.py
@@ -112,10 +120,16 @@ jobs:
         run: python3 tests/integration/sales_dispatch.py
       - name: Post and observe a joined dispatch over scoped JetStream
         run: python3 tests/integration/joined_dispatch.py
-      - name: Check synthetic receipt identity isolation without starting a provider
+      - name: Check synthetic Preview and scoped Demo identity isolation without starting a provider
         run: python3 tests/integration/preview_receiving_identity.py
       - name: Exercise Procurement draft creation and lookup on a replica set
         run: cargo build --locked -p procurement && python3 tests/integration/procurement.py
+      - name: Exercise Article images, lifecycle and catalog on a replica set and a real S3-compatible store
+        run: cargo build --locked -p master-data && python3 tests/integration/article_pim.py
+      - name: Exercise configurable Article attributes and facets on a replica set
+        run: cargo build --locked -p master-data && python3 tests/integration/article_attributes.py
+      - name: Exercise Manufacturing BOM authoring, explosion and where-used on a replica set
+        run: cargo build --locked -p manufacturing -p master-data && python3 tests/integration/bom_structure.py
       - name: Exercise the workspace broker test against real NATS
         run: |
           sh scripts/init-dev.sh
@@ -184,109 +198,116 @@ jobs:
   compose-images:
     needs: [impact, infra]
     if: ${{ !cancelled() && needs.infra.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
-    name: compose-images (${{ matrix.service }})
+    name: compose-images (${{ matrix.image }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
-      SERVICE: ${{ matrix.service }}
+      IMAGE: ${{ matrix.image }}
+      TRANSFER: ${{ matrix.proof-args && 'compose-proof' || 'compose-image' }}-${{ matrix.image }}-${{ github.sha }}-${{ github.run_attempt }}
+      SELECT_DIAGNOSTICS: ${{ matrix.image == 'diagnostics' && !matrix.proof-args && github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (inputs.cache_namespace || 'v1') == 'v1' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.infra.outputs.compose-matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ env.SELECT_DIAGNOSTICS == 'true' && '0' || '1' }}
       - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
         with:
           version: v28.5.2
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
           set-host: true
+      - name: Select a qualified Diagnostics archive
+        id: reuse
+        if: env.SELECT_DIAGNOSTICS == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if timeout 90s python3 scripts/quality/select-runtime-reuse.py "$RUNNER_TEMP/diagnostics-reuse"; then
+            echo "path=$RUNNER_TEMP/diagnostics-reuse" >> "$GITHUB_OUTPUT"
+          else
+            echo "Diagnostics OCI reuse miss; building and testing normally"
+          fi
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        if: steps.reuse.outputs.path == ''
         with:
           version: v0.31.1
           cache-binary: false
           driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
-      - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
-      - name: Build and verify the exact native runtime once
+      - if: '!matrix.proof-args'
+        run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
+      - name: Build or reuse and verify the exact native runtime
+        if: '!matrix.proof-args'
         uses: ./.github/actions/runtime-image
         with:
           service: ${{ matrix.service }}
           arch: amd64
+          evidence-suffix: -${{ github.run_attempt }}
           candidate-input: ${{ runner.temp }}/backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}
+          reuse-input: ${{ steps.reuse.outputs.path }}
           cache-from: type=gha,scope=${{ matrix.service }}-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope={0}-{1}', matrix.service, env.CACHE_NAMESPACE) || '' }}
+      - name: Build the isolated Automation proof image once
+        if: matrix.proof-args
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: services/${{ matrix.service }}/Dockerfile
+          tags: erp4us-ci-${{ matrix.image }}:latest
+          platforms: linux/amd64
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          build-args: ${{ matrix.proof-args }}
+          load: true
+          cache-from: |
+            ${{ matrix.service == 'inventory' && format('type=gha,scope=inventory-receiving-proof-{0}', env.CACHE_NAMESPACE) || '' }}
+            type=gha,scope=${{ matrix.service }}-${{ env.CACHE_NAMESPACE }}
       - name: Save exact image for same-run Compose jobs
-        run: bash scripts/quality/compose-image-artifact.sh save "$RUNNER_TEMP/compose-image-$SERVICE-$GITHUB_SHA" "$SERVICE"
+        env:
+          STANDARD_DIAGNOSTICS: ${{ matrix.image == 'diagnostics' && !matrix.proof-args }}
+        run: |
+          if [[ "$STANDARD_DIAGNOSTICS" == true ]]; then
+            cp -al -- "$RUNNER_TEMP/backend-runtime-input-$GITHUB_RUN_ATTEMPT-$IMAGE" "$RUNNER_TEMP/$TRANSFER"
+          else
+            bash scripts/quality/compose-image-artifact.sh save "$RUNNER_TEMP/$TRANSFER" "$IMAGE"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: compose-image-${{ matrix.service }}-${{ github.sha }}
-          path: ${{ runner.temp }}/compose-image-${{ matrix.service }}-${{ github.sha }}
+          name: ${{ env.TRANSFER }}
+          path: ${{ runner.temp }}/${{ env.TRANSFER }}
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
-          overwrite: true
       - name: Stage exact OCI input for this main run attempt
-        if: github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: ${{ !matrix.proof-args && github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}
+          name: backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}${{ steps.reuse.outputs.path && '-reused' || '' }}
           path: ${{ runner.temp }}/backend-runtime-input-${{ github.run_attempt }}-${{ matrix.service }}
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
 
-  compose:
+  compose-core:
     needs: [impact, compose-images]
     if: ${{ !cancelled() && needs.compose-images.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      attempt: ${{ steps.setup.outputs.attempt }}
     env:
-      COMPOSE_PROJECT_NAME: erp4us-ci
+      COMPOSE_PROJECT_NAME: erp4us-ci-core
       ERP4US_HEARTBEAT_SECONDS: "2"
-      ERP4US_PROCUREMENT_BUDGET_POLICY_FILE: ./contracts/examples/procurement/budget-policy-v1.json
-      DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: |
-          sh scripts/init-dev.sh
-          python3 tests/integration/identity_fixture.py
-          while IFS='=' read -r _name value; do
-            printf '::add-mask::%s\n' "$value"
-          done < .env
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with: { node-version-file: ui/.nvmrc, package-manager-cache: false }
-      - name: Restore npm download cache
-        id: npm-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.npm/_cacache
-          key: npm-${{ env.CACHE_NAMESPACE }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ui/.nvmrc', 'ui/package-lock.json') }}
-      - name: Install and audit UI dependencies
-        working-directory: ui
-        run: |
-          npm ci
-          npm audit --audit-level=high
-      - run: ./scripts/quality/check.sh --ui
-      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
-        with:
-          version: v28.5.2
-          daemon-config: '{"features":{"containerd-snapshotter":true}}'
-          set-host: true
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-        with:
-          version: v0.31.1
-          cache-binary: false
-          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
-      - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
-      - name: Download exact images from this workflow run
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          pattern: compose-image-*-${{ github.sha }}
-          path: ${{ runner.temp }}/compose-images
-          merge-multiple: false
-      - name: Verify and load same-run backend images
-        run: bash scripts/quality/compose-image-artifact.sh load "$RUNNER_TEMP/compose-images"
+      - uses: ./.github/actions/compose-test-setup
+        id: setup
+        with: { image-group: core }
       - name: Download same-run Master Data manifest evidence
         if: >-
           (github.event_name == 'workflow_dispatch' && inputs.article_baseline) ||
@@ -295,7 +316,7 @@ jobs:
         id: baseline-evidence
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          name: image-evidence-master-data-linux-amd64
+          name: image-evidence-master-data-linux-amd64-${{ github.run_attempt }}
           path: ${{ runner.temp }}/baseline-master-data-evidence
       - name: Measure the synthetic Article baseline
         if: steps.baseline-evidence.outcome == 'success'
@@ -315,9 +336,10 @@ jobs:
           retention-days: 7
       - name: Bootstrap a clean synthetic stack and rehearse recovery
         run: |
-          docker compose config --quiet
-          docker compose up --no-build --wait --wait-timeout 90
-          python3 tests/integration/smoke.py --restart --outbox --units --restore
+          docker compose -f compose.yaml -f tests/integration/compose.session-display-names.yaml config --quiet
+          docker compose -f compose.yaml -f tests/integration/compose.session-display-names.yaml up --no-build --wait --wait-timeout 90
+          python3 tests/integration/smoke.py --restart --outbox --units --restore --session-display-names
+      - run: python3 tests/integration/article_unit_roles.py
       - run: python3 tests/integration/partners.py
       - run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d
       - run: python3 tests/integration/delivery.py
@@ -348,6 +370,44 @@ jobs:
           cargo build --locked --release -p erpctl --bin erpctl
           python3 tests/integration/erpctl_install.py --erpctl target/release/erpctl \
             --master-data-image erp4us-ci-master-data:latest
+      - if: failure()
+        run: docker compose -f compose.yaml -f compose.delivery.yaml logs --no-color --tail=80
+      - if: always()
+        run: if [ -f .env ]; then docker compose -f compose.yaml -f compose.delivery.yaml down --volumes; fi
+
+  compose-business:
+    needs: [impact, compose-images]
+    if: ${{ !cancelled() && needs.compose-images.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      attempt: ${{ steps.setup.outputs.attempt }}
+    env:
+      COMPOSE_PROJECT_NAME: erp4us-ci-business
+      ERP4US_HEARTBEAT_SECONDS: "2"
+      ERP4US_PROCUREMENT_BUDGET_POLICY_FILE: ./contracts/examples/procurement/budget-policy-v1.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version-file: ui/.nvmrc, package-manager-cache: false }
+      - name: Restore npm download cache
+        id: npm-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.npm/_cacache
+          key: npm-${{ env.CACHE_NAMESPACE }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ui/.nvmrc', 'ui/package-lock.json') }}
+      - name: Install and audit UI dependencies
+        working-directory: ui
+        run: |
+          npm ci
+          npm audit --audit-level=high
+      - run: ./scripts/quality/check.sh --ui
+      - uses: ./.github/actions/compose-test-setup
+        id: setup
+      - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
+      - name: Start delivery and its broker fixtures for the joined business flow
+        run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d
       - name: Seed and exercise the scoped Manufacturing API
         run: |
           compose() { docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml "$@"; }
@@ -378,6 +438,10 @@ jobs:
           compose run --rm -T inventory-seed
           compose up --no-build -d inventory-worker
           python3 tests/integration/sales_inventory.py
+      - name: Admit and settle located Sales order commitments against live owners
+        run: |
+          docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f tests/integration/compose.order-admission.yaml up --no-build -d inventory
+          python3 tests/integration/inventory_order_admission.py
       - name: Prove material plans and explicitly issue an approved local purchase
         run: |
           docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f compose.procurement-approvals.yaml \
@@ -391,6 +455,8 @@ jobs:
             image=$(docker inspect --format '{{.Image}}' "$container")
             sh scripts/quality/scan-runtime-image.sh "$RUNNER_TEMP/tools/trivy" "$image"
           done
+      - name: Install Chromium for Article workspace tests
+        uses: ./.github/actions/install-ci-chromium
       - name: Exercise the Article workspace
         env:
           ERP4US_MANUFACTURING_E2E: '1'
@@ -399,16 +465,45 @@ jobs:
           ERP4US_PURCHASE_TERMS_E2E: '1'
           ERP4US_BUDGET_APPROVAL_E2E: '1'
         working-directory: ui
-        run: |
-          npx playwright install --with-deps chromium
-          npm run test:e2e
+        run: npm run test:e2e
+      - run: python3 tests/integration/sales_quotations.py
+      - name: Save trusted npm download cache
+        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.npm/_cacache
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
+      - if: failure()
+        run: if [ -f .env ]; then docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f compose.procurement-approvals.yaml logs --no-color --tail=80; fi
+      - if: always()
+        run: if [ -f .env ]; then docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f compose.procurement-approvals.yaml down --volumes; fi
+
+  compose-novamotion:
+    needs: [impact, compose-images]
+    if: ${{ !cancelled() && needs.compose-images.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      attempt: ${{ steps.setup.outputs.attempt }}
+    env:
+      COMPOSE_PROJECT_NAME: erp4us-ci-novamotion
+      ERP4US_HEARTBEAT_SECONDS: "2"
+      ERP4US_PROCUREMENT_BUDGET_POLICY_FILE: ./contracts/examples/procurement/budget-policy-v1.json
+      ERP4US_TEST_NOVAMOTION_V2: '1'
+      ERP4US_TEST_SCOPED_DEMO: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/compose-test-setup
+        id: setup
+        with: { automation-images: 'true' }
       - name: Seed and replay NovaMotion v1 and verify read-only cost evidence
         env:
           COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml
           ERP4US_TEST_COST_FORECAST: '1'
           PYTHONPATH: tests/contracts/cost_forecast
         run: |
-          docker compose down --volumes
+          trap 'docker compose down --volumes' EXIT
           docker compose up --no-build -d master-data manufacturing sales sales-relay inventory inventory-worker inventory-plan-relay procurement procurement-worker
           docker compose run --rm -T manufacturing-seed
           docker compose run --rm -T master-data-seed
@@ -418,16 +513,75 @@ jobs:
           replay=$(python3 tests/integration/novamotion_scenario.py)
           test "$first" = "$replay"
           printf '%s\n' "$first"
-      - name: Save trusted npm download cache
-        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.npm/_cacache
-          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
-      - if: failure()
-        run: docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml logs --no-color --tail=80
-      - if: always()
-        run: if [ -f .env ]; then docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml down -v; fi
+          # v2 checks the retained v1 order, material plan and stock during Automation replay.
+          trap - EXIT
+      - name: Verify NovaMotion v2 catalogs, Automation dispatch, scoped Demo, and disposable reset
+        env:
+          COMPOSE_FILE: compose.yaml:compose.delivery.yaml:compose.manufacturing.yaml:compose.diagnostics.yaml:compose.sales.yaml:compose.sales-events.yaml:compose.inventory.yaml:compose.procurement.yaml:compose.procurement-approvals.yaml:tests/integration/compose.novamotion-v2.yaml:tests/integration/compose.automation-receipts.yaml:tests/integration/compose.automation-production.yaml:tests/integration/compose.automation-dispatch.yaml
+          AUTOMATION_COMPLETER_ACTOR: 39362668-373d-55d5-bbfb-6a0bdbeca3ec
+          AUTOMATION_DISPATCHER_ACTOR: 56c901a9-3b47-5878-a089-a2b83d659f99
+        run: |
+          export AUTOMATION_RECEIPT_NATS_CONFIG="$RUNNER_TEMP/automation-receipt-nats.conf"
+          python3 tests/integration/automation_receipt_broker.py "$AUTOMATION_RECEIPT_NATS_CONFIG" --production --dispatch
+          AUTOMATION_RECEIPT_PUBLISH_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_RECEIPT_PULL_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_COMPLETION_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_PRODUCTION_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_DISPATCH_PUBLISH_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_DISPATCH_PULL_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_DISPATCH_RESULT_PUBLISH_PASSWORD=$(openssl rand -hex 32)
+          AUTOMATION_DISPATCH_RESULT_PULL_PASSWORD=$(openssl rand -hex 32)
+          export AUTOMATION_RECEIPT_PUBLISH_PASSWORD AUTOMATION_RECEIPT_PULL_PASSWORD
+          export AUTOMATION_COMPLETION_PASSWORD AUTOMATION_PRODUCTION_PASSWORD
+          printf '::add-mask::%s\n' "$AUTOMATION_RECEIPT_PUBLISH_PASSWORD" "$AUTOMATION_RECEIPT_PULL_PASSWORD"
+          printf '::add-mask::%s\n' "$AUTOMATION_COMPLETION_PASSWORD" "$AUTOMATION_PRODUCTION_PASSWORD"
+          export AUTOMATION_DISPATCH_PUBLISH_PASSWORD AUTOMATION_DISPATCH_PULL_PASSWORD
+          export AUTOMATION_DISPATCH_RESULT_PUBLISH_PASSWORD AUTOMATION_DISPATCH_RESULT_PULL_PASSWORD
+          printf '::add-mask::%s\n' "$AUTOMATION_DISPATCH_PUBLISH_PASSWORD" "$AUTOMATION_DISPATCH_PULL_PASSWORD"
+          printf '::add-mask::%s\n' "$AUTOMATION_DISPATCH_RESULT_PUBLISH_PASSWORD" "$AUTOMATION_DISPATCH_RESULT_PULL_PASSWORD"
+          export COMPOSE_PROFILES=automation-receipts,automation-production,automation-dispatch
+          cleanup() {
+            if [ "$?" -ne 0 ]; then
+              docker compose logs --no-color --tail=80 inventory inventory-receipt-relay procurement procurement-receipt-worker \
+                manufacturing manufacturing-completion-relay inventory-production-worker \
+                sales sales-dispatch-relay sales-dispatch-result-worker inventory-dispatch-worker inventory-dispatch-result-relay || true
+            fi
+            docker compose down --volumes
+          }
+          trap cleanup EXIT
+          seed() {
+            docker compose run --rm -T --no-deps -e ERP4US_NOVAMOTION_PROFILE=v2 "$@" master-data-catalog-seed
+          }
+          docker compose up --no-build --wait --wait-timeout 45 nats
+          docker compose up --no-build -d procurement diagnostics
+          python3 tests/integration/novamotion_companies.py --empty
+          python3 tests/integration/novamotion_supplier_quotes.py --empty
+          seed
+          first=$(python3 tests/integration/novamotion_companies.py)
+          quotes=$(python3 tests/integration/novamotion_supplier_quotes.py --seed)
+          seed
+          replay=$(python3 tests/integration/novamotion_companies.py)
+          test "$first" = "$replay"
+          quote_replay=$(python3 tests/integration/novamotion_supplier_quotes.py --seed)
+          test "$quotes" = "$quote_replay"
+          python3 tests/integration/novamotion_sales_admission.py
+          docker compose down --volumes
+          volumes=$(docker volume ls --quiet --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:?}")
+          test -z "$volumes"
+          docker compose up --no-build -d master-data procurement
+          python3 tests/integration/novamotion_companies.py --empty
+          python3 tests/integration/novamotion_supplier_quotes.py --empty
+          seed
+          reset=$(python3 tests/integration/novamotion_companies.py)
+          test "$first" = "$reset"
+          quote_reset=$(python3 tests/integration/novamotion_supplier_quotes.py --seed)
+          test "$quotes" = "$quote_reset"
+          printf '%s\n' "$reset" "$quote_reset"
+          seed -e ERP4US_NOVAMOTION_CUSTOMERS=500 -e ERP4US_NOVAMOTION_SUPPLIERS=250
+          python3 tests/integration/novamotion_companies.py --customers 500 --suppliers 250
+          python3 tests/integration/novamotion_supplier_quotes.py --seed --per-company 20
+          quote_after_scale=$(python3 tests/integration/novamotion_supplier_quotes.py)
+          test "$quotes" = "$quote_after_scale"
 
   compose-oidc:
     permissions:
@@ -438,20 +592,19 @@ jobs:
     if: ${{ !cancelled() && needs.compose-images.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      attempt: ${{ steps.setup.outputs.attempt }}
     env:
-      COMPOSE_PROJECT_NAME: erp4us-ci
+      COMPOSE_PROJECT_NAME: erp4us-ci-oidc
       ERP4US_HEARTBEAT_SECONDS: "2"
       ERP4US_PROCUREMENT_BUDGET_POLICY_FILE: ./contracts/examples/procurement/budget-policy-v1.json
       DOCKER_BUILD_RECORD_UPLOAD: "false"
+      ERP4US_TEST_RECEIPT_TIMING: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: |
-          sh scripts/init-dev.sh
-          ERP4US_TEST_RECEIPT_TIMING=1 python3 tests/integration/identity_fixture.py
-          while IFS='=' read -r _name value; do
-            printf '::add-mask::%s\n' "$value"
-          done < .env
+      - uses: ./.github/actions/compose-test-setup
+        id: setup
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with: { node-version-file: ui/.nvmrc, package-manager-cache: false }
       - name: Restore npm download cache
@@ -465,25 +618,12 @@ jobs:
         run: |
           npm ci
           npm audit --audit-level=high
-      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
-        with:
-          version: v28.5.2
-          daemon-config: '{"features":{"containerd-snapshotter":true}}'
-          set-host: true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           version: v0.31.1
           cache-binary: false
           driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
       - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
-      - name: Download exact images from this workflow run
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          pattern: compose-image-*-${{ github.sha }}
-          path: ${{ runner.temp }}/compose-images
-          merge-multiple: false
-      - name: Verify and load same-run backend images
-        run: bash scripts/quality/compose-image-artifact.sh load "$RUNNER_TEMP/compose-images"
       - name: Build the separate synthetic Inventory receiving proof image
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
@@ -547,9 +687,8 @@ jobs:
           cache-from: type=gha,scope=preview-identity-${{ env.CACHE_NAMESPACE }}
           cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && format('type=gha,mode=max,ignore-error=true,scope=preview-identity-{0}', env.CACHE_NAMESPACE) || '' }}
       - name: Install Chromium for real OIDC tests
-        working-directory: ui
-        run: npx playwright install --with-deps chromium
-      - name: Verify real preview login and receiving through the browser
+        uses: ./.github/actions/install-ci-chromium
+      - name: Verify real preview login, receiving and supplier quote authorization
         env:
           ERP4US_PORT: '8180'
           ERP4US_MANUFACTURING_PORT: '8190'
@@ -566,6 +705,7 @@ jobs:
           ERP4US_PURCHASE_ISSUANCE_E2E: '1'
           ERP4US_PREVIEW_RECEIVING: '1'
           ERP4US_RECEIVING_BROWSER_E2E: '1'
+          ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF: '1'
         run: |
           python3 scripts/preview-identity.py prepare
           jq -r 'to_entries[].value | "::add-mask::" + .' .erp4us-preview/credentials.json
@@ -608,8 +748,26 @@ jobs:
           ERP4US_IDENTITY_DIR: ./.erp4us-preview
         run: |
           if [ -f .erp4us-preview/identity-policy.json ]; then
-            docker compose -p erp4us-ci-identity -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.preview-identity.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f tests/integration/compose.receiving-proof.yaml down -v
+            docker compose -p erp4us-ci-identity -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.preview-identity.yaml -f compose.diagnostics.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f compose.procurement-approvals.yaml -f tests/integration/compose.receiving-proof.yaml down --volumes
           fi
+  # Keep the protected check name and make it represent every selected Compose proof.
+  compose:
+    needs: [impact, compose-images, compose-core, compose-business, compose-novamotion, compose-oidc]
+    if: ${{ !cancelled() && (needs.impact.result != 'success' || needs.impact.outputs.compose != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      attempt: ${{ steps.verify.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: verify
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 scripts/quality/check-ci-results.py compose
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   service-images:
     needs: [impact, infra]
     if: ${{ !cancelled() && needs.infra.result == 'success' && (needs.impact.result != 'success' || needs.impact.outputs.rust != 'false') }}
@@ -703,15 +861,20 @@ jobs:
           "$RUNNER_TEMP/tools/cargo-deny" --locked --workspace --all-features check licenses sources bans
   quality-gate:
     if: ${{ always() }}
-    needs: [impact, infra, contracts, coverage, rust, compose-images, compose, compose-oidc, service-images, registry-image, audit]
+    needs: [impact, infra, contracts, coverage, rust, compose-images, compose, compose-core, compose-business, compose-novamotion, compose-oidc, service-images, registry-image, audit]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      attempt: ${{ steps.verify.outputs.attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - env:
+      - id: verify
+        env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: python3 scripts/quality/check-ci-results.py
+        run: |
+          python3 scripts/quality/check-ci-results.py
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
   backend-runtime-candidate:
     needs: quality-gate
     if: ${{ !cancelled() && needs.quality-gate.result == 'success' && github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
@@ -726,7 +889,10 @@ jobs:
           pattern: backend-runtime-input-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/backend-runtime-inputs
       - name: Verify and package the seven exact runtime images
+        env:
+          QUALIFIED_ATTEMPT: ${{ needs.quality-gate.outputs.attempt }}
         run: |
+          test "$QUALIFIED_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 scripts/quality/runtime-candidate.py package \
             "$RUNNER_TEMP/backend-runtime-inputs" "$RUNNER_TEMP/backend-runtime-candidate"

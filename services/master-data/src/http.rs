@@ -1,7 +1,10 @@
 use crate::{
+    article_catalog,
+    article_management::{self, Lifecycle, Management},
+    article_pack_rules, article_search, article_unit_roles,
     domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name, validate_sku},
-    partners,
-    store::{InsertError, Store},
+    partners, session,
+    store::{ArticleOrder, InsertError, Store},
     supplier_catalog, supplier_price_preview,
 };
 use axum::{
@@ -22,8 +25,44 @@ use time::OffsetDateTime;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-pub(crate) fn router(store: Store, auth: Auth) -> Router {
+pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Router {
     Router::new()
+        .merge(crate::classification::routes(auth.clone()))
+        .merge(article_management::routes(&auth))
+        .merge(article_catalog::routes(&auth))
+        .merge(crate::article_substitution::routes(&auth))
+        .merge(crate::article_images::routes(
+            &auth,
+            store.max_image_bytes(),
+        ))
+        .route(
+            "/v1/articles/{id}/unit-roles",
+            get(article_unit_roles::find)
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), "master-data.article-unit-roles.read"),
+                    authorize,
+                ))
+                .post(
+                    post(article_unit_roles::revise).layer(middleware::from_fn_with_state(
+                        (auth.clone(), "master-data.article-unit-roles.write"),
+                        authorize,
+                    )),
+                ),
+        )
+        .route(
+            "/v1/articles/{id}/purchase-pack-rule",
+            get(article_pack_rules::find)
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), "master-data.article-pack-rule.read"),
+                    authorize,
+                ))
+                .post(
+                    post(article_pack_rules::revise).layer(middleware::from_fn_with_state(
+                        (auth.clone(), "master-data.article-pack-rule.write"),
+                        authorize,
+                    )),
+                ),
+        )
         .route(
             "/v1/articles:register",
             post(register).layer(middleware::from_fn_with_state(
@@ -37,6 +76,22 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
                 (auth.clone(), "master-data.article.read"),
                 authorize,
             )),
+        )
+        .route(
+            "/v1/articles:search",
+            post(search).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.article.read"),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/articles:search-page",
+            post(article_search::page::search)
+                .layer(DefaultBodyLimit::max(8192))
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), "master-data.article.read"),
+                    authorize,
+                )),
         )
         .route(
             "/v1/articles:find-by-sku",
@@ -92,6 +147,13 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
             )),
         )
         .route(
+            "/v1/partners:search",
+            post(partners::search).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.partner.read"),
+                authorize,
+            )),
+        )
+        .route(
             "/v1/partners:register",
             post(partners::register).layer(middleware::from_fn_with_state(
                 (auth.clone(), "master-data.partner.register"),
@@ -127,6 +189,13 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
             )),
         )
         .route(
+            "/v1/partners/{id}/update-details",
+            post(partners::update_details).layer(middleware::from_fn_with_state(
+                (auth.clone(), "master-data.partner.details.write"),
+                authorize,
+            )),
+        )
+        .route(
             "/v1/partners/{id}/set-addresses",
             post(partners::set_addresses).layer(middleware::from_fn_with_state(
                 (auth.clone(), "master-data.partner.addresses.write"),
@@ -140,31 +209,14 @@ pub(crate) fn router(store: Store, auth: Auth) -> Router {
                 authorize,
             )),
         )
-        .route(
-            "/v1/session",
-            get(move |headers: axum::http::HeaderMap| async move {
-                let mut response = match auth.authenticate(&headers) {
-                    Ok(principal) => Json(principal).into_response(),
-                    Err(Denial::Unauthenticated) => (
-                        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-                        StatusCode::UNAUTHORIZED,
-                    )
-                        .into_response(),
-                    Err(_) => StatusCode::FORBIDDEN.into_response(),
-                };
-                response
-                    .headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                response
-            }),
-        )
+        .route("/v1/session", get(session::read).with_state(session))
         .layer(DefaultBodyLimit::max(4096))
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route("/health/ready", get(ready))
         .with_state(store)
 }
 
-async fn authorize(
+pub(crate) async fn authorize(
     State((auth, permission)): State<(Auth, &'static str)>,
     mut request: Request,
     next: Next,
@@ -237,16 +289,38 @@ impl From<Article> for ArticleView {
 async fn register(
     State(store): State<Store>,
     Extension(scope): Extension<Scope>,
-    body: Result<Json<RegisterArticle>, JsonRejection>,
+    body: Result<Json<RegisterRequest>, JsonRejection>,
 ) -> Response {
-    let Json(command) = match body {
+    let Json(request) = match body {
         Ok(body) => body,
         Err(rejection) => return problem(rejection.status(), "Invalid JSON request"),
     };
-    let article = match Article::register(scope, command) {
+    let mut article = match Article::register(
+        scope,
+        RegisterArticle {
+            sku: request.sku,
+            name: request.name,
+        },
+    ) {
         Ok(article) => article,
         Err(detail) => return problem(StatusCode::UNPROCESSABLE_ENTITY, detail),
     };
+    match request.lifecycle {
+        None | Some(Lifecycle::Active) => {}
+        Some(Lifecycle::Draft) => {
+            article.management = Some(Management::initial(
+                Lifecycle::Draft,
+                &article_management::now(),
+                &scope.actor.to_string(),
+            ));
+        }
+        Some(_) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "A new Article starts as draft or active",
+            );
+        }
+    }
     let span_id = Uuid::new_v4().simple().to_string();
     let traceparent = format!("00-{}-{}-00", Uuid::new_v4().simple(), &span_id[..16]);
     match store.insert(&article, &traceparent).await {
@@ -278,11 +352,28 @@ async fn find(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RegisterRequest {
+    sku: String,
+    name: String,
+    lifecycle: Option<Lifecycle>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ArticleListQuery {
     sku_prefix: Option<String>,
     name: Option<String>,
     after: Option<String>,
+    after_name: Option<String>,
+    sort: Option<ArticleSort>,
     limit: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ArticleSort {
+    Sku,
+    Name,
 }
 
 async fn list(
@@ -311,9 +402,25 @@ async fn list(
     if name.is_some_and(|name| validate_article_name(name).is_err()) {
         return problem(StatusCode::BAD_REQUEST, "Invalid Article name");
     }
+    let order = match (query.sort, after, query.after_name.as_deref()) {
+        (None | Some(ArticleSort::Sku), after, None) => ArticleOrder::Sku(after),
+        (Some(ArticleSort::Name), None, None) => ArticleOrder::Name(None),
+        (Some(ArticleSort::Name), Some(sku), Some(after_name))
+            if validate_article_name(after_name).is_ok()
+                && name.is_none_or(|name| name == after_name) =>
+        {
+            ArticleOrder::Name(Some((after_name, sku)))
+        }
+        _ => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "Invalid Article page position for sort",
+            );
+        }
+    };
     let result = timeout(
         Duration::from_secs(5),
-        store.list_articles(scope, prefix, name, after, limit),
+        store.list_articles(scope, prefix, name, order, limit),
     )
     .await
     .map_err(mongodb::error::Error::custom)
@@ -321,6 +428,41 @@ async fn list(
     match result {
         Ok(page) => Json(page).into_response(),
         Err(error) => unavailable("list_articles", error),
+    }
+}
+
+async fn search(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    body: Result<Json<article_search::Request>, JsonRejection>,
+) -> Response {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(error) => {
+            let status = match error.status() {
+                StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                    error.status()
+                }
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return problem(status, "Invalid Article search request");
+        }
+    };
+    let Some((query, limit)) = article_search::Query::from_request(body) else {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid Article search query or limit",
+        );
+    };
+    match timeout(
+        Duration::from_secs(5),
+        store.search_articles(scope, query, limit),
+    )
+    .await
+    {
+        Ok(Ok(results)) => Json(results).into_response(),
+        Ok(Err(error)) => unavailable("search_articles", error),
+        Err(error) => unavailable("search_articles", mongodb::error::Error::custom(error)),
     }
 }
 

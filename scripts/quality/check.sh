@@ -33,7 +33,7 @@ check_ui() (
 )
 
 check_contracts() {
-    run 'Make the pinned SDK commit available and verify the vendored envelope against its bundle.' sh scripts/quality/check-nats-envelope.sh
+    run 'Make the pinned SDK commit available and verify the vendored schemas against their bundles.' sh scripts/quality/check-nats-envelope.sh
     run 'Install tests/contracts/requirements.txt and fix the contract or fixture.' python3 tests/contracts/check.py
     run 'Fix the Solution Designer draft contract or fixture.' python3 -m unittest discover -s tests/contracts/solution_discovery -v
     run 'Fix the synthetic cost forecast fixture.' python3 -m unittest discover -s tests/contracts/cost_forecast -v

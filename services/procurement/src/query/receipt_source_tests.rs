@@ -12,6 +12,15 @@ pub(super) const ORG: &str = "3e793fb5-75a7-45f6-8f66-45a58fcec674";
 pub(super) const PLAN: &str = "8af68084-19d6-4e31-8203-f9f4708b9bee";
 pub(super) const ACTOR: Uuid = Uuid::from_u128(11);
 pub(super) fn auth(actor: Uuid, audience: &str, permissions: &[&str]) -> Auth {
+    auth_with_foreign_permissions(actor, audience, permissions, &[READ_PURCHASE_PERMISSION])
+}
+
+pub(super) fn auth_with_foreign_permissions(
+    actor: Uuid,
+    audience: &str,
+    permissions: &[&str],
+    foreign_permissions: &[&str],
+) -> Auth {
     let grants = |tenant: &str, organization: &str, permissions: &[&str]| -> Value {
         json!({"tenant_id": tenant, "organization_id": organization, "permissions": permissions})
     };
@@ -21,8 +30,8 @@ pub(super) fn auth(actor: Uuid, audience: &str, permissions: &[&str]) -> Auth {
         "principals": {
             (SUBJECT): {"actor_id": actor, "grants": [
                 grants(TENANT, ORG, permissions),
-                grants(PLAN, ORG, &[READ_PURCHASE_PERMISSION]),
-                grants(TENANT, PLAN, &[READ_PURCHASE_PERMISSION]),
+                grants(PLAN, ORG, foreign_permissions),
+                grants(TENANT, PLAN, foreign_permissions),
             ]},
         },
     });

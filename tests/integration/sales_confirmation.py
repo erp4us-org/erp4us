@@ -7,8 +7,9 @@ from time import sleep
 from uuid import uuid4
 
 from delivery import broker_probe, eventually
-from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, TENANT, token
-from sales_drafts import ORIGIN, ORDERS, post
+from identity_fixture import (EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION,
+                              OTHER_TENANT, TENANT, token)
+from sales_drafts import ORIGIN, ORDERS, directory, post
 from smoke import env, mongo_eval, request, wait_until_ready
 
 
@@ -74,14 +75,18 @@ def main():
         with ThreadPoolExecutor(max_workers=2) as pool:
             first, second = pool.map(confirm, [command, command])
         assert first[0] == second[0] == 200
+        number = first[1]["Sales-Order-Number"]
+        assert number.startswith("SO-") and second[1]["Sales-Order-Number"] == number
         confirmed = first[2]
         assert confirmed == second[2]
+        assert "order_number" not in confirmed  # The v1 response body stays compatible.
         assert confirmed["status"] == "confirmed" and confirmed["revision"] == 2
         assert confirmed["customer"] == draft["customer"] and confirmed["line"] == draft["line"]
         assert confirmed["total"] == "24900.00"
         event_id = confirmed["confirmation_event_id"]
         pending = mongo_confirmation(draft["id"])
         assert pending["pending"] is True and pending["message_id"] == event_id
+        assert pending["order_number"] == number
         assert "published_at" not in pending
         assert confirm({**command, "command_id": str(uuid4())})[0] == 409
         assert confirm({**command, "expected_revision": 2})[0] == 409
@@ -89,7 +94,19 @@ def main():
         manage("restart", "sales")
         wait_until_ready(ORIGIN)
         assert request(path, origin=ORIGIN)[2] == confirmed
-        assert confirm(command)[2] == confirmed
+        status, headers, replay = confirm(command)
+        assert status == 200 and replay == confirmed and headers["Sales-Order-Number"] == number
+        expected = {"items": [{"order_number": number, "order": confirmed}], "next_after": None}
+        assert directory(order_number=number)[2] == expected
+        assert directory(order_id=draft["id"])[2] == expected
+        number_path = f"/v1/sales/order-directory?order_number={number}"
+        assert request(number_path, bearer=None, origin=ORIGIN)[0] == 401
+        assert request(number_path, bearer=token(subject="synthetic-reader"), origin=ORIGIN)[0] == 403
+        assert request(number_path, bearer=observer, origin=ORIGIN)[2] == expected
+        cross_scope = token(subject="synthetic-admission-operator")
+        for foreign in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
+            status, _, page = request(number_path, bearer=cross_scope, scope=foreign, origin=ORIGIN)
+            assert status == 200 and page == {"items": [], "next_after": None}
     finally:
         manage("start", "nats")
     manage("restart", "sales-relay")

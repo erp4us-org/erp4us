@@ -56,15 +56,30 @@ pub(crate) struct Article {
     pub(crate) created_at: OffsetDateTime,
     pub(crate) sku: String,
     pub(crate) name: String,
+    /// Absent for Articles that were never managed; readers treat that as an
+    /// active, regular Article.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) management: Option<crate::article_management::Management>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ArticleSummary {
     #[serde(rename(deserialize = "_id"), with = "uuid::serde::hyphenated")]
-    id: Uuid,
+    pub(crate) id: Uuid,
     pub(crate) sku: String,
-    name: String,
-    revision: u32,
+    pub(crate) name: String,
+    pub(crate) revision: u32,
+}
+
+impl From<Article> for ArticleSummary {
+    fn from(article: Article) -> Self {
+        Self {
+            id: article.id,
+            sku: article.sku,
+            name: article.name,
+            revision: article.revision,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -96,6 +111,7 @@ impl Article {
             created_at: OffsetDateTime::now_utc(),
             sku,
             name,
+            management: None,
         })
     }
 }

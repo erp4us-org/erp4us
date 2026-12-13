@@ -1,34 +1,62 @@
-use serde::Deserialize;
+use super::quote::{self, Commercial, Quantity};
+use serde::{Deserialize, Serialize};
 
 pub(super) const MAX_QUESTION_BYTES: usize = 320;
+pub(super) const MAX_ASSISTANT_QUESTION_BYTES: usize = 600;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Intent {
     Sku(String),
     Name(String),
+    Partner(PartnerRole, String),
     Stock(u32),
+    Quote(Commercial),
+    SavedQuotes,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PartnerRole {
+    Customer,
+    Supplier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Catalog {
     Article,
+    Partner,
     Stock,
+    Quote,
+    SavedQuotes,
+    Shortage,
 }
 
 impl Catalog {
-    pub(super) const fn permission(self) -> &'static str {
+    pub(super) const fn permissions(self) -> &'static [&'static str] {
         match self {
-            Self::Article => "master-data.article.read",
-            Self::Stock => "inventory.stock-threshold.read",
+            Self::Article => &["master-data.article.read"],
+            Self::Partner => &["master-data.partner.read"],
+            Self::Stock => &["inventory.stock-threshold.read"],
+            Self::Quote => quote::PERMISSIONS,
+            Self::Shortage => &["inventory.material-plan.read", "manufacturing.plan.read"],
+            Self::SavedQuotes => &[
+                "procurement.proposal.read",
+                "procurement.supplier-quote-draft.read",
+                "master-data.article.read",
+            ],
         }
     }
 
-    pub(super) const fn model_instruction(self) -> &'static str {
+    pub(super) const fn model_instruction(self) -> Option<&'static str> {
         match self {
-            Self::Article => r#"Exact Article SKU lookup: {"intent":"article_sku","sku":"A-123"}."#,
-            Self::Stock => {
-                r#"Available stock strictly below whole pieces: {"intent":"stock_below","threshold":10}."#
+            Self::Article => {
+                Some(r#"Exact Article SKU lookup: {"intent":"article_sku","sku":"A-123"}."#)
             }
+            Self::Stock => Some(
+                r#"Available stock strictly below whole pieces: {"intent":"stock_below","threshold":10}."#,
+            ),
+            Self::Quote => Some(quote::MODEL_INSTRUCTION),
+            Self::Partner | Self::SavedQuotes | Self::Shortage => None,
         }
     }
 }
@@ -37,7 +65,10 @@ impl Intent {
     pub(super) fn catalog(&self) -> Catalog {
         match self {
             Self::Sku(_) | Self::Name(_) => Catalog::Article,
+            Self::Partner(..) => Catalog::Partner,
             Self::Stock(_) => Catalog::Stock,
+            Self::Quote(_) => Catalog::Quote,
+            Self::SavedQuotes => Catalog::SavedQuotes,
         }
     }
 }
@@ -48,6 +79,7 @@ pub(super) enum Clarification {
     Unsupported,
     Reorder,
     ArticleFilter,
+    PartnerFilter,
     Threshold,
     Warehouse,
     ModelDisabled,
@@ -55,6 +87,10 @@ pub(super) enum Clarification {
     ModelTimedOut,
     ModelBudget,
     ModelInvalid,
+    QuoteTerms,
+    QuoteUnavailable,
+    PlannedPurchaseLine,
+    AssistantLimit,
 }
 
 pub(super) enum Parse {
@@ -91,7 +127,7 @@ fn after_prefix<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     })
 }
 
-fn sku(value: &str) -> Option<String> {
+pub(super) fn sku(value: &str) -> Option<String> {
     (!value.is_empty()
         && value.len() <= 32
         && value.bytes().any(|byte| byte.is_ascii_alphanumeric())
@@ -235,6 +271,30 @@ fn literal_stock_threshold(question: &str) -> Option<u32> {
         .then_some(actual)
 }
 
+/// A write, purchase or decision request never reaches a model; the owner services
+/// do not offer such a tool and the gateway says so deterministically.
+pub(super) fn requested_action(text: &str) -> Option<Clarification> {
+    let lower = text.trim_end_matches('?').trim_end().to_lowercase();
+    if reorder(&lower) {
+        Some(Clarification::Reorder)
+    } else if unsupported_action(&lower) {
+        Some(Clarification::Unsupported)
+    } else {
+        None
+    }
+}
+
+/// A question that is nothing but an Article SKU is an exact lookup, not a model task.
+pub(super) fn bare_sku(text: &str) -> Option<Intent> {
+    let token = text.trim();
+    let segments = token.split('-').count();
+    (segments >= 2
+        && token.bytes().any(|byte| byte.is_ascii_digit())
+        && token.bytes().any(|byte| byte.is_ascii_alphabetic()))
+    .then(|| sku(token).map(Intent::Sku))
+    .flatten()
+}
+
 pub(super) fn parse(text: &str) -> Parse {
     let question = text.trim_end_matches('?').trim_end();
     if let Some(value) = after_prefix(text, NAMES) {
@@ -242,7 +302,30 @@ pub(super) fn parse(text: &str) -> Parse {
             Parse::Read(Intent::Name(value))
         });
     }
+    for (role, prefixes) in [
+        (
+            PartnerRole::Customer,
+            &["find customer", "finde kunde", "finde kunden"][..],
+        ),
+        (
+            PartnerRole::Supplier,
+            &["find supplier", "finde lieferant", "finde lieferanten"][..],
+        ),
+    ] {
+        if let Some(value) = after_prefix(question, prefixes) {
+            return name(value).map_or(Parse::Clarify(Clarification::PartnerFilter), |value| {
+                Parse::Read(Intent::Partner(role, value))
+            });
+        }
+    }
     let lower = question.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "show saved supplier quotes for this planned purchase line"
+            | "zeige gespeicherte lieferantenangebote für diese geplante einkaufsposition"
+    ) {
+        return Parse::Read(Intent::SavedQuotes);
+    }
     if let Some(value) = exact_stock(&lower) {
         return threshold(value).map_or(Parse::Clarify(Clarification::Threshold), |value| {
             Parse::Read(Intent::Stock(value))
@@ -263,6 +346,12 @@ pub(super) fn parse(text: &str) -> Parse {
     }
     if unsupported_action(&lower) {
         return Parse::Clarify(Clarification::Unsupported);
+    }
+    if quote::quote_text(question).is_some() {
+        return match quote::grounded_question(question) {
+            Ok(_) => Parse::Paraphrase(Catalog::Quote),
+            Err(reason) => Parse::Clarify(reason),
+        };
     }
     if words(&lower).any(|word| matches!(word, "and" | "or" | "und" | "oder")) {
         return Parse::Clarify(Clarification::Unsupported);
@@ -312,8 +401,20 @@ pub(super) fn parse(text: &str) -> Parse {
 #[derive(Deserialize)]
 #[serde(tag = "intent", rename_all = "snake_case", deny_unknown_fields)]
 enum Proposal {
-    ArticleSku { sku: String },
-    StockBelow { threshold: u32 },
+    ArticleSku {
+        sku: String,
+    },
+    StockBelow {
+        threshold: u32,
+    },
+    SupplierQuote {
+        quantity: Option<Quantity>,
+        reported_pack_size: Option<String>,
+        price_amount: Option<String>,
+        currency: Option<String>,
+        price_basis_value: Option<String>,
+        price_basis_unit: Option<String>,
+    },
     Unsupported,
     Reorder,
 }
@@ -352,6 +453,25 @@ pub(super) fn validate_proposal(text: &str, question: &str) -> Result<Intent, Cl
             Ok(Intent::Stock(actual))
         }
         Proposal::ArticleSku { .. } | Proposal::StockBelow { .. } => Err(ModelInvalid),
+        Proposal::SupplierQuote {
+            quantity,
+            reported_pack_size,
+            price_amount,
+            currency,
+            price_basis_value,
+            price_basis_unit,
+        } => quote::validate(
+            Commercial {
+                quantity,
+                reported_pack_size,
+                price_amount,
+                currency,
+                price_basis_value,
+                price_basis_unit,
+            },
+            question,
+        )
+        .map(Intent::Quote),
         Proposal::Unsupported => Err(Clarification::Unsupported),
         Proposal::Reorder => Err(Clarification::Reorder),
     }

@@ -1,4 +1,5 @@
 //! Normalize a pinned Manufacturing tree, then net it against one warehouse.
+use erp4us_manufacturing::{GrossNode, GrossRequirements};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,22 +32,6 @@ impl Item {
                         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             })
     }
-}
-
-#[derive(Deserialize)]
-pub(super) struct GrossPlan {
-    sku: String,
-    revision: String,
-    pieces: String,
-    tree: Vec<GrossNode>,
-}
-
-#[derive(Deserialize)]
-struct GrossNode {
-    sku: String,
-    revision: Option<String>,
-    pieces: String,
-    children: Vec<GrossNode>,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,18 +73,21 @@ pub(super) fn positive(text: &str) -> Option<i32> {
         .filter(|value| (1..=MAX_PIECES).contains(value))
 }
 
-impl GrossPlan {
-    pub(super) fn checked(self, root: &Item, pieces: i32) -> Result<Vec<Node>, NetError> {
-        if !root.valid()
-            || self.sku != root.sku
-            || Some(&self.revision) != root.revision.as_ref()
-            || positive(&self.pieces) != Some(pieces)
-        {
-            return Err(NetError::InvalidStructure);
-        }
-        let mut path = BTreeSet::from([root.clone()]);
-        normalize(self.tree, pieces, &mut path, &mut 0)
+pub(super) fn checked(
+    plan: GrossRequirements,
+    root: &Item,
+    pieces: i32,
+) -> Result<Vec<Node>, NetError> {
+    if !root.valid()
+        || plan.sku != root.sku
+        || Some(&plan.revision) != root.revision.as_ref()
+        || !(1..=MAX_PIECES).contains(&pieces)
+        || i32::try_from(plan.pieces.get()) != Ok(pieces)
+    {
+        return Err(NetError::InvalidStructure);
     }
+    let mut path = BTreeSet::from([root.clone()]);
+    normalize(plan.tree, pieces, &mut path, &mut 0)
 }
 
 fn normalize(
@@ -121,7 +109,10 @@ fn normalize(
             sku: node.sku,
             revision: node.revision,
         };
-        let gross = positive(&node.pieces).ok_or(NetError::QuantityLimit)?;
+        let gross = i32::try_from(node.pieces.get())
+            .ok()
+            .filter(|gross| *gross <= MAX_PIECES)
+            .ok_or(NetError::QuantityLimit)?;
         if !item.valid()
             || gross % parent != 0
             || (item.revision.is_none() && !node.children.is_empty())
@@ -240,16 +231,16 @@ mod tests {
 
     #[test]
     fn stocked_subassembly_suppresses_its_children_and_shared_stock_is_spent_once() {
-        let plan: GrossPlan = from_value(json!({
-            "sku": "NM-1000", "revision": "A", "pieces": "10", "tree": [
-                {"sku": "ASSEMBLY", "revision": "A", "pieces": "10", "children": [
-                    {"sku": "SCREW", "revision": null, "pieces": "20", "children": []}
+        let plan = from_value(json!({
+            "sku": "NM-1000", "revision": "A", "pieces": "10", "materials": [], "tree": [
+                {"sku": "ASSEMBLY", "name": "Assembly", "revision": "A", "pieces": "10", "children": [
+                    {"sku": "SCREW", "name": "Screw", "revision": null, "pieces": "20", "children": []}
                 ]},
-                {"sku": "SCREW", "revision": null, "pieces": "10", "children": []}
+                {"sku": "SCREW", "name": "Screw", "revision": null, "pieces": "10", "children": []}
             ]
         }))
         .unwrap();
-        let tree = plan.checked(&item("NM-1000", Some("A")), 10).unwrap();
+        let tree = checked(plan, &item("NM-1000", Some("A")), 10).unwrap();
         let assembly = item("ASSEMBLY", Some("A"));
         let screw = item("SCREW", None);
         let rows = allocate(
@@ -278,15 +269,18 @@ mod tests {
     #[test]
     fn refuses_fractional_component_ratios_and_mismatched_pins() {
         let raw = json!({
-            "sku": "NM-1000", "revision": "A", "pieces": "10", "tree": [
-                {"sku": "SCREW", "revision": null, "pieces": "17", "children": []}
+            "sku": "NM-1000", "revision": "A", "pieces": "10", "materials": [], "tree": [
+                {"sku": "SCREW", "name": "Screw", "revision": null, "pieces": "17", "children": []}
             ]
         });
         for revision in ["A", "B"] {
-            let plan: GrossPlan = from_value(raw.clone()).unwrap();
             assert_eq!(
-                plan.checked(&item("NM-1000", Some(revision)), 10)
-                    .unwrap_err(),
+                checked(
+                    from_value(raw.clone()).unwrap(),
+                    &item("NM-1000", Some(revision)),
+                    10
+                )
+                .unwrap_err(),
                 NetError::InvalidStructure
             );
         }

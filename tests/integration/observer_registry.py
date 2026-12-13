@@ -101,7 +101,7 @@ def master_data(env, mongo_uri):
 
 
 @contextmanager
-def registry(env, *, forbidden_log_text=()):
+def registry(env, *, forbidden_log_text=(), stop_signal=signal.SIGINT):
     with subprocess.Popen(
         [TARGET / "debug" / "registry"], stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT if forbidden_log_text else None, text=True, env=env,
@@ -114,10 +114,11 @@ def registry(env, *, forbidden_log_text=()):
                 assert selector.select(timeout=10), "Registry did not start"
             startup_line = process.stdout.readline()
             startup = json.loads(startup_line)
+            assert startup["fields"]["message"] == "Observer registry listening"
             yield startup["fields"]["port"], audit
         finally:
             if process.poll() is None:
-                process.send_signal(signal.SIGINT)
+                process.send_signal(stop_signal)
             try:
                 output, _ = process.communicate(timeout=10)
             except subprocess.TimeoutExpired:
@@ -131,10 +132,14 @@ def registry(env, *, forbidden_log_text=()):
                 fields = json.loads(line)["fields"]
                 if fields.get("event") == "observer_discovery_transition":
                     audit.append(fields)
+        assert process.returncode == 0, (
+            f"Registry did not exit cleanly on {stop_signal.name}: {process.returncode}"
+        )
 
 
 def call(port, status, path=URL, *, body=None, subject="synthetic-writer",
-         tenant=identity.TENANT, organization=identity.ORGANIZATION, claims=None, method=None):
+         tenant=identity.TENANT, organization=identity.ORGANIZATION, claims=None, method=None,
+         problem=False):
     headers = {"x-erp4us-tenant": tenant, "x-erp4us-organization": organization}
     if subject:
         headers["Authorization"] = "Bearer " + identity.token(subject=subject, **(claims or {}))
@@ -149,7 +154,11 @@ def call(port, status, path=URL, *, body=None, subject="synthetic-writer",
         assert response.status in status, (path, response.status, status)
         assert response.getheader("Cache-Control") == "no-store"
         if response.status >= 400:
-            assert data == b"", "Error returned request or implementation details"
+            if problem:
+                assert response.getheader("Content-Type") == "application/problem+json"
+                assert json.loads(data)["status"] == response.status
+            else:
+                assert data == b"", "Error returned request or implementation details"
         if response.status == 401:
             assert response.getheader("WWW-Authenticate") == "Bearer"
         return response.status, json.loads(data) if data else None
@@ -171,20 +180,29 @@ def submission():
     }
 
 
-def reject_invalid_approval(env):
-    variables = dict(env)
-    variables.pop("ERP4US_OBSERVER_APPROVAL")
-    missing = subprocess.run(
-        [TARGET / "debug" / "registry"], env=variables, capture_output=True, timeout=10,
+def reject_invalid_startup(env):
+    command = [TARGET / "debug" / "registry"]
+    for key in ("ERP4US_REGISTRY_MONGO_URI", "ERP4US_IDENTITY_POLICY", "ERP4US_ISSUER_JWKS",
+                "ERP4US_OBSERVER_APPROVAL", "ERP4US_REGISTRY_PORT"):
+        variables = dict(env)
+        variables.pop(key)
+        missing = subprocess.run(command, env=variables, capture_output=True, timeout=10)
+        assert missing.returncode != 0 and not missing.stdout and key.encode() in missing.stderr
+
+    marker = "fixture-mongo-password"
+    invalid_uri = subprocess.run(
+        command, env={**env, "ERP4US_REGISTRY_MONGO_URI": f"invalid://fixture:{marker}@127.0.0.1"},
+        capture_output=True, timeout=10,
     )
-    assert missing.returncode != 0 and not missing.stdout
+    assert invalid_uri.returncode != 0 and not invalid_uri.stdout
+    assert marker.encode() not in invalid_uri.stderr, "Registry reported private MongoDB input"
+
     approval_file = Path(env["ERP4US_OBSERVER_APPROVAL"])
     unsupported = approval_file.with_name("unsupported.json")
     approval = json.loads(approval_file.read_bytes())
     unsupported.write_text(json.dumps({**approval, "bundleSha256": "0" * 64}))
     invalid = subprocess.run(
-        [TARGET / "debug" / "registry"],
-        env={**env, "ERP4US_OBSERVER_APPROVAL": str(unsupported)},
+        command, env={**env, "ERP4US_OBSERVER_APPROVAL": str(unsupported)},
         capture_output=True, timeout=10,
     )
     assert invalid.returncode != 0 and not invalid.stdout
@@ -280,12 +298,14 @@ def exercise_broker(env, mongo_uri):
 
 
 def exercise(env, master_data_uri):
-    reject_invalid_approval(env)
+    reject_invalid_startup(env)
     body = submission()
     path = URL + "/registration"
     activate = URL + "/activate"
     deactivate = URL + "/deactivate"
-    with registry(env) as (port, audit):
+    with registry(env, stop_signal=signal.SIGTERM) as (port, audit):
+        call(port, (204,), "/health/live", subject=None)
+        call(port, (404,), "/health/ready", subject=None)
         invalid_submissions(port, body, path)
         call(port, (404,), path)
         call(port, (404,), activate, body={"expectedRevision": str(uuid4())})

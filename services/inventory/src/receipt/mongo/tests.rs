@@ -1,13 +1,12 @@
 use super::*;
-use crate::{netting::Item, preview::Warehouse};
+use crate::{netting::Item, preview::Warehouse, receipt_transport_fixture};
 use erp4us_messaging::{Contract, Delivery, Envelope, stream};
 use mongodb::{Client, bson, bson::Bson, options::DatabaseOptions};
 use serde_json::{Value, json};
 
 mod checkpoint;
+mod located;
 mod novamotion;
-#[path = "../../../../../tests/integration/receipt_transport.rs"]
-mod transport;
 
 const SCOPE: erp4us_identity::Scope = erp4us_identity::Scope {
     tenant: Uuid::from_u128(1),
@@ -641,6 +640,20 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     let profiles = warehouse.stock_key("NM-PROFILE", None);
     let screws = warehouse.stock_key("NM-SCREW", None);
     let balances = store.majority_read("balances");
+    // Same exact item, but held under a separate bin commitment. Neither
+    // the two receipts nor the production event (including replay) may
+    // fulfill demand from this bin or change its quantities.
+    let located_plates = doc! {
+        "_id": crate::stock_identity::CatalogStock {
+            tenant: SCOPE.tenant,
+            organization: SCOPE.organization,
+            warehouse: WAREHOUSE,
+            sku: &plates.item.sku,
+            revision: plates.item.revision.as_deref(),
+        }.located_balance_id(Uuid::new_v4()),
+        "schemaVersion": SCHEMA, "onHand": 5, "available": 0,
+    };
+    balances.insert_one(&located_plates).await.unwrap();
     for (key, opening) in [(&frames, 0), (&profiles, 20), (&screws, 120)] {
         crate::preview::seed_balance(&db, key.clone(), opening, true)
             .await
@@ -685,6 +698,13 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
         Ok(Post::Created(_))
     ));
     assert_eq!(on_hand(&plate_key).await, 20);
+    let wrong_warehouse = Store::for_execution(&db, Uuid::new_v4());
+    assert_eq!(
+        wrong_warehouse.post_production_proof(delivery()).await,
+        Err(Failure::Rejected(Reject::UnverifiedDestination))
+    );
+    assert_eq!(on_hand(&plate_key).await, 20);
+    assert_eq!(on_hand(&frames).await, 0);
 
     // Last ledger insert fails, after earlier physical changes have been staged.
     let ledger = store.majority_read(LEDGER);
@@ -809,6 +829,13 @@ async fn mongo_posts_leaf_production_once_and_recovers_the_original_result() {
     assert_eq!(
         plans.find_one(doc! {"_id": &sales}).await.unwrap(),
         Some(plan)
+    );
+    assert_eq!(
+        balances
+            .find_one(doc! {"_id": located_plates.get_document("_id").unwrap()})
+            .await
+            .unwrap(),
+        Some(located_plates)
     );
     if drop_database {
         db.drop().await.unwrap();
@@ -1112,6 +1139,7 @@ fn saved_fixture() -> Saved {
         .unwrap(),
         posted_at: DateTime::from_millis(1_796_000_000_001),
         effective_accepted_at: None,
+        bin_stock: None,
         message_id: Uuid::from_u128(20),
     }
 }
@@ -1125,7 +1153,8 @@ fn receipt_outbox_refuses_mismatched_body_and_scope_before_publication() {
         &saved,
         &records::line_record(&saved.effect).unwrap(),
         fact::encode(&saved, ActorKind::User).unwrap(),
-    );
+    )
+    .unwrap();
     records::mark_confirmed(
         &Intent {
             command,
@@ -1168,7 +1197,8 @@ fn bsons_round_trip_original_intent_time_and_scoped_binding() {
         &saved,
         &line,
         fact::encode(&saved, ActorKind::User).unwrap(),
-    );
+    )
+    .unwrap();
     let doc: Document = bson::from_slice(&bson::to_vec(&encoded).unwrap()).unwrap();
     assert_eq!(records::read_saved(command, &doc).unwrap(), saved);
     assert_eq!(
@@ -1280,7 +1310,8 @@ fn bson_intent_round_trips_without_fabricating_a_receipt_or_replay_result() {
         &saved,
         &records::line_record(&saved.effect).unwrap(),
         fact::encode(&saved, ActorKind::User).unwrap(),
-    );
+    )
+    .unwrap();
     // The later lot records its predecessor, even if the quantity is the same.
     let intent = Intent {
         acknowledged: Some(Uuid::from_u128(99)),
@@ -2039,70 +2070,11 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     };
     use axum::{
         Json, Router,
-        body::Bytes,
-        http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+        http::{HeaderMap, Method, StatusCode, header},
         routing::get,
     };
-    use http_body_util::{BodyExt, Full, Limited};
-    use hyper_util::rt::TokioIo;
-    use std::{
-        net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::{net::TcpListener, task::JoinSet};
-
-    async fn call(
-        address: SocketAddr,
-        method: Method,
-        path: &str,
-        headers: HeaderMap,
-        body: Option<Value>,
-    ) -> (StatusCode, HeaderMap, Value) {
-        timeout(Duration::from_secs(10), async {
-            let mut request = Request::builder()
-                .method(method)
-                .uri(path)
-                .body(Full::new(Bytes::from(body.map_or_else(Vec::new, |data| {
-                    serde_json::to_vec(&data).unwrap()
-                }))))
-                .unwrap();
-            *request.headers_mut() = headers;
-            for (name, value) in [
-                (header::HOST, "inventory"),
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CONNECTION, "close"),
-            ] {
-                request
-                    .headers_mut()
-                    .insert(name, HeaderValue::from_static(value));
-            }
-            let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(
-                tokio::net::TcpStream::connect(address).await.unwrap(),
-            ))
-            .await
-            .unwrap();
-            let mut tasks = JoinSet::new();
-            tasks.spawn(driver);
-            let (parts, body) = sender.send_request(request).await.unwrap().into_parts();
-            let bytes = Limited::new(body, 16 * 1024)
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes).unwrap()
-            };
-            assert_eq!(
-                parts.headers.get(header::CACHE_CONTROL).unwrap(),
-                "no-store",
-            );
-            (parts.status, parts.headers, body)
-        })
-        .await
-        .unwrap()
-    }
 
     const POST: &str = "inventory.purchase-receipt.post";
     const SOURCE: &str = "procurement.purchase-order.receipt-source.read";
@@ -2146,13 +2118,16 @@ async fn mongo_application_replays_before_contacting_the_owner() {
                 if !online.load(Ordering::Relaxed) {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
-                Ok(Json(json!({
-                    "plan_id": PLAN,
-                    "lines": [{
-                        "purchase_order_id": PURCHASE.order, "purchase_line_id": PURCHASE.line,
-                        "sku":"NM-ENDPLATE","revision":null,"unit":"EA","ordered_pieces":"10"
-                    }]
-                })))
+                Ok((
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "plan_id": PLAN,
+                        "lines": [{
+                            "purchase_order_id": PURCHASE.order, "purchase_line_id": PURCHASE.line,
+                            "sku":"NM-ENDPLATE","revision":null,"unit":"EA","ordered_pieces":"10"
+                        }]
+                    })),
+                ))
             }
         }),
     );
@@ -2167,13 +2142,14 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         ..line
     };
     assert_eq!(
-        received.prepare(missing, None, "6", peer).await,
+        received.prepare(missing, None, "6", None, peer).await,
         Err(application::Failure::Storage(Failure::Rejected(
             Reject::NotFound
         )))
     );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    let Prepare::Created(pending) = received.prepare(line, None, "6", peer).await.unwrap() else {
+    let Prepare::Created(pending) = received.prepare(line, None, "6", None, peer).await.unwrap()
+    else {
         panic!("expected a newly prepared intent");
     };
     assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -2182,7 +2158,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         Some(&pending)
     );
     assert_eq!(
-        received.prepare(line, None, "6", peer).await,
+        received.prepare(line, None, "6", None, peer).await,
         Ok(Prepare::Replay(pending))
     );
     let intent = received.reopen(line).await.unwrap().unwrap();
@@ -2190,7 +2166,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     online.store(false, Ordering::Relaxed);
     assert_eq!(
         received
-            .confirm(line, intent.command.receipt_id, "6", friday, peer)
+            .confirm(line, intent.command.receipt_id, "6", friday, None, peer)
             .await,
         Err(application::Failure::Owner(StatusCode::SERVICE_UNAVAILABLE))
     );
@@ -2206,7 +2182,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     let intent = received.reopen(line).await.unwrap().unwrap();
     online.store(true, Ordering::Relaxed);
     let Post::Created(original) = received
-        .confirm(line, intent.command.receipt_id, "6", friday, peer)
+        .confirm(line, intent.command.receipt_id, "6", friday, None, peer)
         .await
         .unwrap()
     else {
@@ -2229,7 +2205,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     assert_eq!(after.confirmed.as_deref(), Some(&original));
     assert_eq!(
         received
-            .confirm(line, intent.command.receipt_id, "6", friday, peer)
+            .confirm(line, intent.command.receipt_id, "6", friday, None, peer)
             .await,
         Ok(Post::Replay(original)),
     );
@@ -2247,6 +2223,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         recovered.clone(),
         fixture_auth(SCOPE, None, &[POST, "inventory.purchase-receipt.read"]),
         peer,
+        None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -2260,6 +2237,7 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         call(address, Method::GET, &intent_path, HeaderMap::new(), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(headers.get(header::WWW_AUTHENTICATE).unwrap(), "Bearer");
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert_eq!(body, Value::Null);
     let (status, _, body) = call(
         address,
@@ -2528,10 +2506,66 @@ async fn mongo_application_replays_before_contacting_the_owner() {
     }
 }
 
+async fn call(
+    address: std::net::SocketAddr,
+    method: axum::http::Method,
+    path: &str,
+    headers: axum::http::HeaderMap,
+    body: Option<Value>,
+) -> (axum::http::StatusCode, axum::http::HeaderMap, Value) {
+    use axum::{
+        body::Bytes,
+        http::{HeaderValue, Request, header},
+    };
+    use http_body_util::{BodyExt, Full, Limited};
+    use hyper_util::rt::TokioIo;
+
+    timeout(Duration::from_secs(10), async {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Full::new(Bytes::from(body.map_or_else(Vec::new, |data| {
+                serde_json::to_vec(&data).unwrap()
+            }))))
+            .unwrap();
+        *request.headers_mut() = headers;
+        for (name, value) in [
+            (header::HOST, "inventory"),
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CONNECTION, "close"),
+        ] {
+            request
+                .headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+        }
+        let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+        ))
+        .await
+        .unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(driver);
+        let (parts, body) = sender.send_request(request).await.unwrap().into_parts();
+        let bytes = Limited::new(body, 16 * 1024)
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (parts.status, parts.headers, body)
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires disposable loopback Mongo replica set and empty JetStream; run before Procurement transport test"]
 async fn receipt_transport_publish_committed_inventory_outbox() {
-    let (db, jetstream, drop_database) = transport::connect("inventory").await;
+    let (db, jetstream, drop_database) = receipt_transport_fixture::connect("inventory").await;
     let ops = jetstream.operations();
     assert_eq!(
         ops.query_account().await.unwrap().streams,
@@ -2591,7 +2625,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
     let scope = first.sales.scope;
     assert_eq!(
         store
-            .publish_pending_receipt(scope, committed[0].0.receipt_id, &jetstream)
+            .publish_pending_receipt(scope, committed[0].0.receipt_id, &jetstream, None)
             .await,
         Err(outbox::Failure::NotAcknowledged),
         "a failed broker acknowledgement must leave the original receipt pending",
@@ -2602,7 +2636,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
     };
     assert_eq!(
         store
-            .publish_pending_receipt(foreign, committed[0].0.receipt_id, &jetstream)
+            .publish_pending_receipt(foreign, committed[0].0.receipt_id, &jetstream, None)
             .await,
         Ok(None),
     );
@@ -2612,7 +2646,7 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
     };
     ops.create_stream(stream::Config {
         name: name.into(),
-        description: Some(transport::STREAM_MARKER.into()),
+        description: Some(receipt_transport_fixture::STREAM_MARKER.into()),
         subjects: vec![committed[0].1.subject().unwrap()],
         storage: stream::StorageType::Memory,
         max_messages: 3,
@@ -2628,14 +2662,14 @@ async fn receipt_transport_publish_committed_inventory_outbox() {
         let receipt = command.receipt_id;
         assert_eq!(
             store
-                .publish_pending_receipt(scope, receipt, &jetstream)
+                .publish_pending_receipt(scope, receipt, &jetstream, None)
                 .await
                 .unwrap(),
             Some((sequence, false)),
         );
         assert_eq!(
             store
-                .publish_pending_receipt(scope, receipt, &jetstream)
+                .publish_pending_receipt(scope, receipt, &jetstream, None)
                 .await
                 .unwrap(),
             None,

@@ -1,10 +1,10 @@
 use crate::{
     Scope,
-    material_plan::{AuthorizedPlan, Origin, PlanNetted, STREAM, canonical_id},
+    material_plan::{AuthorizedPlan, Origin, PlanNetted, canonical_id},
     required,
 };
 use mongodb::{
-    Client, ClientSession, Database,
+    ClientSession, Database,
     bson::{DateTime, Document, doc},
     error::UNKNOWN_TRANSACTION_COMMIT_RESULT,
     options::{
@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use uuid::Uuid;
 
-const DRAFTS: &str = "material_plan_drafts";
-const INBOX: &str = "material_plan_inbox";
+pub(super) const DRAFTS: &str = "material_plan_drafts";
+pub(super) const EXACT_PATH: &str = "exact-v2";
+pub(super) const INBOX: &str = "material_plan_inbox";
 const QUARANTINE: &str = "material_plan_quarantine";
 const DB_TIME: Duration = Duration::from_secs(3);
 
@@ -80,6 +81,8 @@ pub(super) struct Draft {
     pub proposal_id: Uuid,
     pub status: Status,
     pub plan: PlanNetted,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) warehouse_id: Option<String>,
     #[serde(with = "canonical_id")]
     source_event_id: Uuid,
     origin: Origin,
@@ -93,6 +96,7 @@ impl Draft {
             proposal_id: Uuid::new_v4(),
             status: Status::Draft,
             plan: event.plan.clone(),
+            warehouse_id: event.warehouse_id.map(|id| id.to_string()),
             source_event_id: event.message_id,
             origin: event.origin.clone(),
             created_at: DateTime::now(),
@@ -101,11 +105,18 @@ impl Draft {
     }
 }
 
-fn scoped_key(scope: Scope, field: &str, id: Uuid) -> Document {
+pub(super) fn scoped_key(scope: Scope, field: &str, id: Uuid) -> Document {
     doc! {
         "tenantId": scope.tenant_id.to_string(),
         "organizationId": scope.organization_id.to_string(),
         field: id.to_string(),
+    }
+}
+
+fn legacy_key(scope: Scope, plan_id: Uuid) -> Document {
+    doc! {
+        "_id": scoped_key(scope, "planId", plan_id),
+        "planningPath": {"$ne": EXACT_PATH},
     }
 }
 
@@ -117,7 +128,7 @@ enum Apply {
 }
 
 fn decide(
-    plan: &PlanNetted,
+    event: &AuthorizedPlan,
     receipt: &Receipt,
     stored_draft: Option<&Draft>,
     stored_receipt: Option<&Receipt>,
@@ -129,7 +140,16 @@ fn decide(
     }
 
     match (stored_draft, stored_receipt) {
-        (Some(draft), _) if draft.plan != *plan => Err(Failure::ConflictingPlan),
+        (Some(draft), _) if draft.plan != event.plan => Err(Failure::ConflictingPlan),
+        (Some(draft), _)
+            if event.warehouse_id.is_some_and(|warehouse| {
+                draft.warehouse_id.as_deref() != Some(warehouse.to_string().as_str())
+                    || draft.source_event_id != event.message_id
+                    || draft.origin != event.origin
+            }) =>
+        {
+            Err(Failure::ConflictingPlan)
+        }
         (Some(_), Some(_)) => Ok(Apply::None),
         (Some(_), None) => Ok(Apply::ReceiptOnly),
         (None, None) => Ok(Apply::DraftAndReceipt),
@@ -147,7 +167,7 @@ impl Store {
     }
 
     pub async fn open() -> io::Result<Self> {
-        let client = Client::with_uri_str(required("PROCUREMENT_MONGO_URI")?)
+        let client = crate::open_mongo(&required("PROCUREMENT_MONGO_URI")?)
             .await
             .map_err(|_| io::Error::other("Invalid Procurement database configuration"))?;
         Ok(Self::new(client.database("procurement")))
@@ -179,7 +199,7 @@ impl Store {
         Ok(self
             .0
             .collection_with_options::<Draft>(DRAFTS, primary_majority())
-            .find_one(doc! {"_id": scoped_key(scope, "planId", plan_id)})
+            .find_one(legacy_key(scope, plan_id))
             .max_time(DB_TIME)
             .await?)
     }
@@ -192,7 +212,7 @@ impl Store {
     ) -> Result<Option<Draft>, mongodb::error::Error> {
         self.0
             .collection::<Draft>(DRAFTS)
-            .find_one(doc! {"_id": scoped_key(scope, "planId", plan_id)})
+            .find_one(legacy_key(scope, plan_id))
             .max_time(DB_TIME)
             .session(session)
             .await
@@ -222,7 +242,7 @@ impl Store {
         event: &AuthorizedPlan,
         session: &mut ClientSession,
     ) -> Result<(), Failure> {
-        let drafts = self.0.collection::<Draft>(DRAFTS);
+        let drafts = self.0.collection::<Document>(DRAFTS);
         let inbox = self.0.collection::<Receipt>(INBOX);
         let draft_key = scoped_key(event.scope, "planId", event.plan.plan_id);
         let receipt_key = scoped_key(event.scope, "messageId", event.message_id);
@@ -238,15 +258,24 @@ impl Store {
             .max_time(DB_TIME)
             .session(&mut *session)
             .await?;
+        if stored_draft
+            .as_ref()
+            .is_some_and(|draft| draft.get_str("planningPath") == Ok(EXACT_PATH))
+        {
+            return Err(Failure::ConflictingPlan);
+        }
+        let stored_draft = stored_draft
+            .map(mongodb::bson::from_document)
+            .transpose()
+            .map_err(|_| Failure::Unavailable)?;
         let apply = decide(
-            &event.plan,
+            event,
             &receipt,
             stored_draft.as_ref(),
             stored_receipt.as_ref(),
         )?;
         if apply == Apply::DraftAndReceipt {
-            self.0
-                .collection::<Document>(DRAFTS)
+            drafts
                 .insert_one(record(draft_key, &Draft::new(event))?)
                 .session(&mut *session)
                 .await?;
@@ -263,11 +292,12 @@ impl Store {
 
     pub async fn quarantine(
         &self,
+        stream: &str,
         stream_sequence: u64,
         delivery_count: i64,
         reason: &'static str,
     ) -> Result<(), Failure> {
-        let key = doc! {"_id": format!("{STREAM}:{stream_sequence}")};
+        let key = doc! {"_id": format!("{stream}:{stream_sequence}")};
         let quarantine = self
             .0
             .collection_with_options::<Document>(QUARANTINE, primary_majority());
@@ -336,11 +366,11 @@ mod tests {
         let draft = Draft::new(&original);
         let receipt = Receipt::of(&original);
         assert_eq!(
-            decide(&original.plan, &receipt, None, None),
+            decide(&original, &receipt, None, None),
             Ok(Apply::DraftAndReceipt)
         );
         assert_eq!(
-            decide(&original.plan, &receipt, Some(&draft), Some(&receipt)),
+            decide(&original, &receipt, Some(&draft), Some(&receipt)),
             Ok(Apply::None)
         );
 
@@ -355,24 +385,80 @@ mod tests {
         let fresh_receipt = Receipt::of(&fresh);
         assert_eq!(original.plan, fresh.plan);
         assert_eq!(
-            decide(&fresh.plan, &fresh_receipt, Some(&draft), None),
+            decide(&fresh, &fresh_receipt, Some(&draft), None),
             Ok(Apply::ReceiptOnly)
         );
         assert_eq!(
-            decide(&fresh.plan, &fresh_receipt, Some(&draft), Some(&receipt)),
+            decide(&fresh, &fresh_receipt, Some(&draft), Some(&receipt)),
             Err(Failure::ConflictingMessage)
         );
 
         event["payload"]["buyRows"][0]["pieces"] = json!("9");
         let changed = read(&event).unwrap();
         assert_eq!(
-            decide(&changed.plan, &Receipt::of(&changed), Some(&draft), None),
+            decide(&changed, &Receipt::of(&changed), Some(&draft), None),
             Err(Failure::ConflictingPlan)
         );
         assert_eq!(
-            decide(&fresh.plan, &fresh_receipt, None, Some(&fresh_receipt)),
+            decide(&fresh, &fresh_receipt, None, Some(&fresh_receipt)),
             Err(Failure::Unavailable)
         );
+    }
+
+    #[test]
+    fn automation_draft_pins_the_warehouse_and_original_event() {
+        use crate::material_plan::{AUTOMATION_SCOPE, decode, subject, tests::headers};
+
+        let mut wire = sample();
+        let route = subject(AUTOMATION_SCOPE).unwrap();
+        wire["messageType"] = json!(route);
+        wire["organizationId"] = json!(AUTOMATION_SCOPE.organization_id);
+        wire["payload"]["bom"] = json!({"sku": "NM2-AUT-00002", "revision": "A"});
+        wire["payload"]["buyRows"] =
+            json!([{"sku": "NM2-AUT-00001", "revision": null, "unit": "EA", "pieces": "4"}]);
+        let read = |wire: &serde_json::Value| {
+            decode(
+                AUTOMATION_SCOPE,
+                &route,
+                &route,
+                Some(&headers(wire)),
+                &serde_json::to_vec(wire).unwrap(),
+            )
+            .unwrap()
+        };
+        let mut event = read(&wire);
+        assert!(event.bind_automation());
+        let draft = Draft::new(&event);
+        let receipt = Receipt::of(&event);
+        assert_eq!(
+            draft.warehouse_id.as_deref(),
+            Some("a295097f-937a-4fcb-99c8-6bf86ca3ad98")
+        );
+        assert_eq!(
+            decide(&event, &receipt, Some(&draft), Some(&receipt)),
+            Ok(Apply::None)
+        );
+        wire["actor"]["id"] = json!(Uuid::new_v4());
+        let mut changed = read(&wire);
+        assert!(changed.bind_automation());
+        assert_eq!(
+            decide(
+                &changed,
+                &Receipt::of(&changed),
+                Some(&draft),
+                Some(&receipt)
+            ),
+            Err(Failure::ConflictingMessage)
+        );
+        wire["messageId"] = json!(Uuid::new_v4());
+        let mut another = read(&wire);
+        assert!(another.bind_automation());
+        assert_eq!(
+            decide(&another, &Receipt::of(&another), Some(&draft), None),
+            Err(Failure::ConflictingPlan)
+        );
+        wire["payload"]["buyRows"][0]["pieces"] = json!("5");
+        assert!(!read(&wire).bind_automation());
     }
 
     #[test]

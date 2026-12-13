@@ -10,6 +10,33 @@ For [SC-05 / PUR-001](../../docs/requirements/catalog/PUR.yaml), Procurement use
 - `provision-consumer`: the operator command gets or creates only `procurement-material-plans-v1` on the existing `ERP4US_BUSINESS_EVENTS_V1` stream and refuses a mismatching configuration. It is run separately from the worker.
 - `consume`: uses the restricted `procurement_inventory` broker login to attach to that exact tenant-filtered pull durable, with reply inbox `_INBOX.procurement-inventory`. It does not carry operator credentials or manage the stream.
 
+Procurement uses the pinned SDK for required environment values, bounded MongoDB
+client initialization and JSON tracing for named roles. The trusted no-argument
+stdin fixture still emits only its JSON result on stdout and waits for driver
+cleanup. The HTTP API retains its operation deadlines and semaphore: a timed-out
+MongoDB operation keeps its slot until the driver finishes.
+
+Production-code owner reads use the SDK's scoped HTTP transport: suppliers,
+exact Article SKU/name and purchase-rule/unit-role evidence go to
+`master-data:8080`; opt-in receipt timing goes to `inventory:8093`. These are
+deployment-selected internal DNS destinations, never request inputs. Each GET
+forwards the original bearer and verified tenant and organization, without
+redirects or transport retries. It reads a body only on `200` and requires
+`application/json` and `no-store`. The three-second exchange cap is separate
+from the supplier batch deadline and the earlier receipt deadline that leaves
+time to return Procurement's own commitment evidence.
+
+The supplier projection reuses the SDK partner path and role values. The full
+SDK Partner and Article DTOs do not enforce Procurement's canonical UUID
+decoding; Procurement keeps its narrow projections, including the bounded
+exact-name `matches`/`hasMore` result. The SDK has no equivalent Article
+purchase-pack/unit-roles or Inventory receipt-timing DTO at this pin. Receipt
+timing remains subject to Procurement's scope, issued-line, quantity and
+posting/acceptance provenance checks. The separate loopback-only exact-plan
+allocation proof still uses its configured test port and two independently
+authorized headers; the SDK peer only supports one bearer and fixed scope
+headers. Durable plan and receipt consumers already use the messaging SDK.
+
 The worker verifies the exact tenant subject, organization, producer, actor identity, correlation and causation, and the protocol and schema versions before writing a draft. These checks complement the broker's producer subject grants; the source header alone is not authentication. The worker saves draft and inbox receipt in one majority-acknowledged local transaction before acknowledging the delivery. `procurement.material_plan_drafts` uses a unique tenant/organization/plan key; `procurement.material_plan_inbox` uses a unique tenant/organization/message key. Identical broker replay and identical snapshots under new message IDs keep the original proposal ID and quantities, even if buy rows arrive in a different order. Rows are sorted by SKU, then revision (null first).
 
 Invalid or out-of-scope events and conflicting snapshots go to `procurement.material_plan_quarantine`. Transient transaction failures get four delayed retries; after the final attempt only quarantine persistence is retried. The quarantine stores broker stream/sequence, reason, delivery count and creation metadata, not the message body. The worker waits for MongoDB to resolve the current effect before reading another delivery or deciding whether to quarantine it. It uses bounded best-effort progress notifications, not an exclusive distributed lock. The worker terminates delivery only after a majority read confirms the quarantine reference. Retain the data and durable while rolling back by stopping the API and worker; no legacy documents require migration.
@@ -201,3 +228,86 @@ Use a dedicated MongoDB account for the `procurement` database. Set `PROCUREMENT
 `procurement.drafts` stores the initial snapshot and creation metadata. The retry key for this operation is `(tenant ID, organization ID, shortage ID)`. The key and draft are inserted atomically in one MongoDB document. If an operator loses the response to a positive shortage, retrying the same typed snapshot returns the original proposal; retrying with a different positive quantity under that key returns a conflict. An independent tenant or organization can reuse the shortage ID without reading or changing the first draft.
 
 The fixture has no expiry or pruning: replay protection holds while the draft is retained. It does not define a production retry window or actor-level authorization; those are separate decisions for [INT-003](../../docs/requirements/catalog/INT.yaml). Revisions, withdrawal, supplier selection and purchasing approval remain out of scope. Roll back by stopping the adapter and retaining the database; no existing service collections are migrated.
+
+## NovaMotion Automation handoff proof
+
+The [disposable owner test](../../tests/integration/novamotion_sales_admission.py)
+stops the legacy relay and worker after their acknowledgement, then uses the
+[test overlay](../../tests/integration/compose.novamotion-v2.yaml) with
+`ERP4US_PROCUREMENT_AUTOMATION_PROOF=1` for `provision-consumer` and `consume`.
+The existing tenant-wide `procurement-material-plans-v1` durable and relay
+publisher ACL are reused. Use this mode only on the exclusive disposable
+broker; never run it alongside another organization's worker on that durable.
+
+The existing [v1 event](../../contracts/schemas/nats-inventory-material-plan-netted-v1.json)
+has no warehouse field. Inventory restricts both staging and publication to
+the seeded Automation warehouse; Procurement persists the matching fixed
+warehouse binding in the draft alongside the scoped order, line, plan and
+original event ID. The worker validates the Inventory producer, user actor,
+Automation scope and exact buy row. The existing inbox and draft transaction
+acks an identical replay and quarantines conflicting facts. The v1 proposal
+read keeps its existing response shape.
+
+For `NM2-AUT-00001`, the scoped catalog maps `NM2-AUT-SF-00001` for
+`NM2-AUT-SUPPLIER` to the required Article. Procurement's seeded
+`NM2-AUT-Q-00001` is a separate non-binding draft for 12 EA. In the rehearsal,
+the Automation buyer opens the actual proposal and explicitly supplies the
+synthetic quote `SYNTHETIC-AUTOMATION-SHORTAGE-4EA` at EUR 237.25 per EA,
+EUR 949.00 for 4 EA. The buyer reviews and saves the configured-unit quote,
+saves the matching non-binding terms, then selects the saved quote on the
+actual buy row. The second terms revision freezes the quote reference,
+supplier, configured units and price evidence. The proposal keeps its original
+order, line and plan. These are test buyer inputs; a real quote would require
+confirmation from the supplier for the actual quantity.
+
+The rehearsal checks that wrong quantities, suppliers, scopes and stale
+evidence cannot create a selection. After advancing the Article unit-role
+revision to exercise the stale check, the buyer reviews and saves a fresh
+quote for the same terms with the current unit-role evidence. Reselection
+creates terms revision 3 and preserves revisions 1 and 2.
+
+The [disposable synthetic Automation policy](../../tests/integration/fixtures/disposable-automation-budget-policy-v1.json)
+uses the existing [v1 budget policy schema](../../contracts/schemas/procurement-budget-policy-v1.json)
+and the reviewed demo fixture's two-stage structure. It has its own policy
+ID and Automation organization scope. The EUR 0.00 department and EUR 900.00
+budget thresholds are test values chosen to exercise both stages at EUR
+949.00. They express no customer or production policy.
+
+The [owner rehearsal](../../tests/integration/novamotion_sales_admission.py)
+checks that the legacy policy fails closed for Automation, then temporarily
+mounts the synthetic policy via `ERP4US_PROCUREMENT_BUDGET_POLICY_FILE` and
+`compose.procurement-approvals.yaml`. Two distinct simulated approvers record
+decisions through the real v1 owner commands on revision 3, and a separate
+simulated issuer explicitly issues the one 4 EA purchase. The rehearsal checks
+wrong roles, scopes and revisions, the frozen quote and order/line/plan
+references, exact replay after restart and no duplicate order. It restores
+the legacy policy and checks that issued history remains scoped and readable.
+This exercise records no supplier communication.
+
+For [#453](https://github.com/erp4us-org/erp4us/issues/453), the rehearsal reads
+`GET /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/receipt-source`
+as a separate, scoped synthetic reader. It checks the immutable order and
+line IDs and 4 EA against the actual plan, including restart and restoration
+of the legacy policy. The receiver-source grant does not allow reading the
+commercial batch. The purchase reader's expected-supply view keeps the
+outstanding quantity unavailable; the confirmation lookup rejects an unknown
+line. Before any lot is posted, the Inventory fixture checks 2 EA physical,
+2 held and 0 free, with only the opening movement.
+
+The [additional receipt overlay](../../tests/integration/compose.automation-receipts.yaml)
+enables `ERP4US_PROCUREMENT_AUTOMATION_RECEIPTS=1` for the exact Automation
+tenant and organization. It provisions the dedicated v1 durable, runs the
+receipt worker with its own pull/ack principal, and mounts `receipt-status`
+with the existing `procurement.purchase-order.read` grant. The worker matches
+the persisted plan/warehouse provenance and exact immutable issued line,
+then records the receipt inbox and contiguous observation before acknowledgement.
+The isolated transport proof separately exercises out-of-order delivery,
+conflicts and replay. No observation or a known gap yields `unknown`; an
+observed quantity is only as of its recorded sequence.
+
+The owner rehearsal posts 1 and 3 EA on the existing Inventory commands, and
+checks the partial 1 received / 3 open observation and final 4 received /
+0 open after restart and replay. The seeded 12 EA draft and unrelated legacy
+order stay separate. To roll back, stop the receipt relay and worker and remove
+the opt-in; the additive observation collections and committed owner records
+can be retained. No exact-v2 path is activated.

@@ -1,6 +1,7 @@
 //! Verify supplier choices through the owning API, never through another service's database.
 use crate::{Scope, master_data, material_plan::canonical_id, terms::Supplier};
 use axum::http::HeaderValue;
+use erp4us_partner_catalog::{Role, partner_path};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -21,13 +22,6 @@ struct Partner {
     code: String,
     name: String,
     roles: Vec<Role>,
-}
-
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum Role {
-    Customer,
-    Supplier,
 }
 
 fn decode_supplier(body: &[u8], id: Uuid, scope: Scope) -> Result<Supplier, Failure> {
@@ -81,7 +75,7 @@ pub(super) async fn resolve(
 }
 
 async fn get(bearer: &HeaderValue, scope: Scope, id: Uuid) -> Result<Supplier, Failure> {
-    let bytes = master_data::get(bearer, scope, format!("/v1/partners/{id}"))
+    let bytes = master_data::get(bearer, scope, partner_path(id), None)
         .await?
         .ok_or(Failure::Invalid)?;
     decode_supplier(&bytes, id, scope)

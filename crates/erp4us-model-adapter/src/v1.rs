@@ -23,6 +23,12 @@ pub enum ModelRequest<'a> {
     Generate {
         prompt: &'a str,
     },
+    /// One system instruction and one user message, kept in separate roles so a
+    /// caller can mark user and tool data as untrusted. Returns generated text.
+    Chat {
+        system: &'a str,
+        user: &'a str,
+    },
     Propose {
         prompt: &'a str,
         /// A single operation selected from approved metadata by the caller.
@@ -109,6 +115,9 @@ pub enum ProviderError {
     Unavailable,
     TimedOut,
     BudgetExceeded,
+    /// Reported counts exceeded the endpoint's declared bounds; metering still
+    /// needs the counts even though the generated output cannot be used.
+    UsageOutsideBounds(TokenUsage),
     MalformedResult,
     Refused,
 }
@@ -189,7 +198,9 @@ impl<P: ModelProvider> ModelAdapter<P> {
             Ok(Err(ProviderError::UnsupportedCapability)) => {
                 return Err(ModelError::UnsupportedCapability);
             }
-            Ok(Err(ProviderError::BudgetExceeded)) => return Err(ModelError::BudgetExceeded),
+            Ok(Err(ProviderError::BudgetExceeded | ProviderError::UsageOutsideBounds(_))) => {
+                return Err(ModelError::BudgetExceeded);
+            }
             Ok(Err(ProviderError::MalformedResult)) => return Err(ModelError::MalformedResult),
             Ok(Err(ProviderError::Refused)) => return Err(ModelError::Refused),
         };
@@ -207,6 +218,17 @@ impl ModelRequest<'_> {
     ) -> Result<(), ModelError> {
         let (input, operation) = match *self {
             Self::Generate { prompt } if descriptor.generation => (prompt, None),
+            Self::Chat { system, user } if descriptor.generation => {
+                if system.trim().is_empty() {
+                    return Err(ModelError::InvalidRequest);
+                }
+                if system.len().saturating_add(user.len()) > budget.max_input_bytes
+                    || budget.max_output_bytes == 0
+                {
+                    return Err(ModelError::BudgetExceeded);
+                }
+                (user, None)
+            }
             Self::Propose { prompt, operation } if descriptor.structured_proposals => {
                 (prompt, Some(operation))
             }
@@ -253,9 +275,10 @@ impl ProviderResponse {
             return Err(ModelError::BudgetExceeded);
         }
         let output = match (request, self.output) {
-            (ModelRequest::Generate { .. }, ProviderOutput::Generation(text)) => {
-                ModelOutput::Generation(text)
-            }
+            (
+                ModelRequest::Generate { .. } | ModelRequest::Chat { .. },
+                ProviderOutput::Generation(text),
+            ) => ModelOutput::Generation(text),
             (ModelRequest::Propose { operation, .. }, ProviderOutput::ProposalJson(json)) => {
                 // Serde also accepts positional arrays for structs; v1 requires named fields.
                 if !json.trim_start().starts_with('{') {

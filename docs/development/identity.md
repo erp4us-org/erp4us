@@ -35,6 +35,42 @@ Example `identity-policy.json`:
 
 Grant `master-data.article.rename` separately to editors. `POST /v1/articles/{id}/rename` accepts `name` and `expectedRevision` from the last read. A successful response contains the updated Article and incremented revision; on `409`, reload the Article before deciding whether to retry. Foreign and absent Article IDs are indistinguishable to an editor authorized in the requested scope. The command does not change the SKU or publish a registration event.
 
+Article product master data uses separate grants: `master-data.article-lifecycle.write` (lifecycle changes), `master-data.article-policy.write` (standard-part and preferred policy), `master-data.article-substitution.read` / `.write` (replacement relationships) and `master-data.article-image.read` / `.write` (image metadata and content). Reading management data, history and `POST /v1/articles:catalog` needs `master-data.article.read`; the catalog `classification` filter additionally needs `master-data.classification.read`. Preferences, lifecycle and images are per tenant and organization, so a grant in one company never exposes another company's data.
+
+## Optional session display name
+
+For [#458](https://github.com/erp4us-org/erp4us/issues/458), an operator can point
+`MASTER_DATA_SESSION_DISPLAY_NAMES` at a read-only JSON file available to Master
+Data. It maps internal actor UUIDs from that installation's identity policy to
+approved human-readable names, for example:
+
+```json
+{
+  "242a290f-4bbc-438e-aefe-e3697a8bcd16": "Robin Example"
+}
+```
+
+The service verifies the access token and resolves its issuer subject through
+the identity policy before looking up that actor's name. Review the names and
+bindings together when changing issuers or reassigning subjects. Keep names
+only for human actors whose names should be shown; don't put email addresses,
+credentials or sensitive attributes in this file. Names are trimmed, limited
+to 120 Unicode characters, and cannot be blank, UUIDs, or contain control
+characters or bidirectional overrides/isolates. Invalid configured files fail
+startup without logging their contents. An unset setting or an actor without
+an entry leaves `display_name` absent.
+
+Only the bearer for that actor receives the name in `GET /v1/session`
+(`Cache-Control: no-store`). It is presentation data and has no effect on
+permissions. Clients should render it as plain text, clear it on sign-out or
+account change, and use the current verified session response. Without a name,
+show generic signed-in status; do not substitute a subject, UUID, claim or
+role. No extra authentication or database lookup is needed. To update or
+remove names, recreate Master Data with the revised file or without the
+setting. No schema migration is required.
+
+## Scoped business operations
+
 Supplier catalogue stewards need `master-data.supplier-catalog.import` to submit up to 20 bindings to `POST /v1/supplier-catalog:import`. Each entry supplies `supplierId`, exact `value`, and `articleId`; both records must be in the authorized scope and the partner must have the supplier role. Identical retries return `204`, including after an uncertain response. Contradictions return `409` without applying any new bindings. A temporary persistence failure may return `503`; retry the same batch, not a modified one. Lookups use `GET /v1/supplier-catalog?supplierId=<uuid>&value=<encoded-value>` with `master-data.supplier-catalog.read`. An absent binding and a binding in another scope both return `404`. The catalogue is included in whole-database Master Data backups; do not drop it when rolling back the app.
 
 ### Preview a synthetic supplier price list
@@ -61,6 +97,33 @@ Units and partners require their own `master-data.unit.read`, `master-data.unit.
 Partner stewards need `master-data.partner.addresses.write` to replace billing and delivery addresses together, and `master-data.partner.roles.assign` to add a customer or supplier role to an existing partner. Each command checks the expected revision and returns `204` on success; reading the updated partner separately requires `master-data.partner.read`. After a conflict or an uncertain response, read the current partner before retrying. Role assignment never removes a role. A partner ID missing from the authorized tenant and organization returns `404`.
 
 Sales and Procurement can read the partner's current roles and addresses through the [Master Data v1 API](../../contracts/openapi/master-data-v1.yaml) with `master-data.partner.read`. Keep the agreed details on confirmed documents independently of later Master Data changes. The address and actor fields are optional v1 additions. Existing profiles keep their original shape and supply the same addresses to both v1 representations without a backfill. During a rollback, an older binary can read the original profile fields; it does not expose standalone addresses or the new commands. Reinstalling the newer binary exposes persisted standalone addresses again.
+
+## Synthetic supplier quote proof
+
+For a fresh disposable loopback Preview, `ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF=1`
+at `python3 scripts/preview-identity.py prepare` enables the NovaMotion quote
+proof. The existing `production` buyer gains quote draft read/write and
+pack-rule read (partner read is already granted). The synthetic
+`catalog-steward` gets pack-rule read/write and unit registration to prepare
+`EA` and `CASE`, with no Procurement grants. These grants apply only to the
+NovaMotion tenant and organization in this opt-in realm. The existing
+`compose-oidc` CI job signs in through Keycloak and uses the resulting access
+tokens at both owners. Use a fresh realm both to enable and to remove the
+proof; provisioning rejects changes to an existing realm's account roster.
+
+With the same bearer and scope selectors, use the
+[Procurement v1 API](../../contracts/openapi/procurement-v1.yaml) to:
+
+1. POST exact terms to `/v1/procurement/supplier-quote-draft-preview` and
+   review the returned terms, supplier, pack rule/revision and exact and
+   rounded amounts. Preview requires the quote write and both owner-read
+   grants because it checks the same inputs as save. It does not create a draft.
+2. After explicit confirmation, POST the reviewed terms and `rule_id` and
+   `rule_revision` to `/v1/procurement/supplier-quote-drafts/{draft_id}`.
+   Keep the same ID and body for retries. A stale rule on a new save requires
+   another preview. Save creates a non-binding draft.
+3. GET the same draft path with the draft read grant to recover the
+   historical calculation, including its original pack rule.
 
 ## Rollout and limits
 

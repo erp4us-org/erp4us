@@ -5,6 +5,9 @@ mod budget_policy;
 mod consumer;
 mod delivery_date;
 mod drafts;
+#[cfg(test)]
+#[path = "../../../tests/integration/exact_handoff_broker.rs"]
+mod exact_handoff_broker;
 mod manual_drafts;
 mod master_data;
 mod material_plan;
@@ -14,20 +17,22 @@ mod purchase_batch;
 mod purchase_store;
 mod query;
 mod receipt_projection;
-#[cfg(test)]
 mod receipt_wire;
 mod store;
 mod supplier_confirmation;
 mod supplier_confirmation_store;
+mod supplier_quotes;
 mod terms;
 mod terms_store;
 
+use erp4us_service_runtime::{config, mongo, telemetry};
 use mongodb::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
     io::{self, Read},
     process::ExitCode,
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -84,7 +89,7 @@ struct Proposal {
     source: Shortage,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Scope {
     tenant_id: Uuid,
     organization_id: Uuid,
@@ -92,9 +97,8 @@ struct Scope {
 
 fn configured_scope() -> Result<Scope, &'static str> {
     let id = |key| {
-        env::var(key)
+        config::parse::<Uuid>(key)
             .ok()
-            .and_then(|value| Uuid::parse_str(&value).ok())
             .filter(|id| !id.is_nil())
             .ok_or("missing or invalid Procurement scope")
     };
@@ -106,7 +110,8 @@ fn configured_scope() -> Result<Scope, &'static str> {
 
 async fn run() -> Result<(), &'static str> {
     let scope = configured_scope()?;
-    let uri = env::var("PROCUREMENT_MONGO_URI").map_err(|_| "missing Procurement connection")?;
+    let uri =
+        config::required("PROCUREMENT_MONGO_URI").map_err(|_| "missing Procurement connection")?;
     let mut bytes = Vec::new();
     io::stdin()
         .take(8193)
@@ -116,7 +121,7 @@ async fn run() -> Result<(), &'static str> {
         return Err("Procurement input too large");
     }
     let input: Input = serde_json::from_slice(&bytes).map_err(|_| "invalid Procurement input")?;
-    let client = Client::with_uri_str(uri)
+    let client = open_mongo(&uri)
         .await
         .map_err(|_| "invalid Procurement connection")?;
     let outcome = process_input(&client, scope, input).await;
@@ -171,14 +176,20 @@ async fn process_input(
 #[tokio::main]
 async fn main() -> ExitCode {
     let mode = env::args().nth(1);
-    if mode.is_some() {
-        tracing_subscriber::fmt().json().init();
+    if mode.is_some()
+        && let Err(error) = telemetry::init_json()
+    {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
     }
     let outcome = match mode.as_deref() {
         None => run().await.map_err(io::Error::other),
         Some("serve") => query::serve().await,
         Some("provision-consumer") => consumer::provision().await,
         Some("consume") => consumer::consume().await,
+        Some("consume-exact-plans") => consumer::consume_exact().await,
+        Some("provision-automation-receipts") => consumer::provision_receipts().await,
+        Some("consume-automation-receipts") => consumer::consume_receipts().await,
         Some(_) => Err(io::Error::other("Unknown Procurement role")),
     };
     match outcome {
@@ -190,9 +201,13 @@ async fn main() -> ExitCode {
     }
 }
 
-fn required(key: &str) -> io::Result<String> {
-    env::var(key)
+fn required(key: &'static str) -> io::Result<String> {
+    config::required(key)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| io::Error::other(format!("Missing {key}")))
+}
+
+async fn open_mongo(uri: &str) -> Result<Client, mongo::MongoError> {
+    mongo::open_client(uri, Duration::from_secs(5)).await
 }

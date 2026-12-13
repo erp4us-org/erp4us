@@ -22,7 +22,7 @@ REGISTRY_ROLE = "registry"
 ROLES = {*BACKEND_ROLES, UI_ROLE}
 BACKEND_WORKFLOW = ("erp4us-org/erp4us", ".github/workflows/ci.yml")
 PRODUCERS = {
-    "backend": (*BACKEND_WORKFLOW, ("quality-gate", "backend-runtime-candidate")),
+    "backend": (*BACKEND_WORKFLOW, ("compose", "quality-gate", "backend-runtime-candidate")),
     REGISTRY_ROLE: (*BACKEND_WORKFLOW, ("quality-gate", "registry-image")),
     "ui": ("erp4us-org/erp4us-ui", ".github/workflows/backend-compatibility.yml",
            ("runtime-image", "runtime-verification", "manufacturing-sales-procurement (static-runtime)",
@@ -89,11 +89,22 @@ def validate_identity(reviewed):
 
 
 def verify_metadata(kind, reviewed, inputs, now):
+    return verify_attempt(
+        kind, reviewed, backend.read_json(inputs / f"{kind}-run.json"),
+        backend.read_json(inputs / f"{kind}-jobs.json"),
+        backend.read_json(inputs / f"{kind}-artifact.json"), now,
+    )
+
+
+def verify_attempt(kind, reviewed, run, jobs, artifact, now, *, staged_role=None):
     validate_identity(reviewed)
     repository, workflow, job_names = PRODUCERS[kind]
+    if staged_role is not None:
+        if kind != "backend" or staged_role != backend.REUSE_ROLE:
+            raise ValueError("Unexpected staged role for producer reuse")
+        job_names += (f"compose-images ({staged_role})",)
     run_id, attempt, artifact_id = (reviewed[key] for key in ("run_id", "run_attempt", "artifact_id"))
     commit, event, digest = (reviewed[key] for key in ("commit", "event", "artifact_digest"))
-    run = backend.read_json(inputs / f"{kind}-run.json")
     successful = {"status": "completed", "conclusion": "success"}
     require_fields(run, successful | {
         "id": run_id, "run_attempt": attempt, "event": event, "path": workflow,
@@ -103,7 +114,6 @@ def verify_metadata(kind, reviewed, inputs, now):
     for key in ("repository", "head_repository"):
         require_fields(run[key], {"id": repo_id, "full_name": repository}, key)
 
-    jobs = backend.read_json(inputs / f"{kind}-jobs.json")
     qualified = {}
     for name in job_names:
         matches = [job for job in jobs if job["name"] == name]
@@ -115,9 +125,10 @@ def verify_metadata(kind, reviewed, inputs, now):
         }, name)
         qualified[name] = job
 
-    artifact = backend.read_json(inputs / f"{kind}-artifact.json")
     name = (f"ui-runtime-candidate-linux-amd64-{commit}" if kind == "ui"
             else f"{kind}-runtime-linux-amd64-{commit}-{attempt}")
+    if staged_role is not None:
+        name = f"backend-runtime-input-{attempt}-{staged_role}"
     require_fields(artifact, {"id": artifact_id, "name": name, "digest": digest}, "Artifact")
     require_fields(artifact["workflow_run"], {
         "id": run_id, "repository_id": repo_id, "head_repository_id": repo_id,
@@ -169,11 +180,14 @@ def backend_image(root, directory, image):
     hashes = {str(directory / name): digest for name, digest in image["sha256"].items()}
     receipt = str(directory / backend.RECEIPT)
     hashes[receipt] = backend.checksum(root / receipt)
-    return {
+    result = {
         "role": image["role"], "platform": image["platform"],
         "manifest_digest": image["manifest_digest"], "config_digest": image["config_digest"],
         "archive": str(directory / backend.ARCHIVE), "sha256": hashes,
     }
+    if "reuse" in image:
+        result.update(build_source=image["source"], selection=image["selection"], reuse=image["reuse"])
+    return result
 
 
 def verify_ui(root, source):

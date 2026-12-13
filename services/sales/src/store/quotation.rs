@@ -1,0 +1,480 @@
+use super::{SavedOrder, Sequence, Store, duplicate_key, order_filter, scoped};
+use crate::{
+    domain::{CommercialSnapshot, Draft, QuotationSource},
+    quotation::{
+        Change, Conversion, ConversionView, ConvertQuotation, CustomerDecision, Decision, Issuance,
+        OfferInput, Quotation, Status,
+    },
+};
+use erp4us_identity::Scope;
+use mongodb::{
+    ClientSession, Collection, Database, IndexModel,
+    bson::{self, Document, doc},
+    error::Error,
+    options::{CollectionOptions, IndexOptions, ReadConcern, ReturnDocument, WriteConcern},
+};
+use serde::{Deserialize, Serialize};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SavedQuotation {
+    schema_version: u32,
+    tenant_id: String,
+    organization_id: String,
+    #[serde(with = "uuid::serde::hyphenated")]
+    id: Uuid,
+    created_by: String,
+    created_at: String,
+    updated_at: String,
+    revision: u32,
+    original_input: OfferInput,
+    original_offer: CommercialSnapshot,
+    offer: CommercialSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuance: Option<Issuance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision: Option<CustomerDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversion: Option<SavedConversion>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedConversion {
+    #[serde(with = "uuid::serde::hyphenated")]
+    command_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    order_id: Uuid,
+    expected_revision: u32,
+    converted_by: String,
+    converted_at: String,
+}
+
+impl SavedQuotation {
+    pub(crate) fn can_edit(&self, revision: u32) -> bool {
+        self.issuance.is_none() && self.revision == revision
+    }
+
+    fn status(&self, now: OffsetDateTime) -> Result<Status, Error> {
+        if let Some(decision) = &self.decision {
+            return Ok(match decision.outcome {
+                Decision::Accepted => Status::Accepted,
+                Decision::Declined => Status::Declined,
+            });
+        }
+        let Some(issuance) = &self.issuance else {
+            return Ok(Status::Draft);
+        };
+        let deadline =
+            OffsetDateTime::parse(&issuance.valid_until, &Rfc3339).map_err(Error::custom)?;
+        Ok(if now < deadline {
+            Status::Issued
+        } else {
+            Status::Expired
+        })
+    }
+
+    pub(crate) fn view(self, now: OffsetDateTime) -> Result<Quotation, Error> {
+        Ok(Quotation {
+            status: self.status(now)?,
+            id: self.id,
+            revision: self.revision,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            offer: self.offer,
+            issuance: self.issuance,
+            decision: self.decision,
+            conversion: self.conversion.map(|saved| ConversionView {
+                order_id: saved.order_id,
+                converted_at: saved.converted_at,
+                converted_by: saved.converted_by,
+            }),
+        })
+    }
+
+    pub(crate) fn create_retry(self, scope: Scope, input: &OfferInput) -> Option<Quotation> {
+        (self.created_by == scope.actor.to_string() && &self.original_input == input).then(|| {
+            Quotation {
+                id: self.id,
+                revision: 1,
+                status: Status::Draft,
+                updated_at: self.created_at.clone(),
+                created_at: self.created_at,
+                offer: self.original_offer,
+                issuance: None,
+                decision: None,
+                conversion: None,
+            }
+        })
+    }
+}
+
+pub(super) async fn open(
+    db: &Database,
+) -> Result<(Collection<SavedQuotation>, Collection<Sequence>), Error> {
+    let options = CollectionOptions::builder()
+        .read_concern(ReadConcern::majority())
+        .write_concern(WriteConcern::majority())
+        .build();
+    let quotations = db.collection_with_options("quotations", options.clone());
+    quotations
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "tenant_id": 1, "organization_id": 1, "id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    quotations
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "tenant_id": 1, "organization_id": 1, "issuance.quotation_number": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(
+                            doc! { "issuance.quotation_number": { "$exists": true } },
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    Ok((
+        quotations,
+        db.collection_with_options("quotation_sequences", options),
+    ))
+}
+
+fn filter(scope: Scope, id: Uuid) -> Document {
+    let mut filter = scoped(scope);
+    filter.insert("id", id.to_string());
+    filter
+}
+
+fn revision_filter(scope: Scope, id: Uuid, revision: u32) -> Document {
+    let mut filter = filter(scope, id);
+    filter.insert("revision", i64::from(revision));
+    filter
+}
+
+fn next_revision(revision: u32) -> Result<u32, Error> {
+    revision
+        .checked_add(1)
+        .ok_or_else(|| Error::custom("Sales quotation revision exhausted"))
+}
+
+fn timestamp(value: OffsetDateTime) -> Result<String, Error> {
+    value.format(&Rfc3339).map_err(Error::custom)
+}
+
+fn document<T: Serialize>(value: &T) -> Result<Document, Error> {
+    bson::to_document(value).map_err(Error::custom)
+}
+
+impl Store {
+    pub(crate) async fn get_quotation(
+        &self,
+        scope: Scope,
+        id: Uuid,
+    ) -> Result<Option<SavedQuotation>, Error> {
+        self.quotations.find_one(filter(scope, id)).await
+    }
+
+    pub(crate) async fn insert_quotation(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        input: &OfferInput,
+        offer: CommercialSnapshot,
+    ) -> Result<Option<Quotation>, Error> {
+        let now = OffsetDateTime::now_utc();
+        let recorded_at = timestamp(now)?;
+        let saved = SavedQuotation {
+            schema_version: 1,
+            tenant_id: scope.tenant.to_string(),
+            organization_id: scope.organization.to_string(),
+            id,
+            created_by: scope.actor.to_string(),
+            created_at: recorded_at.clone(),
+            updated_at: recorded_at,
+            revision: 1,
+            original_input: input.clone(),
+            original_offer: offer.clone(),
+            offer,
+            issuance: None,
+            decision: None,
+            conversion: None,
+        };
+        match self.quotations.insert_one(&saved).await {
+            Ok(_) => saved.view(now).map(Some),
+            Err(error) if duplicate_key(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn quotation_page(
+        &self,
+        scope: Scope,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<(Vec<Quotation>, Option<Uuid>), Error> {
+        let mut filter = scoped(scope);
+        if let Some(after) = after {
+            filter.insert("id", doc! { "$gt": after.to_string() });
+        }
+        let mut cursor = self
+            .quotations
+            .find(filter)
+            .sort(doc! { "id": 1 })
+            .limit(limit as i64 + 1)
+            .await?;
+        let now = OffsetDateTime::now_utc();
+        let mut items: Vec<Quotation> = Vec::with_capacity(limit);
+        while cursor.advance().await? {
+            if items.len() == limit {
+                let next_after = items.last().map(|quote| quote.id);
+                return Ok((items, next_after));
+            }
+            items.push(cursor.deserialize_current()?.view(now)?);
+        }
+        Ok((items, None))
+    }
+
+    pub(crate) async fn update_quotation(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        revision: u32,
+        offer: CommercialSnapshot,
+    ) -> Result<Change<Quotation>, Error> {
+        let mut filter = revision_filter(scope, id, revision);
+        filter.insert("issuance", doc! { "$exists": false });
+        let now = OffsetDateTime::now_utc();
+        self.change_quotation(filter, doc! { "offer": document(&offer)? }, revision, now)
+            .await
+    }
+
+    async fn change_quotation(
+        &self,
+        filter: Document,
+        mut fields: Document,
+        revision: u32,
+        now: OffsetDateTime,
+    ) -> Result<Change<Quotation>, Error> {
+        fields.insert("updated_at", timestamp(now)?);
+        fields.insert("revision", i64::from(next_revision(revision)?));
+        match self
+            .quotations
+            .find_one_and_update(filter, doc! { "$set": fields })
+            .return_document(ReturnDocument::After)
+            .await?
+        {
+            Some(saved) => Ok(Change::Saved(saved.view(now)?)),
+            None => Ok(Change::Conflict),
+        }
+    }
+
+    pub(crate) async fn decide_quotation(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        revision: u32,
+        outcome: Decision,
+    ) -> Result<Change<Quotation>, Error> {
+        let Some(saved) = self.get_quotation(scope, id).await? else {
+            return Ok(Change::Missing);
+        };
+        let now = OffsetDateTime::now_utc();
+        if saved.revision != revision || saved.status(now)? != Status::Issued {
+            return Ok(Change::Conflict);
+        }
+        let decision = CustomerDecision {
+            outcome,
+            decided_at: timestamp(now)?,
+            recorded_by: scope.actor.to_string(),
+            revision: next_revision(revision)?,
+        };
+        self.change_quotation(
+            revision_filter(scope, id, revision),
+            doc! { "decision": document(&decision)? },
+            revision,
+            now,
+        )
+        .await
+    }
+
+    pub(crate) async fn issue_quotation(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        revision: u32,
+        valid_until: OffsetDateTime,
+    ) -> Result<Change<Quotation>, Error> {
+        let Some(saved) = self.get_quotation(scope, id).await? else {
+            return Ok(Change::Missing);
+        };
+        if !saved.can_edit(revision) {
+            return Ok(Change::Conflict);
+        }
+        self.quotation_sequences
+            .update_one(
+                doc! { "_id": scoped(scope) },
+                doc! { "$setOnInsert": { "last": 0_i64 } },
+            )
+            .upsert(true)
+            .await?;
+        self.db
+            .client()
+            .start_session()
+            .await?
+            .start_transaction()
+            .read_concern(ReadConcern::snapshot())
+            .write_concern(WriteConcern::majority())
+            .and_run(self, |session, store| {
+                Box::pin(store.issue_in_session(session, scope, id, revision, valid_until))
+            })
+            .await
+    }
+
+    async fn issue_in_session(
+        &self,
+        session: &mut ClientSession,
+        scope: Scope,
+        id: Uuid,
+        revision: u32,
+        valid_until: OffsetDateTime,
+    ) -> Result<Change<Quotation>, Error> {
+        let Some(saved) = self
+            .quotations
+            .find_one(filter(scope, id))
+            .session(&mut *session)
+            .await?
+        else {
+            return Ok(Change::Missing);
+        };
+        let now = OffsetDateTime::now_utc();
+        if !saved.can_edit(revision) || valid_until <= now {
+            return Ok(Change::Conflict);
+        }
+        let sequence = self
+            .quotation_sequences
+            .find_one_and_update(
+                doc! { "_id": scoped(scope), "last": { "$gte": 0_i64, "$lt": i64::MAX } },
+                doc! { "$inc": { "last": 1_i64 } },
+            )
+            .return_document(ReturnDocument::After)
+            .session(&mut *session)
+            .await?
+            .ok_or_else(|| Error::custom("Sales quotation sequence missing or exhausted"))?;
+        let issuance = Issuance {
+            quotation_number: format!("SQ-{:08}", sequence.last),
+            issued_at: timestamp(now)?,
+            issued_by: scope.actor.to_string(),
+            valid_until: timestamp(valid_until)?,
+            issued_revision: next_revision(revision)?,
+        };
+        let saved = self.quotations.find_one_and_update(revision_filter(scope, id, revision),
+            doc! { "$set": { "issuance": document(&issuance)?,
+                "revision": i64::from(issuance.issued_revision), "updated_at": &issuance.issued_at } },
+        ).return_document(ReturnDocument::After).session(session).await?
+            .ok_or_else(|| Error::custom("Sales quotation changed during issuance"))?;
+        Ok(Change::Saved(saved.view(now)?))
+    }
+
+    pub(crate) async fn convert_quotation(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        input: &ConvertQuotation,
+    ) -> Result<Change<Conversion>, Error> {
+        let result = self
+            .db
+            .client()
+            .start_session()
+            .await?
+            .start_transaction()
+            .read_concern(ReadConcern::snapshot())
+            .write_concern(WriteConcern::majority())
+            .and_run((self, input), |session, context| {
+                let (store, input) = *context;
+                Box::pin(store.convert_in_session(session, scope, id, input))
+            })
+            .await;
+        match result {
+            Err(error) if duplicate_key(&error) => Ok(Change::Conflict),
+            result => result,
+        }
+    }
+
+    async fn convert_in_session(
+        &self,
+        session: &mut ClientSession,
+        scope: Scope,
+        id: Uuid,
+        input: &ConvertQuotation,
+    ) -> Result<Change<Conversion>, Error> {
+        let Some(saved) = self
+            .quotations
+            .find_one(filter(scope, id))
+            .session(&mut *session)
+            .await?
+        else {
+            return Ok(Change::Missing);
+        };
+        let actor = scope.actor.to_string();
+        if let Some(conversion) = saved.conversion {
+            if conversion.converted_by != actor
+                || conversion.command_id != input.command_id
+                || conversion.expected_revision != input.expected_revision
+                || conversion.order_id != input.order_id
+            {
+                return Ok(Change::Conflict);
+            }
+            let order = self
+                .orders
+                .find_one(order_filter(scope, conversion.order_id))
+                .session(session)
+                .await?
+                .ok_or_else(|| Error::custom("Converted Sales order is missing"))?;
+            return Ok(Change::Saved(Conversion::Replayed(order.draft_view())));
+        }
+        let now = OffsetDateTime::now_utc();
+        if saved.revision != input.expected_revision || saved.status(now)? != Status::Accepted {
+            return Ok(Change::Conflict);
+        }
+        let issuance = saved
+            .issuance
+            .ok_or_else(|| Error::custom("Accepted quotation has no issuance"))?;
+        let conversion = SavedConversion {
+            command_id: input.command_id,
+            order_id: input.order_id,
+            expected_revision: input.expected_revision,
+            converted_by: actor,
+            converted_at: timestamp(now)?,
+        };
+        let order_input = saved.offer.order_input(input.order_id);
+        let order = Draft::from_quotation(
+            input.order_id,
+            saved.offer,
+            conversion.converted_at.clone(),
+            QuotationSource {
+                id,
+                quotation_number: issuance.quotation_number,
+                accepted_revision: input.expected_revision,
+            },
+        );
+        let order = SavedOrder::new(scope, order_input, order);
+        // Write the quote first so simultaneous conversions contend on the
+        // same document. If order insertion fails, Mongo rolls both writes back.
+        let result = self.quotations.update_one(revision_filter(scope, id, saved.revision),
+            doc! { "$set": { "conversion": document(&conversion)?,
+                "revision": i64::from(next_revision(saved.revision)?), "updated_at": &conversion.converted_at } },
+        ).session(&mut *session).await?;
+        if result.matched_count != 1 {
+            return Err(Error::custom("Sales quotation changed during conversion"));
+        }
+        self.orders.insert_one(&order).session(session).await?;
+        Ok(Change::Saved(Conversion::Created(order.draft_view())))
+    }
+}

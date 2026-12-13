@@ -14,6 +14,7 @@ if __name__ == "__main__":
 
 from delivery import eventually
 from identity_fixture import EXTERNAL_ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
+from novamotion_classification import seed as seed_classification
 from procurement_handoff import PROCUREMENT
 from sales_inventory import INVENTORY, ORDERS, SALES, committed_reservation
 from smoke import base as MASTER_DATA
@@ -226,6 +227,7 @@ def main():
     )
     customer = partner("customer", SCENARIO["customer"])
     supplier = partner("supplier", SCENARIO["supplier"])
+    classification = seed_classification(request)
     seed_supplier_catalog(supplier)
     order = seed_order(customer)
     plan, plan_path, shortages = seed_material_plan(order)
@@ -246,6 +248,7 @@ def main():
         "scenario_version": SCENARIO["version"], "order_id": order["id"], "line_id": order["line"]["id"],
         "plan_id": plan["id"], "batch_id": batch["batch_id"], "purchase_order_id": purchase["purchase_order_id"],
         "end_plate_purchase_line_id": plate_line_id,
+        "classification": classification,
     }))
 
 

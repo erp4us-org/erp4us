@@ -1,16 +1,21 @@
+use crate::article_search::{self, Query, Results};
 use crate::domain::{Article, ArticleNameMatches, ArticlePage, ArticleSummary, Scope};
-use crate::units::Unit;
+use crate::{object_storage::ObjectStorage, units::Unit};
 use mongodb::{
-    Client, ClientSession, Collection, Database, IndexModel,
-    bson::{Document, doc},
+    ClientSession, Collection, Database, IndexModel,
+    bson::{Bson, Document, doc, to_document},
     error::{Error, ErrorKind, WriteFailure},
     options::{Collation, Hint, IndexOptions, ReturnDocument},
 };
-use std::time::Duration;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const ARTICLE_NAME_INDEX: &str = "article_scope_name_sku_v1";
-const ARTICLE_SKU_INDEX: &str = "article_scope_sku_v1";
+pub(crate) const ARTICLE_SKU_INDEX: &str = "article_scope_sku_v1";
+pub(crate) const SEARCH_KEYS: &str = "search_keys_v1";
+pub(crate) const SEARCH_INDEX: &str = "article_search_keys_scope_sku_v1";
+pub(crate) const SEARCH_NAME_INDEX: &str = "article_search_keys_scope_name_sku_v1";
+const SEARCH_LANE_LIMIT: usize = 64;
 const ARTICLE_NAME_MATCH_LIMIT: usize = 5;
 const ARTICLE_LOOKUP_MAX_TIME: Duration = Duration::from_secs(2);
 
@@ -19,6 +24,7 @@ pub(crate) struct Store {
     database: Database,
     articles: Collection<Article>,
     outbox: Collection<Document>,
+    images: Option<Arc<ObjectStorage>>,
 }
 
 pub(crate) enum InsertError {
@@ -26,14 +32,28 @@ pub(crate) enum InsertError {
     Database(Error),
 }
 
+pub(crate) enum ArticleOrder<'a> {
+    Sku(Option<&'a str>),
+    Name(Option<(&'a str, &'a str)>),
+}
+
 impl Store {
     pub(crate) fn database(&self) -> &Database {
         &self.database
     }
 
-    pub(crate) async fn open(uri: &str) -> mongodb::error::Result<Self> {
-        let database = Client::with_uri_str(uri).await?.database("master_data");
+    pub(crate) fn articles(&self) -> &Collection<Article> {
+        &self.articles
+    }
+
+    pub(crate) async fn open(database: Database) -> mongodb::error::Result<Self> {
         crate::partners::ensure_index(&database).await?;
+        crate::article_pack_rules::ensure_index(&database).await?;
+        crate::article_unit_roles::ensure_index(&database).await?;
+        crate::classification::ensure_indexes(&database).await?;
+        crate::article_management::ensure_indexes(&database).await?;
+        crate::article_substitution::ensure_indexes(&database).await?;
+        crate::article_images::ensure_indexes(&database).await?;
         let articles = database.collection("articles");
         let outbox = database.collection("outbox");
         database
@@ -79,13 +99,108 @@ impl Store {
                     .build(),
             )
             .await?;
-        Ok(Self {
+        for (index, sort) in [
+            (SEARCH_INDEX, doc! { "sku": 1 }),
+            (SEARCH_NAME_INDEX, doc! { "name": 1, "sku": 1 }),
+        ] {
+            let mut keys = doc! { SEARCH_KEYS: 1, "tenant_id": 1, "organization_id": 1 };
+            keys.extend(sort);
+            articles
+                .create_index(
+                    IndexModel::builder()
+                        .keys(keys)
+                        .options(
+                            IndexOptions::builder()
+                                .name(index.to_owned())
+                                .collation(Self::binary_collation())
+                                .build(),
+                        )
+                        .build(),
+                )
+                .await?;
+        }
+        crate::article_catalog::ensure_indexes(&articles).await?;
+        let store = Self {
             database,
             articles,
             outbox,
-        })
+            images: None,
+        };
+        store.backfill_search_keys().await?;
+        Ok(store)
     }
 
+    /// Enables article image content. Without it, images stay listable but
+    /// uploads and content reads report that storage is not configured.
+    pub(crate) fn with_image_storage(mut self, storage: Option<ObjectStorage>) -> Self {
+        self.images = storage.map(Arc::new);
+        self
+    }
+
+    pub(crate) fn image_storage(&self) -> Option<&ObjectStorage> {
+        self.images.as_deref()
+    }
+
+    pub(crate) fn max_image_bytes(&self) -> usize {
+        self.images
+            .as_ref()
+            .map_or(crate::object_storage::DEFAULT_MAX_IMAGE_BYTES, |storage| {
+                storage.max_object_bytes()
+            })
+    }
+
+    pub(crate) async fn article_exists_in(
+        &self,
+        scope: Scope,
+        id: Uuid,
+    ) -> mongodb::error::Result<bool> {
+        Ok(self
+            .articles
+            .clone_with_type::<Document>()
+            .find_one(Self::scoped_id(scope, id))
+            .projection(doc! { "_id": 1 })
+            .max_time(ARTICLE_LOOKUP_MAX_TIME)
+            .await?
+            .is_some())
+    }
+
+    async fn backfill_search_keys(&self) -> mongodb::error::Result<()> {
+        // The leading index key finds legacy rows without a catalog scan.
+        // A concurrent upgraded writer either supplies the keys or wins a rename.
+        let missing = doc! { SEARCH_KEYS: Bson::Null };
+        loop {
+            let mut rows = self
+                .articles
+                .find(missing.clone())
+                .collation(Self::binary_collation())
+                .hint(Hint::Name(SEARCH_INDEX.to_owned()))
+                .max_time(ARTICLE_LOOKUP_MAX_TIME)
+                .limit(100)
+                .await?;
+            if !rows.advance().await? {
+                return Ok(());
+            }
+            loop {
+                let article = rows.deserialize_current()?;
+                let filter = doc! {
+                    "_id": article.id.to_string(),
+                    "tenant_id": article.tenant_id.to_string(),
+                    "organization_id": article.organization_id.to_string(),
+                    "revision": i64::from(article.revision),
+                    SEARCH_KEYS: Bson::Null,
+                };
+                let keys = article_search::index_keys(&article.sku, &article.name);
+                self.articles
+                    .update_one(filter, doc! { "$set": { SEARCH_KEYS: keys } })
+                    .await?;
+                if !rows.advance().await? {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Readiness retains the driver's configured timing, including during HTTP drain.
     pub(crate) async fn ping(&self) -> mongodb::error::Result<()> {
         self.database.run_command(doc! { "ping": 1 }).await?;
         Ok(())
@@ -97,6 +212,12 @@ impl Store {
         traceparent: &str,
     ) -> Result<(), InsertError> {
         let event = Self::article_registered(article, traceparent)?;
+        let mut document =
+            to_document(article).map_err(|error| InsertError::Database(Error::custom(error)))?;
+        document.insert(
+            SEARCH_KEYS,
+            article_search::index_keys(&article.sku, &article.name),
+        );
         let mut session = self
             .database
             .client()
@@ -109,7 +230,8 @@ impl Store {
             .map_err(InsertError::Database)?;
         if let Err(error) = self
             .articles
-            .insert_one(article)
+            .clone_with_type::<Document>()
+            .insert_one(document)
             .session(&mut session)
             .await
         {
@@ -179,6 +301,22 @@ impl Store {
             .await
     }
 
+    pub(crate) async fn unit_code_exists(
+        &self,
+        scope: Scope,
+        code: &str,
+    ) -> mongodb::error::Result<bool> {
+        let mut selector = Self::scope_selector(scope);
+        selector.insert("code", code);
+        Ok(self
+            .database
+            .collection::<Unit>("units")
+            .find_one(selector)
+            .max_time(Duration::from_secs(2))
+            .await?
+            .is_some())
+    }
+
     pub(crate) async fn get(
         &self,
         scope: Scope,
@@ -232,36 +370,59 @@ impl Store {
         scope: Scope,
         prefix: Option<&str>,
         name: Option<&str>,
-        after: Option<&str>,
+        order: ArticleOrder<'_>,
         limit: u8,
     ) -> mongodb::error::Result<ArticlePage> {
         let mut selector = Self::scope_selector(scope);
-        let index = match name {
-            Some(name) => {
-                selector.insert("name", name);
-                ARTICLE_NAME_INDEX
-            }
-            None => ARTICLE_SKU_INDEX,
-        };
-        let mut sku = Document::new();
+        if let Some(name) = name {
+            selector.insert("name", name);
+        }
+        let mut sku_range = Document::new();
         if let Some(prefix) = prefix {
             // Every allowed SKU byte sorts before DEL in the simple collation.
-            sku.insert("$lt", format!("{prefix}\x7f"));
+            sku_range.insert("$gte", prefix);
+            sku_range.insert("$lt", format!("{prefix}\x7f"));
         }
-        match (after, prefix) {
-            (Some(after), _) => sku.insert("$gt", after),
-            (None, Some(prefix)) => sku.insert("$gte", prefix),
-            (None, None) => None,
+        let sort = match order {
+            ArticleOrder::Sku(after) => {
+                if let Some(after) = after {
+                    sku_range.remove("$gte");
+                    sku_range.insert("$gt", after);
+                }
+                doc! { "sku": 1 }
+            }
+            ArticleOrder::Name(after) => {
+                if let Some((after_name, after_sku)) = after {
+                    if name.is_some() {
+                        sku_range.remove("$gte");
+                        sku_range.insert("$gt", after_sku);
+                    } else {
+                        selector.insert(
+                            "$or",
+                            vec![
+                                doc! { "name": after_name, "sku": { "$gt": after_sku } },
+                                doc! { "name": { "$gt": after_name } },
+                            ],
+                        );
+                    }
+                }
+                doc! { "name": 1, "sku": 1 }
+            }
         };
-        if !sku.is_empty() {
-            selector.insert("sku", sku);
+        if !sku_range.is_empty() {
+            selector.insert("sku", sku_range);
         }
+        let index = if matches!(order, ArticleOrder::Name(_)) || name.is_some() {
+            ARTICLE_NAME_INDEX
+        } else {
+            ARTICLE_SKU_INDEX
+        };
         let mut cursor = self
             .articles
             .clone_with_type::<ArticleSummary>()
             .find(selector)
             .projection(Self::article_summary_projection())
-            .sort(doc! { "sku": 1 })
+            .sort(sort)
             .collation(Self::binary_collation())
             .hint(Hint::Name(index.to_owned()))
             .max_time(ARTICLE_LOOKUP_MAX_TIME)
@@ -280,11 +441,98 @@ impl Store {
         Ok(ArticlePage { items, next_after })
     }
 
+    pub(crate) async fn search_articles(
+        &self,
+        scope: Scope,
+        query: Query,
+        limit: usize,
+    ) -> mongodb::error::Result<Results> {
+        let mut candidates = BTreeMap::new();
+        if let Some(sku) = query.exact_sku()
+            && let Some(article) = self.find_by_sku(scope, &sku).await?
+        {
+            // Whole-name collisions can fill every bounded search lane.
+            candidates.insert(sku, ArticleSummary::from(article));
+        }
+        let mut truncated = false;
+        for lane in query.lanes() {
+            let mut filter = Self::scope_selector(scope);
+            filter.insert(SEARCH_KEYS, doc! { "$in": lane });
+            let mut cursor = self
+                .articles
+                .clone_with_type::<ArticleSummary>()
+                .find(filter)
+                .projection(Self::article_summary_projection())
+                .sort(doc! { "sku": 1 })
+                .collation(Self::binary_collation())
+                .hint(Hint::Name(SEARCH_INDEX.to_owned()))
+                .max_time(ARTICLE_LOOKUP_MAX_TIME)
+                .limit((SEARCH_LANE_LIMIT + 1) as i64)
+                .await?;
+            for position in 0..=SEARCH_LANE_LIMIT {
+                if !cursor.advance().await? {
+                    break;
+                }
+                if position == SEARCH_LANE_LIMIT {
+                    truncated = true;
+                    break;
+                }
+                let article = cursor.deserialize_current()?;
+                candidates.entry(article.sku.clone()).or_insert(article);
+            }
+        }
+        let mut ranked: Vec<_> = candidates
+            .into_values()
+            .filter_map(|article| query.rank(&article).map(|rank| (rank, article)))
+            .collect();
+        ranked.sort_unstable_by(|(left_rank, left), (right_rank, right)| {
+            left_rank
+                .cmp(right_rank)
+                .then_with(|| left.sku.cmp(&right.sku))
+        });
+        truncated |= ranked.len() > limit;
+        Ok(Results {
+            matches: ranked
+                .into_iter()
+                .take(limit)
+                .map(|(_, article)| article)
+                .collect(),
+            truncated,
+        })
+    }
+
     fn article_summary_projection() -> Document {
         doc! { "_id": 1, "sku": 1, "name": 1, "revision": 1 }
     }
 
-    fn binary_collation() -> Collation {
+    pub(crate) async fn article_summaries(
+        &self,
+        scope: Scope,
+        ids: impl Iterator<Item = Uuid>,
+    ) -> mongodb::error::Result<BTreeMap<Uuid, ArticleSummary>> {
+        let ids: Vec<_> = ids.map(|id| id.to_string()).collect();
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut selector = Self::scope_selector(scope);
+        selector.insert("_id", doc! { "$in": ids });
+        let mut cursor = self
+            .articles
+            .clone_with_type::<ArticleSummary>()
+            .find(selector)
+            .projection(Self::article_summary_projection())
+            .hint(Hint::Name("_id_".into()))
+            .max_time(ARTICLE_LOOKUP_MAX_TIME)
+            .await?;
+        let mut articles = BTreeMap::new();
+        while cursor.advance().await? {
+            let article = cursor.deserialize_current()?;
+            articles.insert(article.id, article);
+        }
+        Ok(articles)
+    }
+
+    pub(crate) fn binary_collation() -> Collation {
         Collation::builder().locale("simple").build()
     }
 
@@ -297,10 +545,20 @@ impl Store {
     ) -> mongodb::error::Result<Option<Article>> {
         let mut filter = Self::scoped_id(scope, id);
         filter.insert("revision", i64::from(expected_revision));
+        let Some(current) = self
+            .articles
+            .clone_with_type::<ArticleSummary>()
+            .find_one(filter.clone())
+            .projection(Self::article_summary_projection())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let keys = article_search::index_keys(&current.sku, name);
         self.articles
             .find_one_and_update(
                 filter,
-                doc! { "$set": { "name": name }, "$inc": { "revision": 1 } },
+                doc! { "$set": { "name": name, SEARCH_KEYS: keys }, "$inc": { "revision": 1 } },
             )
             .return_document(ReturnDocument::After)
             .await
@@ -326,14 +584,14 @@ impl Store {
         selector
     }
 
-    fn scope_selector(scope: Scope) -> Document {
+    pub(crate) fn scope_selector(scope: Scope) -> Document {
         doc! {
             "tenant_id": scope.tenant.to_string(),
             "organization_id": scope.organization.to_string(),
         }
     }
 
-    fn classify_insert(error: Error) -> InsertError {
+    pub(crate) fn classify_insert(error: Error) -> InsertError {
         match error.kind.as_ref() {
             ErrorKind::Write(WriteFailure::WriteError(e)) if e.code == 11000 => {
                 InsertError::Conflict

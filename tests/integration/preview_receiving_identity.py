@@ -8,7 +8,7 @@ import tempfile
 from unittest.mock import patch
 
 
-def identity(budget=False, issuance=False, receiving=False, material_evidence=False):
+def identity(budget=False, issuance=False, receiving=False, material_evidence=False, supplier_quote=False):
     spec = importlib.util.spec_from_file_location('preview_identity', Path('scripts/preview-identity.py'))
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -17,6 +17,7 @@ def identity(budget=False, issuance=False, receiving=False, material_evidence=Fa
         'ERP4US_PREVIEW_PURCHASE_ISSUANCE': str(int(issuance)),
         'ERP4US_PREVIEW_RECEIVING': str(int(receiving)),
         'ERP4US_PREVIEW_MATERIAL_EVIDENCE_PROOF': str(int(material_evidence)),
+        'ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF': str(int(supplier_quote)),
     }):
         spec.loader.exec_module(module)
     return module
@@ -140,8 +141,77 @@ def check_material_evidence():
         assert not missing.exists()
 
 
+def check_supplier_quote():
+    baseline = identity(budget=True, issuance=True, receiving=True)
+    fixture = identity(budget=True, issuance=True, receiving=True, supplier_quote=True)
+    for issuer, execution in ((fixture.EXECUTION_ISSUER, True), ("https://example.invalid", False)):
+        assert fixture.identity_policy(issuer, execution=execution) == baseline.identity_policy(
+            issuer, execution=execution,
+        )
+
+    original = baseline.identity_policy()['principals']
+    buyer = fixture.USERS['production']
+    username, steward = fixture.CATALOG_STEWARD
+    expected_buyer = dict(original[buyer], grants=[fixture.grant(
+        fixture.NOVA, original[buyer]['grants'][0]['permissions'] + [
+            'master-data.article-pack-rule.read',
+            'procurement.supplier-quote-draft.read',
+            'procurement.supplier-quote-draft.write',
+        ],
+    )])
+    expected_steward = {'actor_id': steward, 'grants': [fixture.grant(fixture.NOVA, [
+        'master-data.article-pack-rule.read', 'master-data.article-pack-rule.write',
+        'master-data.unit.register',
+    ])]}
+    with tempfile.TemporaryDirectory() as directory:
+        demo = Path(directory) / 'disposable-quote-preview'
+        fixture.prepare(demo)
+        policy = json.loads((demo / 'identity-policy.json').read_text())
+        assert policy['principals'] == original | {buyer: expected_buyer, steward: expected_steward}
+        users = json.loads((demo / 'realm/erp4us-preview-realm.json').read_text())['users']
+        assert {user['id'] for user in users} == set(policy['principals'])
+        assert [user['id'] for user in users if user['username'] == username] == [steward]
+
+
+def check_scoped_demo():
+    fixture = identity(budget=True, issuance=True, receiving=True, supplier_quote=True)
+    profile = json.loads(fixture.SCOPED_DEMO_PROFILE.read_text())
+    subject = profile['actor_id']
+    [grant] = profile['grants']
+    permissions = grant['permissions'] + profile['platform_permissions']
+    assert len(permissions) == len(set(permissions)) and all('*' not in name for name in permissions)
+    ordinary = fixture.identity_policy()
+    execution = fixture.identity_policy(fixture.EXECUTION_ISSUER, execution=True)
+    assert subject not in ordinary['principals'] and subject not in execution['principals']
+    assert 'demo' not in fixture.preview_accounts(False) and 'demo' not in fixture.preview_accounts(True)
+
+    with tempfile.TemporaryDirectory() as directory:
+        demo = Path(directory) / 'scoped-demo'
+        fixture.prepare(demo, scoped_demo=True)
+        policy = json.loads((demo / 'identity-policy.json').read_text())
+        assert policy == {'issuer': fixture.SCOPED_DEMO_ISSUER, 'audience': fixture.AUDIENCE,
+                          'principals': {subject: profile}}
+        realm = json.loads((demo / f'realm/{fixture.SCOPED_DEMO_REALM}-realm.json').read_text())
+        [user] = realm['users']
+        assert (user['id'], user['username']) == (subject, 'demo')
+        assert 'realmRoles' not in user and 'clientRoles' not in user and 'groups' not in user
+        [client] = realm['clients']
+        assert client['standardFlowEnabled'] and not client['directAccessGrantsEnabled']
+        assert client['attributes']['pkce.code.challenge.method'] == 'S256'
+        try:
+            fixture.prepare(demo, scoped_demo=True)
+        except SystemExit as error:
+            assert 'fresh directory' in str(error)
+        else:
+            raise AssertionError('the Demo profile must not reuse an existing realm')
+        assert fixture.identity_policy() == ordinary
+        assert fixture.identity_policy(fixture.EXECUTION_ISSUER, execution=True) == execution
+
+
 if __name__ == '__main__':
     # Inert values for serialization only; this suite never starts an identity provider.
     with patch('secrets.token_urlsafe', return_value='unused-test-placeholder'):
         check_receiving()
         check_material_evidence()
+        check_supplier_quote()
+        check_scoped_demo()

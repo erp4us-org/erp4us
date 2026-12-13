@@ -1,4 +1,4 @@
-//! Test-only Procurement persistence proof. The immutable inbox doubles as the
+//! Procurement receipt persistence. The immutable inbox doubles as the
 //! staged queue: unique scoped message and receipt IDs and a unique scoped
 //! purchase tuple/sequence. No per-line history is loaded into the summary.
 //!
@@ -25,6 +25,7 @@ use mongodb::{
 use tokio::time::{Instant, sleep, timeout};
 
 mod records;
+#[cfg(test)]
 mod tests;
 
 use records::{
@@ -40,13 +41,13 @@ const MAX_ATTEMPTS: u32 = 5;
 /// Construct from the verified scope and Procurement's actual issued record,
 /// not from the Inventory fact or a client-supplied snapshot.
 #[derive(Clone, Copy)]
-struct IssuedLine<'a> {
+pub(super) struct IssuedLine<'a> {
     key: LineKey<'a>,
     ordered: u32,
 }
 
 impl<'a> IssuedLine<'a> {
-    fn new(scope: Scope, key: LineKey<'a>, ordered: &str) -> Result<Self, Failure> {
+    pub(super) fn new(scope: Scope, key: LineKey<'a>, ordered: &str) -> Result<Self, Failure> {
         if (scope.tenant_id, scope.organization_id) != (key.tenant_id, key.organization_id) {
             return Err(Failure::InvalidLine);
         }
@@ -59,7 +60,7 @@ impl<'a> IssuedLine<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Failure {
+pub(super) enum Failure {
     InvalidLine,
     InvalidFact,
     /// Includes uncertain commit. Redelivery must preserve the original IDs.
@@ -73,15 +74,16 @@ impl From<Failure> for MongoError {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct View {
-    state: Observation,
-    projected_at: Option<DateTime>,
+pub(super) struct View {
+    pub(super) state: Observation,
+    pub(super) projected_at: Option<DateTime>,
 }
 
-struct Store(Database);
+#[derive(Clone)]
+pub(super) struct Store(Database);
 
 impl Store {
-    async fn open(db: &Database) -> Result<Self, Failure> {
+    pub(super) async fn open(db: &Database) -> Result<Self, Failure> {
         timeout(DB_TIMEOUT, async {
             for name in [INBOX, SUMMARIES] {
                 ensure_collection(db, name).await?;
@@ -119,7 +121,7 @@ impl Store {
         .map_err(|_| Failure::Unavailable)
     }
 
-    async fn read(&self, issued: IssuedLine<'_>) -> Result<View, Failure> {
+    pub(super) async fn read(&self, issued: IssuedLine<'_>) -> Result<View, Failure> {
         let collection = self
             .0
             .collection_with_options::<Summary>(SUMMARIES, majority_collection());
@@ -146,7 +148,7 @@ impl Store {
         })
     }
 
-    async fn record(
+    pub(super) async fn record(
         &self,
         issued: IssuedLine<'_>,
         publication_scope: Scope,
@@ -167,18 +169,20 @@ impl Store {
     /// Bounded maintenance for already staged facts, not a recovery/replay API.
     /// A future worker may discover candidates with scoped `pending: true`;
     /// a known gap is not runnable until a verified missing fact is staged.
-    async fn continue_pending(&self, issued: IssuedLine<'_>) -> Result<(), Failure> {
+    pub(super) async fn continue_pending(&self, issued: IssuedLine<'_>) -> Result<bool, Failure> {
         self.transaction(async |session| {
             let Some(mut summary) = self.get_summary(issued.key.into(), &mut *session).await?
             else {
-                return Ok(());
+                return Err(Failure::Unavailable.into());
             };
             let mut projection = summary.projection(issued)?;
             if summary.pending {
                 self.drain(&mut summary, &mut projection, session).await?;
+                let pending = summary.pending;
                 self.save_summary(summary, true, session).await?;
+                return Ok(pending);
             }
-            Ok(())
+            Ok(false)
         })
         .await
     }

@@ -1,9 +1,13 @@
-use super::intent::Intent;
+use super::{
+    intent::{Intent, PartnerRole},
+    quote::Handoff,
+};
 use axum::http::{HeaderValue, StatusCode, header};
 use erp4us_identity::{ORGANIZATION_HEADER, Scope, TENANT_HEADER};
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::{net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
@@ -12,10 +16,92 @@ use uuid::Uuid;
 const OWNER_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_OWNER_BYTES: usize = 256 * 1024;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const QUOTE_PREVIEW: &str = "/v1/procurement/supplier-quote-draft-preview/policy-versioned";
+const MAX_SAVED_QUOTES: u16 = 20;
+const ARTICLE_SEARCH: &str = "/v1/articles:search";
+const PARTNER_SEARCH: &str = "/v1/partners:search";
+const SEARCH_LIMIT: usize = 10;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlannedPurchaseLine {
+    plan_id: Option<String>,
+    sku: Option<String>,
+    #[serde(default, deserialize_with = "selected_revision")]
+    revision: Option<Option<String>>,
+    supplier_id: Option<String>,
+    limit: Option<u16>,
+}
+
+fn selected_revision<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    // Missing context is different from an explicitly selected unrevisioned line.
+    Option::deserialize(input).map(Some)
+}
+
+impl PlannedPurchaseLine {
+    pub(super) fn discovery(self) -> Result<Option<(String, u16)>, StatusCode> {
+        let canonical_id = |value: &str| {
+            Uuid::try_parse(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
+        };
+        let limit = self.limit.unwrap_or(MAX_SAVED_QUOTES);
+        if self.plan_id.as_deref().is_some_and(|id| !canonical_id(id))
+            || self
+                .supplier_id
+                .as_deref()
+                .is_some_and(|id| !canonical_id(id))
+            || self.sku.as_ref().is_some_and(|sku| {
+                !(1..=64).contains(&sku.len())
+                    || !sku
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+            })
+            || self
+                .revision
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|revision| {
+                    !(1..=32).contains(&revision.len())
+                        || !revision
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            || !(1..=MAX_SAVED_QUOTES).contains(&limit)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let (Some(plan), Some(sku), Some(revision)) = (self.plan_id, self.sku, self.revision)
+        else {
+            return Ok(None);
+        };
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query.append_pair("sku", &sku);
+        if let Some(revision) = revision {
+            query.append_pair("revision", &revision);
+        }
+        if let Some(supplier) = self.supplier_id {
+            query.append_pair("supplier_id", &supplier);
+        }
+        query.append_pair("limit", &limit.to_string());
+        let query = query.finish();
+        Ok(Some((
+            format!("/v1/procurement/proposals/by-plan/{plan}/configured-quote-drafts?{query}"),
+            limit,
+        )))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Owner {
+    MasterData,
+    Inventory,
+}
 
 pub(super) struct Owners {
     master_data: SocketAddr,
     inventory: SocketAddr,
+    procurement: Option<SocketAddr>,
 }
 
 pub(super) struct Read {
@@ -36,14 +122,193 @@ pub(super) enum Observation {
 }
 
 impl Owners {
-    pub(super) fn new(master_data: SocketAddr, inventory: SocketAddr) -> Option<Self> {
+    pub(super) fn new(
+        master_data: SocketAddr,
+        inventory: SocketAddr,
+        procurement: Option<SocketAddr>,
+    ) -> Option<Self> {
         [master_data, inventory]
-            .iter()
+            .into_iter()
+            .chain(procurement)
             .all(|address| address.ip().is_loopback() && address.port() != 0)
             .then_some(Self {
                 master_data,
                 inventory,
+                procurement,
             })
+    }
+
+    pub(super) fn quote_enabled(&self) -> bool {
+        self.procurement.is_some()
+    }
+
+    pub(super) async fn search_articles(
+        &self,
+        text: &str,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<(String, Value, bool), StatusCode> {
+        self.search(
+            ARTICLE_SEARCH,
+            serde_json::json!({
+                "query": text, "limit": SEARCH_LIMIT
+            }),
+            scope,
+            bearer,
+        )
+        .await
+    }
+
+    pub(super) async fn search_partners(
+        &self,
+        role: PartnerRole,
+        text: &str,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<(String, Value, bool), StatusCode> {
+        self.search(
+            PARTNER_SEARCH,
+            serde_json::json!({
+                "query": text, "role": role, "limit": SEARCH_LIMIT
+            }),
+            scope,
+            bearer,
+        )
+        .await
+    }
+
+    async fn search(
+        &self,
+        path: &'static str,
+        body: Value,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<(String, Value, bool), StatusCode> {
+        let body = serde_json::to_vec(&body).map_err(|_| UNAVAILABLE)?;
+        let request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        let data = observe(self.master_data, request, body.into(), scope, bearer)
+            .await
+            .map_err(|status| match status {
+                StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::UNPROCESSABLE_ENTITY => status,
+                _ => UNAVAILABLE,
+            })?;
+        let matches = data["matches"].as_array().ok_or(UNAVAILABLE)?;
+        let truncated = data["truncated"].as_bool().ok_or(UNAVAILABLE)?;
+        if matches.len() > SEARCH_LIMIT {
+            return Err(UNAVAILABLE);
+        }
+        let empty = matches.is_empty() && !truncated;
+        Ok((path.to_owned(), data, empty))
+    }
+
+    pub(super) async fn saved_quotes(
+        &self,
+        evidence: &str,
+        limit: u16,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<Value, StatusCode> {
+        let data = observe(
+            self.procurement.ok_or(UNAVAILABLE)?,
+            Request::get(evidence),
+            Bytes::new(),
+            scope,
+            bearer,
+        )
+        .await
+        .map_err(|status| match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => status,
+            _ => UNAVAILABLE,
+        })?;
+        let items = data["items"].as_array().ok_or(UNAVAILABLE)?;
+        let truncated = data["truncated"].as_bool().ok_or(UNAVAILABLE)?;
+        let limit = usize::from(limit);
+        if items.len() > limit || (truncated && items.len() != limit) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(data)
+    }
+
+    pub(super) async fn preview_quote(
+        &self,
+        handoff: &mut Handoff,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<(), StatusCode> {
+        if !handoff.missing.is_empty() {
+            return Ok(());
+        }
+        let target = self.procurement.ok_or(UNAVAILABLE)?;
+        let terms = serde_json::to_value(&handoff.terms).map_err(|_| UNAVAILABLE)?;
+        let body = serde_json::to_vec(&terms).map_err(|_| UNAVAILABLE)?;
+        let request = Request::post(QUOTE_PREVIEW).header(header::CONTENT_TYPE, "application/json");
+        let calculation = observe(target, request, body.into(), scope, bearer).await?;
+        let rounding = serde_json::json!({
+            "policy": "supplier-quote-net-line", "revision": 2, "mode": "half-up", "scale": 2
+        });
+        let fields = [
+            "terms",
+            "supplier",
+            "pack_rule",
+            "stock_quantity",
+            "unrounded_net",
+            "rounded_net",
+            "rounding",
+        ];
+        let rule = &calculation["pack_rule"];
+        if !calculation.as_object().is_some_and(|object| {
+            object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field))
+        }) || calculation["terms"] != terms
+            || calculation["rounding"] != rounding
+            || rule["tenant_id"].as_str() != Some(&scope.tenant.to_string())
+            || rule["organization_id"].as_str() != Some(&scope.organization.to_string())
+            || rule["article_id"] != terms["article_id"]
+            || rule["purchase_unit"] != terms["quantity"]["unit"]
+            || !rule["revision"]
+                .as_u64()
+                .is_some_and(|revision| revision > 0)
+            || calculation["supplier"]["id"] != terms["supplier_id"]
+        {
+            return Err(UNAVAILABLE);
+        }
+        if let Some(size) = &handoff.reported_pack_size
+            && rule["stock_per_purchase"]["value"]
+                .as_str()
+                .ok_or(UNAVAILABLE)?
+                != size
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        handoff.preview = Some(calculation);
+        Ok(())
+    }
+
+    /// One authorized read by owner-built path. `Ok(None)` means the owner found no record
+    /// in the verified scope; 409 and 422 are surfaced so the caller can report a rejected selector.
+    pub(super) async fn get(
+        &self,
+        owner: Owner,
+        path: &str,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<Option<Value>, StatusCode> {
+        let target = match owner {
+            Owner::MasterData => self.master_data,
+            Owner::Inventory => self.inventory,
+        };
+        match observe(target, Request::get(path), Bytes::new(), scope, bearer).await {
+            Ok(data) => Ok(Some(data)),
+            Err(StatusCode::NOT_FOUND) => Ok(None),
+            Err(
+                status @ (StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::CONFLICT
+                | StatusCode::UNPROCESSABLE_ENTITY),
+            ) => Err(status),
+            Err(_) => Err(UNAVAILABLE),
+        }
     }
 
     pub(super) fn read(&self, intent: Intent, warehouse: Option<Uuid>) -> Option<Read> {
@@ -71,6 +336,7 @@ impl Owners {
                 ),
                 Missing::StockEvidence,
             ),
+            Intent::Partner(..) | Intent::Quote(_) | Intent::SavedQuotes => return None,
         };
         Some(Read {
             target,
@@ -86,58 +352,75 @@ impl Read {
         scope: Scope,
         bearer: &HeaderValue,
     ) -> Result<Observation, StatusCode> {
-        timeout(OWNER_TIMEOUT, self.exchange(scope, bearer))
-            .await
-            .map_err(|_| UNAVAILABLE)?
-    }
-
-    async fn exchange(
-        &self,
-        scope: Scope,
-        bearer: &HeaderValue,
-    ) -> Result<Observation, StatusCode> {
-        let stream = TcpStream::connect(self.target)
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        let (mut client, connection) = http1::Builder::new()
-            .max_buf_size(16 * 1024)
-            .handshake(TokioIo::new(stream))
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        let request = Request::get(&self.evidence)
-            .header(header::HOST, self.target.to_string())
-            .header(header::CONNECTION, "close")
-            .header(header::AUTHORIZATION, bearer)
-            .header(TENANT_HEADER, scope.tenant.to_string())
-            .header(ORGANIZATION_HEADER, scope.organization.to_string())
-            .body(Empty::<Bytes>::new())
-            .map_err(|_| UNAVAILABLE)?;
-
-        // The socket driver is aborted when the read finishes, times out or is dropped.
-        let mut connection_task = JoinSet::new();
-        connection_task.spawn(connection);
-        let response = client
-            .send_request(request)
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        match response.status() {
-            StatusCode::OK => {
-                let bytes = Limited::new(response.into_body(), MAX_OWNER_BYTES)
-                    .collect()
-                    .await
-                    .map_err(|_| UNAVAILABLE)?
-                    .to_bytes();
-                let data: Value = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
-                if !data.is_object() {
-                    return Err(UNAVAILABLE);
-                }
-                Ok(Observation::Answer(data))
-            }
-            StatusCode::NOT_FOUND => Ok(Observation::Missing(self.missing)),
-            status @ (StatusCode::UNAUTHORIZED
-            | StatusCode::FORBIDDEN
-            | StatusCode::UNPROCESSABLE_ENTITY) => Err(status),
-            _ => Err(UNAVAILABLE),
+        match observe(
+            self.target,
+            Request::get(&self.evidence),
+            Bytes::new(),
+            scope,
+            bearer,
+        )
+        .await
+        {
+            Ok(data) => Ok(Observation::Answer(data)),
+            Err(StatusCode::NOT_FOUND) => Ok(Observation::Missing(self.missing)),
+            Err(StatusCode::CONFLICT) => Err(UNAVAILABLE),
+            Err(status) => Err(status),
         }
+    }
+}
+
+async fn observe(
+    target: SocketAddr,
+    request: hyper::http::request::Builder,
+    body: Bytes,
+    scope: Scope,
+    bearer: &HeaderValue,
+) -> Result<Value, StatusCode> {
+    let request = request
+        .header(header::HOST, target.to_string())
+        .header(header::CONNECTION, "close")
+        .header(header::AUTHORIZATION, bearer)
+        .header(TENANT_HEADER, scope.tenant.to_string())
+        .header(ORGANIZATION_HEADER, scope.organization.to_string())
+        .body(Full::new(body))
+        .map_err(|_| UNAVAILABLE)?;
+    timeout(OWNER_TIMEOUT, exchange(target, request))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+}
+
+async fn exchange(target: SocketAddr, request: Request<Full<Bytes>>) -> Result<Value, StatusCode> {
+    let stream = TcpStream::connect(target).await.map_err(|_| UNAVAILABLE)?;
+    let (mut client, connection) = http1::Builder::new()
+        .max_buf_size(16 * 1024)
+        .handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    // The socket driver is aborted when the request finishes, times out or is dropped.
+    let mut connection_task = JoinSet::new();
+    connection_task.spawn(connection);
+    let response = client
+        .send_request(request)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    match response.status() {
+        StatusCode::OK => {
+            let bytes = Limited::new(response.into_body(), MAX_OWNER_BYTES)
+                .collect()
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .to_bytes();
+            let data: Value = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
+            if !data.is_object() {
+                return Err(UNAVAILABLE);
+            }
+            Ok(data)
+        }
+        status @ (StatusCode::UNAUTHORIZED
+        | StatusCode::FORBIDDEN
+        | StatusCode::NOT_FOUND
+        | StatusCode::CONFLICT
+        | StatusCode::UNPROCESSABLE_ENTITY) => Err(status),
+        _ => Err(UNAVAILABLE),
     }
 }

@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+import exact_planned_purchasing
 from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import validate_url
 from referencing import Registry, Resource
@@ -35,10 +36,302 @@ def validator(name):
                                 format_checker=FormatChecker())
 
 
-def api_validator(api, schema):
-    return Draft202012Validator({
+def api_validator(api, schema, *, path=None):
+    wrapper = {
         "$ref": f"#/components/schemas/{schema}", "components": api["components"],
-    }, format_checker=FormatChecker())
+    }
+    if path is not None:
+        wrapper["$id"] = path.as_uri()
+    return Draft202012Validator(wrapper, registry=registry, format_checker=FormatChecker())
+
+
+def check_article_classification(api):
+    attribute = api_validator(api, "ClassificationAttribute")
+    create = api_validator(api, "CreateClassificationAttribute")
+    bounded_integer = {"type": "integer", "range": {"min": -2**31, "max": 2**31 - 1}}
+    bounded_decimal = {"type": "decimal", "unit": "PCT", "range": {"min": "0", "max": "19.125001"}}
+    multi_select = {"type": "multi_select", "allowed_ids": ["sanded", "oiled"], "max_selections": 2}
+    for constraint in (
+        {"type": "text"}, {"type": "integer"}, {"type": "boolean"}, {"type": "decimal", "unit": "G"},
+        {"type": "enum", "allowed_values": ["Stainless steel", "Brass"]},
+        bounded_integer, bounded_decimal, multi_select,
+    ):
+        definition = {"name": "Nominal specification", "constraint": constraint}
+        attribute.validate(definition)
+        create.validate(definition)
+    for invalid in (
+        {"type": "text", "unit": "G"}, {"type": "decimal"}, {"type": "object"},
+        {"type": "boolean", "unit": "G"}, {"type": "boolean", "default": False},
+        {"type": "enum", "allowed_values": ["Brass", "Brass"]},
+        {"type": "text", "range": bounded_integer["range"]},
+        {"type": "integer", "range": None},
+        {**bounded_integer, "range": [-1, 1]},
+        {**bounded_integer, "range": {"min": 0}},
+        {**bounded_integer, "range": {"min": 0, "max": 2**31}},
+        {**bounded_decimal, "range": {"min": "0.0", "max": "1"}},
+        {**bounded_decimal, "range": {"min": "0", "max": 1}},
+        {**bounded_decimal, "range": {"min": "0", "max": "1", "unit": "G"}},
+        *({**multi_select, "allowed_ids": ids} for ids in (
+            [], ["oiled", "oiled"], ["Oiled"], ["oiled\n"], ["a" * 33], ["x"] * 17,
+        )),
+        *({**multi_select, "max_selections": limit} for limit in (None, 0, 9, "2")),
+        {"type": "multi_select", "allowed_ids": ["oiled"]},
+    ):
+        definition = {"name": "Nominal specification", "constraint": invalid}
+        assert not attribute.is_valid(definition)
+        assert not create.is_valid(definition)
+
+    mass, material = str(uuid4()), str(uuid4())
+    api_validator(api, "ArticleClassRevision").validate({
+        "name": "Screw", "attributes": [
+            {"attribute_id": mass, "required": False}, {"attribute_id": material, "required": True},
+        ],
+    })
+    assignment = api_validator(api, "ArticleClassification")
+    values = [
+        {"attribute_id": material, "nominal": {"type": "enum", "value": "Stainless steel"}},
+        {"attribute_id": mass, "nominal": {"type": "decimal", "value": "8.5", "unit": "G"}},
+    ]
+    screw = {"class_id": str(uuid4()), "class_revision": 1, "values": values}
+    assignment.validate(screw)
+    assignment.validate({**screw, "values": values[:1]})
+    assert not assignment.is_valid({**screw, "class_revision": 0})
+    assert not assignment.is_valid({**screw, "organization_id": str(uuid4())})
+    nominal = api_validator(api, "ClassificationNominal")
+    nominal.validate({"type": "integer", "value": 2})
+    nominal.validate({"type": "integer", "value": 0})
+    nominal.validate({"type": "decimal", "value": "0", "unit": "G"})
+    for boolean in (False, True):
+        explicit = {"type": "boolean", "value": boolean}
+        nominal.validate(explicit)
+        assert not nominal.is_valid({**explicit, "unit": "G"})
+        assignment.validate({**screw, "values": [*values, {
+            "attribute_id": str(uuid4()), "nominal": explicit,
+        }]})
+    for value in (None, "unknown", "false", "true", 0, 1):
+        assert not nominal.is_valid({"type": "boolean", "value": value})
+    assert not nominal.is_valid({"type": "boolean"})
+    for value in (8.5, None, "8.0", "00", "-0", "8e0", "0.0000001", "8\n"):
+        assert not nominal.is_valid({"type": "decimal", "value": value, "unit": "G"})
+    assert not nominal.is_valid({"type": "text", "value": "\t"})
+    assert not nominal.is_valid({"type": "integer", "value": 2**31})
+    for selected in ([], ["sanded", "oiled"]):
+        explicit = {"type": "multi_select", "values": selected}
+        nominal.validate(explicit)
+        assignment.validate({**screw, "values": [{"attribute_id": mass, "nominal": explicit}]})
+    for selected in (None, "oiled", [1], ["Oiled"], ["oiled", "oiled"], [f"id{i}" for i in range(9)]):
+        assert not nominal.is_valid({"type": "multi_select", "values": selected})
+    assert not nominal.is_valid({"type": "multi_select", "value": "oiled"})
+
+    revision_path = "/v1/articles/{id}/classification/revisions/{revision}"
+    preview_path = api["paths"][f"{revision_path}/preview"]
+    preview = preview_path["post"]
+    assert preview["operationId"] == "previewArticleClassification"
+    assert preview_path["parameters"] == api["paths"][revision_path]["parameters"]
+    assert preview["requestBody"] == api["paths"][revision_path]["put"]["requestBody"]
+    assert preview["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ArticleClassificationPreview",
+    }
+    result = api_validator(api, "ArticleClassificationPreview")
+    result.validate({"valid": True})
+    for reason in ("duplicate_attribute", "incompatible_value", "outside_bounds",
+                   "required_missing", "attribute_not_in_class"):
+        result.validate({"valid": False, "reason": reason, "attribute_id": mass})
+    for invalid in (
+        {"valid": False},
+        {"valid": True, "reason": "outside_bounds", "attribute_id": mass},
+        {"valid": False, "reason": "other", "attribute_id": mass},
+        {"valid": False, "reason": "outside_bounds", "attribute_id": "bad-id"},
+        {"valid": False, "reason": "outside_bounds", "attribute_id": mass, "values": values},
+    ):
+        assert not result.is_valid(invalid)
+
+    for suffix, schema, item in (
+        ("attributes", "ClassificationAttributePage", {
+            "id": mass, "definition": {"name": "Mass", "constraint": {"type": "decimal", "unit": "G"}},
+        }),
+        ("classes", "ArticleClassPage", {
+            "id": screw["class_id"], "revision": 2, "class": {
+                "name": "Screw", "attributes": [{"attribute_id": mass, "required": True}],
+            },
+        }),
+    ):
+        path = api["paths"][f"/v1/classification/{suffix}"]
+        operation = path["get"]
+        assert set(path) == {"parameters", "get"}
+        assert not {"requestBody", "security"} & operation.keys()
+        assert set(operation["responses"]) == {"200", "400", "401", "403", "503"}
+        assert {p["name"]: p["schema"] for p in path["parameters"] if p.get("in") == "query"} == {
+            "name": {"$ref": "#/components/schemas/ClassificationText"},
+            "after": {"$ref": "#/components/schemas/ClassificationId"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 25},
+        }
+        assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "$ref": f"#/components/schemas/{schema}",
+        }
+        page = api_validator(api, schema)
+        page.validate({"items": []})
+        page.validate({"items": [item]})
+        page.validate({"items": [item], "next_after": item["id"]})
+        assert not page.is_valid({"items": [item], "next_after": None})
+        assert not page.is_valid({"items": [item] * 51})
+        assert not page.is_valid({"items": [{**item, "tenant_id": str(uuid4())}]})
+        assert not page.is_valid({"items": [{key: value for key, value in item.items() if key != "id"}]})
+        if suffix == "classes":
+            assert not page.is_valid({"items": [{**item, "revision": 0}]})
+
+    path = api["paths"]["/v1/classification/classes/{id}/revisions/{revision}/articles"]
+    operation = path["get"]
+    assert set(operation["responses"]) == {"200", "400", "401", "403", "404", "422", "503"}
+    assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ClassifiedArticlePage",
+    }
+    query = {p["name"]: p for p in path["parameters"] if p.get("in") == "query"}
+    assert set(query) == {"attribute_id", "type", "value", "criteria", "after", "limit"}
+    assert query["type"]["schema"]["enum"] == ["text", "enum", "multi_select"]
+    assert not query["criteria"].get("required")
+    criteria = query["criteria"]["content"]["application/json"]["schema"]
+    assert (criteria["type"], criteria["minItems"], criteria["maxItems"]) == ("array", 1, 4)
+    filters = Draft202012Validator({**criteria, "components": api["components"]},
+                                  format_checker=FormatChecker())
+    text = {"attribute_id": str(uuid4()), "type": "text", "value": "M8"}
+    enum = {"attribute_id": material, "type": "enum", "value": "Brass"}
+    integer = {"attribute_id": str(uuid4()), "type": "integer", "value": 0}
+    decimal = {"attribute_id": mass, "type": "decimal", "value": "999999999999999999.999999", "unit": "G"}
+    boolean = {"attribute_id": str(uuid4()), "type": "boolean", "value": False}
+    integer_interval = {"attribute_id": integer["attribute_id"], "type": "integer_interval",
+                        "min": -(2**31), "max": 2**31 - 1}
+    decimal_interval = {"attribute_id": mass, "type": "decimal_interval",
+                        "min": "9.999999", "max": "999999999999999999.999999", "unit": "G"}
+    for valid in ([text, enum], [integer], [decimal], [text, enum, integer, decimal],
+                  [boolean], [{**boolean, "value": True}], [boolean, enum, decimal],
+                  [integer_interval], [decimal_interval],
+                  [text, enum, integer_interval, decimal_interval]):
+        filters.validate(valid)
+    for invalid in (
+        [], [text], [enum], [text, enum, integer, decimal, text],
+        [{**integer, "value": "0"}], [{**integer, "value": 2**31}],
+        [{**integer, "unit": "G"}], [{**decimal, "unit": None}], [{**decimal, "value": 8.5}],
+        [{**decimal, "value": "8.50"}], [{**decimal, "value": "0.0000001"}],
+        [{key: value for key, value in decimal.items() if key != "unit"}],
+        [{**decimal, "maximum": "10"}],
+        *([{**boolean, "value": value}] for value in (None, "unknown", "false", "true", 0, 1)),
+        [{**boolean, "unit": "G"}], [{"attribute_id": boolean["attribute_id"], "type": "boolean"}],
+        [text, {"attribute_id": mass, "type": "multi_select", "values": ["oiled"]}],
+        [{**integer_interval, "min": "-2"}], [{**integer_interval, "max": 2**31}],
+        [{**integer_interval, "unit": "G"}], [{**integer_interval, "value": 0}],
+        [{**decimal_interval, "min": 9.5}], [{**decimal_interval, "max": "10.0"}],
+        [{**decimal_interval, "unit": None}], [{**decimal_interval, "max": None}],
+        [{key: value for key, value in decimal_interval.items() if key != "unit"}],
+        [{key: value for key, value in decimal_interval.items() if key != "max"}],
+    ):
+        assert not filters.is_valid(invalid), invalid
+    page = api_validator(api, "ClassifiedArticlePage", path=OPENAPI)
+    item = {"id": str(uuid4()), "sku": "NM-SCREW", "name": "Fastening screw",
+            "revision": 1, "assignment_revision": 2}
+    page.validate({"items": []})
+    page.validate({"items": [item], "next_after": item["id"]})
+    assert not page.is_valid({"items": [{**item, "assignment_revision": 0}]})
+    assert not page.is_valid({"items": [{**item, "stock": 0}]})
+    assert not page.is_valid({"items": [item], "next_after": None})
+
+    facets_path = api["paths"]["/v1/classification/classes/{id}/revisions/{revision}/facets"]
+    assert set(facets_path["get"]["responses"]) == {"200", "400", "401", "403", "404", "422", "503"}
+    assert facets_path["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ClassificationFacets",
+    }
+    assert {p["name"] for p in facets_path["parameters"] if p.get("in") == "query"} == {"criteria"}
+    facets = api_validator(api, "ClassificationFacets", path=OPENAPI)
+    attribute = str(uuid4())
+    summary = {"class_id": str(uuid4()), "class_revision": 1, "articles": 3, "attributes": [
+        {"attribute_id": attribute, "name": "Material", "type": "enum", "required": True,
+         "recorded": 3, "unknown": 0, "values": [{"value": "Brass", "count": 3}, {"value": "Steel", "count": 0}]},
+        {"attribute_id": attribute, "name": "Length", "type": "decimal", "required": True,
+         "recorded": 2, "unknown": 1, "unit": "MM", "min": "8.5", "max": "30"},
+        {"attribute_id": attribute, "name": "Poles", "type": "integer", "required": False,
+         "recorded": 1, "unknown": 2, "min": 2, "max": 4},
+        {"attribute_id": attribute, "name": "Coated", "type": "boolean", "required": False,
+         "recorded": 0, "unknown": 3, "values": [{"value": True, "count": 0}, {"value": False, "count": 0}]},
+    ]}
+    facets.validate(summary)
+    assert not facets.is_valid({**summary, "articles": -1})
+    assert not facets.is_valid({**summary, "extra": 1})
+    assert not facets.is_valid({**summary, "attributes": [{**summary["attributes"][0], "type": "range"}]})
+    assert not facets.is_valid({**summary, "attributes": [{**summary["attributes"][1], "min": 1.5}]})
+
+    opt_in = {"$ref": "#/components/parameters/ClassificationTypes"}
+    header = api["components"]["parameters"]["ClassificationTypes"]
+    assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
+        "header", "X-Erp4us-Classification-Types", {"type": "string", "const": "boolean"}, False,
+    )
+    assert opt_in in path["parameters"]
+    for route in ("/v1/classification/attributes/{id}", "/v1/articles/{id}/classification",
+                  "/v1/articles/{id}/classification/revisions/{revision}"):
+        assert opt_in in api["paths"][route]["parameters"]
+        assert "406" in api["paths"][route]["get"]["responses"]
+    assert opt_in in api["paths"]["/v1/classification/attributes"]["get"]["parameters"]
+    assert opt_in in api["paths"]["/v1/classification/classes/{id}/revisions/{revision}"]["put"]["parameters"]
+    range_opt_in = {"$ref": "#/components/parameters/ClassificationConstraints"}
+    header = api["components"]["parameters"]["ClassificationConstraints"]
+    assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
+        "header", "X-Erp4us-Classification-Constraints", {"type": "string", "const": "numeric-range"}, False,
+    )
+    for route in ("/v1/classification/attributes/{id}", "/v1/classification/attributes/{id}/localized"):
+        assert range_opt_in in api["paths"][route]["parameters"]
+        assert "406" in api["paths"][route]["get"]["responses"]
+    assert range_opt_in in api["paths"]["/v1/classification/attributes"]["get"]["parameters"]
+    assert range_opt_in in api["paths"]["/v1/classification/attributes/resolve"]["parameters"]
+    membership_opt_in = {"$ref": "#/components/parameters/ClassificationMultiSelect"}
+    header = api["components"]["parameters"]["ClassificationMultiSelect"]
+    assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
+        "header", "X-Erp4us-Classification-Multi-Select", {"type": "string", "const": "true"}, False,
+    )
+    assert membership_opt_in in path["parameters"]
+    for route in ("/v1/classification/attributes/{id}", "/v1/classification/attributes/{id}/localized",
+                  "/v1/articles/{id}/classification", "/v1/articles/{id}/classification/revisions/{revision}"):
+        assert membership_opt_in in api["paths"][route]["parameters"]
+        assert "406" in api["paths"][route]["get"]["responses"]
+    assert membership_opt_in in api["paths"]["/v1/classification/attributes/resolve"]["parameters"]
+    assert membership_opt_in in api["paths"]["/v1/classification/attributes"]["get"]["parameters"]
+    assert membership_opt_in in api["paths"]["/v1/classification/classes/{id}/revisions/{revision}"]["put"]["parameters"]
+
+
+def check_classification_localization(api):
+    attribute = {"name": "Thread", "constraint": {"type": "text"}}
+    class_revision = {
+        "name": "Motor", "attributes": [{"attribute_id": str(uuid4()), "required": True}],
+    }
+    terms = {"de": {"label": "Gewinde", "synonyms": ["Gewindebezeichnung"]},
+             "en": {"label": "Thread size"}}
+    for resource, command, legacy, localized in (
+        (attribute, "CreateClassificationAttribute", "ClassificationAttribute",
+         "LocalizedClassificationAttribute"),
+        (class_revision, "PublishArticleClassRevision", "ArticleClassRevision",
+         "LocalizedArticleClassRevision"),
+    ):
+        payload = {**resource, "localizations": terms}
+        validator = api_validator(api, command)
+        validator.validate(resource)
+        validator.validate(payload)
+        assert not api_validator(api, legacy).is_valid(payload)
+        for invalid in (
+            None, {"fr": terms["de"]}, {"en": None}, {"en": {"label": "x" * 121}},
+            {"en": {"label": "Thread", "synonyms": ["a"] * 2}},
+            {"en": {"label": "Thread", "synonyms": ["a", "b", "c", "d", "e"]}},
+        ):
+            assert not validator.is_valid({**payload, "localizations": invalid})
+        view = {"locale": "de", "label": "Gewinde", "synonyms": ["Gewindebezeichnung"],
+                "resource": resource}
+        api_validator(api, localized).validate(view)
+        assert not api_validator(api, localized).is_valid({**view, "resource": payload})
+
+    match, other = ({"id": str(uuid4()), "revision": 1, "label": "Gewinde"} for _ in range(2))
+    resolution = api_validator(api, "ClassificationResolution")
+    for outcome, matches in (("none", []), ("unique", [match]), ("ambiguous", [match, other])):
+        resolution.validate({"outcome": outcome, "matches": matches})
+    for outcome, matches in (("none", [match]), ("unique", []), ("ambiguous", [match]),
+                             ("ambiguous", [match, other, match])):
+        assert not resolution.is_valid({"outcome": outcome, "matches": matches})
 
 
 def check_execution_readiness_api(inventory):
@@ -95,6 +388,149 @@ def check_stock_threshold_api(inventory):
         assert not schema.is_valid({**answer, "rows": [row]})
     for invalid in ("0", "010", "10.0", "10\n", "1000001"):
         assert not schema.is_valid({**answer, "threshold": invalid})
+
+
+def check_warehouse_stock_api(inventory):
+    schema = api_validator(inventory, "WarehouseStock")
+    answer = load(ROOT / "examples/inventory/warehouse-stock-v1.json")
+    schema.validate(answer)
+    schema.validate({**answer, "buckets": [], "total": None})
+    for physical in (10, "-1", "0.5"):
+        assert not schema.is_valid({**answer, "total": {**answer["total"], "physical": physical}})
+
+    placement = api_validator(inventory, "PlaceWarehouseStock")
+    command = {"movement_id": answer["warehouse_id"], "location_id": answer["buckets"][1]["location_id"],
+               "expected_revision": 1, "sku": answer["sku"], "revision": answer["revision"],
+               "direction": "put_away", "quantity": "6"}
+    placement.validate(command)
+    for invalid in ({"quantity": "0"}, {"expected_revision": 0}, {"direction": "receive"},
+                    {"organization_id": answer["warehouse_id"]}):
+        assert not placement.is_valid({**command, **invalid})
+
+    transfer = api_validator(inventory, "TransferWarehouseStock")
+    destination = str(uuid4())
+    move = {name: value for name, value in command.items() if name not in ("direction", "location_id")}
+    move.update(source_location_id=command["location_id"], destination_location_id=destination,
+                business_reference="MOVE-14")
+    transfer.validate(move)
+    for invalid in ({"quantity": "-1"}, {"business_reference": " MOVE-14"},
+                    {"business_reference": "MOVE-14\n"}, {"destination_warehouse_id": str(uuid4())},
+                    {"destination_expected_revision": 1}, {"destination_warehouse_id": "not-a-uuid",
+                                                           "destination_expected_revision": 1}):
+        assert not transfer.is_valid({**move, **invalid})
+    crossing = {**move, "destination_warehouse_id": str(uuid4()), "destination_expected_revision": 3}
+    transfer.validate(crossing)
+    transfer.validate({**crossing, "unit": "EA", "reason": "Replenish assembly stock"})
+    assert not transfer.is_valid({**move, "reason": "Warehouse reason requires a destination"})
+    for fields in ({"destination_expected_revision": 0}, {"unit": "KG"}, {"unit": None}, {"reason": ""}):
+        assert not transfer.is_valid({**crossing, **fields})
+
+    directory = api_validator(inventory, "StockDirectoryPage")
+    page = load(ROOT / "examples/inventory/stock-directory-v1.json")
+    directory.validate(page)
+    directory.validate({"rows": [], "next_after": None})
+    directory.validate({**page, "next_after": "a1" * 8})
+    for invalid in ({"next_after": "not-an-owner-cursor"}, {"rows": [{**page["rows"][0], "available": "-1"}]},
+                    {"rows": [{**page["rows"][0], "physical": 70}]},
+                    {"rows": [{key: value for key, value in page["rows"][0].items() if key != "sku"}]}):
+        assert not directory.is_valid({**page, **invalid})
+    assert "/v1/inventory/stock" in inventory["paths"]
+    assert set(inventory["paths"]["/v1/inventory/stock"]["get"]["responses"]) == {"200", "400", "401", "403", "503"}
+    reversal = api_validator(inventory, "ReverseWarehouseStockTransfer")
+    correction = {"movement_id": str(uuid4()), "expected_revision": 2, "reason": "Wrong bin"}
+    reversal.validate(correction)
+    assert not reversal.is_valid({**correction, "quantity": "1"})
+
+    journal = api_validator(inventory, "WarehouseStockMovementPage")
+    row = {
+        "kind": "location-transfer-reversal", "recorded_at": "2026-12-01T10:00:00Z",
+        "actor": str(uuid4()), "item": {"sku": move["sku"], "revision": move["revision"]},
+        "unit": "EA", "quantity": move["quantity"], "warehouse_delta": "0",
+        "source": {"location_id": destination}, "destination": {"location_id": move["source_location_id"]},
+        "references": {"movement_id": correction["movement_id"], "reverses": move["movement_id"],
+                       "business_reference": move["business_reference"], "reason": correction["reason"]},
+    }
+    journal.validate({"rows": [row], "next_after": None})
+    crossing_row = {**row, "kind": "location-transfer", "warehouse_delta": "-6",
+                    "source": {"location_id": move["source_location_id"], "warehouse_id": answer["warehouse_id"]},
+                    "destination": {"location_id": destination, "warehouse_id": crossing["destination_warehouse_id"]},
+                    "references": {"movement_id": move["movement_id"], "business_reference": "MOVE-14"}}
+    journal.validate({"rows": [crossing_row, {**crossing_row, "kind": "location-transfer-receipt",
+                                              "warehouse_delta": "6"}], "next_after": None})
+    detail_schema = api_validator(inventory, "InterWarehouseStockTransfer")
+    detail = {
+        "movement_id": move["movement_id"], **row["item"], "unit": "EA", "quantity": move["quantity"],
+        "recorded_at": row["recorded_at"], "actor": row["actor"], "reason": "Replenish assembly stock",
+        "business_reference": move["business_reference"],
+        "source": {**crossing_row["source"], "warehouse_revision": 1},
+        "destination": {**crossing_row["destination"], "warehouse_revision": 3},
+    }
+    detail_schema.validate({**detail, "reason": None, "reconciliation": None})
+    source_change = {
+        "before": {"stock_revision": 0, "physical": "20", "reserved": "5", "available": "15"},
+        "after": {"stock_revision": 1, "physical": "14", "reserved": "5", "available": "9"},
+    }
+    destination_change = {
+        "before": None, "after": {"stock_revision": 1, "physical": "6", "reserved": "0", "available": "6"},
+    }
+    evidence = {"source": source_change, "destination": destination_change}
+    detail_schema.validate({**detail, "reconciliation": evidence})
+    assert not detail_schema.is_valid({**detail, "reconciliation": {"destination": destination_change}})
+    assert not detail_schema.is_valid({**detail, "reconciliation": {
+        **evidence, "source": {**source_change, "before": None},
+    }})
+    assert not journal.is_valid({"rows": [{**crossing_row, "source": {"location_id": destination, "x": 1}}],
+                                 "next_after": None})
+    journal.validate({"rows": [], "next_after": None})
+    for invalid in ({"quantity": -6}, {"warehouse_delta": "6"}, {"source": None},
+                    {"references": {"movement_id": correction["movement_id"]}}):
+        assert not journal.is_valid({"rows": [{**row, **invalid}], "next_after": None})
+    assert not journal.is_valid({"rows": [row], "next_after": "not-an-owner-cursor"})
+
+
+def check_warehouse_stock_count_api(inventory):
+    base = "/v1/inventory/warehouses/{warehouse_id}/stock-counts"
+    assert set(inventory["paths"][base]["post"]["responses"]) == {
+        "200", "201", "400", "401", "403", "404", "409", "413", "415", "503",
+    }
+    assert set(inventory["paths"][base + "/{count_id}/reconciliation"]) == {"parameters", "get", "put"}
+    snapshot = {"warehouse_revision": 1, "stock_revision": 0}
+    stock = api_validator(inventory, "WarehouseStock")
+    answer = load(ROOT / "examples/inventory/warehouse-stock-v1.json")
+    stock.validate({**answer, "count_snapshot": snapshot})
+    assert not stock.is_valid({**answer, "count_snapshot": {"warehouse_revision": 1}})
+    position = {"location_id": str(uuid4()), "sku": "COUNT-1", "revision": None}
+    command = {"count_id": str(uuid4()), **position, "unit": "EA", "snapshot": snapshot,
+               "observed_physical": "0", "reason": "Physical shelf check"}
+    record = api_validator(inventory, "RecordWarehouseStockCount")
+    record.validate(command)
+    for fields in ({"unit": "KG"}, {"observed_physical": 0}, {"observed_physical": "-1"},
+                   {"observed_physical": "0.5"}, {"observed_physical": "00"},
+                   {"snapshot": {**snapshot, "stock_revision": -1}}, {"tenant_id": str(uuid4())}):
+        assert not record.is_valid({**command, **fields})
+    result = api_validator(inventory, "WarehouseStockCount")
+    count = {**command, "warehouse_id": str(uuid4()), "actor": str(uuid4()),
+             "recorded_at": "2026-12-01T10:00:00Z", "expected_physical": "20",
+             "expected_reserved": "0", "variance": "-20", "status": "discrepancy", "movement_id": None}
+    result.validate(count)
+    assert not result.is_valid({**count, "status": "reconciled"})
+    assert not result.is_valid({**count, "movement_id": str(uuid4())})
+    movement_schema = api_validator(inventory, "WarehouseStockCountMovement")
+    movement = {"kind": "stock-count-adjustment", "movement_id": str(uuid4()), "count_id": count["count_id"],
+                "warehouse_id": count["warehouse_id"], **position, "unit": "EA", "snapshot": snapshot,
+                "actor": str(uuid4()), "recorded_at": "2026-12-01T10:05:00Z", "reason": "Reviewed variance",
+                "warehouse_delta": "-20", "before": {"physical": "20", "available": "20", "reserved": "0"},
+                "after": {"physical": "0", "available": "0", "reserved": "0"}}
+    movement_schema.validate(movement)
+    result.validate({**count, "status": "reconciled", "movement_id": movement["movement_id"]})
+    assert not movement_schema.is_valid({**movement, "warehouse_delta": "0"})
+    legacy = api_validator(inventory, "WarehouseStockMovementPage")
+    assert not legacy.is_valid({"rows": [{
+        "kind": movement["kind"], "recorded_at": movement["recorded_at"], "actor": movement["actor"],
+        "item": {"sku": position["sku"], "revision": None}, "unit": "EA",
+        "quantity": "-20", "warehouse_delta": "-20", "source": {"location_id": position["location_id"]},
+        "destination": None, "references": {},
+    }], "next_after": None})
 
 
 def check_current_leaf_allocation_api(inventory):
@@ -639,6 +1075,19 @@ validate_url(OPENAPI.as_uri())
 validate_url((ROOT / "openapi/manufacturing-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
+validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())
+model_admin_path = ROOT / "openapi/registry-workspace-models-v1.yaml"
+validate_url(model_admin_path.as_uri())
+model_budget = api_validator(yaml.safe_load(model_admin_path.read_text()), "Budget")
+known_budget = {"currency": "EUR", "limit": "20.000000", "demo_ceiling": "20.000000",
+                "state": "known", "month": "2026-12", "spent": "12.000000",
+                "reserved": "4.000000", "available": "4.000000", "warning": True}
+unknown_budget = {"currency": "EUR", "limit": "20.000000", "demo_ceiling": "20.000000",
+                  "state": "unknown", "reason": "ledger_unsettled"}
+model_budget.validate(known_budget)
+model_budget.validate(unknown_budget)
+assert not model_budget.is_valid(known_budget | {"spent": 12})
+assert not model_budget.is_valid(unknown_budget | {"available": "0.000000"})
 validate_url((ROOT / "openapi/diagnostics-restart-preview-v1.yaml").as_uri())
 # Syntax validation of the proposed artifact views is not implementation evidence.
 validate_url((ROOT / "openapi/diagnostics-runtime-preview-v1.yaml").as_uri())
@@ -650,6 +1099,7 @@ validate_url(procurement_v2_path.as_uri())
 budget_policy = load(ROOT / "examples/procurement/budget-policy-v1.json")
 budget_wire = validator("procurement-budget-policy-v1.json")
 budget_wire.validate(budget_policy)
+budget_wire.validate(load(ROOT.parent / "tests/integration/fixtures/disposable-automation-budget-policy-v1.json"))
 assert not budget_wire.is_valid({**budget_policy, "currency": "USD"})
 assert not budget_wire.is_valid({**budget_policy, "stages": []})
 assert not budget_wire.is_valid({**budget_policy, "require_distinct_approvers": "true"})
@@ -662,6 +1112,8 @@ inventory_api = yaml.safe_load((ROOT / "openapi/inventory-v1.yaml").read_text())
 check_execution_readiness_api(inventory_api)
 check_current_leaf_allocation_api(inventory_api)
 check_stock_threshold_api(inventory_api)
+check_warehouse_stock_api(inventory_api)
+check_warehouse_stock_count_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)
@@ -886,6 +1338,188 @@ v2_registry = registry.with_resources(
                       (ROOT / "openapi/procurement-v1.yaml", procurement_api),
                       (ROOT / "openapi/inventory-v1.yaml", inventory_api))
 )
+
+# Resolve the additive owner operations and the pinned vocabulary locally.
+quote_fixture = load(ROOT / "examples/procurement/supplier-quote-draft-v1.json")
+master_data_api = yaml.safe_load(OPENAPI.read_text())
+quote_registry = v2_registry.with_resource(OPENAPI.as_uri(), DRAFT202012.create_resource(master_data_api))
+roles_path = master_data_api["paths"]["/v1/articles/{id}/unit-roles"]
+assert roles_path["get"]["operationId"] == "getArticleUnitRoles"
+assert roles_path["post"]["operationId"] == "reviseArticleUnitRoles"
+
+def roles_schema(pointer):
+    return Draft202012Validator(
+        {"$ref": f"{OPENAPI.as_uri()}#/paths/~1v1~1articles~1{{id}}~1unit-roles/{pointer}"},
+        registry=quote_registry, format_checker=FormatChecker(),
+    )
+
+roles_command = roles_schema("post/requestBody/content/application~1json/schema")
+roles_examples = load(ROOT / "examples/master-data/article-unit-roles-v1.json")
+for example in (roles_examples["case_to_each"], roles_examples["fractional_kg"]):
+    roles_command.validate(example["command"])
+    for method, status in (("post", "201"), ("get", "200")):
+        roles_schema(f"{method}/responses/{status}/content/application~1json/schema").validate(
+            example["roles"]
+        )
+# The owner, rather than JSON Schema, checks exact conversion against an increment.
+roles_command.validate(roles_examples["nonrepresentable_each"])
+defaults = {"expected_revision": 0, "stock": {"unit": "H", "increment": "0.01"}}
+roles_command.validate(defaults)
+roles_command.validate({**defaults, "purchase": None, "sales": None})
+for invalid in ("0", "0.0", "0.010", ".01", "-1", "1e2", "0.0000001", "1000000000000000000", 1):
+    assert not roles_command.is_valid({**defaults, "stock": {"unit": "H", "increment": invalid}})
+for invalid in (
+    {"purchase": {"pack_rule_revision": 0, "increment": "1"}},
+    {"sales": ["BAG", "1", "0.125"]},
+    {"sales": {"unit": "BAG", "increment": "1", "stock_per_unit": "0.125", "extra": True}},
+    {"tenant_id": str(uuid4())},
+):
+    assert not roles_command.is_valid({**defaults, **invalid})
+
+for api_path, component, fixture in (
+    (OPENAPI, "ReviseArticlePackRule", roles_examples["case_to_each"]["pack_command"]),
+    (OPENAPI, "ReviseArticlePackRule", quote_fixture["revise_pack_rule"]),
+    (OPENAPI, "ArticlePackRule", quote_fixture["saved_draft"]["calculation"]["pack_rule"]),
+    (ROOT / "openapi/procurement-v1.yaml", "SaveSupplierQuoteDraft", quote_fixture["save_draft"]),
+    (ROOT / "openapi/procurement-v1.yaml", "SupplierQuoteDraft", quote_fixture["saved_draft"]),
+):
+    schema = Draft202012Validator(
+        {"$ref": f"{api_path.as_uri()}#/components/schemas/{component}"},
+        registry=quote_registry, format_checker=FormatChecker(),
+    )
+    schema.validate(fixture)
+quote_terms = Draft202012Validator(
+    {"$ref": f"{(ROOT / 'openapi/procurement-v1.yaml').as_uri()}#/components/schemas/SupplierQuoteTerms"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+terms = quote_fixture["save_draft"]["terms"]
+for invalid in (0, "0", "1.0", "1e2", "1000000000000000000", "0.0000001"):
+    assert not quote_terms.is_valid({**terms, "quantity": {"value": invalid, "unit": "CASE"}})
+    assert not quote_terms.is_valid({**terms, "unit_price": {
+        **terms["unit_price"], "per": {"value": invalid, "unit": "EA"},
+    }})
+
+policy_fixture = load(ROOT / "examples/procurement/supplier-quote-policy-versioned.json")
+historical = policy_fixture["historical_half_even_draft"]
+half_up = policy_fixture["half_up_reader_example"]
+quote_uri = (ROOT / "openapi/procurement-v1.yaml").as_uri()
+policy_preview_path = "/v1/procurement/supplier-quote-draft-preview/policy-versioned"
+policy_read_path = "/v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned"
+review_path = policy_read_path + "/preview"
+for path, operations in (
+    (policy_preview_path, {"post": "previewPolicyVersionedSupplierQuoteDraft"}),
+    (policy_read_path, {"get": "getPolicyVersionedSupplierQuoteDraft",
+                        "post": "savePolicyVersionedSupplierQuoteDraft"}),
+    (review_path, {"post": "reviewPolicyVersionedSupplierQuoteDraft"}),
+):
+    endpoint = procurement_api["paths"][path]
+    assert set(endpoint) == {"parameters", *operations}
+    for method, operation in operations.items():
+        assert endpoint[method]["operationId"] == operation
+
+def quote_response(path, method):
+    pointer = path.replace("~", "~0").replace("/", "~1")
+    return Draft202012Validator(
+        {"$ref": f"{quote_uri}#/paths/{pointer}/{method}/responses/200/content/application~1json/schema"},
+        registry=quote_registry, format_checker=FormatChecker(),
+    )
+
+policy_preview = quote_response(policy_preview_path, "post")
+policy_reader = quote_response(policy_read_path, "get")
+policy_reader.validate(historical)
+policy_reader.validate(half_up)
+policy_preview.validate(half_up["calculation"])
+assert not policy_preview.is_valid(historical["calculation"])
+legacy_reader = Draft202012Validator(
+    {"$ref": f"{quote_uri}#/components/schemas/SupplierQuoteDraft"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+legacy_reader.validate(historical)
+assert not legacy_reader.is_valid(half_up)
+for invalid_evidence in (
+    {"policy": "other"}, {"revision": 3}, {"revision": 1}, {"mode": "half-even"}, {"scale": 3},
+):
+    calculation = {**half_up["calculation"],
+                   "rounding": {**half_up["calculation"]["rounding"], **invalid_evidence}}
+    assert not policy_preview.is_valid(calculation)
+    assert not policy_reader.is_valid({**half_up, "calculation": calculation})
+assert not quote_terms.is_valid({**terms, "rounding": half_up["calculation"]["rounding"]})
+
+review_fixture = load(ROOT / "examples/procurement/supplier-quote-reviewed-save.json")
+review = review_fixture["review_response"]
+review_save = review_fixture["save_request"]
+review_reader = quote_response(review_path, "post")
+review_reader.validate(review)
+assert not review_reader.is_valid({**review, "calculation": historical["calculation"]})
+assert review_fixture["draft_id"] == half_up["draft_id"]
+assert review["calculation"] == half_up["calculation"]
+assert review_save == {"terms": review["calculation"]["terms"], "review_token": review["review_token"]}
+save_pointer = policy_read_path.replace("~", "~0").replace("/", "~1")
+save_body = Draft202012Validator(
+    {"$ref": f"{quote_uri}#/paths/{save_pointer}/post/requestBody/content/application~1json/schema"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+save_body.validate(review_save)
+assert not save_body.is_valid({"terms": review_save["terms"]})
+assert not save_body.is_valid({**review_save, "review_token": "X" * 64})
+assert not save_body.is_valid({**review_save, "review_token": review_save["review_token"] + "\n"})
+assert not save_body.is_valid({**review_save, "rounding": half_up["calculation"]["rounding"]})
+for status in ("200", "201"):
+    response = procurement_api["paths"][policy_read_path]["post"]["responses"][status]
+    assert response == {"$ref": "#/components/responses/SavedHalfUpSupplierQuoteDraft"}
+    saved = Draft202012Validator(
+        {"$ref": f"{quote_uri}#/components/responses/SavedHalfUpSupplierQuoteDraft/content/application~1json/schema"},
+        registry=quote_registry, format_checker=FormatChecker(),
+    )
+    saved.validate(half_up)
+    assert not saved.is_valid(historical)
+
+configured_path = "/v1/procurement/supplier-quote-drafts/{draft_id}/configured-units"
+configured = load(ROOT / "examples/procurement/supplier-quote-configured-units.json")
+configured_reader = Draft202012Validator(
+    {"$ref": f"{quote_uri}#/components/responses/ConfiguredSupplierQuoteDraft/content/application~1json/schema"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+configured_reader.validate(configured)
+configured_review = quote_response(configured_path + "/preview", "post")
+configured_review.validate({**review, "calculation": configured["calculation"]})
+assert not configured_review.is_valid(review)
+assert not configured_reader.is_valid(half_up)
+assert not policy_reader.is_valid(configured)
+for method, statuses in (("get", ("200",)), ("post", ("200", "201"))):
+    for status in statuses:
+        assert procurement_api["paths"][configured_path][method]["responses"][status] == {
+            "$ref": "#/components/responses/ConfiguredSupplierQuoteDraft",
+        }
+
+selection_path = "/v1/procurement/proposals/by-plan/{plan_id}/terms/configured-quote"
+selection_pointer = selection_path.replace("/", "~1")
+selection_command = Draft202012Validator(
+    {"$ref": f"{quote_uri}#/paths/{selection_pointer}/post/requestBody/content/application~1json/schema"},
+    registry=quote_registry, format_checker=FormatChecker(),
+)
+choice = {
+    "command_id": configured["draft_id"], "expected_revision": 1, "sku": "PACK-ITEM",
+    "revision": None, "quote_draft_id": configured["draft_id"],
+}
+selection_command.validate(choice)
+assert not selection_command.is_valid({key: value for key, value in choice.items() if key != "revision"})
+assert not selection_command.is_valid({**choice, "expected_revision": 0})
+assert not selection_command.is_valid({**choice, "calculation": configured["calculation"]})
+selected = {
+    "plan_id": configured["draft_id"], "terms_revision": 2, "sku": choice["sku"],
+    "revision": None, "quote_draft_id": configured["draft_id"], "compatible_with_issuance": False,
+    "calculation": configured["calculation"],
+}
+selection_reader = quote_response(selection_path, "get")
+selection_reader.validate([selected])
+selection_reader.validate([])
+assert not selection_reader.is_valid([{**selected, "calculation": half_up["calculation"]}])
+for status in ("200", "201"):
+    assert procurement_api["paths"][selection_path]["post"]["responses"][status] == {
+        "$ref": "#/components/responses/PlannedLineConfiguredQuote",
+    }
+
 v2_preview_path = "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview"
 v2_read_path = (
     "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/"
@@ -1095,13 +1729,25 @@ billing = {"street": "Market Street 1", "postal_code": "01067", "city": "Dresden
 addresses = {"billing": billing, "delivery": {**billing, "street": "Industrial Road 2"}}
 set_addresses = validator("set-partner-addresses-v1.json")
 assign_role = validator("assign-partner-role-v1.json")
+update_details = validator("update-partner-details-v1.json")
 set_addresses.validate({"expected_revision": 1, "addresses": addresses})
 assign_role.validate({"expected_revision": 1, "role": "supplier"})
+partner_edit = {"expected_revision": 1, "name": "Example Trading & Service"}
+profile_details = {"contact": "Dispatch", "payment_days": 30, "currency": "EUR", "language": "de"}
+update_details.validate(partner_edit)
+update_details.validate({**partner_edit, "profile_details": None})
+update_details.validate({**partner_edit, "profile_details": profile_details})
+for invalid in ({"code": "NEW"}, {"roles": ["supplier"]}, {"tenant_id": str(uuid4())}, {"name": "\u2000"},
+                {"profile_details": {**profile_details, "address": billing}},
+                {"profile_details": {**profile_details, "payment_days": 366}},
+                {"profile_details": {"contact": "Dispatch"}}):
+    assert not update_details.is_valid({**partner_edit, **invalid})
 assert not set_addresses.is_valid({"expected_revision": 1, "addresses": {"billing": billing}})
 assert not assign_role.is_valid({"expected_revision": 1, "role": "carrier"})
 for revision in (0, 4294967295, "1"):
     assert not set_addresses.is_valid({"expected_revision": revision, "addresses": addresses})
     assert not assign_role.is_valid({"expected_revision": revision, "role": "supplier"})
+    assert not update_details.is_valid({**partner_edit, "expected_revision": revision})
 assert not set_addresses.is_valid({"expected_revision": 1, "addresses": addresses, "tenant_id": str(uuid4())})
 partner_view = {key: str(uuid4()) for key in ("id", "tenant_id", "organization_id", "created_by")}
 partner_view.update(schema_version=1, revision=1, code="P-1", name="Example Trading", roles=["customer"])
@@ -1147,6 +1793,8 @@ for kind, example in config.items():
 
 assert (manifest_path.parent / manifest["openapi"]).resolve() == OPENAPI
 api = yaml.safe_load(OPENAPI.read_text())
+check_article_classification(api)
+check_classification_localization(api)
 operations = {op["operationId"]: (url, method, op) for url, path in api["paths"].items()
               for method, op in path.items() if isinstance(op, dict) and "operationId" in op}
 for ref in manifest["entities"]:
@@ -1327,4 +1975,10 @@ index = change["postingIndex"]
 assert change["expectedHistoricalDate"] == postings[index]["businessDate"]
 recomputed = instants[index].astimezone(ZoneInfo(change["newDefaultTimeZone"])).date()
 assert recomputed.isoformat() != change["expectedHistoricalDate"]
+exact_planned_purchasing.check(
+    ROOT, registry, netted_wire, validator("nats-inventory-purchase-receipt-posted-v1.json"),
+    api_validator(procurement_api, "PurchaseReceiptSource"),
+    api_validator(procurement_api, "IssuedPurchaseBatch"),
+    api_validator(procurement_api, "BudgetApproval"),
+)
 print("OpenAPI, JSON Schemas and protocol examples validated")

@@ -1,22 +1,27 @@
 //! Read-only Agent Gateway pilot mounted in the existing Registry process.
+mod admin;
+mod assistant;
 mod intent;
 mod model;
 mod owner;
+mod quote;
+mod usage;
 
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use erp4us_identity::{Auth, Denial, Scope};
-use erp4us_model_adapter::v1::OpenAiProvider;
-use intent::{Catalog, Clarification, MAX_QUESTION_BYTES, Parse};
-use owner::{Missing, Observation, Owners};
+use intent::{
+    Catalog, Clarification, Intent, MAX_ASSISTANT_QUESTION_BYTES, MAX_QUESTION_BYTES, Parse,
+};
+use owner::{Missing, Observation, Owners, PlannedPurchaseLine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
-use std::{env, io, io::Read, net::SocketAddr, sync::Arc, time::Duration};
+use std::{env, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::timeout};
 use uuid::Uuid;
 
@@ -25,19 +30,24 @@ use uuid::Uuid;
 struct Config {
     master_data: SocketAddr,
     inventory: SocketAddr,
+    procurement: Option<SocketAddr>,
     model: Option<model::Config>,
 }
 
 struct Workspace {
     auth: Auth,
     owners: Owners,
-    model: Option<model::Configuration>,
+    model: Option<Arc<model::Configuration>>,
     requests: Semaphore,
 }
 
 impl Workspace {
-    fn model(&self) -> Option<&model::Router<OpenAiProvider>> {
+    fn model(&self) -> Option<&model::Router<model::Live>> {
         self.model.as_ref()?.fast.as_ref().ok()
+    }
+
+    fn assistant(&self) -> Option<&assistant::Assistant<model::Live>> {
+        self.model.as_ref()?.assistant.as_ref()?.as_ref().ok()
     }
 
     fn model_health(&self) -> model::Health {
@@ -53,9 +63,40 @@ impl Workspace {
 #[serde(deny_unknown_fields)]
 struct Goal {
     text: String,
+    mode: Option<GoalMode>,
     warehouse_id: Option<String>,
     #[serde(default)]
     allow_model: bool,
+    quote_selection: Option<quote::Selection>,
+    planned_purchase_line: Option<Box<RawValue>>,
+    /// Assistant only: a client-chosen conversation key for per-session token limits.
+    session_id: Option<String>,
+    /// Assistant only: `deep` selects the operator's reasoning route.
+    effort: Option<assistant::Effort>,
+    /// Assistant only: the sales order line and material plan the user is looking at.
+    shortage_context: Option<ShortageContext>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShortageContext {
+    order_id: String,
+    line_id: String,
+    plan_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GoalMode {
+    ArticleSearchV1,
+    AssistantV1,
+}
+
+fn canonical_id(value: &str) -> Result<Uuid, StatusCode> {
+    Uuid::try_parse(value)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == value)
+        .ok_or(StatusCode::BAD_REQUEST)
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -84,10 +125,33 @@ enum ResultBody {
     Clarification {
         reason: Clarification,
     },
+    AssistantAnswer {
+        source: Source,
+        #[serde(flatten)]
+        answer: Box<assistant::Answer>,
+    },
+    SupplierQuoteReview {
+        source: Source,
+        #[serde(flatten)]
+        handoff: Box<quote::Handoff>,
+    },
 }
 
 fn clarify(reason: Clarification) -> Json<ResultBody> {
     Json(ResultBody::Clarification { reason })
+}
+
+fn ranked_result((evidence, data, empty): (String, Value, bool)) -> Json<ResultBody> {
+    let source = Source::Deterministic;
+    Json(if empty {
+        ResultBody::NoMatch { source, evidence }
+    } else {
+        ResultBody::Answer {
+            source,
+            evidence,
+            data,
+        }
+    })
 }
 
 impl Goal {
@@ -109,15 +173,11 @@ impl Goal {
     }
 
     fn warehouse(&self) -> Result<Option<Uuid>, StatusCode> {
-        self.warehouse_id
-            .as_deref()
-            .map(|value| {
-                Uuid::try_parse(value)
-                    .ok()
-                    .filter(|id| !id.is_nil() && id.to_string() == value)
-                    .ok_or(StatusCode::BAD_REQUEST)
-            })
-            .transpose()
+        self.warehouse_id.as_deref().map(canonical_id).transpose()
+    }
+
+    fn assistant_fields(&self) -> bool {
+        self.session_id.is_some() || self.effort.is_some() || self.shortage_context.is_some()
     }
 }
 
@@ -127,24 +187,34 @@ struct Grants {
 }
 
 impl Grants {
-    fn resolve(auth: &Auth, headers: &HeaderMap) -> Result<Self, StatusCode> {
-        let mut catalog = Vec::with_capacity(2);
+    fn resolve(auth: &Auth, headers: &HeaderMap, quote_enabled: bool) -> Result<Self, StatusCode> {
+        let mut catalog = Vec::with_capacity(5);
         let mut scope = None;
-        // Missing permission for one operation need not prevent another authorized read.
-        for operation in [Catalog::Article, Catalog::Stock] {
-            match auth.authorize(headers, operation.permission()) {
-                Ok(verified) => {
-                    scope = Some(verified);
-                    catalog.push(operation);
-                }
-                Err(Denial::Forbidden) => {}
-                Err(denial) => return Err(super::denial_status(denial)),
+        // Missing a grant for one operation need not prevent another authorized observation.
+        'catalog: for operation in [
+            Catalog::Article,
+            Catalog::Partner,
+            Catalog::Stock,
+            Catalog::Quote,
+            Catalog::SavedQuotes,
+            Catalog::Shortage,
+        ] {
+            if operation == Catalog::Quote && !quote_enabled {
+                continue;
             }
+            for permission in operation.permissions() {
+                match auth.authorize(headers, permission) {
+                    Ok(verified) => scope = Some(verified),
+                    Err(Denial::Forbidden) => continue 'catalog,
+                    Err(denial) => return Err(super::denial_status(denial)),
+                }
+            }
+            catalog.push(operation);
         }
-        Ok(Self {
-            scope: scope.ok_or(StatusCode::FORBIDDEN)?,
-            catalog,
-        })
+        let scope = scope
+            .filter(|_| !catalog.is_empty())
+            .ok_or(StatusCode::FORBIDDEN)?;
+        Ok(Self { scope, catalog })
     }
 }
 
@@ -156,7 +226,8 @@ async fn evaluate(
         .requests
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let grants = Grants::resolve(&workspace.auth, request.headers())?;
+    let quote_enabled = workspace.owners.quote_enabled();
+    let grants = Grants::resolve(&workspace.auth, request.headers(), quote_enabled)?;
     let mut bearer = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -164,18 +235,80 @@ async fn evaluate(
         .clone();
     bearer.set_sensitive(true);
     let goal = Goal::extract(request).await?;
+    if let Some(GoalMode::ArticleSearchV1) = goal.mode {
+        if !grants.catalog.contains(&Catalog::Article) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if goal.warehouse_id.is_some()
+            || goal.quote_selection.is_some()
+            || goal.planned_purchase_line.is_some()
+            || goal.assistant_fields()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let result = workspace
+            .owners
+            .search_articles(&goal.text, grants.scope, &bearer)
+            .await?;
+        return Ok(ranked_result(result));
+    }
+    let assistant_mode = matches!(goal.mode, Some(GoalMode::AssistantV1));
     let question = goal.text.trim();
-    if question.is_empty()
-        || goal.text.len() > MAX_QUESTION_BYTES
-        || goal.text.chars().any(char::is_control)
+    let longest = if assistant_mode {
+        MAX_ASSISTANT_QUESTION_BYTES
+    } else {
+        MAX_QUESTION_BYTES
+    };
+    if question.is_empty() || goal.text.len() > longest || goal.text.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if goal.assistant_fields() && !assistant_mode
+        || assistant_mode
+            && (goal.quote_selection.is_some() || goal.planned_purchase_line.is_some())
     {
         return Err(StatusCode::BAD_REQUEST);
     }
     let warehouse = goal.warehouse()?;
-    let (intent, source) = match intent::parse(question) {
+    let mut parsed = intent::parse(question);
+    if assistant_mode {
+        // Exact identifiers and recognized functions stay deterministic; actions are refused
+        // without a model; only open questions are routed to the assistant.
+        parsed = match parsed {
+            Parse::Clarify(Clarification::Unsupported)
+            | Parse::Paraphrase(Catalog::Article | Catalog::Stock) => {
+                if let Some(exact) = intent::bare_sku(question) {
+                    Parse::Read(exact)
+                } else if let Some(reason) = intent::requested_action(question) {
+                    Parse::Clarify(reason)
+                } else if matches!(parsed, Parse::Paraphrase(Catalog::Stock)) && warehouse.is_none()
+                {
+                    Parse::Clarify(Clarification::Warehouse)
+                } else {
+                    return assistant_goal(
+                        &workspace, &grants, &goal, question, warehouse, &bearer,
+                    )
+                    .await;
+                }
+            }
+            other => other,
+        };
+    }
+    if goal.planned_purchase_line.is_some() && !matches!(&parsed, Parse::Read(Intent::SavedQuotes))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(selection) = &goal.quote_selection
+        && (!selection.valid() || quote::quote_text(question).is_none())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (intent, source) = match parsed {
         Parse::Read(intent) => (intent, Source::Deterministic),
         Parse::Clarify(reason) => return Ok(clarify(reason)),
         Parse::Paraphrase(candidate) => {
+            if candidate == Catalog::Quote && !quote_enabled {
+                return Ok(clarify(Clarification::QuoteUnavailable));
+            }
             if !grants.catalog.contains(&candidate) {
                 return Err(StatusCode::FORBIDDEN);
             }
@@ -193,6 +326,52 @@ async fn evaluate(
     };
     if !grants.catalog.contains(&intent.catalog()) {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if let Intent::Partner(role, text) = &intent {
+        if warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let result = workspace
+            .owners
+            .search_partners(*role, text, grants.scope, &bearer)
+            .await?;
+        return Ok(ranked_result(result));
+    }
+    if let Intent::SavedQuotes = intent {
+        if grants.scope.actor.is_nil() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let Some(context) = goal.planned_purchase_line else {
+            return Ok(clarify(Clarification::PlannedPurchaseLine));
+        };
+        if !context.get().starts_with('{') {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let line: PlannedPurchaseLine =
+            serde_json::from_str(context.get()).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let Some((evidence, limit)) = line.discovery()? else {
+            return Ok(clarify(Clarification::PlannedPurchaseLine));
+        };
+        let data = workspace
+            .owners
+            .saved_quotes(&evidence, limit, grants.scope, &bearer)
+            .await?;
+        return Ok(Json(ResultBody::Answer {
+            source,
+            evidence,
+            data,
+        }));
+    }
+    if let Intent::Quote(commercial) = intent {
+        let mut handoff = quote::Handoff::new(commercial, goal.quote_selection.unwrap_or_default());
+        workspace
+            .owners
+            .preview_quote(&mut handoff, grants.scope, &bearer)
+            .await?;
+        return Ok(Json(ResultBody::SupplierQuoteReview {
+            source,
+            handoff: Box::new(handoff),
+        }));
     }
     let Some(read) = workspace.owners.read(intent, warehouse) else {
         return Ok(clarify(Clarification::Warehouse));
@@ -212,56 +391,124 @@ async fn evaluate(
     }))
 }
 
+async fn assistant_goal(
+    workspace: &Workspace,
+    grants: &Grants,
+    goal: &Goal,
+    question: &str,
+    warehouse: Option<Uuid>,
+    bearer: &HeaderValue,
+) -> Result<Json<ResultBody>, StatusCode> {
+    let session = goal
+        .session_id
+        .as_deref()
+        .map(canonical_id)
+        .transpose()?
+        .unwrap_or_default();
+    let shortage = goal
+        .shortage_context
+        .as_ref()
+        .map(|context| {
+            Ok::<_, StatusCode>(assistant::ShortageSelection {
+                order_id: canonical_id(&context.order_id)?,
+                line_id: canonical_id(&context.line_id)?,
+                plan_id: canonical_id(&context.plan_id)?,
+            })
+        })
+        .transpose()?;
+    let Some(assistant) = workspace.assistant().filter(|_| goal.allow_model) else {
+        return Ok(clarify(Clarification::ModelDisabled));
+    };
+    let request = assistant::Request {
+        question,
+        scope: grants.scope,
+        session,
+        effort: goal.effort.unwrap_or_default(),
+        granted: &grants.catalog,
+        warehouse,
+        shortage,
+        bearer,
+    };
+    match assistant.run(&workspace.owners, request).await {
+        Ok(answer) => Ok(Json(ResultBody::AssistantAnswer {
+            source: Source::Model,
+            answer: Box::new(answer),
+        })),
+        Err(assistant::Stop::Clarify(reason)) => Ok(clarify(reason)),
+        Err(assistant::Stop::Status(status)) => Err(status),
+    }
+}
+
 async fn health(State(workspace): State<Arc<Workspace>>, headers: HeaderMap) -> Response {
     match workspace
         .auth
         .authorize_platform(&headers, "platform.health.read")
     {
         Ok(()) => {
-            let config = workspace.model.as_ref();
+            let config = workspace.model.as_deref();
             let chat = config.map_or_else(
                 model::CapabilityStatus::disabled,
                 model::Configuration::chat_status,
             );
             let embedding = model::CapabilityStatus::disabled();
-            Json(serde_json::json!({
+            let mut capabilities = serde_json::json!({
+                "chat": chat,
+                "embedding": config.map_or(&embedding, |config| &config.embedding)
+            });
+            let mut body = serde_json::json!({
                 "fast": workspace.model_health(),
                 "embedding": model::Health::Disabled,
                 "last_observation": workspace.model().and_then(model::Router::last_observation),
                 "configuration_error": config.and_then(|config| config.fast.as_ref().err()),
-                "capabilities": {
-                    "chat": chat,
-                    "embedding": config.map_or(&embedding, |config| &config.embedding)
-                }
-            }))
-            .into_response()
+                "capabilities": capabilities,
+            });
+            // The legacy shape is unchanged unless the operator opts in to the assistant.
+            if let Some(config) = config.filter(|config| config.assistant.is_some()) {
+                body["assistant"] =
+                    serde_json::json!(workspace.assistant().map(assistant::Assistant::health));
+                capabilities["assistant"] = serde_json::json!(config.assistant_status());
+                body["capabilities"] = capabilities;
+            }
+            Json(body).into_response()
         }
         Err(denial) => super::denial_status(denial).into_response(),
     }
 }
 
-pub(super) fn load(auth: Auth) -> io::Result<Router> {
-    let Some(path) = env::var_os("ERP4US_WORKSPACE_INTENT_CONFIG") else {
-        return Ok(Router::new());
-    };
-    let invalid = || io::Error::other("Invalid workspace intent configuration");
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|_| invalid())?
-        .take(16 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| invalid())?;
-    if bytes.len() > 16 * 1024 {
-        return Err(invalid());
-    }
-    let config: Config = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    router(auth, config)
+fn config_path() -> Option<PathBuf> {
+    env::var_os("ERP4US_WORKSPACE_INTENT_CONFIG").map(PathBuf::from)
 }
 
-fn router(auth: Auth, config: Config) -> io::Result<Router> {
-    let owners = Owners::new(config.master_data, config.inventory)
+pub(super) fn load(auth: Auth) -> io::Result<Router> {
+    match config_path() {
+        Some(path) => {
+            let (config, file) = admin::ConfigFile::load(path)?;
+            router(auth, config, Some(file))
+        }
+        None => Ok(admin::router(auth, None, None)),
+    }
+}
+
+/// `registry provision-model-ledger`: explicitly create the budget ledger named by the
+/// configuration, once, with zero spend. It never overwrites an existing ledger.
+pub(super) fn provision_ledger() -> io::Result<std::path::PathBuf> {
+    let invalid = |message| io::Error::other(message);
+    let path = config_path()
+        .map(admin::ConfigFile::load)
+        .transpose()?
+        .and_then(|(config, _)| config.model)
+        .and_then(|model| model.ledger_file().map(std::path::Path::to_path_buf))
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| invalid("The configuration needs an absolute model.budget.ledger_file"))?;
+    usage::Ledger::provision(&path)?;
+    Ok(path)
+}
+
+fn router(auth: Auth, config: Config, file: Option<admin::ConfigFile>) -> io::Result<Router> {
+    let owners = Owners::new(config.master_data, config.inventory, config.procurement)
         .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
-    let model = config.model.map(model::Config::build);
+    let model = config.model.map(model::Config::build).map(Arc::new);
+    let admin = admin::router(auth.clone(), model.clone(), file);
     let state = Workspace {
         auth,
         owners,
@@ -272,5 +519,6 @@ fn router(auth: Auth, config: Config) -> io::Result<Router> {
         .route("/v1/workspace/goals", post(evaluate))
         .route("/v1/admin/workspace-model-health", get(health))
         .layer(DefaultBodyLimit::max(2048))
-        .with_state(Arc::new(state)))
+        .with_state(Arc::new(state))
+        .merge(admin))
 }

@@ -2,7 +2,7 @@
 //! Compiled for tests or the explicit synthetic proof build only.
 
 use super::{
-    Command, Preparation, PurchaseLine, Reject, Selection, StockKey,
+    Bin, Command, Preparation, PurchaseLine, Reject, Selection, StockKey,
     mongo::{self, ActorKind, Checkpoint, Confirmation, Intent, Post, Prepare, Store, Timing},
     source::{Receiver, Selected},
 };
@@ -37,7 +37,7 @@ pub(super) enum Owner {
         feature = "preview-receiving-proof",
         feature = "preview-execution-proof"
     ))]
-    Preview,
+    Preview { automation: bool },
     #[cfg(test)]
     Loopback(std::net::SocketAddr),
 }
@@ -54,9 +54,19 @@ impl Owner {
                 feature = "preview-receiving-proof",
                 feature = "preview-execution-proof"
             ))]
-            Self::Preview => receiver.fetch(("procurement", 8094), plan, purchase).await,
+            Self::Preview { automation } => {
+                let selected = receiver.fetch("procurement:8094", plan, purchase).await?;
+                let issued = selected.as_issued();
+                if automation
+                    && (issued.item.sku != crate::preview::AUTOMATION_COMPONENT
+                        || issued.item.revision.is_some())
+                {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                Ok(selected)
+            }
             #[cfg(test)]
-            Self::Loopback(peer) => receiver.fetch(peer, plan, purchase).await,
+            Self::Loopback(peer) => receiver.fetch(&peer.to_string(), plan, purchase).await,
         }
     }
 }
@@ -120,6 +130,10 @@ impl<'a> Receiving<'a> {
         })
     }
 
+    pub(super) fn scope(&self) -> erp4us_identity::Scope {
+        self.receiver.scope()
+    }
+
     fn selection(&self, line: Line) -> Result<Selection, Failure> {
         Selection::new(self.receiver.scope(), line.order, line.line, line.purchase)
             .map_err(Failure::Request)
@@ -137,11 +151,13 @@ impl<'a> Receiving<'a> {
         line: Line,
         acknowledged: Option<Uuid>,
         pieces: &str,
+        bin: Option<Bin>,
         peer: Owner,
     ) -> Result<Prepare, Failure> {
         let selection = self.selection(line)?;
-        let request =
+        let mut request =
             Preparation::new(selection, acknowledged, pieces).map_err(Failure::Request)?;
+        request.bin = bin;
         if let Some(current) = self.store.prepare_replay(request).await? {
             return Ok(Prepare::Replay(current));
         }
@@ -158,9 +174,10 @@ impl<'a> Receiving<'a> {
         receipt: Uuid,
         pieces: &str,
         effective_accepted_at: Option<DateTime>,
+        bin: Option<Bin>,
         peer: Owner,
     ) -> Result<Post, Failure> {
-        let command = Command::new(
+        let mut command = Command::new(
             self.receiver.scope(),
             line.order,
             line.line,
@@ -169,6 +186,7 @@ impl<'a> Receiving<'a> {
             pieces,
         )
         .map_err(Failure::Request)?;
+        command.bin = bin;
         let confirmation = Confirmation {
             command,
             effective_accepted_at,

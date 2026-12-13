@@ -12,9 +12,14 @@ mod peer;
 pub(super) mod runtime;
 mod store;
 
-const PREVIEW_SCOPE: (Uuid, Uuid) = (
+pub(super) const PREVIEW_SCOPE: (Uuid, Uuid) = (
     uuid::uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5"),
     uuid::uuid!("3e793fb5-75a7-45f6-8f66-45a58fcec674"),
+);
+#[cfg(feature = "preview-execution-proof")]
+pub(super) const AUTOMATION_SCOPE: (Uuid, Uuid) = (
+    PREVIEW_SCOPE.0,
+    uuid::uuid!("feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1"),
 );
 const MAX_PIECES: i32 = 1_000_000;
 const MAX_INPUTS: usize = 32;
