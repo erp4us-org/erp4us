@@ -20,6 +20,7 @@ use support::{Mock, Reply, action, completion, finish, get, model as scripted, o
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+mod retrieval;
 mod shared_budget;
 mod support;
 
@@ -233,8 +234,12 @@ struct Gateway {
 
 impl Gateway {
     async fn start(setup: &Setup, model: Option<&Mock>, owner: &Mock) -> Self {
-        let config: Config = serde_json::from_value(setup.config(model, owner)).unwrap();
-        let router = router(auth(&setup.permissions), config, None).unwrap();
+        Self::start_with_config(&setup.permissions, setup.config(model, owner)).await
+    }
+
+    async fn start_with_config(permissions: &[&str], config: Value) -> Self {
+        let config: Config = serde_json::from_value(config).unwrap();
+        let router = router(auth(permissions), config, None).unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

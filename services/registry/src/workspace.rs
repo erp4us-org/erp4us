@@ -5,6 +5,7 @@ mod intent;
 mod model;
 mod owner;
 mod quote;
+mod retrieval;
 mod usage;
 
 use axum::{
@@ -32,12 +33,14 @@ struct Config {
     inventory: SocketAddr,
     procurement: Option<SocketAddr>,
     model: Option<model::Config>,
+    article_retrieval_fixture: Option<retrieval::Fixtures>,
 }
 
 struct Workspace {
     auth: Auth,
     owners: Owners,
     model: Option<Arc<model::Configuration>>,
+    article_retrieval_fixture: Option<retrieval::Fixtures>,
     requests: Semaphore,
 }
 
@@ -89,6 +92,7 @@ struct ShortageContext {
 #[serde(rename_all = "snake_case")]
 enum GoalMode {
     ArticleSearchV1,
+    ArticleEvidenceV1,
     AssistantV1,
 }
 
@@ -118,6 +122,10 @@ enum ResultBody {
         source: Source,
         evidence: String,
     },
+    ArticleEvidence {
+        classical: Box<ResultBody>,
+        retrieval: retrieval::EvidenceResult,
+    },
     NoStockEvidence {
         source: Source,
         evidence: String,
@@ -141,9 +149,9 @@ fn clarify(reason: Clarification) -> Json<ResultBody> {
     Json(ResultBody::Clarification { reason })
 }
 
-fn ranked_result((evidence, data, empty): (String, Value, bool)) -> Json<ResultBody> {
+fn ranked_result((evidence, data, empty): (String, Value, bool)) -> ResultBody {
     let source = Source::Deterministic;
-    Json(if empty {
+    if empty {
         ResultBody::NoMatch { source, evidence }
     } else {
         ResultBody::Answer {
@@ -151,7 +159,7 @@ fn ranked_result((evidence, data, empty): (String, Value, bool)) -> Json<ResultB
             evidence,
             data,
         }
-    })
+    }
 }
 
 impl Goal {
@@ -235,7 +243,10 @@ async fn evaluate(
         .clone();
     bearer.set_sensitive(true);
     let goal = Goal::extract(request).await?;
-    if let Some(GoalMode::ArticleSearchV1) = goal.mode {
+    if matches!(
+        goal.mode,
+        Some(GoalMode::ArticleSearchV1 | GoalMode::ArticleEvidenceV1)
+    ) {
         if !grants.catalog.contains(&Catalog::Article) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -246,11 +257,30 @@ async fn evaluate(
         {
             return Err(StatusCode::BAD_REQUEST);
         }
+        let evidence_mode = matches!(goal.mode, Some(GoalMode::ArticleEvidenceV1));
+        if evidence_mode && !retrieval::valid_query(&goal.text) {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
         let result = workspace
             .owners
             .search_articles(&goal.text, grants.scope, &bearer)
             .await?;
-        return Ok(ranked_result(result));
+        let classical = ranked_result(result);
+        if !evidence_mode {
+            return Ok(Json(classical));
+        }
+        let retrieval = retrieval::observe(
+            workspace.article_retrieval_fixture.as_ref(),
+            &workspace.owners,
+            grants.scope,
+            &bearer,
+            &goal.text,
+        )
+        .await;
+        return Ok(Json(ResultBody::ArticleEvidence {
+            classical: Box::new(classical),
+            retrieval,
+        }));
     }
     let assistant_mode = matches!(goal.mode, Some(GoalMode::AssistantV1));
     let question = goal.text.trim();
@@ -335,7 +365,7 @@ async fn evaluate(
             .owners
             .search_partners(*role, text, grants.scope, &bearer)
             .await?;
-        return Ok(ranked_result(result));
+        return Ok(Json(ranked_result(result)));
     }
     if let Intent::SavedQuotes = intent {
         if grants.scope.actor.is_nil() {
@@ -528,6 +558,9 @@ fn router(
     config: Config,
     runtime: Option<(admin::ConfigFile, &mongodb::Database)>,
 ) -> io::Result<Router> {
+    if let Some(fixture) = &config.article_retrieval_fixture {
+        fixture.validate()?;
+    }
     let owners = Owners::new(config.master_data, config.inventory, config.procurement)
         .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
     let model = config
@@ -543,6 +576,7 @@ fn router(
         auth,
         owners,
         model,
+        article_retrieval_fixture: config.article_retrieval_fixture,
         requests: Semaphore::new(4),
     };
     Ok(Router::new()

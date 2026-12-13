@@ -229,6 +229,40 @@ def verify_article_search_registry(port):
     call(port, (400,), GOAL, body={"text": "Motro 48V", "mode": "partner_search"})
 
 
+def verify_article_retrieval(file, config, env, article):
+    def row(article_id, reader=identity.ACTOR):
+        return {
+            "query": "Synthetic Article", "reader": reader,
+            "candidate": {"article_id": article_id, "revision": article["revision"]},
+        }
+
+    motor = str(uuid5(NAMESPACE_URL, f"{identity.TENANT}/{identity.ORGANIZATION}/ZZ-MOTOR"))
+    hidden = str(uuid5(NAMESPACE_URL, f"{identity.TENANT}/{identity.OTHER_ORGANIZATION}/AA-EXCLUDED"))
+    fixture = {
+        "tenant": identity.TENANT, "organization": identity.ORGANIZATION, "actor": identity.ACTOR,
+        "catalog": {"state": "ready", "rows": [row(article["id"]), row(hidden)]},
+        "service_parts": {"state": "ready", "rows": [row(article["id"]), row(motor), row(str(uuid4()), None)]},
+    }
+    file.write_text(json.dumps(config | {"article_retrieval_fixture": fixture}))
+    body = {"text": "Synthetic Article", "mode": "article_evidence_v1", "allow_model": True}
+    with registry(env) as (port, _):
+        classical = call(port, (200,), GOAL, body=body | {"mode": "article_search_v1"})[1]
+        result = call(port, (200,), GOAL, body=body)[1]
+        assert result["kind"] == "article_evidence" and result["classical"] == classical, result
+        assert result["retrieval"]["coverage"] == "complete", result
+        items = result["retrieval"]["items"]
+        assert [(item["article_id"], item["profile"], item["source"]) for item in items] == [
+            (article["id"], "catalog", f"/v1/articles/{article['id']}"),
+            (motor, "service_parts", f"/v1/articles/{motor}"),
+        ], result
+        assert all(item["revision"] == 1 and item["observed_at_unix_seconds"] > 0 for item in items)
+        reader = call(port, (200,), GOAL, body=body, subject="synthetic-reader")[1]
+        assert reader["classical"] == classical
+        assert reader["retrieval"] == {"coverage": "disabled", "items": []}
+        call(port, (403,), GOAL, body=body, subject="synthetic-editor")
+    file.write_text(json.dumps(config))
+
+
 @contextmanager
 def model_provider(tls=None, *, assistant=False, connection_test=False, pause_first=None, report_usage=False):
     seen = []
@@ -1179,6 +1213,7 @@ def exercise(uris, mongo, internal, directory):
                     call(port, (403,), f"{URL}/{transition}", body={"expectedRevision": str(uuid4())}, **options)
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
             clarify(port, ENGLISH, "model_disabled")
+        verify_article_retrieval(file, config, workspace_env, article)
         verify_model_admin(file, config, workspace_env)
         with model_provider() as (model_port, seen, _):
             config["model"] = {
