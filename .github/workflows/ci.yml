@@ -130,6 +130,8 @@ jobs:
         run: cargo build --locked -p master-data && python3 tests/integration/article_attributes.py
       - name: Exercise Manufacturing BOM authoring, explosion and where-used on a replica set
         run: cargo build --locked -p manufacturing -p master-data && python3 tests/integration/bom_structure.py
+      - name: Exercise Documents upload, versions and grants on a replica set and a real S3-compatible store
+        run: cargo build --locked -p documents -p master-data && python3 tests/integration/documents.py
       - name: Exercise the workspace broker test against real NATS
         run: |
           sh scripts/init-dev.sh

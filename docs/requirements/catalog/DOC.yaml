@@ -28,9 +28,13 @@
   issues:
   - 17
   - 45
-  prs: []
-  contracts: []
-  tests: []
+  prs:
+  - 552
+  - 589
+  contracts:
+  - contracts/openapi/documents-v1.yaml
+  tests:
+  - tests/integration/documents.py
   evidence: []
   questions:
   - What is the cleanup interval?

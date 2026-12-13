@@ -1128,6 +1128,7 @@ validate_url((ROOT / "openapi/diagnostics-restart-preview-v1.yaml").as_uri())
 # Syntax validation of the proposed artifact views is not implementation evidence.
 validate_url((ROOT / "openapi/diagnostics-runtime-preview-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/sales-v1.yaml").as_uri())
+validate_url((ROOT / "openapi/documents-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/inventory-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/procurement-v1.yaml").as_uri())
 procurement_v2_path = ROOT / "openapi/procurement-v2.yaml"
