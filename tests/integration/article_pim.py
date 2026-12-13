@@ -452,12 +452,12 @@ def image_checks(call, s3, mongo, internal):
     # Retrieval is authorized, scope bound and served with safe headers; the bytes
     # are what an independent S3 client reads from the private bucket.
     key = f"articles/{TENANT}/{COMPANY_A}/{article['id']}/{first_id}"
-    with_s3 = HTTPConnection("127.0.0.1", s3.port, timeout=5)
+    anonymous = HTTPConnection("127.0.0.1", s3.port, timeout=5)
     try:
-        with_s3.request("GET", f"/{s3.bucket}/{key}")
-        assert with_s3.getresponse().status in (401, 403)
+        anonymous.request("GET", f"/{s3.bucket}/{key}")
+        assert anonymous.getresponse().status in (401, 403)
     finally:
-        with_s3.close()
+        anonymous.close()
     status, headers, body = call("GET", f"{path}/{first_id}/content")
     assert (status, body) == (200, png(4, 3, 10)) and s3.get(key) == body
     assert headers["content-type"] == "image/png" and headers["x-content-type-options"] == "nosniff"
@@ -611,9 +611,10 @@ def garage_fault_proxy(s3):
             pass
 
         def forward(self):
-            calls.append((self.command, self.path))
+            key_path = self.path.partition("?")[0]
+            calls.append((self.command, key_path))
             fault = self.server.fault
-            thumbnail_put = self.command == "PUT" and self.path.endswith(".thumb")
+            thumbnail_put = self.command == "PUT" and key_path.endswith(".thumb")
             data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if thumbnail_put and fault == "drop-thumbnail-request":
                 return
@@ -700,7 +701,7 @@ def interrupted_image_checks(uri, directory, s3, mongo, internal, legacy):
                         data, content_type="image/png")
         key = f"articles/{TENANT}/{COMPANY_A}/{article['id']}/{added['created_image_id']}"
         target = f"/{s3.bucket}/{key}"
-        assert proxy.calls == [("PUT", target), ("PUT", target + ".thumb"), ("GET", target + ".thumb")]
+        assert proxy.calls == [("PUT", target), ("PUT", target + ".thumb"), ("GET", target + ".thumb")], proxy.calls
         assert added["images_revision"] == 2 and added["primary_image_id"] == added["created_image_id"]
         assert [item["id"] for item in added["items"]] == [added["created_image_id"], old["_id"]]
         assert call.ok(200, "GET", added["items"][0]["content_url"]) == s3.get(key) == data
@@ -722,6 +723,8 @@ def interrupted_image_checks(uri, directory, s3, mongo, internal, legacy):
         selector = json.dumps({"_id": {"$in": [abandoned_key, abandoned_key + ".thumb"]}})
         pending = lambda: int(db(mongo, internal, f"print(d.article_image_cleanup.countDocuments({selector}))").strip())
         assert pending() == 2
+        # Model a store that finishes the interrupted PUT after the 503.
+        s3.put(abandoned_key + ".thumb", png(shade=33))
         db(mongo, internal, f"d.article_image_cleanup.updateMany({selector}, {{$set: {{due_at: new Date(0)}}}})")
         eventually(lambda: pending() == 0, "cleanup of the interrupted upload")
         assert article_objects(s3, article) == sorted([old["object_key"], key, key + ".thumb"])
