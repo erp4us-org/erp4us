@@ -426,7 +426,7 @@ async fn mongo_located_receipts_preserve_holds_and_share_the_pool_receipt_limit(
     let (status, _, _) = call(Method::POST, &counts, json!({
         "count_id": count_id, "location_id": BIN_B, "sku": stock.item.sku, "revision": null, "unit": "EA",
         "snapshot": {"warehouse_revision": 1, "stock_revision": 1},
-        "observed_physical": "6", "reason": "Before production"
+        "observed_physical": "7", "reason": "Count discrepancy before production"
     })).await;
     assert_eq!(status, StatusCode::CREATED);
     let (first_result, second_result) = tokio::join!(
