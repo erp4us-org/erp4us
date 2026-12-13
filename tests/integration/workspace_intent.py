@@ -918,8 +918,9 @@ def verify_editable_policy(file, config, env, mongo, uri, article):
             assert disabled["active"] == {} and disabled["saved"]["routes"] == second_route
             assert ask(port)["reason"] == "model_disabled"
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
-            _, restored = replace(port, disabled["revision"], second_route)
-            assert restored["active"] == second_route
+            _, restored = replace(port, disabled["revision"], first_route)
+            assert restored["active"] == first_route
+            assert ask(port)["kind"] == "assistant_answer" and len(seen_first) == 4
 
             # Host-owned budget and routing inventory changes activate only at restart.
             model["budget"]["public_demo"] = True
@@ -940,7 +941,7 @@ def verify_editable_policy(file, config, env, mongo, uri, article):
             assert ask(port)["kind"] == "assistant_answer"
             assert len(seen_second) == 6 and len(requests_second) == 7
             assert model_status(port)["effective"]["budget"] == status["budget"] | {
-                "spent": "0.000720", "available": "0.006280", "demo_ceiling": "20.000000",
+                "spent": "0.000960", "available": "0.006040", "demo_ceiling": "20.000000",
             }
 
 

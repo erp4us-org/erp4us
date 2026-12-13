@@ -2,8 +2,8 @@
 mod store;
 
 use super::{
-    AllowedScope, Assistant, Capability, Config, ConfigError, Cost, Egress, Lane, Ledger, Live,
-    Role, admin::ProfileSelection,
+    AllowedScope, Assistant, Capability, Config, ConfigError, Egress, Lane, Ledger, Live, Role,
+    admin::ProfileSelection,
 };
 use crate::workspace::assistant::Admission;
 use erp4us_identity::Scope;
