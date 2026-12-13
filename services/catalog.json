@@ -49,5 +49,10 @@
     "service": "registry",
     "architectures": ["amd64"],
     "optional": true
+  },
+  {
+    "service": "documents",
+    "architectures": ["amd64"],
+    "optional": true
   }
 ]

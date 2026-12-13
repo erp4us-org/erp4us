@@ -10,6 +10,7 @@ members = [
     "services/manufacturing",
     "services/diagnostics",
     "services/sales",
+    "services/documents",
 ]
 exclude = ["third-party/nkeys-compat"]
 resolver = "3"

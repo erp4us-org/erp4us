@@ -46,6 +46,10 @@ QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.suppl
                      PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
 SCOPED_DEMO_SUBJECT = "synthetic-alpha3-demo"
+DOCUMENT_WRITE_PERMISSIONS = [
+    "documents.upload", "documents.document.read", "documents.version.read",
+    "documents.metadata.write", "documents.link.write", "documents.category.manage",
+]
 
 
 def scoped_demo_principal():
@@ -421,6 +425,31 @@ def initialize():
                 for tenant, org in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
                                     (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],
+        },
+        **{
+            subject: {
+                "actor_id": actor,
+                "grants": [
+                    {"tenant_id": tenant, "organization_id": organization, "permissions": permissions}
+                    for tenant, organization in scopes
+                ],
+            }
+            for subject, actor, scopes, permissions in (
+                ("synthetic-doc-author", "7a1c2b3d-4e5f-4a60-8b71-92a3b4c5d601",
+                 ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)),
+                 [*DOCUMENT_WRITE_PERMISSIONS, "master-data.article.read"]),
+                ("synthetic-doc-reader", "7a1c2b3d-4e5f-4a60-8b71-92a3b4c5d602",
+                 ((TENANT, ORGANIZATION),),
+                 ["documents.document.read", "documents.version.read", "master-data.article.read"]),
+                ("synthetic-doc-blind", "7a1c2b3d-4e5f-4a60-8b71-92a3b4c5d603",
+                 ((TENANT, ORGANIZATION),), DOCUMENT_WRITE_PERMISSIONS),
+                ("synthetic-doc-auditor", "7a1c2b3d-4e5f-4a60-8b71-92a3b4c5d604",
+                 ((TENANT, ORGANIZATION),),
+                 ["documents.audit.read", "documents.document.read", "documents.directory.read",
+                  "master-data.article.read"]),
+                ("synthetic-doc-outsider", "7a1c2b3d-4e5f-4a60-8b71-92a3b4c5d605",
+                 ((TENANT, ORGANIZATION),), ["master-data.article.read"]),
+            )
         },
         "synthetic-platform": {"actor_id": "263494cf-c105-473e-9843-38dd023d8a39",
                                "grants": [], "platform_permissions": ["platform.health.read"]},
