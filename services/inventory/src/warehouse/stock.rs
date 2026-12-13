@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 pub(super) const SCHEMA: i32 = 1;
 
+#[derive(Clone, Copy)]
 struct Balance {
     available: i32,
     physical: Option<i32>,
@@ -324,14 +325,7 @@ async fn place_once(
         return Err(Error::custom(Reject::Conflict));
     }
     let layout = store::load_for_update(db, &key, session).await?;
-    store::reject_reused_movement_id(
-        &ledger,
-        session,
-        &key,
-        store::PLACEMENT,
-        command.movement_id,
-    )
-    .await?;
+    store::reject_reused_movement_id(&ledger, session, &key, command.movement_id).await?;
     let location = layout
         .location(command.location_id)
         .map_err(Error::custom)?;
@@ -354,21 +348,38 @@ async fn place_once(
     Ok(true)
 }
 
+pub(super) struct Shift {
+    before: Option<Balance>,
+    after: Balance,
+}
+
+impl Shift {
+    pub(super) fn located_states(self) -> Result<(Option<CountState>, CountState)> {
+        let before = self
+            .before
+            .map(|balance| balance.count_state())
+            .transpose()?;
+        Ok((before, self.after.count_state()?))
+    }
+}
+
 pub(super) async fn shift(
     db: &Database,
     session: &mut ClientSession,
     key: &Document,
     located: bool,
     delta: i32,
-) -> Result<()> {
+) -> Result<Shift> {
     let balances = store::balances(db);
     let selector = doc! {"_id": key};
     let current = balances
         .find_one(selector.clone())
         .session(&mut *session)
-        .await?;
+        .await?
+        .map(|row| Balance::read(&row, located))
+        .transpose()?;
     let updated = match current {
-        Some(row) => Balance::read(&row, located)?.change(delta, delta)?,
+        Some(balance) => balance.change(delta, delta)?,
         None if located && delta > 0 => Balance {
             available: delta,
             physical: Some(delta),
@@ -376,7 +387,11 @@ pub(super) async fn shift(
         },
         None => return Err(Error::custom(Reject::Conflict)),
     };
-    write_balance(&balances, session, selector, updated, located).await
+    let after = write_balance(&balances, session, selector, updated, located).await?;
+    Ok(Shift {
+        before: current,
+        after,
+    })
 }
 
 // Located writers take the warehouse fence before changing any bucket.
@@ -419,16 +434,17 @@ pub(super) async fn settle_hold(
         .await?
         .ok_or_else(|| Error::custom("Missing allocated bin balance"))?;
     let updated = Balance::read(&row, true)?.change(available_delta, physical_delta)?;
-    write_balance(&balances, session, selector, updated, false).await
+    write_balance(&balances, session, selector, updated, false).await?;
+    Ok(())
 }
 
 async fn write_balance(
     balances: &mongodb::Collection<Document>,
     session: &mut ClientSession,
     selector: Document,
-    balance: Balance,
+    mut balance: Balance,
     upsert: bool,
-) -> Result<()> {
+) -> Result<Balance> {
     let physical = balance
         .physical
         .ok_or_else(|| Error::custom(Reject::Conflict))?;
@@ -438,6 +454,7 @@ async fn write_balance(
             .checked_add(1)
             .ok_or_else(|| Error::custom("Located stock revision exhausted"))?;
         counters.insert("stockRevision", next);
+        balance.stock_revision = Some(next);
     }
     let result = balances
         .update_one(
@@ -452,7 +469,7 @@ async fn write_balance(
     if result.matched_count == 0 && result.upserted_id.is_none() {
         return Err(Error::custom(Reject::Conflict));
     }
-    Ok(())
+    Ok(balance)
 }
 
 #[cfg(test)]

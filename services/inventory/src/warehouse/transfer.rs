@@ -132,7 +132,7 @@ async fn post_once(
         }
         return Err(Error::custom(Reject::Conflict));
     }
-    store::reject_reused_movement_id(&ledger, session, &key, kind, command.movement_id).await?;
+    store::reject_reused_movement_id(&ledger, session, &key, command.movement_id).await?;
     if let Action::Reverse { original, .. } = command.action {
         let mut selector = store::scoped_warehouse(&key);
         selector

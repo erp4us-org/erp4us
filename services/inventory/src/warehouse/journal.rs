@@ -287,7 +287,7 @@ struct Movement {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Item {
+pub(super) enum Item {
     Catalog {
         sku: String,
         revision: Option<String>,
@@ -440,7 +440,7 @@ impl Endpoint {
 }
 
 impl Item {
-    fn read(key: &Document) -> Result<Self> {
+    pub(super) fn read(key: &Document) -> Result<Self> {
         if key.get_str("unit") != Ok("EA") {
             return Err(Error::custom("Unsupported recorded movement unit"));
         }
@@ -466,11 +466,11 @@ pub(super) fn timestamp(at: DateTime) -> Result<String> {
         .map_err(Error::custom)
 }
 
-fn string(row: &Document, field: &str) -> Result<String> {
+pub(super) fn string(row: &Document, field: &str) -> Result<String> {
     row.get_str(field).map(str::to_owned).map_err(Error::custom)
 }
 
-fn optional_string(row: &Document, field: &str) -> Result<Option<String>> {
+pub(super) fn optional_string(row: &Document, field: &str) -> Result<Option<String>> {
     row.contains_key(field)
         .then(|| string(row, field))
         .transpose()

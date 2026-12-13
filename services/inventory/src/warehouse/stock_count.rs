@@ -441,29 +441,15 @@ async fn reconcile_once(
     }
     let ledger = store::ledger(db);
     let movement_key = store::movement_key(&key, store::COUNT_ADJUSTMENT, command.movement_id);
-    if ledger
-        .find_one(doc! {"_id": &movement_key})
-        .session(&mut *session)
-        .await?
-        .is_some()
-    {
-        return Err(conflict(ConflictCode::ReplayConflict));
-    }
-    store::reject_reused_movement_id(
-        &ledger,
-        session,
-        &key,
-        store::COUNT_ADJUSTMENT,
-        command.movement_id,
-    )
-    .await
-    .map_err(|error| {
-        if error.get_custom::<Reject>() == Some(&Reject::Conflict) {
-            conflict(ConflictCode::ReplayConflict)
-        } else {
-            error
-        }
-    })?;
+    store::reject_reused_movement_id(&ledger, session, &key, command.movement_id)
+        .await
+        .map_err(|error| {
+            if error.get_custom::<Reject>() == Some(&Reject::Conflict) {
+                conflict(ConflictCode::ReplayConflict)
+            } else {
+                error
+            }
+        })?;
     let delta = observed - balance.physical;
     let now = DateTime::now();
     let movement = Movement {

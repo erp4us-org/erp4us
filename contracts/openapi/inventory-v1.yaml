@@ -405,7 +405,9 @@ paths:
         No balance, reservation or expected receipt is inferred to be a movement. An unknown
         warehouse with no journal in the verified scope returns an empty page. Each page is
         a committed snapshot; refresh from the first page to see newly posted movements.
-        For count adjustments, use getWarehouseStockCountReconciliation.
+        For count adjustments, use getWarehouseStockCountReconciliation. For a transfer
+        between warehouses, use the row's movement_id and this warehouse to get the
+        immutable posting detail with getInterWarehouseStockTransfer.
       parameters:
         - in: query
           name: after
@@ -560,8 +562,11 @@ paths:
         warehouse records an issue and the destination warehouse a receipt. Does not change the
         legacy pool, holds, expected receipts, ownership or valuation, and never moves reserved
         stock. Use the reviewed layout revisions and retry an uncertain outcome with the same
-        UUID, payload, actor and scope. A transfer between warehouses cannot be reversed; correct
-        it with a new transfer back.
+        UUID, payload, actor and scope. The UUID is reserved in both participating warehouses.
+        For transfers between warehouses, both exact bin stock revisions advance and both journals
+        link to one immutable posting with the before and after balances. A transfer between
+        warehouses cannot be reversed through the reversal operation; an intentional return is a
+        new transfer, subject to current free stock and layout checks.
       requestBody:
         required: true
         content:
@@ -570,14 +575,40 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/StockMovementAcknowledgment' }
         '201': { $ref: '#/components/responses/StockMovementAcknowledgment' }
-        '400': { description: 'Invalid scope or command, including identical source and destination or only one destination warehouse field' }
+        '400': { description: 'Invalid scope or command, including identical source and destination, unsupported unit, or only one destination warehouse field' }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing scoped grant }
         '404': { description: No such layout or location in this scope and warehouse or a destination warehouse outside the scope }
-        '409': { description: 'Changed replay, stale revision, inactive layout or location, or insufficient free stock' }
+        '409': { description: 'Changed replay, reused movement UUID, stale revision, inactive layout or location, insufficient free stock, or destination capacity exceeded' }
         '413': { description: Body exceeds 1024 bytes }
         '415': { description: JSON content type required }
         '503': { description: Storage unavailable or inconsistent balance; retry the identical intent }
+  /v1/inventory/warehouses/{warehouse_id}/stock-transfers/{transfer_id}:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+      - { in: path, name: transfer_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getInterWarehouseStockTransfer
+      description: >
+        Requires inventory.warehouse-stock.journal.read. Reads the same immutable posting from
+        either participating warehouse in the verified tenant and organization. Use transfer_id
+        from the posting acknowledgment or either warehouse's paginated journal. This is historical
+        evidence; use the warehouse stock endpoint to read current balances.
+      responses:
+        '200':
+          description: The posted inter-warehouse transfer.
+          headers:
+            Cache-Control: { $ref: '#/components/headers/ReceiptNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InterWarehouseStockTransfer' }
+        '400': { description: Invalid scope or identifier }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No such inter-warehouse transfer in this scope and warehouse }
+        '503': { description: Storage unavailable or unsupported transfer evidence }
   /v1/inventory/warehouses/{warehouse_id}/stock-transfers/{transfer_id}/reversals:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -1858,8 +1889,10 @@ components:
         expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
         sku: { $ref: '#/components/schemas/ExecutionSku' }
         revision: { $ref: '#/components/schemas/NullableStockRevision' }
+        unit: { type: string, const: EA, default: EA, description: Whole pieces; omitted by legacy clients. }
         quantity: { $ref: '#/components/schemas/ExecutionPieces' }
         business_reference: { $ref: '#/components/schemas/StockMovementText' }
+        reason: { $ref: '#/components/schemas/StockMovementText', description: Optional posting reason for a transfer between warehouses. }
         destination_warehouse_id:
           $ref: '#/components/schemas/CanonicalId'
           description: Other warehouse of the same scope that receives the stock. Requires destination_expected_revision.
@@ -1869,6 +1902,63 @@ components:
       dependentRequired:
         destination_warehouse_id: [destination_expected_revision]
         destination_expected_revision: [destination_warehouse_id]
+        reason: [destination_warehouse_id, destination_expected_revision]
+    InterWarehouseStockTransfer:
+      type: object
+      required: [movement_id, source, destination, sku, revision, unit, quantity, business_reference, reason, actor, recorded_at, reconciliation]
+      properties:
+        movement_id: { $ref: '#/components/schemas/CanonicalId' }
+        source: { $ref: '#/components/schemas/InterWarehouseStockEndpoint' }
+        destination: { $ref: '#/components/schemas/InterWarehouseStockEndpoint' }
+        sku: { $ref: '#/components/schemas/ExecutionSku' }
+        revision: { $ref: '#/components/schemas/NullableStockRevision' }
+        unit: { type: string, const: EA }
+        quantity: { $ref: '#/components/schemas/ExecutionPieces' }
+        business_reference: { $ref: '#/components/schemas/StockMovementText' }
+        reason:
+          description: Null when no separate reason was submitted; the original business reference is retained.
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/StockMovementText' }
+        actor: { $ref: '#/components/schemas/CanonicalId' }
+        recorded_at: { type: string, format: date-time }
+        reconciliation:
+          description: Null for historical transfers recorded without before and after balances.
+          oneOf:
+            - { type: 'null' }
+            - type: object
+              required: [source, destination]
+              properties:
+                source:
+                  allOf:
+                    - $ref: '#/components/schemas/TransferPositionChange'
+                    - properties:
+                        before: { $ref: '#/components/schemas/TransferPositionBalance' }
+                destination: { $ref: '#/components/schemas/TransferPositionChange' }
+    InterWarehouseStockEndpoint:
+      type: object
+      required: [warehouse_id, location_id, warehouse_revision]
+      properties:
+        warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+        location_id: { $ref: '#/components/schemas/CanonicalId' }
+        warehouse_revision: { $ref: '#/components/schemas/LayoutRevision', description: Reviewed layout revision used at posting. }
+    TransferPositionChange:
+      type: object
+      required: [before, after]
+      properties:
+        before:
+          description: Null only if no balance existed at the destination before this posting.
+          oneOf:
+            - { type: 'null' }
+            - { $ref: '#/components/schemas/TransferPositionBalance' }
+        after: { $ref: '#/components/schemas/TransferPositionBalance' }
+    TransferPositionBalance:
+      allOf:
+        - $ref: '#/components/schemas/CountMovementQuantities'
+        - type: object
+          required: [stock_revision]
+          properties:
+            stock_revision: { type: integer, format: int32, minimum: 0, maximum: 2147483647 }
     ReverseWarehouseStockTransfer:
       type: object
       additionalProperties: false
