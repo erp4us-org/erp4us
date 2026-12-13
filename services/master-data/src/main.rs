@@ -18,13 +18,17 @@ mod supplier_catalog;
 mod supplier_price_preview;
 mod units;
 
-use erp4us_service_runtime::{config, lifecycle::ShutdownSignal, mongo, telemetry};
+use erp4us_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
 use std::{env, io, net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    telemetry::init_json().map_err(io::Error::other)?;
+    // The observer fixture discovers the ephemeral port from the JSON startup log on stdout.
+    tracing_subscriber::fmt()
+        .json()
+        .try_init()
+        .map_err(|_| io::Error::other("Could not initialize Master Data tracing"))?;
     let uri = config::required("MASTER_DATA_MONGODB_URI").map_err(io::Error::other)?;
     if let Some(command) = env::args().nth(1) {
         if command == "seed-preview-catalog-v1" {
