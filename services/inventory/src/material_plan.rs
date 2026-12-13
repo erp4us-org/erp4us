@@ -16,10 +16,8 @@ use erp4us_identity::Scope;
 use erp4us_manufacturing::{
     GROSS_REQUIREMENTS_PATH, GrossRequirements, GrossRequirementsDemand, WholeEa,
 };
-use erp4us_owner_http::Scope as OwnerScope;
+use erp4us_owner_http::{Method, Request, Scope as OwnerScope};
 use futures_util::FutureExt;
-use http_body_util::Full;
-use hyper::Request;
 use mongodb::{
     ClientSession, Collection, Database,
     bson::{self, Bson, Document, doc},
@@ -366,20 +364,17 @@ async fn fetch_pinned(
         .map_err(|_| UNAVAILABLE)?;
     let preview = GrossRequirementsDemand::new(&demand.root.sku, revision, WholeEa::new(pieces))
         .map_err(|_| UNAVAILABLE)?;
-    let document = serde_json::to_vec(&preview).map_err(|_| UNAVAILABLE)?;
-    let request = owner_http::scoped_request(
-        Request::post(GROSS_REQUIREMENTS_PATH),
-        OwnerScope {
-            tenant_id: scope.tenant,
-            organization_id: scope.organization,
-        },
-        "manufacturing",
-        bearer,
-    )
-    .header(header::CONTENT_TYPE, "application/json")
-    .body(Full::new(Bytes::from(document)))
-    .map_err(|_| UNAVAILABLE)?;
-    let reply = owner_http::exchange(("manufacturing", 8090), request, 256 * 1024).await?;
+    let request = Request::encode(Method::Post, GROSS_REQUIREMENTS_PATH.into(), Some(&preview))
+        .map_err(|_| UNAVAILABLE)?;
+    let scope = OwnerScope {
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+    };
+    let peer = owner_http::peer("manufacturing:8090", "manufacturing")?;
+    let reply = peer
+        .send(bearer, scope, request, 256 * 1024, &[200])
+        .await
+        .map_err(|_| UNAVAILABLE)?;
     match StatusCode::from_u16(reply.response.status).map_err(|_| UNAVAILABLE)? {
         StatusCode::OK => {
             let plan: GrossRequirements = reply.response.decode().map_err(|_| UNAVAILABLE)?;

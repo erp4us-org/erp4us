@@ -17,6 +17,7 @@ preview-execution-proof = [
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging = { workspace = true, optional = true }
+erp4us-owner-http = { workspace = true, features = ["hyper-transport"] }
 http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
@@ -30,6 +31,7 @@ tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+erp4us-manufacturing.workspace = true
 erp4us-messaging.workspace = true
 time = { version = "=0.3.55", features = ["formatting"] }
 

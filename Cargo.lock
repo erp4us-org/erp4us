@@ -2098,7 +2098,9 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "erp4us-identity",
+ "erp4us-manufacturing",
  "erp4us-messaging",
+ "erp4us-owner-http",
  "http-body-util",
  "hyper",
  "hyper-util",

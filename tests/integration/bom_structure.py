@@ -612,6 +612,22 @@ def performance_report(call, mongo, internal):
     assert max(p95 for _, _, p95 in report) < 2000
 
 
+def sdk_reads(port, directory):
+    fixture = Path(directory) / "bom-sdk-fixture.json"
+    fixture.write_text(json.dumps({
+        "port": port, "tenant": TENANT, "company_a": COMPANY_A, "company_b": COMPANY_B,
+        "foreign_tenant": identity.OTHER_TENANT, "foreign_company": identity.EXTERNAL_ORGANIZATION,
+        "reader": identity.token(subject=READER), "author": identity.token(subject=AUTHOR),
+        "no_plan_grant": identity.token(subject="synthetic-planning-no-bom"),
+    }))
+    subprocess.run(
+        ["cargo", "test", "--locked", "-p", "manufacturing", "--test", "bom_owner_reads",
+         "--", "--ignored"],
+        env=dict(os.environ, MANUFACTURING_BOM_SDK_FIXTURE=str(fixture)),
+        check=True, timeout=120,
+    )
+
+
 def main():
     assert BINARY.exists(), f"Build {BINARY} first"
     with TemporaryDirectory() as directory, fixture_replica_databases(
@@ -633,6 +649,7 @@ def main():
                 revision_checks(call, md)
                 access_checks(call)
                 directory_checks(call)
+                sdk_reads(port, directory)
                 snapshot = {
                     "directory": expect(call, 200, "GET", f"{BOMS}?limit=100", subject=READER),
                     "detail": expect(call, 200, "GET", f"{BOMS}/MACHINE-A/A", subject=READER),

@@ -10,7 +10,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use erp4us_identity::{Auth, ORGANIZATION_HEADER, Scope, TENANT_HEADER};
 use erp4us_owner_http::{AsyncScopedTransport, Scope as OwnerScope};
 use erp4us_procurement::{AsyncClient, Error, OwnerError, ReadError};
-use tokio::net::ToSocketAddrs;
 use uuid::Uuid;
 
 const POST_PERMISSION: &str = "inventory.purchase-receipt.post";
@@ -86,15 +85,16 @@ impl Receiver {
     /// the operator, never an origin from the request. There is no redirect.
     pub(in crate::receipt) async fn fetch(
         &self,
-        peer: impl ToSocketAddrs + Copy,
+        address: &str,
         plan: Uuid,
         purchase: PurchaseLine,
     ) -> Result<Selected, StatusCode> {
         if plan.is_nil() {
             return Err(StatusCode::BAD_REQUEST);
         }
+        let peer = owner_http::peer(address, "procurement")?;
         let transport = AsyncScopedTransport::new(self.owner_scope(), |scope, request, cap| {
-            owner_http::get(peer, "procurement", &self.bearer, scope, request, cap)
+            peer.send(&self.bearer, scope, request, cap, &[200])
         });
         let source = AsyncClient::with_transport(transport)
             .receipt_source(plan)
@@ -121,20 +121,22 @@ impl Receiver {
         if order.is_nil() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let reply = owner_http::get(
-            ("127.0.0.1", port),
-            "procurement",
-            &self.bearer,
-            self.owner_scope(),
-            Request {
-                method: Method::Get,
-                path: format!("/v3/procurement/purchase-orders/{order}/receipt-source"),
-                query: None,
-                body: None,
-            },
-            16 * 1024,
-        )
-        .await?;
+        let peer = owner_http::peer(&format!("127.0.0.1:{port}"), "procurement")?;
+        let reply = peer
+            .send(
+                &self.bearer,
+                self.owner_scope(),
+                Request {
+                    method: Method::Get,
+                    path: format!("/v3/procurement/purchase-orders/{order}/receipt-source"),
+                    query: None,
+                    body: None,
+                },
+                16 * 1024,
+                &[200],
+            )
+            .await
+            .map_err(|_| UNAVAILABLE)?;
         match reply.response.status {
             200 if reply
                 .metadata
@@ -381,7 +383,10 @@ pub(in crate::receipt) mod tests {
             let mut tasks = JoinSet::new();
             tasks.spawn(async { axum::serve(listener, app).await });
             assert_eq!(
-                receiver.fetch(address, PLAN, PAIR).await.unwrap_err(),
+                receiver
+                    .fetch(&address.to_string(), PLAN, PAIR)
+                    .await
+                    .unwrap_err(),
                 expected
             );
             tasks.shutdown().await;
@@ -422,7 +427,10 @@ pub(in crate::receipt) mod tests {
         let address = listener.local_addr().unwrap();
         let mut tasks = JoinSet::new();
         tasks.spawn(async { axum::serve(listener, app).await });
-        let source = receiver.fetch(address, PLAN, PAIR).await.unwrap();
+        let source = receiver
+            .fetch(&address.to_string(), PLAN, PAIR)
+            .await
+            .unwrap();
         assert_eq!(source.as_issued().actor, ACTOR);
         assert_eq!(source.as_issued().purchase, PAIR);
         assert_eq!(source.as_issued().ordered, 12);
@@ -430,7 +438,7 @@ pub(in crate::receipt) mod tests {
 
         // The fixture accepts one connection but disconnects before replying.
         let disconnected = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = disconnected.local_addr().unwrap();
+        let address = disconnected.local_addr().unwrap().to_string();
         let owner = async {
             drop(
                 timeout(owner_http::OWNER_TIMEOUT, disconnected.accept())
@@ -439,7 +447,7 @@ pub(in crate::receipt) mod tests {
                     .unwrap(),
             )
         };
-        let (result, ()) = tokio::join!(receiver.fetch(address, PLAN, PAIR), owner);
+        let (result, ()) = tokio::join!(receiver.fetch(&address, PLAN, PAIR), owner);
         assert_eq!(result.unwrap_err(), UNAVAILABLE);
     }
 }

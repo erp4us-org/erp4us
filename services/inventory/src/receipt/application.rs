@@ -55,9 +55,7 @@ impl Owner {
                 feature = "preview-execution-proof"
             ))]
             Self::Preview { automation } => {
-                let selected = receiver
-                    .fetch(("procurement", 8094), plan, purchase)
-                    .await?;
+                let selected = receiver.fetch("procurement:8094", plan, purchase).await?;
                 let issued = selected.as_issued();
                 if automation
                     && (issued.item.sku != crate::preview::AUTOMATION_COMPONENT
@@ -68,7 +66,7 @@ impl Owner {
                 Ok(selected)
             }
             #[cfg(test)]
-            Self::Loopback(peer) => receiver.fetch(peer, plan, purchase).await,
+            Self::Loopback(peer) => receiver.fetch(&peer.to_string(), plan, purchase).await,
         }
     }
 }
