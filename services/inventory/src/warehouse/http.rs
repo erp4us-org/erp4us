@@ -14,7 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use mongodb::error::Result as MongoResult;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{future::Future, time::Duration};
 use uuid::Uuid;
 
@@ -74,6 +74,10 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
         .route(
             "/v1/inventory/warehouses/{warehouse_id}/stock-transfers",
             post(transfer_stock),
+        )
+        .route(
+            "/v1/inventory/warehouses/{warehouse_id}/stock-transfers/{transfer_id}",
+            get(inter_warehouse_transfer),
         )
         .route(
             "/v1/inventory/warehouses/{warehouse_id}/stock-transfers/{transfer_id}/reversals",
@@ -682,8 +686,32 @@ struct TransferStock {
     destination_expected_revision: Option<i32>,
     sku: String,
     revision: Option<String>,
+    #[serde(rename = "unit", default)]
+    _unit: crate::Unit,
     quantity: String,
     business_reference: String,
+    #[serde(default, deserialize_with = "posting_reason")]
+    reason: Option<String>,
+}
+
+fn posting_reason<'de, D: Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
+}
+
+async fn inter_warehouse_transfer(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path((warehouse, movement)): Path<(Uuid, Uuid)>,
+) -> Result<Json<relocation::Detail>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ_JOURNAL)?;
+    bounded(relocation::get(
+        &state.db,
+        scope,
+        id(warehouse)?,
+        id(movement)?,
+    ))
+    .await
+    .map(Json)
 }
 
 async fn transfer_stock(
@@ -707,7 +735,7 @@ async fn transfer_stock(
         request.destination_expected_revision,
     ) {
         (None, None) => {
-            if source == destination {
+            if source == destination || request.reason.is_some() {
                 return Err(StatusCode::BAD_REQUEST);
             }
             let command = transfer::Command {
@@ -726,6 +754,9 @@ async fn transfer_stock(
                 .map(acknowledge)
         }
         (Some(other), Some(other_revision)) if other != warehouse => {
+            if let Some(reason) = &request.reason {
+                name(reason)?;
+            }
             let command = relocation::Relocation {
                 movement_id,
                 source: relocation::Site {
@@ -741,6 +772,7 @@ async fn transfer_stock(
                 item,
                 quantity,
                 business_reference: request.business_reference,
+                reason: request.reason,
             };
             bounded(relocation::post(&state.db, scope, command))
                 .await

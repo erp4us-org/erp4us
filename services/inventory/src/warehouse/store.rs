@@ -39,22 +39,18 @@ pub(super) fn movement_key(key: &Document, kind: &str, id: Uuid) -> Document {
     scoped
 }
 
-// All operations take the same warehouse write fence before checking
-// other kinds. This keeps a command UUID bound to one operation on replay.
+// Check after taking the warehouse write fence and recognizing exact replay.
+// A UUID already used in any participating warehouse cannot be claimed again.
 pub(super) async fn reject_reused_movement_id(
     ledger: &Collection<Document>,
     session: &mut ClientSession,
     key: &Document,
-    kind: &str,
     id: Uuid,
 ) -> Result<()> {
-    let other_kinds: Vec<_> = [PLACEMENT, TRANSFER, REVERSAL, RECEIPT, COUNT_ADJUSTMENT]
-        .into_iter()
-        .filter(|other| *other != kind)
-        .map(|other| movement_key(key, other, id))
-        .collect();
+    let keys = [PLACEMENT, TRANSFER, REVERSAL, RECEIPT, COUNT_ADJUSTMENT]
+        .map(|kind| movement_key(key, kind, id));
     if ledger
-        .find_one(doc! {"_id": {"$in": other_kinds}})
+        .find_one(doc! {"_id": {"$in": Vec::from(keys)}})
         .session(session)
         .await?
         .is_some()

@@ -9,6 +9,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import identity_fixture as identity
+from inventory_stock_counts import RECORD, RECONCILE, adjustment_request, observation, quantities
 from inventory_stock_threshold import inventory_http
 from inventory_warehouses import (
     BASE, JOURNAL, PLACE, READ, RESERVE, REVERSE, STOCK, TRANSFER, WRITE,
@@ -85,9 +86,10 @@ def prove_stock_directory(inventory, env, mongo, db):
                   (SCOPE["tenant"], SCOPE["other_organization"]),
                   (SCOPE["other_tenant"], SCOPE["organization"])]
         for subject, permissions in [
-            ("synthetic-writer", [READ, WRITE, STOCK, PLACE, TRANSFER, REVERSE, JOURNAL, RESERVE, DIRECTORY]),
+            ("synthetic-writer", [READ, WRITE, STOCK, PLACE, TRANSFER, REVERSE, JOURNAL, RESERVE, DIRECTORY, RECORD]),
             ("synthetic-reader", [READ, STOCK, DIRECTORY, JOURNAL]),
             ("synthetic-planning-reader", [READ, WRITE, STOCK]),
+            ("synthetic-editor", [TRANSFER, RECONCILE]),
         ]:
             policy["principals"][subject]["grants"] = [
                 {"tenant_id": tenant, "organization_id": org, "permissions": permissions}
@@ -106,8 +108,15 @@ def prove_stock_directory(inventory, env, mongo, db):
         with inventory_http(inventory, env) as port:
             state = exercise_transfers(port, mongo, db, other)
             exercise_directory(port, state, other)
+            command, detail = exercise_reconciliation(port, mongo, db, state)
         with inventory_http(inventory, env) as port:
-            verify_restart(port, mongo, db, state)
+            verify_restart(port, state)
+            for side in ("north", "south"):
+                path = state[side]["root"] + "/stock-transfers/" + command["movement_id"]
+                assert request(port, path, 200, subject="synthetic-reader")[1] == detail
+            request(port, state["north"]["root"] + "/stock-transfers", 200, method="POST", body=command)
+            assert position(port, state["north"], "AISLE-1")["total"] == quantities(13, 5)
+            assert position(port, state["south"], "DOCK")["total"] == quantities(10)
     print("Stock directory, cross-warehouse transfers, concurrency, isolation and restart passed")
 
 
@@ -134,6 +143,11 @@ def exercise_transfers(port, mongo, db, other):
     assert quantities(north, a1) == {"physical": "70", "reserved": "0", "available": "70"}
     assert quantities(south, b1) == {"physical": "30", "reserved": "0", "available": "30"}
     assert physical(collect(port, "sku=BOLT-8&revision=A")) == 100
+    _, first = request(port, north["root"] + "/stock-transfers/" + move["movement_id"], 200)
+    assert first["reason"] is None
+    assert first["reconciliation"]["destination"] == {
+        "before": None, "after": {"stock_revision": 1, **quantities(30)},
+    }
 
     # Replay is idempotent; the same id with another intent, stale revisions or other scopes are rejected.
     assert request(port, north["root"] + "/stock-transfers", 200, method="POST", body=move)[1] == {
@@ -226,6 +240,8 @@ def exercise_transfers(port, mongo, db, other):
         assert list(pool.map(swap, range(jobs))) == [201] * jobs
     swapped = collect(port, "sku=SWAP-1")
     assert physical(swapped) == 100 and {row["physical"] for row in swapped} == {"50"}
+    for warehouse, location in ((north, "AISLE-1"), (south, "DOCK")):
+        assert position(port, warehouse, location, sku="SWAP-1", revision=None)["count_snapshot"]["stock_revision"] == jobs
     mongo(db + f"""
         const rows = dbi.stock_movements.find({{"_id.kind": "location-transfer-receipt"}}).toArray();
         const issues = dbi.stock_movements.find({{"_id.kind": "location-transfer",
@@ -240,6 +256,7 @@ def exercise_transfers(port, mongo, db, other):
     local = transfer_body(a2, a1, 5, sku="NUT-8", revision=None, expected_revision=north["revision"])
     request(port, north["root"] + "/stock-transfers", 201, method="POST", body=local)
     request(port, north["root"] + "/stock-transfers", 200, method="POST", body=local)
+    request(port, north["root"] + "/stock-transfers/" + local["movement_id"], 404)
     pool = {"tenantId": SCOPE["tenant"], "organizationId": SCOPE["organization"], "warehouseId": north["id"]}
     for sku, counts in (("POOL-1", "available:NumberInt(7), onHand:NumberInt(10)"),
                         ("LEGACY-1", "available:NumberInt(5)")):
@@ -251,6 +268,153 @@ def exercise_transfers(port, mongo, db, other):
 def foreign_untouched(port, foreign, other):
     rows = directory(port, "sku=BOLT-8", **other)["rows"]
     return [(row["warehouse_code"], row["physical"]) for row in rows] == [("FOREIGN", "9")]
+
+
+def position(port, warehouse, location, sku="TRANSFER-575", revision="A"):
+    query = f"sku={sku}&location_id={warehouse['location'][location]}"
+    if revision is not None:
+        query += "&revision=" + revision
+    return request(port, warehouse["root"] + "/stock?" + query, 200)[1]
+
+
+def paged_transfer(port, warehouse, movement_id):
+    root = warehouse["root"] + "/stock-movements"
+    rows = request(port, root, 200)[1]["rows"]
+    collected, after = [], None
+    for _ in range(len(rows) + 1):
+        cursor = ("&after=" + after) if after else ""
+        page = request(port, root + "?limit=2" + cursor, 200)[1]
+        collected.extend(page["rows"])
+        after = page["next_after"]
+        if after is None:
+            break
+    assert after is None and collected == rows
+    matches = [row for row in collected if row["references"].get("movement_id") == movement_id]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def exercise_reconciliation(port, mongo, db, state):
+    north, south = state["north"], state["south"]
+    source, destination = north["root"] + "/stock-transfers", south["root"] + "/stock-transfers"
+    seed(mongo, db, north, "AISLE-1", "TRANSFER-575", "A", 20)
+    seed(mongo, db, south, "DOCK", "TRANSFER-575", "A", 3)
+    request(port, north["root"] + "/stock-reservations", 201, method="POST", body={
+        "reservation_id": str(uuid4()), "location_id": north["location"]["AISLE-1"],
+        "expected_revision": north["revision"], "sku": "TRANSFER-575", "revision": "A",
+        "quantity": "5", "business_reference": "ORDER-575",
+    })
+    counts = []
+    for warehouse, bin_code, observed in ((north, "AISLE-1", "19"), (south, "DOCK", "2")):
+        count = observation(position(port, warehouse, bin_code), observed)
+        path = warehouse["root"] + "/stock-counts"
+        assert request(port, path, 201, method="POST", body=count)[1]["variance"] == "-1"
+        counts.append(path + "/" + count["count_id"] + "/reconciliation")
+    move = transfer_body(north["location"]["AISLE-1"], south["location"]["DOCK"], 7,
+                         sku="TRANSFER-575", unit="EA", reason="Replenish assembly stock",
+                         expected_revision=north["revision"], destination_warehouse_id=south["id"],
+                         destination_expected_revision=south["revision"])
+    for fields, status in (({"unit": "KG"}, 400), ({"reason": ""}, 400), ({"revision": "B"}, 409),
+                           ({"quantity": "16"}, 409), ({"tenant_id": SCOPE["other_tenant"]}, 400)):
+        request(port, source, status, method="POST", body=move | fields)
+    request(port, source, 404, method="POST", body=move, tenant=SCOPE["other_tenant"])
+    assert request(port, source, 201, method="POST", body=move)[1] == {"movement_id": move["movement_id"]}
+    request(port, source, 200, method="POST", body=move)
+    request(port, source, 409, method="POST", body=move | {"reason": "Changed reason"})
+    request(port, source, 409, method="POST", body=move, subject="synthetic-editor")
+    for count_path in counts:
+        _, error = request(port, count_path, 409, method="PUT", body=adjustment_request(), subject="synthetic-editor")
+        assert error["code"] == "stale_snapshot"
+
+    for path in (source, destination):
+        detail_path = path + "/" + move["movement_id"]
+        request(port, detail_path, 401, subject=None)
+        request(port, detail_path, 403, subject="synthetic-editor")
+        request(port, detail_path, 404, organization=SCOPE["other_organization"])
+        request(port, detail_path, 404, tenant=SCOPE["other_tenant"])
+    detail = request(port, source + "/" + move["movement_id"], 200)[1]
+    assert request(port, destination + "/" + move["movement_id"], 200)[1] == detail
+    assert detail["reconciliation"] == {
+        "source": {"before": {"stock_revision": 1, **quantities(20, 5)},
+                   "after": {"stock_revision": 2, **quantities(13, 5)}},
+        "destination": {"before": {"stock_revision": 0, **quantities(3)},
+                        "after": {"stock_revision": 1, **quantities(10)}},
+    }
+    for warehouse, side, location, kind, delta in (
+        (north, "source", "AISLE-1", "location-transfer", "-7"),
+        (south, "destination", "DOCK", "location-transfer-receipt", "7"),
+    ):
+        assert detail[side] == {"warehouse_id": warehouse["id"], "location_id": warehouse["location"][location],
+                                "warehouse_revision": warehouse["revision"]}
+        observed = position(port, warehouse, location)
+        assert detail["reconciliation"][side]["after"] == {
+            "stock_revision": observed["count_snapshot"]["stock_revision"], **observed["total"],
+        }
+        row = paged_transfer(port, warehouse, detail["movement_id"])
+        assert (row["kind"], row["warehouse_delta"]) == (kind, delta)
+        assert row["recorded_at"] == detail["recorded_at"] and row["actor"] == detail["actor"] == identity.ACTOR
+        assert row["references"]["reason"] == detail["reason"] == move["reason"]
+    assert all(detail[field] == move[field] for field in ("sku", "revision", "unit", "quantity", "business_reference"))
+
+    exercise_destination_failures(port, mongo, db, north, south, move)
+    exercise_historical_transfer(port, mongo, db, north, south, move)
+    return move, detail
+
+
+def exercise_destination_failures(port, mongo, db, north, south, move):
+    west = make_warehouse(port, "WEST", ["BIN"])
+    source, destination = north["root"] + "/stock-transfers", south["root"] + "/stock-transfers"
+    request(port, west["root"] + "/stock-transfers", 409, method="POST", body=move | {
+        "expected_revision": west["revision"], "source_location_id": west["location"]["BIN"],
+    })
+    request(port, destination, 409, method="POST", body=move | {
+        "source_location_id": south["location"]["DOCK"], "expected_revision": south["revision"],
+        "destination_location_id": north["location"]["AISLE-1"], "destination_expected_revision": north["revision"],
+        "destination_warehouse_id": north["id"],
+    })
+    bin_id = west["location"]["BIN"]
+    closed = request(port, west["root"] + "/locations/" + bin_id, 200, method="PUT", body={
+        "expected_revision": west["revision"], "name": "Closed bin", "active": False,
+    })[1]
+    request(port, source, 409, method="POST", body=move | {
+        "movement_id": str(uuid4()), "destination_warehouse_id": west["id"], "destination_location_id": bin_id,
+        "destination_expected_revision": closed["warehouse_revision"],
+    })
+    seed(mongo, db, north, "AISLE-1", "OVERFLOW-575", "A", 3)
+    seed(mongo, db, south, "DOCK", "OVERFLOW-575", "A", 2147483647)
+    overflow = move | {"movement_id": str(uuid4()), "sku": "OVERFLOW-575", "quantity": "1"}
+    request(port, source, 409, method="POST", body=overflow)
+    # The destination failed after the source update was attempted in the transaction.
+    for warehouse, location, quantity in ((north, "AISLE-1", 3), (south, "DOCK", 2147483647)):
+        unchanged = position(port, warehouse, location, sku="OVERFLOW-575")
+        assert unchanged["total"] == quantities(quantity) and unchanged["count_snapshot"]["stock_revision"] == 0
+    for path in (source, destination):
+        request(port, path + "/" + overflow["movement_id"], 404)
+
+
+def exercise_historical_transfer(port, mongo, db, north, south, move):
+    historical = move | {"movement_id": str(uuid4()), "sku": "OLD-TRANSFER", "quantity": "1"}
+    del historical["reason"], historical["unit"]
+    scope = {"tenantId": SCOPE["tenant"], "organizationId": SCOPE["organization"]}
+    rows = []
+    for warehouse, location, kind in ((north, "AISLE-1", "location-transfer"),
+                                       (south, "DOCK", "location-transfer-receipt")):
+        key = dict(scope, warehouseId=warehouse["id"])
+        rows.append((dict(key, kind=kind, movementId=historical["movement_id"]),
+                     dict(key, locationId=warehouse["location"][location],
+                          item=dict(catalogSku=historical["sku"], productRevision="A", unit="EA"))))
+    mongo(db + f"""
+        const rows = {json.dumps(rows)};
+        const intent = {{source: rows[0][1], destination: rows[1][1], quantity: NumberInt(1),
+                         businessReference: "REBALANCE", warehouseRevision: NumberInt({north["revision"]}),
+                         destinationWarehouseRevision: NumberInt({south["revision"]}), actor: "{identity.ACTOR}"}};
+        dbi.stock_movements.insertMany(rows.map(([id]) => ({{_id: id, intent, schemaVersion: NumberInt(1),
+                                                            createdAt: ISODate("2026-12-01T10:00:00Z")}})));
+    """)
+    request(port, north["root"] + "/stock-transfers", 200, method="POST", body=historical)
+    for warehouse in (north, south):
+        detail = request(port, warehouse["root"] + "/stock-transfers/" + historical["movement_id"], 200)[1]
+        assert detail["reconciliation"] is None and detail["reason"] is None and detail["quantity"] == "1"
 
 
 def exercise_directory(port, state, other):
@@ -312,12 +476,12 @@ def exercise_directory(port, state, other):
     directory(port, "order=desc&after=" + page["next_after"], 400)
 
 
-def verify_restart(port, mongo, db, state):
+def verify_restart(port, state):
     north, south = state["north"], state["south"]
     rows = collect(port, "sku=BOLT-8&revision=A")
     assert {(r["warehouse_code"], r["physical"]) for r in rows} == {("NORTH", "60"), ("SOUTH", "40")}
     journal = request(port, north["root"] + "/stock-movements", 200)[1]["rows"]
-    first = journal[-1]
+    first = next(row for row in journal if row["item"]["sku"] == "BOLT-8" and row["quantity"] == "30")
     body = transfer_body(north["location"]["AISLE-1"], south["location"]["DOCK"], 30,
                          expected_revision=north["revision"], destination_warehouse_id=south["id"],
                          destination_expected_revision=south["revision"])

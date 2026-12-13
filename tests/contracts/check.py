@@ -420,7 +420,10 @@ def check_warehouse_stock_api(inventory):
         assert not transfer.is_valid({**move, **invalid})
     crossing = {**move, "destination_warehouse_id": str(uuid4()), "destination_expected_revision": 3}
     transfer.validate(crossing)
-    assert not transfer.is_valid({**crossing, "destination_expected_revision": 0})
+    transfer.validate({**crossing, "unit": "EA", "reason": "Replenish assembly stock"})
+    assert not transfer.is_valid({**move, "reason": "Warehouse reason requires a destination"})
+    for fields in ({"destination_expected_revision": 0}, {"unit": "KG"}, {"unit": None}, {"reason": ""}):
+        assert not transfer.is_valid({**crossing, **fields})
 
     directory = api_validator(inventory, "StockDirectoryPage")
     page = load(ROOT / "examples/inventory/stock-directory-v1.json")
@@ -454,6 +457,28 @@ def check_warehouse_stock_api(inventory):
                     "references": {"movement_id": move["movement_id"], "business_reference": "MOVE-14"}}
     journal.validate({"rows": [crossing_row, {**crossing_row, "kind": "location-transfer-receipt",
                                               "warehouse_delta": "6"}], "next_after": None})
+    detail_schema = api_validator(inventory, "InterWarehouseStockTransfer")
+    detail = {
+        "movement_id": move["movement_id"], **row["item"], "unit": "EA", "quantity": move["quantity"],
+        "recorded_at": row["recorded_at"], "actor": row["actor"], "reason": "Replenish assembly stock",
+        "business_reference": move["business_reference"],
+        "source": {**crossing_row["source"], "warehouse_revision": 1},
+        "destination": {**crossing_row["destination"], "warehouse_revision": 3},
+    }
+    detail_schema.validate({**detail, "reason": None, "reconciliation": None})
+    source_change = {
+        "before": {"stock_revision": 0, "physical": "20", "reserved": "5", "available": "15"},
+        "after": {"stock_revision": 1, "physical": "14", "reserved": "5", "available": "9"},
+    }
+    destination_change = {
+        "before": None, "after": {"stock_revision": 1, "physical": "6", "reserved": "0", "available": "6"},
+    }
+    evidence = {"source": source_change, "destination": destination_change}
+    detail_schema.validate({**detail, "reconciliation": evidence})
+    assert not detail_schema.is_valid({**detail, "reconciliation": {"destination": destination_change}})
+    assert not detail_schema.is_valid({**detail, "reconciliation": {
+        **evidence, "source": {**source_change, "before": None},
+    }})
     assert not journal.is_valid({"rows": [{**crossing_row, "source": {"location_id": destination, "x": 1}}],
                                  "next_after": None})
     journal.validate({"rows": [], "next_after": None})
