@@ -11,15 +11,15 @@ aws-sdk-s3 = { version = "=1.154.0", default-features = false, features = ["beha
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
+erp4us-service-runtime.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 mongodb = "=3.10.2"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "=0.11.1"
 time = { version = "=0.3.55", features = ["serde-well-known"] }
-tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 tracing = "=0.1.44"
-tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 unicode-normalization = "=0.1.26"
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
 
