@@ -21,6 +21,7 @@ For [#345 WP6](https://github.com/erp4us-org/erp4us/issues/345), migrate the `er
 ### Other overlap checked in #358
 
 - [`third-party/nkeys-compat`](../../third-party/nkeys-compat/) is an active Cargo patch. The lockfile resolves `async-nats` through this adapter to upstream `nkeys` 0.6.0; service builds include it. Its removal depends on the upstream compatibility condition recorded in `Cargo.toml`.
+- A default locked build warns that Inventory's `erp4us-procurement` dependency is unused. It is still imported by the [receipt source reader](../../services/inventory/src/receipt/source.rs), which is compiled for tests and the `preview-receiving-proof` and `preview-execution-proof` features. Feature-gating the dependency belongs with that consumer; removing it would break the proofs.
 - The [legacy Article envelope](../../contracts/schemas/event-envelope-v1.json) remains referenced by [`article-registered-v1.json`](../../contracts/schemas/article-registered-v1.json) and validated by the [contract fixtures](../../tests/contracts/check.py). It describes historical outbox data; the SDK NATS envelope does not replace that contract.
 - The [image-input verifier](../../scripts/quality/runtime_inputs.py) still recognizes the former snapshot exclusions when comparing historical revisions for [Diagnostics reuse and promotion](../development/backend-runtime-candidates.md#standard-diagnostics-reuse-499). The current Docker context no longer needs those rules.
 
