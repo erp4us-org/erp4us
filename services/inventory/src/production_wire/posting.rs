@@ -1,5 +1,5 @@
-//! Test-only posting decision. A future Inventory adapter must read all this
-//! evidence and apply the result inside one scoped owner transaction.
+//! Pool effects of a production posting. The Inventory adapter verifies and
+//! consumes the exact located portion separately in the same transaction.
 
 use super::{CompletionRecorded, Envelope, owner_context};
 use crate::{
@@ -107,6 +107,7 @@ impl<'event> BoundRun<'event> {
     pub(crate) fn effect(
         &self,
         current: &BTreeMap<Item, Stock>,
+        located: &BTreeMap<Item, i32>,
     ) -> Result<Posting<'_, 'event>, Reject> {
         if current.len() != self.inputs.len() + 1 {
             return Err(Reject::UnknownStock);
@@ -114,16 +115,21 @@ impl<'event> BoundRun<'event> {
         let mut next = BTreeMap::new();
         for (item, required) in &self.inputs {
             let stock = current.get(item).copied().ok_or(Reject::UnknownStock)?;
-            if !stock.consistent() || stock.held > *required {
+            let bin_pieces = located.get(item).copied().unwrap_or_default();
+            if !(0..=*required).contains(&bin_pieces) {
                 return Err(Reject::InvalidStock);
             }
-            if stock.held < *required {
+            let pool_required = required - bin_pieces;
+            if !stock.consistent() || stock.held > pool_required {
+                return Err(Reject::InvalidStock);
+            }
+            if stock.held < pool_required {
                 return Err(Reject::MissingHold);
             }
             next.insert(
                 item.clone(),
                 Stock {
-                    on_hand: stock.on_hand - required,
+                    on_hand: stock.on_hand - pool_required,
                     held: 0,
                     ..stock
                 },

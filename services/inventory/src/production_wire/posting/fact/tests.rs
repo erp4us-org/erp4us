@@ -15,7 +15,7 @@ fn checked_posting_encodes_the_exact_owner_fixture_and_no_internal_fields() {
     for (item, &pieces) in &run.inputs {
         current.insert(item.clone(), stock(pieces, 0, pieces));
     }
-    let posting = run.effect(&current).unwrap();
+    let posting = run.effect(&current, &BTreeMap::new()).unwrap();
     let sample: Value = serde_json::from_str(include_str!(
         "../../../../../../contracts/examples/nats/inventory-production-run-stock-posted-v1.json"
     ))

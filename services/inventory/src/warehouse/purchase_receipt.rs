@@ -4,7 +4,11 @@ pub(crate) use super::stock::CountState;
 use super::{Reject, stock, store};
 use crate::netting::Item;
 use erp4us_identity::Scope;
-use mongodb::{ClientSession, Database, bson::Document, error::Result};
+use mongodb::{
+    ClientSession, Database,
+    bson::Document,
+    error::{Error, Result},
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -14,6 +18,17 @@ pub(crate) enum Denied {
 }
 
 pub(crate) struct LockedBin(Document);
+
+fn active_location(layout: &super::Layout, warehouse: Uuid, location: Uuid) -> Result<()> {
+    if layout.warehouse.id != warehouse {
+        return Err(Error::custom("Mismatched warehouse layout"));
+    }
+    let bin = layout.location(location).map_err(Error::custom)?;
+    if !layout.warehouse.active || !bin.active {
+        return Err(Error::custom(Reject::Conflict));
+    }
+    Ok(())
+}
 
 pub(crate) fn denial(error: &mongodb::error::Error) -> Option<Denied> {
     match error.get_custom::<Reject>()? {
@@ -32,15 +47,54 @@ pub(crate) async fn lock_destination(
     item: &Item,
 ) -> Result<LockedBin> {
     let layout = store::load_for_update(db, &store::key(scope, warehouse), session).await?;
-    let bin = layout
-        .location(location)
-        .map_err(mongodb::error::Error::custom)?;
-    if !layout.warehouse.active || !bin.active {
-        return Err(mongodb::error::Error::custom(Reject::Conflict));
-    }
+    active_location(&layout, warehouse, location)?;
     Ok(LockedBin(
         stock::stock_key(scope, warehouse, item).located_balance_id(location),
     ))
+}
+
+#[cfg(any(test, feature = "preview-execution-proof"))]
+pub(crate) async fn observe_held(
+    db: &Database,
+    session: &mut ClientSession,
+    scope: Scope,
+    warehouse: Uuid,
+    item: &Item,
+    quantities: &std::collections::BTreeMap<Uuid, i32>,
+) -> Result<()> {
+    if quantities.is_empty() {
+        return Ok(());
+    }
+    let layout = store::snapshot(db, &store::key(scope, warehouse), session)
+        .await?
+        .ok_or_else(|| Error::custom(Reject::Missing))?;
+    let stock = stock::stock_key(scope, warehouse, item);
+    for (&location, &pieces) in quantities {
+        active_location(&layout, warehouse, location)?;
+        let balance = stock::count_state(db, session, &stock.located_balance_id(location)).await?;
+        if !balance.is_some_and(|balance| balance.reserved >= pieces) {
+            return Err(Error::custom(Reject::Conflict));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "preview-execution-proof"))]
+pub(crate) async fn consume_held(
+    db: &Database,
+    session: &mut ClientSession,
+    scope: Scope,
+    warehouse: Uuid,
+    item: &Item,
+    quantities: &std::collections::BTreeMap<Uuid, i32>,
+) -> Result<()> {
+    let layout = store::load_for_update(db, &store::key(scope, warehouse), session).await?;
+    let stock = stock::stock_key(scope, warehouse, item);
+    for (&location, &pieces) in quantities {
+        active_location(&layout, warehouse, location)?;
+        stock::settle_hold(db, session, &stock.located_balance_id(location), 0, -pieces).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

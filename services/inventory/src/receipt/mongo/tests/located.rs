@@ -1,5 +1,7 @@
+use super::super::production::{POSTINGS, ResultOfPosting};
 use super::*;
 use crate::{
+    production_wire::posting::tests::fixture,
     query::Inventory,
     receipt::{Bin, fixture_auth, fixture_headers},
     stock_identity::CatalogStock,
@@ -34,14 +36,53 @@ async fn prepare_at(
 #[tokio::test]
 #[ignore = "requires INVENTORY_RECEIPT_TEST_MONGO_URI for a dedicated disposable replica set"]
 async fn mongo_located_receipts_preserve_holds_and_share_the_pool_receipt_limit() {
-    let (_, db, drop_database) = receipt_fixture().await;
+    let (uri, db, drop_database) = receipt_fixture().await;
     let store = Store::open(&db).await.unwrap();
+    store.initialize_production_proof().await.unwrap();
     let mut first = command(SCOPE, 11, "4");
     first.bin = bin(BIN_A);
     let stock = stock(first, "NM-ENDPLATE");
     let issued = source(first, &stock.item);
     let pool_id = stock_key(&stock);
     seed_tracked_endplates(&db, first, &pool_id).await;
+    let (mut event, _) = fixture();
+    event.tenant_id = Some(SCOPE.tenant);
+    event.organization_id = Some(SCOPE.organization);
+    event.message_type = format!(
+        "v1.business.{}.manufacturing.event.production-run.completion-recorded.v1",
+        SCOPE.tenant
+    );
+    event.payload.plan_id = PLAN;
+    event.payload.order_id = ORDER;
+    event.payload.line_id = LINE;
+    event.payload.sku = "NM-1000".into();
+    let mut envelope = serde_json::to_value(&event).unwrap();
+    envelope["payload"]["inputs"] =
+        json!([{"sku": stock.item.sku, "revision": null, "pieces": "20"}]);
+    let delivery = || serde_json::from_value(envelope.clone()).unwrap();
+    let output = Item {
+        sku: event.payload.sku.clone(),
+        revision: Some("A".into()),
+    };
+    let reservation = sales_key(first.sales);
+    let output_id = Warehouse {
+        tenant: SCOPE.tenant,
+        organization: SCOPE.organization,
+        id: WAREHOUSE,
+    }
+    .stock_key(&output.sku, output.revision.as_deref());
+    crate::preview::seed_balance(&db, output_id.clone(), 0, true)
+        .await
+        .unwrap();
+    db.collection::<Document>("material_plans").update_one(doc! {"_id": &reservation}, doc! {
+        "$set": {
+            "plan.created_at": "2026-11-28T08:00:00Z",
+            "plan.production": [{"sku": &output.sku, "revision": "A", "requested": "10", "reserved": "0", "uncovered": "10"}],
+            "structure": [{"item": {"sku": &stock.item.sku, "revision": Bson::Null}, "per_parent": 2, "children": []}],
+        },
+        "$pop": {"plan.materials": 1},
+    }).await.unwrap();
+    let ready = || store.observe_before_production(SCOPE, ORDER, LINE, &output);
     let layout_id = doc! {
         "tenantId": SCOPE.tenant.to_string(), "organizationId": SCOPE.organization.to_string(),
         "warehouseId": WAREHOUSE.to_string(),
@@ -212,6 +253,18 @@ async fn mongo_located_receipts_preserve_holds_and_share_the_pool_receipt_limit(
     );
     assert!(balance(&bin_b_id).await.unwrap().is_none());
     assert_eq!(balance(&pool_id).await.unwrap(), Some(original_pool));
+    let observed = ready().await.unwrap();
+    assert_eq!(
+        (
+            observed.inputs[&stock.item].held,
+            observed.inputs[&stock.item].missing
+        ),
+        (12, 8)
+    );
+    assert_eq!(
+        store.post_production_proof(delivery()).await,
+        Err(Failure::Rejected(Reject::PlanIneligible))
+    );
     let reconciliation = format!("{counts}/{count_id}/reconciliation");
     let (status, _, body) = call(
         Method::PUT,
@@ -299,6 +352,148 @@ async fn mongo_located_receipts_preserve_holds_and_share_the_pool_receipt_limit(
             .await
             .unwrap(),
         3
+    );
+
+    let observed = ready().await.unwrap();
+    assert_eq!(
+        (
+            observed.inputs[&stock.item].held,
+            observed.inputs[&stock.item].missing
+        ),
+        (20, 0)
+    );
+    let mut wrong_line: Envelope<crate::production_wire::CompletionRecorded> = delivery();
+    wrong_line.payload.line_id = Uuid::new_v4();
+    assert_eq!(
+        store.post_production_proof(wrong_line).await,
+        Err(Failure::Rejected(Reject::NotFound))
+    );
+    let mut stale: Envelope<crate::production_wire::CompletionRecorded> = delivery();
+    stale.payload.plan_id = Uuid::new_v4();
+    assert_eq!(
+        store.post_production_proof(stale).await,
+        Err(Failure::Rejected(Reject::InvalidSource))
+    );
+    let mut wrong_org: Envelope<crate::production_wire::CompletionRecorded> = delivery();
+    wrong_org.organization_id = Some(Uuid::new_v4());
+    assert_eq!(
+        store.post_production_proof(wrong_org).await,
+        Err(Failure::Rejected(Reject::NotFound))
+    );
+
+    let before_a = balance(&bin_a_id).await.unwrap();
+    let before_b = balance(&bin_b_id).await.unwrap();
+    let before_pool = balance(&pool_id).await.unwrap();
+    let before_output = balance(&output_id).await.unwrap();
+    set_active(false).await.unwrap();
+    assert_eq!(ready().await, Err(Failure::Rejected(Reject::InvalidState)));
+    assert_eq!(
+        store.post_production_proof(delivery()).await,
+        Err(Failure::Rejected(Reject::InvalidState))
+    );
+    set_active(true).await.unwrap();
+
+    // Fail an output-ledger insert after the bin debits were staged.
+    let posting_key = doc! {"stock": &output_id, "kind": "production-posting",
+    "planId": PLAN.to_string(), "sku": &output.sku, "revision": &output.revision};
+    ledger.insert_one(doc! {"_id": &posting_key}).await.unwrap();
+    assert_eq!(
+        store.post_production_proof(delivery()).await,
+        Err(Failure::Unavailable)
+    );
+    ledger.delete_one(doc! {"_id": &posting_key}).await.unwrap();
+    for (id, before) in [
+        (&bin_a_id, before_a),
+        (&bin_b_id, before_b),
+        (&pool_id, before_pool),
+        (&output_id, before_output),
+    ] {
+        assert_eq!(balance(id).await.unwrap(), before);
+    }
+    let postings = db.collection::<Document>(POSTINGS);
+    assert_eq!(postings.count_documents(doc! {}).await.unwrap(), 0);
+
+    let count_id = Uuid::new_v4();
+    let (status, _, _) = call(Method::POST, &counts, json!({
+        "count_id": count_id, "location_id": BIN_B, "sku": stock.item.sku, "revision": null, "unit": "EA",
+        "snapshot": {"warehouse_revision": 1, "stock_revision": 1},
+        "observed_physical": "6", "reason": "Before production"
+    })).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (first_result, second_result) = tokio::join!(
+        store.post_production_proof(delivery()),
+        store.post_production_proof(delivery())
+    );
+    let committed = match (first_result.unwrap(), second_result.unwrap()) {
+        (ResultOfPosting::Created(original), ResultOfPosting::Replay(replay))
+        | (ResultOfPosting::Replay(replay), ResultOfPosting::Created(original)) => {
+            assert_eq!(original, replay);
+            original
+        }
+        other => panic!("expected one located posting and one replay: {other:?}"),
+    };
+    let client = Client::with_uri_str(&uri).await.unwrap();
+    let restarted = Store::open(&test_database(&client, db.name()))
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.post_production_proof(delivery()).await,
+        Ok(ResultOfPosting::Replay(committed.clone()))
+    );
+    assert_eq!(post(last).await, Ok(Post::Replay(last_saved)));
+    assert_eq!(postings.count_documents(doc! {}).await.unwrap(), 1);
+    assert_eq!(
+        ready().await,
+        Err(Failure::Rejected(Reject::PlanIneligible))
+    );
+    let (status, _, body) = call(
+        Method::PUT,
+        &format!("{counts}/{count_id}/reconciliation"),
+        json!({"movement_id": Uuid::new_v4(), "reason": "Old count"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "stale_snapshot");
+
+    for (id, physical, available, revision) in [
+        (&bin_a_id, 3, 2, Some(2)),
+        (&bin_b_id, 0, 0, Some(2)),
+        (&pool_id, 0, 0, None),
+        (&output_id, 10, 0, None),
+    ] {
+        let row = balance(id).await.unwrap().unwrap();
+        assert_eq!(row.get_i32("onHand"), Ok(physical));
+        assert_eq!(row.get_i32("available"), Ok(available));
+        assert_eq!(row.get_i32("stockRevision").ok(), revision);
+    }
+    for (receipt, location, quantity) in
+        [(first.receipt_id, BIN_A, -4), (last.receipt_id, BIN_B, -6)]
+    {
+        assert_eq!(ledger.count_documents(doc! {
+            "_id.stock": &pool_id, "_id.kind": "production-posting", "_id.receiptId": receipt.to_string(),
+            "sourceLocationId": location.to_string(), "postingId": committed.get_str("postingId").unwrap(),
+            "planId": PLAN.to_string(), "quantity": quantity,
+        }).await.unwrap(), 1);
+    }
+    assert_eq!(
+        ledger
+            .count_documents(doc! {"_id.kind": "production-posting"})
+            .await
+            .unwrap(),
+        4
+    );
+    let reservation_after = db
+        .collection::<Document>("reservations")
+        .find_one(doc! {"_id": &reservation})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            reservation_after.get_i32("reserved"),
+            reservation_after.get_i32("outstanding")
+        ),
+        (Ok(10), Ok(0))
     );
     if drop_database {
         db.drop().await.unwrap();

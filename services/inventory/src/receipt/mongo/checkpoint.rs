@@ -58,7 +58,17 @@ impl Store {
     ) -> Result<Timing, Failure> {
         self.read_snapshot(async |session| {
             let mut checkpoint = self.checkpoint(session, selection, issued).await?;
-            let history = self.timing_history(session, &checkpoint).await?;
+            let history = self
+                .receipt_history(session, &checkpoint.binding, checkpoint.sequence)
+                .await?;
+            if let ReceiptHistory::Complete(receipts) = &history
+                && receipts
+                    .last()
+                    .map_or(0, |saved| saved.effect.line.allocated)
+                    != checkpoint.accepted
+            {
+                return Err(Reject::InvalidState.into());
+            }
             checkpoint.observed_at = DateTime::now();
             Ok(Timing {
                 checkpoint,
@@ -139,15 +149,15 @@ impl Store {
         })
     }
 
-    async fn timing_history(
+    pub(super) async fn receipt_history(
         &self,
         session: &mut ClientSession,
-        checkpoint: &Checkpoint,
+        binding: &Binding,
+        expected_sequence: i32,
     ) -> Result<ReceiptHistory, Step> {
-        if checkpoint.sequence > MAX_TIMING_RECEIPTS {
+        if expected_sequence > MAX_TIMING_RECEIPTS {
             return Ok(ReceiptHistory::LimitExceeded);
         }
-        let binding = &checkpoint.binding;
         let row = &binding.row.key;
         let scope = row.sales.scope;
         let selector = purchase_key(scope, row.plan, binding.purchase);
@@ -162,11 +172,10 @@ impl Store {
             .session(&mut *session)
             .await?;
         let mut receipts = Vec::new();
-        let mut sequence = 0;
-        let mut accepted = 0;
+        let (mut sequence, mut accepted, mut located) = (0, 0, 0);
         while let Some(record) = cursor.next(session).await.transpose()? {
             sequence += 1;
-            if sequence > checkpoint.sequence {
+            if sequence > expected_sequence {
                 return Err(Reject::InvalidState.into());
             }
             let key = record
@@ -179,15 +188,19 @@ impl Store {
                 .ok_or(Reject::InvalidState)?;
             let effect = &saved.effect;
             accepted = add(accepted, effect.command.pieces).ok_or(Reject::InvalidState)?;
+            if effect.command.bin.is_some() {
+                located = add(located, effect.command.pieces).ok_or(Reject::InvalidState)?;
+            }
             if effect.line.binding != *binding
                 || effect.line.sequence != sequence
                 || effect.line.allocated != accepted
+                || effect.line.located != located
             {
                 return Err(Reject::InvalidState.into());
             }
             receipts.push(*saved);
         }
-        if (sequence, accepted) != (checkpoint.sequence, checkpoint.accepted) {
+        if sequence != expected_sequence {
             return Err(Reject::InvalidState.into());
         }
         Ok(ReceiptHistory::Complete(receipts))

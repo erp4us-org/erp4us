@@ -91,8 +91,11 @@ and reserved stock decrease together; available stock and the original
 receipt and purchase history are unchanged. Any unlocated portion keeps the
 existing pool posting behavior. There is no stock transfer or ownership change.
 
-This is a source-built Preview path using the existing receiving/execution
-feature switches, scoped actor bindings, warehouse and exact broker roles.
+This is a source-built Preview path: Inventory uses `preview-receiving-proof`
+and `preview-execution-proof` with `ERP4US_INVENTORY_RECEIVING_PROOF=1` and
+`ERP4US_PREVIEW_EXECUTION=1`. Manufacturing uses `preview-execution-proof`
+with `ERP4US_PREVIEW_EXECUTION=1`. Use the existing scoped actor bindings,
+legacy warehouse and exact broker roles.
 Standard images and Automation do not gain located-receipt execution.
 Normal operation needs reviewed runtime images, activation with scoped grants
 and broker bindings, and operational qualification of the warehouse and
