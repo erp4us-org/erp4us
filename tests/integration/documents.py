@@ -23,7 +23,7 @@ from time import monotonic, perf_counter, sleep
 from uuid import uuid4
 
 import article_pim
-from article_pim import Client, eventually, percentile, register
+from article_pim import Client, eventually, garage_fault_proxy, percentile, register
 import identity_fixture as identity
 from fixture_mongo import fixture_replica_databases
 from fixture_s3 import fixture_s3
@@ -127,7 +127,7 @@ def articles_outside_scope(mongo, uri, articles):
 
 
 @contextmanager
-def documents(uri, directory, s3, owners, *, log, upload_ttl=300, sweep=1, secret=None):
+def documents(uri, directory, s3, owners, *, log, upload_ttl=300, sweep=1, secret=None, storage_endpoint=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -140,7 +140,7 @@ def documents(uri, directory, s3, owners, *, log, upload_ttl=300, sweep=1, secre
         "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
         "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
         "ERP4US_BIND": f"127.0.0.1:{port}",
-        "DOCUMENTS_STORAGE_ENDPOINT": s3.endpoint, "DOCUMENTS_STORAGE_BUCKET": s3.bucket,
+        "DOCUMENTS_STORAGE_ENDPOINT": storage_endpoint or s3.endpoint, "DOCUMENTS_STORAGE_BUCKET": s3.bucket,
         "DOCUMENTS_STORAGE_REGION": "garage", "DOCUMENTS_STORAGE_ACCESS_KEY_ID": s3.access_key,
         "DOCUMENTS_STORAGE_SECRET_ACCESS_KEY_FILE": str(secret_file),
         "DOCUMENTS_ENTITY_OWNERS": str(owners_file), "DOCUMENTS_MAX_BYTES": str(MAX_BYTES),
@@ -714,6 +714,7 @@ def interrupted_upload_checks(uri, directory, s3, owners, mongo, internal, artic
                    "short upload expiration", seconds=15)
         assert s3.get(key) is not None, "cleanup must wait for the in-flight write claim"
         # Expired uploads are terminal: they cannot be written or finalized.
+        assert short.ok(200, "GET", f"/v1/documents/uploads/{stored_only['upload_id']}")["state"] == "expired"
         short.fails(410, "PUT", f"/v1/documents/uploads/{staged_only['upload_id']}/content", pdf("never sent", pad=1),
                     content_type="application/pdf")
         short.fails(410, "POST", f"/v1/documents/uploads/{stored_only['upload_id']}/finalize")
@@ -736,6 +737,50 @@ def interrupted_upload_checks(uri, directory, s3, owners, mongo, internal, artic
         assert short.ok(200, "GET", f"/v1/documents/{doc_id}")["current"]["version"] == current
         _, status, _, downloaded = short.download(doc_id, 1)
         assert status == 200 and downloaded == data
+
+
+def cleanup_retry_checks(uri, directory, s3, owners, mongo, internal, article):
+    with documents(uri, directory, s3, owners, log="cleanup-seed.log") as port:
+        seed, _ = Docs(port).upload(
+            pdf("cleanup queue template"),
+            document={"title": "Cleanup queue", "references": [reference(article)]},
+            put=False, finalize=False,
+        )
+    prefix = f"{TENANT}/{COMPANY_A}/{seed['upload_id']}"
+    # Fill an entire first-delete batch with requests that the proxy will fail.
+    blocked = [f"{prefix}/blocked-{n}" for n in range(100)]
+    discarded, ready = f"{prefix}/discarded", f"{prefix}/ready"
+
+    def enqueue(keys, offset):
+        mongo_js(mongo, internal, f"""
+            const seed = d.document_uploads.findOne({{_id: {json.dumps(seed['upload_id'])}}});
+            d.document_uploads.insertMany({json.dumps(keys)}.map((key, index) => {{
+                const number = index + {offset};
+                return {{...seed, _id: `00000000-0000-4000-8000-${{String(number).padStart(12, '0')}}`,
+                    command_id: `cleanup-queue-${{number}}`, state: "abandoned", expires_at: new Date(0),
+                    storage_key: key, discarded_keys: number === 0 ? [{json.dumps(discarded)}] : []}};
+            }}));
+        """)
+
+    enqueue(blocked, 0)
+    for key in (blocked[0], discarded, ready):
+        s3.put(key, b"unpublished synthetic bytes")
+    with garage_fault_proxy(s3) as proxy:
+        endpoint = f"http://127.0.0.1:{proxy.server_port}"
+        refused = {f"/{s3.bucket}/{key}" for key in blocked}
+        proxy.rejected_deletes = refused
+        with documents(uri, directory, s3, owners, log="cleanup-failed.log", storage_endpoint=endpoint):
+            eventually(lambda: refused <= {path for method, path in proxy.calls if method == "DELETE"},
+                       "all blocked deletes attempted", seconds=45)
+            eventually(lambda: discarded not in s3.keys(), "discarded key removed despite failed current key")
+            assert s3.get(blocked[0]) is not None
+
+        enqueue([ready], len(blocked))
+        with documents(uri, directory, s3, owners, log="cleanup-resumed.log", storage_endpoint=endpoint):
+            eventually(lambda: ready not in s3.keys(), "unattempted orphan removed after restart")
+            assert s3.get(blocked[0]) is not None
+            proxy.rejected_deletes = set()
+            eventually(lambda: blocked[0] not in s3.keys(), "failed delete retried once storage permits it")
 
 
 def persistence_snapshot(call, doc_id):
@@ -817,6 +862,8 @@ def main():
                 snapshot = persistence_snapshot(call, doc_id)
             interrupted_upload_checks(uris["documents"], directory, s3, owners, mongo,
                                       internal["documents"], article, doc_id, first)
+            cleanup_retry_checks(uris["documents"], directory, s3, owners, mongo,
+                                 internal["documents"], article)
             owner_outage_checks(doc_id, md_port, directory, uris["documents"], s3, article, first)
 
             # Restart persistence: metadata, versions, audit and bytes survive.

@@ -613,6 +613,11 @@ def garage_fault_proxy(s3):
         def forward(self):
             key_path = self.path.partition("?")[0]
             calls.append((self.command, key_path))
+            if self.command == "DELETE" and key_path in self.server.rejected_deletes:
+                self.send_response_only(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             fault = self.server.fault
             thumbnail_put = self.command == "PUT" and key_path.endswith(".thumb")
             data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -649,6 +654,7 @@ def garage_fault_proxy(s3):
     with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
         server.fault = None
         server.calls = calls
+        server.rejected_deletes = set()
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
