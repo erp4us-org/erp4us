@@ -1,0 +1,553 @@
+openapi: 3.1.0
+info:
+  title: erp4us Documents
+  version: 1.0.0
+  description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound grant redeemed at this service. A reference never grants access; the owning service of each referenced object must authorize the caller. If an owner cannot answer, the request fails closed.
+security:
+  - AccessToken: []
+paths:
+  /v1/documents/uploads:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: stageDocumentUpload
+      description: Requires documents.upload. Declares a new document or a new version and its expected checksum, size and media type. A repeated command_id with the identical declaration returns the original upload with 200; a different declaration returns 409. A new document needs every reference authorized by its owner; a new version needs read access through an existing reference and an unchanged current version.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StageUpload' }
+      responses:
+        '201': { $ref: '#/components/responses/Upload' }
+        '200': { $ref: '#/components/responses/Upload' }
+        '409': { description: 'Command replayed with a different declaration, or the document has a newer version' }
+        '413': { description: The declared size exceeds the configured maximum }
+        '422': { description: 'Invalid declaration, unsupported media type or an unconfigured reference kind' }
+        '429': { description: Too many uploads are in progress }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/uploads/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getDocumentUpload
+      description: Requires documents.upload. Only the staging actor can read an upload, to recover after an interruption.
+      responses:
+        '200': { $ref: '#/components/responses/Upload' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/uploads/{id}/content:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    put:
+      operationId: putDocumentUploadContent
+      description: Requires documents.upload. The Content-Type must equal the declared media type. Size, SHA-256 and the file structure are verified before anything is stored; a rejected body leaves the upload staged for another attempt. Repeating a successful write returns 200.
+      requestBody:
+        required: true
+        content:
+          application/octet-stream: { schema: { type: string, format: binary } }
+          application/pdf: { schema: { type: string, format: binary } }
+          image/png: { schema: { type: string, format: binary } }
+          image/jpeg: { schema: { type: string, format: binary } }
+          text/plain: { schema: { type: string, format: binary } }
+          text/csv: { schema: { type: string, format: binary } }
+          application/json: { schema: { type: string, format: binary } }
+      responses:
+        '200': { $ref: '#/components/responses/Upload' }
+        '410': { description: The upload expired }
+        '413': { description: The content exceeds the configured maximum }
+        '422': { description: 'Content type, size, checksum or structure differs from the declaration' }
+        '503': { description: Object storage is unavailable; retry the same request }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/uploads/{id}/finalize:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: finalizeDocumentUpload
+      description: Requires documents.upload. Re-verifies the stored bytes, then atomically publishes the immutable version, the document record and an audit entry. A repeated finalize by the same actor returns the original result with 200. Exactly one concurrent finalize wins a given expected version; the others are rejected with 409.
+      responses:
+        '201': { $ref: '#/components/responses/Released' }
+        '200': { $ref: '#/components/responses/Released' }
+        '409': { description: 'No content has been stored yet, or the document changed concurrently' }
+        '410': { description: The upload expired or was cleaned up }
+        '422': { description: The stored bytes or the upload no longer verify }
+        '503': { description: Object storage or an owner is unavailable; retry the same request }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listDocuments
+      description: Requires documents.document.read. Listing the whole scope also requires documents.directory.read; filtering by an entity needs that entity authorized by its owner and lists only its documents. Text search matches word prefixes of the title, description and file names. The opaque cursor is stable for the chosen sort.
+      parameters:
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 200 }
+        - in: query
+          name: category
+          schema: { $ref: '#/components/schemas/CategoryCode' }
+        - in: query
+          name: entity_kind
+          schema: { $ref: '#/components/schemas/EntityKind' }
+        - in: query
+          name: entity_id
+          schema: { type: string, format: uuid }
+        - in: query
+          name: media_type
+          schema: { type: string }
+        - in: query
+          name: sort
+          schema: { type: string, enum: [updated_desc, created_desc, title_asc, title_desc], default: updated_desc }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - in: query
+          name: cursor
+          schema: { type: string }
+      responses:
+        '200':
+          description: A scoped page of documents
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Document' } }
+                  next_cursor:
+                    oneOf:
+                      - { type: string }
+                      - { type: 'null' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getDocument
+      description: Requires documents.document.read and owner authorization for at least one reference. Otherwise the document is reported as not found.
+      responses:
+        '200': { $ref: '#/components/responses/Document' }
+        default: { $ref: '#/components/responses/Failure' }
+    patch:
+      operationId: updateDocumentMetadata
+      description: Requires documents.metadata.write. Changes only metadata, never stored bytes or versions. An empty description or category clears it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatchDocument' }
+      responses:
+        '200': { $ref: '#/components/responses/Document' }
+        '409': { description: The expected revision is stale }
+        '422': { description: Invalid metadata or unknown category }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/{id}/versions:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: listDocumentVersions
+      description: Requires documents.document.read. Returns every immutable version in ascending order.
+      responses:
+        '200':
+          description: The version history
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Version' } }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/{id}/versions/{version}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+      - $ref: '#/components/parameters/VersionNumber'
+    get:
+      operationId: getDocumentVersion
+      description: Requires documents.document.read.
+      responses:
+        '200':
+          description: One immutable version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Version' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/{id}/versions/{version}/download-grants:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+      - $ref: '#/components/parameters/VersionNumber'
+    post:
+      operationId: createDocumentDownloadGrant
+      description: Requires documents.version.read and owner authorization. The grant is short-lived and bound to the requesting actor, tenant and organization; the service stores only its hash.
+      responses:
+        '201':
+          description: A short-lived grant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DownloadGrant' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/downloads/redeem:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: redeemDocumentDownloadGrant
+      description: Requires documents.version.read. A grant used by another actor, tenant or organization is not found and leaves a denial audit entry. Owner authorization and the stored SHA-256 are verified again before bytes are returned; a mismatch is never served.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RedeemGrant' }
+      responses:
+        '200':
+          description: The verified bytes as an attachment
+          headers:
+            X-Document-Sha256: { schema: { $ref: '#/components/schemas/Sha256' } }
+            Content-Disposition: { schema: { type: string } }
+            X-Content-Type-Options: { schema: { type: string, enum: [nosniff] } }
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            '*/*': { schema: { type: string, format: binary } }
+        '410': { description: The grant expired }
+        '503': { description: 'Object storage or an owner is unavailable, or the stored bytes failed verification' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/{id}/links:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: addDocumentLink
+      description: Requires documents.link.write. The new reference must be authorized by its owner. Adding an existing reference is idempotent. A document has at most 10 references.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AddLink' }
+      responses:
+        '200': { $ref: '#/components/responses/Document' }
+        '409': { description: The expected revision is stale or the reference limit is reached }
+        '422': { description: The reference kind has no configured owner }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/{id}/links/{kind}/{entity}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+      - in: path
+        name: kind
+        required: true
+        schema: { $ref: '#/components/schemas/EntityKind' }
+      - in: path
+        name: entity
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: removeDocumentLink
+      description: Requires documents.link.write. At least one reference must remain.
+      parameters:
+        - in: query
+          name: expected_revision
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200': { $ref: '#/components/responses/Document' }
+        '409': { description: The expected revision is stale or this is the last reference }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/{id}/audit:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: listDocumentAudit
+      description: Requires documents.audit.read and read access to the document. Newest first.
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - in: query
+          name: cursor
+          schema: { type: string }
+      responses:
+        '200':
+          description: A page of audit entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }
+                  next_cursor:
+                    oneOf:
+                      - { type: string }
+                      - { type: 'null' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/categories:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listDocumentCategories
+      description: Requires documents.document.read. Categories are configured per organization.
+      responses:
+        '200':
+          description: The configured categories
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Category' } }
+        default: { $ref: '#/components/responses/Failure' }
+    post:
+      operationId: createDocumentCategory
+      description: Requires documents.category.manage.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateCategory' }
+      responses:
+        '201':
+          description: The created category
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Category' }
+        '409': { description: The category code exists }
+        default: { $ref: '#/components/responses/Failure' }
+components:
+  securitySchemes:
+    AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    Tenant: { name: X-Erp4us-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
+    Organization: { name: X-Erp4us-Organization, in: header, required: true, schema: { type: string, format: uuid } }
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    VersionNumber: { name: version, in: path, required: true, schema: { type: integer, minimum: 1 } }
+  responses:
+    Upload:
+      description: The upload
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Upload' }
+    Released:
+      description: The released document and version
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [document, version]
+            additionalProperties: false
+            properties:
+              document: { $ref: '#/components/schemas/Document' }
+              version: { $ref: '#/components/schemas/Version' }
+    Document:
+      description: The document
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Document' }
+    Failure:
+      description: 'Problem. 400 invalid input, 401 unauthenticated, 403 missing grant in the scope, 404 not found, not owner-authorized or outside the scope, 503 a required dependency is unavailable.'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+  schemas:
+    Problem:
+      type: object
+      required: [status, detail]
+      additionalProperties: false
+      properties:
+        status: { type: integer }
+        detail: { type: string }
+    Sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+    EntityKind: { type: string, pattern: '^[a-z][a-z0-9-]*$', maxLength: 32, description: 'A business object kind such as article. Each kind needs a configured owner endpoint.' }
+    CategoryCode: { type: string, pattern: '^[a-z][a-z0-9-]*$', maxLength: 40 }
+    MediaType:
+      type: string
+      enum:
+        - application/pdf
+        - image/png
+        - image/jpeg
+        - text/plain
+        - text/csv
+        - application/json
+        - application/vnd.openxmlformats-officedocument.wordprocessingml.document
+        - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+    Reference:
+      type: object
+      required: [kind, id]
+      additionalProperties: false
+      properties:
+        kind: { $ref: '#/components/schemas/EntityKind' }
+        id: { type: string, format: uuid }
+    NewDocument:
+      type: object
+      required: [title, references]
+      additionalProperties: false
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        description: { type: string, minLength: 1, maxLength: 2000 }
+        category: { $ref: '#/components/schemas/CategoryCode' }
+        references: { type: array, minItems: 1, maxItems: 10, items: { $ref: '#/components/schemas/Reference' } }
+    StageUpload:
+      type: object
+      required: [command_id, file_name, media_type, size_bytes, sha256]
+      additionalProperties: false
+      description: 'Provide either document (a new document) or document_id with expected_version (a new version).'
+      properties:
+        command_id: { type: string, pattern: '^[A-Za-z0-9_-]{1,64}$' }
+        document: { $ref: '#/components/schemas/NewDocument' }
+        document_id: { type: string, format: uuid }
+        expected_version: { type: integer, minimum: 1 }
+        file_name: { type: string, minLength: 1, maxLength: 255 }
+        media_type: { $ref: '#/components/schemas/MediaType' }
+        size_bytes: { type: integer, minimum: 1 }
+        sha256: { $ref: '#/components/schemas/Sha256' }
+    Upload:
+      type: object
+      required: [upload_id, document_id, state, expected_version, file_name, media_type, size_bytes, sha256, content_path, expires_at, version, reason]
+      additionalProperties: false
+      properties:
+        upload_id: { type: string, format: uuid }
+        document_id: { type: string, format: uuid }
+        state: { type: string, enum: [staged, stored, released, rejected, expired] }
+        expected_version: { type: integer, minimum: 0 }
+        file_name: { type: string }
+        media_type: { $ref: '#/components/schemas/MediaType' }
+        size_bytes: { type: integer }
+        sha256: { $ref: '#/components/schemas/Sha256' }
+        content_path: { type: string }
+        expires_at: { type: string, format: date-time }
+        version:
+          oneOf:
+            - { type: integer }
+            - { type: 'null' }
+        reason:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+    LinkedReference:
+      type: object
+      required: [kind, id, linked_at]
+      additionalProperties: false
+      properties:
+        kind: { $ref: '#/components/schemas/EntityKind' }
+        id: { type: string, format: uuid }
+        linked_at: { type: string, format: date-time }
+    Document:
+      type: object
+      required: [document_id, title, description, category, revision, current, references, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        document_id: { type: string, format: uuid }
+        title: { type: string }
+        description:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        category:
+          oneOf:
+            - { $ref: '#/components/schemas/CategoryCode' }
+            - { type: 'null' }
+        revision: { type: integer, minimum: 1, description: 'Metadata and reference revision for optimistic concurrency, not the file version.' }
+        current:
+          type: object
+          required: [version, file_name, media_type, size_bytes]
+          additionalProperties: false
+          properties:
+            version: { type: integer, minimum: 1 }
+            file_name: { type: string }
+            media_type: { $ref: '#/components/schemas/MediaType' }
+            size_bytes: { type: integer }
+        references: { type: array, items: { $ref: '#/components/schemas/LinkedReference' } }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Version:
+      type: object
+      required: [document_id, version, file_name, media_type, size_bytes, sha256, released_at, released_by]
+      additionalProperties: false
+      properties:
+        document_id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+        file_name: { type: string }
+        media_type: { $ref: '#/components/schemas/MediaType' }
+        size_bytes: { type: integer }
+        sha256: { $ref: '#/components/schemas/Sha256' }
+        released_at: { type: string, format: date-time }
+        released_by: { type: string, format: uuid }
+    PatchDocument:
+      type: object
+      required: [expected_revision]
+      minProperties: 2
+      additionalProperties: false
+      properties:
+        expected_revision: { type: integer, minimum: 1 }
+        title: { type: string, minLength: 1, maxLength: 200 }
+        description: { type: string, maxLength: 2000 }
+        category: { type: string, maxLength: 40 }
+    AddLink:
+      type: object
+      required: [expected_revision, reference]
+      additionalProperties: false
+      properties:
+        expected_revision: { type: integer, minimum: 1 }
+        reference: { $ref: '#/components/schemas/Reference' }
+    DownloadGrant:
+      type: object
+      required: [grant, redeem_path, expires_at]
+      additionalProperties: false
+      properties:
+        grant: { type: string, pattern: '^[0-9a-f]{64}$', description: 'A secret bearer value. Never log or share it.' }
+        redeem_path: { type: string }
+        expires_at: { type: string, format: date-time }
+    RedeemGrant:
+      type: object
+      required: [grant]
+      additionalProperties: false
+      properties:
+        grant: { type: string, pattern: '^[0-9a-f]{64}$' }
+    AuditEntry:
+      type: object
+      required: [at, actor_id, action, outcome, reason, version]
+      additionalProperties: false
+      properties:
+        at: { type: string, format: date-time }
+        actor_id: { type: string, format: uuid }
+        action: { type: string }
+        outcome: { type: string }
+        reason:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        version:
+          oneOf:
+            - { type: integer }
+            - { type: 'null' }
+    CreateCategory:
+      type: object
+      required: [code, name]
+      additionalProperties: false
+      properties:
+        code: { $ref: '#/components/schemas/CategoryCode' }
+        name: { type: string, minLength: 1, maxLength: 100 }
+        description: { type: string, minLength: 1, maxLength: 500 }
+    Category:
+      type: object
+      required: [code, name, description, created_at]
+      additionalProperties: false
+      properties:
+        code: { $ref: '#/components/schemas/CategoryCode' }
+        name: { type: string }
+        description:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+        created_at: { type: string, format: date-time }

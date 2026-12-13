@@ -1,0 +1,276 @@
+//! Router, shared application state and response helpers.
+use crate::{owners::Owners, storage::Storage, store::Store};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use erp4us_identity::{Auth, Denial, Scope};
+use serde::de::DeserializeOwned;
+use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
+
+const JSON_LIMIT: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Config {
+    pub(crate) max_bytes: usize,
+    pub(crate) upload_ttl: Duration,
+    pub(crate) grant_ttl: Duration,
+}
+
+#[derive(Clone)]
+pub(crate) struct App {
+    pub(crate) store: Store,
+    pub(crate) storage: Arc<Storage>,
+    pub(crate) owners: Arc<Owners>,
+    pub(crate) auth: Auth,
+    pub(crate) config: Config,
+}
+
+#[derive(serde::Serialize)]
+struct Problem {
+    status: u16,
+    detail: &'static str,
+}
+
+pub(crate) fn problem(status: StatusCode, detail: &'static str) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/problem+json")],
+        Json(Problem {
+            status: status.as_u16(),
+            detail,
+        }),
+    )
+        .into_response()
+}
+
+/// A rejected request. Boxed so `Result` stays small on the success path.
+pub(crate) struct Fail(Box<Response>);
+
+impl Fail {
+    pub(crate) fn status(&self) -> StatusCode {
+        self.0.status()
+    }
+}
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        *self.0
+    }
+}
+
+impl From<Response> for Fail {
+    fn from(response: Response) -> Self {
+        Self(Box::new(response))
+    }
+}
+
+pub(crate) fn fail(status: StatusCode, detail: &'static str) -> Fail {
+    problem(status, detail).into()
+}
+
+pub(crate) type Reply<T = Response> = Result<T, Fail>;
+
+/// Driver errors can carry deployment details, so only the failure is logged.
+pub(crate) fn db_error(_: mongodb::error::Error) -> Fail {
+    tracing::warn!("MongoDB request failed");
+    fail(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "The Documents store is unavailable",
+    )
+}
+
+pub(crate) fn not_found() -> Fail {
+    fail(StatusCode::NOT_FOUND, "Resource not found")
+}
+
+pub(crate) fn unavailable() -> Fail {
+    fail(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "A required dependency is unavailable; the request was not authorized",
+    )
+}
+
+pub(crate) fn invalid(detail: &'static str) -> Fail {
+    fail(StatusCode::UNPROCESSABLE_ENTITY, detail)
+}
+
+pub(crate) fn conflict(detail: &'static str) -> Fail {
+    fail(StatusCode::CONFLICT, detail)
+}
+
+pub(crate) fn parse_uuid(value: &str) -> Reply<Uuid> {
+    Uuid::try_parse(value).map_err(|_| not_found())
+}
+
+/// JSON bodies are strict: media type, syntax and unknown fields are rejected.
+pub(crate) fn parse_json<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Reply<T> {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        });
+    if !is_json {
+        return Err(fail(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        ));
+    }
+    serde_json::from_slice(body).map_err(|error| {
+        if error.is_syntax() || error.is_eof() {
+            fail(StatusCode::BAD_REQUEST, "Malformed JSON")
+        } else {
+            invalid("The request does not match the contract")
+        }
+    })
+}
+
+pub(crate) fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub(crate) fn json<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
+    no_store((status, Json(value)).into_response())
+}
+
+/// For a handler that needs a second permission after the route's own.
+pub(crate) fn require(app: &App, headers: &HeaderMap, permission: &'static str) -> Reply<Scope> {
+    app.auth
+        .authorize(headers, permission)
+        .map_err(|error| denial(error).into())
+}
+
+fn denial(denial: Denial) -> Response {
+    match denial {
+        Denial::Unauthenticated => (
+            [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+            problem(
+                StatusCode::UNAUTHORIZED,
+                "A valid bearer access token is required",
+            ),
+        )
+            .into_response(),
+        Denial::InvalidScope => problem(
+            StatusCode::BAD_REQUEST,
+            "Valid tenant and organization headers are required",
+        ),
+        Denial::Forbidden => problem(
+            StatusCode::FORBIDDEN,
+            "Operation not permitted in the requested scope",
+        ),
+    }
+}
+
+async fn authorize(
+    State((auth, permission)): State<(Auth, &'static str)>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let response = match auth.authorize(request.headers(), permission) {
+        Ok(scope) => {
+            request.extensions_mut().insert(scope);
+            next.run(request).await
+        }
+        Err(error) => denial(error),
+    };
+    no_store(response)
+}
+
+async fn ready(State(app): State<App>) -> StatusCode {
+    let (store, storage) = tokio::join!(app.store.ping(), app.storage.ping());
+    if store.is_ok() && storage.is_ok() {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+pub(crate) fn router(app: App) -> Router {
+    use crate::{documents as d, downloads as dl, uploads as u};
+    let guard = |permission: &'static str| {
+        middleware::from_fn_with_state((app.auth.clone(), permission), authorize)
+    };
+    let content_limit = DefaultBodyLimit::max(app.config.max_bytes);
+    Router::new()
+        .route(
+            "/v1/documents/uploads",
+            post(u::stage).route_layer(guard("documents.upload")),
+        )
+        .route(
+            "/v1/documents/uploads/{id}",
+            get(u::status).route_layer(guard("documents.upload")),
+        )
+        .route(
+            "/v1/documents/uploads/{id}/content",
+            put(u::content)
+                .route_layer(guard("documents.upload"))
+                .layer(content_limit),
+        )
+        .route(
+            "/v1/documents/uploads/{id}/finalize",
+            post(u::finalize).route_layer(guard("documents.upload")),
+        )
+        .route(
+            "/v1/documents/categories",
+            get(d::categories)
+                .route_layer(guard("documents.document.read"))
+                .merge(post(d::create_category).route_layer(guard("documents.category.manage"))),
+        )
+        .route(
+            "/v1/documents/downloads/redeem",
+            post(dl::redeem).route_layer(guard("documents.version.read")),
+        )
+        .route(
+            "/v1/documents",
+            get(d::directory).route_layer(guard("documents.document.read")),
+        )
+        .route(
+            "/v1/documents/{id}",
+            get(d::get_document)
+                .route_layer(guard("documents.document.read"))
+                .merge(
+                    axum::routing::patch(d::patch_document)
+                        .route_layer(guard("documents.metadata.write")),
+                ),
+        )
+        .route(
+            "/v1/documents/{id}/versions",
+            get(d::versions).route_layer(guard("documents.document.read")),
+        )
+        .route(
+            "/v1/documents/{id}/versions/{version}",
+            get(d::get_version).route_layer(guard("documents.document.read")),
+        )
+        .route(
+            "/v1/documents/{id}/links",
+            post(d::add_link).route_layer(guard("documents.link.write")),
+        )
+        .route(
+            "/v1/documents/{id}/links/{kind}/{entity}",
+            axum::routing::delete(d::remove_link).route_layer(guard("documents.link.write")),
+        )
+        .route(
+            "/v1/documents/{id}/versions/{version}/download-grants",
+            post(dl::grant).route_layer(guard("documents.version.read")),
+        )
+        .route(
+            "/v1/documents/{id}/audit",
+            get(d::audit_history).route_layer(guard("documents.audit.read")),
+        )
+        .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/health/ready", get(ready))
+        .layer(DefaultBodyLimit::max(JSON_LIMIT))
+        .with_state(app)
+}
