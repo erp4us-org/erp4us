@@ -18,6 +18,26 @@ owner() {
 }
 ```
 
+## Private Article images
+
+Master Data uses the workspace's Git-pinned `erp4us-s3` transport for the
+existing image bucket, keys and metadata. Image grants, lifecycle and the
+separate image revision remain with Master Data. No data migration is needed
+to adopt or roll back the adapter and its Cargo dependency change.
+
+An upload reserves new keys for the original and thumbnail. Garage can ignore
+the conditional PUT header, so Master Data checks its own reservations and
+live references and sends each PUT once. After a lost or uncertain PUT reply,
+it accepts the write only if a bounded GET verifies the expected length and
+SHA-256. If either object cannot be confirmed, no image is published and the
+unreferenced objects remain queued for the grace-period sweep. After an
+interrupted HTTP request, reload the image list before retrying against the
+current image revision; it may already show a committed upload.
+
+The 10-second S3 operation deadline includes the full GET body. The configured
+byte limit applies to both objects; an oversized generated thumbnail cannot
+be published as part of a new upload.
+
 ## Browse, search and open a result
 
 | Need | Operation | Limits and order |
