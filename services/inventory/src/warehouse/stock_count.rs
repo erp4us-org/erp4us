@@ -20,7 +20,7 @@ const UNIT: &str = "EA";
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Conflict {
+pub(super) enum ConflictCode {
     StaleSnapshot,
     ReservationConflict,
     ReplayConflict,
@@ -28,7 +28,7 @@ pub(super) enum Conflict {
     NoDiscrepancy,
 }
 
-fn conflict(reason: Conflict) -> Error {
+fn conflict(reason: ConflictCode) -> Error {
     Error::custom(reason)
 }
 
@@ -246,10 +246,10 @@ fn validate_layout(layout: &Layout, position: &Position, revision: i32) -> Resul
         .location(position.location_id)
         .map_err(Error::custom)?;
     if !layout.warehouse.active || !location.active {
-        return Err(conflict(Conflict::InactivePosition));
+        return Err(conflict(ConflictCode::InactivePosition));
     }
     if layout.warehouse.revision != revision {
-        return Err(conflict(Conflict::StaleSnapshot));
+        return Err(conflict(ConflictCode::StaleSnapshot));
     }
     Ok(())
 }
@@ -294,7 +294,7 @@ async fn record_once(
         {
             return Ok((saved.view(), false));
         }
-        return Err(conflict(Conflict::ReplayConflict));
+        return Err(conflict(ConflictCode::ReplayConflict));
     }
     validate_layout(
         &layout,
@@ -307,7 +307,7 @@ async fn record_once(
         .await?
         .ok_or_else(|| Error::custom(Reject::Missing))?;
     if balance.stock_revision != command.snapshot.stock_revision {
-        return Err(conflict(Conflict::StaleSnapshot));
+        return Err(conflict(ConflictCode::StaleSnapshot));
     }
     let observation = Observation {
         count_id: command.count_id,
@@ -414,30 +414,30 @@ async fn reconcile_once(
         {
             return Ok((movement, false));
         }
-        return Err(conflict(Conflict::ReplayConflict));
+        return Err(conflict(ConflictCode::ReplayConflict));
     }
     let count = saved.observation;
     if count.variance == "0" {
-        return Err(conflict(Conflict::NoDiscrepancy));
+        return Err(conflict(ConflictCode::NoDiscrepancy));
     }
     validate_layout(&layout, &count.position, count.snapshot.warehouse_revision)?;
     let position = stock::stock_key(scope, warehouse, &count.position.item)
         .located_balance_id(count.position.location_id);
     let balance = stock::count_state(db, session, &position)
         .await?
-        .ok_or_else(|| conflict(Conflict::StaleSnapshot))?;
+        .ok_or_else(|| conflict(ConflictCode::StaleSnapshot))?;
     let observed = quantity(&count.observed_physical)
         .ok_or_else(|| Error::custom("Invalid stored observation"))?;
     // Give the approver the concrete reservation blocker even when the hold
     // was created after counting. Releasing it still requires a recount.
     if observed < balance.reserved {
-        return Err(conflict(Conflict::ReservationConflict));
+        return Err(conflict(ConflictCode::ReservationConflict));
     }
     if balance.stock_revision != count.snapshot.stock_revision
         || count.expected_physical != balance.physical.to_string()
         || count.expected_reserved != balance.reserved.to_string()
     {
-        return Err(conflict(Conflict::StaleSnapshot));
+        return Err(conflict(ConflictCode::StaleSnapshot));
     }
     let ledger = store::ledger(db);
     let movement_key = store::movement_key(&key, store::COUNT_ADJUSTMENT, command.movement_id);
@@ -447,7 +447,7 @@ async fn reconcile_once(
         .await?
         .is_some()
     {
-        return Err(conflict(Conflict::ReplayConflict));
+        return Err(conflict(ConflictCode::ReplayConflict));
     }
     store::reject_reused_movement_id(
         &ledger,
@@ -459,7 +459,7 @@ async fn reconcile_once(
     .await
     .map_err(|error| {
         if error.get_custom::<Reject>() == Some(&Reject::Conflict) {
-            conflict(Conflict::ReplayConflict)
+            conflict(ConflictCode::ReplayConflict)
         } else {
             error
         }
@@ -489,12 +489,15 @@ async fn reconcile_once(
         })
         .session(&mut *session)
         .await?;
-    counts(db)
+    let linked = counts(db)
         .update_one(
             doc! {"_id": id},
             doc! {"$set": {"movement_id": command.movement_id.to_string()}},
         )
         .session(session)
         .await?;
+    if linked.matched_count != 1 {
+        return Err(Error::custom("Missing count for adjustment"));
+    }
     Ok((movement, true))
 }

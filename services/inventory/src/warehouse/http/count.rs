@@ -2,7 +2,7 @@ use super::{
     Inventory, acknowledge, authorize, body, bounded, bounded_with, id, name, page_limit, revision,
     stock, stock_item, storage_status,
 };
-use crate::warehouse::stock_count::{self, Conflict, Position};
+use crate::warehouse::stock_count::{self, ConflictCode, Position};
 use axum::{
     Json, Router,
     extract::{Path, Query, State, rejection::JsonRejection},
@@ -35,7 +35,7 @@ pub(super) fn routes(router: Router<Inventory>) -> Router<Inventory> {
 
 enum Failure {
     Status(StatusCode),
-    Conflict(Conflict),
+    Conflict(ConflictCode),
 }
 
 impl From<StatusCode> for Failure {
@@ -48,7 +48,7 @@ impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         #[derive(Serialize)]
         struct Problem {
-            code: Conflict,
+            code: ConflictCode,
         }
         match self {
             Self::Status(status) => status.into_response(),
@@ -58,7 +58,7 @@ impl IntoResponse for Failure {
 }
 
 fn classify(error: mongodb::error::Error) -> Failure {
-    match error.get_custom::<Conflict>() {
+    match error.get_custom::<ConflictCode>() {
         Some(code) => Failure::Conflict(*code),
         None => storage_status(error).into(),
     }
