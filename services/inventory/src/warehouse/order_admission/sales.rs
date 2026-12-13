@@ -80,15 +80,9 @@ pub(crate) async fn read_confirmed(
         tenant_id: scope.tenant,
         organization_id: scope.organization,
     };
+    let peer = owner_http::peer(peer.as_str(), peer.as_str())?;
     let transport = AsyncScopedTransport::new(scope, |scope, request, max_bytes| {
-        owner_http::get(
-            peer.as_str(),
-            peer.as_str(),
-            &bearer,
-            scope,
-            request,
-            max_bytes,
-        )
+        peer.send(&bearer, scope, request, max_bytes, &[200])
     });
     let snapshot = AsyncClient::with_transport(transport)
         .order(order)

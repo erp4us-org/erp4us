@@ -58,6 +58,8 @@ python3 tests/integration/bom_structure.py
 
 The test starts a disposable Mongo replica set (Docker), Master Data and Manufacturing, and the CI `rust` job runs it. Set `MANUFACTURING_MASTER_DATA_ADDR=host:port` to point a standalone Manufacturing at Master Data.
 
+The suite also reads the live owner through the pinned SDK async BOM bindings and bounded Hyper transport. It checks revision history and pagination, exact explosion and where-used quantities, ambiguity, a missing revision, an empty authorized result and tenant, company and grant denials. Inventory planning still uses the separate v1 gross-preview contract.
+
 ## Measured results
 
 `tests/integration/bom_structure.py`, 1200 released BOM documents with 12,000 lines (2 companies × 100 subassemblies, 100 modules and 100 top-level products × 2 revisions; shared subassemblies; 3 levels), 25 samples per request over local HTTP, debug build, Mongo in Docker, one developer machine:

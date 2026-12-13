@@ -612,8 +612,41 @@ def performance_report(call, mongo, internal):
     assert max(p95 for _, _, p95 in report) < 2000
 
 
+def build_sdk_reader():
+    # Compile before starting the owners so a cold Cargo cache cannot consume
+    # the live check's deadline or the synthetic tokens' lifetime.
+    build = subprocess.run(
+        ["cargo", "test", "--locked", "-p", "manufacturing", "--test", "bom_owner_reads",
+         "--no-run", "--message-format=json-render-diagnostics"],
+        stdout=subprocess.PIPE, text=True, check=True, timeout=600,
+    )
+    executables = [
+        message["executable"] for message in map(json.loads, build.stdout.splitlines())
+        if message["reason"] == "compiler-artifact" and message["target"]["name"] == "bom_owner_reads"
+        and message.get("executable")
+    ]
+    assert len(executables) == 1, "expected one SDK BOM reader test executable"
+    return executables[0]
+
+
+def sdk_reads(reader, port, directory):
+    fixture = Path(directory) / "bom-sdk-fixture.json"
+    fixture.write_text(json.dumps({
+        "port": port, "tenant": TENANT, "company_a": COMPANY_A, "company_b": COMPANY_B,
+        "foreign_tenant": identity.OTHER_TENANT, "foreign_company": identity.EXTERNAL_ORGANIZATION,
+        "reader": identity.token(subject=READER), "author": identity.token(subject=AUTHOR),
+        "no_plan_grant": identity.token(subject="synthetic-planning-no-bom"),
+    }))
+    subprocess.run(
+        [reader, "--ignored"],
+        env=dict(os.environ, MANUFACTURING_BOM_SDK_FIXTURE=str(fixture)),
+        check=True, timeout=30,
+    )
+
+
 def main():
     assert BINARY.exists(), f"Build {BINARY} first"
+    sdk_reader = build_sdk_reader()
     with TemporaryDirectory() as directory, fixture_replica_databases(
         {"master": "master_data", "manufacturing": "manufacturing"}
     ) as (uris, mongo, internal):
@@ -633,6 +666,7 @@ def main():
                 revision_checks(call, md)
                 access_checks(call)
                 directory_checks(call)
+                sdk_reads(sdk_reader, port, directory)
                 snapshot = {
                     "directory": expect(call, 200, "GET", f"{BOMS}?limit=100", subject=READER),
                     "detail": expect(call, 200, "GET", f"{BOMS}/MACHINE-A/A", subject=READER),

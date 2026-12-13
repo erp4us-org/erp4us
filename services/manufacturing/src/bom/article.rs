@@ -1,11 +1,9 @@
-use axum::http::{HeaderValue, Method, Request, StatusCode, header};
-use erp4us_identity::{ORGANIZATION_HEADER, Scope, TENANT_HEADER};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
+use axum::http::{HeaderValue, StatusCode};
+use erp4us_identity::Scope;
+use erp4us_owner_http::{Method, Request, Scope as OwnerScope, hyper_transport::Peer};
 use serde::Deserialize;
-use std::{collections::BTreeMap, env, sync::OnceLock};
-use tokio::{net::TcpStream, task::JoinSet};
+use std::{collections::BTreeMap, env, sync::OnceLock, time::Duration};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const CONCURRENT_LOOKUPS: usize = 8;
@@ -22,60 +20,42 @@ pub(crate) struct Article {
 }
 
 /// Where Manufacturing reaches the Article owner; override it for a standalone run.
-fn address() -> &'static (String, u16) {
-    static ADDRESS: OnceLock<(String, u16)> = OnceLock::new();
-    ADDRESS.get_or_init(|| {
+fn peer() -> Option<&'static Peer> {
+    static PEER: OnceLock<Option<Peer>> = OnceLock::new();
+    PEER.get_or_init(|| {
         let configured = env::var("MANUFACTURING_MASTER_DATA_ADDR").unwrap_or_default();
-        configured
+        let (host, port) = configured
             .rsplit_once(':')
-            .and_then(|(host, port)| Some((host.to_owned(), port.parse().ok()?)))
+            .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
             .filter(|(host, _)| !host.is_empty())
-            .unwrap_or_else(|| ("master-data".into(), 8080))
+            .unwrap_or(("master-data", 8080));
+        // The enclosing BOM operation still bounds the complete batch of lookups.
+        Peer::new(&format!("{host}:{port}"), host, Duration::from_secs(10)).ok()
     })
+    .as_ref()
 }
 
 /// Sends one request to the Article owner with the caller's own credentials.
 async fn send(
     bearer: &HeaderValue,
     scope: Scope,
-    method: Method,
-    path: &str,
-    body: Bytes,
+    request: Request,
     limit: usize,
-) -> Result<(StatusCode, Bytes), StatusCode> {
+    body_statuses: &[u16],
+) -> Result<(StatusCode, Vec<u8>), StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-    let (host, port) = address();
-    let mut request = Request::builder()
-        .method(method)
-        .uri(path)
-        .header(header::HOST, host.as_str())
-        .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, bearer)
-        .header(TENANT_HEADER, scope.tenant.to_string())
-        .header(ORGANIZATION_HEADER, scope.organization.to_string());
-    if !body.is_empty() {
-        request = request.header(header::CONTENT_TYPE, "application/json");
-    }
-    let request = request.body(Full::new(body)).map_err(|_| unavailable)?;
-    let socket = TcpStream::connect((host.as_str(), *port))
-        .await
-        .map_err(|_| unavailable)?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
-        .await
-        .map_err(|_| unavailable)?;
-    let mut tasks = JoinSet::new();
-    tasks.spawn(connection);
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|_| unavailable)?;
-    let status = response.status();
-    let body = Limited::new(response.into_body(), limit)
-        .collect()
+    let scope = OwnerScope {
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+    };
+    let reply = peer()
+        .ok_or(unavailable)?
+        .send(bearer, scope, request, limit, body_statuses)
         .await
         .map_err(|_| unavailable)?
-        .to_bytes();
-    Ok((status, body))
+        .response;
+    let status = StatusCode::from_u16(reply.status).map_err(|_| unavailable)?;
+    Ok((status, reply.body))
 }
 
 /// The caller bounds the complete series of lookups with one deadline.
@@ -85,9 +65,13 @@ pub(crate) async fn lookup(
     sku: &str,
 ) -> Result<Article, StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-    // SKUs have already been validated; no query delimiters or escaping are needed.
-    let path = format!("/v1/articles:find-by-sku?sku={sku}");
-    let (status, body) = send(bearer, scope, Method::GET, &path, Bytes::new(), 4096).await?;
+    let request = Request::encode(
+        Method::Get,
+        "/v1/articles:find-by-sku".into(),
+        Some(&serde_json::json!({ "sku": sku })),
+    )
+    .map_err(|_| unavailable)?;
+    let (status, body) = send(bearer, scope, request, 4096, &[200, 401, 403, 404]).await?;
     match status {
         StatusCode::OK => {}
         StatusCode::NOT_FOUND => return Err(StatusCode::UNPROCESSABLE_ENTITY),
@@ -166,17 +150,13 @@ pub(crate) async fn facts(
     sku: &str,
 ) -> Result<Option<Facts>, StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-    let request = serde_json::json!({ "query": sku, "limit": 10 });
-    let body = Bytes::from(serde_json::to_vec(&request).map_err(|_| unavailable)?);
-    let (status, body) = send(
-        bearer,
-        scope,
-        Method::POST,
-        "/v1/articles:catalog",
-        body,
-        65_536,
+    let request = Request::encode(
+        Method::Post,
+        "/v1/articles:catalog".into(),
+        Some(&serde_json::json!({ "query": sku, "limit": 10 })),
     )
-    .await?;
+    .map_err(|_| unavailable)?;
+    let (status, body) = send(bearer, scope, request, 65_536, &[200, 401, 403]).await?;
     match status {
         StatusCode::OK => {}
         status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => return Err(status),
