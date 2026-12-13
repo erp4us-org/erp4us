@@ -10,12 +10,11 @@ publish = false
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
+erp4us-owner-http = { workspace = true, features = ["hyper-transport"] }
+erp4us-partner-catalog.workspace = true
 erp4us-service-runtime.workspace = true
 futures-util = "=0.3.32"
 hex = "=0.4.3"
-http-body-util = "=0.1.5"
-hyper = { version = "=1.12.0", features = ["client", "http1"] }
-hyper-util = { version = "=0.1.21", features = ["tokio"] }
 jiff = { version = "=1.1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
 mongodb = "=3.10.2"
 num-bigint = "=0.4.8"
@@ -27,6 +26,11 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "
 tracing = "=0.1.44"
 url = "=2.5.9"
 uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
 
 [lints]
 workspace = true

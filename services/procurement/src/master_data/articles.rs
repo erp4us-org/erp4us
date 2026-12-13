@@ -1,10 +1,9 @@
-use super::{Failure, OWNER_DEADLINE, get};
+use super::{Failure, get};
 use crate::{Scope, material_plan::canonical_id};
 use axum::http::HeaderValue;
 use procurement::purchase_intent::{ArticleLookup, Intent};
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
-use url::form_urlencoded;
+use serde_json::json;
 use uuid::Uuid;
 
 const MATCH_LIMIT: usize = 5;
@@ -53,15 +52,13 @@ pub(crate) async fn lookup(
         ArticleLookup::ExactName(name) => ("name", *name),
         ArticleLookup::ExactSku(sku) => ("sku", *sku),
     };
-    let query = form_urlencoded::Serializer::new(String::new())
-        .append_pair(key, value)
-        .finish();
-    let body = timeout(
-        OWNER_DEADLINE,
-        get(bearer, scope, format!("/v1/articles:find-by-{key}?{query}")),
+    let body = get(
+        bearer,
+        scope,
+        format!("/v1/articles:find-by-{key}"),
+        Some(json!({(key): value})),
     )
-    .await
-    .map_err(|_| Failure::Unavailable)??;
+    .await?;
     match (lookup, body) {
         (ArticleLookup::ExactName(name), Some(body)) => decode_name(&body, name),
         (ArticleLookup::ExactSku(sku), Some(body)) => decode_sku(&body, scope, sku),

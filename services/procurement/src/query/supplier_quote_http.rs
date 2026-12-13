@@ -21,7 +21,7 @@ use axum::{
 };
 use erp4us_identity::Scope as Identity;
 use serde::Serialize;
-use tokio::time::{Instant, timeout};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 pub(super) const READ: &str = "procurement.supplier-quote-draft.read";
@@ -316,12 +316,13 @@ pub(super) async fn article_evidence<T: serde::de::DeserializeOwned>(
     bearer: &HeaderValue,
     scope: Scope,
 ) -> Result<T, StatusCode> {
-    let body = timeout(
-        master_data::OWNER_DEADLINE,
-        master_data::get(bearer, scope, format!("/v1/articles/{article}/{path}")),
+    let body = master_data::get(
+        bearer,
+        scope,
+        format!("/v1/articles/{article}/{path}"),
+        None,
     )
-    .await
-    .map_err(|_| Failure::Unavailable)??
+    .await?
     .ok_or(Failure::NotFound)?;
     let JsonObject(evidence) = serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
     Ok(evidence)
