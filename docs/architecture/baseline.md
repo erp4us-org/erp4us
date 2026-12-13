@@ -1,6 +1,7 @@
 # Architecture baseline
 
 This is the logical target; the arrows are intended interactions, not a deployment or a claim that the joined flow works today.
+For the distinct container view, see the [source-pinned Platform topology](https://github.com/erp4us-org/erp4us-platform/pull/37) and [MongoDB redundancy follow-up #253](https://github.com/erp4us-org/erp4us/issues/253).
 
 - **V — Verified:** an implementation is exercised at the documented local, library, or preview boundary.
 - **S — Selected:** a reference technology or baseline architecture choice, without deployment acceptance.
@@ -14,19 +15,21 @@ flowchart LR
   G -->|verify identity| IDP["S: OIDC identity provider"]
   G --> ORG["S: Organizations"]
   G --> R["P: Intent and solution routing"]
-  R --> REG["S: Registry and approved capabilities"]
+  R --> REG["V: Registry / scoped Workspace gateway"]
   G --> OWN["V: Rust owners — Master Data, Sales, Inventory, Manufacturing, Procurement"]
   R -->|deterministic search and exact facts| OWN
   OWN --> DB[("V: MongoDB database per owner")]
   OWN <-->|durable events| J["V: NATS JetStream"]
   J --> W["S: Workflow and process history"]
-  G --> D["S: Documents owner"]
-  D --> OBJ[("S: Private S3-compatible originals")]
+  G --> D["V: Documents owner"]
+  D --> OBJ[("V: Private S3-compatible originals")]
 
-  R -.->|optional generation or embeddings| M["P: Model profiles"]
-  M -.-> MA["V: Internal model adapter — fake and loopback HTTP"]
+  REG -.->|optional chat and intent classification| M["V: Scoped model profile routing"]
+  M -.-> MA["V: Internal model adapter — fake and synthetic HTTP/HTTPS"]
   MA -.-> ME["P: OpenAI-compatible remote or local models, operator-managed LiteLLM"]
-  R -.->|optional candidate lookup| K["P: Independent retrieval profiles and scope policy"]
+  REG -.->|opt-in mock candidate lookup| KP["V: Scoped Article evidence pilot"]
+  KP -.->|reauthorize Article by ID and revision| OWN
+  R -.->|optional federated candidate lookup| K["P: Independent retrieval profiles and scope policy"]
   K -.->|reauthorize before evidence use| OWN
   K -.->|reauthorize before evidence use| D
   K -.-> IDX[("P: Optional derived search or vector indexes")]
@@ -56,7 +59,7 @@ In the target, each service persists state in its own MongoDB database with its 
 
 ## Optional federated knowledge target
 
-The [#248 contract draft](../rfc/federated-knowledge.md) proposes routing model and retrieval profiles independently: a model generates or embeds; a retrieval profile searches configured collections and yields candidate references. Neither is required for exact owner reads or manual workflows. The existing gateway design is the integration point; placement and the source authorization contract need review before a runtime pilot.
+The [#248 contract draft](../rfc/federated-knowledge.md) proposes routing model and retrieval profiles independently: a model generates or embeds; a retrieval profile searches configured collections and yields candidate references. The existing Registry Workspace gateway hosts an [Article-only fixture pilot](../rfc/federated-knowledge.md#article-evidence-pilot) with two independent in-process retrieval profiles and an authorized Master Data re-read. Exact owner reads and manual workflows remain independent of model and retrieval profiles. The joined document/ERP answer, external providers and index lifecycle still need qualification.
 
 Customer manuals, policies, wiki/DMS content, legacy exports and permitted ERP projections come through source-owned APIs or events. Documents retains original file bytes in private S3-compatible storage in the target. Optional indexes are derived and rebuildable, including source revisions, ACL changes and deletions. Candidate references require current authorization at the source before evidence is used. Current stock, prices and other transactional facts come directly from the authorized business owner, with observation time and explicit gaps when the owner cannot establish them.
 

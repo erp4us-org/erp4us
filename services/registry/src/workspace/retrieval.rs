@@ -4,7 +4,7 @@ use super::owner::{Owner, Owners};
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_identity::Scope;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, io};
+use std::{collections::HashSet, env, io, path::Path};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -124,6 +124,16 @@ enum Reauthorization {
 }
 
 impl Fixtures {
+    pub(super) fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let invalid = || io::Error::other("Invalid synthetic Article retrieval configuration");
+        let fixture: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if fixture.valid() {
+            Ok(fixture)
+        } else {
+            Err(invalid())
+        }
+    }
+
     fn profiles(&self) -> impl Iterator<Item = (Profile, &Fixture)> {
         [
             (Profile::Catalog, self.catalog.as_ref()),
@@ -133,8 +143,8 @@ impl Fixtures {
         .filter_map(|(profile, fixture)| fixture.map(|fixture| (profile, fixture)))
     }
 
-    pub(super) fn validate(&self) -> io::Result<()> {
-        let valid = ![self.tenant, self.organization, self.actor]
+    fn valid(&self) -> bool {
+        ![self.tenant, self.organization, self.actor]
             .iter()
             .any(Uuid::is_nil)
             && self.profiles().all(|(_, fixture)| match fixture {
@@ -148,10 +158,7 @@ impl Fixtures {
                         })
                 }
                 Fixture::Unavailable => true,
-            });
-        valid
-            .then_some(())
-            .ok_or_else(|| io::Error::other("Invalid synthetic Article retrieval configuration"))
+            })
     }
 
     // Called after Registry approved Article read and the owner's literal search succeeded.
@@ -159,6 +166,14 @@ impl Fixtures {
         (self.tenant, self.organization, self.actor)
             == (scope.tenant, scope.organization, scope.actor)
     }
+}
+
+pub(super) fn load() -> io::Result<Option<Fixtures>> {
+    env::var_os("ERP4US_ARTICLE_RETRIEVAL_FIXTURE")
+        .map(|path| {
+            super::admin::read_config(Path::new(&path)).and_then(|bytes| Fixtures::parse(&bytes))
+        })
+        .transpose()
 }
 
 pub(super) fn valid_query(query: &str) -> bool {

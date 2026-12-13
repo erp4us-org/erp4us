@@ -280,6 +280,10 @@ becomes `no_match`; an empty `answer` with `truncated: true` means the candidate
 budget was exceeded and the user can narrow the query. No partner, stock, or
 other records are searched in this mode. Queries perform no business writes.
 
+The [synthetic Article evidence pilot](../rfc/federated-knowledge.md#article-evidence-pilot)
+uses a separate opt-in mode on the same route. It returns the classical result
+alongside bounded fixture references reauthorized by Master Data.
+
 The owner trims outer whitespace and ranks binary whole-field equality first,
 then normalized whole-field equality, unordered token matches, prefixes of
 at least two characters, and one-edit matches (insertion, deletion,

@@ -229,7 +229,7 @@ def verify_article_search_registry(port):
     call(port, (400,), GOAL, body={"text": "Motro 48V", "mode": "partner_search"})
 
 
-def verify_article_retrieval(file, config, env, article):
+def verify_article_retrieval(file, env, article):
     def row(article_id, reader=identity.ACTOR):
         return {
             "query": "Synthetic Article", "reader": reader,
@@ -243,9 +243,9 @@ def verify_article_retrieval(file, config, env, article):
         "catalog": {"state": "ready", "rows": [row(article["id"]), row(hidden)]},
         "service_parts": {"state": "ready", "rows": [row(article["id"]), row(motor), row(str(uuid4()), None)]},
     }
-    file.write_text(json.dumps(config | {"article_retrieval_fixture": fixture}))
+    file.write_text(json.dumps(fixture))
     body = {"text": "Synthetic Article", "mode": "article_evidence_v1", "allow_model": True}
-    with registry(env) as (port, _):
+    with registry(env | {"ERP4US_ARTICLE_RETRIEVAL_FIXTURE": str(file)}) as (port, _):
         classical = call(port, (200,), GOAL, body=body | {"mode": "article_search_v1"})[1]
         result = call(port, (200,), GOAL, body=body)[1]
         assert result["kind"] == "article_evidence" and result["classical"] == classical, result
@@ -260,7 +260,11 @@ def verify_article_retrieval(file, config, env, article):
         assert reader["classical"] == classical
         assert reader["retrieval"] == {"coverage": "disabled", "items": []}
         call(port, (403,), GOAL, body=body, subject="synthetic-editor")
-    file.write_text(json.dumps(config))
+    file.write_text(json.dumps(fixture | {"endpoint": "https://outside.invalid"}))
+    with registry(env | {"ERP4US_ARTICLE_RETRIEVAL_FIXTURE": str(file)}) as (port, _):
+        result = call(port, (200,), GOAL, body=body)[1]
+        assert result["classical"] == classical
+        assert result["retrieval"] == {"coverage": "disabled", "items": []}
 
 
 @contextmanager
@@ -1213,7 +1217,7 @@ def exercise(uris, mongo, internal, directory):
                     call(port, (403,), f"{URL}/{transition}", body={"expectedRevision": str(uuid4())}, **options)
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
             clarify(port, ENGLISH, "model_disabled")
-        verify_article_retrieval(file, config, workspace_env, article)
+        verify_article_retrieval(directory / "retrieval.json", workspace_env, article)
         verify_model_admin(file, config, workspace_env)
         with model_provider() as (model_port, seen, _):
             config["model"] = {

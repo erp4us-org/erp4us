@@ -58,17 +58,23 @@ async fn scoped_profiles_filter_before_lookup_and_owner_reauthorizes_each_refere
             (13, 404, 1),
             (14, 200, 2),
             (15, 200, 1),
+            (17, 503, 1),
         ] {
             if request.path == article_path(id) {
                 return support::Reply::json(status, &owner_article(id, revision));
             }
         }
+        if request.path == article_path(16) {
+            let mut foreign = owner_article(16, 1);
+            foreign["organization_id"] = json!(Uuid::from_u128(99));
+            return support::Reply::json(200, &foreign);
+        }
         panic!("Unexpected owner route: {}", request.path);
     })
     .await;
     let out_of_scope_actor = Uuid::from_u128(4);
-    let mut config = Setup::new().config(None, &owner);
-    config["article_retrieval_fixture"] = fixtures(
+    let config = Setup::new().config(None, &owner);
+    let fixture = fixtures(
         profile(vec![
             row(1, 1, None),
             row(2, 1, Some(out_of_scope_actor)),
@@ -77,9 +83,14 @@ async fn scoped_profiles_filter_before_lookup_and_owner_reauthorizes_each_refere
             row(13, 1, Some(ACTOR)),
             row(14, 1, Some(ACTOR)), // stale
         ]),
-        profile(vec![row(11, 1, Some(ACTOR)), row(15, 1, Some(ACTOR))]),
+        profile(vec![
+            row(11, 1, Some(ACTOR)),
+            row(15, 1, Some(ACTOR)),
+            row(16, 1, Some(ACTOR)),
+            row(17, 1, Some(ACTOR)),
+        ]),
     );
-    let gateway = Gateway::start_with_config(&ALL, config).await;
+    let gateway = Gateway::start_with_config(&ALL, config, Some(fixture)).await;
     let (status, body) = gateway.send(TENANT, &goal()).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["classical"]["data"], super::articles());
@@ -95,8 +106,8 @@ async fn scoped_profiles_filter_before_lookup_and_owner_reauthorizes_each_refere
     }
     assert_eq!(
         owner.count(),
-        6,
-        "only search and five unique permitted candidates"
+        8,
+        "only search and seven unique permitted candidates"
     );
     assert!(!body.to_string().contains("outside.invalid"));
 }
@@ -104,12 +115,16 @@ async fn scoped_profiles_filter_before_lookup_and_owner_reauthorizes_each_refere
 #[tokio::test]
 async fn denied_scope_or_grant_never_reaches_an_owner_and_other_actor_gets_classical_only() {
     let owner = super::default_owner().await;
-    let mut config = Setup::new().config(None, &owner);
-    config["article_retrieval_fixture"] =
-        fixtures(profile(vec![row(11, 1, Some(ACTOR))]), Value::Null);
-    let denied = Gateway::start_with_config(&["master-data.partner.read"], config.clone()).await;
+    let config = Setup::new().config(None, &owner);
+    let mut fixture = fixtures(profile(vec![row(11, 1, Some(ACTOR))]), Value::Null);
+    let denied = Gateway::start_with_config(
+        &["master-data.partner.read"],
+        config.clone(),
+        Some(fixture.clone()),
+    )
+    .await;
     assert_eq!(denied.send(TENANT, &goal()).await.0, 403);
-    let gateway = Gateway::start_with_config(&ALL, config.clone()).await;
+    let gateway = Gateway::start_with_config(&ALL, config.clone(), Some(fixture.clone())).await;
     assert_eq!(gateway.send(Uuid::from_u128(99), &goal()).await.0, 403);
     assert_eq!(
         post(
@@ -126,8 +141,12 @@ async fn denied_scope_or_grant_never_reaches_an_owner_and_other_actor_gets_class
         403
     );
     assert_eq!(owner.count(), 0);
-    config["article_retrieval_fixture"]["actor"] = json!(Uuid::from_u128(4));
-    let other_actor = Gateway::start_with_config(&ALL, config).await;
+    let mut invalid = goal();
+    invalid["endpoint"] = json!("https://outside.invalid");
+    assert_eq!(gateway.send(TENANT, &invalid).await.0, 400);
+    assert_eq!(owner.count(), 0);
+    fixture["actor"] = json!(Uuid::from_u128(4));
+    let other_actor = Gateway::start_with_config(&ALL, config, Some(fixture)).await;
     let (status, body) = other_actor.send(TENANT, &goal()).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
@@ -149,21 +168,26 @@ async fn partial_outage_and_bounds_preserve_classical_search_without_model_calls
     })
     .await;
     let model = scripted(vec![]).await;
-    let mut config = Setup::new().config(Some(&model), &owner);
+    let config = Setup::new().config(Some(&model), &owner);
     let unavailable = json!({"state": "unavailable"});
     let over_limit = profile((11..18).rev().map(|id| row(id, 1, Some(ACTOR))).collect());
-    for (catalog, parts, expected) in [
-        (over_limit.clone(), unavailable.clone(), "incomplete"),
+    for (fixture, expected) in [
+        (None, "disabled"),
         (
-            over_limit,
-            profile(vec![row(18, 1, Some(ACTOR))]),
+            Some(fixtures(over_limit.clone(), unavailable.clone())),
             "incomplete",
         ),
-        (unavailable, Value::Null, "unavailable"),
-        (profile(vec![row(1, 1, None)]), profile(vec![]), "complete"),
+        (
+            Some(fixtures(over_limit, profile(vec![row(18, 1, Some(ACTOR))]))),
+            "incomplete",
+        ),
+        (Some(fixtures(unavailable, Value::Null)), "unavailable"),
+        (
+            Some(fixtures(profile(vec![row(1, 1, None)]), profile(vec![]))),
+            "complete",
+        ),
     ] {
-        config["article_retrieval_fixture"] = fixtures(catalog, parts);
-        let gateway = Gateway::start_with_config(&ALL, config.clone()).await;
+        let gateway = Gateway::start_with_config(&ALL, config.clone(), fixture).await;
         let (status, body) = gateway.send(TENANT, &goal()).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["retrieval"]["coverage"], expected);
@@ -192,8 +216,8 @@ async fn partial_outage_and_bounds_preserve_classical_search_without_model_calls
     let requests = owner.requests();
     assert_eq!(
         requests.len(),
-        19,
-        "eight classical searches and eleven detail reads"
+        21,
+        "ten classical searches and eleven detail reads"
     );
     assert!(
         !requests

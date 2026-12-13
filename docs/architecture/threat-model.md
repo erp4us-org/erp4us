@@ -16,9 +16,9 @@ The local bootstrap Compose publishes only the API on loopback; MongoDB has no h
 
 Review the operational risks of the actual configuration before any non-local deployment. Apply the controls above to the intended trust boundaries and follow the [stage policy](../engineering/release-stages.md) for exposure and recovery evidence. The Alpha demo requires a proven stop and recovery path for disposable synthetic data; coordinated backup/restore and supported upgrade evidence belong to Beta and Production qualification.
 
-## Federated knowledge — proposed controls
+## Federated knowledge — fixture evidence and proposed controls
 
-The baseline's scoped owner reads and the [loopback model adapter](../../crates/erp4us-model-adapter/README.md) are verified within their documented boundaries. OIDC and owner authorization remain the selected architecture; the following retrieval controls are proposed in [#248](../rfc/federated-knowledge.md) and do not describe active protection.
+The [Registry Article evidence pilot](../rfc/federated-knowledge.md#article-evidence-pilot) exercises verified tenant, organization and actor admission, per-row fixture ACL filtering and Master Data reauthorization against a fixed owner route. OIDC and owner authorization remain the selected architecture. External retrieval, ingestion, index recovery and evidence passed to a model require the proposed controls below and their own qualification.
 
 | Crossing | Failure to prevent | Required control before activation |
 |---|---|---|

@@ -33,7 +33,6 @@ struct Config {
     inventory: SocketAddr,
     procurement: Option<SocketAddr>,
     model: Option<model::Config>,
-    article_retrieval_fixture: Option<retrieval::Fixtures>,
 }
 
 struct Workspace {
@@ -532,7 +531,11 @@ pub(super) fn load(auth: Auth, database: &mongodb::Database) -> io::Result<Route
     match config_path() {
         Some(path) => {
             let (config, file) = admin::ConfigFile::load(path)?;
-            router(auth, config, Some((file, database)))
+            let fixture = retrieval::load().unwrap_or_else(|_| {
+                tracing::warn!("Synthetic Article retrieval disabled: invalid fixture file");
+                None
+            });
+            router(auth, config, Some((file, database)), fixture)
         }
         None => Ok(admin::router(auth, None, None)),
     }
@@ -557,10 +560,8 @@ fn router(
     auth: Auth,
     config: Config,
     runtime: Option<(admin::ConfigFile, &mongodb::Database)>,
+    article_retrieval_fixture: Option<retrieval::Fixtures>,
 ) -> io::Result<Router> {
-    if let Some(fixture) = &config.article_retrieval_fixture {
-        fixture.validate()?;
-    }
     let owners = Owners::new(config.master_data, config.inventory, config.procurement)
         .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
     let model = config
@@ -576,7 +577,7 @@ fn router(
         auth,
         owners,
         model,
-        article_retrieval_fixture: config.article_retrieval_fixture,
+        article_retrieval_fixture,
         requests: Semaphore::new(4),
     };
     Ok(Router::new()
