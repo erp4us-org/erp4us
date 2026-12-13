@@ -70,10 +70,9 @@ The existing receipt outbox and Procurement checkpoint keep their v1 shape.
 This slice uses the legacy issued whole-EA waiting-plan line, including an
 exact SKU and revision match. General purchasing, cross-warehouse receiving,
 pack/fractional units, ownership/valuation changes and Automation are outside
-the proof. The legacy production path can consume only its unlocated holds;
-the receiving and journal views can show the full linked receipt allocation.
-A release or consumption workflow for the bin-held quantities requires a
-location-aware owner command.
+the proof. The receiving and journal views can show the full linked receipt
+allocation. See [production from those holds](novamotion-execution-preview.md#consume-located-receipt-holds-579)
+for the separate opt-in execution path.
 
 No backfill is needed. Old receipts and line accumulators default to the
 unlocated representation. Once a located intent exists, keep a compatible

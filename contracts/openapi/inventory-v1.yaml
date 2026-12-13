@@ -896,8 +896,10 @@ paths:
         the plan, waiting reservation, committed receipts, production evidence and physical balances in one
         Inventory snapshot. Reports one row per net leaf in SKU order, including fully held leaves, only while
         the plan is still waiting and execution has not posted. No free stock, expected purchases, prepared
-        receipts or consumed holds count as current allocations. This observation does not establish build
-        readiness or authorize a write. The historical shortage read is unchanged.
+         receipts or consumed holds count as current allocations. This observation does not establish build
+         readiness or authorize a write. The historical shortage read is unchanged.
+        For a located receipt in the opt-in v1 proof, the exact confirmed lot and its active bin must
+        back the hold. Unverifiable bin evidence makes the snapshot unavailable.
       parameters:
         - $ref: '#/components/parameters/ReceiptTenant'
         - $ref: '#/components/parameters/ReceiptOrganization'
@@ -935,8 +937,11 @@ paths:
         free stock, a purchase order, an unconfirmed receipt, or a completed child without its allocation.
         Return 503 rather than guessing zero where a required hold or structure cannot be verified.
         Supports only the bounded preview with one run per pinned assembly and unambiguous input ownership.
-        The disposable Automation production profile reads the same frozen sale-linked plan and the holds updated by
-        its v1 receipts, in the configured Automation warehouse.
+         The disposable Automation production profile reads the same frozen sale-linked plan and the holds updated by
+         its v1 receipts, in the configured Automation warehouse.
+        In the non-Automation execution proof, also count the leaf row's own confirmed located receipt lots
+        backed by active bins in the pinned warehouse. Verify the contiguous receipt history (up to 50 receipts
+        per input with located lots) and held balances; do not substitute free or other allocated stock.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -1782,14 +1787,16 @@ components:
           type: string
           pattern: '^(?:0|-?[1-9][0-9]{0,9})(?![\s\S])'
           description: Zero for moves inside the warehouse. A transfer between warehouses records the negative quantity on the issuing warehouse and the positive quantity on the receiving warehouse; other movements record the signed ledger quantity.
-        source: { $ref: '#/components/schemas/StockMovementEndpoint' }
+        source:
+          $ref: '#/components/schemas/StockMovementEndpoint'
+          description: A production consumption from a located receipt names its bin here and records a negative warehouse delta.
         destination:
           $ref: '#/components/schemas/StockMovementEndpoint'
           description: A located purchase receipt names its bin here and records a positive warehouse delta.
         references:
           type: object
           additionalProperties: false
-          description: Only the references recorded with this posting. A production posting can have several item rows.
+          description: Only the references recorded with this posting. A production posting can have several item rows, including one per consumed located receipt with both its receipt and posting IDs.
           properties:
             movement_id: { $ref: '#/components/schemas/CanonicalId' }
             receipt_id: { $ref: '#/components/schemas/CanonicalId' }
