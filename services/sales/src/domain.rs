@@ -87,14 +87,15 @@ pub(crate) struct Profile {
     language: String,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct Partner {
-    id: Uuid,
-    revision: u32,
-    code: String,
-    name: String,
-    roles: Vec<String>,
-    profile: Option<Profile>,
+impl From<erp4us_partner_catalog::Address> for Address {
+    fn from(address: erp4us_partner_catalog::Address) -> Self {
+        Self {
+            street: address.street,
+            postal_code: address.postal_code,
+            city: address.city,
+            country: address.country,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -107,23 +108,38 @@ pub(crate) struct Customer {
     profile: Profile,
 }
 
-impl Partner {
-    pub(crate) fn customer(self, expected: Uuid) -> Option<Customer> {
-        let profile = self.profile.filter(|profile| profile.currency == "EUR")?;
-        (self.id == expected
-            && self.revision > 0
-            && self.roles.iter().any(|role| role == "customer"))
-        .then_some(Customer {
-            id: self.id,
-            revision: self.revision,
-            code: self.code,
-            name: self.name,
-            profile,
+impl Customer {
+    pub(crate) fn from_partner(
+        partner: erp4us_partner_catalog::Partner,
+        expected: Uuid,
+    ) -> Option<Self> {
+        let profile = partner
+            .profile
+            .filter(|profile| profile.details.currency == "EUR")?;
+        (partner.id == expected
+            && partner.revision > 0
+            && partner
+                .roles
+                .contains(&erp4us_partner_catalog::Role::Customer))
+        .then_some(Self {
+            id: partner.id,
+            revision: partner.revision,
+            code: partner.code,
+            name: partner.name,
+            profile: Profile {
+                contact: profile.details.contact,
+                address: profile.address.into(),
+                delivery_address: profile.delivery_address.into(),
+                payment_days: profile.details.payment_days,
+                currency: profile.details.currency,
+                language: profile.details.language,
+            },
         })
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Product {
     pub sku: String,
     pub revision: String,

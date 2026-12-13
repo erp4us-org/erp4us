@@ -6,11 +6,13 @@ import subprocess
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from identity_fixture import EXTERNAL_ORGANIZATION, OTHER_TENANT, token
+from identity_fixture import (EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZATION,
+                              OTHER_TENANT, TENANT, token)
 from smoke import request, wait_until_ready
 
 
 ORIGIN = f"http://127.0.0.1:{os.getenv('ERP4US_SALES_PORT', '8092')}"
+MANUFACTURING = f"http://127.0.0.1:{os.getenv('ERP4US_MANUFACTURING_PORT', '8090')}"
 ORDERS = "/v1/sales/orders"
 COMPOSE = [
     "docker", "compose", "-f", "compose.yaml", "-f", "compose.manufacturing.yaml",
@@ -18,12 +20,24 @@ COMPOSE = [
 ]
 
 
-def post(document):
-    return request(ORDERS, json.dumps(document).encode(), origin=ORIGIN)
+def post(document, **options):
+    return request(ORDERS, json.dumps(document).encode(), origin=ORIGIN, **options)
 
 
 def directory(**query):
     return request(f"/v1/sales/order-directory?{urlencode(query)}", origin=ORIGIN)
+
+
+def verify_owner_denials(draft):
+    partner = f"/v1/partners/{draft['customer_id']}"
+    products = "/v1/manufacturing/products"
+    for missing_grant, expected in (("partner-read", (403, 200)), ("plan-read", (200, 403))):
+        bearer = token(subject=f"synthetic-sales-without-{missing_grant}")
+        upstream = (request(partner, bearer=bearer)[0],
+                    request(products, bearer=bearer, origin=MANUFACTURING)[0])
+        assert upstream == expected, f"Missing {missing_grant}: expected {expected}, got {upstream}"
+        assert post(draft, bearer=bearer)[0] == 403, f"Sales accepted a caller missing {missing_grant}"
+    assert request(f"{ORDERS}/{draft['id']}", origin=ORIGIN)[0] == 404
 
 
 def main():
@@ -41,10 +55,13 @@ def main():
     assert supplier["roles"] == ["supplier"] and supplier["profile"]["currency"] == "EUR"
     draft = {"id": str(uuid4()), "customer_id": atlas["id"],
              "sku": "NM-1000", "product_revision": "A", "pieces": "10"}
+    verify_owner_denials(draft)
     for change in ({"unit_price": "1.00"}, {"status": "confirmed"}):
         assert post({**draft, **change})[0] == 400
-    for change in ({"pieces": "10.0"}, {"product_revision": "MISSING"},
-                   {"customer_id": str(uuid4())}, {"customer_id": supplier["id"]}):
+    missing_partner = str(uuid4())
+    assert request(f"/v1/partners/{missing_partner}")[0] == 404
+    for change in ({"pieces": "10.0"}, {"product_revision": "a"},
+                   {"customer_id": missing_partner}, {"customer_id": supplier["id"]}):
         status, _, _ = post({**draft, **change})
         assert status == 422, f"Invalid Sales draft field {next(iter(change))}: expected 422, got {status}"
 
@@ -69,6 +86,9 @@ def main():
     assert request(detail, scope=foreign, origin=ORIGIN)[0] == 404
     assert request(ORDERS, scope=foreign, origin=ORIGIN)[2] == {"items": [], "next_after": None}
     assert request(ORDERS, json.dumps(draft).encode(), scope=foreign, origin=ORIGIN)[0] == 403
+    scoped_reader = token(subject="synthetic-admission-operator")
+    for foreign in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
+        assert request(detail, scope=foreign, bearer=scoped_reader, origin=ORIGIN)[0] == 404
 
     second = {**draft, "id": str(uuid4()), "pieces": "1"}
     assert post(second)[0] == 201
@@ -93,13 +113,21 @@ def main():
                   {"order_number": "SO-00000000"}, {"sku": "$ne"}, {"limit": 51}):
         assert directory(**query)[0] == 400
 
+    during_outage = {**draft, "id": str(uuid4())}
     try:
         subprocess.run([*COMPOSE, "stop", "manufacturing"], check=True, timeout=40)
-        assert post(draft)[2] == saved  # Retry preserves the captured originals, not new owner data.
-        assert post({**draft, "id": str(uuid4())})[0] == 503
+        assert request("/health/ready", bearer=None, origin=ORIGIN)[0] == 204
+        status, _, retry = post(draft)
+        assert status == 200 and retry == saved
+        assert post(during_outage)[0] == 503
+        assert request(f"{ORDERS}/{during_outage['id']}", origin=ORIGIN)[0] == 404
         assert directory(order_id=draft["id"])[2] == expected
     finally:
         subprocess.run([*COMPOSE, "start", "manufacturing"], check=True, timeout=40)
+    wait_until_ready(MANUFACTURING)
+    status, _, recovered = post(during_outage)
+    assert status == 201 and recovered["customer"] == saved["customer"]
+    assert recovered["line"]["product_revision"] == "A"
     subprocess.run([*COMPOSE, "restart", "sales"], check=True, timeout=40)
     wait_until_ready(ORIGIN)
     assert request(detail, origin=ORIGIN)[2] == saved

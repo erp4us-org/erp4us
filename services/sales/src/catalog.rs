@@ -1,32 +1,50 @@
 //! Resolve sales references through the owners' published, scoped HTTP APIs.
-use crate::domain::{CreateDraft, Customer, Partner, Product};
-use axum::http::{HeaderMap, StatusCode, header};
+use crate::domain::{CreateDraft, Customer, Product};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use erp4us_identity::Scope;
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{Request, body::Bytes};
-use hyper_util::rt::TokioIo;
+use erp4us_owner_http::{Method, Request, Scope as OwnerScope, hyper_transport::Peer};
+use erp4us_partner_catalog::{Partner, partner_path};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
-use tokio::{net::TcpStream, task::JoinSet, time::timeout};
+
+const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 pub(crate) async fn resolve(
     headers: &HeaderMap,
     scope: Scope,
     draft: &CreateDraft,
 ) -> Result<(Customer, Product), StatusCode> {
-    let partner_path = format!("/v1/partners/{}", draft.customer_id);
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let scope = OwnerScope {
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+    };
     let (partner, products) = tokio::try_join!(
-        get::<Partner>("master-data", 8080, &partner_path, headers, scope),
+        get::<Partner>(
+            "master-data:8080",
+            "master-data",
+            partner_path(draft.customer_id),
+            bearer,
+            scope,
+        ),
         get::<Vec<Product>>(
+            "manufacturing:8090",
             "manufacturing",
-            8090,
-            "/v1/manufacturing/products",
-            headers,
+            "/v1/manufacturing/products".into(),
+            bearer,
             scope,
         )
     )?;
-    let customer = partner
-        .customer(draft.customer_id)
+    if partner.tenant_id != scope.tenant_id
+        || partner.organization_id != scope.organization_id
+        || partner.schema_version != 1
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let customer = Customer::from_partner(partner, draft.customer_id)
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     let product = products
         .into_iter()
@@ -36,52 +54,39 @@ pub(crate) async fn resolve(
 }
 
 async fn get<T: DeserializeOwned>(
-    host: &'static str,
-    port: u16,
-    path: &str,
-    headers: &HeaderMap,
-    scope: Scope,
+    address: &str,
+    host: &str,
+    path: String,
+    bearer: &HeaderValue,
+    scope: OwnerScope,
 ) -> Result<T, StatusCode> {
-    let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let request = Request::get(path)
-        .header(header::HOST, host)
-        .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, bearer)
-        .header("X-Erp4us-Tenant", scope.tenant.to_string())
-        .header("X-Erp4us-Organization", scope.organization.to_string())
-        .body(Empty::<Bytes>::new())
-        .map_err(unavailable)?;
-    timeout(Duration::from_secs(3), async move {
-        let socket = TcpStream::connect((host, port))
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut task = JoinSet::new();
-        task.spawn(connection);
-        // No redirect following, arbitrary origin, or unbounded upstream body.
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        match response.status() {
-            StatusCode::OK => {
-                let bytes = Limited::new(response.into_body(), 65_536)
-                    .collect()
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                    .to_bytes();
-                serde_json::from_slice(&bytes).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-            }
-            StatusCode::NOT_FOUND => Err(StatusCode::UNPROCESSABLE_ENTITY),
-            status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => Err(status),
-            _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+    let peer =
+        Peer::new(address, host, OWNER_TIMEOUT).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let request = Request {
+        method: Method::Get,
+        path,
+        query: None,
+        body: None,
+    };
+    let result = peer
+        .send(bearer, scope, request, MAX_RESPONSE_BYTES, &[200])
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    match result.response.status {
+        200 => {
+            result
+                .metadata
+                .require_json()
+                .and_then(|()| result.metadata.require_no_store())
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            result
+                .response
+                .decode_bounded(MAX_RESPONSE_BYTES)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         }
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        401 => Err(StatusCode::UNAUTHORIZED),
+        403 => Err(StatusCode::FORBIDDEN),
+        404 => Err(StatusCode::UNPROCESSABLE_ENTITY),
+        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
 }
