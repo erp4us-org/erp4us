@@ -9,7 +9,9 @@ in Docker. Usage, from the repository root:
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from hashlib import sha256
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,7 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from time import monotonic, perf_counter, sleep
 from urllib.parse import urlencode
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
@@ -115,7 +118,7 @@ def invalid_startup_checks(mongo_uri):
 
 @contextmanager
 def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None,
-                startup_timeout=30, identity_policy=None):
+                startup_timeout=30, identity_policy=None, storage_endpoint=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -126,7 +129,7 @@ def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None,
         secret_file = Path(directory) / "s3-secret"
         secret_file.write_text(secret or s3.secret_key)
         env |= {
-            "MASTER_DATA_IMAGE_STORAGE_ENDPOINT": s3.endpoint,
+            "MASTER_DATA_IMAGE_STORAGE_ENDPOINT": storage_endpoint or s3.endpoint,
             "MASTER_DATA_IMAGE_STORAGE_BUCKET": s3.bucket,
             "MASTER_DATA_IMAGE_STORAGE_REGION": "garage",
             "MASTER_DATA_IMAGE_STORAGE_ACCESS_KEY_ID": s3.access_key,
@@ -449,6 +452,12 @@ def image_checks(call, s3, mongo, internal):
     # Retrieval is authorized, scope bound and served with safe headers; the bytes
     # are what an independent S3 client reads from the private bucket.
     key = f"articles/{TENANT}/{COMPANY_A}/{article['id']}/{first_id}"
+    anonymous = HTTPConnection("127.0.0.1", s3.port, timeout=5)
+    try:
+        anonymous.request("GET", f"/{s3.bucket}/{key}")
+        assert anonymous.getresponse().status in (401, 403)
+    finally:
+        anonymous.close()
     status, headers, body = call("GET", f"{path}/{first_id}/content")
     assert (status, body) == (200, png(4, 3, 10)) and s3.get(key) == body
     assert headers["content-type"] == "image/png" and headers["x-content-type-options"] == "nosniff"
@@ -496,12 +505,20 @@ def image_checks(call, s3, mongo, internal):
     assert len(article_objects(s3, article)) == 4, "removal deletes the original and the thumbnail"
     assert db(mongo, internal, "print(d.article_image_cleanup.countDocuments({}))").strip() == "0"
 
-    # Concurrent uploads against one revision: exactly one wins, losers leave nothing behind.
+    # Concurrent identical retries against one revision: exactly one wins.
     revision = removed[2]["images_revision"]
+    before_retry = {key: s3.get(key) for key in article_objects(s3, article)}
     with ThreadPoolExecutor(6) as pool:
-        codes = sorted(pool.map(lambda n: upload(png(3, 3, n), revision=revision, alt=f"Race {n}")[0], range(6)))
+        replies = list(pool.map(lambda _: upload(png(3, 3, 42), revision=revision), range(6)))
+    codes = sorted(status for status, _, _ in replies)
     assert codes == [201] + [409] * 5, codes
+    winner = next(body for status, _, body in replies if status == 201)
+    assert winner["images_revision"] == revision + 1
+    listing = call.ok(200, "GET", path)
+    assert listing["images_revision"] == revision + 1 and listing["items"] == winner["items"]
+    assert call.ok(200, "GET", f"{path}/{winner['created_image_id']}/content") == png(3, 3, 42)
     assert len(article_objects(s3, article)) == 6, "losing uploads must not leave storage objects"
+    assert all(s3.get(key) == body for key, body in before_retry.items())
     assert db(mongo, internal, "print(d.article_image_cleanup.countDocuments({}))").strip() == "0"
 
     storage_failure_checks(call, s3, mongo, internal, article, upload)
@@ -581,6 +598,159 @@ def storage_failure_checks(call, s3, mongo, internal, article, upload):
     assert kept in s3.keys()
     assert article_objects(s3, article) == remaining
     assert call("GET", f"{path}/{before['items'][0]['id']}/content")[0] == 200
+
+
+@contextmanager
+def garage_fault_proxy(s3):
+    """Forward signed requests unchanged, interrupting only the selected exchange."""
+    stopped = Event()
+    calls = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def forward(self):
+            key_path = self.path.partition("?")[0]
+            calls.append((self.command, key_path))
+            fault = self.server.fault
+            thumbnail_put = self.command == "PUT" and key_path.endswith(".thumb")
+            data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if thumbnail_put and fault == "drop-thumbnail-request":
+                return
+            conn = HTTPConnection("127.0.0.1", s3.port, timeout=5)
+            try:
+                conn.request(self.command, self.path, data or None, dict(self.headers))
+                upstream = conn.getresponse()
+                body = upstream.read()
+                if thumbnail_put and fault == "drop-thumbnail-reply" and upstream.status == 200:
+                    return
+                self.send_response_only(upstream.status)
+                self.send_header("Content-Type", upstream.getheader("Content-Type", "application/octet-stream"))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if fault == "slow-body" and self.command == "GET" and upstream.status == 200:
+                    # Keep making progress so an idle-read guard alone would not end this GET.
+                    try:
+                        for offset in range(0, len(body), 2):
+                            self.wfile.write(body[offset:offset + 2])
+                            self.wfile.flush()
+                            if stopped.wait(0.5):
+                                break
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass  # The owner reached its whole-body deadline.
+                else:
+                    self.wfile.write(body)
+            finally:
+                conn.close()
+
+        do_GET = do_PUT = do_DELETE = forward
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+        server.fault = None
+        server.calls = calls
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server
+        finally:
+            stopped.set()
+            server.shutdown()
+            thread.join()
+
+
+def seed_legacy_image(call, s3, mongo, internal):
+    """Lay down pre-SDK Article image metadata and bytes without the new writer."""
+    article = register(call, "IMG-LEGACY", "Legacy image")
+    image = str(uuid4())
+    key = f"articles/{TENANT}/{COMPANY_A}/{article['id']}/{image}"
+    data = png(shade=12)
+    s3.put(key, data)
+    row = {
+        "_id": image, "tenant_id": TENANT, "organization_id": COMPANY_A, "article_id": article["id"],
+        "alt_text": "Legacy front", "description": "Original description", "position": 0,
+        "content_type": "image/png", "size_bytes": len(data), "sha256": sha256(data).hexdigest(),
+        "width": 4, "height": 3, "object_key": key, "uploaded_by": identity.ARTICLE_STEWARD_ACTOR,
+        "uploaded_at": "2026-01-01T00:00:00Z",
+    }
+    db(mongo, internal, f"""d.article_images.insertOne({json.dumps(row)});
+       d.articles.updateOne({{_id: {json.dumps(article['id'])}}}, {{$set: {{
+           "management.image_count": 1, "management.images_revision": 1,
+           "management.primary_image_id": {json.dumps(image)}
+       }}}})""")
+    return article, row, data
+
+
+def interrupted_image_checks(uri, directory, s3, mongo, internal, legacy):
+    article, old, legacy_bytes = legacy
+    path = f"/v1/articles/{article['id']}/images"
+    old_content = f"{path}/{old['_id']}/content"
+
+    with garage_fault_proxy(s3) as proxy, master_data(
+        uri, directory, s3, storage_endpoint=f"http://127.0.0.1:{proxy.server_port}", log="storage-faults.log",
+    ) as port:
+        call = Client(port)
+        before = call.ok(200, "GET", path)
+        assert before["images_revision"] == 1 and before["primary_image_id"] == old["_id"]
+        item, = before["items"]
+        assert (item["alt_text"], item["description"], item["sha256"]) == (
+            old["alt_text"], old["description"], old["sha256"])
+        status, headers, body = call("GET", old_content)
+        assert (status, headers["etag"], body) == (200, f'"{old["sha256"]}"', legacy_bytes)
+        assert call("GET", f"{path}/{old['_id']}/thumbnail")[0] == 404
+
+        # Garage accepts the thumbnail, but the service never sees the PUT reply.
+        proxy.fault = "drop-thumbnail-reply"
+        proxy.calls.clear()
+        data = png(shade=21)
+        added = call.ok(201, "POST", f"{path}?alt_text=New+main&primary=true&expected_images_revision=1",
+                        data, content_type="image/png")
+        key = f"articles/{TENANT}/{COMPANY_A}/{article['id']}/{added['created_image_id']}"
+        target = f"/{s3.bucket}/{key}"
+        assert proxy.calls == [("PUT", target), ("PUT", target + ".thumb"), ("GET", target + ".thumb")], proxy.calls
+        assert added["images_revision"] == 2 and added["primary_image_id"] == added["created_image_id"]
+        assert [item["id"] for item in added["items"]] == [added["created_image_id"], old["_id"]]
+        assert call.ok(200, "GET", added["items"][0]["content_url"]) == s3.get(key) == data
+        assert call.ok(200, "GET", added["items"][0]["thumbnail"]["url"]) == s3.get(key + ".thumb")
+
+        # This time the thumbnail never reaches Garage. The original must stay
+        # queued until the grace period expires, without publishing an image.
+        proxy.fault = "drop-thumbnail-request"
+        proxy.calls.clear()
+        listing = call.ok(200, "GET", path)
+        assert call("POST", f"{path}?alt_text=Interrupted&primary=true&expected_images_revision=2",
+                    png(shade=33), content_type="image/png")[0] == 503
+        (method, abandoned), thumb_put, thumb_get = proxy.calls
+        assert method == "PUT" and abandoned != target
+        assert thumb_put == ("PUT", abandoned + ".thumb") and thumb_get == ("GET", thumb_put[1])
+        assert call.ok(200, "GET", path) == listing
+        abandoned_key = abandoned.removeprefix(f"/{s3.bucket}/")
+        assert s3.get(abandoned_key) == png(shade=33) and s3.get(abandoned_key + ".thumb") is None
+        selector = json.dumps({"_id": {"$in": [abandoned_key, abandoned_key + ".thumb"]}})
+        pending = lambda: int(db(mongo, internal, f"print(d.article_image_cleanup.countDocuments({selector}))").strip())
+        assert pending() == 2
+        # Model a store that finishes the interrupted PUT after the 503.
+        s3.put(abandoned_key + ".thumb", png(shade=33))
+        db(mongo, internal, f"d.article_image_cleanup.updateMany({selector}, {{$set: {{due_at: new Date(0)}}}})")
+        eventually(lambda: pending() == 0, "cleanup of the interrupted upload")
+        assert article_objects(s3, article) == sorted([old["object_key"], key, key + ".thumb"])
+        assert call.ok(200, "GET", old_content) == s3.get(old["object_key"]) == legacy_bytes
+
+        # A same-length body with a different digest must not be served.
+        original = added["items"][0]["content_url"]
+        s3.put(key, bytes([data[0] ^ 1]) + data[1:])
+        try:
+            assert call("GET", original)[0] == 502
+        finally:
+            s3.put(key, data)
+        assert call.ok(200, "GET", original) == data
+
+        # Headers arrive and the stream makes progress, but GET still has a deadline.
+        proxy.fault = "slow-body"
+        started = monotonic()
+        assert call("GET", old_content)[0] == 503
+        elapsed = monotonic() - started
+        assert 8 <= elapsed < 15, f"expected the full GET deadline to fire, took {elapsed:.2f}s"
 
 
 def management_checks(call):
@@ -800,6 +970,7 @@ def main():
             bulk_checks(call)
             performance_report(call, mongo, internal)
             image_article, primary = image_checks(call, s3, mongo, internal)
+            legacy = seed_legacy_image(call, s3, mongo, internal)
             management_checks(call)
             company_policy_checks(call)
             old, new = substitution_checks(call)
@@ -813,6 +984,7 @@ def main():
                 "history": call.ok(200, "GET", f"/v1/articles/{old['id']}/management-history"),
                 "catalog": catalog_all(call, filters={"lifecycle": ["obsolete"]}),
             }
+        interrupted_image_checks(uri, directory, s3, mongo, internal, legacy)
         stored = {key: s3.get(key) for key in s3.keys()}
 
         # Restart persistence: metadata, objects, relations and history survive.

@@ -104,7 +104,6 @@ interrupted writes with retry and orphan cleanup. With `jsonschema` and
 
 ## Follow-up
 
-- **Article images ([#436](https://github.com/erp4us-org/erp4us/issues/436), [#511](https://github.com/erp4us-org/erp4us/issues/511)).** Review Master Data's unconditional PUT retry, uncertain writes and full-read deadline before migrating its separate image wrapper.
 - **Other entity kinds.** Each owner needs its own published, scoped attach decision before Documents can attach to that kind.
 - **Production storage.** The pinned Garage 1.0.1 fixture rejects anonymous reads but does not enforce conditional PUT. The service sends `If-None-Match: *` and reserves a distinct key for each single PUT so its safety does not depend on that header. The fixture still has an authenticated writer capable of overwriting bytes outside Documents; use a private, dedicated bucket and scoped storage identity. An exact production storage artifact and advisory, operational and recovery evidence still need qualification.
 - **Events.** No document events are published yet; consumers poll the directory.

@@ -18,7 +18,7 @@ use std::time::Duration;
 const CLEANUP: &str = "article_image_cleanup";
 const BATCH: i64 = 25;
 /// An upload that has not committed after this long is abandoned.
-pub(super) const UPLOAD_GRACE: Duration = Duration::from_secs(15 * 60);
+const UPLOAD_GRACE: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_SWEEP_SECONDS: u64 = 30;
 
 #[derive(Serialize, Deserialize)]
@@ -67,29 +67,24 @@ pub(super) async fn ensure_indexes(database: &Database) -> mongodb::error::Resul
     Ok(())
 }
 
-/// Records keys that must be deleted unless an image record claims them.
-pub(super) async fn schedule(
+/// Reserve fresh keys before writing. A duplicate pending key fails the
+/// insert. Check live references after reserving, since a committed upload
+/// removes its reservation. Even a colliding UUID must never overwrite it.
+pub(super) async fn reserve_upload(
     database: &Database,
     keys: &[String],
-    delay: Duration,
-) -> mongodb::error::Result<()> {
-    let due_at = due_in(delay);
-    for key in keys {
-        pending(database)
-            .replace_one(
-                doc! { "_id": key },
-                Pending {
-                    object_key: key.clone(),
-                    due_at,
-                },
-            )
-            .upsert(true)
-            .await?;
-    }
-    Ok(())
+) -> mongodb::error::Result<bool> {
+    let due_at = due_in(UPLOAD_GRACE);
+    pending(database)
+        .insert_many(keys.iter().map(|key| Pending {
+            object_key: key.clone(),
+            due_at,
+        }))
+        .await?;
+    Ok(!referenced(database, keys).await?)
 }
 
-/// Same as [`schedule`], inside the transaction that removes the image record.
+/// Queue released keys inside the transaction that removes the image record.
 pub(super) async fn schedule_now(
     database: &Database,
     keys: &[String],
@@ -135,10 +130,13 @@ pub(super) async fn forget(database: &Database, keys: &[String]) {
     }
 }
 
-async fn referenced(database: &Database, key: &str) -> mongodb::error::Result<bool> {
+async fn referenced(database: &Database, keys: &[String]) -> mongodb::error::Result<bool> {
     let images = collection(database).clone_with_type::<Document>();
     Ok(images
-        .find_one(doc! { "$or": [{ "object_key": key }, { "thumbnail.object_key": key }] })
+        .find_one(doc! { "$or": [
+            { "object_key": { "$in": keys } },
+            { "thumbnail.object_key": { "$in": keys } },
+        ] })
         .projection(doc! { "_id": 1 })
         .max_time(Duration::from_secs(5))
         .await?
@@ -164,7 +162,7 @@ pub(crate) async fn sweep(store: &Store) -> mongodb::error::Result<usize> {
     }
     let mut deleted = 0;
     for key in due {
-        if !referenced(database, &key).await? {
+        if !referenced(database, std::slice::from_ref(&key)).await? {
             if storage.delete(&key).await.is_err() {
                 continue;
             }
