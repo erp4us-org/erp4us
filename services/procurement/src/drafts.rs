@@ -4,7 +4,7 @@ use crate::{
     required,
 };
 use mongodb::{
-    Client, ClientSession, Database,
+    ClientSession, Database,
     bson::{DateTime, Document, doc},
     error::UNKNOWN_TRANSACTION_COMMIT_RESULT,
     options::{
@@ -167,7 +167,7 @@ impl Store {
     }
 
     pub async fn open() -> io::Result<Self> {
-        let client = Client::with_uri_str(required("PROCUREMENT_MONGO_URI")?)
+        let client = crate::open_mongo(&required("PROCUREMENT_MONGO_URI")?)
             .await
             .map_err(|_| io::Error::other("Invalid Procurement database configuration"))?;
         Ok(Self::new(client.database("procurement")))

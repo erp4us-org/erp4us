@@ -2556,6 +2556,9 @@ dependencies = [
  "axum",
  "erp4us-identity",
  "erp4us-messaging",
+ "erp4us-owner-http",
+ "erp4us-partner-catalog",
+ "erp4us-service-runtime",
  "futures-util",
  "hex",
  "http-body-util",
@@ -2570,7 +2573,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
 ]

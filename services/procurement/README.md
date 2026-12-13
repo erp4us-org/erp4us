@@ -10,6 +10,33 @@ For [SC-05 / PUR-001](../../docs/requirements/catalog/PUR.yaml), Procurement use
 - `provision-consumer`: the operator command gets or creates only `procurement-material-plans-v1` on the existing `ERP4US_BUSINESS_EVENTS_V1` stream and refuses a mismatching configuration. It is run separately from the worker.
 - `consume`: uses the restricted `procurement_inventory` broker login to attach to that exact tenant-filtered pull durable, with reply inbox `_INBOX.procurement-inventory`. It does not carry operator credentials or manage the stream.
 
+Procurement uses the pinned SDK for required environment values, bounded MongoDB
+client initialization and JSON tracing for named roles. The trusted no-argument
+stdin fixture still emits only its JSON result on stdout and waits for driver
+cleanup. The HTTP API retains its operation deadlines and semaphore: a timed-out
+MongoDB operation keeps its slot until the driver finishes.
+
+Production-code owner reads use the SDK's scoped HTTP transport: suppliers,
+exact Article SKU/name and purchase-rule/unit-role evidence go to
+`master-data:8080`; opt-in receipt timing goes to `inventory:8093`. These are
+deployment-selected internal DNS destinations, never request inputs. Each GET
+forwards the original bearer and verified tenant and organization, without
+redirects or transport retries. It reads a body only on `200` and requires
+`application/json` and `no-store`. The three-second exchange cap is separate
+from the supplier batch deadline and the earlier receipt deadline that leaves
+time to return Procurement's own commitment evidence.
+
+The supplier projection reuses the SDK partner path and role values. The full
+SDK Partner and Article DTOs do not enforce Procurement's canonical UUID
+decoding; Procurement keeps its narrow projections, including the bounded
+exact-name `matches`/`hasMore` result. The SDK has no equivalent Article
+purchase-pack/unit-roles or Inventory receipt-timing DTO at this pin. Receipt
+timing remains subject to Procurement's scope, issued-line, quantity and
+posting/acceptance provenance checks. The separate loopback-only exact-plan
+allocation proof still uses its configured test port and two independently
+authorized headers; the SDK peer only supports one bearer and fixed scope
+headers. Durable plan and receipt consumers already use the messaging SDK.
+
 The worker verifies the exact tenant subject, organization, producer, actor identity, correlation and causation, and the protocol and schema versions before writing a draft. These checks complement the broker's producer subject grants; the source header alone is not authentication. The worker saves draft and inbox receipt in one majority-acknowledged local transaction before acknowledging the delivery. `procurement.material_plan_drafts` uses a unique tenant/organization/plan key; `procurement.material_plan_inbox` uses a unique tenant/organization/message key. Identical broker replay and identical snapshots under new message IDs keep the original proposal ID and quantities, even if buy rows arrive in a different order. Rows are sorted by SKU, then revision (null first).
 
 Invalid or out-of-scope events and conflicting snapshots go to `procurement.material_plan_quarantine`. Transient transaction failures get four delayed retries; after the final attempt only quarantine persistence is retried. The quarantine stores broker stream/sequence, reason, delivery count and creation metadata, not the message body. The worker waits for MongoDB to resolve the current effect before reading another delivery or deciding whether to quarantine it. It uses bounded best-effort progress notifications, not an exclusive distributed lock. The worker terminates delivery only after a majority read confirms the quarantine reference. Retain the data and durable while rolling back by stopping the API and worker; no legacy documents require migration.

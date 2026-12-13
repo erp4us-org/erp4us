@@ -11,7 +11,7 @@ from novamotion_scenario import (
     FOREIGN_SCOPES, SCENARIO, call, fixture_id, partner, seed_material_plan, seed_order,
     seed_purchase,
 )
-from procurement_handoff import PROCUREMENT
+from procurement_handoff import PROCUREMENT, manage
 from sales_inventory import INVENTORY, SALES
 from smoke import base as MASTER_DATA
 from smoke import request, wait_until_ready
@@ -202,8 +202,24 @@ def exercise():
     assert legacy_explanation["on_time_observed_ratio"] is None
     assert legacy_explanation["late_observed_ea"] is None
     assert snapshot()[1]["receipts"] == timing["receipts"]
+
+    manage("stop", "inventory")
+    try:
+        unavailable = explain()
+        assert unavailable["evidence"] == {"commitment_evidence": v21, "receipt_timing": None}
+        assert unavailable["assessment"]["timing_evidence"] == "receipt_source_unavailable"
+        assert unavailable["assessment"]["posted_fulfillment_ratio"] is None
+    finally:
+        manage("start", "inventory")
+    wait_until_ready(INVENTORY)
+    manage("restart", "procurement")
+    wait_until_ready(PROCUREMENT)
+    recovered, recovered_timing = snapshot()
+    assert recovered["commitment_evidence"] == v21
+    assert recovered_timing["receipts"] == timing["receipts"]
+    assert recovered_timing["checkpoint"]["accepted_pieces"] == "10"
     print(json.dumps(explanation, indent=2, sort_keys=True))
-    print("Both owners reconciled Friday/Monday and legacy posting evidence; historical status remains unknown")
+    print("Both owners reconciled scoped receipt evidence, including after outage and restart")
 
 
 def check_explanation_disabled():

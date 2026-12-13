@@ -1,17 +1,17 @@
 //! Test-only client for the loopback Inventory owner proof.
 
 use super::{Allocation, AllocationEvidence, JsonObject, StatusCode, Store, UNAVAILABLE};
-use crate::{
-    Scope,
-    owner_http::{self, Failure},
-};
+use crate::{Scope, owner_http::OWNER_TIMEOUT};
 use axum::http::{HeaderMap, HeaderValue, header};
-use std::time::Duration;
+use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::{Request, body::Bytes};
+use hyper_util::rt::TokioIo;
+use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
 const PROCUREMENT_HEADER: &str = "x-erp4us-test-procurement";
 const MAX_REPLY_BYTES: usize = 7 * 1024;
-const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
 pub(in crate::query) struct Target {
@@ -67,26 +67,55 @@ impl InventoryPeer {
         scope: Scope,
         target: Target,
     ) -> Result<Allocation, StatusCode> {
-        let owner = ("127.0.0.1", self.port);
-        let mut request =
-            owner_http::request(owner, caller, scope, target.path()).map_err(|_| UNAVAILABLE)?;
-        request
-            .headers_mut()
-            .insert(PROCUREMENT_HEADER, self.procurement.clone());
-        let reply = tokio::time::timeout(
-            OWNER_TIMEOUT,
-            owner_http::send(owner, request, MAX_REPLY_BYTES),
-        )
-        .await
-        .map_err(|_| UNAVAILABLE)?;
-        let (headers, body) = match reply {
-            Ok(Some(reply)) => reply,
-            Ok(None) => return Err(StatusCode::NOT_FOUND),
-            Err(Failure::Forbidden) => return Err(StatusCode::FORBIDDEN),
-            Err(_) => return Err(UNAVAILABLE),
-        };
-        check_headers(&headers)?;
+        let body = timeout(OWNER_TIMEOUT, self.exchange(caller, scope, target))
+            .await
+            .map_err(|_| UNAVAILABLE)??;
         target.decode(scope, &body)
+    }
+
+    // The pinned SDK transport forwards one verified bearer and does not
+    // accept this loopback proof's additional, independently authorized header.
+    async fn exchange(
+        &self,
+        caller: &HeaderValue,
+        scope: Scope,
+        target: Target,
+    ) -> Result<Bytes, StatusCode> {
+        let mut caller = caller.clone();
+        caller.set_sensitive(true);
+        let request = Request::get(target.path())
+            .header(header::HOST, format!("127.0.0.1:{}", self.port))
+            .header(header::CONNECTION, "close")
+            .header(header::AUTHORIZATION, caller)
+            .header(TENANT_HEADER, scope.tenant_id.to_string())
+            .header(ORGANIZATION_HEADER, scope.organization_id.to_string())
+            .header(PROCUREMENT_HEADER, self.procurement.clone())
+            .body(Empty::<Bytes>::new())
+            .map_err(|_| UNAVAILABLE)?;
+        let socket = TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(connection);
+        let response = client
+            .send_request(request)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        match response.status() {
+            StatusCode::OK => {
+                check_headers(response.headers())?;
+                Limited::new(response.into_body(), MAX_REPLY_BYTES)
+                    .collect()
+                    .await
+                    .map(|body| body.to_bytes())
+                    .map_err(|_| UNAVAILABLE)
+            }
+            status @ (StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) => Err(status),
+            _ => Err(UNAVAILABLE),
+        }
     }
 
     pub(in crate::query) async fn register_buy(
@@ -119,13 +148,13 @@ fn check_headers(headers: &HeaderMap) -> Result<(), StatusCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, body::Bytes, response::IntoResponse, routing::get};
+    use axum::{Router, response::IntoResponse, routing::get};
     use serde_json::json;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use tokio::{net::TcpListener, task::JoinSet};
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn exact_get_rejects_malformed_or_unavailable_owner_responses_without_fallback() {

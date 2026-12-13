@@ -125,4 +125,5 @@ def exercise(origin, manage):
     finally:
         manage("start", "master-data")
         wait_until_ready()
+    assert reviewed(sku, english_article) == command
     print("Manual preview text and structured input, exact owner evidence, denial, outage and separate save/replay passed")

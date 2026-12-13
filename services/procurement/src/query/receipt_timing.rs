@@ -13,10 +13,9 @@ use uuid::Uuid;
 
 pub(super) mod assessment;
 
-const PREVIEW_OWNER: (&str, u16) = ("inventory", 8093);
+const PREVIEW_OWNER: &str = "inventory:8093";
 const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_RECEIPTS: usize = 50;
-const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -117,14 +116,15 @@ pub(super) async fn read(
         line.purchase_order_id, line.purchase_line_id
     );
     // Leave room to return the Procurement evidence if Inventory is unavailable.
-    let owner_deadline = (Instant::now() + OWNER_TIMEOUT).min(deadline - Duration::from_millis(50));
+    let owner_deadline =
+        (Instant::now() + owner_http::OWNER_TIMEOUT).min(deadline - Duration::from_millis(50));
     if Instant::now() >= owner_deadline {
         return None;
     }
     let started = DateTime::now();
     let body = timeout_at(
         owner_deadline,
-        owner_http::get(PREVIEW_OWNER, bearer, scope, path, MAX_RESPONSE_BYTES),
+        owner_http::get(PREVIEW_OWNER, bearer, scope, path, None, MAX_RESPONSE_BYTES),
     )
     .await
     .ok()?
