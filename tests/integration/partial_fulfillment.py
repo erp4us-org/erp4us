@@ -68,11 +68,27 @@ def partial_facts(order_id):
     ))
 
 
+def expire_dispatch_replay(order_id, line_id, command_path):
+    # Age only the replay marker on the isolated owner. The accounted quantity
+    # and the immutable journal response stay intact.
+    selector = {
+        "_id.kind": "located-order-fulfillment",
+        "_id.line.tenantId": TENANT, "_id.line.organizationId": ORGANIZATION,
+        "_id.line.orderId": order_id, "_id.line.lineId": line_id,
+        "_id.commandId": command_path.rsplit("/", 1)[1],
+    }
+    assert mongo_eval(COMPOSE, (
+        "print(db.getSiblingDB('inventory').stock_movements.updateOne("
+        f"{json.dumps(selector)}, {{$set: {{createdAt: new Date(Date.now() - 8 * 86400000)}}}}).modifiedCount)"
+    )) == 1
+
+
 def reconcile_broker(order, baseline):
     facts = partial_facts(order["id"])
     if any(fact["pending"] for fact in facts):
         return None
     expected = {fact["message_id"]: json.loads(fact["envelope"]) for fact in facts}
+    lines = {line["id"]: line for line in order["lines"]}
     seen = {}
     last = js_query("INFO", {})["state"]["last_seq"]
     assert last - baseline <= 64, "Unexpected activity on the isolated rehearsal broker"
@@ -90,8 +106,13 @@ def reconcile_broker(order, baseline):
         assert f"Nats-Msg-Id: {envelope['messageId']}".lower() in headers.lower()
         line_id = envelope["payload"]["lineId"]
         assert line_id not in seen
+        line = lines[line_id]
+        assert envelope["payload"] == {
+            "orderId": order["id"], "revision": 2, "lineId": line_id, "sku": line["sku"],
+            "productRevision": line["product_revision"], "unit": "EA", "pieces": line["pieces"],
+        }
         seen[line_id] = message
-    assert set(seen) == {line["id"] for line in order["lines"]}
+    assert set(seen) == set(lines)
     return seen
 
 
@@ -218,6 +239,7 @@ def main():
     assert inventory(dispatch_path, 200)[1] == first_post
 
     allocation_path, allocation = mutate(first_path, 2, shipping, "allocate")
+    put(allocation_path, 400, allocation | {"pieces": None})
     put(allocation_path, 409, allocation)  # No new eligible stock yet.
     received = receive(order["order_number"], source, source_bins["A"], shipping, bins["A"])
     assert_line(first_path, 10, shipped=6, held=0, backordered=4, revision=2)
@@ -233,6 +255,9 @@ def main():
     for path, command, saved in ((last_path, last_dispatch, last_post), (other_path, other_dispatch, other_post),
                                  (allocation_path, allocation, allocated), (dispatch_path, dispatch, first_post)):
         assert put(path, 200, command)[1] == inventory(path, 200)[1] == saved
+    expire_dispatch_replay(order["id"], first["id"], dispatch_path)
+    put(dispatch_path, 409, dispatch)
+    assert inventory(dispatch_path, 200)[1] == first_post
 
     message = messages[first["id"]]
     event_id = sales(f"{order_path}/lines/{first['id']}", 200)["confirmation_event_id"]
@@ -248,6 +273,12 @@ def main():
     assert 3 + sum(int(effect["physical_delta"]) for effect in other_post["effects"]) == 0
     assert bin_balance(shipping, bins["A"]) == quantities(0, 0)
     assert bin_balance(second, second_bins["A"], "NM-2000") == quantities(0, 0)
+    journal_scope = {"_id.kind": "located-order-fulfillment", "_id.line.tenantId": TENANT,
+                     "_id.line.organizationId": ORGANIZATION, "_id.line.orderId": order["id"]}
+    assert mongo_eval(COMPOSE, (
+        "print(db.getSiblingDB('inventory').stock_movements.countDocuments("
+        f"{json.dumps(journal_scope)}))"
+    )) == 4  # Three dispatches and one additional allocation.
     assert sales(order_path, 200) == order
     print("Numbered two-line order: held, backordered, received and dispatched quantities reconcile after restart and replay")
 

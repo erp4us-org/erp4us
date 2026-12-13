@@ -3,7 +3,7 @@ use crate::{netting, owner_http};
 use axum::http::{HeaderValue, StatusCode, uri::Authority};
 use erp4us_identity::Scope;
 use erp4us_owner_http::{AsyncScopedTransport, Method, Request, Scope as OwnerScope};
-use erp4us_sales::{AsyncClient, Error, Order, OrderState};
+use erp4us_sales::{AsyncClient, Error, Order, OrderState, Pieces, Unit};
 use erp4us_service_runtime::config::{self, ConfigError};
 use serde::Deserialize;
 use std::io;
@@ -104,8 +104,8 @@ struct PartialLine {
     confirmation_event_id: Uuid,
     sku: String,
     product_revision: String,
-    pieces: String,
-    unit: String,
+    pieces: Pieces,
+    unit: Unit,
     shipment_terms: String,
 }
 
@@ -157,7 +157,7 @@ pub(crate) async fn read_partial(
     if saved.order_id != order
         || saved.line_id != line
         || saved.confirmation_event_id.is_nil()
-        || saved.unit != "EA"
+        || saved.unit != Unit::Each
         || saved.shipment_terms != "partial-delivery"
     {
         return Err(UNAVAILABLE);
@@ -169,9 +169,7 @@ pub(crate) async fn read_partial(
         sku: saved.sku,
         revision: Some(saved.product_revision),
     };
-    let requested = netting::positive(&saved.pieces)
-        .filter(|quantity| *quantity <= 1000)
-        .ok_or(UNAVAILABLE)?;
+    let requested = saved.pieces.as_str().parse().map_err(|_| UNAVAILABLE)?;
     if !item.valid() {
         return Err(UNAVAILABLE);
     }

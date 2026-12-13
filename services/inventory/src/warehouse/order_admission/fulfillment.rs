@@ -116,8 +116,16 @@ pub(in crate::warehouse) struct Command {
     pub action: Action,
     expected_revision: i32,
     expected_warehouse_revision: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_pieces",
+        skip_serializing_if = "Option::is_none"
+    )]
     pieces: Option<String>,
+}
+
+fn present_pieces<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
 }
 
 impl Command {
