@@ -4,7 +4,6 @@ on:
     paths:
       - compose.yaml
       - compose.delivery.yaml
-      - .github/workflows/database-image.yml
       - scripts/install-dependency-scanner.sh
   schedule:
     - cron: '11 2 * * *'
@@ -33,7 +32,7 @@ jobs:
             for f in compose.yaml compose.delivery.yaml; do git show "$BASE:$f" > "$RUNNER_TEMP/$f"; done
             previous=$(ref "$RUNNER_TEMP")
             if [ "$previous" = "$image" ] &&
-                git diff --quiet "$BASE" HEAD -- .github/workflows/database-image.yml scripts/install-dependency-scanner.sh; then
+                git diff --quiet "$BASE" HEAD -- scripts/install-dependency-scanner.sh; then
               echo "Service image and scan inputs unchanged; nightly monitoring covers the existing pin."
               exit 0
             fi
