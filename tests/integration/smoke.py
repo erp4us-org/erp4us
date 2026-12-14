@@ -48,6 +48,10 @@ def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION)
         return response.status, response.headers, json.loads(body) if body else None
 
 
+def is_problem(body, status):
+    return isinstance(body, dict) and body.get("status") == status and {"type", "title"} <= set(body)
+
+
 def wait_until_ready(origin=base, *, timeout=60):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -534,7 +538,7 @@ def verify_session_names():
     status, headers, body = request(
         path, bearer=token(subject="unbound", actor_id=ACTOR, name="Robin Example"),
     )
-    assert status == 403 and headers["Cache-Control"] == "no-store" and body is None
+    assert status == 403 and headers["Cache-Control"] == "no-store" and is_problem(body, 403)
     print("Verified session actor and scope names, scope denials and account switching passed")
 
 
@@ -615,7 +619,7 @@ def main():
         for path in ("/v1/session", "/v1/session/timing"):
             status, headers, body = request(path, bearer=unauthorized, scope=None)
             assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
-            assert headers["Cache-Control"] == "no-store" and body is None
+            assert headers["Cache-Control"] == "no-store" and is_problem(body, 401)
     assert request(collection, payload, writer, None)[0] == 400
     assert request(collection, payload, writer, ("not-a-uuid", ORGANIZATION))[0] == 400
     assert request(collection, payload, token(subject="unbound"))[0] == 403
