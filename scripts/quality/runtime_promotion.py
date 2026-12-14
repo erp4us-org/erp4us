@@ -76,15 +76,16 @@ def timestamp(value):
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 
 
-def validate_identity(reviewed):
+def validate_identity(reviewed, kind):
     if set(reviewed) != {"run_id", "run_attempt", "artifact_id", "commit", "event", "artifact_digest"}:
         raise ValueError("Unexpected or missing fields in reviewed artifact identity")
     run_id, attempt, artifact_id = (reviewed[key] for key in ("run_id", "run_attempt", "artifact_id"))
     commit, event, digest = (reviewed[key] for key in ("commit", "event", "artifact_digest"))
     if any(type(number) is not int or number < 1 for number in (run_id, attempt, artifact_id)):
         raise ValueError("Expected positive run, attempt and artifact IDs")
+    allowed_events = {"push", "workflow_dispatch"} if kind == "ui" else backend.PRODUCER_EVENTS
     if (not re.fullmatch(r"[a-f0-9]{40}", commit) or not re.fullmatch(DIGEST, digest)
-            or event not in ("push", "workflow_dispatch")):
+            or event not in allowed_events):
         raise ValueError("Invalid reviewed commit, artifact digest or event")
 
 
@@ -97,7 +98,7 @@ def verify_metadata(kind, reviewed, inputs, now):
 
 
 def verify_attempt(kind, reviewed, run, jobs, artifact, now, *, staged_role=None):
-    validate_identity(reviewed)
+    validate_identity(reviewed, kind)
     repository, workflow, job_names = PRODUCERS[kind]
     if staged_role is not None:
         if kind != "backend" or staged_role != backend.REUSE_ROLE:

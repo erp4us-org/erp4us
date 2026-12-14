@@ -25,6 +25,8 @@ SCAN = "trivy.json"
 RECEIPT = "receipt.json"
 INDEX = "candidate.json"
 REUSE_ROLE = "diagnostics"
+# Keep verification of historical push artifacts after the producer moves to full runs.
+PRODUCER_EVENTS = {"push", "schedule", "workflow_dispatch"}
 EVIDENCE_FILES = (ARCHIVE, SCAN, "source-commit.txt", "image-digest.txt",
                   "sbom.spdx.intoto.json", "provenance.intoto.json")
 
@@ -41,8 +43,8 @@ def source_context():
 
 def require_main(source):
     if (source["repository"] != "erp4us-org/erp4us" or source["ref"] != "refs/heads/main"
-            or source["event"] not in ("push", "workflow_dispatch")):
-        raise ValueError("Expected an erp4us-org/erp4us main push or main dispatch")
+            or source["event"] not in PRODUCER_EVENTS):
+        raise ValueError("Expected canonical main CI (legacy push, schedule or dispatch)")
 
 
 def check_reuse(role, build_source, selection, reuse):

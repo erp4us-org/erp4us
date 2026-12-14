@@ -63,21 +63,24 @@ class RuntimePromotionTest(unittest.TestCase):
     def test_selects_only_verified_fresh_canonical_diagnostics_staging(self):
         role = backend.REUSE_ROLE
         source_dir = self.root / "backend" / role
+        staged_receipt = backend.read_json(source_dir / backend.RECEIPT)
+        staged_receipt["source"]["event"] = "schedule"
+        json_file(source_dir / backend.RECEIPT, staged_receipt)
         zip_path = self.root / "stage.zip"
         with ZipFile(zip_path, "w") as archive:
             for path in source_dir.iterdir():
                 archive.write(path, path.name)
 
-        run = backend.read_json(self.root / "backend-run.json")
+        run = backend.read_json(self.root / "backend-run.json") | {"event": "schedule", "created_at": self.time(-300)}
         artifact = backend.read_json(self.root / "backend-artifact.json")
         artifact.update(name=f"backend-runtime-input-3-{role}", digest=self.digest(zip_path))
         jobs = backend.read_json(self.root / "backend-jobs.json")
         jobs.append(jobs[-1] | {"id": 8, "name": f"compose-images ({role})"})
-        staged_receipt = backend.read_json(source_dir / backend.RECEIPT)
         source = staged_receipt["source"] | {"run_id": "43", "run_attempt": "1", "commit": "3" * 40}
         run_path = "runs/42/attempts/3"
         responses = {
-            "workflows/ci.yml/runs?branch=main&status=success&per_page=5": {"workflow_runs": [run]},
+            "workflows/ci.yml/runs?branch=main&status=success&event=schedule&per_page=5": {"workflow_runs": [run]},
+            "workflows/ci.yml/runs?branch=main&status=success&event=workflow_dispatch&per_page=5": {"workflow_runs": []},
             f"runs/42/artifacts?name={artifact['name']}": {"artifacts": [artifact]},
             f"{run_path}/jobs?per_page=100": {"total_count": len(jobs), "jobs": jobs},
             run_path: run,
@@ -100,7 +103,7 @@ class RuntimePromotionTest(unittest.TestCase):
                                           source["commit"], source["commit"],
                                           staged_receipt["manifest_digest"]]):
             self.assertFalse(selector.select(source, output))
-            self.assertEqual(api.call_count, 1)
+            self.assertEqual(api.call_count, 2)
             matching.return_value = self.digest(zip_path)
             responses[f"runs/42/artifacts?name={artifact['name']}"]["artifacts"] = []
             self.assertFalse(selector.select(source, output))
@@ -421,10 +424,25 @@ class RuntimePromotionTest(unittest.TestCase):
             self.change_metadata("backend", "run", head_branch="feature")
             with self.assertRaisesRegex(ValueError, "unexpected head_branch"):
                 publisher.prepare(review, self.destinations, self.root, self.root / "verified-2")
-        with self.assertRaisesRegex(ValueError, "distinct canonical main push revisions"):
+        with self.assertRaisesRegex(ValueError, "distinct canonical main revisions"):
             publisher.validate_review(review | {
-                publisher.REUSE: review[publisher.REUSE] | {"event": "workflow_dispatch"},
+                publisher.REUSE: review["backend"] | {"event": "workflow_dispatch"},
             })
+        publisher.validate_review(review | {
+            "backend": review["backend"] | {"event": "schedule"},
+            publisher.REUSE: review[publisher.REUSE] | {"event": "workflow_dispatch"},
+        })
+
+    def test_nightly_producer_needs_exact_successful_main_attempt(self):
+        run = backend.read_json(self.root / "backend-run.json") | {"event": "schedule"}
+        artifact = backend.read_json(self.root / "backend-artifact.json")
+        jobs = backend.read_json(self.root / "backend-jobs.json")
+        reviewed = self.review["backend"] | {"event": "schedule"}
+        source, _ = promotion.verify_attempt("backend", reviewed, run, jobs, artifact, self.now)
+        self.assertEqual(source["event"], "schedule")
+        for override in ({"head_branch": "feature"}, {"run_attempt": 2}, {"conclusion": "cancelled"}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                promotion.verify_attempt("backend", reviewed, run | override, jobs, artifact, self.now)
 
     def test_select_resolves_exact_attempt_and_rejects_ambiguous_artifact(self):
         run = backend.read_json(self.root / "backend-run.json")

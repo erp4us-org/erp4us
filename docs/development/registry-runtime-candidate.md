@@ -73,12 +73,12 @@ subject, checks the revision label, entrypoint, non-root user and executable
 permissions, and runs the existing fixable HIGH/CRITICAL Trivy gate and the
 synthetic smoke. The SBOM and BuildKit provenance identify the exact platform
 manifest. Independent builds need not have identical attestation timestamps.
-`quality-gate` requires the Registry job whenever Rust checks are selected.
+`quality-gate` requires the Registry job for nightly and manual runs.
 
-`image-evidence-registry-linux-amd64` is unsigned CI evidence, including on
-PRs, where `source-commit.txt` identifies the tested merge tree. For candidate
+`image-evidence-registry-linux-amd64` is unsigned CI evidence. For candidate
 intake use only `registry-runtime-linux-amd64-<sha>-<attempt>` from a reviewed,
-successful canonical `main` push or `main` dispatch and confirm both
+successful canonical `main` nightly or dispatch (or a historical main push
+that still has valid artifacts), and confirm both
 `registry-image` and `quality-gate` passed in that exact attempt. Use the
 [existing run identity procedure](backend-runtime-candidates.md#verify-and-consume-an-attempt)
 with these job and artifact names. Download the artifact to `$TMPDIR`; with
