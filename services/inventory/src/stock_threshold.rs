@@ -1,4 +1,5 @@
 //! Bounded observation of the Inventory-owned catalog balance snapshot.
+use crate::values::count_unit;
 use crate::{
     exact_stock,
     netting::{Item, positive},
@@ -22,7 +23,6 @@ use uuid::Uuid;
 
 pub(super) const PATH: &str = "/v1/inventory/warehouses/{warehouse_id}/stock-threshold";
 const PERMISSION: &str = "inventory.stock-threshold.read";
-const UNIT: &str = "EA";
 const INDEX: &str = "stock_threshold_scope_v1";
 const MAX_BALANCES: usize = 256;
 const MAX_AGE_SECONDS: i64 = 30;
@@ -129,7 +129,7 @@ pub(super) async fn get(
     }
     let Query(filters) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
     let threshold = positive(&filters.threshold)
-        .filter(|_| filters.unit == UNIT)
+        .filter(|_| filters.unit == count_unit())
         .ok_or(StatusCode::BAD_REQUEST)?;
 
     tokio::time::timeout(
@@ -158,7 +158,7 @@ async fn observe(
             "_id.tenantId": warehouse.tenant.to_string(),
             "_id.organizationId": warehouse.organization.to_string(),
             "_id.warehouseId": warehouse.id.to_string(),
-            "_id.unit": UNIT,
+            "_id.unit": count_unit(),
             "_id.catalogSku": {"$exists": true},
             "$nor": [exact_stock::pool_shape()],
         })
@@ -200,7 +200,7 @@ async fn observe(
     });
     Ok(Answer {
         warehouse_id: warehouse.id,
-        unit: UNIT,
+        unit: count_unit(),
         threshold: threshold.to_string(),
         observed_at,
         rows: matches.into_iter().map(Balance::view).collect(),

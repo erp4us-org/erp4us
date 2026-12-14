@@ -1,5 +1,6 @@
 use super::{Reject, Saved};
 use crate::netting::{Item, MAX_PIECES, positive};
+use crate::values::count_unit;
 use erp4us_messaging::{
     Actor, Contract, Delivery, Envelope, Error, Kind, Layer, Route, Scope, Version,
 };
@@ -58,7 +59,7 @@ impl Contract for Posted {
             revision: self.revision.clone(),
         };
         if !item.valid()
-            || self.unit != "EA"
+            || self.unit != count_unit()
             || positive(&self.pieces).is_none()
             || !(1..=MAX_PIECES).contains(&self.receipt_sequence)
             || [
@@ -88,7 +89,7 @@ impl Posted {
             purchase_line_id: command.purchase.line,
             sku: row.stock.item.sku.clone(),
             revision: row.stock.item.revision.clone(),
-            unit: "EA".into(),
+            unit: count_unit().into(),
             pieces: command.pieces.to_string(),
             receipt_sequence: effect.line.sequence,
         }

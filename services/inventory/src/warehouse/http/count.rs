@@ -2,6 +2,7 @@ use super::{
     Inventory, acknowledge, authorize, body, bounded, bounded_with, id, name, page_limit, revision,
     stock, stock_item, storage_status,
 };
+use crate::values::count_unit;
 use crate::warehouse::stock_count::{self, ConflictCode, Position};
 use axum::{
     Json, Router,
@@ -140,7 +141,7 @@ async fn record(
     let request = body(payload)?;
     name(&request.reason)?;
     revision(request.snapshot.warehouse_revision)?;
-    if request.unit != "EA" || request.snapshot.stock_revision < 0 {
+    if request.unit != count_unit() || request.snapshot.stock_revision < 0 {
         return Err(StatusCode::BAD_REQUEST.into());
     }
     let command = stock_count::Record {

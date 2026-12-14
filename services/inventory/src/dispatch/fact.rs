@@ -2,6 +2,7 @@
 //! the checked posting; nothing publishes them from this boundary.
 
 use super::{Command, MAX_BODY_BYTES, Posting, ShipComplete};
+use crate::values::count_unit;
 use erp4us_messaging::{
     Actor, Contract, Delivery, Envelope, Error, Kind, Layer, Route, Scope, Version,
 };
@@ -124,7 +125,7 @@ fn event(
                 confirmation_event_id: command.confirmation,
                 sku: command.item.sku.clone(),
                 product_revision: command.item.revision.clone().ok_or_else(invalid)?,
-                unit: "EA".into(),
+                unit: count_unit().into(),
                 pieces: command.pieces.to_string(),
             },
         },

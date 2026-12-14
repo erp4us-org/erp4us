@@ -1,5 +1,5 @@
 use super::{
-    Calculation, Draft, Failure, Money, Policy, Quantity, SaveCommand, UnitPrice, review::Token,
+    Calculation, Draft, Failure, Money, Policy, Quantity, QuotePrice, SaveCommand, review::Token,
 };
 use crate::{
     Scope,
@@ -43,7 +43,7 @@ struct QuoteSummary {
     quote_reference: String,
     quantity: Quantity,
     stock_quantity: Quantity,
-    unit_price: UnitPrice,
+    unit_price: QuotePrice,
     rounded_net: Money,
 }
 

@@ -1,11 +1,11 @@
 //! Frozen Procurement v3 order evidence for the internal owner rehearsal.
 
-use super::{Currency, Policy, Quantity, exact_net::ExactNet, object};
+use super::{Currency, Policy, Quantity, QuotePrice, exact_net::ExactNet, object};
 use crate::{
     budget_policy::JsonObject,
     material_plan::{canonical_id, required_revision, revision, sku},
 };
-use erp4us_values::{Decimal, Money, UnitPrice, line_net, line_ratio};
+use erp4us_values::{Decimal, Money, line_net, line_ratio};
 use jiff::Timestamp;
 use procurement::values::{is_multiple_of, positive_in, times};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -175,7 +175,7 @@ struct Tier {
     #[serde(deserialize_with = "object")]
     threshold: Quantity,
     #[serde(deserialize_with = "object")]
-    unit_price: UnitPrice,
+    unit_price: QuotePrice,
     valid_from: String,
     valid_until: String,
 }
@@ -274,7 +274,7 @@ impl Offer {
         let minimum = positive(&self.minimum_order, unit)?;
         let increment = positive(&self.order_increment, unit)?;
         let threshold = positive(&tier.threshold, tier.threshold.unit.as_str())?;
-        let priced = &tier.unit_price;
+        let priced = &tier.unit_price.exact().ok_or(InvalidEvidence)?;
         let start = tier
             .valid_from
             .parse::<Timestamp>()

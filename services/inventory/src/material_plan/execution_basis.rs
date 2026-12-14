@@ -6,6 +6,7 @@ use crate::netting::{
     Item, frozen, positive,
     readiness::{Destination, Requirements, Unavailable, select},
 };
+use crate::values::count_unit;
 use erp4us_identity::Scope;
 use mongodb::bson::{self, Document};
 use std::collections::BTreeMap;
@@ -46,7 +47,7 @@ pub(crate) fn decode(
         || plan.id.is_nil()
         || plan.warehouse_id.is_nil()
         || plan.source_event_id.is_nil()
-        || plan.unit != "EA"
+        || plan.unit != count_unit()
     {
         return Err(invalid);
     }

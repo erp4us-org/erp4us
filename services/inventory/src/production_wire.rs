@@ -3,6 +3,7 @@
 //! subscription policy. Decoding a source string does not authorize posting.
 
 use crate::netting::{Item, positive};
+use crate::values::count_unit;
 use erp4us_messaging::{Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -113,7 +114,7 @@ impl Contract for CompletionRecorded {
             .iter()
             .any(Uuid::is_nil)
             || !assembly.valid()
-            || self.unit != "EA"
+            || self.unit != count_unit()
             || positive(&self.output_pieces).is_none()
             || !(1..=32).contains(&self.inputs.len())
         {

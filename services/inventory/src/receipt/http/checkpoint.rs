@@ -5,6 +5,7 @@ use crate::receipt::{
     application,
     mongo::{Checkpoint, ReceiptHistory, Saved},
 };
+use crate::values::count_unit;
 use axum::{
     Json, Router,
     extract::{Path, RawQuery, State},
@@ -72,7 +73,7 @@ impl TryFrom<Checkpoint> for View {
             purchase_line_id: binding.purchase.line,
             sku: row.stock.item.sku,
             revision: row.stock.item.revision,
-            unit: "EA",
+            unit: count_unit(),
             accepted_pieces: snapshot.accepted.to_string(),
             through_receipt_sequence: snapshot.sequence,
             observed_at: snapshot

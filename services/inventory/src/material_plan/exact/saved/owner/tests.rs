@@ -66,10 +66,7 @@ fn buy(demand: Uuid, supplier: Uuid, value: &str, unit: &str, increment: &str) -
 
 #[test]
 fn converts_partial_lots_against_frozen_increments_without_rounding() {
-    let qty = |value: &str, unit: &str| Quantity {
-        value: value.into(),
-        unit: unit.into(),
-    };
+    let qty = |value: &str, unit: &str| Quantity::parse(value, unit).unwrap();
     let case = qty("1", "CASE");
     let each = qty("1", "EA");
     let frozen = Pack {
@@ -411,7 +408,7 @@ async fn mongo_admits_exact_plans_and_replays_allocations() {
     let mut zero = input.clone();
     for leaf in &mut zero.leaves {
         leaf.covered_stock = leaf.gross_stock.clone();
-        leaf.net_shortage_stock.value = "0".into();
+        leaf.net_shortage_stock.value = erp4us_values::Decimal::ZERO;
         leaf.demand_id = None;
     }
     let (covered_id, _) = admit(&owner, &headers, covered, zero.clone())

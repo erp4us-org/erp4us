@@ -2,6 +2,7 @@ use super::{
     super::relay::{checked_handoff, project},
     Allocation, Leaf, Line,
 };
+use crate::values::{MICRO, StockQuantity};
 use crate::{
     material_plan::{
         CONFLICT, PlanPath, UNAVAILABLE, admitted_path,
@@ -141,10 +142,7 @@ pub(super) fn buy_evidence(
     else {
         return Err(StatusCode::NOT_FOUND);
     };
-    let from = Quantity {
-        value: "1".into(),
-        unit: purchase.unit.clone(),
-    };
+    let from = Quantity::from_micros(MICRO, purchase.unit.as_str()).ok_or(UNAVAILABLE)?;
     let conversion = Conversion {
         kind: if pack.is_some() {
             "fixed-pack"

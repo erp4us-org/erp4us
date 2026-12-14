@@ -2,6 +2,7 @@
 //! Allocation and settlement are immutable ledger facts. Only a settlement
 //! referencing this allocation can release or consume its held quantity.
 use super::{Reject, journal, stock, store};
+use crate::values::count_unit;
 use crate::{netting::Item, stock_admission};
 use erp4us_identity::Scope;
 use futures_util::FutureExt;
@@ -156,7 +157,7 @@ fn allocation(row: &Document, reservation_id: Uuid) -> Result<Allocation> {
         reservation_id,
         location_id: hold.location_id,
         item: hold.item,
-        unit: "EA",
+        unit: count_unit(),
         requested: hold.requested.to_string(),
         allocated: allocated.to_string(),
         shortage: (hold.requested - allocated).to_string(),

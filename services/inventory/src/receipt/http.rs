@@ -6,6 +6,7 @@ use super::{
     mongo::{self, Allocation, Intent, Post, Prepare, Saved, Store},
     source::{READ_PERMISSION, verified_scope},
 };
+use crate::values::count_unit;
 use crate::warehouse::purchase_receipt::CountState;
 use axum::{
     Json, Router,
@@ -425,7 +426,7 @@ impl AllocationView {
             purchase_line_id: binding.purchase.line,
             sku: row.stock.item.sku.clone(),
             revision: row.stock.item.revision.clone(),
-            unit: "EA",
+            unit: count_unit(),
             through_receipt_sequence: allocation.sequence,
             receipt_allocated_pieces: allocation.allocated.to_string(),
             line_open_pieces: allocation.open.to_string(),

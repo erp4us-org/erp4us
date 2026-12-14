@@ -3,6 +3,7 @@
 
 use super::{IssuedLine, Organization, PurchaseLine, Reject};
 use crate::netting::Item;
+use crate::values::count_unit;
 use erp4us_identity::Scope;
 use erp4us_procurement::{PurchaseLineKey, PurchaseReceiptSource};
 use uuid::Uuid;
@@ -31,7 +32,7 @@ impl Selected {
             plan: self.plan,
             purchase: self.purchase,
             item: &self.item,
-            unit: "EA",
+            unit: count_unit(),
             ordered: self.ordered,
         }
     }

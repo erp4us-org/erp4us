@@ -3,6 +3,7 @@
 use super::{Bom, Quantity, id, object, required_revision};
 use crate::exact_stock::{MICRO, STOCK_LIMIT};
 use crate::material_plan::{Item, UNAVAILABLE};
+use crate::values::StockQuantity;
 use axum::http::StatusCode;
 use mongodb::bson::{self, Document};
 use serde::{Deserialize, Serialize};
@@ -166,6 +167,10 @@ struct Pack {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a short-lived wire tag; `make` carries no data"
+)]
 enum Sourcing {
     Make,
     Buy {

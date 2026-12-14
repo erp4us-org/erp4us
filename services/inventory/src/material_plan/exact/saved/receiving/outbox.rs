@@ -1,4 +1,5 @@
 use super::{Lot, Quantity, RECEIPTS, Reject, VERSION, field};
+use crate::values::StockQuantity;
 use crate::{
     material_plan::handoff::{DEADLINE, Handoff, MAX_PAYLOAD, SOURCE},
     netting::Item,

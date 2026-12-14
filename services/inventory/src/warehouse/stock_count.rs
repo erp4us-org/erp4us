@@ -1,6 +1,7 @@
 //! A count freezes physical evidence; only a separate reconciliation can
 //! post its signed variance. Both commands serialize with located writers.
 use super::{Layout, Reject, journal, stock, store};
+use crate::values::count_unit;
 use crate::{netting::Item, stock_admission};
 use erp4us_identity::Scope;
 use futures_util::{FutureExt, TryStreamExt};
@@ -16,7 +17,6 @@ use uuid::Uuid;
 const SCHEMA: i32 = 1;
 const WAREHOUSE_INDEX: &str = "stock_counts_warehouse_v1";
 const POSITION_INDEX: &str = "stock_counts_position_v1";
-const UNIT: &str = "EA";
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,7 +111,7 @@ impl Saved {
 
     fn decode(row: Document) -> Result<Self> {
         let saved: Self = bson::from_document(row).map_err(Error::custom)?;
-        if saved.schema_version != SCHEMA || saved.observation.unit != UNIT {
+        if saved.schema_version != SCHEMA || saved.observation.unit != count_unit() {
             return Err(Error::custom("Unsupported stock count"));
         }
         Ok(saved)
@@ -137,8 +137,7 @@ pub(super) struct Movement {
 }
 
 pub(super) fn quantity(text: &str) -> Option<i32> {
-    let value: i32 = text.parse().ok()?;
-    (value >= 0 && value.to_string() == text).then_some(value)
+    crate::values::count_or_zero(text, i32::MAX)
 }
 
 fn counts(db: &Database) -> Collection<Document> {
@@ -313,7 +312,7 @@ async fn record_once(
         count_id: command.count_id,
         warehouse_id: warehouse,
         position: command.position.clone(),
-        unit: UNIT.to_owned(),
+        unit: count_unit().to_owned(),
         snapshot: command.snapshot,
         expected_physical: balance.physical.to_string(),
         expected_reserved: balance.reserved.to_string(),
@@ -458,7 +457,7 @@ async fn reconcile_once(
         count_id,
         warehouse_id: warehouse,
         position: count.position,
-        unit: UNIT.to_owned(),
+        unit: count_unit().to_owned(),
         snapshot: count.snapshot,
         recorded_at: journal::timestamp(now)?,
         actor: scope.actor,

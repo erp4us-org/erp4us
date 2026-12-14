@@ -2,6 +2,7 @@
 //! quantities reach Inventory's balance writer.
 
 use super::{Reject, http::bounded_with, journal, stock, store};
+use crate::values::count_unit;
 use crate::{netting, owner_http, preview, query::Inventory, stock_admission};
 use axum::{
     Extension, Json, Router,
@@ -107,7 +108,7 @@ impl Completion {
             || self.organization_id != scope.organization
             || self.warehouse_id.is_nil()
             || self.location_id.is_nil()
-            || self.unit != "EA"
+            || self.unit != count_unit()
             || !(1..=32).contains(&self.inputs.len())
         {
             return Err(UNAVAILABLE);
@@ -413,7 +414,7 @@ async fn apply(
         location_id: batch.location,
         posted_at: journal::timestamp(at)?,
         posted_by: scope.actor,
-        unit: "EA".to_owned(),
+        unit: count_unit().to_owned(),
         movements,
     })
 }

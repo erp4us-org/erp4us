@@ -1,6 +1,7 @@
 //! Explain the committed net plan, without querying live stock or purchases.
 
 use super::{PathError, Plan, READ, UNAVAILABLE, key, require_legacy};
+use crate::values::count_unit;
 use crate::{
     netting::{self, Item, NetRow, Node},
     query::{Inventory, authorize},
@@ -142,7 +143,7 @@ fn explain(
         created_at: plan.created_at,
         source_event_id: plan.source_event_id,
         material_plan_path: format!("/v1/inventory/reservations/{order}/{line}/material-plan"),
-        unit: "EA",
+        unit: count_unit(),
         current_allocation: "not_evaluated",
         expected_open_purchase_supply: "not_evaluated",
         shortages,
@@ -181,7 +182,7 @@ pub(crate) fn decode(
         || plan.id.is_nil()
         || plan.source_event_id.is_nil()
         || plan.warehouse_id.is_nil()
-        || plan.unit != "EA"
+        || plan.unit != count_unit()
         || OffsetDateTime::parse(&plan.created_at, &Rfc3339).is_err()
     {
         return Err(Invalid);

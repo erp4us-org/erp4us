@@ -2,6 +2,7 @@
 
 use super::{Bson, Document, Item, UNAVAILABLE, bson};
 use crate::exact_stock::Quantity;
+use crate::values::StockQuantity;
 use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;

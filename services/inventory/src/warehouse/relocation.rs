@@ -2,6 +2,7 @@
 //! Holds, the unlocated pool and ownership stay untouched: only free
 //! physical stock moves from one bin to another.
 use super::{Layout, Reject, journal, stock, store};
+use crate::values::count_unit;
 use crate::{netting::Item, stock_admission};
 use erp4us_identity::Scope;
 use futures_util::FutureExt;
@@ -264,7 +265,7 @@ pub(super) async fn get(
                 .map_err(Error::custom)?,
         )?,
         item: Item { sku, revision },
-        unit: "EA",
+        unit: count_unit(),
         quantity: intent
             .get_i32("quantity")
             .map_err(Error::custom)?

@@ -1,4 +1,5 @@
 use super::{Reject, stock, stock_run, store};
+use crate::values::count_unit;
 use erp4us_identity::Scope;
 use mongodb::{
     ClientSession, Database, IndexModel,
@@ -375,7 +376,7 @@ impl Movement {
             recorded_at: timestamp(at)?,
             actor: string(intent, "actor")?,
             item: Item::read(item_key)?,
-            unit: "EA",
+            unit: count_unit(),
             quantity: quantity.to_string(),
             warehouse_delta: warehouse_delta.to_string(),
             source: Some(source),
@@ -410,7 +411,7 @@ impl Movement {
                 recorded_at: timestamp(at)?,
                 actor: string(document, "actor")?,
                 item: Item::read(key.get_document("stock").map_err(Error::custom)?)?,
-                unit: "EA",
+                unit: count_unit(),
                 quantity: quantity.to_string(),
                 warehouse_delta: quantity.to_string(),
                 source: (quantity < 0).then(bin),
@@ -456,7 +457,7 @@ impl Movement {
             recorded_at: timestamp(at)?,
             actor: string(document, "actor")?,
             item: Item::read(key.get_document("stock").map_err(Error::custom)?)?,
-            unit: "EA",
+            unit: count_unit(),
             quantity: quantity.to_string(),
             warehouse_delta: quantity.to_string(),
             source: (quantity < 0).then_some(Endpoint {
@@ -496,7 +497,7 @@ impl Endpoint {
 
 impl Item {
     pub(super) fn read(key: &Document) -> Result<Self> {
-        if key.get_str("unit") != Ok("EA") {
+        if key.get_str("unit") != Ok(count_unit()) {
             return Err(Error::custom("Unsupported recorded movement unit"));
         }
         if let Some(article_id) = uuid(key, "articleId")? {

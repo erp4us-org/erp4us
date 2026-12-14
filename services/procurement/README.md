@@ -43,6 +43,7 @@ checks call Master Data (`master-data:8080`) with the caller's bearer, so the ca
 | `PROCUREMENT_MONGO_URI` | all | MongoDB (replica set, own `procurement` database) |
 | `PROCUREMENT_TENANT_ID`, `PROCUREMENT_ORGANIZATION_ID` | workers, stdin adapter | Scope the worker serves |
 | `ERP4US_IDENTITY_POLICY`, `ERP4US_ISSUER_JWKS` | serve | Grants and token verification keys |
+| `PROCUREMENT_COUNT_UNIT` | all | Unit of whole-piece lines (default `EA`); must match Sales and Inventory |
 | `ERP4US_BIND` / `ERP4US_PROCUREMENT_PORT` | serve | Listen address (default `127.0.0.1:8094`) |
 | `NATS_URL`, `NATS_PASSWORD` | workers | Broker connection |
 | `ERP4US_PROCUREMENT_BUDGET_POLICY` | serve | Path to a budget policy (`contracts/schemas/procurement-budget-policy-v1.json`); absent = no approvals possible |

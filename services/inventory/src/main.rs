@@ -42,6 +42,7 @@ mod receipt_transport_fixture;
 mod stock_admission;
 mod stock_identity;
 mod stock_threshold;
+mod values;
 mod warehouse;
 
 #[derive(Deserialize)]
@@ -59,12 +60,7 @@ enum Command {
     #[serde(rename = "cancel-stock-line.v1")]
     Cancel { order_id: Uuid, line_id: Uuid },
 }
-#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
-enum Unit {
-    #[default]
-    #[serde(rename = "EA")]
-    Each,
-}
+use values::CountUnit as Unit;
 #[derive(Serialize)]
 struct Allocation {
     reserved: i32,
@@ -181,7 +177,7 @@ async fn run() -> Result<(), &'static str> {
                 line_id,
                 warehouse_id,
                 article_id,
-                unit: Unit::Each,
+                unit: Unit,
                 quantity,
             } => {
                 if quantity <= 0 {
@@ -192,7 +188,7 @@ async fn run() -> Result<(), &'static str> {
                 stock_key.extend(doc! {
                     "warehouseId": warehouse_id.to_string(),
                     "articleId": article_id.to_string(),
-                    "unit": "EA",
+                    "unit": values::count_unit(),
                 });
                 let allocation = reserve(db, key, stock_key, quantity)
                     .await
@@ -296,6 +292,10 @@ async fn main() -> ExitCode {
     if mode.is_some()
         && let Err(error) = telemetry::init_json()
     {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(error) = values::configure() {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }

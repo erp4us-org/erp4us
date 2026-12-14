@@ -36,7 +36,33 @@ pub(super) struct Terms {
     #[serde(deserialize_with = "object")]
     quantity: Quantity,
     #[serde(deserialize_with = "object")]
-    unit_price: UnitPrice,
+    unit_price: QuotePrice,
+}
+
+/// A quoted price as the wire carries it. An unsupported currency is a malformed request;
+/// a basis that is not positive in the quoted unit is a rule failure of [`Terms::calculate`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QuotePrice {
+    amount: Decimal,
+    #[serde(deserialize_with = "quote_currency")]
+    currency: Currency,
+    #[serde(deserialize_with = "object")]
+    per: Quantity,
+}
+
+impl QuotePrice {
+    fn exact(&self) -> Option<UnitPrice> {
+        UnitPrice::new(self.amount, self.currency, self.per.clone()).ok()
+    }
+}
+
+fn quote_currency<'de, D: Deserializer<'de>>(input: D) -> Result<Currency, D::Error> {
+    let currency = Currency::deserialize(input)?;
+    values::quote_currencies()
+        .and_then(|currencies| currencies.check_currency(currency))
+        .map(|()| currency)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Deserialize)]
@@ -167,7 +193,7 @@ impl Calculation {
     /// Recomputes the saved line from its own terms and stock quantity.
     fn validate_saved_rounding(&self) -> Result<(), Failure> {
         let policy = self.saved_policy()?;
-        let price = &self.terms.unit_price;
+        let price = &self.terms.unit_price.exact().ok_or(Failure::Unavailable)?;
         let priced = if price.per.unit == self.terms.quantity.unit {
             &self.terms.quantity
         } else {
@@ -359,7 +385,7 @@ impl Terms {
         policy: Policy,
     ) -> Result<Calculation, Failure> {
         let conversion = evidence.conversion()?;
-        let price = &self.unit_price;
+        let price = &self.unit_price.exact().ok_or(Failure::Invalid)?;
         if self.quote_reference.trim().is_empty()
             || self.quote_reference.chars().count() > 240
             || self.quote_reference.chars().any(char::is_control)
@@ -367,9 +393,6 @@ impl Terms {
             || conversion.values.check_positive(&self.quantity).is_err()
             || conversion.values.check_positive(&price.per).is_err()
             || price.amount.is_negative()
-            || values::quote_currencies()
-                .and_then(|currencies| currencies.check_currency(price.currency))
-                .is_err()
         {
             return Err(Failure::Invalid);
         }
@@ -458,11 +481,16 @@ mod tests {
             ("/terms/quantity/value", "0.5"),
             ("/terms/quantity/value", "999999999999999999"),
             ("/terms/unit_price/per/value", "0.5"),
+            ("/terms/unit_price/per/value", "0"),
+            ("/terms/quantity/value", "0"),
         ] {
             let mut change = calculation.clone();
             *change.pointer_mut(field).unwrap() = json!(invalid);
             assert_eq!(calculate(&change), Err(Failure::Invalid), "{field}");
         }
+        let mut unsupported = calculation.clone();
+        unsupported["terms"]["unit_price"]["currency"] = json!("JPY");
+        assert!(serde_json::from_value::<Terms>(unsupported["terms"].clone()).is_err());
         let mut overflow = calculation;
         overflow["terms"]["unit_price"]["amount"] = json!("999999999999999999");
         overflow["terms"]["unit_price"]["per"]["value"] = json!("1");

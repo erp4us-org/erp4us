@@ -166,11 +166,7 @@ async fn close_once(
     if !command.matches(&original) {
         return Err(Error::custom(Reject::Conflict));
     }
-    let allocated = original
-        .allocated
-        .parse::<i32>()
-        .ok()
-        .filter(|value| (0..=1000).contains(value))
+    let allocated = crate::values::count_or_zero(&original.allocated, 1000)
         .ok_or_else(|| Error::custom("Invalid recorded allocation"))?;
     let (_, physical_delta) = command.action.deltas(allocated)?;
     let layout =

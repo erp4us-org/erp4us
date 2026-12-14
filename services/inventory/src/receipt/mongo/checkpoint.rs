@@ -4,6 +4,7 @@ use super::{
     row_key, sales_key,
 };
 use crate::receipt::add;
+use crate::values::count_unit;
 use mongodb::options::Hint;
 
 const MAX_TIMING_RECEIPTS: i32 = 50;
@@ -88,7 +89,7 @@ impl Store {
         if issued.scope != sales.scope
             || issued.purchase != selection.purchase
             || issued.actor != selection.actor
-            || issued.unit != "EA"
+            || issued.unit != count_unit()
             || !issued.item.valid()
         {
             return Err(Reject::InvalidSource.into());

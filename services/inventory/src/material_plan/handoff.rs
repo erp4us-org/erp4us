@@ -1,4 +1,5 @@
 use super::{CONFLICT, Plan, READ, UNAVAILABLE, key, legacy_record, plan_filter};
+use crate::values::count_unit;
 use crate::{
     netting::{Item, positive},
     preview::{self, Warehouse},
@@ -84,7 +85,7 @@ impl Contract for NettedPlan {
             || !(1..=MAX_ROWS).contains(&self.buy_rows.len())
             || self.buy_rows.iter().any(|row| {
                 !row.item.valid()
-                    || row.unit != "EA"
+                    || row.unit != count_unit()
                     || positive(&row.pieces).is_none()
                     || !seen.insert(&row.item)
             })
@@ -100,7 +101,7 @@ impl NettedPlan {
         self.bom.sku == preview::AUTOMATION_PRODUCT
             && self.bom.revision == preview::AUTOMATION_REVISION
             && matches!(self.buy_rows.as_slice(), [row] if row.item.sku == "NM2-AUT-00001"
-                && row.item.revision.is_none() && row.unit == "EA" && row.pieces == "4")
+                && row.item.revision.is_none() && row.unit == count_unit() && row.pieces == "4")
     }
 
     fn project(plan: &Plan) -> Self {

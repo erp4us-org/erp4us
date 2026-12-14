@@ -1,5 +1,6 @@
 use super::{Binding, Lot, Progress, Quantity, Reject, VERSION, field, quantity, record};
 pub(super) use crate::exact_stock::Balance;
+use crate::values::StockQuantity;
 use crate::{
     material_plan::{PlanPath, admitted_path, key, plans},
     stock_admission::{Denied, exact},
@@ -33,14 +34,14 @@ pub(super) async fn increase(
     session: &mut ClientSession,
 ) -> Result<Balance> {
     let increment = &lot.binding.source.conversion.stock_increment;
-    let fresh = exact::lock(db, stock, &increment.unit, session).await?;
+    let fresh = exact::lock(db, stock, increment.unit.as_str(), session).await?;
     let balances = db.collection::<Document>(BALANCES);
     let id = stock.balance_id();
     let invalid = || Error::custom(Reject::InvalidState);
     let mut balance = if fresh {
         let checked_plan = checked_zero_coverage_plan(db, stock, lot, session).await?;
         exact::prove_empty(db, stock, checked_plan.as_ref(), session).await?;
-        let zero = quantity(0, &increment.unit).ok_or_else(invalid)?;
+        let zero = quantity(0, increment.unit.as_str()).ok_or_else(invalid)?;
         Balance {
             on_hand: zero.clone(),
             available: zero,
@@ -68,7 +69,7 @@ pub(super) async fn increase(
     if physical < available + held {
         return Err(invalid());
     }
-    balance.on_hand = quantity(physical, &increment.unit).ok_or_else(invalid)?;
+    balance.on_hand = quantity(physical, increment.unit.as_str()).ok_or_else(invalid)?;
     let row = balance.document(&id)?;
     if fresh {
         balances.insert_one(row).session(session).await?;
