@@ -17,6 +17,7 @@ erp4us-messaging.workspace = true
 erp4us-owner-http = { workspace = true, features = ["hyper-transport", "response-headers", "problem"] }
 erp4us-partner-catalog.workspace = true
 erp4us-service-runtime.workspace = true
+erp4us-values.workspace = true
 futures-util = { version = "=0.3.32", optional = true }
 mongodb = "=3.10.2"
 serde.workspace = true

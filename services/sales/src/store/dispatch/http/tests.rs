@@ -1,5 +1,9 @@
 use super::*;
-use crate::store::dispatch::{VerifiedShipComplete, persistence::DispatchStore, tests::fixture};
+use crate::store::dispatch::{
+    VerifiedShipComplete,
+    persistence::DispatchStore,
+    tests::{fixture, six},
+};
 use axum::{body::Body, http::Method, serve::Listener};
 use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use http_body_util::BodyExt;
@@ -461,7 +465,7 @@ pub(in crate::store::dispatch) async fn prove_acceptance(
     for (changed, code) in [
         (
             Request {
-                pieces: 6,
+                pieces: six(),
                 ..request
             },
             "ship_complete_required",

@@ -3,7 +3,7 @@ use crate::store::{
     Confirm, ConfirmOrder, Insert,
     dispatch::{
         http,
-        tests::{fixture, new_dispatch},
+        tests::{fixture, new_dispatch, six},
     },
 };
 use mongodb::{
@@ -258,7 +258,7 @@ async fn mongo_commits_one_pending_dispatch_and_recovers_after_an_uncertain_inse
         (request, Some(mismatched_terms), Reject::DispatchIneligible),
         (
             Request {
-                pieces: 6,
+                pieces: six(),
                 ..request
             },
             Some(terms),
@@ -341,7 +341,7 @@ async fn mongo_commits_one_pending_dispatch_and_recovers_after_an_uncertain_inse
             ..request
         },
         Request {
-            pieces: 6,
+            pieces: six(),
             ..request
         },
         Request {

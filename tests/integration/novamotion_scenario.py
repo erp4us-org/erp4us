@@ -89,8 +89,9 @@ def seed_order(customer):
     assert confirmed["status"] == "confirmed" and confirmed["customer"]["id"] == customer["id"]
     line = confirmed["line"]
     assert {key: line[key] for key in product} == product
-    assert (line["unit"], line["unit_price"]) == ("EA", "2490.00")
-    assert (confirmed["total"], confirmed["currency"]) == ("24900.00", "EUR")
+    assert line["unit_price"] == {"amount": "2490", "currency": "EUR", "per": {"value": "1", "unit": "EA"}}
+    assert line["net"] == confirmed["total"] == {"amount": "24900.00", "currency": "EUR"}
+    assert confirmed["currency"] == "EUR"
     call(path, origin=SALES, scope=FOREIGN_SCOPES[0], statuses=(403,))
     call(path, origin=SALES, scope=FOREIGN_SCOPES[1], statuses=(404,))
     return confirmed

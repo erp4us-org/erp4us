@@ -44,7 +44,7 @@ def committed_reservation(order):
 
 def confirmed(customer_id, sku):
     status, _, body = post({"id": str(uuid4()), "customer_id": customer_id, "sku": sku,
-                            "product_revision": "A", "pieces": "10"})
+                            "product_revision": "A", "quantity": {"value": "10", "unit": "EA"}})
     assert status == 201
     command = {"command_id": str(uuid4()), "expected_revision": 1}
     status, _, order = request(f"{ORDERS}/{body['id']}/confirmation", json.dumps(command).encode(), origin=SALES)

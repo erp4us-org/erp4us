@@ -48,6 +48,10 @@ PRODUCTION_OVERLAY = "tests/integration/compose.automation-production.yaml"
 DISPATCH_OVERLAY = "tests/integration/compose.automation-dispatch.yaml"
 
 
+def eur(amount):
+    return {"amount": amount, "currency": "EUR"}
+
+
 def call(origin, path, *, subject, scope, expected=200, body=None):
     data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
     # Compose restarts and replay can span the lifetime of a fixture token.
@@ -641,9 +645,9 @@ def verify_scoped_demo(plan, scope, timber, receiving_path, purchase_path, statu
 
     saved_order = owner(SALES, f"{ORDERS}/{plan['order_id']}")[1]
     draft = {"id": str(uuid4()), "customer_id": saved_order["customer"]["id"],
-             "sku": SKU, "product_revision": REVISION, "pieces": "1"}
+             "sku": SKU, "product_revision": REVISION, "quantity": {"value": "1", "unit": "EA"}}
     saved = owner(SALES, ORDERS, status=201, body=draft)[1]
-    assert (saved["id"], saved["status"], saved["total"]) == (draft["id"], "draft", PRICE)
+    assert (saved["id"], saved["status"], saved["total"]) == (draft["id"], "draft", eur(PRICE))
     assert owner(SALES, ORDERS, body=draft)[1] == saved
     detail = f"{ORDERS}/{draft['id']}"
     owner(SALES, detail + "/confirmation", status=403,
@@ -1222,7 +1226,9 @@ def main():
     ]
     v1_detail = f"{ORDERS}/{v1_fixture_id('order')}"
     v1_order = call(SALES, v1_detail, **legacy)
-    assert v1_order["status"] == "confirmed" and v1_order["total"] == "24900.00"
+    # Stored before exact values; Sales reads it in the current shape.
+    assert v1_order["status"] == "confirmed" and v1_order["total"] == eur("24900.00")
+    assert v1_order["line"]["quantity"] == {"value": "10", "unit": "EA"}
 
     seed(timber[1], rejection="requires NovaMotion Automation scope")
     seed(scope[1], rejection="Author the Automation BOM revision")
@@ -1242,7 +1248,7 @@ def main():
     customer = call(MASTER_DATA, f"/v1/partners/{customer_id}", **seller)
     assert customer["code"] == "NM2-AUT-CUSTOMER-002"
     draft = {"id": str(uuid4()), "customer_id": customer_id,
-             "sku": SKU, "product_revision": REVISION, "pieces": "3"}
+             "sku": SKU, "product_revision": REVISION, "quantity": {"value": "3", "unit": "EA"}}
     if dispatch_enabled():
         draft["shipment_terms"] = "ship-complete"
     detail = f"{ORDERS}/{draft['id']}"
@@ -1255,10 +1261,11 @@ def main():
     saved = call(SALES, ORDERS, **seller, body=draft, expected=201)
     assert saved["id"] == draft["id"] and saved["status"] == "draft" and saved["revision"] == 1
     assert saved["customer"]["id"] == customer_id and saved["customer"]["profile"] == customer["profile"]
-    assert (saved["currency"], saved["total"]) == ("EUR", "3870.00")
+    assert (saved["currency"], saved["total"]) == ("EUR", eur("3870.00"))
     line = saved["line"]
     assert (line["sku"], line["product_revision"], line["name"]) == (SKU, REVISION, bom["name"])
-    assert (line["pieces"], line["unit"], line["unit_price"]) == ("3", "EA", PRICE)
+    assert line["quantity"] == {"value": "3", "unit": "EA"} and line["net"] == eur("3870.00")
+    assert line["unit_price"] == {"amount": "1290", "currency": "EUR", "per": {"value": "1", "unit": "EA"}}
 
     seed(scope[1])
     assert call(MANUFACTURING, PRODUCTS, **seller) == priced
@@ -1266,12 +1273,12 @@ def main():
     assert call(MANUFACTURING, preview, **planner, body=demand) == plan
     assert call(SALES, ORDERS, **seller, body=draft) == saved
     if dispatch_enabled():
-        call(SALES, ORDERS, **seller, body={**draft, "pieces": "4"}, expected=422)
+        call(SALES, ORDERS, **seller, body={**draft, "quantity": {"value": "4", "unit": "EA"}}, expected=422)
         # A valid draft without shipment terms still conflicts with the saved command.
         conflict = draft.copy()
         del conflict["shipment_terms"]
     else:
-        conflict = {**draft, "pieces": "4"}
+        conflict = {**draft, "quantity": {"value": "4", "unit": "EA"}}
     call(SALES, ORDERS, **seller, body=conflict, expected=409)
     call(SALES, f"{detail}/confirmation", **seller, expected=403,
          body={"command_id": str(uuid4()), "expected_revision": 1})

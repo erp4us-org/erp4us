@@ -10,6 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use erp4us_identity::Scope;
+use erp4us_values::{Quantity, ValueError};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -41,7 +42,30 @@ pub(crate) struct OfferInput {
     customer_id: Uuid,
     sku: String,
     product_revision: String,
+    quantity: Quantity,
+}
+
+/// A stored quotation input from before Sales used exact values.
+#[derive(Deserialize)]
+pub(crate) struct LegacyOfferInput {
+    #[serde(with = "uuid::serde::hyphenated")]
+    customer_id: Uuid,
+    sku: String,
+    product_revision: String,
     pieces: String,
+}
+
+impl TryFrom<LegacyOfferInput> for OfferInput {
+    type Error = ValueError;
+
+    fn try_from(old: LegacyOfferInput) -> Result<Self, ValueError> {
+        Ok(Self {
+            customer_id: old.customer_id,
+            sku: old.sku,
+            product_revision: old.product_revision,
+            quantity: Quantity::parse(&old.pieces, "EA")?,
+        })
+    }
 }
 
 impl OfferInput {
@@ -56,13 +80,14 @@ impl OfferInput {
             customer_id: self.customer_id,
             sku: self.sku.clone(),
             product_revision: self.product_revision.clone(),
-            pieces: self.pieces.clone(),
+            quantity: self.quantity.clone(),
             shipment_terms: None,
         };
-        let quantity = input.quantity().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        if !input.is_valid() {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
         let (customer, product) = catalog::resolve(headers, scope, &input).await?;
-        CommercialSnapshot::new(&input, quantity, customer, product)
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+        CommercialSnapshot::new(&input, customer, product).ok_or(StatusCode::SERVICE_UNAVAILABLE)
     }
 }
 

@@ -3,11 +3,12 @@ use crate::{netting, owner_http};
 use axum::http::{HeaderValue, StatusCode, uri::Authority};
 use erp4us_identity::Scope;
 use erp4us_owner_http::{
-    AsyncScopedTransport, Method, Request, Scope as OwnerScope,
+    Method, Request, Scope as OwnerScope,
     hyper_transport::{JsonResponseError, check_no_store_json_response},
 };
-use erp4us_sales::{AsyncClient, Error, Order, OrderState, Pieces, Unit};
+use erp4us_sales::{Pieces, Unit};
 use erp4us_service_runtime::config::{self, ConfigError};
+use erp4us_values::Quantity;
 use serde::Deserialize;
 use std::io;
 use uuid::Uuid;
@@ -30,8 +31,32 @@ pub(crate) fn sales_peer() -> io::Result<Option<Authority>> {
     }
 }
 
+/// The Sales order fields admission needs. Sales lines carry an exact quantity.
+#[derive(Deserialize)]
+struct OrderSnapshot {
+    id: Uuid,
+    status: String,
+    revision: u32,
+    #[serde(default)]
+    confirmation_event_id: Option<Uuid>,
+    line: OrderLine,
+}
+
+#[derive(Deserialize)]
+struct OrderLine {
+    id: Uuid,
+    sku: String,
+    product_revision: String,
+    quantity: Quantity,
+    #[serde(default)]
+    shipment_terms: Option<String>,
+}
+
+/// Same bound the Sales client library applied to an order read.
+const ORDER_READ_MAX_BYTES: usize = 32 * 1024;
+
 fn eligible(
-    snapshot: Order,
+    snapshot: OrderSnapshot,
     order: Uuid,
     line: Uuid,
     revision: u32,
@@ -42,21 +67,26 @@ fn eligible(
     if snapshot.line.id != line {
         return Err(StatusCode::NOT_FOUND);
     }
-    if snapshot.state.revision() != revision || snapshot.line.shipment_terms.is_some() {
+    let confirmation_event_id = match (
+        snapshot.status.as_str(),
+        snapshot.revision,
+        snapshot.confirmation_event_id,
+    ) {
+        ("confirmed", 2, Some(event)) if !event.is_nil() => event,
+        ("draft", 1, None) => return Err(StatusCode::CONFLICT),
+        _ => return Err(UNAVAILABLE),
+    };
+    if snapshot.revision != revision || snapshot.line.shipment_terms.is_some() {
         return Err(StatusCode::CONFLICT);
     }
-    let OrderState::Confirmed {
-        confirmation_event_id,
-        ..
-    } = snapshot.state
-    else {
-        return Err(StatusCode::CONFLICT);
-    };
     let item = netting::Item {
         sku: snapshot.line.sku,
         revision: Some(snapshot.line.product_revision),
     };
-    let requested = netting::positive(snapshot.line.pieces.as_str())
+    let quantity = snapshot.line.quantity;
+    let requested = (quantity.unit.as_str() == "EA")
+        .then(|| netting::positive(&quantity.value.to_string()))
+        .flatten()
         .filter(|quantity| *quantity <= 1000)
         .ok_or(UNAVAILABLE)?;
     if !item.valid() {
@@ -80,20 +110,29 @@ pub(crate) async fn read_confirmed(
     line: Uuid,
     revision: u32,
 ) -> Result<ConfirmedLine, StatusCode> {
-    let scope = OwnerScope {
-        tenant_id: scope.tenant,
-        organization_id: scope.organization,
-    };
     let peer = owner_http::peer(peer.as_str(), peer.as_str())?;
-    let transport = AsyncScopedTransport::new(scope, |scope, request, max_bytes| {
-        peer.send(&bearer, scope, request, max_bytes, &[200])
-    });
-    let snapshot = AsyncClient::with_transport(transport)
-        .order(order)
-        .await
+    let request = Request {
+        method: Method::Get,
+        path: format!("/v1/sales/orders/{order}"),
+        query: None,
+        body: None,
+    };
+    let reply = peer
+        .send(
+            &bearer,
+            OwnerScope {
+                tenant_id: scope.tenant,
+                organization_id: scope.organization,
+            },
+            request,
+            ORDER_READ_MAX_BYTES,
+            &[200],
+        )
+        .await;
+    let snapshot: OrderSnapshot = check_no_store_json_response(reply, ORDER_READ_MAX_BYTES, &[200])
         .map_err(|error| match error {
-            Error::Forbidden => StatusCode::FORBIDDEN,
-            Error::NotFound => StatusCode::NOT_FOUND,
+            JsonResponseError::Status(403) => StatusCode::FORBIDDEN,
+            JsonResponseError::Status(404) => StatusCode::NOT_FOUND,
             _ => UNAVAILABLE,
         })?;
     eligible(snapshot, order, line, revision)
@@ -188,6 +227,64 @@ mod tests {
     use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
     use serde_json::json;
     use tokio::{net::TcpListener, task::JoinSet};
+
+    #[test]
+    fn confirmed_order_line_uses_the_exact_sales_quantity() {
+        let (order, line, event) = (Uuid::from_u128(4), Uuid::from_u128(5), Uuid::from_u128(6));
+        let snapshot = json!({
+            "id": order, "status": "confirmed", "revision": 2,
+            "confirmed_at": "2026-12-01T09:00:00Z", "confirmation_event_id": event,
+            "line": {
+                "id": line, "sku": "PART-1", "product_revision": "A", "name": "Part",
+                "quantity": {"value": "10", "unit": "EA"},
+                "unit_price": {"amount": "1.5", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+                "net": {"amount": "15.00", "currency": "EUR"},
+            },
+            "currency": "EUR", "total": {"amount": "15.00", "currency": "EUR"},
+        });
+        let read = |value: &serde_json::Value| {
+            eligible(
+                serde_json::from_value(value.clone()).unwrap(),
+                order,
+                line,
+                2,
+            )
+        };
+        let confirmed = read(&snapshot).unwrap();
+        assert_eq!(
+            (confirmed.requested, confirmed.confirmation_event_id),
+            (10, event)
+        );
+        for (field, value, expected) in [
+            (
+                "quantity",
+                json!({"value": "1001", "unit": "EA"}),
+                UNAVAILABLE,
+            ),
+            (
+                "quantity",
+                json!({"value": "10", "unit": "KG"}),
+                UNAVAILABLE,
+            ),
+            (
+                "shipment_terms",
+                json!("ship-complete"),
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let mut changed = snapshot.clone();
+            changed["line"][field] = value;
+            assert_eq!(read(&changed).err(), Some(expected), "{field}");
+        }
+        let mut draft = snapshot.clone();
+        draft["status"] = "draft".into();
+        draft["revision"] = 1.into();
+        draft
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmation_event_id");
+        assert_eq!(read(&draft).err(), Some(StatusCode::CONFLICT));
+    }
 
     #[tokio::test]
     async fn partial_line_read_preserves_scope_status_mapping_and_response_bounds() {

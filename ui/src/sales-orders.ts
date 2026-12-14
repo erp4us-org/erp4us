@@ -44,22 +44,30 @@ interface Product {
   name: string;
   price_eur: string;
 }
+interface Quantity {
+  value: string;
+  unit: string;
+}
+interface Money {
+  amount: string;
+  currency: string;
+}
 interface Order {
   id: string;
   customer: Customer;
   status: 'draft' | 'confirmed';
   revision: number;
   currency: string;
-  total: string;
+  total: Money;
   confirmed_at?: string;
   confirmation_event_id?: string;
   line: {
     id: string;
     sku: string;
     product_revision: string;
-    pieces: string;
-    unit_price: string;
-    unit: string;
+    quantity: Quantity;
+    unit_price: Money & { per: Quantity };
+    net: Money;
     shipment_terms?: 'ship-complete';
   };
 }
@@ -188,7 +196,8 @@ async function fetchJson<T>(
           <div class="actions">
             @if (saved(); as order) {
               <p>
-                {{ t()('salesSaved') }}: {{ order.currency }} {{ order.total }}
+                {{ t()('salesSaved') }}: {{ order.currency }}
+                {{ order.total.amount }}
               </p>
               <button type="button" (click)="newDraft()">
                 <svg lucidePlus aria-hidden="true"></svg
@@ -239,8 +248,11 @@ async function fetchJson<T>(
                   <td>
                     {{ order.line.sku }} ({{ order.line.product_revision }})
                   </td>
-                  <td>{{ order.line.pieces }} {{ order.line.unit }}</td>
-                  <td>{{ order.currency }} {{ order.total }}</td>
+                  <td>
+                    {{ order.line.quantity.value }}
+                    {{ order.line.quantity.unit }}
+                  </td>
+                  <td>{{ order.currency }} {{ order.total.amount }}</td>
                   <td>
                     {{
                       t()(
@@ -319,7 +331,7 @@ async function fetchJson<T>(
               {{ order.id }} · {{ order.line.sku }}/{{
                 order.line.product_revision
               }}
-              · {{ order.line.pieces }} {{ order.line.unit }}
+              · {{ order.line.quantity.value }} {{ order.line.quantity.unit }}
             </p>
             @if (preview.access()?.readiness || preview.access()?.runRead) {
               <h3>{{ preview.texts().heading }}</h3>
@@ -352,9 +364,10 @@ async function fetchJson<T>(
             {{ t()('salesReviewConfirmation') }}
           </h2>
           <p>
-            {{ order.customer.name }} · {{ order.line.pieces }}
-            {{ order.line.unit }} × {{ order.line.sku }} · {{ order.currency }}
-            {{ order.total }}
+            {{ order.customer.name }} · {{ order.line.quantity.value }}
+            {{ order.line.quantity.unit }} × {{ order.line.sku }} ·
+            {{ order.currency }}
+            {{ order.total.amount }}
           </p>
           <p>{{ t()('salesConfirmationHelp') }}</p>
           @if (
@@ -648,7 +661,7 @@ export class SalesOrders {
       customer_id: customer.id,
       sku: product.sku,
       product_revision: product.revision,
-      pieces: this.pieces,
+      quantity: { value: this.pieces, unit: 'EA' },
       ...(this.shipComplete
         ? { shipment_terms: 'ship-complete' as const }
         : {}),

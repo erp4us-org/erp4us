@@ -813,6 +813,31 @@ def check_production_stock_posted():
         assert not wire.is_valid({name: value for name, value in event.items() if name != key})
 
 
+def check_sales_values(sales):
+    path = ROOT / "openapi/sales-v1.yaml"
+    example = load(ROOT / "examples/sales/order-exact-values-v1.json")
+    draft = api_validator(sales, "CreateDraft", path=path)
+    order = api_validator(sales, "Order", path=path)
+    offer = api_validator(sales, "QuotationOfferInput", path=path)
+    draft.validate(example["create_draft"])
+    offer.validate({key: example["create_draft"][key]
+                    for key in ("customer_id", "sku", "product_revision", "quantity")})
+    order.validate(example["order"])
+    for quantity in ("3", 3, {"value": "0", "unit": "EA"}, {"value": "1001", "unit": "EA"},
+                     {"value": "1.5", "unit": "EA"}, {"value": "3", "unit": "KG"},
+                     {"value": "03", "unit": "EA"}):
+        assert not draft.is_valid({**example["create_draft"], "quantity": quantity})
+    legacy = {key: value for key, value in example["create_draft"].items() if key != "quantity"}
+    assert not draft.is_valid({**legacy, "pieces": "3"})
+    line = example["order"]["line"]
+    for field, value in (("unit_price", "2490.50"), ("net", "7471.50"),
+                         ("net", {"amount": "7471.5", "currency": "EUR"}),
+                         ("net", {"amount": "7471.50", "currency": "USD"}),
+                         ("unit_price", {**line["unit_price"], "per": {"value": "10", "unit": "EA"}})):
+        assert not order.is_valid({**example["order"], "line": {**line, field: value}})
+    assert not order.is_valid({**example["order"], "total": "7471.50"})
+
+
 def check_dispatch_contracts(sales):
     # The fixtures check the handoff shape and identity links, not live grants or stock effects.
     resource = sales["paths"]["/v1/sales/orders/{order_id}/lines/{line_id}/dispatch"]
@@ -1234,7 +1259,9 @@ check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)
 check_stock_run_apis(manufacturing_api, inventory_api)
 check_production_stock_posted()
-check_dispatch_contracts(yaml.safe_load((ROOT / "openapi/sales-v1.yaml").read_text()))
+sales_api = yaml.safe_load((ROOT / "openapi/sales-v1.yaml").read_text())
+check_dispatch_contracts(sales_api)
+check_sales_values(sales_api)
 check_receipt_contracts(procurement_api, inventory_api)
 supply_path = procurement_api["paths"][
     "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/expected-supply"

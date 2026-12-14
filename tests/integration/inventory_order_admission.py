@@ -324,7 +324,8 @@ def main():
     manage("stop", "inventory-worker")
     try:
         status, _, draft = post({"id": str(uuid4()), "customer_id": customer,
-                                 "sku": SKU, "product_revision": "A", "pieces": "10"})
+                                 "sku": SKU, "product_revision": "A",
+                                 "quantity": {"value": "10", "unit": "EA"}})
         assert status == 201
         inventory(path(draft), 409, method="PUT", body=main_command)
         first, second, west = [confirmed(customer, SKU) for _ in range(3)]

@@ -1,6 +1,7 @@
 """Reconcile a numbered order's partial shipments across the live owners."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 import json
 import os
 from urllib.parse import urlencode
@@ -75,7 +76,7 @@ def verify_combined_directory(order):
     # The two kinds accept independent technical IDs. A colliding UUID must
     # produce two rows, even with a page break between those rows.
     legacy_input = {"id": order_id, "customer_id": order["customer"]["id"],
-                    "sku": SKU, "product_revision": "A", "pieces": "1"}
+                    "sku": SKU, "product_revision": "A", "quantity": {"value": "1", "unit": "EA"}}
     legacy_draft = sales(ORDERS, 201, legacy_input)
     legacy = {"kind": "legacy", "order_number": None, "order": legacy_draft}
     first = combined(order_id=order_id, limit=1)
@@ -209,7 +210,8 @@ def reconcile_broker(order, baseline):
         line = lines[line_id]
         assert envelope["payload"] == {
             "orderId": order["id"], "revision": 2, "lineId": line_id, "sku": line["sku"],
-            "productRevision": line["product_revision"], "unit": "EA", "pieces": line["pieces"],
+            "productRevision": line["product_revision"], "unit": line["quantity"]["unit"],
+            "pieces": line["quantity"]["value"],
         }
         seen[line_id] = message
     assert set(seen) == set(lines)
@@ -265,11 +267,13 @@ def main():
         "id": str(uuid4()),
         "customer_id": next(row["id"] for row in customers["items"] if row["code"] == "CUS-ATLAS"),
         "shipment_terms": "partial-delivery",
-        "lines": [{"sku": sku, "product_revision": "A", "pieces": amount}
+        "lines": [{"sku": sku, "product_revision": "A", "quantity": {"value": amount, "unit": "EA"}}
                   for sku, amount in ((SKU, "10"), ("NM-2000", "3"))],
     }
     draft = sales(PARTIAL, 201, draft_input)
     assert draft["status"] == "draft" and "order_number" not in draft
+    net = sum(Decimal(line["net"]["amount"]) for line in draft["lines"])
+    assert draft["total"] == {"amount": f"{net:.2f}", "currency": "EUR"}
     assert draft == sales(PARTIAL, 200, draft_input)
     order_path = PARTIAL + "/" + draft["id"]
     confirm_path = order_path + "/confirmation"
@@ -303,7 +307,7 @@ def main():
             fact = sales(f"{order_path}/lines/{line['id']}", 200)
             admitted = put(path, 201, layout)[1]
             assert admitted["confirmation_event_id"] == fact["confirmation_event_id"]
-            assert (admitted["sku"], admitted["requested"]) == (line["sku"], line["pieces"])
+            assert (admitted["sku"], admitted["requested"]) == (line["sku"], line["quantity"]["value"])
             assert put(path, 200, layout)[1] == admitted
             inventory(path.removesuffix("/fulfillment") + "/settlement", 409)
     finally:

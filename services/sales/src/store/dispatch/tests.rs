@@ -13,13 +13,18 @@ const DISPATCHER: Scope = Scope {
 };
 const OTHER: Uuid = Uuid::from_u128(100);
 
+pub(super) fn six() -> Decimal {
+    Decimal::new(6, 0).unwrap()
+}
+
 pub(super) fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
     let creator = Scope {
         actor: Uuid::from_u128(4),
         ..DISPATCHER
     };
     let mut order = atlas_draft(creator, "ATLAS", None);
-    let event = delivery::event(creator, order.draft.confirmation_payload(), None).unwrap();
+    let event =
+        delivery::event(creator, order.draft.confirmation_payload().unwrap(), None).unwrap();
     order.confirmation = Some(Confirmation {
         command_id: Uuid::from_u128(7),
         expected_revision: 1,
@@ -58,7 +63,7 @@ fn atlas_draft(
         customer_id,
         sku: "NM-1000".into(),
         product_revision: "A".into(),
-        pieces: "10".into(),
+        quantity: erp4us_values::Quantity::parse("10", "EA").unwrap(),
         shipment_terms,
     };
     let address = json!({
@@ -76,14 +81,7 @@ fn atlas_draft(
         "sku": "NM-1000", "revision": "A", "name": "Module", "price_eur": "2490.00"
     }))
     .unwrap();
-    let draft = Draft::new(
-        &input,
-        input.quantity().unwrap(),
-        customer,
-        product,
-        "2026-11-27T09:00:00Z".into(),
-    )
-    .unwrap();
+    let draft = Draft::new(&input, customer, product, "2026-11-27T09:00:00Z".into()).unwrap();
     SavedOrder::new(creator, input, draft)
 }
 
@@ -152,7 +150,7 @@ fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() 
             .contains_key("shipment_terms")
     );
     let mut saved: SavedOrder = bson::from_document(row).unwrap();
-    let line = saved.draft.confirmation_payload().line_id;
+    let line = saved.draft.confirmation_payload().unwrap().line_id;
     let request = Request::new(dispatcher, saved.draft.id, line, Uuid::new_v4(), 2, "10").unwrap();
     let terms = VerifiedShipComplete::from_confirmed(&saved);
     assert!(matches!(
@@ -161,13 +159,13 @@ fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() 
     ));
     assert_eq!(
         Request {
-            pieces: 6,
+            pieces: six(),
             ..request
         }
         .decide(Some(&saved), terms, None, None),
         Err(Reject::ShipCompleteRequired)
     );
-    saved.input.pieces = "6".into();
+    saved.input.quantity = erp4us_values::Quantity::parse("6", "EA").unwrap();
     assert!(VerifiedShipComplete::from_confirmed(&saved).is_none());
     let mut other_customer =
         atlas_draft(creator, "CUS-BLUEPEAK", Some(ShipmentTerms::ShipComplete));
@@ -196,13 +194,13 @@ pub(super) fn new_dispatch(
 fn pins_the_full_confirmed_line_for_the_verified_dispatcher() {
     let (order, request, terms) = fixture();
     let accepted = new_dispatch(&order, request, terms).intent;
-    let confirmed = order.draft.confirmation_payload();
+    let confirmed = order.draft.confirmation_payload().unwrap();
     assert_eq!(accepted.request.line.order_id, order.draft.id);
     assert_eq!(accepted.request.line.line_id, confirmed.line_id);
     assert_eq!(accepted.request.expected_revision, confirmed.revision);
     assert_eq!(accepted.request.actor, DISPATCHER.actor);
     assert_ne!(order.created_by, accepted.request.actor.to_string());
-    assert_eq!(accepted.request.pieces, 10);
+    assert_eq!(accepted.request.pieces.to_string(), "10");
     assert_eq!(accepted.sku, confirmed.sku);
     assert_eq!(accepted.product_revision, confirmed.product_revision);
     assert_eq!(accepted.unit, Unit::Each);
@@ -357,7 +355,7 @@ fn changed_actor_quantity_revision_command_or_line_is_not_a_replay() {
             ..request
         },
         Request {
-            pieces: 6,
+            pieces: six(),
             ..request
         },
         Request {

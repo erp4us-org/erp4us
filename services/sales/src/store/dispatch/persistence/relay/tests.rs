@@ -79,7 +79,7 @@ async fn accept(
     order.organization_id = organization.to_string();
     order.confirmation = None;
     request.line.order_id = order.draft.id;
-    request.line.line_id = order.draft.confirmation_payload().line_id;
+    request.line.line_id = order.draft.confirmation_payload().unwrap().line_id;
     request.line.tenant_id = tenant;
     request.line.organization_id = organization;
     request.command_id = Uuid::new_v4();

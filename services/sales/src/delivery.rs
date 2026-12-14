@@ -1,6 +1,6 @@
 //! Publish the order-owned outbox through the shared JetStream wire library.
 use crate::{
-    domain::{Unit, pieces, valid_product_revision, valid_sku},
+    domain::{Unit, from_v1_pieces, valid_product_revision, valid_sku},
     required,
     store::{Store, partial},
 };
@@ -50,7 +50,7 @@ impl Contract for ConfirmedOrder {
             || self.revision != 2
             || !valid_sku(&self.sku)
             || !valid_product_revision(&self.product_revision)
-            || pieces(&self.pieces).is_none()
+            || from_v1_pieces(&self.pieces).is_none()
         {
             return Err(Error::InvalidEnvelope("confirmed sales order"));
         }

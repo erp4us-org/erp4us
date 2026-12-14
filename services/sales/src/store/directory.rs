@@ -96,10 +96,10 @@ impl fmt::Display for Cursor {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub(crate) enum CombinedEntry {
-    Legacy(Entry),
+    Legacy(Box<Entry>),
     PartialDelivery {
         order_number: Option<String>,
-        order: partial::View,
+        order: Box<partial::View>,
     },
 }
 
@@ -288,12 +288,12 @@ impl Store {
         }
         let mut items: Vec<_> = legacy
             .into_iter()
-            .map(|order| CombinedEntry::Legacy(order.directory_entry()))
+            .map(|order| CombinedEntry::Legacy(Box::new(order.directory_entry())))
             .chain(partial.into_iter().map(|order| {
                 let order = order.into_view(true);
                 CombinedEntry::PartialDelivery {
                     order_number: order.order_number.clone(),
-                    order,
+                    order: Box::new(order),
                 }
             }))
             .collect();

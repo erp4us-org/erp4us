@@ -24,6 +24,14 @@ def deadline(seconds):
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
 
 
+def each(value):
+    return {"value": value, "unit": "EA"}
+
+
+def eur(amount):
+    return {"amount": amount, "currency": "EUR"}
+
+
 def new_offer(offer, **options):
     return sales(QUOTES, {"id": str(uuid4()), "offer": offer}, **options)
 
@@ -43,7 +51,8 @@ def lifecycle(offer):
     client_input = {"id": str(uuid4()), "offer": offer}
     path = f"{QUOTES}/{client_input['id']}"
     assert sales(QUOTES, {**client_input, "offer": {**offer, "lines": [offer, offer]}})[0] == 400
-    assert sales(QUOTES, {**client_input, "offer": {**offer, "pieces": "3.5"}})[0] == 422
+    assert sales(QUOTES, {**client_input, "offer": {**offer, "quantity": each("3.5")}})[0] == 422
+    assert sales(QUOTES, {**client_input, "offer": {**offer, "quantity": "3"}})[0] == 400
     assert sales(path)[0] == 404
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = pool.map(lambda _: sales(QUOTES, client_input), range(2))
@@ -52,16 +61,16 @@ def lifecycle(offer):
     assert second[2] == original and first[1]["Cache-Control"] == "no-store"
     assert original["status"] == "draft" and original["revision"] == 1
     assert "quotation_number" not in original
-    assert sales(QUOTES, {**client_input, "offer": {**offer, "pieces": "5"}})[0] == 409
+    assert sales(QUOTES, {**client_input, "offer": {**offer, "quantity": each("5")}})[0] == 409
     assert sales(path + "/accept", {"expected_revision": 1})[0] == 409
     assert sales(path + "/issue", {"expected_revision": 1, "valid_until": deadline(-60)})[0] == 422
 
     def update(revision):
-        return sales(path, {"expected_revision": revision, "offer": {**offer, "pieces": "10"}},
+        return sales(path, {"expected_revision": revision, "offer": {**offer, "quantity": each("10")}},
                      method="PUT")
 
     status, _, revised = update(1)
-    assert status == 200 and revised["revision"] == 2 and revised["offer"]["total"] == "24900.00"
+    assert status == 200 and revised["revision"] == 2 and revised["offer"]["total"] == eur("24900.00")
     assert update(1)[0] == 409
     assert sales(QUOTES, client_input)[2] == original
     assert sales(path + "/issue", {"expected_revision": 1, "valid_until": deadline(120)})[0] == 409
@@ -133,7 +142,9 @@ def convert_and_verify(path, offer, issued, command):
     change_price("2490.00", "2500.07")
     try:
         status, _, new_price = new_offer(offer)
-        assert status == 201 and new_price["offer"]["line"]["unit_price"] == "2500.07"
+        assert status == 201 and new_price["offer"]["line"]["unit_price"] == {
+            "amount": "2500.07", "currency": "EUR", "per": each("1")}
+        assert new_price["offer"]["line"]["net"] == eur("7500.21")
         status, _, accepted = sales(path + "/accept", {"expected_revision": 3})
         assert status == 200 and accepted["status"] == "accepted" and accepted["revision"] == 4
         assert accepted["offer"] == issued["offer"]
@@ -171,11 +182,11 @@ def convert_and_verify(path, offer, issued, command):
     assert order["customer"] == issued["offer"]["customer"]
     assert order["line"] == {**issued["offer"]["line"], "id": order["line"]["id"]}
     assert order["line"]["id"] != issued["offer"]["line"]["id"]
-    assert order["total"] == "24900.00" and order["currency"] == "EUR"
+    assert order["total"] == eur("24900.00") and order["currency"] == "EUR"
     assert order["source_quotation"] == {
         "id": issued["id"], "quotation_number": issued["quotation_number"], "accepted_revision": 4,
     }
-    assert post({"id": order["id"], **offer, "pieces": "10"})[0] == 409
+    assert post({"id": order["id"], **offer, "quantity": each("10")})[0] == 409
     order_path = f"{ORDERS}/{order['id']}"
     assert sales(order_path)[2] == order
     assert mongo_confirmation(order["id"]) is None
@@ -208,7 +219,7 @@ def main():
     status, _, customers = request("/v1/partners?role=customer&after=BZ")
     assert status == 200
     atlas = next(item for item in customers["items"] if item["code"] == "CUS-ATLAS")
-    offer = {"customer_id": atlas["id"], "sku": "NM-1000", "product_revision": "A", "pieces": "3"}
+    offer = {"customer_id": atlas["id"], "sku": "NM-1000", "product_revision": "A", "quantity": each("3")}
     original_input, original, issued = lifecycle(offer)
     path = f"{QUOTES}/{issued['id']}"
     command = {"expected_revision": 4, "command_id": str(uuid4()), "order_id": str(uuid4())}

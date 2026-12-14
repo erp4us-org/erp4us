@@ -1,6 +1,6 @@
 use crate::{
     delivery::{self, ConfirmedOrder},
-    domain::{CreateDraft, Draft, ShipmentTerms},
+    domain::{CreateDraft, Draft, LegacyCreateDraft, ShipmentTerms, stored},
 };
 use erp4us_identity::Scope;
 use erp4us_messaging::Envelope;
@@ -25,6 +25,7 @@ pub(crate) struct SavedOrder {
     tenant_id: String,
     organization_id: String,
     created_by: String,
+    #[serde(deserialize_with = "stored::<_, CreateDraft, LegacyCreateDraft>")]
     input: CreateDraft,
     pub draft: Draft,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,8 +66,11 @@ impl Confirmation {
         traceparent: Option<String>,
         order_number: String,
     ) -> Result<Self, Error> {
-        let event = delivery::event(scope, order.draft.confirmation_payload(), traceparent)
-            .map_err(Error::custom)?;
+        let payload = order
+            .draft
+            .confirmation_payload()
+            .ok_or_else(|| Error::custom("Sales order line outside the v1 event range"))?;
+        let event = delivery::event(scope, payload, traceparent).map_err(Error::custom)?;
         Ok(Self {
             command_id: input.command_id,
             expected_revision: input.expected_revision,
