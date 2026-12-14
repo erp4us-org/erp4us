@@ -14,6 +14,7 @@ use axum::{
 use erp4us_identity::Scope;
 use mail_parser::{DecodeProblems, HeaderName, MessageParser, MessagePart, PartFlags};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -178,16 +179,21 @@ fn extract(bytes: &[u8]) -> Extraction {
                 return UnsupportedEncoding;
             }
             pending.extend(part.children().rev());
-        } else if part
+            continue;
+        }
+        if part
             .content_type()
             .is_some_and(|value| value.ctype() == "multipart")
         {
             return UnsupportedMediaType;
-        } else if part.content_type().is_none() || part.is_content_type("text", "plain") {
-            if plain.replace(part).is_some() {
-                return AmbiguousPlainText;
-            }
         }
+        if part.content_type().is_some() && !part.is_content_type("text", "plain") {
+            continue;
+        }
+        if plain.is_some() {
+            return AmbiguousPlainText;
+        }
+        plain = Some(part);
     }
     plain.map_or(NoPlainText, decode_plain)
 }
@@ -207,6 +213,14 @@ fn conflicting_headers(part: MessagePart<'_>) -> bool {
     ]
     .into_iter()
     .any(|(name, parsed)| headers.all(name).take(2).count() != usize::from(parsed))
+        || part
+            .content_type()
+            .into_iter()
+            .chain(part.content_disposition())
+            .any(|field| {
+                let mut names = BTreeSet::new();
+                field.attributes().any(|(name, _)| !names.insert(name))
+            })
 }
 
 fn decode_plain(part: MessagePart<'_>) -> Extraction {
@@ -219,11 +233,6 @@ fn decode_plain(part: MessagePart<'_>) -> Extraction {
             value
                 .attribute("format")
                 .is_some_and(|format| !format.eq_ignore_ascii_case("fixed"))
-                || value
-                    .attributes()
-                    .filter(|(name, _)| *name == "charset")
-                    .count()
-                    > 1
         })
     {
         return UnsupportedEncoding;
@@ -294,6 +303,10 @@ mod tests {
         for (fields, outcome) in [
             (
                 "Content-Type: text/html\r\nContent-Type: text/plain\r\n",
+                Extraction::MalformedMail,
+            ),
+            (
+                "Content-Type: text/plain; charset=us-ascii; charset=utf-8\r\n",
                 Extraction::MalformedMail,
             ),
             (
