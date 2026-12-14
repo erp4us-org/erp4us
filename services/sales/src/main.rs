@@ -367,12 +367,17 @@ async fn serve() -> io::Result<()> {
     let router = router.merge(dispatch);
     lifecycle.mark_started();
     tracing::info!("Sales listening");
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            signal.recv().await;
-            lifecycle.begin_shutdown();
-        })
-        .await;
+    let result = axum::serve(
+        listener,
+        router.layer(axum::middleware::map_response(
+            erp4us_owner_http::problem::fill_empty_errors,
+        )),
+    )
+    .with_graceful_shutdown(async move {
+        signal.recv().await;
+        lifecycle.begin_shutdown();
+    })
+    .await;
     if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
         tracing::warn!(%error, "Sales storage cleanup did not complete");
     }

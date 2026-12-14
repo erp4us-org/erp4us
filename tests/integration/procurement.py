@@ -181,7 +181,8 @@ def check_owner_get(exchange, access, tenant, organization):
                 assert reply.getheader('Content-Type') == 'application/json'
                 assert len(body) <= 7 * 1024
             else:
-                assert body == b''
+                assert reply.getheader('Content-Type') == 'application/problem+json'
+                assert set(json.loads(body)) == {'type', 'title', 'status'}
             return body
         finally:
             connection.close()

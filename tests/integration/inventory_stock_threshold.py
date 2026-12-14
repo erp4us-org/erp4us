@@ -53,7 +53,10 @@ def request(port, expected_status, warehouse, query="unit=EA&threshold=10", *,
         if expected_status == 401:
             assert response.getheader("WWW-Authenticate") == "Bearer"
         if expected_status != 200:
-            assert data == b""
+            # A bare status code becomes a problem body without request details.
+            assert response.getheader("Content-Type") == "application/problem+json"
+            assert json.loads(data) == {"type": "about:blank", "title": response.reason,
+                                        "status": expected_status}
             return None
         return json.loads(data)
     finally:

@@ -424,12 +424,7 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
   schemas:
     Problem:
-      type: object
-      required: [status, detail]
-      additionalProperties: false
-      properties:
-        status: { type: integer }
-        detail: { type: string }
+      $ref: '../schemas/problem-v1.json'
     Sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     PurchaseOrderMailEvidence:
       type: object

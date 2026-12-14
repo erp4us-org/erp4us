@@ -2143,4 +2143,29 @@ exact_planned_purchasing.check(
     api_validator(procurement_api, "IssuedPurchaseBatch"),
     api_validator(procurement_api, "BudgetApproval"),
 )
+
+
+def check_problem_details():
+    """Every error body follows RFC 9457: type, title, status (+ optional detail)."""
+    problem = validator("problem-v1.json")
+    problem.validate({"type": "about:blank", "title": "Not Found", "status": 404})
+    problem.validate({"type": "about:blank", "title": "Conflict", "status": 409,
+                      "detail": "Stale revision", "code": "stale_revision"})
+    for invalid in ({"status": 404, "detail": "x"}, {"type": "about:blank", "title": "OK",
+                    "status": 200}, {"type": "", "title": "Not Found", "status": 404}):
+        assert not problem.is_valid(invalid), invalid
+    for name in ("master-data-v1.yaml", "documents-v1.yaml", "manufacturing-v1.yaml"):
+        path = ROOT / "openapi" / name
+        api = yaml.safe_load(path.read_text())
+        for schema in ("Problem", "StructureProblem"):
+            if schema in api["components"]["schemas"]:
+                check = api_validator(api, schema, path=path)
+                assert not check.is_valid({"status": 400, "detail": "x"}), (name, schema)
+        for response in api["components"].get("responses", {}).values():
+            content = response.get("content", {})
+            if any("Problem" in json.dumps(media) for media in content.values()):
+                assert set(content) == {"application/problem+json"}, (name, content)
+
+
+check_problem_details()
 print("OpenAPI, JSON Schemas and protocol examples validated")

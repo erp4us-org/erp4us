@@ -3057,8 +3057,4 @@ components:
           uniqueItems: true
           items: { type: string, format: uuid }
     Problem:
-      type: object
-      required: [status, detail]
-      properties:
-        status: { type: integer, minimum: 400, maximum: 599 }
-        detail: { type: string }
+      $ref: '../schemas/problem-v1.json'
