@@ -6,13 +6,15 @@
 use sha2::{Digest, Sha256};
 
 pub(crate) const PDF: &str = "application/pdf";
-pub(crate) const MEDIA_TYPES: [&str; 6] = [
+pub(crate) const EML: &str = "message/rfc822";
+pub(crate) const MEDIA_TYPES: [&str; 7] = [
     PDF,
     "image/png",
     "image/jpeg",
     "text/plain",
     "text/csv",
     "application/json",
+    EML,
 ];
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -42,8 +44,75 @@ pub(crate) fn validate(media_type: &str, bytes: &[u8]) -> Result<(), &'static st
         "application/json" => serde_json::from_slice::<serde::de::IgnoredAny>(bytes)
             .map(drop)
             .map_err(|_| "The content is not valid JSON"),
+        EML => eml(bytes),
         _ => Err("Unsupported media type"),
     }
+}
+
+fn eml(bytes: &[u8]) -> Result<(), &'static str> {
+    const INVALID: &str = "The content is not a supported RFC 822 mail file";
+    const HEADER_LIMIT: usize = 64 * 1024;
+    const LINE_LIMIT: usize = 998;
+    let mut remaining = bytes.get(..HEADER_LIMIT).unwrap_or(bytes);
+    let mut previous = None;
+    let (mut from, mut date) = (None, None);
+    while let Some(end) = remaining.iter().position(|&byte| byte == b'\n') {
+        let line = &remaining[..end];
+        remaining = &remaining[end + 1..];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            return if from == Some(true) && date == Some(true) {
+                Ok(())
+            } else {
+                Err(INVALID)
+            };
+        }
+        if line.len() > LINE_LIMIT
+            || line.iter().any(|&byte| matches!(byte, 0..=8 | 10..=31 | 127))
+        {
+            return Err(INVALID);
+        }
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
+            let field = previous.as_ref().ok_or(INVALID)?;
+            if !line.trim_ascii().is_empty() {
+                match field {
+                    RequiredHeader::From => from = Some(true),
+                    RequiredHeader::Date => date = Some(true),
+                    RequiredHeader::Other => {}
+                }
+            }
+            continue;
+        }
+        let colon = line.iter().position(|&byte| byte == b':').ok_or(INVALID)?;
+        let name = &line[..colon];
+        let value = &line[colon + 1..];
+        if name.is_empty() || !name.iter().all(|&byte| matches!(byte, 33..=57 | 59..=126)) {
+            return Err(INVALID);
+        }
+        let present = Some(!value.trim_ascii().is_empty());
+        previous = Some(if name.eq_ignore_ascii_case(b"from") {
+            if from.is_some() {
+                return Err(INVALID);
+            }
+            from = present;
+            RequiredHeader::From
+        } else if name.eq_ignore_ascii_case(b"date") {
+            if date.is_some() {
+                return Err(INVALID);
+            }
+            date = present;
+            RequiredHeader::Date
+        } else {
+            RequiredHeader::Other
+        });
+    }
+    Err(INVALID)
+}
+
+enum RequiredHeader {
+    From,
+    Date,
+    Other,
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -238,6 +307,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn validates_only_the_bounded_outer_mail_headers() {
+        assert!(validate(EML, b"From:\r\n sender@example.invalid\r\nDate: Mon, 14 Dec 2026 10:00:00 +0000\r\nContent-Type: text/html\r\n\r\n<b>Untrusted</b>\x00").is_ok());
+        assert!(validate(EML, b"From: a@example.invalid\nDate: Mon, 14 Dec 2026 10:00:00 +0000\n\n").is_ok());
+        for invalid in [
+            &b"From: a@example.invalid\n\n"[..],
+            b"From: a@example.invalid\nDate: today\n",
+            b"\tOrphan continuation\nFrom: a@example.invalid\nDate: today\n\n",
+            b"From: a@example.invalid\nDate: today\nFROM: b@example.invalid\n\n",
+            b"From: a@example.invalid\nDate: \0\n\n",
+            b"From:\nDate: today\n\n",
+        ] {
+            assert!(validate(EML, invalid).is_err());
+        }
+        let long_line = format!("From: a@example.invalid\nDate: today\nX: {}\n\n", "a".repeat(998));
+        assert!(validate(EML, long_line.as_bytes()).is_err());
+        let long_header = format!("From: a@example.invalid\nDate: today\n{}\n", "X: a\n".repeat(14_000));
+        assert!(validate(EML, long_header.as_bytes()).is_err());
     }
 
     #[test]

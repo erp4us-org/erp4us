@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Documents
-  version: 1.0.0
+  version: 1.1.0
   description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound URL and grant redeemed at this service. All current references must be readable to return a document or its versions. Upload and link changes additionally require separate attach authorization for the affected references. If an owner cannot answer, the request fails closed.
 security:
   - AccessToken: []
@@ -55,6 +55,7 @@ paths:
           text/plain: { schema: { type: string, format: binary } }
           text/csv: { schema: { type: string, format: binary } }
           application/json: { schema: { type: string, format: binary } }
+          message/rfc822: { schema: { type: string, format: binary } }
       responses:
         '200': { $ref: '#/components/responses/Upload' }
         '409': { description: A write is in flight or the upload reached its retry limit }
@@ -212,7 +213,7 @@ paths:
             schema: { $ref: '#/components/schemas/RedeemGrant' }
       responses:
         '200':
-          description: The verified bytes as an attachment
+          description: The original verified bytes as an attachment. Native mail content remains untrusted and must not be rendered inline; this endpoint does not parse or extract MIME parts.
           headers:
             X-Document-Sha256: { schema: { $ref: '#/components/schemas/Sha256' } }
             Content-Disposition: { schema: { type: string } }
@@ -374,6 +375,7 @@ components:
     CategoryCode: { type: string, pattern: '^[a-z][a-z0-9-]*$', maxLength: 40 }
     MediaType:
       type: string
+      description: Native `.eml` uses `message/rfc822`. Validation checks a bounded, newline-terminated outer header block (maximum 64 KiB, 998 bytes per line) with nonempty From and Date fields and a blank separator. The body is opaque; the service preserves the original message bytes.
       enum:
         - application/pdf
         - image/png
@@ -381,6 +383,7 @@ components:
         - text/plain
         - text/csv
         - application/json
+        - message/rfc822
     Reference:
       type: object
       required: [kind, id]
