@@ -258,6 +258,7 @@ mod tests {
             for response in [
                 "HTTP/1.1 200 OK\r\nX-Erp4us-Service-Version: 1.2.3\r\nContent-Length: 6\r\n\r\nsecret",
                 "HTTP/1.1 200 OK\r\nX-Erp4us-Service-Version: secret\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nX-Erp4us-Service-Version: 1.0.0\r\nX-Erp4us-Service-Version: 2.0.0\r\nContent-Length: 0\r\n\r\n",
                 "HTTP/1.1 302 Found\r\nLocation: /health/other\r\nContent-Length: 0\r\n\r\n",
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -268,6 +269,7 @@ mod tests {
         });
         let observe = || observe_http("127.0.0.1", port, "/health/ready", 200);
         assert_eq!(observe().await, (Status::Ready, Some("1.2.3".into())));
+        assert_eq!(observe().await, (Status::Ready, None));
         assert_eq!(observe().await, (Status::Ready, None));
         assert_eq!(observe().await, (Status::Unready, None));
         task.await.unwrap();

@@ -107,11 +107,12 @@ async fn http_probe(host: &str, port: u16, path: &str) -> Option<(StatusCode, Op
     let mut task = tokio::task::JoinSet::new();
     task.spawn(connection);
     let response = sender.send_request(request).await.ok()?;
-    let version = response
-        .headers()
-        .get("x-erp4us-service-version")
-        .and_then(|value| value.to_str().ok())
-        .and_then(release_version);
+    let advertised = response.headers().get_all("x-erp4us-service-version");
+    let mut values = advertised.iter();
+    let version = match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok().and_then(release_version),
+        _ => None,
+    };
     Some((response.status(), version))
 }
 

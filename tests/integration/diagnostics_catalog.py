@@ -37,11 +37,14 @@ ALLOWLIST = {"databases": [
 PRIVATE = "diagnostics-private-canary"
 
 
-def mongo_shell(command, script):
+def mongo_shell(command, script, description):
     # Keep synthetic credentials off the command line and suppress raw shell diagnostics.
     result = subprocess.run(command, input=script, text=True, capture_output=True, timeout=30)
     if result.returncode or result.stdout.strip() != "proof passed":
-        raise RuntimeError("The isolated MongoDB shell proof failed")
+        # Forward only a fixed step name, never the driver's error or URI.
+        step = next((name for name in ("connect", "collStats", "listIndexes", "find", "insert", "listDatabases")
+                     if f"proof failed: {name}" in result.stdout.splitlines()), "shell execution")
+        raise RuntimeError(f"The isolated MongoDB shell proof failed: {description} ({step})")
 
 
 def provision(uri_password):
@@ -72,6 +75,7 @@ def provision(uri_password):
         }});
         print("proof passed");
         """,
+        "provisioning",
     )
 
 
@@ -79,24 +83,40 @@ def check_mongo_role(uri):
     mongo_shell(
         [*COMPOSE, "exec", "-T", "mongo", "mongosh", "--nodb", "--quiet", "--norc", "--file", "/dev/stdin"],
         f"""
-        const observer = new Mongo({json.dumps(uri)});
-        const metrics = observer.getDB("diagnostics_metrics");
-        assert.commandWorked(metrics.runCommand({{collStats: "entries"}}));
-        assert.commandWorked(metrics.runCommand({{listIndexes: "entries"}}));
-        function denied(db, command) {{
+        function outcome(db, command) {{
             try {{
-                assert.commandFailedWithCode(db.runCommand(command), 13);
+                const reply = db.runCommand(command);
+                return reply.ok === 1 ? 0 : reply.code;
             }} catch (error) {{
-                if (error.code !== 13) throw error;
+                return error.code;
             }}
         }}
-        denied(metrics, {{find: "entries"}});
-        denied(metrics, {{insert: "entries", documents: [{{kind: "unexpected-write"}}]}});
-        denied(metrics, {{collStats: "unlisted"}});
-        denied(metrics, {{listIndexes: "forbidden"}});
-        denied(observer.getDB("admin"), {{listDatabases: 1, authorizedDatabases: false}});
+
+        function check(db, command, expected) {{
+            if (outcome(db, command) !== expected) {{
+                print("proof failed: " + Object.keys(command)[0]);
+                quit(1);
+            }}
+        }}
+
+        let observer;
+        try {{
+            observer = new Mongo({json.dumps(uri)});
+        }} catch (_) {{
+            print("proof failed: connect");
+            quit(1);
+        }}
+        const metrics = observer.getDB("diagnostics_metrics");
+        check(metrics, {{collStats: "entries"}}, 0);
+        check(metrics, {{listIndexes: "entries"}}, 0);
+        check(metrics, {{find: "entries"}}, 13);
+        check(metrics, {{insert: "entries", documents: [{{kind: "unexpected-write"}}]}}, 13);
+        check(metrics, {{collStats: "unlisted"}}, 13);
+        check(metrics, {{listIndexes: "forbidden"}}, 13);
+        check(observer.getDB("admin"), {{listDatabases: 1, authorizedDatabases: false}}, 13);
         print("proof passed");
         """,
+        "metadata role permissions",
     )
 
 
@@ -182,6 +202,14 @@ def main():
     require_isolated_project()
     service = token(subject="synthetic-service-operator")
     database = token(subject="synthetic-database-operator")
+
+    def unconfigured():
+        try:
+            return query(service, SERVICES)[0] == 503
+        except URLError:
+            return False
+
+    eventually(unconfigured, "Diagnostics with catalog disabled")
     check_access(service, database)
     assert query(service, SERVICES)[0] == query(database, DATABASES)[0] == 503
 

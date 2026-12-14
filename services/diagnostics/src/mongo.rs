@@ -256,8 +256,9 @@ async fn read_collection(database: Database, allowed: AllowedCollection) -> Coll
         }
         _ => return CollectionEvidence::default(),
     };
-    // collStats is a metadata command; some MongoDB versions can return zeros
-    // for a missing namespace. Require a successful listIndexes observation first.
+    // collStats is a metadata command; MongoDB can return zeros for a missing
+    // namespace. Check the index inventory first and reject a zero-index stats
+    // reply in case the collection disappeared between the two commands.
     let stats = database
         .run_command(doc! { "collStats": &allowed.name, "scale": 1, "maxTimeMS": 2000 })
         .await
@@ -317,6 +318,9 @@ impl Stats {
             Bson::Int64(value) => u64::try_from(*value).ok(),
             _ => None,
         };
+        if count("nindexes")? == 0 {
+            return None;
+        }
         Some(Self {
             documents: count("count")?,
             data_bytes: count("size")?,
@@ -411,4 +415,19 @@ pub(super) async fn databases(
         Json(observer.report(observed_at).await).into_response()
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_missing_namespace_stats_and_keeps_real_zero_count() {
+        let mut reply = doc! {
+            "nindexes": 0, "count": 0_i64, "size": 0, "storageSize": 0, "totalIndexSize": 0,
+        };
+        assert!(Stats::from_document(&reply).is_none());
+        reply.insert("nindexes", 1);
+        assert_eq!(Stats::from_document(&reply).unwrap().documents, 0);
+    }
 }

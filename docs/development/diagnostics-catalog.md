@@ -116,7 +116,7 @@ deployment) is separate:
     {
       "name": "master_data",
       "owner_service": "master-data",
-      "collections": [{"name": "articles", "index_names": ["sku_unique"]}]
+      "collections": [{"name": "articles", "index_names": ["article_scope_sku_v1"]}]
     }
   ]
 }
@@ -166,7 +166,7 @@ Example from `GET /v1/admin/databases`:
         "stats": {"documents": 24, "data_bytes": 18560, "storage_bytes": 20480, "index_bytes": 16384},
         "indexes": [
           {"name": "_id_", "key_count": 1, "unique": true, "sparse": false, "hidden": false},
-          {"name": "sku_unique", "key_count": 3, "unique": true, "sparse": false, "hidden": false}
+          {"name": "article_scope_sku_v1", "key_count": 3, "unique": true, "sparse": false, "hidden": false}
         ]}
      ]}
   ]
@@ -198,8 +198,8 @@ distinct synthetic grants and a live authenticated replica-set fixture. It
 tests role/selector denial, absence vs. unavailability, exact metadata
 privileges, canary withholding, and stop/recovery of an HTTP owner and MongoDB.
 The implementation reuses `erp4us-identity`, `erp4us-messaging`, and
-`erp4us-service-runtime` from the existing SDK pin `e21c9f6`; there is no SDK
-or persisted-data migration. Roll back by removing the opt-in config, identity
+`erp4us-service-runtime` from the [existing SDK pin](https://github.com/erp4us-org/erp4us-sdk/tree/e21c9f6d6ad2a855d5b44b4cc732c4c91b7970fb).
+There is no SDK or persisted-data migration. Roll back by removing the opt-in config, identity
 grants, and custom metadata principal or by running the prior Diagnostics
 binary; legacy reads need no change.
 
@@ -209,12 +209,13 @@ Proposed interface for separate review: `GET /v1/admin/databases/{database}/coll
 It would require a new explicit `platform.database.documents.read` grant and a
 separate narrowly scoped document credential; metadata grants and the metadata
 credential do not inherit that access. Only separately approved collections
-would be eligible. Return a bounded page of owner-approved scalar
-projections, an opaque continuation cursor, and observation/expiry timestamps.
-Allow only explicitly approved exact-match filter fields with typed,
-length-bounded values, no user projection, sort, operators, raw JSON queries,
-or arbitrary paths. Use a fixed indexed ordering and bind cursors to the
-verified actor, approved collection and query, with expiration. Cap both page
+would be eligible. Return `items` (owner-approved scalars only),
+`next_cursor` (opaque or `null`), `observed_at_unix_ms`, and
+`expires_at_unix_ms`. Optional `filter.<field-id>=<value>` controls would
+allow one exact typed, length-bounded value per approved field. No user
+projection, sort, operators, raw JSON queries, or arbitrary paths. Use a fixed
+indexed ordering and bind cursors to the verified actor, authorized scope,
+approved collection and query, with expiration. Cap both page
 size (proposed maximum 50) and encoded bytes (proposed maximum 64 KiB); apply
 default-deny field projection and explicit redaction before serialization.
 
