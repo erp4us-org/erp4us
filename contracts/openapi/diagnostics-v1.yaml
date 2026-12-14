@@ -69,10 +69,11 @@ paths:
     get:
       operationId: observeNatsDiagnostics
       description: >
-        Requires platform.health.read on the verified principal, independently of tenant
-        administration. Accepts no query parameters (including an empty query string), tenant or
-        organization scope headers. Observes the broker connection and the fixed JetStream
-        resources of this Diagnostics deployment. No generic broker access or mutation.
+        Requires platform.nats.read on the verified principal. Neither platform.health.read
+        nor tenant administration grants this operation. Accepts no query parameters (including
+        an empty query string), tenant or organization scope headers. Observes the broker connection
+        and the fixed JetStream resources of this Diagnostics deployment. No generic broker access
+        or mutation.
       responses:
         '200':
           description: >

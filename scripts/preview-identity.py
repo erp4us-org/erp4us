@@ -99,7 +99,7 @@ def identity_policy(issuer=ISSUER, *, execution=False):
         ])]},
         USERS["auditor"]: {"actor_id": USERS["auditor"], "grants": [grant(OTHER, ["master-data.article.read"])]},
         USERS["platform-monitor"]: {"actor_id": USERS["platform-monitor"], "grants": [],
-                                    "platform_permissions": ["platform.health.read"]},
+                                    "platform_permissions": ["platform.health.read", "platform.nats.read"]},
     }
     for username, (subject, stage) in APPROVERS.items():
         if username in USERS:

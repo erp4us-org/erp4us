@@ -1,8 +1,6 @@
 //! Platform observations over the existing fixed-resource, metadata-only broker grant.
 
-use super::{
-    Diagnostics, Observation, PERMISSION, PROBE_TIMEOUT, Readiness, platform_denial, unix_ms,
-};
+use super::{Diagnostics, Observation, PROBE_TIMEOUT, Readiness, platform_denial, unix_ms};
 use axum::{
     Json,
     extract::State,
@@ -14,6 +12,7 @@ use erp4us_messaging::{AccountErrorKind, Connection, JetStream, State as BrokerS
 use serde::Serialize;
 use tokio::time::timeout;
 
+const NATS_READ: &str = "platform.nats.read";
 const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
 const SUBJECT_FILTER: &str = "v1.business.*.*.event.*.*.*";
 const CONSUMERS: [&str; 3] = [
@@ -338,7 +337,7 @@ pub(super) async fn diagnostics(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let response = match state.auth.authorize_platform(&headers, PERMISSION) {
+    let response = match state.auth.authorize_platform(&headers, NATS_READ) {
         Err(denial) => platform_denial(denial),
         Ok(())
             if uri.query().is_some()
