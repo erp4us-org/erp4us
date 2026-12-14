@@ -453,6 +453,13 @@ def initialize():
         },
         "synthetic-platform": {"actor_id": "263494cf-c105-473e-9843-38dd023d8a39",
                                "grants": [], "platform_permissions": ["platform.health.read"]},
+        "synthetic-nats-operator": {"actor_id": "384d104a-f2cd-4ac7-a2d5-0d8e162da57c",
+                                    "grants": [], "platform_permissions": ["platform.nats.read"]},
+        "synthetic-tenant-admin": {
+            "actor_id": "b9e32693-3d5a-45fb-8d75-fbfeee48bf28",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["documents.category.manage", "platform.nats.read"]}],
+        },
         "synthetic-registration": {"actor_id": "935c486c-37bc-4408-9629-7857100ba57c",
                                    "grants": [grant(TENANT, OTHER_ORGANIZATION, "register"),
                                               grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "register"),

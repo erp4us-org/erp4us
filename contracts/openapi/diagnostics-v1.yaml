@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us platform application diagnostics
-  version: 1.2.0
+  version: 1.3.0
 security:
   - AccessToken: []
 paths:
@@ -65,8 +65,152 @@ paths:
         '401': { description: No verified access token }
         '403': { description: Missing platform grant }
         '503': { description: 'Reporting service unavailable or concurrent probe limit reached' }
+  /v1/admin/nats:
+    get:
+      operationId: observeNatsDiagnostics
+      description: >
+        Requires platform.nats.read on the verified principal. Neither platform.health.read
+        nor tenant administration grants this operation. Accepts no query parameters (including
+        an empty query string), tenant or organization scope headers. Observes the broker connection
+        and the fixed JetStream resources of this Diagnostics deployment. No generic broker access
+        or mutation.
+      responses:
+        '200':
+          description: >
+            An on-demand observation; individual probes can be unavailable independently.
+            Treat an observation retained by the client as stale at its expiry; display no
+            current counters for it. A new response with null metrics is unavailable, not zero.
+          headers:
+            Cache-Control:
+              schema: { const: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NatsDiagnostics'
+        '400': { description: Query or scope headers are not supported }
+        '401': { description: No verified access token }
+        '403': { description: Missing platform grant }
+        '503': { description: Reporting service unavailable or concurrent probe limit reached }
 components:
   schemas:
+    NatsDiagnostics:
+      type: object
+      additionalProperties: false
+      required: [observed_at_unix_ms, expires_at_unix_ms, server, jetstream, unobserved]
+      properties:
+        observed_at_unix_ms:
+          type: integer
+          minimum: 0
+          description: Diagnostics host UTC clock at the start of the parallel sample; the probes are not atomic.
+        expires_at_unix_ms:
+          type: integer
+          minimum: 0
+          description: Observation start plus 10000 milliseconds. Clients must discard expired metrics.
+        server:
+          type: object
+          additionalProperties: false
+          required: [state, observer_connection, observer_successful_connections]
+          properties:
+            state:
+              enum: [reachable, unknown, unavailable]
+              description: >
+                Reachable means a JetStream metadata probe received a usable broker response during
+                this sample, not that every server or resource is healthy. Unknown means the SDK reports
+                a connection but there was no usable response. Unavailable means disconnected,
+                connecting, or a reconnect invalidated the sample.
+            observer_connection:
+              enum: [pending, connected, disconnected]
+              description: The local Diagnostics client's connection state. It is not server-wide connection inventory.
+            observer_successful_connections:
+              type: integer
+              minimum: 0
+              description: SDK count for this Diagnostics client, including initial connect and reconnects. Resets on Diagnostics restart.
+        jetstream:
+          type: object
+          additionalProperties: false
+          required: [readiness, account_storage, stream, consumers]
+          properties:
+            readiness:
+              enum: [ready, unready, unreachable]
+              description: >
+                Ready when native account info succeeded, unready when JetStream reported an account
+                error or was reported disabled, unreachable when no account observation was available.
+            account_storage:
+              type: [object, 'null']
+              additionalProperties: false
+              required: [memory_bytes, file_bytes]
+              description: Usage for the observer's JetStream account; null without a successful account probe.
+              properties:
+                memory_bytes: { type: integer, minimum: 0 }
+                file_bytes: { type: integer, minimum: 0 }
+            stream:
+              type: object
+              additionalProperties: false
+              required: [name, metrics]
+              properties:
+                name: { const: ERP4US_BUSINESS_EVENTS_V1 }
+                metrics:
+                  $ref: '#/components/schemas/NatsStreamMetrics'
+            consumers:
+              type: array
+              minItems: 3
+              maxItems: 3
+              prefixItems:
+                - $ref: '#/components/schemas/NatsConsumerObservation'
+                  properties:
+                    name: { const: article-receipts }
+                - $ref: '#/components/schemas/NatsConsumerObservation'
+                  properties:
+                    name: { const: inventory-sales-v1 }
+                - $ref: '#/components/schemas/NatsConsumerObservation'
+                  properties:
+                    name: { const: procurement-material-plans-v1 }
+        unobserved:
+          type: object
+          additionalProperties: false
+          description: No authorized source is configured for these broker-wide or owner-level observations.
+          required: [connections, traffic_rates, quarantine, correlation_history]
+          properties:
+            connections: { const: unavailable }
+            traffic_rates: { const: unavailable }
+            quarantine: { const: unavailable }
+            correlation_history: { const: unavailable }
+    NatsStreamMetrics:
+      type: [object, 'null']
+      additionalProperties: false
+      description: Null when the stream is missing or not observable.
+      required: [messages, bytes, storage, max_bytes, subject_filter, other_subject_filters]
+      properties:
+        messages: { type: integer, minimum: 0, description: Messages currently retained. }
+        bytes: { type: integer, minimum: 0, description: Bytes currently counted in stream state. }
+        storage: { enum: [file, memory] }
+        max_bytes:
+          type: [integer, 'null']
+          minimum: 1
+          description: Positive stream capacity in bytes, or null when no positive stream limit is set.
+        subject_filter:
+          enum: ['v1.business.*.*.event.*.*.*', null]
+          description: Reviewed configured filter when present; not a list of active or concrete subjects.
+        other_subject_filters:
+          type: boolean
+          description: One or more configured filters were withheld. Their strings and scope IDs are never returned.
+    NatsConsumerObservation:
+      type: object
+      additionalProperties: false
+      required: [name, metrics]
+      properties:
+        name: { enum: [article-receipts, inventory-sales-v1, procurement-material-plans-v1] }
+        metrics:
+          type: [object, 'null']
+          additionalProperties: false
+          description: Null when the durable is missing or not observable.
+          required: [pending, ack_pending, redelivered, delivered_consumer_sequence, ack_floor_consumer_sequence]
+          properties:
+            pending: { type: integer, minimum: 0, description: Current delivery backlog as reported by JetStream. }
+            ack_pending: { type: integer, minimum: 0, description: Messages awaiting acknowledgement. }
+            redelivered: { type: integer, minimum: 0, description: Current count of redelivered messages; not a lifetime total or a rate. }
+            delivered_consumer_sequence: { type: integer, minimum: 0, description: Last delivered consumer sequence. }
+            ack_floor_consumer_sequence: { type: integer, minimum: 0, description: Consumer sequence at the acknowledgement floor. }
     PipelineConsumerCounters:
       type: [object, 'null']
       additionalProperties: false

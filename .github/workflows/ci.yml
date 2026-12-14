@@ -387,6 +387,7 @@ jobs:
     env:
       COMPOSE_PROJECT_NAME: erp4us-ci-business
       ERP4US_HEARTBEAT_SECONDS: "2"
+      ERP4US_TEST_SCOPED_DEMO: "1"
       ERP4US_PROCUREMENT_BUDGET_POLICY_FILE: ./contracts/examples/procurement/budget-policy-v1.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

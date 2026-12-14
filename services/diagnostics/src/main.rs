@@ -1,5 +1,6 @@
 //! Diagnostic observations and the restricted demonstrator restart owner boundary.
 mod heartbeat;
+mod jetstream;
 mod preview;
 mod restart;
 
@@ -11,9 +12,7 @@ use axum::{
     routing::get,
 };
 use erp4us_identity::{Auth, Denial};
-use erp4us_messaging::{
-    AccountErrorKind, ConnectOptions, Connection, JetStream, State as BrokerState,
-};
+use erp4us_messaging::{ConnectOptions, Connection};
 use http_body_util::Empty;
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
@@ -166,146 +165,6 @@ async fn report(state: &Diagnostics) -> Response {
     }
 }
 
-mod jetstream {
-    use super::*;
-
-    const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-    const ARTICLE_RECEIPTS: &str = "article-receipts";
-    const INVENTORY_SALES: &str = "inventory-sales-v1";
-    const PROCUREMENT_MATERIAL_PLANS: &str = "procurement-material-plans-v1";
-
-    #[derive(Default, Serialize)]
-    pub(super) struct Counters {
-        stream: Option<StreamCounters>,
-        consumer: Option<ConsumerCounters>,
-        pipeline_consumers: PipelineConsumers,
-    }
-
-    #[derive(Default, Serialize)]
-    struct PipelineConsumers {
-        inventory_sales: Option<ConsumerCounters>,
-        procurement_material_plans: Option<ConsumerCounters>,
-    }
-
-    #[derive(Serialize)]
-    struct StreamCounters {
-        messages: u64,
-        bytes: u64,
-    }
-
-    #[derive(Serialize)]
-    struct ConsumerCounters {
-        pending: u64,
-        ack_pending: usize,
-        redelivered: usize,
-    }
-
-    pub(super) async fn observe(broker: &Connection) -> (Observation, Counters) {
-        let (readiness, counters) = if broker.state() == BrokerState::Connected {
-            let context = broker.jetstream(PROBE_TIMEOUT);
-            let (readiness, stream, receipts, inventory_sales, procurement_material_plans) = tokio::join!(
-                account(&context),
-                timeout(PROBE_TIMEOUT, stream(&context)),
-                timeout(PROBE_TIMEOUT, consumer(&context, ARTICLE_RECEIPTS)),
-                timeout(PROBE_TIMEOUT, consumer(&context, INVENTORY_SALES)),
-                timeout(
-                    PROBE_TIMEOUT,
-                    consumer(&context, PROCUREMENT_MATERIAL_PLANS)
-                )
-            );
-            (
-                readiness,
-                Counters {
-                    stream: stream.ok().flatten(),
-                    consumer: receipts.ok().flatten(),
-                    pipeline_consumers: PipelineConsumers {
-                        inventory_sales: inventory_sales.ok().flatten(),
-                        procurement_material_plans: procurement_material_plans.ok().flatten(),
-                    },
-                },
-            )
-        } else {
-            (Readiness::Unreachable, Counters::default())
-        };
-        (
-            Observation {
-                service: "jetstream",
-                readiness,
-            },
-            counters,
-        )
-    }
-
-    async fn account(context: &JetStream) -> Readiness {
-        match timeout(PROBE_TIMEOUT, context.operations().query_account()).await {
-            Ok(Ok(_)) => Readiness::Ready,
-            Ok(Err(error))
-                if matches!(
-                    error.kind(),
-                    AccountErrorKind::JetStreamUnavailable | AccountErrorKind::JetStream(_)
-                ) =>
-            {
-                Readiness::Unready
-            }
-            _ => Readiness::Unreachable,
-        }
-    }
-
-    async fn stream(context: &JetStream) -> Option<StreamCounters> {
-        let stream = context.operations().get_stream(STREAM).await.ok()?;
-        let state = &stream.cached_info().state;
-        Some(StreamCounters {
-            messages: state.messages,
-            bytes: state.bytes,
-        })
-    }
-
-    async fn consumer(context: &JetStream, name: &str) -> Option<ConsumerCounters> {
-        let stream = context.operations().get_stream_no_info(STREAM).await.ok()?;
-        let info = stream.consumer_info(name).await.ok()?;
-        Some(ConsumerCounters {
-            pending: info.num_pending,
-            ack_pending: info.num_ack_pending,
-            redelivered: info.num_redelivered,
-        })
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn pipeline_counts_leave_legacy_values_intact_and_distinguish_zero_from_absence() {
-        let counters = Counters {
-            stream: Some(StreamCounters {
-                messages: 12,
-                bytes: 1024,
-            }),
-            consumer: Some(ConsumerCounters {
-                pending: 1,
-                ack_pending: 2,
-                redelivered: 3,
-            }),
-            pipeline_consumers: PipelineConsumers {
-                inventory_sales: Some(ConsumerCounters {
-                    pending: 0,
-                    ack_pending: 4,
-                    redelivered: 5,
-                }),
-                procurement_material_plans: None,
-            },
-        };
-        assert_eq!(
-            serde_json::to_value(counters).unwrap(),
-            serde_json::json!({
-                "stream": {"messages": 12, "bytes": 1024},
-                "consumer": {"pending": 1, "ack_pending": 2, "redelivered": 3},
-                "pipeline_consumers": {
-                    "inventory_sales": {"pending": 0, "ack_pending": 4, "redelivered": 5},
-                    "procurement_material_plans": null
-                }
-            })
-        );
-    }
-}
-
 fn required(name: &str) -> io::Result<String> {
     env::var(name).map_err(|_| io::Error::other(format!("{name} is required")))
 }
@@ -344,6 +203,7 @@ async fn main() -> io::Result<()> {
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
             .route("/v1/admin/application-health", get(health))
+            .route("/v1/admin/nats", get(jetstream::diagnostics))
             .route("/v1/admin/runtime", get(preview::runtime))
             .route("/v1/admin/diagnostic-logs", get(preview::logs))
             .with_state(Diagnostics {
