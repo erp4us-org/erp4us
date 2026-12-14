@@ -1,4 +1,4 @@
-//! Verify optional EML provenance through the Documents owner before applying
+//! Verify optional version provenance through the Documents owner before applying
 //! the existing supplier confirmation command.
 use crate::{Scope, material_plan::canonical_id, owner_http};
 use axum::http::{HeaderValue, StatusCode};
@@ -23,14 +23,58 @@ pub(super) struct MailSource {
 
 impl MailSource {
     pub(super) fn valid(&self) -> bool {
-        !self.document_id.is_nil()
-            && self.version > 0
-            && self.mime_part > 0
-            && self.sha256.len() == 64
-            && self
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        valid_version(self.document_id, self.version, &self.sha256) && self.mime_part > 0
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PdfSource {
+    #[serde(with = "canonical_id")]
+    document_id: Uuid,
+    version: i64,
+    sha256: String,
+    page: u32,
+}
+
+impl PdfSource {
+    pub(super) fn valid(&self) -> bool {
+        valid_version(self.document_id, self.version, &self.sha256) && (1..=8).contains(&self.page)
+    }
+}
+
+fn valid_version(id: Uuid, version: i64, sha256: &str) -> bool {
+    !id.is_nil()
+        && version > 0
+        && sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(super) enum Source<'a> {
+    Mail(&'a MailSource),
+    Pdf(&'a PdfSource),
+}
+
+impl Source<'_> {
+    fn version(&self) -> (Uuid, i64, &str, &str) {
+        match self {
+            Self::Mail(s) => (s.document_id, s.version, &s.sha256, "mail-evidence"),
+            Self::Pdf(s) => (s.document_id, s.version, &s.sha256, "pdf-evidence"),
+        }
+    }
+
+    fn matches_location(&self, evidence: &Evidence) -> bool {
+        match self {
+            Self::Mail(source) => {
+                evidence.media_type == "message/rfc822"
+                    && evidence.mime_part == Some(source.mime_part)
+            }
+            Self::Pdf(source) => {
+                evidence.media_type == "application/pdf" && evidence.page == Some(source.page)
+            }
+        }
     }
 }
 
@@ -45,6 +89,7 @@ struct Evidence {
     media_type: String,
     status: String,
     mime_part: Option<u32>,
+    page: Option<u32>,
     text: Option<String>,
 }
 
@@ -78,7 +123,7 @@ impl DocumentsOwner {
         scope: Scope,
         bearer: &HeaderValue,
         order: Uuid,
-        source: &MailSource,
+        source: Source<'_>,
         excerpt: &str,
     ) -> Result<(), StatusCode> {
         // Documents re-enters Procurement for the PO read. Do not hold an
@@ -87,9 +132,9 @@ impl DocumentsOwner {
             .slots
             .try_acquire()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let (document, version, sha256, evidence_path) = source.version();
         let path = format!(
-            "/v1/documents/{}/versions/{}/purchase-orders/{order}/mail-evidence",
-            source.document_id, source.version
+            "/v1/documents/{document}/versions/{version}/purchase-orders/{order}/{evidence_path}"
         );
         let response = owner_http::get_from(&self.peer, bearer, scope, path, None, MAX_REPLY_BYTES)
             .await
@@ -101,16 +146,15 @@ impl DocumentsOwner {
             .ok_or(StatusCode::NOT_FOUND)?;
         let evidence: Evidence =
             serde_json::from_slice(&response).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if evidence.document_id != source.document_id
-            || evidence.version != source.version
+        if evidence.document_id != document
+            || evidence.version != version
             || evidence.purchase_order_id != order
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        if evidence.media_type != "message/rfc822"
-            || evidence.status != "text_available"
-            || evidence.sha256 != source.sha256
-            || evidence.mime_part != Some(source.mime_part)
+        if evidence.status != "text_available"
+            || evidence.sha256 != sha256
+            || !source.matches_location(&evidence)
             || evidence.text.as_deref() != Some(excerpt)
         {
             return Err(StatusCode::CONFLICT);

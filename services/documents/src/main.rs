@@ -6,6 +6,8 @@ mod http;
 mod mail_evidence;
 mod model;
 mod owners;
+mod pdf_evidence;
+mod purchase_order_evidence;
 mod storage;
 mod store;
 mod uploads;
@@ -27,8 +29,16 @@ fn number(name: &str, default: u64, min: u64, max: u64) -> io::Result<u64> {
     }
 }
 
+fn main() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).as_deref() == Some(pdf_evidence::WORKER_ARG.as_ref()) {
+        return pdf_evidence::run_worker();
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> io::Result<()> {
+async fn serve() -> io::Result<()> {
     tracing_subscriber::fmt()
         .json()
         .try_init()

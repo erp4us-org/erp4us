@@ -2,21 +2,19 @@
 use crate::{
     content::{self, EML, MSG},
     downloads::verified_bytes,
-    http::{App, Reply, db_error, json, not_found, parse_uuid, unavailable},
-    model::DocumentRecord,
-    uploads::readable,
+    http::{App, Reply, unavailable},
+    purchase_order_evidence::Source,
 };
 use axum::{
     Extension,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
 };
 use erp4us_identity::Scope;
 use mail_parser::{DecodeProblems, HeaderName, MessageParser, MessagePart, PartFlags};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 const MAX_MAIL_BYTES: i64 = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -40,44 +38,19 @@ enum Extraction {
     BinaryText,
 }
 
-#[derive(Serialize)]
-struct Evidence {
-    document_id: Uuid,
-    version: i64,
-    purchase_order_id: Uuid,
-    sha256: String,
-    media_type: String,
-    #[serde(flatten)]
-    extraction: Extraction,
-}
-
 pub(crate) async fn read(
     State(app): State<App>,
     Extension(scope): Extension<Scope>,
-    Path((document, number, purchase)): Path<(String, i64, String)>,
+    Path(path): Path<(String, i64, String)>,
     headers: HeaderMap,
 ) -> Reply {
-    let document_id = parse_uuid(&document)?;
-    let purchase_order_id = parse_uuid(&purchase)?;
-    let id = document_id.to_string();
-    let record = app
-        .store
-        .document(scope, &id)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(not_found)?;
-    authorize_link(&app, &headers, scope, &record, purchase_order_id).await?;
-    let version = app
-        .store
-        .version(scope, &id, number)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(not_found)?;
+    let source = Source::load(&app, &headers, scope, path).await?;
+    let version = &source.version;
     let extraction = match version.media_type.as_str() {
         EML if version.size_bytes > MAX_MAIL_BYTES => Extraction::MailTooLarge,
         EML => {
             let permit = EXTRACTIONS.try_acquire().map_err(|_| unavailable())?;
-            let bytes = verified_bytes(&app, &version).await?;
+            let bytes = verified_bytes(&app, version).await?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 extract(&bytes)
@@ -88,44 +61,7 @@ pub(crate) async fn read(
         MSG => Extraction::UnsupportedMsg,
         _ => Extraction::UnsupportedMediaType,
     };
-    // Link edits during storage I/O must not return evidence for a removed PO.
-    let current = app
-        .store
-        .document(scope, &id)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(not_found)?;
-    if current.revision != record.revision {
-        authorize_link(&app, &headers, scope, &current, purchase_order_id).await?;
-    }
-    Ok(json(
-        StatusCode::OK,
-        &Evidence {
-            document_id,
-            version: version.version,
-            purchase_order_id,
-            sha256: version.sha256,
-            media_type: version.media_type,
-            extraction,
-        },
-    ))
-}
-
-async fn authorize_link(
-    app: &App,
-    headers: &HeaderMap,
-    scope: Scope,
-    record: &DocumentRecord,
-    purchase_order_id: Uuid,
-) -> Reply<()> {
-    if !record.references().is_some_and(|references| {
-        references.iter().any(|reference| {
-            reference.kind == "purchase-order" && reference.id == purchase_order_id
-        })
-    }) {
-        return Err(not_found());
-    }
-    readable(app, headers, scope, record).await
+    source.finish(&app, &headers, scope, extraction).await
 }
 
 fn extract(bytes: &[u8]) -> Extraction {

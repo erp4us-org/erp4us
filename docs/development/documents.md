@@ -12,6 +12,7 @@ The optional Documents service stores business documents such as motor datasheet
 | Search, filter, sort, page | `GET /v1/documents` | `documents.document.read` (+ `documents.directory.read`, or an owner-authorized `entity_kind`/`entity_id`); owner read required per result |
 | Get a short-lived download | `POST …/versions/{n}/download-grants`, then `POST` to the returned `redeem_path` | `documents.version.read` |
 | Read supplier mail evidence for a linked purchase order | `GET …/versions/{n}/purchase-orders/{purchase_order_id}/mail-evidence` | `documents.version.read` + owner read |
+| Read supplier PDF evidence for a linked purchase order | `GET …/versions/{n}/purchase-orders/{purchase_order_id}/pdf-evidence` | `documents.version.read` + owner read |
 | Edit title, description, category | `PATCH /v1/documents/{id}` | `documents.metadata.write` |
 | Add or remove a business reference | `POST …/links`, `DELETE …/links/{kind}/{id}` | `documents.link.write` |
 | Manage categories | `GET`/`POST /v1/documents/categories` | `documents.document.read` / `documents.category.manage` |
@@ -67,6 +68,19 @@ the purchase kind covers v1 issued order UUIDs. Supplier quote namespaces are
 distinct even when the same UUID is used. The stock run kind covers standalone
 completed whole-EA runs. Exact-v2 purchase orders, partial Sales orders,
 measured runs and composite BOM or production release keys have no mapping.
+
+Procurement's exact-v2 planning path has stable issued UUIDs in the internal
+rehearsal, with tenant + organization + order in the record key. Its scoped
+[reader](../../services/procurement/src/query/exact_read.rs) and
+[issuance store](../../services/procurement/src/query/exact_write.rs) are
+test-only. The proposed `/v3/procurement/purchase-orders/{id}` is absent from
+the runtime router, and there is no exact order attach decision or exact line
+confirmation command. A v1 order or the `/v2` confirmation **review of a v1
+issued batch** does not establish exact-v2 identity. To enable exact links,
+Procurement needs the runtime-issued identity, scoped read and attach
+decision bound to authoritative issuance. Give those links a distinct kind
+and use that kind and the exact owner ID end to end. Until then, show the
+document action as unavailable on exact-v2 orders.
 
 For a reusable UI component, take `{kind, id}` from the open owner record. Pass
 the selected scope on **every** Documents request. Load
@@ -198,6 +212,74 @@ Records without mail provenance remain usable. Older Procurement binaries can
 read the existing confirmation fields but do not expose the new source on
 command receipts; disable the mail action before rolling back.
 
+## Review a linked supplier text PDF (#625)
+
+Start from the same **v1 issued** order and choose one saved document version.
+Use its existing original-file download and the separate read:
+
+```text
+GET /v1/documents/{document_id}/versions/{version}/purchase-orders/{purchase_order_id}/pdf-evidence
+```
+
+Documents checks that the specified order is currently linked and that the
+buyer can read every reference. It verifies the immutable original's length
+and SHA-256 before parsing. `text_available` returns `text` and a one-based
+`page` with `document_id`, `version`, `purchase_order_id`, `sha256` and
+`media_type`. The excerpt preserves explicit PDF text-line breaks. Render it
+as inert text, show the pinned version and page, and offer the original file
+for review. The excerpt is evidence from text operators; it is not a visual
+rendering and does not authenticate the supplier.
+
+The Linux reader supports a conservative PDF subset: up to eight pages in
+a flat page tree, one nonempty text page, one direct page-content stream per
+page (uncompressed or `FlateDecode`), and a single simple text block with
+explicit line advances and ASCII text in a standard built-in Type 1 font.
+For example, the five labeled lines shown in the EML example work when the
+PDF uses `BT`, `Tf`, `Td`, `TL`, one `Tj` per line separated by `T*`, and `ET`.
+Ordinary PDFs with layout-dependent reading order, custom fonts, forms or
+unsupported operators may need manual review. There is no rendering,
+embedded action execution, external fetching, attachment extraction or OCR.
+
+| Result | Workspace response |
+| --- | --- |
+| `text_available` | Show excerpt and page alongside the original download. Run the existing typed v2 preview; show exact line, quantity and date differences before offering confirmation. |
+| `scan_or_no_text` | The supported content has no extractable text; offer original download and manual review. |
+| `encrypted_pdf`, `malformed_pdf`, `unsupported_pdf`, `unsupported_media_type` | Explain why this source could not be read; offer authorized original download and manual review. |
+| `ambiguous_text` | The reader found competing pages, image and text evidence, or ambiguous text operations; do not select a date. |
+| `pdf_limit_exceeded` | The source exceeds an extraction limit; preserve original download and offer manual review. |
+| 403, 404, 503 | Distinguish missing permission, hidden/unlinked version and retryable unavailability. Do not retry an authorized write as manual. |
+
+Use the same explicit confirmation action as for EML. Only offer a
+source-backed action when the preview identifies the open order and reviewed
+line, the five fields match the unchanged quantity and exact proposed date,
+and the buyer has inspected the evidence. Send the exact returned `text` as
+`source_excerpt` and `pdf_source: {document_id, version, sha256, page}` in the
+existing v1 confirmation command. Send at most one document source.
+Procurement re-reads Documents with the buyer's credentials, compares the
+complete excerpt, version digest and page, and checks the issued line and its
+current revision before recording. Use the same command ID and body for an
+exact retry; after a stale revision reload and review. For a manually entered
+or corrected excerpt, omit both `pdf_source` and `mail_source`. Extraction
+and preview never write a confirmation.
+
+`lopdf` 0.48.0 (MIT, default features disabled) parses only in a subprocess
+with a cleared environment, no owner connections, a 256 MiB address space
+limit, one second of CPU time (two-second hard limit) and a two-second wall
+deadline. Documents admits at most two PDF extractions concurrently, each
+with 512 KiB of input, 128 KiB per decoded stream, at most 1,024 loaded
+objects, and a 4,096-byte / 32-line excerpt. The original upload/download
+limits are independent. Unexpected worker failures return 503. On other
+platforms the PDF result is `unsupported_pdf`. The use of strict lopdf
+document/stream operations and the restricted layout parser are specific to
+this Documents use case.
+
+Use the same optional Procurement Documents authority. Enable the PDF action
+after upgrading Documents and Procurement. Disable that action before either
+rollback; retain the immutable files and Procurement records. Older
+Procurement binaries retain the date and revision but cannot return or
+verify PDF provenance. Retry a source-backed command only with a compatible
+owner version. No migration or change to the SDK Git pin is needed.
+
 ## Rules
 
 - **Owner permissions.** Documents forwards the verified scope headers and caller's bearer over the configured private owner connection. Every current reference must pass the owner's read check for metadata, history, directory results and download. A change to links or content also requires the owner's separate attach check on all affected references. A scope-wide directory grant only permits traversal; hidden rows are skipped, and an unavailable owner fails the page closed. Follow `next_cursor` even after an empty page. Cursors expire after 15 minutes and are scoped to the requester and query.
@@ -281,6 +363,11 @@ integration suite checks the stock-run owner decision on a recorded completion.
 The business suite also follows an uploaded multipart EML through linked
 extraction, typed Procurement preview and explicit apply, including no-write
 preview, denial, stale revision, replay, link removal and manual fallback.
+The same business suite uses synthetic PDFs for a page-two excerpt from a
+compressed stream, byte-identical download, distinct failure outcomes,
+scoped denials, no-write preview, source mismatch, stale revision, replay and
+link removal. A Documents unit test checks refusal of encrypted PDFs,
+including an empty user password.
 
 ## Follow-up
 
