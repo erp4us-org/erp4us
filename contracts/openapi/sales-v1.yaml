@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 2.0.0
-  description: Scoped quotations and orders with catalog lines in exact ADR 0009 values (whole EA quantities, EUR unit prices per 1 EA, EUR line nets and totals). Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. The opt-in partial-order reference is separate from the single-line and ship-complete operations. Confirmation commits the commercial snapshot and pending line facts, not an inventory reservation.
+  version: 3.0.0
+  description: Scoped quotations with up to 50 lines and orders with one catalog line in exact ADR 0009 values (whole EA quantities, EUR unit prices per 1 EA, EUR line nets and totals). Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. The opt-in partial-order reference is separate from the single-line and ship-complete operations. Confirmation commits the commercial snapshot and pending line facts, not an inventory reservation.
 security:
   - AccessToken: []
 paths:
@@ -97,7 +97,7 @@ paths:
       - $ref: '#/components/parameters/QuotationId'
     post:
       operationId: issueSalesQuotation
-      description: Requires sales.quotation.issue. Freezes the draft, assigns a number and records the exclusive validity deadline. Does not deliver the quotation.
+      description: Requires sales.quotation.issue. Freezes the draft, assigns a number and records the exclusive validity deadline (must be in the future, else 422). Does not deliver the quotation; the printable document is available from `/pdf` afterwards.
       requestBody:
         required: true
         content:
@@ -116,12 +116,13 @@ paths:
       - $ref: '#/components/parameters/QuotationId'
     post:
       operationId: acceptSalesQuotation
-      description: Requires sales.quotation.record-decision. Records customer acceptance of the effective issued revision.
+      description: Requires sales.quotation.record-decision. Records customer acceptance of the effective issued revision. The same actor repeating the same decision with the same expected revision gets the current quotation again (200).
       requestBody: { $ref: '#/components/requestBodies/QuotationDecision' }
       responses:
         '200': { $ref: '#/components/responses/Quotation' }
         '404': { $ref: '#/components/responses/QuotationMissing' }
         '409': { $ref: '#/components/responses/QuotationConflict' }
+        '422': { $ref: '#/components/responses/QuotationExpired' }
         default: { $ref: '#/components/responses/QuotationFailure' }
   /v1/sales/quotations/{id}/decline:
     parameters:
@@ -130,12 +131,13 @@ paths:
       - $ref: '#/components/parameters/QuotationId'
     post:
       operationId: declineSalesQuotation
-      description: Requires sales.quotation.record-decision. Records customer refusal of the effective issued revision.
+      description: Requires sales.quotation.record-decision. Records customer refusal of the effective issued revision. The same actor repeating the same decision with the same expected revision gets the current quotation again (200).
       requestBody: { $ref: '#/components/requestBodies/QuotationDecision' }
       responses:
         '200': { $ref: '#/components/responses/Quotation' }
         '404': { $ref: '#/components/responses/QuotationMissing' }
         '409': { $ref: '#/components/responses/QuotationConflict' }
+        '422': { $ref: '#/components/responses/QuotationExpired' }
         default: { $ref: '#/components/responses/QuotationFailure' }
   /v1/sales/quotations/{id}/conversion:
     parameters:
@@ -144,7 +146,7 @@ paths:
       - $ref: '#/components/parameters/QuotationId'
     post:
       operationId: convertSalesQuotation
-      description: Requires sales.quotation.convert and sales.order.draft.create. Stores one linked order draft from the accepted revision. No order confirmation, order number or event is produced.
+      description: Requires sales.quotation.convert and sales.order.draft.create. Stores one linked order draft from the accepted revision. No order confirmation, order number or event is produced. Orders have one line, so only a quotation with exactly one line and no (or zero) line and document discounts converts; others are rejected with 422 until multi-line orders exist.
       requestBody:
         required: true
         content:
@@ -155,6 +157,27 @@ paths:
         '200': { $ref: '#/components/responses/Draft' }
         '404': { $ref: '#/components/responses/QuotationMissing' }
         '409': { description: 'Stale revision, invalid state, reused order ID or non-matching conversion retry' }
+        '422': { description: 'The accepted quotation has several lines or a discount, which a single-line order cannot represent' }
+        default: { $ref: '#/components/responses/QuotationFailure' }
+  /v1/sales/quotations/{id}/pdf:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/QuotationId'
+    get:
+      operationId: getSalesQuotationPdf
+      description: Requires sales.quotation.read. The printable quotation (A4 PDF) of an issued quotation, rendered from the frozen issued snapshot and its number, date and validity. The bytes are the same on every read. Drafts have no document (409). Not stored in Documents.
+      responses:
+        '200':
+          description: The quotation document
+          headers:
+            Content-Disposition: { required: true, schema: { type: string, pattern: '^inline; filename="SQ-[0-9]+\.pdf"$' } }
+            Cache-Control: { required: true, schema: { type: string, const: no-store } }
+          content:
+            application/pdf:
+              schema: { type: string, contentMediaType: application/pdf }
+        '404': { $ref: '#/components/responses/QuotationMissing' }
+        '409': { description: The quotation is still a draft }
         default: { $ref: '#/components/responses/QuotationFailure' }
   /v1/sales/partial-orders:
     parameters:
@@ -569,7 +592,8 @@ components:
           schema: { $ref: '#/components/schemas/Quotation' }
     QuotationMissing: { description: No matching quotation in the authorized scope }
     QuotationConflict: { description: Stale revision or lifecycle transition not permitted }
-    QuotationFailure: { description: 'Invalid request (400), identity or permission denied (401 or 403), body too large (413), wrong media type (415), or storage or owner unavailable (503)' }
+    QuotationExpired: { description: The issued quotation is past valid_until and can no longer be accepted or declined }
+    QuotationFailure: { description: 'Invalid request (400), identity or permission denied (401 or 403), body over 32 KiB (413), wrong media type (415), invalid offer or unknown customer or article (422), or storage or owner unavailable (503)' }
     Draft:
       description: Saved draft with captured references
       content:
@@ -671,15 +695,81 @@ components:
       type: string
       pattern: '^SQ-(?!00000000(?![\s\S]))(?:[0-9]{8}|[1-9][0-9]{8,18})(?![\s\S])'
     ExpectedQuotationRevision: { type: integer, minimum: 1, maximum: 4294967295 }
-    QuotationOfferInput:
+    DiscountPercent:
+      description: Percent off, canonical decimal text from 0 through 100 with at most two fractional digits, e.g. "2.5". Outside the range is 422.
+      type: string
+      pattern: '^(?:100|[1-9]?[0-9](?:\.[0-9]?[1-9])?)(?![\s\S])'
+    QuotationUnitPrice:
+      description: Price per one EA in EUR, not negative, up to six fractional digits.
+      allOf:
+        - $ref: '#/components/schemas/UnitPrice'
+        - properties:
+            amount: { not: { pattern: '^-' } }
+    QuotationLineInput:
       type: object
       additionalProperties: false
-      required: [customer_id, sku, product_revision, quantity]
+      required: [sku, product_revision, quantity]
       properties:
-        customer_id: { $ref: '#/components/schemas/DirectoryUuid' }
         sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
         quantity: { $ref: '#/components/schemas/LineQuantity' }
+        unit_price:
+          description: Overrides the catalog sales price for this line. Omitted, the line uses the catalog price of the article revision when the draft is saved.
+          $ref: '#/components/schemas/QuotationUnitPrice'
+        discount_percent: { $ref: '#/components/schemas/DiscountPercent' }
+    QuotationOfferInput:
+      type: object
+      additionalProperties: false
+      required: [customer_id, lines]
+      properties:
+        customer_id: { $ref: '#/components/schemas/DirectoryUuid' }
+        lines:
+          description: 1 to 50 lines in this order. The same article may appear on several lines.
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: { $ref: '#/components/schemas/QuotationLineInput' }
+        discount_percent:
+          description: Document discount on the sum of the line nets.
+          $ref: '#/components/schemas/DiscountPercent'
+    QuotationLine:
+      type: object
+      required: [id, sku, product_revision, name, quantity, unit_price, net]
+      properties:
+        id: { type: string, format: uuid }
+        sku: { type: string }
+        product_revision: { type: string }
+        name: { type: string }
+        quantity: { $ref: '#/components/schemas/LineQuantity' }
+        unit_price: { $ref: '#/components/schemas/QuotationUnitPrice' }
+        discount_percent: { $ref: '#/components/schemas/DiscountPercent' }
+        net:
+          description: 'quantity × unit_price / per × (1 − discount_percent / 100), computed exactly and rounded once, half-even, to the currency''s minor digits.'
+          $ref: '#/components/schemas/Money'
+    QuotationOffer:
+      description: 'One customer, one currency and 1 to 50 priced lines. Each line net is rounded once (half-even). subtotal is the exact sum of the line nets. A document discount amount is subtotal × percent / 100, rounded once (half-even); total = subtotal − discount.amount. Quotations stored with a single line read in this shape with subtotal = total.'
+      type: object
+      required: [customer, lines, currency, subtotal, total]
+      properties:
+        customer: { $ref: '#/components/schemas/CommercialSnapshot/properties/customer' }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: { $ref: '#/components/schemas/QuotationLine' }
+        currency:
+          description: The one currency of this document; every amount uses it.
+          const: EUR
+        subtotal: { $ref: '#/components/schemas/Money' }
+        discount:
+          type: object
+          required: [percent, amount]
+          properties:
+            percent: { $ref: '#/components/schemas/DiscountPercent' }
+            amount: { $ref: '#/components/schemas/Money' }
+        total:
+          description: Net total after the document discount.
+          $ref: '#/components/schemas/Money'
     CreateQuotation:
       type: object
       additionalProperties: false
@@ -731,7 +821,7 @@ components:
         status: { enum: [draft, issued, accepted, declined, expired] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
-        offer: { $ref: '#/components/schemas/CommercialSnapshot' }
+        offer: { $ref: '#/components/schemas/QuotationOffer' }
         quotation_number: { $ref: '#/components/schemas/QuotationNumber' }
         issued_at: { type: string, format: date-time }
         issued_by: { $ref: '#/components/schemas/DirectoryUuid' }

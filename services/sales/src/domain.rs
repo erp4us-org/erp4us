@@ -4,6 +4,12 @@ use erp4us_values::{
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use uuid::Uuid;
 
+mod document;
+mod offer;
+
+pub(crate) use document::{Heading, render as render_quotation};
+pub(crate) use offer::{LegacyOfferInput, OfferInput, QuoteOffer};
+
 /// Sales prices and counts whole pieces only.
 const EACH: &str = "EA";
 /// Sales rule: one line has at most 1000 EA.

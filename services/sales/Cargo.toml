@@ -20,6 +20,7 @@ erp4us-service-runtime.workspace = true
 erp4us-values.workspace = true
 futures-util = { version = "=0.3.32", optional = true }
 mongodb = "=3.10.2"
+pdf-writer = "=0.16.0"
 serde.workspace = true
 serde_json.workspace = true
 time = { version = "=0.3.55", features = ["formatting", "parsing"] }
