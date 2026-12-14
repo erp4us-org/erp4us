@@ -42,6 +42,10 @@ pub(crate) struct SavedOrder {
     )]
     input: Option<CreateDraft>,
     pub draft: Draft,
+    /// The order as first saved, kept when `draft` first changes: create and conversion
+    /// replays return it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created: Option<Draft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shipment_terms: Option<ShipmentTerms>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,6 +244,7 @@ impl SavedOrder {
             created_by: scope.actor.to_string(),
             input: None,
             draft,
+            created: None,
             shipment_terms: None,
             confirmation: None,
             commands: Vec::new(),
@@ -293,9 +298,25 @@ impl SavedOrder {
     }
 
     pub(crate) fn draft_view(self) -> OrderView {
-        self.draft
+        self.created
+            .unwrap_or(self.draft)
             .with_shipment_terms(self.shipment_terms)
             .into_view()
+    }
+
+    /// The `$set` fields that save `draft` and keep the first saved order.
+    fn replace_draft(&self, draft: &Draft) -> Result<Document, Error> {
+        let mut set = doc! {
+            "draft": bson::to_document(draft).map_err(Error::custom)?,
+            "schema_version": i64::from(SCHEMA_VERSION),
+        };
+        if self.created.is_none() {
+            set.insert(
+                "created",
+                bson::to_document(&self.draft).map_err(Error::custom)?,
+            );
+        }
+        Ok(set)
     }
 
     /// The order number, or the order ID for confirmations from before numbering.
@@ -687,16 +708,14 @@ impl Store {
             "draft.status": "draft",
             "confirmation": { "$exists": false },
         });
+        let mut set = order.replace_draft(&confirmed)?;
+        set.insert(
+            "confirmation",
+            bson::to_document(&confirmation).map_err(Error::custom)?,
+        );
         let saved = self
             .orders
-            .find_one_and_update(
-                filter,
-                doc! { "$set": {
-                    "confirmation": bson::to_document(&confirmation).map_err(Error::custom)?,
-                    "draft": bson::to_document(&confirmed).map_err(Error::custom)?,
-                    "schema_version": i64::from(SCHEMA_VERSION),
-                } },
-            )
+            .find_one_and_update(filter, doc! { "$set": set })
             .return_document(ReturnDocument::After)
             .session(session)
             .await?
@@ -820,13 +839,7 @@ impl Store {
             .orders
             .find_one_and_update(
                 guarded,
-                doc! {
-                    "$set": {
-                        "draft": bson::to_document(&after).map_err(Error::custom)?,
-                        "schema_version": i64::from(SCHEMA_VERSION),
-                    },
-                    "$push": push,
-                },
+                doc! {"$set": order.replace_draft(&after)?, "$push": push},
             )
             .return_document(ReturnDocument::After)
             .session(session)

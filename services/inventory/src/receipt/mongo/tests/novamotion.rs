@@ -4,7 +4,9 @@
 use super::*;
 use crate::receipt::mongo::receive::PostingAccess::{NewOrReplay, ReplayOnly};
 use crate::{
-    consumer::ConfirmedOrder, material_plan::plan_for_execution_fixture, preview,
+    consumer::{ConfirmedOrder, OrderFact, line_fact},
+    material_plan::plan_for_execution_fixture,
+    preview,
     production_wire::CompletionRecorded,
 };
 use erp4us_messaging::HeaderMap;
@@ -173,7 +175,11 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
         "../../../../../../contracts/examples/nats/sales-order-confirmed-v1.json"
     ))
     .unwrap();
-    run_scenario(&db, sale, Finish::Standalone { uri: &uri }).await;
+    sale.validate().unwrap();
+    assert_eq!(sale.source_service, "erp4us.sales");
+    let fact = line_fact(&sale).unwrap();
+    let scope = (sale.tenant_id.unwrap(), sale.organization_id.unwrap());
+    run_scenario(&db, scope, fact, Finish::Standalone { uri: &uri }).await;
     if drop_database {
         db.drop().await.unwrap();
     }
@@ -184,7 +190,8 @@ enum Finish<'a> {
     Joined(&'a crate::receipt::mongo::receive::tests::Access),
 }
 
-async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Finish<'_>) {
+/// Runs the scenario from the Sales confirmation of one `MODULE` line in `(tenant, organization)`.
+async fn run_scenario(db: &Database, scope: (Uuid, Uuid), sale: OrderFact, finish: Finish<'_>) {
     use crate::receipt::mongo::production::{CONSUMPTIONS, POSTINGS, ResultOfPosting};
 
     let store = Store::open(db).await.unwrap();
@@ -193,14 +200,15 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
         "../../../../../manufacturing/src/novamotion.json"
     ))
     .unwrap();
-    sale.validate().unwrap();
-    assert_eq!(sale.payload.quantity(), Some(PIECES));
-    assert_eq!(sale.source_service, "erp4us.sales");
-    assert_eq!(sale.payload.sku, MODULE);
-    assert_eq!(sale.payload.product_revision, "A");
+    let [line] = sale.lines.as_slice() else {
+        panic!("one confirmed line");
+    };
+    assert_eq!(line.requested, PIECES);
+    assert_eq!(line.sku, MODULE);
+    assert_eq!(line.product_revision, "A");
     let warehouse = Warehouse {
-        tenant: sale.tenant_id.unwrap(),
-        organization: sale.organization_id.unwrap(),
+        tenant: scope.0,
+        organization: scope.1,
         id: WAREHOUSE,
     };
     let sales = SalesLine {
@@ -208,11 +216,11 @@ async fn run_scenario(db: &Database, sale: Envelope<ConfirmedOrder>, finish: Fin
             tenant: warehouse.tenant,
             organization: warehouse.organization,
         },
-        order: sale.payload.order_id,
-        line: sale.payload.line_id,
+        order: sale.order_id,
+        line: line.line_id,
     };
     preview::seed_warehouse(db, warehouse, true).await.unwrap();
-    preview::reserve_confirmed(db, warehouse, &sale)
+    crate::sales_order::apply(db, warehouse, &sale)
         .await
         .unwrap();
     let root = gross_tree(&seed, MODULE, "A", PIECES);
