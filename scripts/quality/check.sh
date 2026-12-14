@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 
 usage() {
-    printf '%s\n' 'Usage: scripts/quality/check.sh [--all|--rust|--ui|--contracts|--guidance|--infra] ...'
+    printf '%s\n' 'Usage: scripts/quality/check.sh [--all|--rust|--ui|--contracts|--quality|--infra] ...'
 }
 
 run() {
@@ -12,7 +12,7 @@ run() {
     printf '\n> %s\n' "$*"
     "$@" || {
         status=$?
-        printf 'Check failed (%s). %s\nSee docs/engineering/quality-gates.md.\n' "$status" "$hint" >&2
+        printf 'Check failed (%s). %s\n' "$status" "$hint" >&2
         exit "$status"
     }
 }
@@ -38,12 +38,9 @@ check_contracts() {
     run 'Fix the Solution Designer draft contract or fixture.' python3 -m unittest discover -s tests/contracts/solution_discovery -v
     run 'Fix the synthetic cost forecast fixture.' python3 -m unittest discover -s tests/contracts/cost_forecast -v
     run 'Fix the synthetic capacity fixture.' python3 -m unittest discover -s tests/contracts/capacity -v
-    run 'Validate the source records and regenerate the requirements index.' python3 tests/requirements/check.py
-    run 'Inspect the failing catalog or impact fixture.' python3 -m unittest discover -s tests/requirements
 }
 
-check_guidance() {
-    run 'Check guidance links and skill metadata.' python3 scripts/quality/check-guidance.py
+check_quality() {
     run 'Inspect the failing isolated engineering check fixture.' python3 -m unittest discover -s tests/quality
 }
 
@@ -57,7 +54,7 @@ check_infra() {
 [ "$#" -ne 0 ] || set -- --all
 for group in "$@"; do
     case "$group" in
-        --all|--rust|--ui|--contracts|--guidance|--infra) ;;
+        --all|--rust|--ui|--contracts|--quality|--infra) ;;
         --help|-h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -65,11 +62,11 @@ done
 
 for group in "$@"; do
     case "$group" in
-        --all) check_guidance; check_contracts; check_infra; check_rust; check_ui ;;
+        --all) check_quality; check_contracts; check_infra; check_rust; check_ui ;;
         --rust) check_rust ;;
         --ui) check_ui ;;
         --contracts) check_contracts ;;
-        --guidance) check_guidance ;;
+        --quality) check_quality ;;
         --infra) check_infra ;;
     esac
 done

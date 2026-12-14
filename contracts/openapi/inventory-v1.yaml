@@ -1119,9 +1119,6 @@ paths:
         '404': { description: No material plan for this line in the authorized scope }
         '409': { description: The selected plan ID does not match the stored plan; reopen the authorized material plan }
         '503': { description: Evidence could not be read or verified (including ambiguous or inconsistent evidence) }
-      externalDocs:
-        description: Evidence sources and remaining owner contract gaps
-        url: ../../docs/development/frozen-material-shortages.md
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/{plan_id}/current-leaf-allocation:
     get:
       operationId: getPreviewCurrentLeafAllocation
@@ -1156,9 +1153,6 @@ paths:
         '404': { description: 'No material plan for this line in the authorized scope, or execution preview disabled' }
         '409': { description: The selected plan ID changed or the located history exceeds the supported proof bound }
         '503': { description: No consistent Inventory snapshot or invalid or unverifiable evidence }
-      externalDocs:
-        description: Evidence sources and remaining owner gaps
-        url: ../../docs/development/frozen-material-shortages.md
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/execution-readiness/{sku}/{revision}:
     get:
       operationId: getPreviewRunStockReadiness
