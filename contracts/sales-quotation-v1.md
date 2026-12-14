@@ -17,9 +17,10 @@ Under `/v1/sales/quotations` ([openapi/sales-v1.yaml](openapi/sales-v1.yaml)):
 | `POST /{id}/accept`, `/decline` | `sales.quotation.record-decision` | `{expected_revision}` → `200` |
 | `POST /{id}/conversion` | `sales.quotation.convert` + `sales.order.draft.create` | `{expected_revision, command_id, order_id}` → `201`; exact retry → `200` |
 
-`offer` is exactly `customer_id`, `sku`, `product_revision` and `pieces` (string `1`–`1000`);
-drafting also needs read access to that customer and product in Master Data. Responses carry the
-same `customer`, `line`, `currency` and `total` snapshots as a Sales order.
+`offer` is exactly `customer_id`, `sku`, `product_revision` and `quantity` (whole `EA` from 1 to
+1000, e.g. `{"value": "3", "unit": "EA"}`); drafting also needs read access to that customer and
+product in Master Data. Responses carry the same `customer`, `line` (`quantity`, `unit_price` per
+1 EA, `net`), `currency` and `total` snapshots as a Sales order.
 
 ## Lifecycle
 

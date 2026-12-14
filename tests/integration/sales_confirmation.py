@@ -52,9 +52,10 @@ def main():
     assert status == 200
     atlas = next(item for item in customers["items"] if item["code"] == "CUS-ATLAS")
     draft_input = {"id": str(uuid4()), "customer_id": atlas["id"],
-                   "sku": "NM-1000", "product_revision": "A", "pieces": "10"}
+                   "sku": "NM-1000", "product_revision": "A",
+                   "quantity": {"value": "10", "unit": "EA"}}
     status, _, draft = post(draft_input)
-    assert status == 201 and draft["total"] == "24900.00"
+    assert status == 201 and draft["total"] == {"amount": "24900.00", "currency": "EUR"}
     path = f"{ORDERS}/{draft['id']}"
     command = {"command_id": str(uuid4()), "expected_revision": 1}
 
@@ -82,7 +83,7 @@ def main():
         assert "order_number" not in confirmed  # The v1 response body stays compatible.
         assert confirmed["status"] == "confirmed" and confirmed["revision"] == 2
         assert confirmed["customer"] == draft["customer"] and confirmed["line"] == draft["line"]
-        assert confirmed["total"] == "24900.00"
+        assert confirmed["total"] == draft["total"]
         event_id = confirmed["confirmation_event_id"]
         pending = mongo_confirmation(draft["id"])
         assert pending["pending"] is True and pending["message_id"] == event_id

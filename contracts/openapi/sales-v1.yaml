@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 1.1.0
-  description: Scoped quotations and orders with whole-piece, EUR-priced catalog lines. The opt-in partial-order reference is separate from the single-line and ship-complete operations. Confirmation commits the commercial snapshot and pending line facts, not an inventory reservation.
+  version: 2.0.0
+  description: Scoped quotations and orders with catalog lines in exact ADR 0009 values (whole EA quantities, EUR unit prices per 1 EA, EUR line nets and totals). Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. The opt-in partial-order reference is separate from the single-line and ship-complete operations. Confirmation commits the commercial snapshot and pending line facts, not an inventory reservation.
 security:
   - AccessToken: []
 paths:
@@ -598,11 +598,11 @@ components:
     PartialLineInput:
       type: object
       additionalProperties: false
-      required: [sku, product_revision, pieces]
+      required: [sku, product_revision, quantity]
       properties:
         sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
-        pieces: { $ref: '#/components/schemas/DispatchPieces' }
+        quantity: { $ref: '#/components/schemas/LineQuantity' }
     CreatePartialOrder:
       type: object
       additionalProperties: false
@@ -636,9 +636,8 @@ components:
               - not: { required: [shipment_terms] }
         currency: { const: EUR }
         total:
-          description: Exact sum of whole-EA line totals in EUR.
-          type: string
-          pattern: '^(?:0|[1-9][0-9]{0,10})\.[0-9]{2}(?![\s\S])'
+          description: Exact sum of the line nets in the document currency.
+          $ref: '#/components/schemas/Money'
         order_number: { $ref: '#/components/schemas/OrderNumber' }
         confirmed_at: { type: string, format: date-time }
       if:
@@ -675,12 +674,12 @@ components:
     QuotationOfferInput:
       type: object
       additionalProperties: false
-      required: [customer_id, sku, product_revision, pieces]
+      required: [customer_id, sku, product_revision, quantity]
       properties:
         customer_id: { $ref: '#/components/schemas/DirectoryUuid' }
         sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
-        pieces: { $ref: '#/components/schemas/DispatchPieces' }
+        quantity: { $ref: '#/components/schemas/LineQuantity' }
     CreateQuotation:
       type: object
       additionalProperties: false
@@ -798,18 +797,37 @@ components:
     CreateDraft:
       type: object
       additionalProperties: false
-      required: [id, customer_id, sku, product_revision, pieces]
+      required: [id, customer_id, sku, product_revision, quantity]
       properties:
         id: { type: string, format: uuid }
         customer_id: { type: string, format: uuid }
         sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
         product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' }
-        pieces: { $ref: '#/components/schemas/Pieces' }
+        quantity: { $ref: '#/components/schemas/LineQuantity' }
         shipment_terms:
           const: ship-complete
           description: Explicit term accepted only for the authorized synthetic execution preview line. Omission does not authorize dispatch; confirmation freezes the term.
-    Pieces: { type: string, pattern: '^(?:[1-9][0-9]{0,2}|1000)$' }
-    Money: { type: string, pattern: '^(?:0|[1-9][0-9]{0,9})\.[0-9]{2}$' }
+    LineQuantity:
+      description: Sales rule for one line, whole EA from 1 through 1000.
+      $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+      properties:
+        value: { pattern: '^(?:[1-9][0-9]{0,2}|1000)(?![\s\S])' }
+        unit: { const: EA }
+    UnitPrice:
+      description: Catalog price in EUR per one EA, frozen when the line is priced.
+      $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice'
+      properties:
+        currency: { const: EUR }
+        per:
+          properties:
+            value: { const: '1' }
+            unit: { const: EA }
+    Money:
+      description: EUR amount with exactly two fractional digits.
+      $ref: '../schemas/business-values-v1.json#/$defs/Money'
+      properties:
+        amount: { pattern: '^(?:0|[1-9][0-9]{0,17})\.[0-9]{2}(?![\s\S])' }
+        currency: { const: EUR }
     DispatchUuid:
       type: string
       format: uuid
@@ -918,17 +936,23 @@ components:
             profile: { $ref: '../schemas/partner-profile-v1.json' }
         line:
           type: object
-          required: [id, sku, product_revision, name, unit, pieces, unit_price]
+          required: [id, sku, product_revision, name, quantity, unit_price, net]
           properties:
             id: { type: string, format: uuid }
             sku: { type: string }
             product_revision: { type: string }
             name: { type: string }
-            unit: { const: EA }
-            pieces: { $ref: '#/components/schemas/Pieces' }
-            unit_price: { $ref: '#/components/schemas/Money' }
+            quantity: { $ref: '#/components/schemas/LineQuantity' }
+            unit_price: { $ref: '#/components/schemas/UnitPrice' }
+            net:
+              description: quantity × unit_price, rounded once (half-even) to the currency's minor digits.
+              $ref: '#/components/schemas/Money'
             shipment_terms:
               const: ship-complete
               description: Explicit terms saved for this preview line, from the frozen snapshot after confirmation. Omitted on lines without reviewed terms.
-        currency: { const: EUR }
-        total: { $ref: '#/components/schemas/Money' }
+        currency:
+          description: The one currency of this document; every amount uses it.
+          const: EUR
+        total:
+          description: Sum of the line nets.
+          $ref: '#/components/schemas/Money'

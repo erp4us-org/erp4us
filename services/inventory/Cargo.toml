@@ -21,6 +21,7 @@ erp4us-owner-http = { workspace = true, features = ["hyper-transport"] }
 erp4us-procurement.workspace = true
 erp4us-sales.workspace = true
 erp4us-service-runtime.workspace = true
+erp4us-values.workspace = true
 futures-util = "=0.3.32"
 mongodb = "=3.10.2"
 serde = { version = "=1.0.228", features = ["derive"] }

@@ -1,5 +1,5 @@
 use crate::{
-    domain::{CreateDraft, Draft},
+    domain::{CreateDraft, Draft, from_v1_pieces},
     required,
 };
 use erp4us_identity::Scope;
@@ -47,7 +47,9 @@ impl Execution {
 
     pub(crate) fn accepts(self, input: &CreateDraft) -> bool {
         let (sku, pieces, _) = self.line();
-        input.sku == sku && input.product_revision == "A" && input.pieces == pieces
+        input.sku == sku
+            && input.product_revision == "A"
+            && from_v1_pieces(pieces).is_some_and(|quantity| quantity == input.quantity)
     }
 
     pub(crate) fn matches_draft(self, draft: &Draft, input: &CreateDraft) -> bool {

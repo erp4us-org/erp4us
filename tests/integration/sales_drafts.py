@@ -74,13 +74,18 @@ def main():
     assert supplier is not None, "Missing seeded supplier SUP-ALUFORM"
     assert supplier["roles"] == ["supplier"] and supplier["profile"]["currency"] == "EUR"
     draft = {"id": str(uuid4()), "customer_id": atlas["id"],
-             "sku": "NM-1000", "product_revision": "A", "pieces": "10"}
+             "sku": "NM-1000", "product_revision": "A", "quantity": {"value": "10", "unit": "EA"}}
     verify_owner_denials(draft)
-    for change in ({"unit_price": "1.00"}, {"status": "confirmed"}):
+    for change in ({"unit_price": "1.00"}, {"status": "confirmed"}, {"pieces": "10"},
+                   {"quantity": "10"}, {"quantity": {"value": "10.0", "unit": "EA"}},
+                   {"quantity": {"value": 10, "unit": "EA"}}):
         assert post({**draft, **change})[0] == 400
     missing_partner = str(uuid4())
     assert request(f"/v1/partners/{missing_partner}")[0] == 404
-    for change in ({"pieces": "10.0"}, {"product_revision": "a"},
+    for change in ({"quantity": {"value": "1001", "unit": "EA"}},
+                   {"quantity": {"value": "0", "unit": "EA"}},
+                   {"quantity": {"value": "1.5", "unit": "EA"}},
+                   {"quantity": {"value": "10", "unit": "KG"}}, {"product_revision": "a"},
                    {"customer_id": missing_partner}, {"customer_id": supplier["id"]}):
         status, _, _ = post({**draft, **change})
         assert status == 422, f"Invalid Sales draft field {next(iter(change))}: expected 422, got {status}"
@@ -94,10 +99,14 @@ def main():
     assert saved["revision"] == 1 and saved["status"] == "draft"
     assert saved["customer"]["profile"] == atlas["profile"]
     assert saved["customer"]["id"] == atlas["id"]
-    assert (saved["currency"], saved["total"]) == ("EUR", "24900.00")
-    assert saved["line"]["pieces"] == "10" and saved["line"]["unit"] == "EA"
-    assert saved["line"]["unit_price"] == "2490.00"
-    assert post({**draft, "pieces": "11"})[0] == 409
+    assert saved["currency"] == "EUR"
+    assert saved["total"] == {"amount": "24900.00", "currency": "EUR"}
+    assert saved["line"]["quantity"] == {"value": "10", "unit": "EA"}
+    assert saved["line"]["unit_price"] == {
+        "amount": "2490", "currency": "EUR", "per": {"value": "1", "unit": "EA"}}
+    assert saved["line"]["net"] == saved["total"]
+    assert "pieces" not in saved["line"] and "unit" not in saved["line"]
+    assert post({**draft, "quantity": {"value": "11", "unit": "EA"}})[0] == 409
     detail = f"{ORDERS}/{draft['id']}"
     verify_order_read_boundary(detail, saved)
     foreign = (OTHER_TENANT, EXTERNAL_ORGANIZATION)
@@ -107,7 +116,7 @@ def main():
     for foreign in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
         assert request(detail, scope=foreign, bearer=scoped_reader, origin=ORIGIN)[0] == 404
 
-    second = {**draft, "id": str(uuid4()), "pieces": "1"}
+    second = {**draft, "id": str(uuid4()), "quantity": {"value": "1", "unit": "EA"}}
     assert post(second)[0] == 201
     first, second = sorted((draft["id"], second["id"]))
     status, _, page = request(f"{ORDERS}?limit=1&after={first}", origin=ORIGIN)

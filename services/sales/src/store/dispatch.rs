@@ -5,10 +5,11 @@
 use super::SavedOrder;
 use crate::{
     delivery::ConfirmedOrder,
-    domain::{Unit, pieces},
+    domain::{Unit, from_v1_pieces},
 };
 use erp4us_identity::Scope;
 use erp4us_messaging::Envelope;
+use erp4us_values::Decimal;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +26,8 @@ struct Request {
     actor: Uuid,
     command_id: Uuid,
     expected_revision: u32,
-    pieces: u16,
+    /// Whole EA, as the v1 dispatch wire carries them.
+    pieces: Decimal,
 }
 
 // Constructed only from a verified, explicitly persisted ship-complete term
@@ -62,7 +64,7 @@ impl VerifiedShipComplete {
                 tenant_id: preview::TENANT,
                 organization_id: execution.organization(),
                 order_id: order.draft.id,
-                line_id: order.draft.confirmation_payload().line_id,
+                line_id: order.draft.confirmation_payload()?.line_id,
             },
             confirmation_event_id: confirmation.message_id,
         })
@@ -129,7 +131,9 @@ impl Request {
             actor: scope.actor,
             command_id,
             expected_revision,
-            pieces: pieces(requested_pieces).ok_or(Reject::InvalidRequest)?,
+            pieces: from_v1_pieces(requested_pieces)
+                .ok_or(Reject::InvalidRequest)?
+                .value,
         })
     }
 
@@ -151,7 +155,10 @@ impl Request {
         {
             return Err(Reject::OrderLineNotFound);
         }
-        let confirmed = order.draft.confirmation_payload();
+        let confirmed = order
+            .draft
+            .confirmation_payload()
+            .ok_or(Reject::Unavailable)?;
         if confirmed.line_id != self.line.line_id {
             return Err(Reject::OrderLineNotFound);
         }
@@ -187,8 +194,8 @@ impl Request {
         }
         // No earlier intent exists and this preview has no split shipment.
         // The immutable confirmed quantity is therefore all outstanding demand.
-        let outstanding = pieces(&confirmed.pieces).ok_or(Reject::Unavailable)?;
-        if self.pieces != outstanding {
+        let outstanding = from_v1_pieces(&confirmed.pieces).ok_or(Reject::Unavailable)?;
+        if self.pieces != outstanding.value {
             return Err(Reject::ShipCompleteRequired);
         }
 

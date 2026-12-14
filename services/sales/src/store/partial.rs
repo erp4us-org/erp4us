@@ -4,7 +4,10 @@ use super::{ConfirmOrder, Store, duplicate_key, scoped};
 use crate::{
     CONFIRM, CREATE, READ, Sales, catalog, command_rejection,
     delivery::{self, ConfirmedOrder},
-    domain::{Customer, Line, format_eur, pieces, valid_product_revision, valid_sku},
+    domain::{
+        Customer, LegacyEur, LegacyLine, Line, stored, stored_all, valid_line_quantity,
+        valid_product_revision, valid_sku,
+    },
     scope, storage,
 };
 use axum::{
@@ -15,6 +18,7 @@ use axum::{
 };
 use erp4us_identity::Scope;
 use erp4us_messaging::Envelope;
+use erp4us_values::{Currency, Money, Quantity, ValueError};
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{self, Document, doc},
@@ -56,7 +60,46 @@ enum PartialDelivery {
 struct LineInput {
     sku: String,
     product_revision: String,
+    quantity: Quantity,
+}
+
+/// The stored command; lines may still use the shape from before exact values.
+#[derive(Deserialize)]
+struct StoredDraftInput {
+    id: Uuid,
+    customer_id: Uuid,
+    shipment_terms: PartialDelivery,
+    #[serde(deserialize_with = "stored_all::<_, LineInput, LegacyLineInput>")]
+    lines: Vec<LineInput>,
+}
+
+#[derive(Deserialize)]
+struct LegacyLineInput {
+    sku: String,
+    product_revision: String,
     pieces: String,
+}
+
+impl TryFrom<LegacyLineInput> for LineInput {
+    type Error = ValueError;
+
+    fn try_from(old: LegacyLineInput) -> Result<Self, ValueError> {
+        Ok(Self {
+            sku: old.sku,
+            product_revision: old.product_revision,
+            quantity: Quantity::parse(&old.pieces, "EA")?,
+        })
+    }
+}
+
+fn stored_input<'de, D: serde::Deserializer<'de>>(value: D) -> Result<DraftInput, D::Error> {
+    let saved = StoredDraftInput::deserialize(value)?;
+    Ok(DraftInput {
+        id: saved.id,
+        customer_id: saved.customer_id,
+        shipment_terms: saved.shipment_terms,
+        lines: saved.lines,
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -66,10 +109,13 @@ pub(super) struct Order {
     tenant: String,
     organization: String,
     creator: Uuid,
+    #[serde(deserialize_with = "stored_input")]
     input: DraftInput,
     customer: Customer,
+    #[serde(deserialize_with = "stored_all::<_, Line, LegacyLine>")]
     lines: Vec<Line>,
-    total: String,
+    #[serde(deserialize_with = "stored::<_, Money, LegacyEur>")]
+    total: Money,
     created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmation: Option<Confirmation>,
@@ -102,8 +148,8 @@ pub(crate) struct View {
     customer: Customer,
     shipment_terms: PartialDelivery,
     lines: Vec<Line>,
-    currency: &'static str,
-    total: String,
+    currency: Currency,
+    total: Money,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) order_number: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,7 +175,7 @@ impl Order {
             customer: self.customer,
             shipment_terms: self.input.shipment_terms,
             lines: self.lines,
-            currency: "EUR",
+            currency: Currency::EUR,
             total: self.total,
             order_number: confirmation.as_ref().map(|saved| saved.number.clone()),
             confirmed_at: confirmation.map(|saved| saved.confirmed_at),
@@ -208,16 +254,13 @@ async fn create(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let quantities = input
-        .lines
-        .iter()
-        .map(|line| {
-            if !valid_sku(&line.sku) || !valid_product_revision(&line.product_revision) {
-                return Err(StatusCode::UNPROCESSABLE_ENTITY);
-            }
-            pieces(&line.pieces).ok_or(StatusCode::UNPROCESSABLE_ENTITY)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    if !input.lines.iter().all(|line| {
+        valid_sku(&line.sku)
+            && valid_product_revision(&line.product_revision)
+            && valid_line_quantity(&line.quantity)
+    }) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let orders = collection(app.orders.database());
     let order_key = key(scope, input.id);
     if let Some(saved) = orders
@@ -228,18 +271,20 @@ async fn create(
         return create_retry(saved, scope, &input);
     }
     let (customer, products) = catalog::snapshots(&headers, scope, input.customer_id).await?;
-    let mut total = 0_u64;
     let mut lines = Vec::with_capacity(input.lines.len());
-    for (line, quantity) in input.lines.iter().zip(quantities) {
+    for line in &input.lines {
         let product = products
             .iter()
             .find(|product| product.sku == line.sku && product.revision == line.product_revision)
             .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-        let (snapshot, cents) = Line::priced(product.clone(), line.pieces.clone(), quantity)
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        total += cents; // At most eight bounded legacy line totals.
-        lines.push(snapshot);
+        lines.push(
+            Line::priced(product.clone(), line.quantity.clone())
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        );
     }
+    // One currency per document: the sum rejects a line in another currency.
+    let total = Money::sum(Currency::EUR, lines.iter().map(Line::net))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let order = Order {
         key: order_key,
         tenant: scope.tenant.to_string(),
@@ -248,7 +293,7 @@ async fn create(
         input,
         customer,
         lines,
-        total: format_eur(total),
+        total,
         created_at: OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
@@ -354,12 +399,11 @@ async fn confirm_once(
         .map_err(Error::custom)?;
     let mut events = Vec::with_capacity(order.lines.len());
     for line in &order.lines {
-        let mut event = delivery::event(
-            scope,
-            line.confirmation_payload(id),
-            trace.map(str::to_owned),
-        )
-        .map_err(Error::custom)?;
+        let payload = line
+            .confirmation_payload(id)
+            .ok_or_else(|| Error::custom("Partial order line outside the v1 event range"))?;
+        let mut event =
+            delivery::event(scope, payload, trace.map(str::to_owned)).map_err(Error::custom)?;
         event.timestamp.clone_from(&confirmed_at);
         events.push(Fact {
             message_id: event.message_id.to_string(),
@@ -438,10 +482,9 @@ impl Order {
         if event.tenant_id.map(|id| id.to_string()).as_ref() != Some(&self.tenant)
             || event.organization_id.map(|id| id.to_string()).as_ref() != Some(&self.organization)
             || event.payload.order_id != self.input.id
-            || !self
-                .lines
-                .iter()
-                .any(|line| line.confirmation_payload(self.input.id) == event.payload)
+            || !self.lines.iter().any(|line| {
+                line.confirmation_payload(self.input.id).as_ref() == Some(&event.payload)
+            })
             || event.message_id.to_string() != fact.message_id
         {
             return Err(Error::custom("Partial order outbox identity"));
@@ -518,6 +561,63 @@ mod tests {
         assert_eq!(
             (read.actor, read.command_id),
             (saved.actor, saved.command_id)
+        );
+    }
+
+    #[test]
+    fn reads_partial_orders_stored_before_exact_values() {
+        let line = |sku: &str, pieces: &str| {
+            doc! {
+                "id": Uuid::new_v4().to_string(), "sku": sku, "product_revision": "A",
+                "name": "Part", "unit": "EA", "pieces": pieces, "unit_price": "1.50",
+            }
+        };
+        let address =
+            doc! {"street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE"};
+        // The driver writes plain UUID fields as generic binary.
+        let uuid = |id: Uuid| bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: id.as_bytes().to_vec(),
+        };
+        let id = Uuid::new_v4();
+        let old = doc! {
+            "_id": {"tenant_id": "t", "organization_id": "o", "id": id.to_string()},
+            "tenant": "t",
+            "organization": "o",
+            "creator": uuid(Uuid::new_v4()),
+            "input": {
+                "id": uuid(id),
+                "customer_id": uuid(Uuid::new_v4()),
+                "shipment_terms": "partial-delivery",
+                "lines": [
+                    {"sku": "PART-1", "product_revision": "A", "pieces": "2"},
+                    {"sku": "PART-2", "product_revision": "A", "pieces": "3"},
+                ],
+            },
+            "customer": {
+                "id": Uuid::new_v4().to_string(), "revision": 1, "code": "CUS-SYNTH",
+                "name": "Synthetic Customer",
+                "profile": {
+                    "contact": "Synthetic Buyer", "address": address.clone(),
+                    "delivery_address": address, "payment_days": 30, "currency": "EUR",
+                    "language": "de",
+                },
+            },
+            "lines": [line("PART-1", "2"), line("PART-2", "3")],
+            "total": "7.50",
+            "created_at": "2026-12-01T09:00:00Z",
+        };
+        let order: Order = bson::from_slice(&bson::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(
+            order.input.lines[1].quantity,
+            Quantity::parse("3", "EA").unwrap()
+        );
+        let view = serde_json::to_value(order.into_view(false)).unwrap();
+        assert_eq!(view["lines"][0]["net"]["amount"], "3.00");
+        assert_eq!(view["lines"][1]["quantity"]["value"], "3");
+        assert_eq!(
+            view["total"],
+            serde_json::json!({"amount": "7.50", "currency": "EUR"})
         );
     }
 }

@@ -2,7 +2,7 @@
   "version": 1,
   "id_namespace": "c0d0e739-d1b1-4985-9819-06d7c7c40e33",
   "customer": "CUS-ATLAS",
-  "product": {"sku": "NM-1000", "product_revision": "A", "pieces": "10"},
+  "product": {"sku": "NM-1000", "product_revision": "A", "quantity": {"value": "10", "unit": "EA"}},
   "supplier": "SUP-VECTORDRIVE",
   "purchase_lines": {
     "NM-ENDPLATE": {"supplier_item": "VD-ENDPLATE", "unit_price": "30.10", "shortage": "12"},

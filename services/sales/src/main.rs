@@ -95,7 +95,9 @@ async fn create(
     } else {
         None
     };
-    let quantity = input.quantity().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    if !input.is_valid() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     // An identical retry returns the original snapshots even if an upstream owner is down.
     if let Some(old) = app.orders.get(scope, input.id).await.map_err(storage)? {
         return retry(old, scope, &input);
@@ -104,8 +106,8 @@ async fn create(
     let created_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let draft = Draft::new(&input, quantity, customer, product, created_at)
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let draft =
+        Draft::new(&input, customer, product, created_at).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     #[cfg(feature = "preview-execution-proof")]
     if shipment_execution.is_some_and(|execution| !execution.matches_draft(&draft, &input)) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);

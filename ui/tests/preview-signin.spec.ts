@@ -300,8 +300,13 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
     expect(line).toMatchObject({
       sku: 'NM-1000',
       product_revision: 'A',
-      pieces: '10',
-      unit_price: '2490.00',
+      quantity: { value: '10', unit: 'EA' },
+      unit_price: {
+        amount: '2490',
+        currency: 'EUR',
+        per: { value: '1', unit: 'EA' },
+      },
+      net: { amount: '24900.00', currency: 'EUR' },
       shipment_terms: 'ship-complete',
     });
   }
@@ -330,7 +335,7 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
   if (execution)
     expect(await confirmation.json()).toMatchObject({
       line: { id: line.id, shipment_terms: 'ship-complete' },
-      total: '24900.00',
+      total: { amount: '24900.00', currency: 'EUR' },
     });
   await expect(
     match.getByRole('cell', { name: 'Confirmed', exact: true }),

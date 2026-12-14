@@ -2,7 +2,7 @@
 //! decoding. Matching a result here does not commit a Sales state transition.
 
 use super::SavedDispatch;
-use crate::domain::{Unit, pieces, valid_product_revision, valid_sku};
+use crate::domain::{Unit, from_v1_pieces, valid_product_revision, valid_sku};
 use erp4us_messaging::{
     Actor, Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope, Version,
 };
@@ -75,7 +75,7 @@ impl Contract for ShipComplete {
         .any(Uuid::is_nil)
             || !valid_sku(&self.sku)
             || !valid_product_revision(&self.product_revision)
-            || pieces(&self.pieces).is_none()
+            || from_v1_pieces(&self.pieces).is_none()
         {
             return Err(Error::InvalidEnvelope("ship-complete tuple"));
         }

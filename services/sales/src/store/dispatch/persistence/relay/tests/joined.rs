@@ -6,6 +6,7 @@ use super::{
 };
 use crate::store::dispatch::wire::StockPosted;
 use erp4us_messaging::{Scope, consumer};
+use serde_json::json;
 use std::{fs::OpenOptions, io::Write};
 
 async fn provision<T: Contract>(broker: &JetStream, durable: &str) -> stream::Stream {
@@ -81,10 +82,19 @@ async fn publishes_saved_novamotion_dispatch() {
     assert_eq!(view["customer"]["code"], "ATLAS");
     assert_eq!(view["line"]["sku"], "NM-1000");
     assert_eq!(view["line"]["product_revision"], "A");
-    assert_eq!(view["line"]["pieces"], "10");
+    assert_eq!(
+        view["line"]["quantity"],
+        json!({"value": "10", "unit": "EA"})
+    );
     assert_eq!(view["currency"], "EUR");
-    assert_eq!(view["line"]["unit_price"], "2490.00");
-    assert_eq!(view["total"], "24900.00");
+    assert_eq!(
+        view["line"]["unit_price"],
+        json!({"amount": "2490", "currency": "EUR", "per": {"value": "1", "unit": "EA"}})
+    );
+    assert_eq!(
+        view["total"],
+        json!({"amount": "24900.00", "currency": "EUR"})
+    );
 
     let relay = Relay::open(&store, TENANT, ORGANIZATION).await.unwrap();
     let publisher = access.connect("sales_dispatch_relay").await;
