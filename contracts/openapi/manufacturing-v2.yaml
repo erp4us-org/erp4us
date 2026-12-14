@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: erp4us Manufacturing measured material runs
-  version: 2.0.0
-  description: Immutable KG definitions and actuals for standalone material transformation.
+  version: 2.1.0
+  description: Immutable KG definitions, planned requirements and actuals for standalone material transformation.
 security:
   - AccessToken: []
 paths:
@@ -63,6 +63,84 @@ paths:
         '415': { description: Expected application/json }
         '422': { description: 'Invalid materials, incompatible input revision or stock unit configuration' }
         '503': { description: Evidence or confirmed outcome unavailable; retry the same revision and body }
+  /v2/manufacturing/measured-definitions/{sku}/{revision}/planned-yield:
+    parameters:
+      - $ref: './manufacturing-v1.yaml#/components/parameters/Tenant'
+      - $ref: './manufacturing-v1.yaml#/components/parameters/Organization'
+      - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/Sku' } }
+      - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/Revision' } }
+    put:
+      operationId: setMeasuredPlannedYield
+      description: >
+        Requires manufacturing.measured-run.read and manufacturing.measured-run.release.
+        Set an immutable planning allowance for an existing released definition with exactly
+        one direct KG input. The yield is the planned ratio of good output mass to gross
+        input mass (0.7 means 70% yield, with a 30% allowance on gross input).
+        Existing definitions have no implicit yield. Replay the same yield as the original
+        actor; to change the allowance, release and configure a new definition revision.
+        This writes only the planning allowance, leaving the released definition, actuals
+        and stock unchanged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlannedYield' }
+      responses:
+        '200': { $ref: '#/components/responses/PlannedYield' }
+        '201': { $ref: '#/components/responses/PlannedYield' }
+        '400': { description: 'Invalid scope, path key or JSON' }
+        '401': { description: Invalid or missing token }
+        '403': { description: Required Manufacturing grant denied }
+        '404': { description: Definition absent in the verified scope }
+        '409': { description: Allowance already set at this pin with a different value or actor }
+        '413': { description: Body too large }
+        '415': { description: Expected application/json }
+        '422': { description: Invalid planned yield or definition has more than one direct input }
+        '503': { description: Evidence or confirmed outcome unavailable; retry the same revision and body }
+  /v2/manufacturing/measured-definitions/{sku}/{revision}/requirements:preview:
+    parameters:
+      - $ref: './manufacturing-v1.yaml#/components/parameters/Tenant'
+      - $ref: './manufacturing-v1.yaml#/components/parameters/Organization'
+      - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/Sku' } }
+      - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/Revision' } }
+    post:
+      operationId: previewMeasuredRequirements
+      description: >
+        Requires manufacturing.measured-run.read. This read-only calculation uses the exact
+        definition revision, its frozen Article and stock increment pins, and its explicitly
+        configured planned yield. The positive KG target must be a multiple of the good output
+        increment. Divide the target by the yield exactly and round up once to the next multiple
+        of the direct input increment, keeping exact multiples unchanged. For example, 70 kg
+        at 0.7 requires 100 kg and 71 kg at 0.7 with a 0.125 kg input increment requires
+        101.5 kg. The result is gross direct input demand. There is no conversion, recursive
+        expansion, residue credit, stock check, reservation, demand creation, order or posting.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_output]
+              properties:
+                target_output: { $ref: '#/components/schemas/KgQuantity' }
+      responses:
+        '200':
+          description: Revision-pinned gross direct input requirement
+          headers:
+            Cache-Control: { required: true, schema: { const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeasuredRequirement' }
+        '400': { description: 'Invalid scope, path key or JSON' }
+        '401': { description: Invalid or missing token }
+        '403': { description: Missing scoped read grant }
+        '404': { description: Definition absent in the verified scope }
+        '409': { description: Released definition has no configured planned yield }
+        '413': { description: Body too large }
+        '415': { description: Expected application/json }
+        '422': { description: 'Invalid target quantity or unit, incompatible output increment, or gross result outside the quantity range' }
+        '503': { description: Evidence unavailable }
   /v2/manufacturing/measured-runs/{run_id}/completion:
     parameters:
       - $ref: './manufacturing-v1.yaml#/components/parameters/Tenant'
@@ -109,6 +187,13 @@ components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer }
   responses:
+    PlannedYield:
+      description: Immutable planned yield for the definition SKU and revision in the path
+      headers:
+        Cache-Control: { required: true, schema: { const: no-store } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PlannedYield' }
     Definition:
       description: Released material definition and stock pins
       headers:
@@ -154,6 +239,29 @@ components:
         article_id: { $ref: '#/components/schemas/Id' }
         unit_roles_revision: { type: integer, format: int32, minimum: 1 }
         stock_increment: { $ref: '#/components/schemas/KgQuantity' }
+    PlannedYield:
+      type: object
+      additionalProperties: false
+      required: [planned_yield]
+      properties:
+        planned_yield:
+          description: Canonical dimensionless decimal greater than zero and at most one, with up to six fractional digits.
+          type: string
+          pattern: '^(1|0\.[0-9]{0,5}[1-9])(?![\s\S])'
+    MeasuredRequirement:
+      type: object
+      additionalProperties: false
+      required: [definition_sku, definition_revision, planned_yield, target_output, input, gross_input, rounded_up]
+      properties:
+        definition_sku: { $ref: '#/components/schemas/Sku' }
+        definition_revision: { $ref: '#/components/schemas/Revision' }
+        planned_yield: { $ref: '#/components/schemas/PlannedYield/properties/planned_yield' }
+        target_output: { $ref: '#/components/schemas/KgQuantity' }
+        input: { $ref: '#/components/schemas/MaterialPin' }
+        gross_input: { $ref: '#/components/schemas/KgQuantity' }
+        rounded_up:
+          type: boolean
+          description: True only when the returned gross input exceeds target output divided by planned yield.
     Definition:
       type: object
       additionalProperties: false

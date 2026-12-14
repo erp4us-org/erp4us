@@ -974,7 +974,7 @@
       "status": "proposed",
       "priority": "P2",
       "milestone": "M4",
-      "revision": 2,
+      "revision": 3,
       "scenarios": [
         "SC-02",
         "SC-03",
@@ -995,10 +995,15 @@
       ],
       "issues": [
         46,
-        441
+        441,
+        608
       ],
-      "prs": [],
-      "tests": [],
+      "prs": [
+        609
+      ],
+      "tests": [
+        "tests/integration/measured_run_workflow.py"
+      ],
       "evidence": []
     },
     {

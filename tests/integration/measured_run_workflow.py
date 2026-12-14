@@ -1,4 +1,4 @@
-"""Exact KG actuals, free/held stock and restart through the real owners."""
+"""Exact KG planning, actuals, free/held stock and restart through the real owners."""
 
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -21,6 +21,7 @@ BOARD = "KG-BOARD"
 RESIDUE = "KG-RESIDUE"
 PRODUCT = "KG-PRODUCT"
 RAW_A, RAW_Z = "KG-RAW-A", "KG-RAW-Z"
+PLANNING_PIN = f"{DEFINITIONS}/{BOARD}/PLAN"
 
 
 def mfg(call, method, path, status, body=None, subject=SUPERVISOR, **kwargs):
@@ -63,7 +64,73 @@ def race(action, count=2):
         return list(pool.map(run, range(count)))
 
 
-def prove(call, md, mfg_port, binary, env, mongo, internal):
+def preview(call, value, status=200, *, pin=PLANNING_PIN, unit="KG", subject=POSTER, **kwargs):
+    return mfg(call, "POST", pin + "/requirements:preview", status,
+               {"target_output": {"value": value, "unit": unit}}, subject=subject, **kwargs)[1]
+
+
+def prove_requirements(call, released, mongo, internal):
+    allowance = PLANNING_PIN + "/planned-yield"
+    intent = {"planned_yield": "0.7"}
+    assert preview(call, "70", 409)["code"] == "planned_yield_not_configured"
+    mfg(call, "PUT", allowance, 403, intent, subject=POSTER)
+    mfg(call, "PUT", f"{DEFINITIONS}/{BOARD}/MISSING/planned-yield", 404, intent)
+    assert mfg(call, "PUT", f"{DEFINITIONS}/{BOARD}/A/planned-yield", 422, intent)[1]["code"] == (
+        "unsupported_planned_yield"
+    )
+    for invalid in ("0", "-0.1", "1.01", "0.7000001", "0.70", "70"):
+        error = mfg(call, "PUT", allowance, 422, {"planned_yield": invalid})[1]
+        assert error["code"] == "invalid_planned_yield"
+
+    configured = race(lambda _: mfg(call, "PUT", allowance, (200, 201), intent))
+    assert sorted(status for status, _ in configured) == [200, 201]
+    assert all(result == intent for _, result in configured)
+    mfg(call, "PUT", allowance, 409, {"planned_yield": "0.8"})
+    assert mfg(call, "GET", PLANNING_PIN, 200)[1] == released
+
+    def owner_state():
+        return [
+            json.loads(mongo(
+                f"const ownerDb = new Mongo({json.dumps(internal[owner])}).getDB({json.dumps(owner)});"
+                f"const names = {json.dumps(collections)};"
+                "print(EJSON.stringify(names.map(name => ownerDb.getCollection(name).find().sort({_id:1}).toArray())));"
+            ))
+            for owner, collections in (
+                ("inventory", ["balances", "stock_movements", "stock_admissions", "measured_run_postings"]),
+                ("manufacturing", ["measured_run_definitions", "measured_run_planned_yields",
+                                   "measured_run_completions"]),
+            )
+        ]
+
+    before = owner_state()
+    exact = preview(call, "70")
+    assert exact == dict(
+        definition_sku=BOARD, definition_revision="PLAN", planned_yield="0.7",
+        target_output=kg("70"), input=released["materials"][0], gross_input=kg("100"), rounded_up=False,
+    )
+    assert preview(call, "70", subject=SUPERVISOR) == exact
+    assert preview(call, "71") == dict(exact, target_output=kg("71"), gross_input=kg("101.5"), rounded_up=True)
+    # 100.375 is on the released 0.125 increment but off the Article's current 0.25 increment.
+    pinned = preview(call, "70.25")
+    assert pinned == dict(exact, target_output=kg("70.25"), gross_input=kg("100.375"), rounded_up=True)
+    assert pinned["input"]["stock_increment"] == kg(STEP) and pinned["input"]["unit_roles_revision"] == 1
+    assert preview(call, "70", 409, pin=f"{DEFINITIONS}/{BOARD}/A")["code"] == "planned_yield_not_configured"
+    preview(call, "70", 404, pin=f"{DEFINITIONS}/{BOARD}/MISSING")
+    preview(call, "70", 400, pin=f"{DEFINITIONS}/{BOARD}/invalid!")
+    preview(call, "70", 401, bearer=False)
+    preview(call, "70", 403, subject=PEER_DENIED)
+    for scope in ((identity.TENANT, identity.OTHER_ORGANIZATION), (identity.OTHER_TENANT, identity.ORGANIZATION)):
+        preview(call, "70", 404, scope=scope)
+    for value, unit in (("70", "EA"), ("70000", "G"), ("0", "KG"), ("70.01", "KG"), ("70.0000001", "KG")):
+        assert preview(call, value, 422, unit=unit)["code"] == "invalid_target_output"
+    assert preview(call, "999999999999999999.875", 422)["code"] == "gross_input_out_of_range"
+    assert owner_state() == before, "preview changed durable planning, actuals, stock or ledger state"
+    print("Measured requirements: exact and rounded demand, frozen increment, scoped read and zero writes passed")
+    return pinned
+
+
+def prove(call, md, mfg_port, binary, env, mongo, internal_uris):
+    internal = internal_uris["inventory"]
     articles = {}
     for sku in (RAW_A, RAW_Z, BOARD, RESIDUE, PRODUCT):
         article = register(md, sku, sku)
@@ -86,6 +153,9 @@ def prove(call, md, mfg_port, binary, env, mongo, internal):
     mfg(call, "PUT", stage_two, 422, dict(inputs=[item(BOARD, "B")], stockable_residues=[]))
     next_definition = mfg(call, "PUT", stage_two, 201, dict(
         inputs=[item(BOARD, "A"), item(RESIDUE)], stockable_residues=[],
+    ))[1]
+    planning_definition = mfg(call, "PUT", PLANNING_PIN, 201, dict(
+        inputs=[item(RAW_A)], stockable_residues=[RESIDUE],
     ))[1]
     # A new Article revision can affect a new definition; A keeps its historical increment.
     md.ok(201, "POST", f"/v1/articles/{articles[RAW_A]}/unit-roles",
@@ -125,6 +195,17 @@ def prove(call, md, mfg_port, binary, env, mongo, internal):
 
         seed(RAW_A, "64.125", "60.125")
         seed(RAW_Z, "39.875", "30")
+        requirement = prove_requirements(call, planning_definition, mongo, internal_uris)
+        # Actuals at the same pin can differ from planned consumption and do not change the preview.
+        observed = f"{RUNS}/{uuid4()}/completion"
+        recorded = mfg(call, "POST", observed, 201, dict(
+            definition_sku=BOARD, definition_revision="PLAN", warehouse_id=warehouse,
+            inputs=[measurement(RAW_A, "80")], good_output=kg("70"),
+            stockable_residues=[measurement(RESIDUE, "5")], unexplained_variance=kg("5"),
+        ))[1]
+        assert recorded["materials"][0]["quantity"] == kg("80")
+        assert preview(call, "70")["gross_input"] == kg("100")
+
         first = str(uuid4())
         first_completion = f"{RUNS}/{first}/completion"
         first_posting = f"/measured-runs/{first}/posting"
@@ -211,7 +292,7 @@ def prove(call, md, mfg_port, binary, env, mongo, internal):
         assert exact(first_posting, 200)[1] == first_post
         assert_reconciled(ledger(mongo, internal, warehouse), (first_post, next_post), (first_record, next_record))
 
-    return (released, next_definition), ((first_record, first_post), (next_record, next_post))
+    return (released, next_definition), ((first_record, first_post), (next_record, next_post)), requirement
 
 
 def ledger(mongo, internal, warehouse):
@@ -268,4 +349,5 @@ def recover_manufacturing(call, measured):
         assert mfg(call, "GET", path, 200)[1] == definition
     for record, _ in measured[1]:
         assert mfg(call, "GET", f"{RUNS}/{record['run_id']}/completion", 200)[1] == record
+    assert preview(call, "70.25") == measured[2]
     print("Measured KG runs: exact variance, free/held stock, scoped rollback, competing posts and restart passed")
