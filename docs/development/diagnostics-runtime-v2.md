@@ -56,7 +56,9 @@ snapshot can show runtime evidence but cannot establish event history.
 Leave `ERP4US_DIAGNOSTICS_RUNTIME_PROJECT` unset to disable the v2 source.
 The legacy `ERP4US_DIAGNOSTICS_PROJECT` and
 `/run/erp4us/diagnostics/observation-v1.json` remain independent. Stop the
-v2 observer and remove its settings/mount to roll back. No stored data
+v2 observer and remove its settings/mount to roll back. If also reverting
+the Diagnostics binary, remove any `runtime_service` entries from the
+catalog config; older binaries reject unknown config fields. No stored data
 migration, new database permissions or Docker access for Diagnostics are
 needed. The file is a trusted host-side handoff, not a signed attestation.
 
