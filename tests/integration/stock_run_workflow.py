@@ -36,7 +36,8 @@ def grants(directory):
         (SUPERVISOR, [MFG_READ, MFG_COMPLETE, MEASURED_READ, MEASURED_RELEASE, MEASURED_COMPLETE],
          [INV_READ, EXACT_READ]),
         (POSTER, [MFG_READ, MEASURED_READ], [INV_READ, INV_POST, READ, WRITE, STOCK, PLACE, JOURNAL,
-                                             EXACT_READ, EXACT_POST]),
+                                             EXACT_READ, EXACT_POST, "inventory.warehouse-stock.directory.read",
+                                             "inventory.stock-threshold.read"]),
         (PEER_DENIED, [], [INV_READ, INV_POST, EXACT_READ, EXACT_POST]),
     ):
         actor_id = str(uuid4())

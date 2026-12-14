@@ -1,5 +1,6 @@
 //! Bounded observation of the Inventory-owned catalog balance snapshot.
 use crate::{
+    exact_stock,
     netting::{Item, positive},
     preview::{self, Warehouse},
     query::{Inventory, authorize},
@@ -159,6 +160,7 @@ async fn observe(
             "_id.warehouseId": warehouse.id.to_string(),
             "_id.unit": UNIT,
             "_id.catalogSku": {"$exists": true},
+            "$nor": [exact_stock::pool_shape()],
         })
         .hint(Hint::Name(INDEX.into()))
         .collation(Collation::builder().locale("simple".to_owned()).build())

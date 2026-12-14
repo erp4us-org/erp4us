@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import json
 import signal
+import subprocess
 from threading import Barrier
 from uuid import uuid4
 
@@ -100,6 +101,10 @@ def prove(call, md, mfg_port, binary, env, mongo, internal):
 
         warehouse = request(port, "/warehouses", 201, method="POST", subject=POSTER,
                             body={"code": "MEASURED", "name": "Measured stock proof"})[1]["id"]
+        legacy = dict(tenantId=identity.TENANT, organizationId=identity.ORGANIZATION,
+                      warehouseId=warehouse, catalogSku="EA-COMPAT", productRevision=None, unit="EA")
+        mongo(f'new Mongo({json.dumps(internal)}).getDB("inventory").balances.insertOne('
+              f'{{_id:{json.dumps(legacy)},available:NumberInt(4),onHand:NumberInt(4),schemaVersion:NumberInt(1)}})')
 
         def read_balance(sku, revision=None, status=200):
             return exact(balance_path(warehouse, sku, revision), status)[1]
@@ -199,6 +204,10 @@ def prove(call, md, mfg_port, binary, env, mongo, internal):
         assert read_balance(BOARD, "A") == balances("0.125", "0.125")
         assert read_balance(RESIDUE) == balances("0", "0")
         assert read_balance(PRODUCT, "B") == balances("94.75", "94.75")
+        ea_page = request(port, f"/stock?warehouse_id={warehouse}", 200, subject=POSTER)[1]
+        assert [(row["sku"], row["available"], row["unit"]) for row in ea_page["rows"]] == [
+            ("EA-COMPAT", "4", "EA"),
+        ]
         assert exact(first_posting, 200)[1] == first_post
         assert_reconciled(ledger(mongo, internal, warehouse), (first_post, next_post), (first_record, next_record))
 
@@ -237,14 +246,20 @@ def assert_reconciled(rows, postings, completions):
 
 
 def recover_inventory(binary, env, measured):
+    warehouse = measured[1][-1][1]["warehouse_id"]
+    env = dict(env, INVENTORY_TENANT_ID=identity.TENANT, INVENTORY_ORGANIZATION_ID=identity.ORGANIZATION,
+               INVENTORY_WAREHOUSE_ID=warehouse)
+    subprocess.run([binary, "provision-stock-threshold"], env=env, check=True, timeout=30)
     with inventory_http(binary, env, shutdown_signal=signal.SIGTERM) as port:
         for record, posting in measured[1]:
             path = f"/measured-runs/{record['run_id']}/posting"
             assert request(port, path, 200, subject=POSTER, version=2)[1] == posting
             assert request(port, path, 200, method="POST", subject=POSTER, version=2)[1] == posting
-        warehouse = measured[1][-1][1]["warehouse_id"]
         path = balance_path(warehouse, PRODUCT, "B")
         assert request(port, path, 200, subject=POSTER, version=2)[1] == balances("94.75", "94.75")
+        threshold = request(port, f"/warehouses/{warehouse}/stock-threshold?unit=EA&threshold=10",
+                            200, subject=POSTER)[1]
+        assert [(row["sku"], row["available"]) for row in threshold["rows"]] == [("EA-COMPAT", "4")]
 
 
 def recover_manufacturing(call, measured):

@@ -8,6 +8,16 @@ pub(crate) const VERSION: i32 = 2;
 pub(crate) const MICRO: u128 = 1_000_000;
 pub(crate) const STOCK_LIMIT: u128 = 10_u128.pow(24);
 
+/// Bulk EA readers omit exact pools without hiding unknown or mixed legacy rows.
+pub(crate) fn pool_shape() -> Document {
+    doc! {
+        "schemaVersion": VERSION,
+        "exactBalance": {"$type": "object"},
+        "onHand": {"$exists": false},
+        "available": {"$exists": false},
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Quantity {

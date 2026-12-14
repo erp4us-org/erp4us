@@ -3,7 +3,7 @@
 use crate::{
     App,
     bom::{article, valid_revision, valid_sku},
-    structure::{self, Api, Reply, bearer, body, path_key, require, within},
+    structure::{Api, Reply, bearer, body, path_key, require, within},
 };
 use axum::{
     Json, Router,

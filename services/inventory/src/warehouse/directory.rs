@@ -2,6 +2,7 @@
 //! One aggregation reads a keyset page; warehouse and location names come from
 //! one bulk layout read, so a page never costs a request per row.
 use super::{Layout, MAX_LOCATIONS, Reject, journal, stock, store};
+use crate::exact_stock;
 use erp4us_identity::Scope;
 use mongodb::{
     Database,
@@ -136,6 +137,7 @@ fn pipeline(
     let mut base = doc! {
         "_id.tenantId": scope.tenant.to_string(),
         "_id.organizationId": scope.organization.to_string(),
+        "$nor": [exact_stock::pool_shape()],
     };
     if let Some(warehouse) = filter.warehouse {
         base.insert("_id.warehouseId", warehouse.to_string());
