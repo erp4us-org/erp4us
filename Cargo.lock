@@ -1400,6 +1400,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp4us-values"
+version = "0.1.0"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
+dependencies = [
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "erpctl"
 version = "0.1.0"
 dependencies = [
@@ -2368,6 +2380,7 @@ dependencies = [
  "erp4us-owner-http",
  "erp4us-s3",
  "erp4us-service-runtime",
+ "erp4us-values",
  "futures-util",
  "http-body-util",
  "hyper-rustls",
@@ -2618,9 +2631,9 @@ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "num-integer"
-version = "0.1.46"
+version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7969661fd2958a5cb096e56c8e1ad0444ac2bbcd0061bd28660485a44879858f"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
 dependencies = [
  "num-traits",
 ]

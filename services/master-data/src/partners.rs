@@ -403,6 +403,23 @@ pub(crate) async fn supplier_exists(
         .is_some())
 }
 
+/// Whether the partner exists in this scope and has the supplier role.
+pub(crate) async fn is_supplier(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+) -> mongodb::error::Result<bool> {
+    let mut filter = Store::scoped_id(scope, id);
+    filter.insert("roles", Role::Supplier.as_str());
+    Ok(collection(store.database())
+        .clone_with_type::<Document>()
+        .find_one(filter)
+        .projection(doc! { "_id": 1 })
+        .max_time(Duration::from_secs(2))
+        .await?
+        .is_some())
+}
+
 pub(crate) async fn ensure_index(database: &Database) -> mongodb::error::Result<()> {
     collection(database)
         .create_index(
@@ -630,11 +647,27 @@ impl Change {
                     search::index_keys(&current.details.code, &details.name),
                 );
                 fields.insert("name", details.name);
-                if let Some(profile) = details.profile_details {
-                    fields.insert("profile.contact", profile.contact);
-                    fields.insert("profile.payment_days", i32::from(profile.payment_days));
-                    fields.insert("profile.currency", profile.currency);
-                    fields.insert("profile.language", profile.language);
+                match (details.profile_details, &current.addresses) {
+                    (Some(profile), _) if current.details.profile.is_some() => {
+                        fields.insert("profile.contact", profile.contact);
+                        fields.insert("profile.payment_days", i32::from(profile.payment_days));
+                        fields.insert("profile.currency", profile.currency);
+                        fields.insert("profile.language", profile.language);
+                    }
+                    // The first contact and payment terms turn the addresses into a profile.
+                    (Some(profile), Some(addresses)) => {
+                        let profile = Profile {
+                            contact: profile.contact,
+                            address: addresses.billing.clone(),
+                            delivery_address: addresses.delivery.clone(),
+                            payment_days: profile.payment_days,
+                            currency: profile.currency,
+                            language: profile.language,
+                        };
+                        fields.insert("profile", bson::to_document(&profile)?);
+                        update.insert("$unset", doc! { "addresses": "" });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -674,9 +707,14 @@ async fn change_partner(
             return problem(StatusCode::CONFLICT, "Partner role already assigned");
         }
         Change::Details(details)
-            if details.profile_details.is_some() && current.details.profile.is_none() =>
+            if details.profile_details.is_some()
+                && current.details.profile.is_none()
+                && current.addresses.is_none() =>
         {
-            return problem(StatusCode::CONFLICT, "Partner has no profile to edit");
+            return problem(
+                StatusCode::CONFLICT,
+                "Set the partner addresses before its contact and payment terms",
+            );
         }
         _ => {}
     }

@@ -1203,3 +1203,41 @@ fn clarification_reasons_for_ai_outcomes_have_stable_names() {
         assert_eq!(serde_json::to_value(clarification).unwrap(), name);
     }
 }
+
+#[test]
+fn article_commercial_facts_reach_the_model_without_actor_identifiers() {
+    let supplier = Uuid::from_u128(42).to_string();
+    let owner_article = json!({
+        "id": ARTICLE_ID, "tenant_id": TENANT, "organization_id": ORGANIZATION,
+        "created_by": Uuid::from_u128(3), "sku": "NM2-AUT-00002", "name": "Motor 24V", "revision": 4,
+        "commercial": {
+            "kind": "bought_in_part",
+            "sales_price": {"amount": "120", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+            "purchase_price": {"amount": "74.5", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+            "preferred_supplier": {"partner_id": supplier, "lead_time_days": 14},
+            "updated_at": "2026-12-14T00:00:00Z", "updated_by": Uuid::from_u128(3),
+        },
+    });
+    let (compacted, cut) = super::tools::compact(&owner_article);
+    assert!(!cut);
+    let commercial = &compacted["commercial"];
+    assert_eq!(commercial["kind"], "bought_in_part");
+    assert_eq!(commercial["purchase_price"]["amount"], "74.5");
+    assert_eq!(commercial["preferred_supplier"]["lead_time_days"], 14);
+    assert!(commercial.get("updated_by").is_none());
+    assert!(compacted.get("created_by").is_none() && compacted.get("tenant_id").is_none());
+    // The preferred supplier id becomes a known id, so the model may read that partner next.
+    let mut seen = super::tools::SeenIds::default();
+    seen.record(&compacted);
+    let arguments = json!({"partner_id": supplier});
+    let offered = [super::tools::Tool::PartnerGet];
+    assert!(
+        super::tools::validate(
+            "partner_get",
+            arguments.as_object().unwrap(),
+            &offered,
+            &seen
+        )
+        .is_ok()
+    );
+}

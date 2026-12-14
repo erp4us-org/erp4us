@@ -118,7 +118,7 @@ def initialize():
                 "permissions": [f"master-data.{resource}.{action}"
                                 for resource in ("article", "unit", "partner")
                                 for action in ("read", "register")] + [
-                    "master-data.article.rename", *CATALOG_PERMISSIONS,
+                    "master-data.article.rename", "master-data.article-commercial.write", *CATALOG_PERMISSIONS,
                     "master-data.partner.addresses.write", "master-data.partner.roles.assign",
                     "master-data.partner.details.write",
                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
@@ -380,6 +380,13 @@ def initialize():
                                  "master-data.unit.read", "master-data.unit.register"]}
                 for tenant, organization in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION))
             ],
+        },
+        "synthetic-foreign-article-merchant": {
+            "actor_id": "0b8f3c55-2e4d-4c3a-9a6e-5d1f7e2c8b41",
+            "grants": [{"tenant_id": TENANT, "organization_id": OTHER_ORGANIZATION,
+                        "permissions": ["master-data.article.read", "master-data.article.register",
+                                        "master-data.article-commercial.write",
+                                        "master-data.partner.read", "master-data.partner.register"]}],
         },
         "synthetic-partner-steward": {
             "actor_id": PARTNER_STEWARD,

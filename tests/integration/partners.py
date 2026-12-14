@@ -85,6 +85,22 @@ def main():
     updated = request(location)[2]
     assert updated == {**created, "revision": 2, "addresses": addresses, "updated_by": PARTNER_STEWARD}
 
+    # The first contact and payment terms of a partner without a profile build one from its addresses.
+    terms = {"contact": "Purchasing desk", "payment_days": 14, "currency": "EUR", "language": "en"}
+    status, _, bare = register({**partner, "code": f"BP-{uuid4().hex[:16].upper()}", "roles": ["customer"]})
+    assert status == 201
+    bare_location = f"/v1/partners/{bare['id']}"
+    details = {"name": bare["name"], "profile_details": terms}
+    assert command(bare_location, "update-details", **details)[0] == 409
+    assert command(bare_location, "set-addresses", addresses=addresses)[0] == 204
+    assert command(bare_location, "update-details", revision=2, **details)[0] == 204
+    profiled = request(bare_location)[2]
+    assert profiled == {**bare, "revision": 3, "addresses": addresses, "updated_by": ACTOR,
+                        "profile": {**terms, "address": billing, "delivery_address": delivery}}
+    later = {**terms, "payment_days": 30}
+    assert command(bare_location, "update-details", revision=3, name=bare["name"], profile_details=later)[0] == 204
+    assert request(bare_location)[2]["profile"]["payment_days"] == 30
+
     foreign_steward = token(subject="synthetic-foreign-master-data-steward")
     missing_location = f"/v1/partners/{uuid4()}"
     missing_status, _, missing = command(missing_location, "assign-role", role="supplier")

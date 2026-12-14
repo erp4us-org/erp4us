@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Article commercial facts v1",
+  "description": "What kind of Article it is, its sales and purchase price, and the preferred supplier with lead time. Prices are exact unit prices per a positive quantity basis.",
+  "type": "object",
+  "required": ["kind"],
+  "properties": {
+    "kind": { "type": "string", "enum": ["machine", "spare_part", "bought_in_part"] },
+    "sales_price": { "$ref": "#/$defs/Price" },
+    "purchase_price": { "$ref": "#/$defs/Price" },
+    "preferred_supplier": {
+      "type": "object",
+      "required": ["partner_id", "lead_time_days"],
+      "additionalProperties": false,
+      "properties": {
+        "partner_id": { "description": "A business partner with the supplier role in the same company.", "type": "string", "format": "uuid" },
+        "lead_time_days": { "description": "Whole calendar days from ordering until the goods arrive.", "type": "integer", "minimum": 0, "maximum": 365 }
+      }
+    },
+    "updated_at": { "type": "string", "format": "date-time" },
+    "updated_by": { "type": "string", "format": "uuid" }
+  },
+  "$defs": {
+    "Price": {
+      "description": "Non-negative unit price in a currency with known minor digits.",
+      "$ref": "business-values-v1.json#/$defs/UnitPrice",
+      "properties": { "amount": { "pattern": "^[0-9]" } }
+    }
+  }
+}

@@ -22,7 +22,8 @@ Contracts: `contracts/openapi/master-data-v1.yaml` and `master-data-identity-dir
 - Articles: `GET /v1/articles` (browse by SKU or name), `POST /v1/articles:search` (ranked text),
   `GET /v1/articles:find-by-sku`, `POST /v1/articles:catalog` (combined filters),
   `POST /v1/articles:register`, `/v1/articles/{id}` with `rename`, `management`,
-  `management-history`, `change-lifecycle`, `set-policy`, `substitutions`, `images`
+  `management-history`, `change-lifecycle`, `set-policy`, `set-commercial` (kind, prices,
+  preferred supplier and lead time), `substitutions`, `images`
 - Classification: `/v1/classification/classes/{id}/revisions/{revision}/articles` (+ `:search`)
 - Partners: `GET /v1/partners?role=&query=&sort=`, `POST /v1/partners:search`,
   `POST /v1/partners:register`, `/v1/partners/{id}` with `update-details`, `set-addresses`,
