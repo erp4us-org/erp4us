@@ -127,7 +127,7 @@ paths:
                     started_at_unix_ms: null
                     through_unix_ms: null
                     page: null
-        '400': { description: Invalid query, cursor or scope selector }
+        '400': { description: 'Invalid query, cursor or scope selector' }
         '401': { description: No verified access token }
         '403': { description: Missing the platform logs grant }
         '404': { description: Service id is outside the configured catalog }
