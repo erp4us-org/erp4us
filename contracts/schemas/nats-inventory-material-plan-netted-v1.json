@@ -37,7 +37,7 @@
     }
   },
   "$defs": {
-    "sku": {"type": "string", "minLength": 1, "maxLength": 64, "not": {"pattern": "[^A-Z0-9-]"}},
+    "sku": {"type": "string", "minLength": 1, "maxLength": 32, "not": {"pattern": "[^A-Z0-9-]"}},
     "revision": {"type": "string", "minLength": 1, "maxLength": 32, "not": {"pattern": "[^A-Za-z0-9._-]"}}
   }
 }

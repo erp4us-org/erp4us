@@ -381,7 +381,7 @@ paths:
           schema: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         - in: query
           name: sku
-          schema: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         - in: query
           name: after
           schema: { $ref: '#/components/schemas/DirectoryUuid' }
@@ -438,7 +438,7 @@ paths:
           schema: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         - in: query
           name: sku
-          schema: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         - in: query
           name: after
           description: The previous page's next_after. Omit for order_number lookups.
@@ -600,7 +600,7 @@ components:
       additionalProperties: false
       required: [sku, product_revision, pieces]
       properties:
-        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
         pieces: { $ref: '#/components/schemas/DispatchPieces' }
     CreatePartialOrder:
@@ -678,7 +678,7 @@ components:
       required: [customer_id, sku, product_revision, pieces]
       properties:
         customer_id: { $ref: '#/components/schemas/DirectoryUuid' }
-        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
         pieces: { $ref: '#/components/schemas/DispatchPieces' }
     CreateQuotation:
@@ -802,7 +802,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         customer_id: { type: string, format: uuid }
-        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}$' }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
         product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' }
         pieces: { $ref: '#/components/schemas/Pieces' }
         shipment_terms:
@@ -842,7 +842,7 @@ components:
         line_id: { $ref: '#/components/schemas/DispatchUuid' }
         order_revision: { type: integer, minimum: 1, maximum: 4294967295 }
         terms: { const: ship-complete }
-        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
         unit: { const: EA }
         pieces: { $ref: '#/components/schemas/DispatchPieces' }

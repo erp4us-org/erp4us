@@ -20,11 +20,7 @@ pub(super) struct Item {
 
 impl Item {
     pub(super) fn valid(&self) -> bool {
-        (1..=64).contains(&self.sku.len())
-            && self
-                .sku
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        erp4us_article_code::is_valid(&self.sku)
             && self.revision.as_ref().is_none_or(|value| {
                 (1..=32).contains(&value.len())
                     && value

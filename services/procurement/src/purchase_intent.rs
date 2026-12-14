@@ -74,12 +74,7 @@ impl<'a> Intent<'a> {
                     && name.chars().count() <= 120
                     && !name.chars().any(char::is_control)
             }
-            ArticleLookup::ExactSku(sku) => {
-                (1..=32).contains(&sku.len())
-                    && sku.bytes().all(|byte| {
-                        byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'-'
-                    })
-            }
+            ArticleLookup::ExactSku(sku) => erp4us_article_code::is_valid(sku),
         };
         if !valid {
             return Err(InvalidIntent::InvalidArticle);
