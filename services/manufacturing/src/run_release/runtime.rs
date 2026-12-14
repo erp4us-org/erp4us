@@ -11,9 +11,10 @@ use crate::required;
 use axum::Router;
 use erp4us_identity::{Auth, Scope};
 use erp4us_messaging::{ConnectOptions, Connection};
+use erp4us_service_runtime::lifecycle::ShutdownSignal;
 use mongodb::Database;
 use std::{io, time::Duration};
-use tokio::{signal, time::timeout};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 const STARTUP_LIMIT: Duration = Duration::from_secs(10);
@@ -82,11 +83,11 @@ pub(crate) async fn completion_relay(
         ));
     }
 
-    let shutdown = shutdown();
+    let shutdown = ShutdownSignal::install()?.recv();
     tokio::pin!(shutdown);
     let (store, broker) = tokio::select! {
         biased;
-        result = &mut shutdown => return result,
+        () = &mut shutdown => return Ok(()),
         result = async {
             let store = open_store(db).await?;
             let broker = timeout(
@@ -108,18 +109,16 @@ pub(crate) async fn completion_relay(
         } => result?,
     };
 
-    let result = tokio::select! {
-        biased;
-        result = shutdown => result,
-        result = async {
-            let relay = Relay::open(&store, tenant, organization).await
-                .map_err(|_| io::Error::other("Could not initialize Manufacturing completion outbox"))?;
-            tracing::info!("Manufacturing completion relay started");
-            relay.run(&broker.jetstream(READ_LIMIT)).await
-        } => result,
-    };
-    // A shutdown may interrupt publication before marking it. The next relay
-    // recovers the pending record using the original bytes and message ID.
+    let result = async {
+        let relay = Relay::open(&store, tenant, organization)
+            .await
+            .map_err(|_| {
+                io::Error::other("Could not initialize Manufacturing completion outbox")
+            })?;
+        tracing::info!("Manufacturing completion relay started");
+        relay.run(&broker.jetstream(READ_LIMIT), shutdown).await
+    }
+    .await;
     if !timeout(CONNECT_LIMIT, broker.drain())
         .await
         .is_ok_and(|result| result.is_ok())
@@ -127,19 +126,6 @@ pub(crate) async fn completion_relay(
         tracing::warn!("Manufacturing relay broker drain incomplete");
     }
     result
-}
-
-async fn shutdown() -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    signal::ctrl_c().await
 }
 
 #[cfg(test)]

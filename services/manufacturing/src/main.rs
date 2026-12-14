@@ -15,15 +15,23 @@ use axum::{
 };
 use domain::{Catalog, Demand, PlanError};
 use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_service_runtime::{
+    config,
+    lifecycle::{Lifecycle, ShutdownSignal},
+    mongo::{self, Ping},
+    telemetry,
+};
 use mongodb::{
-    Client, Collection, Database,
+    Collection, Database,
     bson::{self, Document, doc},
 };
 use serde::Deserialize;
-use std::{env, io};
+use std::{env, io, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const PLAN_READ: &str = "manufacturing.plan.read";
+const MONGO_DEADLINE: Duration = Duration::from_secs(5);
+const READY_DEADLINE: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 struct Record {
@@ -42,12 +50,19 @@ struct App {
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    tracing_subscriber::fmt().json().init();
+    telemetry::init_json().map_err(|error| io::Error::other(error.to_string()))?;
     let uri = required("MANUFACTURING_MONGODB_URI")?;
-    let database = Client::with_uri_str(uri)
+    let client = mongo::open_client(&uri, MONGO_DEADLINE)
         .await
-        .map_err(storage_failure)?
-        .database("manufacturing");
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let result = run(client.database("manufacturing")).await;
+    if let Err(error) = mongo::shutdown(client, MONGO_DEADLINE).await {
+        tracing::warn!(%error, "Manufacturing storage cleanup did not complete");
+    }
+    result
+}
+
+async fn run(database: Database) -> io::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("seed-preview") => seed(database.collection("catalogs")).await,
         Some("seed-preview-automation-product") => {
@@ -123,16 +138,14 @@ async fn serve(database: Database) -> io::Result<()> {
     structure::store::ensure_claim_index(&claims)
         .await
         .map_err(storage_failure)?;
+    let lifecycle = Lifecycle::default();
+    let probe_lifecycle = lifecycle.clone();
+    let ping = Arc::new(Ping::new(database));
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/health/ready",
-            get(move || async move {
-                match database.run_command(doc! {"ping": 1}).await {
-                    Ok(_) => StatusCode::NO_CONTENT,
-                    Err(_) => StatusCode::SERVICE_UNAVAILABLE,
-                }
-            }),
+            get(move || async move { ready(&probe_lifecycle, &ping).await }),
         )
         .route("/v1/manufacturing/products", get(products))
         .route("/v1/manufacturing/requirements:preview", post(plan))
@@ -165,13 +178,33 @@ async fn serve(database: Database) -> io::Result<()> {
         None => router,
     };
 
+    // Keep hostname resolution and the existing fallback for non-Unicode values.
     let bind = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
+    let signal = ShutdownSignal::install()?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
+    lifecycle.mark_started();
     tracing::info!("Manufacturing planning listening");
     if preview_diagnostic_codes() {
         println!("erp4us-diagnostic-v1 manufacturing_listening");
     }
-    axum::serve(listener, router).await
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            signal.recv().await;
+            lifecycle.begin_shutdown();
+        })
+        .await
+}
+
+async fn ready(lifecycle: &Lifecycle, ping: &Ping) -> StatusCode {
+    if lifecycle
+        .readiness(READY_DEADLINE, async || ping.check().await)
+        .await
+        .is_ok()
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
 }
 
 async fn seed(catalogs: Collection<Record>) -> io::Result<()> {
@@ -197,15 +230,15 @@ async fn seed(catalogs: Collection<Record>) -> io::Result<()> {
     Ok(())
 }
 
-fn seed_scope(key: &str) -> io::Result<Uuid> {
+fn seed_scope(key: &'static str) -> io::Result<Uuid> {
     Uuid::parse_str(&required(key)?)
         .ok()
         .filter(|id| !id.is_nil())
         .ok_or_else(|| io::Error::other(format!("Invalid {key}")))
 }
 
-fn required(key: &str) -> io::Result<String> {
-    env::var(key).map_err(|_| io::Error::other(format!("{key} is required")))
+fn required(key: &'static str) -> io::Result<String> {
+    config::required(key).map_err(|error| io::Error::other(error.to_string()))
 }
 
 fn preview_diagnostic_codes() -> bool {
@@ -313,6 +346,37 @@ async fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn readiness_is_unavailable_during_startup_mongo_stall_and_shutdown() {
+        // Accept TCP connections without completing MongoDB's handshake.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!(
+            "mongodb://{}/?serverSelectionTimeoutMS=10000",
+            stalled.local_addr().unwrap()
+        );
+        let client = mongo::open_client(&uri, MONGO_DEADLINE).await.unwrap();
+        let ping = Ping::new(client.database("manufacturing"));
+        let lifecycle = Lifecycle::default();
+        assert_eq!(
+            ready(&lifecycle, &ping).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        assert!(lifecycle.mark_started());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), ready(&lifecycle, &ping))
+                .await
+                .expect("readiness must return before MongoDB's own selection deadline"),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        lifecycle.begin_shutdown();
+        assert_eq!(
+            ready(&lifecycle, &ping).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     #[test]
     fn execution_requires_the_proof_feature_and_exact_runtime_opt_in() {
