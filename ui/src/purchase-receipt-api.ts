@@ -1,3 +1,5 @@
+import { readBoundedJson } from './bounded-json';
+
 export interface ReceiptSourceLine {
   purchase_order_id: string;
   purchase_line_id: string;
@@ -232,6 +234,18 @@ export async function receiptIntentAbsent(
       .some((value) => value.trim().toLowerCase() === 'no-store')
   )
     return false;
+  // Absence is an empty 404 or the generic problem body with status 404.
+  if (
+    response.headers.get('Content-Type')?.split(';')[0].trim() ===
+    'application/problem+json'
+  ) {
+    try {
+      const problem = await readBoundedJson(response, 4096);
+      return object(problem) && problem['status'] === 404;
+    } catch {
+      return false;
+    }
+  }
   const reader = response.body?.getReader();
   if (!reader) return true;
   try {

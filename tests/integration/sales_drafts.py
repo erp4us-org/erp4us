@@ -55,7 +55,7 @@ def verify_order_read_boundary(detail, saved):
         (404, {"scope": (OTHER_TENANT, EXTERNAL_ORGANIZATION)}),
     ):
         status, headers, body = request(detail, origin=ORIGIN, **options)
-        assert (status, body) == (expected, None), (expected, status, body)
+        assert status == expected and body["status"] == expected, (expected, status, body)
         assert headers.get_all("Cache-Control") == ["no-store"], expected
         assert headers.get_all("WWW-Authenticate") == (["Bearer"] if expected == 401 else None), expected
 
