@@ -39,6 +39,7 @@ mod receipt;
 #[cfg(test)]
 #[path = "../../../tests/integration/receipt_transport.rs"]
 mod receipt_transport_fixture;
+mod sales_order;
 mod stock_admission;
 mod stock_identity;
 mod stock_threshold;

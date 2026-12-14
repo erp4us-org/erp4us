@@ -1,17 +1,18 @@
-//! A quotation offer: one customer, 1 to [`MAX_LINES`] priced lines, optional discounts and one
-//! currency.
+//! A commercial offer: one customer, 1 to [`MAX_LINES`] priced lines, optional discounts and one
+//! currency. Quotations and orders share it; an order is a copy of the accepted offer.
 //!
 //! Discounts are exact percentages with at most two fractional digits. A line net is
 //! `quantity × unit_price / per × (1 − discount / 100)`, rounded once, half-even, to the
 //! currency's minor digits. The document discount amount is `subtotal × discount / 100`, rounded
 //! once, half-even; `total = subtotal − discount`.
 use super::{
-    CommercialSnapshot, Customer, EACH, Line, Product, each, price_per_each, sales_values,
-    valid_line_quantity, valid_product_revision, valid_sku,
+    Customer, EACH, LegacyEur, LegacyLine, Line, Product, each, price_per_each, sales_values,
+    stored, valid_line_quantity, valid_product_revision, valid_sku,
 };
 use erp4us_values::{
     Currency, Decimal, Money, Quantity, Rounding, UnitPrice, ValueError, line_net,
 };
+use serde::Deserializer;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -79,7 +80,7 @@ impl TryFrom<LegacyOfferInput> for OfferInput {
     }
 }
 
-fn valid_percent(percent: Option<&Decimal>) -> bool {
+pub(super) fn valid_percent(percent: Option<&Decimal>) -> bool {
     percent.is_none_or(|percent| {
         !percent.is_negative()
             && percent.scale() <= PERCENT_SCALE
@@ -104,7 +105,7 @@ impl OfferInput {
 }
 
 impl LineInput {
-    fn is_valid(&self) -> bool {
+    pub(super) fn is_valid(&self) -> bool {
         valid_sku(&self.sku)
             && valid_product_revision(&self.product_revision)
             && valid_line_quantity(&self.quantity)
@@ -112,7 +113,7 @@ impl LineInput {
             && valid_percent(self.discount_percent.as_ref())
     }
 
-    fn price(&self, products: &[Product]) -> Option<(String, UnitPrice)> {
+    pub(super) fn price(&self, products: &[Product]) -> Option<(String, UnitPrice)> {
         let product = products
             .iter()
             .find(|product| product.sku == self.sku && product.revision == self.product_revision)?;
@@ -126,7 +127,7 @@ impl LineInput {
 
 /// `price × (1 − percent / 100)` written as an exact price on a larger basis, so that
 /// [`line_net`] rounds the discounted line once.
-fn discounted(price: &UnitPrice, percent: &Decimal) -> Result<UnitPrice, ValueError> {
+pub(super) fn discounted(price: &UnitPrice, percent: &Decimal) -> Result<UnitPrice, ValueError> {
     let hundred = 100 * 10i128.pow(u32::from(percent.scale()));
     let remaining = hundred - percent.units();
     let amount = price
@@ -150,6 +151,18 @@ fn discounted(price: &UnitPrice, percent: &Decimal) -> Result<UnitPrice, ValueEr
     )
 }
 
+/// The line net: `quantity × price / per × (1 − percent / 100)`, rounded once, half-even.
+pub(super) fn net(
+    quantity: &Quantity,
+    price: &UnitPrice,
+    percent: Option<&Decimal>,
+) -> Result<Money, ValueError> {
+    match percent {
+        Some(percent) => line_net(quantity, &discounted(price, percent)?, Rounding::HalfEven),
+        None => line_net(quantity, price, Rounding::HalfEven),
+    }
+}
+
 /// `minor × percent / 100`, rounded once, half-even.
 fn percent_of(amount: &Money, percent: &Decimal) -> Result<Money, ValueError> {
     let denominator = 100 * 10i128.pow(u32::from(percent.scale()));
@@ -170,34 +183,72 @@ fn percent_of(amount: &Money, percent: &Decimal) -> Result<Money, ValueError> {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct QuoteLine {
-    #[serde(with = "uuid::serde::hyphenated")]
-    id: Uuid,
-    sku: String,
-    product_revision: String,
-    name: String,
-    quantity: Quantity,
-    unit_price: UnitPrice,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    discount_percent: Option<Decimal>,
-    net: Money,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Discount {
     percent: Decimal,
     amount: Money,
 }
 
+/// One customer, 1 to [`MAX_LINES`] priced lines in one currency, the sum of the line nets,
+/// an optional document discount and the total.
 #[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct QuoteOffer {
+#[serde(try_from = "StoredOffer")]
+pub(crate) struct Offer {
     customer: Customer,
-    lines: Vec<QuoteLine>,
+    lines: Vec<Line>,
     currency: Currency,
     subtotal: Money,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discount: Option<Discount>,
     total: Money,
+}
+
+/// What MongoDB holds: the current shape, or one `line` with its net as `total` from before
+/// multi-line offers (quotations and orders alike).
+#[derive(Deserialize)]
+struct StoredOffer {
+    customer: Customer,
+    #[serde(default)]
+    lines: Option<Vec<Line>>,
+    #[serde(default, deserialize_with = "legacy_line")]
+    line: Option<Line>,
+    currency: Currency,
+    #[serde(default)]
+    subtotal: Option<Money>,
+    #[serde(default)]
+    discount: Option<Discount>,
+    #[serde(deserialize_with = "stored::<_, Money, LegacyEur>")]
+    total: Money,
+}
+
+fn legacy_line<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Line>, D::Error> {
+    stored::<D, Line, LegacyLine>(value).map(Some)
+}
+
+impl TryFrom<StoredOffer> for Offer {
+    type Error = ValueError;
+
+    fn try_from(saved: StoredOffer) -> Result<Self, ValueError> {
+        if saved.currency != Currency::EUR {
+            return Err(ValueError::Syntax("currency"));
+        }
+        match (saved.lines, saved.line, saved.subtotal) {
+            (Some(lines), None, Some(subtotal)) if !lines.is_empty() => Ok(Self {
+                customer: saved.customer,
+                lines,
+                currency: saved.currency,
+                subtotal,
+                discount: saved.discount,
+                total: saved.total,
+            }),
+            (None, Some(line), None) if saved.discount.is_none() => {
+                if line.quantity.unit.as_str() != EACH {
+                    return Err(ValueError::Syntax("quantity"));
+                }
+                Self::total(saved.customer, vec![line], None)
+            }
+            _ => Err(ValueError::Syntax("offer lines")),
+        }
+    }
 }
 
 /// Why an offer cannot be priced.
@@ -215,31 +266,7 @@ impl From<ValueError> for OfferError {
     }
 }
 
-impl QuoteLine {
-    fn new(
-        id: Uuid,
-        input: &LineInput,
-        name: String,
-        unit_price: UnitPrice,
-    ) -> Result<Self, ValueError> {
-        let effective = match &input.discount_percent {
-            Some(percent) => discounted(&unit_price, percent)?,
-            None => unit_price.clone(),
-        };
-        Ok(Self {
-            id,
-            sku: input.sku.clone(),
-            product_revision: input.product_revision.clone(),
-            name,
-            net: line_net(&input.quantity, &effective, Rounding::HalfEven)?,
-            quantity: input.quantity.clone(),
-            unit_price,
-            discount_percent: input.discount_percent,
-        })
-    }
-}
-
-impl QuoteOffer {
+impl Offer {
     /// Prices every line from the catalog snapshot unless the line overrides the price.
     pub(crate) fn new(
         input: &OfferInput,
@@ -249,17 +276,19 @@ impl QuoteOffer {
         let lines = input
             .lines
             .iter()
-            .map(|line| {
-                let (name, price) = line.price(products).ok_or(OfferError::UnknownArticle)?;
-                Ok(QuoteLine::new(Uuid::new_v4(), line, name, price)?)
-            })
+            .map(|line| Line::quoted(Uuid::new_v4(), line, products))
             .collect::<Result<Vec<_>, OfferError>>()?;
         Ok(Self::total(customer, lines, input.discount_percent)?)
     }
 
-    fn total(
+    /// A single catalog-priced line without discounts.
+    pub(crate) fn single(customer: Customer, line: Line) -> Result<Self, ValueError> {
+        Self::total(customer, vec![line], None)
+    }
+
+    pub(super) fn total(
         customer: Customer,
-        lines: Vec<QuoteLine>,
+        lines: Vec<Line>,
         percent: Option<Decimal>,
     ) -> Result<Self, ValueError> {
         let currency = Currency::EUR;
@@ -286,41 +315,34 @@ impl QuoteOffer {
         })
     }
 
-    /// The single-line order snapshot for conversion. Multi-line orders and discounts on
-    /// orders are not supported yet, so other offers return `None`.
-    pub(crate) fn order_snapshot(&self) -> Option<CommercialSnapshot> {
-        let no_discount = |percent: &Option<Decimal>| percent.is_none_or(|p| p.is_zero());
-        let [line] = self.lines.as_slice() else {
-            return None;
-        };
-        if !no_discount(&line.discount_percent)
-            || !no_discount(&self.discount.as_ref().map(|discount| discount.percent))
-        {
-            return None;
+    /// The same offer with other lines, totalled again with the same document discount.
+    pub(super) fn with_lines(&self, lines: Vec<Line>) -> Result<Self, ValueError> {
+        Self::total(
+            self.customer.clone(),
+            lines,
+            self.discount.as_ref().map(|discount| discount.percent),
+        )
+    }
+
+    /// A copy with new line IDs, for the order made from an accepted quotation.
+    pub(crate) fn copy_for_order(&self) -> Self {
+        let mut copy = self.clone();
+        for line in &mut copy.lines {
+            line.id = Uuid::new_v4();
         }
-        Some(CommercialSnapshot {
-            customer: self.customer.clone(),
-            line: Line {
-                id: line.id,
-                sku: line.sku.clone(),
-                product_revision: line.product_revision.clone(),
-                name: line.name.clone(),
-                quantity: line.quantity.clone(),
-                unit_price: line.unit_price.clone(),
-                net: line.net,
-                shipment_terms: None,
-            },
-            currency: self.currency,
-            total: self.total,
-        })
+        copy
     }
 
     pub(crate) fn customer(&self) -> &Customer {
         &self.customer
     }
 
-    pub(crate) fn lines(&self) -> &[QuoteLine] {
+    pub(crate) fn lines(&self) -> &[Line] {
         &self.lines
+    }
+
+    pub(super) fn lines_mut(&mut self) -> &mut [Line] {
+        &mut self.lines
     }
 
     pub(crate) fn subtotal(&self) -> &Money {
@@ -338,59 +360,23 @@ impl QuoteOffer {
     }
 }
 
-impl QuoteLine {
-    pub(crate) fn sku(&self) -> &str {
-        &self.sku
-    }
-
-    pub(crate) fn product_revision(&self) -> &str {
-        &self.product_revision
-    }
-
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub(crate) fn quantity(&self) -> &Quantity {
-        &self.quantity
-    }
-
-    pub(crate) fn unit_price(&self) -> &UnitPrice {
-        &self.unit_price
-    }
-
-    pub(crate) fn discount_percent(&self) -> Option<&Decimal> {
-        self.discount_percent.as_ref()
-    }
-
-    pub(crate) fn net(&self) -> &Money {
-        &self.net
-    }
-}
-
-/// A quotation stored before multi-line offers had one `line` and its net as `total`.
-impl TryFrom<CommercialSnapshot> for QuoteOffer {
-    type Error = ValueError;
-
-    fn try_from(old: CommercialSnapshot) -> Result<Self, ValueError> {
-        let line = old.line;
-        if line.quantity.unit.as_str() != EACH {
-            return Err(ValueError::Syntax("quantity"));
-        }
-        Self::total(
-            old.customer,
-            vec![QuoteLine {
-                id: line.id,
-                sku: line.sku,
-                product_revision: line.product_revision,
-                name: line.name,
-                quantity: line.quantity,
-                unit_price: line.unit_price,
-                discount_percent: None,
-                net: line.net,
-            }],
-            None,
-        )
+impl Line {
+    /// A quotation line: catalog price unless overridden, optional line discount.
+    pub(super) fn quoted(
+        id: Uuid,
+        input: &LineInput,
+        products: &[Product],
+    ) -> Result<Self, OfferError> {
+        let (name, price) = input.price(products).ok_or(OfferError::UnknownArticle)?;
+        Ok(Self::new(
+            id,
+            input.sku.clone(),
+            input.product_revision.clone(),
+            name,
+            input.quantity.clone(),
+            price,
+            input.discount_percent,
+        )?)
     }
 }
 
@@ -445,7 +431,7 @@ mod tests {
         }));
         assert!(offer.is_valid());
         let products = [product("NM-1000", "2490.00"), product("NM-2000", "0.07")];
-        let priced = QuoteOffer::new(&offer, customer(), &products).unwrap();
+        let priced = Offer::new(&offer, customer(), &products).unwrap();
         let view = serde_json::to_value(&priced).unwrap();
         let nets: Vec<_> = view["lines"]
             .as_array()
@@ -472,9 +458,8 @@ mod tests {
             json!({"amount": "7283.77", "currency": "EUR"})
         );
         assert_eq!(view["currency"], "EUR");
-        assert!(priced.order_snapshot().is_none());
 
-        let stored: QuoteOffer = serde_json::from_value(view.clone()).unwrap();
+        let stored: Offer = serde_json::from_value(view.clone()).unwrap();
         assert_eq!(serde_json::to_value(stored).unwrap(), view);
     }
 
@@ -543,7 +528,7 @@ mod tests {
         );
         let missing = offer(vec![line], json!({}));
         assert_eq!(
-            QuoteOffer::new(&missing, customer(), &[product("NM-2000", "1.00")]).err(),
+            Offer::new(&missing, customer(), &[product("NM-2000", "1.00")]).err(),
             Some(OfferError::UnknownArticle)
         );
     }
@@ -573,7 +558,7 @@ mod tests {
         let expected = &example["quotation"]["offer"];
         let customer: Customer = serde_json::from_value(expected["customer"].clone()).unwrap();
         let mut priced =
-            serde_json::to_value(QuoteOffer::new(&offer, customer, &products).unwrap()).unwrap();
+            serde_json::to_value(Offer::new(&offer, customer, &products).unwrap()).unwrap();
         for (line, published) in priced["lines"]
             .as_array_mut()
             .unwrap()
@@ -583,27 +568,59 @@ mod tests {
             line["id"] = published["id"].clone();
         }
         assert_eq!(&priced, expected);
-        let stored: QuoteOffer = serde_json::from_value(expected.clone()).unwrap();
+        let stored: Offer = serde_json::from_value(expected.clone()).unwrap();
         assert_eq!(&serde_json::to_value(stored).unwrap(), expected);
     }
 
     #[test]
-    fn a_plain_single_line_offer_converts_to_an_order_snapshot() {
+    fn an_order_copies_every_line_with_new_ids() {
         let offer = input(json!({
             "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
-            "lines": [{"sku": "NM-1000", "product_revision": "A",
-                       "quantity": {"value": "3", "unit": "EA"}, "discount_percent": "0"}],
+            "lines": [
+                {"sku": "NM-1000", "product_revision": "A", "quantity": {"value": "3", "unit": "EA"}},
+                {"sku": "NM-1000", "product_revision": "A", "quantity": {"value": "1", "unit": "EA"},
+                 "discount_percent": "10"},
+            ],
+            "discount_percent": "2",
         }));
-        let priced = QuoteOffer::new(&offer, customer(), &[product("NM-1000", "0.07")]).unwrap();
-        let order = serde_json::to_value(priced.order_snapshot().unwrap()).unwrap();
-        assert_eq!(
-            order["line"]["net"],
-            json!({"amount": "0.21", "currency": "EUR"})
-        );
-        assert_eq!(order["total"], order["line"]["net"]);
-        assert_eq!(
-            order["line"]["id"],
-            serde_json::to_value(&priced).unwrap()["lines"][0]["id"]
-        );
+        let priced = Offer::new(&offer, customer(), &[product("NM-1000", "0.07")]).unwrap();
+        let quoted = serde_json::to_value(&priced).unwrap();
+        let mut order = serde_json::to_value(priced.copy_for_order()).unwrap();
+        for (line, quoted) in order["lines"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(quoted["lines"].as_array().unwrap())
+        {
+            assert_ne!(line["id"], quoted["id"]);
+            line["id"] = quoted["id"].clone();
+        }
+        assert_eq!(order, quoted);
+        assert_eq!(order["discount"]["amount"]["amount"], "0.01");
+    }
+
+    #[test]
+    fn reads_an_offer_stored_with_one_line_only() {
+        let stored: Offer = serde_json::from_value(json!({
+            "customer": serde_json::to_value(customer()).unwrap(),
+            "line": {
+                "id": "9b2e6c1d-0a4f-4c3e-8d2b-7e5f1a9c3d20", "sku": "NM-1000",
+                "product_revision": "A", "name": "Module",
+                "quantity": {"value": "3", "unit": "EA"},
+                "unit_price": {"amount": "0.07", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+                "net": {"amount": "0.21", "currency": "EUR"},
+            },
+            "currency": "EUR",
+            "total": {"amount": "0.21", "currency": "EUR"},
+        }))
+        .unwrap();
+        let view = serde_json::to_value(&stored).unwrap();
+        assert_eq!(view["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(view["subtotal"], view["total"]);
+        assert!(view.get("line").is_none() && view.get("discount").is_none());
+        // Neither shape, or both, is not an offer.
+        let mut both = view.clone();
+        both["line"] = view["lines"][0].clone();
+        assert!(serde_json::from_value::<Offer>(both).is_err());
     }
 }

@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
-    delivery,
+    delivery::{self, OrderConfirmed},
     domain::{CreateDraft, Draft, ShipmentTerms},
     store::Confirmation,
 };
+use erp4us_messaging::Envelope;
 use serde_json::json;
 
 const DISPATCHER: Scope = Scope {
@@ -23,8 +24,9 @@ pub(super) fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
         ..DISPATCHER
     };
     let mut order = atlas_draft(creator, "ATLAS", None);
-    let event =
-        delivery::event(creator, order.draft.confirmation_payload().unwrap(), None).unwrap();
+    let at_revision = order.draft.clone().confirmed(String::new(), Uuid::nil());
+    let event = delivery::envelope(creator, OrderConfirmed(at_revision.fact()), None).unwrap();
+    let line_id = event.payload.0.lines[0].line_id;
     order.confirmation = Some(Confirmation {
         command_id: Uuid::from_u128(7),
         expected_revision: 1,
@@ -39,7 +41,7 @@ pub(super) fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
     let request = Request::new(
         DISPATCHER,
         order.draft.id,
-        event.payload.line_id,
+        line_id,
         Uuid::from_u128(8),
         2,
         "10",
@@ -104,12 +106,15 @@ fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() 
         command_id: Uuid::new_v4(),
         expected_revision: 1,
     };
-    let confirm = |order: &SavedOrder| {
-        Confirmation::new(order, creator, &command, None, "SO-00000001".into()).unwrap()
+    let confirm = |order: &mut SavedOrder| {
+        let (confirmation, confirmed) =
+            Confirmation::new(order, creator, &command, None, "SO-00000001".into()).unwrap();
+        order.draft = confirmed;
+        order.confirmation = Some(confirmation);
     };
 
     let mut prior = atlas_draft(creator, "CUS-ATLAS", None);
-    prior.confirmation = Some(confirm(&prior));
+    confirm(&mut prior);
     let mut prior: SavedOrder = bson::from_document(bson::to_document(&prior).unwrap()).unwrap();
     assert!(VerifiedShipComplete::from_confirmed(&prior).is_none());
     // A term on a draft cannot retroactively qualify an older confirmation.
@@ -129,12 +134,12 @@ fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() 
         serde_json::to_value(reopen(&explicit).draft_view()).unwrap()["line"]["shipment_terms"],
         "ship-complete"
     );
-    let mut same_input = explicit.input.clone();
+    let mut same_input = explicit.input.clone().unwrap();
     assert!(!explicit.is_retry(creator, &same_input));
     same_input.shipment_terms = Some(ShipmentTerms::ShipComplete);
     assert!(explicit.is_retry(creator, &same_input));
     assert!(VerifiedShipComplete::from_confirmed(&explicit).is_none());
-    explicit.confirmation = Some(confirm(&explicit));
+    confirm(&mut explicit);
     assert_eq!(
         explicit.confirmation.as_ref().unwrap().shipment_terms,
         Some(ShipmentTerms::ShipComplete)
@@ -150,7 +155,7 @@ fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() 
             .contains_key("shipment_terms")
     );
     let mut saved: SavedOrder = bson::from_document(row).unwrap();
-    let line = saved.draft.confirmation_payload().unwrap().line_id;
+    let line = saved.draft.single_line().unwrap().id;
     let request = Request::new(dispatcher, saved.draft.id, line, Uuid::new_v4(), 2, "10").unwrap();
     let terms = VerifiedShipComplete::from_confirmed(&saved);
     assert!(matches!(
@@ -165,11 +170,11 @@ fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() 
         .decide(Some(&saved), terms, None, None),
         Err(Reject::ShipCompleteRequired)
     );
-    saved.input.quantity = erp4us_values::Quantity::parse("6", "EA").unwrap();
+    saved.input.as_mut().unwrap().quantity = erp4us_values::Quantity::parse("6", "EA").unwrap();
     assert!(VerifiedShipComplete::from_confirmed(&saved).is_none());
     let mut other_customer =
         atlas_draft(creator, "CUS-BLUEPEAK", Some(ShipmentTerms::ShipComplete));
-    other_customer.confirmation = Some(confirm(&other_customer));
+    confirm(&mut other_customer);
     assert!(VerifiedShipComplete::from_confirmed(&other_customer).is_none());
 }
 
@@ -194,15 +199,15 @@ pub(super) fn new_dispatch(
 fn pins_the_full_confirmed_line_for_the_verified_dispatcher() {
     let (order, request, terms) = fixture();
     let accepted = new_dispatch(&order, request, terms).intent;
-    let confirmed = order.draft.confirmation_payload().unwrap();
+    let confirmed = order.draft.single_line().unwrap();
     assert_eq!(accepted.request.line.order_id, order.draft.id);
-    assert_eq!(accepted.request.line.line_id, confirmed.line_id);
-    assert_eq!(accepted.request.expected_revision, confirmed.revision);
+    assert_eq!(accepted.request.line.line_id, confirmed.id);
+    assert_eq!(accepted.request.expected_revision, 2);
     assert_eq!(accepted.request.actor, DISPATCHER.actor);
     assert_ne!(order.created_by, accepted.request.actor.to_string());
     assert_eq!(accepted.request.pieces.to_string(), "10");
-    assert_eq!(accepted.sku, confirmed.sku);
-    assert_eq!(accepted.product_revision, confirmed.product_revision);
+    assert_eq!(accepted.sku, confirmed.sku());
+    assert_eq!(accepted.product_revision, confirmed.product_revision());
     assert_eq!(accepted.unit, Unit::Each);
     assert_eq!(
         accepted.confirmation_event_id,
@@ -247,9 +252,9 @@ fn six_against_ten_is_a_conflict_and_malformed_quantities_are_invalid() {
 fn requires_the_committed_confirmation_to_match_the_saved_line() {
     let (mut order, request, terms) = fixture();
     let confirmation = order.confirmation.as_mut().unwrap();
-    let mut event: Envelope<ConfirmedOrder> =
+    let mut event: Envelope<OrderConfirmed> =
         serde_json::from_str(&confirmation.envelope_json).unwrap();
-    event.payload.pieces = "11".into();
+    event.payload.0.lines[0].quantity = erp4us_values::Quantity::parse("11", "EA").unwrap();
     confirmation.envelope_json = serde_json::to_string(&event).unwrap();
     assert_eq!(
         request.decide(Some(&order), Some(terms), None, None),

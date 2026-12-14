@@ -1,14 +1,15 @@
-use erp4us_values::{
-    Currency, Decimal, Money, Quantity, Rounding, UnitPrice, ValueContext, ValueError, line_net,
-};
+use erp4us_values::{Currency, Decimal, Money, Quantity, UnitPrice, ValueContext, ValueError};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use time::{Date, Month};
 use uuid::Uuid;
 
+mod change;
 mod document;
 mod offer;
 
-pub(crate) use document::{Heading, render as render_quotation};
-pub(crate) use offer::{LegacyOfferInput, OfferInput, QuoteOffer};
+pub(crate) use change::{CancelOrder, ChangeOrder, Rejected, price_new_lines};
+pub(crate) use document::{Heading, render as render_document};
+pub(crate) use offer::{LegacyOfferInput, LineInput, MAX_LINES, Offer, OfferInput};
 
 /// Sales prices and counts whole pieces only.
 const EACH: &str = "EA";
@@ -32,9 +33,9 @@ fn each(value: &str) -> Result<Quantity, ValueError> {
     Quantity::parse(value, EACH)
 }
 
-/// The v1 order event and dispatch wire still carry whole EA as `unit` plus `pieces` text
-/// until Inventory migrates (#631). These two functions are the only conversions between
-/// that shape and [`Quantity`].
+/// The v1 per-line order event (partial-delivery orders) and the dispatch wire carry whole EA
+/// as `unit` plus `pieces` text. These two functions are the only conversions between that
+/// shape and [`Quantity`].
 pub(crate) fn v1_pieces(quantity: &Quantity) -> Option<String> {
     valid_line_quantity(quantity).then(|| quantity.value.to_string())
 }
@@ -277,6 +278,8 @@ pub(crate) struct Line {
     name: String,
     quantity: Quantity,
     unit_price: UnitPrice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discount_percent: Option<Decimal>,
     net: Money,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shipment_terms: Option<ShipmentTerms>,
@@ -310,6 +313,7 @@ impl TryFrom<LegacyLine> for Line {
             old.name,
             each(&old.pieces)?,
             price,
+            None,
         )?;
         line.shipment_terms = old.shipment_terms;
         Ok(line)
@@ -323,14 +327,24 @@ pub(crate) enum Unit {
     Each,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Status {
+pub(crate) enum Status {
     Draft,
     Confirmed,
+    Cancelled,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Cancellation {
+    pub reason: String,
+    pub cancelled_at: String,
+    pub cancelled_by: String,
+}
+
+/// The order: its state, revision and commercial snapshot. Every change, confirmation and
+/// cancellation increments the revision.
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Draft {
     #[serde(with = "uuid::serde::hyphenated")]
     pub id: Uuid,
@@ -338,27 +352,39 @@ pub(crate) struct Draft {
     revision: u32,
     created_at: String,
     #[serde(flatten)]
-    offer: CommercialSnapshot,
+    offer: Offer,
+    /// The requested or promised delivery date (`YYYY-MM-DD`) for the whole order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmation_event_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_quotation: Option<QuotationSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancellation: Option<Cancellation>,
 }
 
-/// One document: one customer, one line and one currency.
+/// The order as the API returns it.
+#[derive(Serialize)]
+pub(crate) struct OrderView {
+    #[serde(flatten)]
+    order: Draft,
+    /// Deprecated: the only line of a single-line order, for readers of the one-line shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<Line>,
+}
+
+impl OrderView {
+    pub(crate) fn id(&self) -> Uuid {
+        self.order.id
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct CommercialSnapshot {
-    customer: Customer,
-    #[serde(deserialize_with = "stored::<_, Line, LegacyLine>")]
-    line: Line,
-    currency: Currency,
-    #[serde(deserialize_with = "stored::<_, Money, LegacyEur>")]
-    total: Money,
-}
-
-#[derive(Deserialize, Serialize)]
 pub(crate) struct QuotationSource {
     #[serde(with = "uuid::serde::hyphenated")]
     pub id: Uuid,
@@ -366,40 +392,41 @@ pub(crate) struct QuotationSource {
     pub accepted_revision: u32,
 }
 
-impl CommercialSnapshot {
-    pub(crate) fn order_input(&self, id: Uuid) -> CreateDraft {
-        CreateDraft {
-            id,
-            customer_id: self.customer.id,
-            sku: self.line.sku.clone(),
-            product_revision: self.line.product_revision.clone(),
-            quantity: self.line.quantity.clone(),
-            shipment_terms: self.line.shipment_terms,
-        }
+/// `YYYY-MM-DD`, a real calendar date.
+pub(crate) fn parse_date(text: &str) -> Option<Date> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !text
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return None;
     }
+    let year = text.get(..4)?.parse().ok()?;
+    let month = Month::try_from(text.get(5..7)?.parse::<u8>().ok()?).ok()?;
+    let day = text.get(8..)?.parse().ok()?;
+    Date::from_calendar_date(year, month, day).ok()
+}
 
-    pub(crate) fn new(input: &CreateDraft, customer: Customer, product: Product) -> Option<Self> {
-        let line = Line::priced(product, input.quantity.clone())?;
-        let total = Money::sum(Currency::EUR, [&line.net]).ok()?;
-        Some(Self {
-            customer,
-            line,
-            currency: Currency::EUR,
-            total,
-        })
-    }
+/// A delivery date the user may set today: a real date, not in the past.
+pub(crate) fn valid_delivery_date(text: &str, today: Date) -> bool {
+    parse_date(text).is_some_and(|date| date >= today)
 }
 
 impl Line {
-    fn new(
+    pub(crate) fn new(
         id: Uuid,
         sku: String,
         product_revision: String,
         name: String,
         quantity: Quantity,
         unit_price: UnitPrice,
+        discount_percent: Option<Decimal>,
     ) -> Result<Self, ValueError> {
-        let net = line_net(&quantity, &unit_price, Rounding::HalfEven)?;
+        let net = offer::net(&quantity, &unit_price, discount_percent.as_ref())?;
         Ok(Self {
             id,
             sku,
@@ -407,6 +434,7 @@ impl Line {
             name,
             quantity,
             unit_price,
+            discount_percent,
             net,
             shipment_terms: None,
         })
@@ -421,14 +449,55 @@ impl Line {
             product.name,
             quantity,
             price,
+            None,
         )
         .ok()
+    }
+
+    /// The same line with another quantity; price and discount stay.
+    pub(crate) fn with_quantity(&self, quantity: Quantity) -> Result<Self, ValueError> {
+        let mut line = Self::new(
+            self.id,
+            self.sku.clone(),
+            self.product_revision.clone(),
+            self.name.clone(),
+            quantity,
+            self.unit_price.clone(),
+            self.discount_percent,
+        )?;
+        line.shipment_terms = self.shipment_terms;
+        Ok(line)
+    }
+
+    pub(crate) fn sku(&self) -> &str {
+        &self.sku
+    }
+
+    pub(crate) fn product_revision(&self) -> &str {
+        &self.product_revision
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn quantity(&self) -> &Quantity {
+        &self.quantity
+    }
+
+    pub(crate) fn unit_price(&self) -> &UnitPrice {
+        &self.unit_price
+    }
+
+    pub(crate) fn discount_percent(&self) -> Option<&Decimal> {
+        self.discount_percent.as_ref()
     }
 
     pub(crate) fn net(&self) -> &Money {
         &self.net
     }
 
+    /// The v1 per-line confirmation fact, still used by partial-delivery orders.
     pub(crate) fn confirmation_payload(
         &self,
         order_id: Uuid,
@@ -443,6 +512,15 @@ impl Line {
             pieces: v1_pieces(&self.quantity)?,
         })
     }
+
+    fn fact(&self) -> crate::delivery::OrderLine {
+        crate::delivery::OrderLine {
+            line_id: self.id,
+            sku: self.sku.clone(),
+            product_revision: self.product_revision.clone(),
+            quantity: self.quantity.clone(),
+        }
+    }
 }
 
 impl Draft {
@@ -452,32 +530,38 @@ impl Draft {
         product: Product,
         created_at: String,
     ) -> Option<Self> {
-        let offer = CommercialSnapshot::new(input, customer, product)?;
-        Some(Self::from_snapshot(input.id, offer, created_at))
+        let line = Line::priced(product, input.quantity.clone())?;
+        let offer = Offer::single(customer, line).ok()?;
+        Some(Self::from_offer(input.id, offer, created_at))
     }
 
-    fn from_snapshot(id: Uuid, offer: CommercialSnapshot, created_at: String) -> Self {
+    fn from_offer(id: Uuid, offer: Offer, created_at: String) -> Self {
         Self {
             id,
             status: Status::Draft,
             revision: 1,
             created_at,
             offer,
+            delivery_date: None,
             confirmed_at: None,
             confirmation_event_id: None,
             source_quotation: None,
+            updated_at: None,
+            cancellation: None,
         }
     }
 
+    /// An order draft with every line, price, discount and total of the accepted offer.
     pub(crate) fn from_quotation(
         id: Uuid,
-        mut offer: CommercialSnapshot,
+        offer: &Offer,
         created_at: String,
         source: QuotationSource,
+        delivery_date: Option<String>,
     ) -> Self {
-        offer.line.id = Uuid::new_v4();
-        let mut order = Self::from_snapshot(id, offer, created_at);
+        let mut order = Self::from_offer(id, offer.copy_for_order(), created_at);
         order.source_quotation = Some(source);
+        order.delivery_date = delivery_date;
         order
     }
 
@@ -485,12 +569,49 @@ impl Draft {
         self.source_quotation.is_some()
     }
 
-    pub(crate) fn confirmation_payload(&self) -> Option<crate::delivery::ConfirmedOrder> {
-        self.offer.line.confirmation_payload(self.id)
+    pub(crate) fn quotation_number(&self) -> Option<&str> {
+        self.source_quotation
+            .as_ref()
+            .map(|source| source.quotation_number.as_str())
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        self.status
+    }
+
+    pub(crate) fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    pub(crate) fn offer(&self) -> &Offer {
+        &self.offer
+    }
+
+    pub(crate) fn delivery_date(&self) -> Option<&str> {
+        self.delivery_date.as_deref()
+    }
+
+    pub(crate) fn confirmed_at(&self) -> Option<&str> {
+        self.confirmed_at.as_deref()
+    }
+
+    pub(crate) fn cancellation(&self) -> Option<&Cancellation> {
+        self.cancellation.as_ref()
+    }
+
+    /// The line of a single-line order.
+    pub(crate) fn single_line(&self) -> Option<&Line> {
+        match self.offer.lines() {
+            [line] => Some(line),
+            _ => None,
+        }
     }
 
     pub(crate) fn with_shipment_terms(mut self, terms: Option<ShipmentTerms>) -> Self {
-        self.offer.line.shipment_terms = terms;
+        // Terms exist only for the single-line preview order created with them.
+        if let [line] = self.offer.lines_mut() {
+            line.shipment_terms = terms;
+        }
         self
     }
 
@@ -500,20 +621,46 @@ impl Draft {
         input: &CreateDraft,
         customer_code: &str,
     ) -> bool {
+        let Some(line) = self.single_line() else {
+            return false;
+        };
         self.id == input.id
-            && self.offer.customer.id == input.customer_id
-            && self.offer.customer.code == customer_code
-            && self.offer.line.sku == input.sku
-            && self.offer.line.product_revision == input.product_revision
-            && self.offer.line.quantity == input.quantity
+            && self.offer.customer().id == input.customer_id
+            && self.offer.customer().code == customer_code
+            && line.sku == input.sku
+            && line.product_revision == input.product_revision
+            && line.quantity == input.quantity
     }
 
     pub(crate) fn confirmed(mut self, timestamp: String, message_id: Uuid) -> Self {
         self.status = Status::Confirmed;
-        self.revision = 2;
+        self.revision = self.revision.saturating_add(1);
         self.confirmed_at = Some(timestamp);
         self.confirmation_event_id = Some(message_id);
         self
+    }
+
+    pub(crate) fn cancelled(mut self, cancellation: Cancellation) -> Option<Self> {
+        self.status = Status::Cancelled;
+        self.revision = self.revision.checked_add(1)?;
+        self.updated_at = Some(cancellation.cancelled_at.clone());
+        self.cancellation = Some(cancellation);
+        Some(self)
+    }
+
+    /// The order's current lines as an event payload.
+    pub(crate) fn fact(&self) -> crate::delivery::OrderLines {
+        crate::delivery::OrderLines {
+            order_id: self.id,
+            revision: self.revision,
+            delivery_date: self.delivery_date.clone(),
+            lines: self.offer.lines().iter().map(Line::fact).collect(),
+        }
+    }
+
+    pub(crate) fn into_view(self) -> OrderView {
+        let line = self.single_line().cloned();
+        OrderView { order: self, line }
     }
 }
 
@@ -627,8 +774,15 @@ mod tests {
         .unwrap();
         let input: CreateDraft = serde_json::from_value(example["create_draft"].clone()).unwrap();
         assert!(input.is_valid());
-        let order: Draft = serde_json::from_value(example["order"].clone()).unwrap();
-        assert_eq!(serde_json::to_value(order).unwrap(), example["order"]);
+        // The view repeats the only line as the deprecated `line`; the stored order has `lines`.
+        let mut stored = example["order"].clone();
+        let alias = stored.as_object_mut().unwrap().remove("line").unwrap();
+        assert_eq!(alias, stored["lines"][0]);
+        let order: Draft = serde_json::from_value(stored).unwrap();
+        assert_eq!(
+            serde_json::to_value(order.into_view()).unwrap(),
+            example["order"]
+        );
         let product = Product {
             sku: "NM-1000".into(),
             revision: "A".into(),
@@ -700,7 +854,10 @@ mod tests {
         // MongoDB decodes collections from raw BSON bytes.
         let read: StoredOrder = bson::from_slice(&bson::to_vec(&old).unwrap()).unwrap();
         assert_eq!(read.input.quantity, each("10").unwrap());
-        let view = serde_json::to_value(&read.draft).unwrap();
+        let view = serde_json::to_value(read.draft.clone().into_view()).unwrap();
+        assert_eq!(view["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(view["lines"][0], view["line"]);
+        assert_eq!(view["subtotal"], view["total"]);
         assert_eq!(
             view["line"],
             json!({
@@ -728,6 +885,6 @@ mod tests {
         .unwrap();
         let again: StoredOrder = bson::from_slice(&current).unwrap();
         assert_eq!(again.input, read.input);
-        assert_eq!(serde_json::to_value(&again.draft).unwrap(), view);
+        assert_eq!(serde_json::to_value(again.draft.into_view()).unwrap(), view);
     }
 }

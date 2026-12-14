@@ -1,0 +1,542 @@
+//! Changing or cancelling an order before anything ships. A change names the complete new
+//! line set: kept lines by ID with a new quantity (price and discount stay), new lines by
+//! article like a quotation line. Lines not named are removed. The document discount stays and
+//! the totals are computed again.
+use super::{
+    Cancellation, Draft, Line, LineInput, MAX_LINES, Status, offer::OfferError, parse_date,
+    valid_delivery_date, valid_line_quantity,
+};
+use erp4us_values::{Decimal, Quantity, UnitPrice};
+use serde::{Deserialize, Serialize};
+use time::Date;
+use uuid::Uuid;
+
+/// Sales rule: a cancellation reason has 1 to 500 characters.
+const MAX_REASON: usize = 500;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChangeOrder {
+    pub command_id: Uuid,
+    pub expected_revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<ChangeLine>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChangeLine {
+    /// A line of the order to keep; omitted for a new line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_revision: Option<String>,
+    pub quantity: Quantity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_price: Option<UnitPrice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discount_percent: Option<Decimal>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CancelOrder {
+    pub command_id: Uuid,
+    pub expected_revision: u32,
+    pub reason: String,
+}
+
+/// Why the order cannot take a change.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rejected {
+    /// The order is cancelled.
+    State,
+    /// The new lines or delivery date break a Sales rule.
+    Invalid,
+}
+
+impl ChangeLine {
+    fn well_formed(&self) -> bool {
+        match self.id {
+            Some(id) => {
+                !id.is_nil()
+                    && self.sku.is_none()
+                    && self.product_revision.is_none()
+                    && self.unit_price.is_none()
+                    && self.discount_percent.is_none()
+            }
+            None => self.sku.is_some() && self.product_revision.is_some(),
+        }
+    }
+
+    fn new_line(&self) -> Option<LineInput> {
+        if self.id.is_some() {
+            return None;
+        }
+        Some(LineInput {
+            sku: self.sku.clone()?,
+            product_revision: self.product_revision.clone()?,
+            quantity: self.quantity.clone(),
+            unit_price: self.unit_price.clone(),
+            discount_percent: self.discount_percent,
+        })
+    }
+}
+
+impl ChangeOrder {
+    /// The command shape (400 when not). Business rules are checked against the order.
+    pub(crate) fn well_formed(&self) -> bool {
+        !self.command_id.is_nil()
+            && self.expected_revision > 0
+            && (self.delivery_date.is_some() || self.lines.is_some())
+            && self
+                .delivery_date
+                .as_deref()
+                .is_none_or(|date| parse_date(date).is_some())
+            && self
+                .lines
+                .as_ref()
+                .is_none_or(|lines| lines.iter().all(ChangeLine::well_formed))
+    }
+
+    /// The new lines, in order, to price from the catalog.
+    pub(crate) fn new_lines(&self) -> Vec<LineInput> {
+        self.lines
+            .iter()
+            .flatten()
+            .filter_map(ChangeLine::new_line)
+            .collect()
+    }
+}
+
+/// Prices new lines like quotation lines. Every input must satisfy the quotation line rules.
+pub(crate) fn price_new_lines(
+    inputs: &[LineInput],
+    products: &[super::Product],
+) -> Result<Vec<Line>, OfferError> {
+    inputs
+        .iter()
+        .map(|input| {
+            if !input.is_valid() {
+                return Err(OfferError::UnknownArticle);
+            }
+            Line::quoted(Uuid::new_v4(), input, products)
+        })
+        .collect()
+}
+
+impl CancelOrder {
+    pub(crate) fn well_formed(&self) -> bool {
+        let reason = self.reason.trim();
+        !self.command_id.is_nil()
+            && self.expected_revision > 0
+            && reason == self.reason
+            && (1..=MAX_REASON).contains(&reason.chars().count())
+            && !reason.chars().any(char::is_control)
+    }
+}
+
+impl Draft {
+    /// The order after `change`. `priced` holds the change's new lines, priced, in order.
+    pub(crate) fn changed(
+        &self,
+        change: &ChangeOrder,
+        priced: &[Line],
+        today: Date,
+        at: String,
+    ) -> Result<Self, Rejected> {
+        if !matches!(self.status, Status::Draft | Status::Confirmed) {
+            return Err(Rejected::State);
+        }
+        let mut order = self.clone();
+        if let Some(date) = &change.delivery_date {
+            if !valid_delivery_date(date, today) {
+                return Err(Rejected::Invalid);
+            }
+            order.delivery_date = Some(date.clone());
+        }
+        if let Some(lines) = &change.lines {
+            order.offer = self
+                .offer
+                .with_lines(self.lines_after(lines, priced)?)
+                .map_err(|_| Rejected::Invalid)?;
+        }
+        order.revision = self.revision.checked_add(1).ok_or(Rejected::Invalid)?;
+        order.updated_at = Some(at);
+        Ok(order)
+    }
+
+    fn lines_after(&self, wanted: &[ChangeLine], priced: &[Line]) -> Result<Vec<Line>, Rejected> {
+        if !(1..=MAX_LINES).contains(&wanted.len()) {
+            return Err(Rejected::Invalid);
+        }
+        let mut new_lines = priced.iter();
+        let mut kept: Vec<Uuid> = Vec::new();
+        let mut lines = Vec::with_capacity(wanted.len());
+        for line in wanted {
+            if !valid_line_quantity(&line.quantity) {
+                return Err(Rejected::Invalid);
+            }
+            let next = match line.id {
+                Some(id) => {
+                    if kept.contains(&id) {
+                        return Err(Rejected::Invalid);
+                    }
+                    kept.push(id);
+                    self.offer
+                        .lines()
+                        .iter()
+                        .find(|saved| saved.id == id)
+                        .ok_or(Rejected::Invalid)?
+                        .with_quantity(line.quantity.clone())
+                        .map_err(|_| Rejected::Invalid)?
+                }
+                None => new_lines.next().cloned().ok_or(Rejected::Invalid)?,
+            };
+            lines.push(next);
+        }
+        if new_lines.next().is_some() {
+            return Err(Rejected::Invalid);
+        }
+        Ok(lines)
+    }
+
+    /// The order after `cancel`. A cancelled order takes no further command.
+    pub(crate) fn cancel(
+        &self,
+        cancel: &CancelOrder,
+        actor: String,
+        at: String,
+    ) -> Result<Self, Rejected> {
+        if !matches!(self.status, Status::Draft | Status::Confirmed) {
+            return Err(Rejected::State);
+        }
+        self.clone()
+            .cancelled(Cancellation {
+                reason: cancel.reason.clone(),
+                cancelled_at: at,
+                cancelled_by: actor,
+            })
+            .ok_or(Rejected::Invalid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{Customer, Offer, OfferInput, Product, QuotationSource};
+    use serde_json::json;
+
+    fn date(text: &str) -> Date {
+        parse_date(text).unwrap()
+    }
+
+    fn product(sku: &str, price: &str) -> Product {
+        serde_json::from_value(json!({
+            "sku": sku, "revision": "A", "name": format!("Synthetic {sku}"), "price_eur": price,
+        }))
+        .unwrap()
+    }
+
+    fn order() -> Draft {
+        let customer: Customer = serde_json::from_value(json!({
+            "id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10", "revision": 1, "code": "CUS-SYNTH",
+            "name": "Synthetic Customer",
+            "profile": {
+                "contact": "Synthetic Buyer",
+                "address": {"street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE"},
+                "delivery_address": {"street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE"},
+                "payment_days": 30, "currency": "EUR", "language": "de",
+            },
+        }))
+        .unwrap();
+        let input: OfferInput = serde_json::from_value(json!({
+            "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+            "lines": [
+                {"sku": "NM-1000", "product_revision": "A", "quantity": {"value": "2", "unit": "EA"}},
+                {"sku": "NM-2000", "product_revision": "A", "quantity": {"value": "3", "unit": "EA"},
+                 "discount_percent": "12.5"},
+            ],
+            "discount_percent": "5",
+        }))
+        .unwrap();
+        let products = [product("NM-1000", "2490.00"), product("NM-2000", "890.00")];
+        let offer = Offer::new(&input, customer, &products).unwrap();
+        let source = QuotationSource {
+            id: Uuid::from_u128(1),
+            quotation_number: "SQ-00000001".into(),
+            accepted_revision: 3,
+        };
+        Draft::from_quotation(
+            Uuid::from_u128(2),
+            &offer,
+            "2026-12-14T09:00:00Z".into(),
+            source,
+            Some("2027-01-15".into()),
+        )
+    }
+
+    fn change(value: serde_json::Value) -> ChangeOrder {
+        serde_json::from_value(value).unwrap()
+    }
+
+    const TODAY: &str = "2026-12-14";
+
+    #[test]
+    fn changes_quantities_removes_and_adds_lines_and_totals_again() {
+        let order = order();
+        let view = serde_json::to_value(order.clone().into_view()).unwrap();
+        assert_eq!(view["subtotal"]["amount"], "7316.25");
+        assert_eq!(view["discount"]["amount"]["amount"], "365.81");
+        assert_eq!(view["delivery_date"], "2027-01-15");
+        assert!(view.get("line").is_none(), "no single-line alias");
+        let kept = order.offer.lines()[0].id;
+        let command = change(json!({
+            "command_id": Uuid::from_u128(3), "expected_revision": 1,
+            "delivery_date": "2027-02-01",
+            "lines": [
+                {"id": kept, "quantity": {"value": "4", "unit": "EA"}},
+                {"sku": "NM-2000", "product_revision": "A", "quantity": {"value": "1", "unit": "EA"},
+                 "discount_percent": "50"},
+            ],
+        }));
+        assert!(command.well_formed());
+        let priced =
+            price_new_lines(&command.new_lines(), &[product("NM-2000", "890.00")]).unwrap();
+        let changed = order
+            .changed(
+                &command,
+                &priced,
+                date(TODAY),
+                "2026-12-15T09:00:00Z".into(),
+            )
+            .unwrap();
+        let view = serde_json::to_value(changed.clone().into_view()).unwrap();
+        assert_eq!(changed.revision(), 2);
+        assert_eq!(view["status"], "draft");
+        assert_eq!(view["delivery_date"], "2027-02-01");
+        assert_eq!(view["updated_at"], "2026-12-15T09:00:00Z");
+        let nets: Vec<_> = view["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["net"]["amount"].as_str().unwrap())
+            .collect();
+        // 4 × 2490 = 9960.00; 1 × 890 × 0.5 = 445.00.
+        assert_eq!(nets, ["9960.00", "445.00"]);
+        assert_eq!(view["lines"][0]["id"], kept.to_string());
+        assert_eq!(view["subtotal"]["amount"], "10405.00");
+        // 10405.00 × 5 % = 520.25; the document discount stays.
+        assert_eq!(view["discount"]["amount"]["amount"], "520.25");
+        assert_eq!(view["total"]["amount"], "9884.75");
+        let fact = changed.fact();
+        assert_eq!(fact.lines.len(), 2);
+        assert_eq!(fact.delivery_date.as_deref(), Some("2027-02-01"));
+    }
+
+    #[test]
+    fn rejects_changes_outside_the_sales_rules() {
+        let order = order();
+        let kept = order.offer.lines()[0].id;
+        let line = |id: Uuid, quantity: &str| json!({"id": id, "quantity": {"value": quantity, "unit": "EA"}});
+        let at = || "2026-12-15T09:00:00Z".to_owned();
+        for (lines, priced) in [
+            (json!([]), 0),
+            (json!([line(Uuid::from_u128(99), "1")]), 0),
+            (json!([line(kept, "1"), line(kept, "2")]), 0),
+            (json!([line(kept, "1001")]), 0),
+            (json!([line(kept, "1")]), 1),
+        ] {
+            let command = change(json!({
+                "command_id": Uuid::from_u128(3), "expected_revision": 1, "lines": lines,
+            }));
+            let extra = vec![order.offer.lines()[1].clone(); priced];
+            assert_eq!(
+                order.changed(&command, &extra, date(TODAY), at()).err(),
+                Some(Rejected::Invalid),
+                "{lines}"
+            );
+        }
+        let past = change(json!({
+            "command_id": Uuid::from_u128(3), "expected_revision": 1, "delivery_date": "2026-12-13",
+        }));
+        assert_eq!(
+            order.changed(&past, &[], date(TODAY), at()).err(),
+            Some(Rejected::Invalid)
+        );
+        let today = change(json!({
+            "command_id": Uuid::from_u128(3), "expected_revision": 1, "delivery_date": TODAY,
+        }));
+        assert!(order.changed(&today, &[], date(TODAY), at()).is_ok());
+
+        for malformed in [
+            json!({"command_id": Uuid::nil(), "expected_revision": 1, "delivery_date": TODAY}),
+            json!({"command_id": Uuid::from_u128(3), "expected_revision": 0, "delivery_date": TODAY}),
+            json!({"command_id": Uuid::from_u128(3), "expected_revision": 1}),
+            json!({"command_id": Uuid::from_u128(3), "expected_revision": 1, "delivery_date": "2027-02-30"}),
+            json!({"command_id": Uuid::from_u128(3), "expected_revision": 1, "delivery_date": "15.01.2027"}),
+            json!({"command_id": Uuid::from_u128(3), "expected_revision": 1,
+                   "lines": [{"id": kept, "sku": "NM-1000", "quantity": {"value": "1", "unit": "EA"}}]}),
+            json!({"command_id": Uuid::from_u128(3), "expected_revision": 1,
+                   "lines": [{"sku": "NM-1000", "quantity": {"value": "1", "unit": "EA"}}]}),
+        ] {
+            assert!(!change(malformed.clone()).well_formed(), "{malformed}");
+        }
+        assert!(
+            serde_json::from_value::<ChangeOrder>(json!({
+                "command_id": Uuid::from_u128(3), "expected_revision": 1, "delivery_date": TODAY,
+                "status": "confirmed",
+            }))
+            .is_err()
+        );
+        let unknown: [LineInput; 1] = [serde_json::from_value(json!({
+            "sku": "NM-9999", "product_revision": "A", "quantity": {"value": "1", "unit": "EA"},
+        }))
+        .unwrap()];
+        assert!(price_new_lines(&unknown, &[product("NM-2000", "1.00")]).is_err());
+    }
+
+    #[test]
+    fn cancels_once_with_a_reason() {
+        let order = order().confirmed("2026-12-14T10:00:00Z".into(), Uuid::from_u128(5));
+        assert_eq!(order.revision(), 2);
+        let cancel: CancelOrder = serde_json::from_value(json!({
+            "command_id": Uuid::from_u128(4), "expected_revision": 2,
+            "reason": "Customer withdrew the order",
+        }))
+        .unwrap();
+        assert!(cancel.well_formed());
+        let cancelled = order
+            .cancel(&cancel, "actor".into(), "2026-12-15T09:00:00Z".into())
+            .unwrap();
+        let view = serde_json::to_value(cancelled.clone().into_view()).unwrap();
+        assert_eq!(view["status"], "cancelled");
+        assert_eq!(view["revision"], 3);
+        assert_eq!(
+            view["cancellation"]["reason"],
+            "Customer withdrew the order"
+        );
+        assert_eq!(view["confirmed_at"], "2026-12-14T10:00:00Z");
+        assert_eq!(
+            cancelled
+                .cancel(&cancel, "actor".into(), "later".into())
+                .err(),
+            Some(Rejected::State)
+        );
+        let any = change(json!({
+            "command_id": Uuid::from_u128(3), "expected_revision": 3, "delivery_date": TODAY,
+        }));
+        assert_eq!(
+            cancelled
+                .changed(&any, &[], date(TODAY), "later".into())
+                .err(),
+            Some(Rejected::State)
+        );
+        for reason in ["", " padded", "line\nbreak", &"x".repeat(501)] {
+            let invalid = CancelOrder {
+                reason: reason.into(),
+                ..cancel.clone()
+            };
+            assert!(!invalid.well_formed(), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn matches_the_published_change_example() {
+        let example: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/examples/sales/order-change-v1.json"
+        ))
+        .unwrap();
+        let products = [
+            product("NM-1000", "2490.00"),
+            product("NM-2000", "890.00"),
+            product("NM-1100", "640.00"),
+        ];
+        let input: OfferInput = serde_json::from_value(json!({
+            "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+            "lines": [
+                {"sku": "NM-1000", "product_revision": "A", "quantity": {"value": "10", "unit": "EA"}},
+                {"sku": "NM-2000", "product_revision": "A", "quantity": {"value": "2", "unit": "EA"},
+                 "discount_percent": "10"},
+            ],
+            "discount_percent": "2",
+        }))
+        .unwrap();
+        let mut quoted = order();
+        quoted.offer = Offer::new(&input, quoted.offer.customer().clone(), &products).unwrap();
+        let order_id: Uuid = "acf27f04-dfdf-445b-b38d-55514cc9c433".parse().unwrap();
+        let ids: [Uuid; 3] = [
+            "5b83b773-f8b2-42e0-b995-64d565c0ae2d".parse().unwrap(),
+            "0f5b2c1e-6d3a-4e8b-9a71-3c2d4e5f6a7b".parse().unwrap(),
+            "1a6c3d2f-7e4b-4f9c-8b82-4d3e5f6a7b8c".parse().unwrap(),
+        ];
+        let mut confirmed = Draft::from_quotation(
+            order_id,
+            &quoted.offer,
+            "2026-12-14T08:30:00Z".into(),
+            QuotationSource {
+                id: "9e8d7c6b-5a49-4382-a716-b5c4d3e2f1a0".parse().unwrap(),
+                quotation_number: "SQ-00000042".into(),
+                accepted_revision: 3,
+            },
+            Some("2027-01-15".into()),
+        );
+        for (line, id) in confirmed.offer.lines_mut().iter_mut().zip(ids) {
+            line.id = id;
+        }
+        let confirmed = confirmed.confirmed(
+            "2026-12-14T09:00:00Z".into(),
+            "6c1d2e3f-4a5b-4c6d-8e7f-90a1b2c3d4e5".parse().unwrap(),
+        );
+        let change: ChangeOrder = serde_json::from_value(example["change"].clone()).unwrap();
+        assert!(change.well_formed());
+        let priced: Vec<Line> = change
+            .new_lines()
+            .iter()
+            .map(|input| Line::quoted(ids[2], input, &products).unwrap())
+            .collect();
+        let changed = confirmed
+            .changed(&change, &priced, date(TODAY), "2026-12-15T10:30:00Z".into())
+            .unwrap();
+        let cancel: CancelOrder = serde_json::from_value(example["cancel"].clone()).unwrap();
+        assert!(cancel.well_formed());
+        let cancelled = changed
+            .cancel(
+                &cancel,
+                "142a290f-4bbc-438e-aefe-e3697a8bcd16".into(),
+                "2026-12-16T08:15:00Z".into(),
+            )
+            .unwrap();
+        let actual = json!({
+            "confirmed": confirmed.clone().into_view(),
+            "change": change,
+            "changed": changed.clone().into_view(),
+            "cancel": cancel,
+            "cancelled": cancelled.into_view(),
+        });
+        assert_eq!(
+            actual,
+            example,
+            "{}",
+            serde_json::to_string_pretty(&actual).unwrap()
+        );
+        // The order events carry the same lines.
+        let events: serde_json::Value = json!([confirmed.fact(), changed.fact(),]);
+        for (index, name) in [(0, "confirmed-v2"), (1, "changed-v1")] {
+            let wire: serde_json::Value = serde_json::from_str(match name {
+                "confirmed-v2" => include_str!(
+                    "../../../../contracts/examples/nats/sales-order-confirmed-v2.json"
+                ),
+                _ => {
+                    include_str!("../../../../contracts/examples/nats/sales-order-changed-v1.json")
+                }
+            })
+            .unwrap();
+            assert_eq!(wire["payload"], events[index], "{name}");
+        }
+    }
+}

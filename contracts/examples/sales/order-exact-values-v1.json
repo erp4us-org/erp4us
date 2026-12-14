@@ -4,7 +4,10 @@
     "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
     "sku": "NM-1000",
     "product_revision": "A",
-    "quantity": { "value": "3", "unit": "EA" }
+    "quantity": {
+      "value": "3",
+      "unit": "EA"
+    }
   },
   "order": {
     "id": "6f0a3c58-2f7f-4a43-a3b0-2a4c5c2f1e01",
@@ -18,25 +21,79 @@
       "name": "Synthetic Customer",
       "profile": {
         "contact": "Synthetic Buyer",
-        "address": { "street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE" },
-        "delivery_address": { "street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE" },
+        "address": {
+          "street": "Example 1",
+          "postal_code": "10115",
+          "city": "Berlin",
+          "country": "DE"
+        },
+        "delivery_address": {
+          "street": "Example 1",
+          "postal_code": "10115",
+          "city": "Berlin",
+          "country": "DE"
+        },
         "payment_days": 30,
         "currency": "EUR",
         "language": "de"
       }
     },
+    "lines": [
+      {
+        "id": "9b2e6c1d-0a4f-4c3e-8d2b-7e5f1a9c3d20",
+        "sku": "NM-1000",
+        "product_revision": "A",
+        "name": "Synthetic module",
+        "quantity": {
+          "value": "3",
+          "unit": "EA"
+        },
+        "unit_price": {
+          "amount": "2490.5",
+          "currency": "EUR",
+          "per": {
+            "value": "1",
+            "unit": "EA"
+          }
+        },
+        "net": {
+          "amount": "7471.50",
+          "currency": "EUR"
+        }
+      }
+    ],
+    "currency": "EUR",
+    "subtotal": {
+      "amount": "7471.50",
+      "currency": "EUR"
+    },
+    "total": {
+      "amount": "7471.50",
+      "currency": "EUR"
+    },
+    "confirmed_at": "2026-12-01T09:05:00Z",
+    "confirmation_event_id": "3d1c7f0a-5b2e-4c8d-9e6f-1a2b3c4d5e6f",
     "line": {
       "id": "9b2e6c1d-0a4f-4c3e-8d2b-7e5f1a9c3d20",
       "sku": "NM-1000",
       "product_revision": "A",
       "name": "Synthetic module",
-      "quantity": { "value": "3", "unit": "EA" },
-      "unit_price": { "amount": "2490.5", "currency": "EUR", "per": { "value": "1", "unit": "EA" } },
-      "net": { "amount": "7471.50", "currency": "EUR" }
-    },
-    "currency": "EUR",
-    "total": { "amount": "7471.50", "currency": "EUR" },
-    "confirmed_at": "2026-12-01T09:05:00Z",
-    "confirmation_event_id": "3d1c7f0a-5b2e-4c8d-9e6f-1a2b3c4d5e6f"
+      "quantity": {
+        "value": "3",
+        "unit": "EA"
+      },
+      "unit_price": {
+        "amount": "2490.5",
+        "currency": "EUR",
+        "per": {
+          "value": "1",
+          "unit": "EA"
+        }
+      },
+      "net": {
+        "amount": "7471.50",
+        "currency": "EUR"
+      }
+    }
   }
 }

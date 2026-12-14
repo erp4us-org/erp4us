@@ -12,8 +12,8 @@ async fn draft(orders: &Store, scope: Scope) -> Uuid {
     let (mut order, _, _) = fixture();
     let id = Uuid::new_v4();
     order.draft.id = id;
-    order.input.id = id;
-    let order = SavedOrder::new(scope, order.input, order.draft);
+    order.input.as_mut().unwrap().id = id;
+    let order = SavedOrder::new(scope, order.input.unwrap(), order.draft);
     assert!(matches!(
         orders.insert(&order).await.unwrap(),
         Insert::Created
@@ -42,7 +42,7 @@ async fn lookup(orders: &Store, scope: Scope, number: &str) -> Vec<Uuid> {
         .unwrap()
         .0
         .into_iter()
-        .map(|entry| entry.order.id)
+        .map(|entry| entry.order.id())
         .collect()
 }
 

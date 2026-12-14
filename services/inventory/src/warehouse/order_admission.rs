@@ -6,9 +6,8 @@ pub(super) mod settlement;
 
 use super::{Layout, Reject, stock, store};
 use crate::values::count_unit;
-use crate::{consumer::ConfirmedOrder, line_key, netting::Item, preview, stock_admission};
+use crate::{consumer::FactLine, line_key, netting::Item, preview, stock_admission};
 use erp4us_identity::Scope;
-use erp4us_messaging::Envelope;
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Database,
@@ -140,15 +139,18 @@ pub(super) async fn lookup(
     }
 }
 
+/// Whether an admitted line is the Sales line: same article and quantity and, for a
+/// confirmation, admitted from that confirmation.
 pub(crate) fn matches_confirmation(
     row: &Document,
-    event: &Envelope<ConfirmedOrder>,
+    confirmation: Option<Uuid>,
+    line: &FactLine,
 ) -> Result<Option<bool>> {
     Ok(admission(row)?.map(|result| {
-        result.confirmation_event_id == event.message_id
-            && result.sku == event.payload.sku
-            && result.product_revision == event.payload.product_revision
-            && Some(result.requested) == event.payload.quantity().map(|n| n.to_string())
+        confirmation.is_none_or(|event| result.confirmation_event_id == event)
+            && result.sku == line.sku
+            && result.product_revision == line.product_revision
+            && result.requested == line.requested.to_string()
     }))
 }
 

@@ -1,6 +1,6 @@
 use crate::{
     PageQuery, Sales, catalog, command_rejection,
-    domain::{Draft, OfferInput, QuoteOffer},
+    domain::{Offer, OfferInput, OrderView, parse_date},
     scope, storage,
 };
 use axum::{
@@ -37,16 +37,12 @@ pub(crate) fn router() -> Router<Sales> {
         .layer(DefaultBodyLimit::max(32 * 1024))
 }
 
-async fn price(
-    input: &OfferInput,
-    headers: &HeaderMap,
-    scope: Scope,
-) -> Result<QuoteOffer, StatusCode> {
+async fn price(input: &OfferInput, headers: &HeaderMap, scope: Scope) -> Result<Offer, StatusCode> {
     if !input.is_valid() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let (customer, products) = catalog::snapshots(headers, scope, input.customer_id).await?;
-    QuoteOffer::new(input, customer, &products).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+    Offer::new(input, customer, &products).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 #[derive(Deserialize)]
@@ -82,6 +78,9 @@ pub(crate) struct ConvertQuotation {
     pub expected_revision: u32,
     pub command_id: Uuid,
     pub order_id: Uuid,
+    /// The requested or promised delivery date of the new order, `YYYY-MM-DD`.
+    #[serde(default)]
+    pub delivery_date: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -132,7 +131,7 @@ pub(crate) struct Quotation {
     pub status: Status,
     pub created_at: String,
     pub updated_at: String,
-    pub offer: QuoteOffer,
+    pub offer: Offer,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub issuance: Option<Issuance>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,8 +164,8 @@ pub(crate) enum Change<T> {
     Saved(T),
     Missing,
     Conflict,
-    /// The state forbids the command for a business reason: an expired offer, or an offer that
-    /// a single-line order cannot represent.
+    /// The state forbids the command for a business reason: an expired offer, or a delivery
+    /// date in the past.
     Rejected,
 }
 
@@ -182,8 +181,8 @@ impl<T> Change<T> {
 }
 
 pub(crate) enum Conversion {
-    Created(Draft),
-    Replayed(Draft),
+    Created(OrderView),
+    Replayed(OrderView),
 }
 
 async fn create(
@@ -367,7 +366,7 @@ async fn convert(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     input: Result<Json<ConvertQuotation>, JsonRejection>,
-) -> Result<(StatusCode, Json<Draft>), StatusCode> {
+) -> Result<(StatusCode, Json<OrderView>), StatusCode> {
     let selected = scope(&app.auth, &headers, CONVERT)?;
     scope(&app.auth, &headers, crate::CREATE)?;
     let Json(input) = input.map_err(command_rejection)?;
@@ -375,6 +374,13 @@ async fn convert(
     check_id(input.command_id)?;
     check_id(input.order_id)?;
     check_revision(input.expected_revision)?;
+    if input
+        .delivery_date
+        .as_deref()
+        .is_some_and(|date| parse_date(date).is_none())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     match app
         .orders
         .convert_quotation(selected, id, &input)

@@ -245,10 +245,11 @@ def convert_and_verify(path, offer, issued, command):
     assert status == 200 and headers["Sales-Order-Number"].startswith("SO-")
     assert confirmed["status"] == "confirmed" and confirmed["source_quotation"] == order["source_quotation"]
     outbox = json.loads(mongo_confirmation(order["id"])["envelope_json"])
-    assert outbox["payload"] == {
-        "orderId": order["id"], "revision": 2, "lineId": order["line"]["id"],
-        "sku": quoted["sku"], "productRevision": quoted["product_revision"], "unit": "EA", "pieces": "10",
-    }
+    assert outbox["messageType"].endswith(".sales.event.order.confirmed.v2")
+    assert outbox["payload"] == {"orderId": order["id"], "revision": 2, "lines": [{
+        "lineId": order["line"]["id"], "sku": quoted["sku"],
+        "productRevision": quoted["product_revision"], "quantity": each("10"),
+    }]}
 
     subprocess.run([*COMPOSE, "restart", "sales"], check=True, timeout=45)
     wait_until_ready(ORIGIN)
@@ -290,11 +291,98 @@ def verify_multi_line(customer_id):
     assert b"(8,850.44 EUR)" in document and b"(-465.81 EUR)" in document and pdf(path)[2] == document
     status, _, accepted = sales(path + "/accept", {"expected_revision": 2})
     assert status == 200 and accepted["status"] == "accepted"
-    status, _, problem = sales(path + "/conversion", {
-        "expected_revision": 3, "command_id": str(uuid4()), "order_id": str(uuid4()),
-    })
+    convert_multi_line(path, accepted)
+
+
+def order_pdf(order_id):
+    return pdf(f"{ORDERS}/{order_id}")
+
+
+def convert_multi_line(path, accepted):
+    """Every quoted line converts; the order is confirmed, changed and cancelled before shipment."""
+    offer = accepted["offer"]
+    command = {"expected_revision": 3, "command_id": str(uuid4()), "order_id": str(uuid4()),
+               "delivery_date": "2099-03-15"}
+    past = {**command, "delivery_date": "2000-01-01"}
+    status, _, problem = sales(path + "/conversion", past)
     assert status == 422 and is_problem(problem, 422)
-    assert sales(path)[2] == accepted
+    assert sales(path + "/conversion", {**command, "delivery_date": "15.03.2099"})[0] == 400
+    status, _, order = sales(path + "/conversion", command)
+    assert status == 201, status
+    assert sales(path + "/conversion", command)[0:3:2] == (200, order)
+    assert sales(path + "/conversion", {**command, "delivery_date": "2099-03-16"})[0] == 409
+    assert order["status"] == "draft" and order["revision"] == 1 and "line" not in order
+    assert order["delivery_date"] == "2099-03-15"
+    assert [{**line, "id": None} for line in order["lines"]] == [
+        {**line, "id": None} for line in offer["lines"]]
+    assert not {line["id"] for line in order["lines"]} & {line["id"] for line in offer["lines"]}
+    for field in ("customer", "currency", "subtotal", "discount", "total"):
+        assert order[field] == offer[field], field
+    order_path = f"{ORDERS}/{order['id']}"
+    assert order_pdf(order["id"])[0] == 409  # A draft has no order confirmation.
+
+    status, headers, confirmed = sales(order_path + "/confirmation",
+                                       {"expected_revision": 1, "command_id": str(uuid4())})
+    assert status == 200 and confirmed["revision"] == 2
+    number = headers["Sales-Order-Number"]
+    outbox = json.loads(mongo_confirmation(order["id"])["envelope_json"])
+    assert outbox["payload"] == {
+        "orderId": order["id"], "revision": 2, "deliveryDate": "2099-03-15",
+        "lines": [{"lineId": line["id"], "sku": line["sku"], "productRevision": line["product_revision"],
+                   "quantity": line["quantity"]} for line in order["lines"]],
+    }
+    status, headers, document = order_pdf(order["id"])
+    assert status == 200 and headers["Content-Type"] == "application/pdf"
+    assert headers["Content-Disposition"] == f'inline; filename="{number}-r2.pdf"'
+    for text in (b"(Order confirmation)", number.encode(), b"(2099-03-15)", b"(8,850.44 EUR)",
+                 accepted["quotation_number"].encode()):
+        assert text in document, text
+    assert order_pdf(order["id"])[2] == document
+
+    first, dropped, kept = (line["id"] for line in order["lines"])
+    change = {"command_id": str(uuid4()), "expected_revision": 2, "delivery_date": "2099-04-01",
+              "lines": [{"id": first, "quantity": each("4")}, {"id": kept, "quantity": each("1")},
+                        {"sku": "NM-2000", "product_revision": "A", "quantity": each("1")}]}
+    assert sales(order_path + "/change", {**change, "expected_revision": 1})[0] == 409
+    assert sales(order_path + "/change", {**change, "delivery_date": "2000-01-01"})[0] == 422
+    assert sales(order_path + "/change", {**change, "lines": [{"id": str(uuid4()), "quantity": each("1")}]})[0] == 422
+    assert sales(order_path + "/change", {**change, "lines": [{"id": first, "quantity": each("1001")}]})[0] == 422
+    assert sales(order_path + "/change", {**change, "lines": [{"id": first}]})[0] == 400
+    observer = token(subject="synthetic-sales-observer")
+    assert sales(order_path + "/change", change, bearer=observer)[0] == 403
+    status, _, changed = sales(order_path + "/change", change)
+    assert status == 200 and changed["revision"] == 3 and changed["status"] == "confirmed"
+    assert sales(order_path + "/change", change)[0:3:2] == (200, changed)
+    assert sales(order_path + "/change", {**change, "command_id": str(uuid4())})[0] == 409
+    assert [line["id"] for line in changed["lines"]][:2] == [first, kept] and dropped not in {
+        line["id"] for line in changed["lines"]}
+    # 4 × 2490 + 1 × 1999.995 → 2000.00 + 1 × 890 = 12850.00; 5 % = 642.50.
+    assert [line["net"] for line in changed["lines"]] == [eur("9960.00"), eur("2000.00"), eur("890.00")]
+    assert changed["subtotal"] == eur("12850.00") and changed["total"] == eur("12207.50")
+    assert changed["discount"] == {"percent": "5", "amount": eur("642.50")}
+    assert changed["delivery_date"] == "2099-04-01" and sales(order_path)[2] == changed
+    event = mongo_eval(COMPOSE, "print(db.getSiblingDB('sales').orders.findOne("
+        f"{{'tenant_id': '{TENANT}', 'organization_id': '{ORGANIZATION}', 'draft.id': {json.dumps(order['id'])}}},"
+        "{_id: 0, events: 1}).events[0].envelope_json)")
+    assert event["messageType"].endswith(".sales.event.order.changed.v1")
+    assert event["payload"]["revision"] == 3 and len(event["payload"]["lines"]) == 3
+    status, headers, document = order_pdf(order["id"])
+    assert status == 200 and b"(12,207.50 EUR)" in document and b"(2099-04-01)" in document
+    assert headers["Content-Disposition"] == f'inline; filename="{number}-r3.pdf"'
+
+    cancel = {"command_id": str(uuid4()), "expected_revision": 3, "reason": "Customer withdrew the order"}
+    assert sales(order_path + "/cancellation", {**cancel, "reason": " "})[0] == 400
+    status, _, cancelled = sales(order_path + "/cancellation", cancel)
+    assert status == 200 and cancelled["status"] == "cancelled" and cancelled["revision"] == 4
+    assert cancelled["cancellation"]["reason"] == cancel["reason"]
+    assert cancelled["cancellation"]["cancelled_by"] == ACTOR
+    assert sales(order_path + "/cancellation", cancel)[0:3:2] == (200, cancelled)
+    assert sales(order_path + "/cancellation", {**cancel, "command_id": str(uuid4()),
+                                               "expected_revision": 4})[0] == 422
+    assert sales(order_path + "/change", {**change, "command_id": str(uuid4()),
+                                         "expected_revision": 4})[0] == 422
+    assert b"(CANCELLED on " in order_pdf(order["id"])[2]
+    assert sales(path)[2]["conversion"]["order_id"] == order["id"]
 
 
 def main():

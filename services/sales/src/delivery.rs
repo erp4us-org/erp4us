@@ -1,14 +1,23 @@
-//! Publish the order-owned outbox through the shared JetStream wire library.
+//! The Sales order events and the relay that publishes the order-owned outbox through the
+//! shared JetStream wire library.
+//!
+//! Orders publish `order.confirmed.v2`, `order.changed.v1` and `order.cancelled.v1`. Each
+//! carries the order revision and its complete line set, so a consumer can apply the latest
+//! revision and ignore older or repeated ones. Partial-delivery orders still publish the
+//! per-line `order.confirmed.v1`.
 use crate::{
-    domain::{Unit, from_v1_pieces, valid_product_revision, valid_sku},
+    domain::{
+        MAX_LINES, Unit, from_v1_pieces, valid_line_quantity, valid_product_revision, valid_sku,
+    },
     required,
     store::{Store, partial},
 };
 use erp4us_identity::Scope as IdentityScope;
 use erp4us_messaging::{
-    Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, Kind, Layer, Route,
-    Scope, Version,
+    Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer,
+    Route, Scope, Subject, Version,
 };
+use erp4us_values::Quantity;
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -58,17 +67,262 @@ impl Contract for ConfirmedOrder {
     }
 }
 
+/// One order line in an order event: what Inventory reserves.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OrderLine {
+    pub line_id: Uuid,
+    pub sku: String,
+    pub product_revision: String,
+    pub quantity: Quantity,
+}
+
+/// The order at one revision: every line and the delivery date.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OrderLines {
+    pub order_id: Uuid,
+    pub revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_date: Option<String>,
+    pub lines: Vec<OrderLine>,
+}
+
+fn valid_lines(lines: &[OrderLine]) -> bool {
+    (1..=MAX_LINES).contains(&lines.len())
+        && lines.iter().enumerate().all(|(index, line)| {
+            !line.line_id.is_nil()
+                && valid_sku(&line.sku)
+                && valid_product_revision(&line.product_revision)
+                && valid_line_quantity(&line.quantity)
+                && lines[..index]
+                    .iter()
+                    .all(|other| other.line_id != line.line_id)
+        })
+}
+
+impl OrderLines {
+    fn valid(&self) -> bool {
+        !self.order_id.is_nil()
+            && self.revision >= 2
+            && self
+                .delivery_date
+                .as_deref()
+                .is_none_or(|date| crate::domain::parse_date(date).is_some())
+            && valid_lines(&self.lines)
+    }
+}
+
+/// `sales.event.order.confirmed.v2`: the order at its confirmed revision.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub(crate) struct OrderConfirmed(pub OrderLines);
+
+/// `sales.event.order.changed.v1`: the confirmed order after a change, with all its lines.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub(crate) struct OrderChanged(pub OrderLines);
+
+/// `sales.event.order.cancelled.v1`: the confirmed order was cancelled; `lines` are the lines
+/// it had before.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OrderCancelled {
+    pub order_id: Uuid,
+    pub revision: u32,
+    pub reason: String,
+    pub lines: Vec<OrderLine>,
+}
+
+macro_rules! order_contract {
+    ($name:ty, $action:literal, $version:literal, $support:literal, |$payload:ident| $valid:expr) => {
+        impl Contract for $name {
+            const ROUTE: Route<'static> = Route {
+                layer: Layer::Business,
+                domain: "sales",
+                kind: Kind::Event,
+                resource: "order",
+                action: $action,
+            };
+            const SCHEMA_VERSION: &'static str = $version;
+            const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
+            const SCHEMA_SUPPORT: &'static str = $support;
+            const DELIVERY: Delivery = Delivery::JetStream(STREAM);
+
+            fn validate(&self) -> Result<(), Error> {
+                let $payload = self;
+                if $valid {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidEnvelope(concat!("sales order ", $action)))
+                }
+            }
+        }
+    };
+}
+
+order_contract!(OrderConfirmed, "confirmed", "2.0.0", "=2.0.0", |event| {
+    event.0.valid()
+});
+order_contract!(OrderChanged, "changed", "1.0.0", "=1.0.0", |event| event
+    .0
+    .valid()
+    && event.0.revision >= 3);
+order_contract!(OrderCancelled, "cancelled", "1.0.0", "=1.0.0", |event| {
+    let reason = event.reason.trim();
+    !event.order_id.is_nil()
+        && event.revision >= 3
+        && reason == event.reason
+        && (1..=500).contains(&reason.chars().count())
+        && valid_lines(&event.lines)
+});
+
+/// A stored outbox envelope, in whichever Sales order event it holds.
+pub(crate) enum Outgoing {
+    LineConfirmed(Envelope<ConfirmedOrder>),
+    Confirmed(Envelope<OrderConfirmed>),
+    Changed(Envelope<OrderChanged>),
+    Cancelled(Envelope<OrderCancelled>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageType {
+    message_type: String,
+}
+
+fn decode<T: Contract>(json: &str) -> Result<Envelope<T>, Error> {
+    let event: Envelope<T> = serde_json::from_str(json).map_err(Error::Deserialize)?;
+    event.validate()?;
+    Ok(event)
+}
+
+impl Outgoing {
+    pub(crate) fn decode(json: &str) -> Result<Self, Error> {
+        let probe: MessageType = serde_json::from_str(json).map_err(Error::Deserialize)?;
+        let subject: Subject = probe.message_type.parse()?;
+        match (subject.action.as_str(), subject.schema_major) {
+            ("confirmed", 1) => decode(json).map(Self::LineConfirmed),
+            ("confirmed", 2) => decode(json).map(Self::Confirmed),
+            ("changed", 1) => decode(json).map(Self::Changed),
+            ("cancelled", 1) => decode(json).map(Self::Cancelled),
+            _ => Err(Error::InvalidEnvelope("sales order event type")),
+        }
+    }
+
+    /// Message ID, tenant, organization and order of the event.
+    pub(crate) fn identity(&self) -> (Uuid, Option<Uuid>, Option<Uuid>, Uuid) {
+        fn of<T>(event: &Envelope<T>, order: Uuid) -> (Uuid, Option<Uuid>, Option<Uuid>, Uuid) {
+            (
+                event.message_id,
+                event.tenant_id,
+                event.organization_id,
+                order,
+            )
+        }
+        match self {
+            Self::LineConfirmed(event) => of(event, event.payload.order_id),
+            Self::Confirmed(event) => of(event, event.payload.0.order_id),
+            Self::Changed(event) => of(event, event.payload.0.order_id),
+            Self::Cancelled(event) => of(event, event.payload.order_id),
+        }
+    }
+
+    async fn publish(&self, jetstream: &JetStream) -> Result<(), Error> {
+        match self {
+            Self::LineConfirmed(event) => jetstream.publish(event).await.map(drop),
+            Self::Confirmed(event) => jetstream.publish(event).await.map(drop),
+            Self::Changed(event) => jetstream.publish(event).await.map(drop),
+            Self::Cancelled(event) => jetstream.publish(event).await.map(drop),
+        }
+    }
+}
+
+/// What a stored confirmation event says, in either version.
+#[cfg_attr(not(feature = "preview-execution-proof"), allow(dead_code))]
+pub(crate) struct ConfirmedSnapshot {
+    pub message_id: Uuid,
+    pub timestamp: String,
+    pub source_service: String,
+    pub tenant_id: Option<Uuid>,
+    pub organization_id: Option<Uuid>,
+    pub actor_id: Option<String>,
+    pub order_id: Uuid,
+    pub revision: u32,
+    pub lines: Vec<OrderLine>,
+}
+
+#[cfg_attr(not(any(test, feature = "preview-execution-proof")), allow(dead_code))]
+impl Outgoing {
+    /// The confirmed order of a confirmation event; `None` for change and cancel events.
+    pub(crate) fn confirmation(self) -> Option<ConfirmedSnapshot> {
+        fn snapshot<T>(
+            event: Envelope<T>,
+            order_id: Uuid,
+            revision: u32,
+            lines: Vec<OrderLine>,
+        ) -> ConfirmedSnapshot {
+            ConfirmedSnapshot {
+                message_id: event.message_id,
+                timestamp: event.timestamp,
+                source_service: event.source_service,
+                tenant_id: event.tenant_id,
+                organization_id: event.organization_id,
+                actor_id: event.actor.map(|actor| actor.id),
+                order_id,
+                revision,
+                lines,
+            }
+        }
+        match self {
+            Self::LineConfirmed(event) => {
+                let payload = &event.payload;
+                let line = OrderLine {
+                    line_id: payload.line_id,
+                    sku: payload.sku.clone(),
+                    product_revision: payload.product_revision.clone(),
+                    quantity: from_v1_pieces(&payload.pieces)?,
+                };
+                let (order, revision) = (payload.order_id, payload.revision);
+                Some(snapshot(event, order, revision, vec![line]))
+            }
+            Self::Confirmed(event) => {
+                let OrderLines {
+                    order_id,
+                    revision,
+                    ref lines,
+                    ..
+                } = event.payload.0;
+                let lines = lines.clone();
+                Some(snapshot(event, order_id, revision, lines))
+            }
+            Self::Changed(_) | Self::Cancelled(_) => None,
+        }
+    }
+}
+
+/// The per-line v1 confirmation of a partial-delivery order.
 pub(crate) fn event(
     scope: IdentityScope,
     payload: ConfirmedOrder,
     traceparent: Option<String>,
 ) -> Result<Envelope<ConfirmedOrder>, Error> {
+    envelope(scope, payload, traceparent)
+}
+
+/// A new tenant-scoped Sales event by the verified actor.
+pub(crate) fn envelope<T: Contract>(
+    scope: IdentityScope,
+    payload: T,
+    traceparent: Option<String>,
+) -> Result<Envelope<T>, Error> {
     let message_id = Uuid::new_v4();
+    let schema = Version::parse(T::SCHEMA_VERSION).map_err(|_| Error::InvalidContract)?;
     let event = Envelope {
         message_id,
-        message_type: ConfirmedOrder::ROUTE.subject(1, Scope::Tenant(scope.tenant), 1)?,
+        message_type: T::ROUTE.subject(1, Scope::Tenant(scope.tenant), schema.major)?,
         protocol_version: Version::new(1, 0, 0),
-        schema_version: Version::new(1, 0, 0),
+        schema_version: schema,
         service_version: Version::parse(env!("CARGO_PKG_VERSION"))
             .map_err(|_| Error::InvalidContract)?,
         timestamp: OffsetDateTime::now_utc()
@@ -120,13 +374,30 @@ pub(crate) async fn relay(orders: Store) -> io::Result<()> {
     loop {
         let result: Result<bool, Stage> = async {
             let mut sent = false;
+            // Confirmations first: a change event waits for its order's confirmation.
             if let Some(pending) = orders.next_event(tenant).await.map_err(|_| Stage::Read)? {
                 let envelope = pending.envelope().map_err(|_| Stage::Invalid)?;
-                timeout(PUBLISH_TIMEOUT, jetstream.publish(&envelope))
+                timeout(PUBLISH_TIMEOUT, envelope.publish(&jetstream))
                     .await
                     .map_err(|_| Stage::Timeout)?
                     .map_err(|_| Stage::Publish)?;
                 orders.mark_sent(&pending).await.map_err(|_| Stage::Mark)?;
+                sent = true;
+            }
+            if let Some(pending) = orders
+                .next_change_event(tenant)
+                .await
+                .map_err(|_| Stage::Read)?
+            {
+                let envelope = pending.envelope().map_err(|_| Stage::Invalid)?;
+                timeout(PUBLISH_TIMEOUT, envelope.publish(&jetstream))
+                    .await
+                    .map_err(|_| Stage::Timeout)?
+                    .map_err(|_| Stage::Publish)?;
+                orders
+                    .mark_change_sent(&pending)
+                    .await
+                    .map_err(|_| Stage::Mark)?;
                 sent = true;
             }
             if let Some(pending) = partial::pending(&orders, tenant)

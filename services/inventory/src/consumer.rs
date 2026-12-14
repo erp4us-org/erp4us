@@ -1,9 +1,11 @@
 use crate::preview::{self, Rule, Warehouse};
-use crate::values::{CountUnit, whole_count};
+use crate::sales_order;
+use crate::values::{CountUnit, counted, whole_count};
 use erp4us_messaging::{
-    AckKind, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, Kind, Layer, Route,
-    Scope, consumer, stream,
+    AckKind, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, HeaderMap, Kind,
+    Layer, Route, Scope, Subject, consumer, stream,
 };
+use erp4us_values::Quantity;
 use futures_util::StreamExt;
 use mongodb::bson::{DateTime, doc};
 use serde::{Deserialize, Serialize};
@@ -66,15 +68,351 @@ impl Contract for ConfirmedOrder {
     }
 }
 
-fn permitted(warehouse: Warehouse, envelope: &Envelope<ConfirmedOrder>) -> bool {
-    envelope.source_service == SALES
-        && envelope.tenant_id == Some(warehouse.tenant)
-        && envelope.organization_id == Some(warehouse.organization)
-        && preview::accepts_product(warehouse, &envelope.payload)
-        && envelope
+/// One order line in a Sales order event.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OrderLine {
+    line_id: Uuid,
+    sku: String,
+    product_revision: String,
+    quantity: Quantity,
+}
+
+/// The Sales order at one revision with every line.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OrderLines {
+    order_id: Uuid,
+    revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_date: Option<String>,
+    lines: Vec<OrderLine>,
+}
+
+/// `sales.event.order.confirmed.v2`.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(super) struct OrderConfirmed(OrderLines);
+
+/// `sales.event.order.changed.v1`: all lines after the change.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(super) struct OrderChanged(OrderLines);
+
+/// `sales.event.order.cancelled.v1`: the lines the order had before.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OrderCancelled {
+    order_id: Uuid,
+    revision: u32,
+    reason: String,
+    lines: Vec<OrderLine>,
+}
+
+/// Sales rule: an order has 1 to 50 lines.
+const MAX_LINES: usize = 50;
+
+fn valid_lines(lines: &[OrderLine]) -> bool {
+    (1..=MAX_LINES).contains(&lines.len())
+        && lines.iter().enumerate().all(|(index, line)| {
+            !line.line_id.is_nil()
+                && valid_item(&line.sku, &line.product_revision)
+                && counted(&line.quantity, 1000).is_some()
+                && lines[..index]
+                    .iter()
+                    .all(|other| other.line_id != line.line_id)
+        })
+}
+
+fn valid_item(sku: &str, revision: &str) -> bool {
+    erp4us_article_code::is_valid(sku)
+        && (1..=32).contains(&revision.len())
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+macro_rules! order_contract {
+    ($name:ty, $action:literal, $version:literal, |$payload:ident| $valid:expr) => {
+        impl Contract for $name {
+            const ROUTE: Route<'static> = Route {
+                layer: Layer::Business,
+                domain: "sales",
+                kind: Kind::Event,
+                resource: "order",
+                action: $action,
+            };
+            const SCHEMA_VERSION: &'static str = $version;
+            const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
+            const SCHEMA_SUPPORT: &'static str = concat!("=", $version);
+            const DELIVERY: Delivery = Delivery::JetStream(STREAM);
+
+            fn validate(&self) -> Result<(), Error> {
+                let $payload = self;
+                if $valid {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidEnvelope(concat!("Sales order ", $action)))
+                }
+            }
+        }
+    };
+}
+
+impl OrderLines {
+    fn valid(&self, first_revision: u32) -> bool {
+        !self.order_id.is_nil() && self.revision >= first_revision && valid_lines(&self.lines)
+    }
+}
+
+order_contract!(OrderConfirmed, "confirmed", "2.0.0", |event| event
+    .0
+    .valid(2));
+order_contract!(OrderChanged, "changed", "1.0.0", |event| event.0.valid(3));
+order_contract!(OrderCancelled, "cancelled", "1.0.0", |event| {
+    !event.order_id.is_nil()
+        && event.revision >= 3
+        && !event.reason.trim().is_empty()
+        && valid_lines(&event.lines)
+});
+
+/// What a Sales order event asks of Inventory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Intent {
+    Confirmed,
+    Changed,
+    Cancelled,
+}
+
+impl Intent {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Changed => "changed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// One line Inventory reserves for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FactLine {
+    pub line_id: Uuid,
+    pub sku: String,
+    pub product_revision: String,
+    pub requested: i32,
+}
+
+/// A Sales order event in the shape Inventory applies: the order at `revision` and the lines
+/// it should hold reservations for (none once cancelled).
+#[derive(Clone, Debug)]
+pub(super) struct OrderFact {
+    pub message_id: Uuid,
+    pub correlation_id: Uuid,
+    pub order_id: Uuid,
+    pub revision: u32,
+    pub intent: Intent,
+    /// The order's lines at this revision; for a cancellation, the lines it had.
+    pub lines: Vec<FactLine>,
+    /// False for a v1 line confirmation: it names one line, not the order's line set.
+    pub whole_order: bool,
+}
+
+/// A decoded Sales order event of any version Inventory reads.
+pub(super) enum SalesEvent {
+    LineConfirmed(Envelope<ConfirmedOrder>),
+    Confirmed(Envelope<OrderConfirmed>),
+    Changed(Envelope<OrderChanged>),
+    Cancelled(Envelope<OrderCancelled>),
+}
+
+fn fact_lines(lines: &[OrderLine]) -> Option<Vec<FactLine>> {
+    lines
+        .iter()
+        .map(|line| {
+            Some(FactLine {
+                line_id: line.line_id,
+                sku: line.sku.clone(),
+                product_revision: line.product_revision.clone(),
+                requested: counted(&line.quantity, 1000)?,
+            })
+        })
+        .collect()
+}
+
+fn subject_of(action: &str, schema: u64) -> Option<SubjectKind> {
+    match (action, schema) {
+        ("confirmed", 1) => Some(SubjectKind::LineConfirmed),
+        ("confirmed", 2) => Some(SubjectKind::Confirmed),
+        ("changed", 1) => Some(SubjectKind::Changed),
+        ("cancelled", 1) => Some(SubjectKind::Cancelled),
+        _ => None,
+    }
+}
+
+enum SubjectKind {
+    LineConfirmed,
+    Confirmed,
+    Changed,
+    Cancelled,
+}
+
+impl SalesEvent {
+    pub(super) fn decode(subject: &str, headers: &HeaderMap, payload: &[u8]) -> Option<Self> {
+        let parsed: Subject = subject.parse().ok()?;
+        if parsed.domain != "sales" || parsed.resource != "order" {
+            return None;
+        }
+        match subject_of(&parsed.action, parsed.schema_major)? {
+            SubjectKind::LineConfirmed => Envelope::decode(subject, headers, payload)
+                .ok()
+                .map(Self::LineConfirmed),
+            SubjectKind::Confirmed => Envelope::decode(subject, headers, payload)
+                .ok()
+                .map(Self::Confirmed),
+            SubjectKind::Changed => Envelope::decode(subject, headers, payload)
+                .ok()
+                .map(Self::Changed),
+            SubjectKind::Cancelled => Envelope::decode(subject, headers, payload)
+                .ok()
+                .map(Self::Cancelled),
+        }
+    }
+
+    fn header(&self) -> Header<'_> {
+        match self {
+            Self::LineConfirmed(event) => Header::of(event),
+            Self::Confirmed(event) => Header::of(event),
+            Self::Changed(event) => Header::of(event),
+            Self::Cancelled(event) => Header::of(event),
+        }
+    }
+
+    pub(super) fn fact(&self) -> Option<OrderFact> {
+        match self {
+            Self::LineConfirmed(event) => line_fact(event),
+            Self::Confirmed(event) => {
+                let order = &event.payload.0;
+                let lines = fact_lines(&order.lines)?;
+                Some(OrderFact::new(
+                    event,
+                    order.order_id,
+                    order.revision,
+                    Intent::Confirmed,
+                    lines,
+                ))
+            }
+            Self::Changed(event) => {
+                let order = &event.payload.0;
+                let lines = fact_lines(&order.lines)?;
+                Some(OrderFact::new(
+                    event,
+                    order.order_id,
+                    order.revision,
+                    Intent::Changed,
+                    lines,
+                ))
+            }
+            Self::Cancelled(event) => {
+                let order = &event.payload;
+                let lines = fact_lines(&order.lines)?;
+                Some(OrderFact::new(
+                    event,
+                    order.order_id,
+                    order.revision,
+                    Intent::Cancelled,
+                    lines,
+                ))
+            }
+        }
+    }
+}
+
+/// A v1 line confirmation as an order confirmation with one line at revision 2.
+pub(super) fn line_fact(event: &Envelope<ConfirmedOrder>) -> Option<OrderFact> {
+    let line = &event.payload;
+    let lines = vec![FactLine {
+        line_id: line.line_id,
+        sku: line.sku.clone(),
+        product_revision: line.product_revision.clone(),
+        requested: line.quantity()?,
+    }];
+    let mut fact = OrderFact::new(
+        event,
+        line.order_id,
+        line.revision,
+        Intent::Confirmed,
+        lines,
+    );
+    fact.whole_order = false;
+    Some(fact)
+}
+
+impl OrderFact {
+    fn new<T: Contract>(
+        event: &Envelope<T>,
+        order_id: Uuid,
+        revision: u32,
+        intent: Intent,
+        lines: Vec<FactLine>,
+    ) -> Self {
+        Self {
+            message_id: event.message_id,
+            correlation_id: event.correlation_id,
+            order_id,
+            revision,
+            intent,
+            lines,
+            whole_order: true,
+        }
+    }
+}
+
+struct Header<'a> {
+    source_service: &'a str,
+    tenant_id: Option<Uuid>,
+    organization_id: Option<Uuid>,
+    actor: Option<&'a str>,
+}
+
+impl<'a> Header<'a> {
+    fn of<T: Contract>(event: &'a Envelope<T>) -> Self {
+        Self {
+            source_service: &event.source_service,
+            tenant_id: event.tenant_id,
+            organization_id: event.organization_id,
+            actor: event.actor.as_ref().map(|actor| actor.id.as_str()),
+        }
+    }
+}
+
+fn permitted(warehouse: Warehouse, event: &SalesEvent) -> Option<OrderFact> {
+    let fact = event.fact()?;
+    allowed(warehouse, &event.header(), &fact).then_some(fact)
+}
+
+fn allowed(warehouse: Warehouse, header: &Header<'_>, fact: &OrderFact) -> bool {
+    header.source_service == SALES
+        && header.tenant_id == Some(warehouse.tenant)
+        && header.organization_id == Some(warehouse.organization)
+        && fact
+            .lines
+            .iter()
+            .all(|line| preview::accepts_product(warehouse, &line.sku, &line.product_revision))
+        && header
             .actor
-            .as_ref()
-            .is_some_and(|actor| Uuid::parse_str(&actor.id).is_ok_and(|id| !id.is_nil()))
+            .is_some_and(|actor| Uuid::parse_str(actor).is_ok_and(|id| !id.is_nil()))
+}
+
+/// Every Sales order subject this consumer reads for the warehouse tenant.
+fn filter_subjects(warehouse: Warehouse) -> Result<Vec<String>, Error> {
+    let scope = Scope::Tenant(warehouse.tenant);
+    Ok(vec![
+        ConfirmedOrder::ROUTE.subject(1, scope, 1)?,
+        OrderConfirmed::ROUTE.subject(1, scope, 2)?,
+        OrderChanged::ROUTE.subject(1, scope, 1)?,
+        OrderCancelled::ROUTE.subject(1, scope, 1)?,
+    ])
 }
 
 async fn connect(user: &str) -> io::Result<Connection> {
@@ -92,10 +430,33 @@ fn unavailable<E>(_: E) -> io::Error {
     io::Error::other("Inventory broker operation unavailable")
 }
 
+fn durable_config(filters: Vec<String>) -> consumer::pull::Config {
+    consumer::pull::Config {
+        durable_name: Some(DURABLE.into()),
+        filter_subjects: filters,
+        deliver_policy: consumer::DeliverPolicy::All,
+        ack_policy: consumer::AckPolicy::Explicit,
+        ack_wait: ACK_WAIT,
+        max_ack_pending: 1,
+        max_deliver: -1,
+        ..Default::default()
+    }
+}
+
+fn matches_policy(actual: &consumer::Config, filters: &[String]) -> bool {
+    actual.filter_subject.is_empty()
+        && actual.filter_subjects == filters
+        && actual.ack_wait == ACK_WAIT
+        && actual.ack_policy == consumer::AckPolicy::Explicit
+        && actual.deliver_policy == consumer::DeliverPolicy::All
+        && actual.max_ack_pending == 1
+        && actual.max_deliver == -1
+}
+
+/// Creates the durable, or widens an existing one from the v1 confirmation subject to every
+/// Sales order subject. The durable name and its position stay.
 pub(super) async fn provision(warehouse: Warehouse) -> io::Result<()> {
-    let filter = ConfirmedOrder::ROUTE
-        .subject(1, Scope::Tenant(warehouse.tenant), 1)
-        .map_err(unavailable)?;
+    let filters = filter_subjects(warehouse).map_err(unavailable)?;
     let broker = connect("provisioner").await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
     let stream = jetstream
@@ -103,31 +464,11 @@ pub(super) async fn provision(warehouse: Warehouse) -> io::Result<()> {
         .get_stream_no_info(STREAM)
         .await
         .map_err(unavailable)?;
-    let durable = stream
-        .get_or_create_consumer(
-            DURABLE,
-            consumer::pull::Config {
-                durable_name: Some(DURABLE.into()),
-                filter_subject: filter.clone(),
-                deliver_policy: consumer::DeliverPolicy::All,
-                ack_policy: consumer::AckPolicy::Explicit,
-                ack_wait: ACK_WAIT,
-                max_ack_pending: 1,
-                max_deliver: -1,
-                ..Default::default()
-            },
-        )
+    let durable: consumer::PullConsumer = stream
+        .create_consumer(durable_config(filters.clone()))
         .await
         .map_err(unavailable)?;
-    let actual = &durable.cached_info().config;
-    if actual.filter_subject != filter
-        || !actual.filter_subjects.is_empty()
-        || actual.ack_wait != ACK_WAIT
-        || actual.ack_policy != consumer::AckPolicy::Explicit
-        || actual.deliver_policy != consumer::DeliverPolicy::All
-        || actual.max_ack_pending != 1
-        || actual.max_deliver != -1
-    {
+    if !matches_policy(&durable.cached_info().config, &filters) {
         return Err(io::Error::other(
             "Inventory durable policy does not match configuration",
         ));
@@ -155,23 +496,23 @@ pub(super) async fn consume(warehouse: Warehouse) -> io::Result<()> {
     while let Some(message) = messages.next().await {
         let message = message.map_err(unavailable)?;
         let info = message.info().map_err(unavailable)?;
-        let event = message
+        let fact = message
             .headers
             .as_ref()
             .and_then(|headers| {
-                Envelope::decode(message.subject.as_str(), headers, &message.payload).ok()
+                SalesEvent::decode(message.subject.as_str(), headers, &message.payload)
             })
-            .filter(|event| permitted(warehouse, event));
-        let reason = match event {
-            Some(event) => match preview::reserve_confirmed(&db, warehouse, &event).await {
-                Ok(()) => {
+            .and_then(|event| permitted(warehouse, &event));
+        let reason = match fact {
+            Some(fact) => match sales_order::apply(&db, warehouse, &fact).await {
+                Ok(_) => {
                     message.double_ack().await.map_err(unavailable)?;
                     continue;
                 }
                 Err(error) => match error.get_custom::<Rule>() {
-                    Some(
-                        Rule::ConflictingLine | Rule::ConflictingMessage | Rule::InvalidQuantity,
-                    ) => "conflicting-confirmation",
+                    Some(Rule::ConflictingLine | Rule::ConflictingMessage) => {
+                        "conflicting-confirmation"
+                    }
                     _ => {
                         let delay = usize::try_from(info.delivered.saturating_sub(1))
                             .ok()
@@ -199,7 +540,7 @@ pub(super) async fn consume(warehouse: Warehouse) -> io::Result<()> {
             "reason": reason, "deliveryCount": info.delivered, "recordedAt": DateTime::now(),
             "schemaVersion": 1,
         }}).upsert(true).await.is_ok() {
-            tracing::warn!(reason, "Inventory quarantined a Sales confirmation");
+            tracing::warn!(reason, "Inventory quarantined a Sales order event");
             message.ack_with(AckKind::Term).await.map_err(unavailable)?;
         } else {
             message.ack_with(AckKind::Nak(Some(Duration::from_secs(10))))
@@ -213,6 +554,14 @@ pub(super) async fn consume(warehouse: Warehouse) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn line_permitted(warehouse: Warehouse, envelope: &Envelope<ConfirmedOrder>) -> bool {
+        allowed(
+            warehouse,
+            &Header::of(envelope),
+            &line_fact(envelope).unwrap(),
+        )
+    }
+
     #[test]
     fn validates_wire_example_and_rejects_unconfigured_scope() {
         let mut envelope: Envelope<ConfirmedOrder> = serde_json::from_str(include_str!(
@@ -225,9 +574,9 @@ mod tests {
             organization: envelope.organization_id.unwrap(),
             id: Uuid::nil(),
         };
-        assert!(permitted(warehouse, &envelope));
+        assert!(line_permitted(warehouse, &envelope));
         envelope.organization_id = Some(Uuid::nil());
-        assert!(!permitted(warehouse, &envelope));
+        assert!(!line_permitted(warehouse, &envelope));
         envelope.payload.pieces = "1.0".into();
         assert!(envelope.validate().is_err());
     }
@@ -240,15 +589,102 @@ mod tests {
         ))
         .unwrap();
         envelope.tenant_id = Some(warehouse.tenant);
-        assert!(!permitted(warehouse, &envelope));
+        assert!(!line_permitted(warehouse, &envelope));
         envelope.organization_id = Some(warehouse.organization);
-        assert!(!permitted(warehouse, &envelope));
+        assert!(!line_permitted(warehouse, &envelope));
         envelope.payload.sku = preview::AUTOMATION_PRODUCT.into();
-        assert!(permitted(warehouse, &envelope));
+        assert!(line_permitted(warehouse, &envelope));
         envelope.tenant_id = Some(Uuid::from_u128(42));
-        assert!(!permitted(warehouse, &envelope));
+        assert!(!line_permitted(warehouse, &envelope));
         envelope.tenant_id = Some(warehouse.tenant);
         envelope.payload.product_revision = "B".into();
-        assert!(!permitted(warehouse, &envelope));
+        assert!(!line_permitted(warehouse, &envelope));
+    }
+
+    #[test]
+    fn reads_every_order_event_as_the_order_at_one_revision() {
+        let confirmed: Envelope<OrderConfirmed> = serde_json::from_str(include_str!(
+            "../../../contracts/examples/nats/sales-order-confirmed-v2.json"
+        ))
+        .unwrap();
+        let changed: Envelope<OrderChanged> = serde_json::from_str(include_str!(
+            "../../../contracts/examples/nats/sales-order-changed-v1.json"
+        ))
+        .unwrap();
+        let cancelled: Envelope<OrderCancelled> = serde_json::from_str(include_str!(
+            "../../../contracts/examples/nats/sales-order-cancelled-v1.json"
+        ))
+        .unwrap();
+        confirmed.validate().unwrap();
+        changed.validate().unwrap();
+        cancelled.validate().unwrap();
+        let subjects = [
+            confirmed.message_type.clone(),
+            changed.message_type.clone(),
+            cancelled.message_type.clone(),
+        ];
+        let warehouse = Warehouse {
+            tenant: confirmed.tenant_id.unwrap(),
+            organization: confirmed.organization_id.unwrap(),
+            id: Uuid::nil(),
+        };
+        let filters = filter_subjects(warehouse).unwrap();
+        assert!(subjects.iter().all(|subject| filters.contains(subject)));
+        assert_eq!(filters.len(), 4);
+        let facts: Vec<OrderFact> = [
+            SalesEvent::Confirmed(confirmed),
+            SalesEvent::Changed(changed),
+            SalesEvent::Cancelled(cancelled),
+        ]
+        .iter()
+        .map(|event| permitted(warehouse, event).unwrap())
+        .collect();
+        let order = facts[0].order_id;
+        assert!(facts.iter().all(|fact| fact.order_id == order));
+        assert_eq!(
+            facts
+                .iter()
+                .map(|fact| (fact.intent, fact.revision, fact.lines.len()))
+                .collect::<Vec<_>>(),
+            [
+                (Intent::Confirmed, 2, 2),
+                (Intent::Changed, 3, 2),
+                (Intent::Cancelled, 4, 2)
+            ]
+        );
+        assert_eq!(facts[0].lines[0].requested, 10);
+        assert_eq!(
+            facts[1]
+                .lines
+                .iter()
+                .map(|line| (line.sku.as_str(), line.requested))
+                .collect::<Vec<_>>(),
+            [("NM-1000", 8), ("NM-1100", 1)]
+        );
+        assert!(subject_of("confirmed", 3).is_none());
+    }
+
+    #[test]
+    fn rejects_order_events_outside_the_sales_rules() {
+        let text = include_str!("../../../contracts/examples/nats/sales-order-changed-v1.json");
+        let base: serde_json::Value = serde_json::from_str(text).unwrap();
+        let line = base["payload"]["lines"][0].clone();
+        for (path, value) in [
+            ("/payload/revision", serde_json::json!(2)),
+            ("/payload/lines", serde_json::json!([])),
+            (
+                "/payload/lines",
+                serde_json::json!([line.clone(), line.clone()]),
+            ),
+            ("/payload/lines/0/quantity/value", serde_json::json!("0.5")),
+            ("/payload/lines/0/quantity/value", serde_json::json!("1001")),
+            ("/payload/lines/0/quantity/unit", serde_json::json!("KG")),
+            ("/payload/lines/0/sku", serde_json::json!("not valid")),
+        ] {
+            let mut changed = base.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            let event: Envelope<OrderChanged> = serde_json::from_value(changed).unwrap();
+            assert!(event.validate().is_err(), "{path}");
+        }
     }
 }

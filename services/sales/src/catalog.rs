@@ -65,6 +65,27 @@ pub(crate) async fn snapshots(
     Ok((customer, products))
 }
 
+/// The catalog products with their current sales prices.
+pub(crate) async fn products(
+    headers: &HeaderMap,
+    scope: Scope,
+) -> Result<Vec<Product>, StatusCode> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    get::<Vec<Product>>(
+        "manufacturing:8090",
+        "manufacturing",
+        "/v1/manufacturing/products".into(),
+        bearer,
+        OwnerScope {
+            tenant_id: scope.tenant,
+            organization_id: scope.organization,
+        },
+    )
+    .await
+}
+
 async fn get<T: DeserializeOwned>(
     address: &str,
     host: &str,

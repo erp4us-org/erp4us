@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from delivery import broker_probe, eventually
 from identity_fixture import ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
 from inventory_order_admission import SKU, WAREHOUSES, WRITER, inventory, seed_warehouse
-from sales_confirmation import STREAM, SUBJECT, js_query
+from sales_confirmation import LINE_SUBJECT as SUBJECT, STREAM, js_query
 from sales_drafts import ORDERS, ORIGIN as SALES
 from sales_inventory import COMPOSE, INVENTORY, broker_request, by_event, manage
 from smoke import env, mongo_eval, request, wait_until_ready

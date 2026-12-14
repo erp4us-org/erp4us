@@ -1,13 +1,13 @@
-use crate::{
-    allocate, consumer::ConfirmedOrder, line_key, stock_admission, stock_identity::CatalogStock,
-};
+#[cfg(test)]
+use crate::consumer::ConfirmedOrder;
+use crate::{stock_admission, stock_identity::CatalogStock};
+#[cfg(test)]
 use erp4us_messaging::Envelope;
 use erp4us_service_runtime::{config, mongo};
 use futures_util::FutureExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime, Document, doc},
-    error::Error,
 };
 use std::{env, io, time::Duration};
 use uuid::Uuid;
@@ -16,7 +16,6 @@ use uuid::Uuid;
 pub(super) enum Rule {
     ConflictingLine,
     ConflictingMessage,
-    InvalidQuantity,
     UnconfiguredStock,
 }
 
@@ -246,10 +245,9 @@ async fn seed_catalog(
     Ok(())
 }
 
-pub(super) fn accepts_product(warehouse: Warehouse, confirmation: &ConfirmedOrder) -> bool {
+pub(super) fn accepts_product(warehouse: Warehouse, sku: &str, revision: &str) -> bool {
     warehouse != AUTOMATION_WAREHOUSE
-        || (confirmation.sku == AUTOMATION_PRODUCT
-            && confirmation.product_revision == AUTOMATION_REVISION)
+        || (sku == AUTOMATION_PRODUCT && revision == AUTOMATION_REVISION)
 }
 
 pub(super) async fn seed_balance(
@@ -282,56 +280,18 @@ pub(super) async fn seed_balance(
     }.boxed()).await
 }
 
+/// Applies one v1 Sales line confirmation, as the consumer does.
+#[cfg(test)]
 pub(super) async fn reserve_confirmed(
     db: &Database,
     warehouse: Warehouse,
     event: &Envelope<ConfirmedOrder>,
 ) -> mongodb::error::Result<()> {
-    let payload = &event.payload;
-    let requested = payload
-        .quantity()
-        .ok_or_else(|| Error::custom(Rule::InvalidQuantity))?;
-    let scope = scoped(warehouse.tenant, warehouse.organization);
-    let line = line_key(&scope, payload.order_id, payload.line_id);
-    let stock = warehouse.stock_key(&payload.sku, Some(&payload.product_revision));
-    let mut inbox_key = scope;
-    inbox_key.insert("messageId", event.message_id.to_string());
-    let context = (db, inbox_key, stock, line, event);
-    stock_admission::transaction(db, context, |session, (db, inbox_key, stock, line, event)| async move {
-        let intent = doc! { "line": line, "stock": stock, "requested": requested };
-        let inbox = db.collection::<Document>("sales_inbox");
-        if let Some(receipt) = inbox.find_one(doc! {"_id": inbox_key}).session(&mut *session).await? {
-            if receipt.get_document("intent") != Ok(&intent) {
-                return Err(Error::custom(Rule::ConflictingMessage));
-            }
-            return Ok(());
-        }
-        let existing = reservations(db).find_one(doc! {"_id": line}).session(&mut *session).await?;
-        let located = existing.as_ref()
-            .map(|row| crate::warehouse::order_admission::matches_confirmation(row, event))
-            .transpose()?
-            .flatten();
-        match located {
-            Some(false) => return Err(Error::custom(Rule::ConflictingLine)),
-            Some(true) => (),
-            None => {
-                if db.collection::<Document>("balances").find_one(doc! {"_id": stock}).session(&mut *session).await?.is_none() {
-                    return Err(Error::custom(Rule::UnconfiguredStock));
-                }
-                allocate(session, db, stock, line, requested).await?;
-                // Preserve the first source even if the producer redelivers the same
-                // commercial line under another message ID.
-                reservations(db).update_one(doc! {"_id": line, "sourceEventId": {"$exists": false}}, doc! {"$set": {
-                    "sourceEventId": event.message_id.to_string(), "actor": "inventory.sales-confirmed",
-                }}).session(&mut *session).await?;
-            }
-        }
-        inbox.insert_one(doc! {
-            "_id": inbox_key, "intent": &intent, "correlationId": event.correlation_id.to_string(),
-            "processedAt": DateTime::now(), "schemaVersion": 1,
-        }).session(session).await.map_err(stock_admission::retry_first_write)?;
-        Ok(())
-    }.boxed()).await
+    let fact = crate::consumer::line_fact(event)
+        .ok_or_else(|| mongodb::error::Error::custom("invalid Sales quantity"))?;
+    crate::sales_order::apply(db, warehouse, &fact)
+        .await
+        .map(|_| ())
 }
 
 pub(super) fn reservations(db: &Database) -> Collection<Document> {

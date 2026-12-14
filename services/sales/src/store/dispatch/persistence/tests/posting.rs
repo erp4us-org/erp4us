@@ -129,7 +129,7 @@ async fn another_dispatch(orders: &Store, store: &DispatchStore, scope: PostingS
     let (mut order, mut request, _) = fixture();
     order.confirmation = None;
     order.draft.id = Uuid::new_v4();
-    order.input.id = order.draft.id;
+    order.input.as_mut().unwrap().id = order.draft.id;
     order.tenant_id = scope.tenant.to_string();
     order.organization_id = scope.organization.to_string();
     request.command_id = Uuid::new_v4();
