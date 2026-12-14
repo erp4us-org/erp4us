@@ -2,6 +2,7 @@
 mod catalog;
 mod heartbeat;
 mod jetstream;
+mod mongo;
 mod preview;
 mod restart;
 
@@ -42,6 +43,7 @@ struct Diagnostics {
     heartbeat: heartbeat::Observer,
     probes: Arc<Semaphore>,
     catalog: Option<Arc<catalog::Catalog>>,
+    mongo: Option<mongo::Observer>,
     preview: Option<Arc<preview::Source>>,
 }
 
@@ -114,7 +116,11 @@ async fn http_probe(host: &str, port: u16, path: &str) -> Option<(StatusCode, Op
 }
 
 fn release_version(value: &str) -> Option<String> {
-    (value.len() <= 32 && erp4us_messaging::Version::parse(value).is_ok()).then(|| value.to_owned())
+    if value.len() > 32 {
+        return None;
+    }
+    let version = erp4us_messaging::Version::parse(value).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then(|| value.to_owned())
 }
 
 async fn observe(target: Target) -> Observation {
@@ -238,6 +244,7 @@ async fn main() -> io::Result<()> {
         Err(error) => return Err(io::Error::other(error)),
     };
     let catalog = catalog::Catalog::load()?.map(Arc::new);
+    let mongo = mongo::Observer::load().await?;
     let restart = restart::routes(auth.clone());
     let (broker, heartbeat) = heartbeat::Observer::connect(
         &required("NATS_URL")?,
@@ -261,6 +268,7 @@ async fn main() -> io::Result<()> {
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
             .route("/v1/admin/application-health", get(health))
             .route("/v1/admin/services", get(catalog::services))
+            .route("/v1/admin/databases", get(mongo::databases))
             .route("/v1/admin/nats", get(jetstream::diagnostics))
             .route("/v1/admin/runtime", get(preview::runtime))
             .route("/v1/admin/diagnostic-logs", get(preview::logs))
@@ -270,6 +278,7 @@ async fn main() -> io::Result<()> {
                 heartbeat,
                 probes: Arc::new(Semaphore::new(4)),
                 catalog,
+                mongo,
                 preview,
             })
             .merge(restart),

@@ -32,7 +32,7 @@ def query(credential=None, path="/v1/admin/application-health", *, method="GET",
             assert response.headers["Cache-Control"] == "no-store"
             return response.status, json.load(response)
     except HTTPError as error:
-        if path.startswith(NATS_PATH) and error.status != 405:
+        if path.split("?", 1)[0] in (NATS_PATH, "/v1/admin/services", "/v1/admin/databases") and error.status != 405:
             assert error.headers["Cache-Control"] == "no-store"
             assert not error.read(1)
         return error.status, None

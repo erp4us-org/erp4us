@@ -39,9 +39,10 @@ enum Probe {
         path: String,
         ready_status: u16,
     },
-    Jetstream,
-    Diagnostics,
-    None,
+    Jetstream {},
+    Mongodb {},
+    Diagnostics {},
+    None {},
 }
 
 impl Probe {
@@ -81,9 +82,13 @@ impl Probe {
 
     async fn observe(&self, state: &Diagnostics) -> (Status, Option<String>) {
         match self {
-            Self::None => (Status::Unknown, None),
-            Self::Diagnostics => (Status::Ready, Some(env!("CARGO_PKG_VERSION").into())),
-            Self::Jetstream => (jetstream::readiness(&state.broker).await.into(), None),
+            Self::None {} => (Status::Unknown, None),
+            Self::Diagnostics {} => (Status::Ready, Some(env!("CARGO_PKG_VERSION").into())),
+            Self::Jetstream {} => (jetstream::readiness(&state.broker).await.into(), None),
+            Self::Mongodb {} => match &state.mongo {
+                Some(mongo) => mongo.server().await,
+                None => (Status::Unavailable, None),
+            },
             Self::Http {
                 host,
                 port,
