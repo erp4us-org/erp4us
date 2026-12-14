@@ -1,0 +1,312 @@
+//! Commercial facts of an Article: what kind of article it is, its sales and
+//! purchase price, and for bought items the preferred supplier with its lead time.
+//!
+//! The facts live inside the Article document, so one revision-checked write changes
+//! them together with the Article revision. Articles without them read as before.
+use crate::{
+    article_pack_rules::article_id,
+    domain::Scope,
+    http::{ArticleView, authorize, problem, unavailable},
+    partners,
+    store::Store,
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, State, rejection::JsonRejection},
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use erp4us_identity::Auth;
+use erp4us_values::UnitPrice;
+use mongodb::bson::{doc, to_bson};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const WRITE: &str = "master-data.article-commercial.write";
+const DEADLINE: Duration = Duration::from_secs(5);
+const MAX_LEAD_TIME_DAYS: u16 = 365;
+
+pub(crate) fn routes(auth: &Auth) -> Router<Store> {
+    Router::new().route(
+        "/v1/articles/{id}/set-commercial",
+        post(set).layer(middleware::from_fn_with_state(
+            (auth.clone(), WRITE),
+            authorize,
+        )),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    Machine,
+    SparePart,
+    BoughtInPart,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PreferredSupplier {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub(crate) partner_id: Uuid,
+    /// Whole calendar days from ordering until the goods arrive.
+    pub(crate) lead_time_days: u16,
+}
+
+/// The facts a person sets. Prices use the shared exact value types.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Facts {
+    pub(crate) kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sales_price: Option<UnitPrice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) purchase_price: Option<UnitPrice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_supplier: Option<PreferredSupplier>,
+}
+
+/// Stored and returned commercial facts, with who changed them last.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Commercial {
+    #[serde(flatten)]
+    pub(crate) facts: Facts,
+    pub(crate) updated_at: String,
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub(crate) updated_by: Uuid,
+}
+
+fn validate_price(price: Option<&UnitPrice>) -> Result<(), &'static str> {
+    let Some(price) = price else {
+        return Ok(());
+    };
+    if price.amount.is_negative() {
+        return Err("A price cannot be negative");
+    }
+    if price.currency.minor_digits().is_none() {
+        return Err("Unsupported price currency");
+    }
+    Ok(())
+}
+
+impl Facts {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        validate_price(self.sales_price.as_ref())?;
+        validate_price(self.purchase_price.as_ref())?;
+        if let Some(supplier) = &self.preferred_supplier {
+            if supplier.partner_id.is_nil() {
+                return Err("Invalid preferred supplier");
+            }
+            if supplier.lead_time_days > MAX_LEAD_TIME_DAYS {
+                return Err("Lead time must be between 0 and 365 days");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetCommercial {
+    expected_revision: u32,
+    kind: Kind,
+    sales_price: Option<UnitPrice>,
+    purchase_price: Option<UnitPrice>,
+    preferred_supplier: Option<PreferredSupplier>,
+}
+
+async fn set(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+    body: Result<Json<SetCommercial>, JsonRejection>,
+) -> Response {
+    let Some(id) = article_id(&id) else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid Article ID");
+    };
+    let Json(command) = match body {
+        Ok(body) => body,
+        Err(rejection) => return problem(rejection.status(), "Invalid JSON request"),
+    };
+    if command.expected_revision == 0 || command.expected_revision == u32::MAX {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid expected revision",
+        );
+    }
+    let facts = Facts {
+        kind: command.kind,
+        sales_price: command.sales_price,
+        purchase_price: command.purchase_price,
+        preferred_supplier: command.preferred_supplier,
+    };
+    if let Err(detail) = facts.validate() {
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, detail);
+    }
+    let commercial = Commercial {
+        facts,
+        updated_at: crate::article_management::now(),
+        updated_by: scope.actor,
+    };
+    timeout(
+        DEADLINE,
+        apply(&store, scope, id, command.expected_revision, commercial),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        unavailable(
+            "set_article_commercial",
+            mongodb::error::Error::custom(error),
+        )
+    })
+}
+
+async fn apply(
+    store: &Store,
+    scope: Scope,
+    id: Uuid,
+    expected_revision: u32,
+    commercial: Commercial,
+) -> Response {
+    const OPERATION: &str = "set_article_commercial";
+    if let Some(supplier) = &commercial.facts.preferred_supplier {
+        // Partners are never deleted and roles are only added, so the check stays true.
+        match partners::is_supplier(store, scope, supplier.partner_id).await {
+            Ok(true) => {}
+            // An absent or foreign Article answers 404 whatever the supplier.
+            Ok(false) => {
+                return match store.get(scope, id).await {
+                    Ok(Some(_)) => problem(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Preferred supplier must be a supplier of this company",
+                    ),
+                    Ok(None) => problem(StatusCode::NOT_FOUND, "Article not found"),
+                    Err(error) => unavailable(OPERATION, error),
+                };
+            }
+            Err(error) => return unavailable(OPERATION, error),
+        }
+    }
+    let encoded = match to_bson(&commercial) {
+        Ok(encoded) => encoded,
+        Err(_) => {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot encode Article commercial facts",
+            );
+        }
+    };
+    let mut filter = Store::scoped_id(scope, id);
+    filter.insert("revision", i64::from(expected_revision));
+    let updated = store
+        .articles()
+        .find_one_and_update(
+            filter,
+            doc! { "$set": { "commercial": encoded }, "$inc": { "revision": 1 } },
+        )
+        .return_document(mongodb::options::ReturnDocument::After)
+        .await;
+    match updated {
+        Ok(Some(article)) => Json(ArticleView::from(article)).into_response(),
+        Ok(None) => match store.get(scope, id).await {
+            Ok(Some(_)) => problem(StatusCode::CONFLICT, "Article revision no longer matches"),
+            Ok(None) => problem(StatusCode::NOT_FOUND, "Article not found"),
+            Err(error) => unavailable(OPERATION, error),
+        },
+        Err(error) => unavailable(OPERATION, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn facts(value: serde_json::Value) -> Facts {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn price(amount: &str, currency: &str) -> serde_json::Value {
+        json!({"amount": amount, "currency": currency, "per": {"value": "1", "unit": "EA"}})
+    }
+
+    #[test]
+    fn accepts_a_bought_in_part_with_prices_supplier_and_lead_time() {
+        let part = facts(json!({
+            "kind": "bought_in_part",
+            "sales_price": price("12.5", "EUR"),
+            "purchase_price": {"amount": "0.4525", "currency": "EUR", "per": {"value": "100", "unit": "EA"}},
+            "preferred_supplier": {"partner_id": Uuid::from_u128(7).to_string(), "lead_time_days": 14},
+        }));
+        assert_eq!(part.validate(), Ok(()));
+        let machine = facts(json!({"kind": "machine"}));
+        assert_eq!(machine.validate(), Ok(()));
+    }
+
+    #[test]
+    fn rejects_negative_or_unknown_currency_prices_and_long_lead_times() {
+        for invalid in [
+            json!({"kind": "spare_part", "sales_price": price("-1", "EUR")}),
+            json!({"kind": "spare_part", "purchase_price": price("1", "XYZ")}),
+            json!({"kind": "bought_in_part", "preferred_supplier": {
+                "partner_id": Uuid::from_u128(7).to_string(), "lead_time_days": 366}}),
+            json!({"kind": "bought_in_part", "preferred_supplier": {
+                "partner_id": Uuid::nil().to_string(), "lead_time_days": 1}}),
+        ] {
+            assert!(facts(invalid).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_json_numbers_zero_bases_and_unknown_shapes() {
+        for invalid in [
+            json!({"kind": "tool"}),
+            json!({"kind": "machine", "sales_price": {"amount": 12.5, "currency": "EUR", "per": {"value": "1", "unit": "EA"}}}),
+            json!({"kind": "machine", "sales_price": {"amount": "12.5", "currency": "EUR", "per": {"value": "0", "unit": "EA"}}}),
+            json!({"kind": "machine", "sales_price": {"amount": "12.5", "currency": "EUR", "per": {"value": "1", "unit": "ea"}}}),
+            json!({"kind": "bought_in_part", "preferred_supplier": {
+                "partner_id": Uuid::from_u128(7).to_string(), "lead_time_days": -1}}),
+            json!({"kind": "bought_in_part", "preferred_supplier": {
+                "partner_id": Uuid::from_u128(7).to_string(), "lead_time_days": 1, "tenant_id": "x"}}),
+        ] {
+            assert!(serde_json::from_value::<Facts>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn stored_facts_round_trip_through_bson_with_canonical_text() {
+        let commercial = Commercial {
+            facts: facts(json!({
+                "kind": "spare_part",
+                "sales_price": price("12.5", "EUR"),
+                "preferred_supplier": {"partner_id": Uuid::from_u128(9).to_string(), "lead_time_days": 0},
+            })),
+            updated_at: "2026-12-14T00:00:00Z".into(),
+            updated_by: Uuid::from_u128(1),
+        };
+        let stored = mongodb::bson::to_document(&commercial).unwrap();
+        assert_eq!(
+            stored
+                .get_document("sales_price")
+                .unwrap()
+                .get_str("amount"),
+            Ok("12.5")
+        );
+        assert_eq!(
+            stored
+                .get_document("preferred_supplier")
+                .unwrap()
+                .get_str("partner_id"),
+            Ok(Uuid::from_u128(9).to_string().as_str())
+        );
+        let read: Commercial = mongodb::bson::from_document(stored).unwrap();
+        assert_eq!(read, commercial);
+        assert_eq!(
+            serde_json::to_value(&read).unwrap()["sales_price"],
+            price("12.5", "EUR")
+        );
+    }
+}

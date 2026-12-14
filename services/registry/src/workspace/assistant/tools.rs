@@ -88,16 +88,16 @@ impl Tool {
                 r#"article_search {"query": text}: ranked Articles whose SKU or name matches the text."#
             }
             Self::ArticleBySku => {
-                r#"article_by_sku {"sku": text}: the Article with exactly this SKU."#
+                r#"article_by_sku {"sku": text}: the Article with exactly this SKU, with its commercial facts when set."#
             }
             Self::ArticleGet => {
-                r#"article_get {"article_id": uuid}: one Article by an id returned by an earlier tool result."#
+                r#"article_get {"article_id": uuid}: one Article by an id returned by an earlier tool result. When set, commercial holds its kind (machine, spare_part or bought_in_part), sales and purchase price, and preferred supplier partner_id with lead time in days."#
             }
             Self::PartnerSearch => {
                 r#"partner_search {"role": "customer"|"supplier", "query": text}: ranked business partners by code or name."#
             }
             Self::PartnerGet => {
-                r#"partner_get {"partner_id": uuid}: one business partner by an id returned by an earlier tool result."#
+                r#"partner_get {"partner_id": uuid}: one business partner by an id returned by an earlier tool result, with its addresses, contact and payment days when set."#
             }
             Self::StockBelow => {
                 r#"stock_below {"threshold": whole number}: items in the selected warehouse with available stock strictly below the threshold in pieces."#

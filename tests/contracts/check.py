@@ -2054,6 +2054,32 @@ for invalid in (
     assert not supplier_prices.is_valid({"supplierId": binding["supplierId"], "rows": [invalid]})
 check_article_reader(api, article_schema, previous_article)
 
+set_commercial = validator("set-article-commercial-v1.json")
+commercial_operation = api["paths"]["/v1/articles/{id}/set-commercial"]["post"]
+commercial_command = commercial_operation["requestBody"]["content"]["application/json"]["example"]
+set_commercial.validate(commercial_command)
+set_commercial.validate({"expected_revision": 3, "kind": "machine"})
+eur = {"amount": "7.25", "currency": "EUR", "per": {"value": "1", "unit": "EA"}}
+for invalid in (
+    {"kind": "tool"}, {"expected_revision": 0}, {"tenant_id": str(uuid4())},
+    {"sales_price": {**eur, "amount": "7.250"}}, {"sales_price": {**eur, "amount": 7.25}},
+    {"sales_price": {**eur, "amount": "-1"}}, {"purchase_price": {**eur, "per": {"value": "0", "unit": "EA"}}},
+    {"preferred_supplier": {"partner_id": str(uuid4())}},
+    {"preferred_supplier": {"partner_id": str(uuid4()), "lead_time_days": 366}},
+    {"preferred_supplier": {"partner_id": str(uuid4()), "lead_time_days": 1.5}},
+):
+    assert not set_commercial.is_valid({**commercial_command, **invalid}), invalid
+assert commercial_operation["responses"]["200"]["content"]["application/json"]["schema"] == {
+    "$ref": "../schemas/article-v1.json"}
+article_validator = validator("article-v1.json")
+commercial_article = {
+    **previous_article["response"], "revision": 2,
+    "commercial": {**{k: v for k, v in commercial_command.items() if k != "expected_revision"},
+                   "updated_at": "2026-12-14T09:00:00Z", "updated_by": str(uuid4())},
+}
+article_validator.validate(commercial_article)
+assert not article_validator.is_valid({**commercial_article, "commercial": {"kind": "service"}})
+
 additive = deepcopy(article_schema)
 additive["properties"]["description"] = {"type": "string"}
 check_article_reader(api, additive, previous_article)

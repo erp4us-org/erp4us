@@ -1,0 +1,116 @@
+"""Verify Article kind, prices, preferred supplier and lead time against the running Master Data owner."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from uuid import uuid4
+
+from identity_fixture import ACTOR, OTHER_ORGANIZATION, TENANT, token
+from smoke import request, wait_until_ready
+
+
+def call(path, command=None, **options):
+    payload = json.dumps(command).encode() if command is not None else None
+    status, headers, result = request(path, payload, **options)
+    return status, headers, result
+
+
+def price(amount, per="1", unit="EA"):
+    return {"amount": amount, "currency": "EUR", "per": {"value": per, "unit": unit}}
+
+
+def register_article(name, **options):
+    status, _, article = call("/v1/articles:register",
+                              {"sku": f"MB-{uuid4().hex[:16].upper()}", "name": name}, **options)
+    assert status == 201, (status, article)
+    return article
+
+
+def register_partner(roles, **options):
+    status, _, partner = call("/v1/partners:register", {
+        "code": f"MB-{uuid4().hex[:16].upper()}", "name": "Synthetic Drive Parts", "roles": roles,
+    }, **options)
+    assert status == 201, (status, partner)
+    return partner["id"]
+
+
+def main():
+    wait_until_ready()
+    supplier = register_partner(["supplier"])
+    customer = register_partner(["customer"])
+    part = register_article("Synthetic linear guide")
+    location = f"/v1/articles/{part['id']}"
+    path = f"{location}/set-commercial"
+    assert "commercial" not in part and call(location)[2] == part
+
+    command = {
+        "expected_revision": 1, "kind": "bought_in_part",
+        "sales_price": price("18.9"), "purchase_price": price("725", per="100"),
+        "preferred_supplier": {"partner_id": supplier, "lead_time_days": 14},
+    }
+    # Deny by default: no token, a reader, and a writer of another company cannot change it.
+    assert call(path, command, bearer=None)[0] == 401
+    assert call(path, command, bearer=token(subject="synthetic-reader"))[0] == 403
+    merchant = token(subject="synthetic-foreign-article-merchant")
+    foreign = {"bearer": merchant, "scope": (TENANT, OTHER_ORGANIZATION)}
+    assert call(path, command, **foreign)[0] == 404
+    assert call(location, **foreign)[0] == 404
+
+    for invalid in (
+        {"kind": "tool"}, {"tenant_id": str(uuid4())}, {"expected_revision": 0},
+        {"sales_price": {**price("18.9"), "amount": 18.9}},
+        {"sales_price": price("18.90")},
+        {"sales_price": price("-1")},
+        {"purchase_price": price("1", per="0")},
+        {"purchase_price": {**price("1"), "currency": "XYZ"}},
+        {"preferred_supplier": {"partner_id": supplier, "lead_time_days": 366}},
+        {"preferred_supplier": {"partner_id": supplier}},
+    ):
+        status, headers, problem = call(path, {**command, **invalid})
+        assert status in (400, 422), (invalid, status, problem)
+        assert headers["Content-Type"] == "application/problem+json", invalid
+    # The preferred supplier must be a supplier of this company.
+    foreign_supplier = register_partner(["supplier"], **foreign)
+    for partner_id in (customer, foreign_supplier, str(uuid4())):
+        status, _, problem = call(path, {**command, "preferred_supplier": {
+            "partner_id": partner_id, "lead_time_days": 3}})
+        assert status == 422, (partner_id, status, problem)
+    assert call(location)[2] == part
+
+    # Two writers racing on the same revision cannot both commit.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: call(path, command), range(2)))
+    assert sorted(result[0] for result in results) == [200, 409]
+    changed = next(result[2] for result in results if result[0] == 200)
+    commercial = changed["commercial"]
+    assert changed["revision"] == 2 and commercial["updated_by"] == ACTOR
+    assert {key: commercial[key] for key in ("kind", "sales_price", "purchase_price", "preferred_supplier")} \
+        == {key: value for key, value in command.items() if key != "expected_revision"}
+    assert call(location)[2] == changed
+    assert call(f"/v1/articles:find-by-sku?sku={part['sku']}")[2] == changed
+    assert call(location, bearer=token(subject="synthetic-reader"))[2] == changed
+
+    # A spare part without a supplier; replacing the facts clears what is omitted.
+    status, _, spare = call(path, {"expected_revision": 2, "kind": "spare_part", "sales_price": price("24")})
+    assert status == 200, spare
+    assert spare["revision"] == 3 and set(spare["commercial"]) == {"kind", "sales_price", "updated_at", "updated_by"}
+    assert call(path, command)[0] == 409
+
+    # A machine without prices; renaming keeps the facts.
+    machine = register_article("Synthetic pick-and-place cell")
+    machine_path = f"/v1/articles/{machine['id']}"
+    status, _, machine = call(f"{machine_path}/set-commercial", {"expected_revision": 1, "kind": "machine"})
+    assert status == 200 and machine["commercial"]["kind"] == "machine"
+    status, _, renamed = call(f"{machine_path}/rename", {"name": "Synthetic pick cell", "expectedRevision": 2})
+    assert status == 200 and renamed["commercial"] == machine["commercial"]
+
+    # Each company keeps its own facts for its own Articles and suppliers.
+    own = register_article("Synthetic guide carriage", **foreign)
+    status, _, own = call(f"/v1/articles/{own['id']}/set-commercial", {
+        "expected_revision": 1, "kind": "bought_in_part",
+        "preferred_supplier": {"partner_id": foreign_supplier, "lead_time_days": 0}}, **foreign)
+    assert status == 200 and own["commercial"]["preferred_supplier"]["lead_time_days"] == 0, own
+    assert call(f"/v1/articles/{own['id']}")[0] == 404
+    print("Master Data Article commercial checks passed")
+
+
+if __name__ == "__main__":
+    main()

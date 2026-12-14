@@ -2381,6 +2381,7 @@ dependencies = [
  "erp4us-owner-http",
  "erp4us-s3",
  "erp4us-service-runtime",
+ "erp4us-values",
  "futures-util",
  "http-body-util",
  "hyper-rustls",
