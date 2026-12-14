@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    delivery::ConfirmedOrder,
+    delivery::OrderConfirmed,
     store::{
         Store,
         dispatch::{
@@ -27,15 +27,16 @@ async fn records_inventory_posting_from_the_scoped_durable() {
         .expect("read saved Sales confirmation");
     assert!(body.len() as u64 <= WIRE_LIMIT);
     access.assert_token_free(&body);
-    let confirmation: Envelope<ConfirmedOrder> = serde_json::from_slice(&body).unwrap();
+    // Sales confirms orders with `order.confirmed.v2`.
+    let confirmation: Envelope<OrderConfirmed> = serde_json::from_slice(&body).unwrap();
     confirmation.validate().unwrap();
     assert_eq!(confirmation.tenant_id, Some(TENANT));
     assert_eq!(confirmation.organization_id, Some(ORGANIZATION));
     let line = LineKey {
         tenant_id: TENANT,
         organization_id: ORGANIZATION,
-        order_id: confirmation.payload.order_id,
-        line_id: confirmation.payload.line_id,
+        order_id: confirmation.payload.0.order_id,
+        line_id: confirmation.payload.0.lines[0].line_id,
     };
 
     let orders = Store::open(database().await).await.unwrap();
