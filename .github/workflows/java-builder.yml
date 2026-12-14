@@ -4,17 +4,21 @@ on:
     paths:
       - infrastructure/builders/java/**
       - .github/workflows/java-builder.yml
-  push:
-    branches: [main]
-    paths:
-      - infrastructure/builders/java/**
-      - .github/workflows/java-builder.yml
+      - scripts/install-dependency-scanner.sh
+      - scripts/scan-preview-identity.sh
+  schedule:
+    - cron: '23 2 * * *'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified development builder from canonical main
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   verify:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -29,7 +33,7 @@ jobs:
       - name: Scan exact builder
         run: sh scripts/scan-preview-identity.sh erp4us-java-builder:check "$RUNNER_TEMP/builder-scan"
   publish:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
+    if: github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
