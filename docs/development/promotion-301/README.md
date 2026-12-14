@@ -188,8 +188,9 @@ python3 scripts/quality/promote-backend-runtime.py select \
 Omit `--previous` to generate the existing schema 1 review. Add
 `--include-registry` to select Registry from the same **current** attempt;
 schema 1 and 2 both accept a separately reviewed Registry input as before.
-Incremental schema 2 compares two distinct successful canonical `main` push
-revisions within the existing archive lifetime. Review the generated JSON
+Incremental schema 2 compares two distinct successful canonical `main`
+producer revisions (nightly, dispatch or legacy push) within the existing
+archive lifetime. Review the generated JSON
 and follow the same dry-run and approval procedure above. The dry-run
 summary lists the decisions per role. Read-only rehearsals have their
 own concurrency slots; all publication dispatches keep the same

@@ -41,8 +41,10 @@ intake through [Platform #68](https://github.com/erp4us-org/erp4us-platform/issu
    artifact identities independently of the downloaded bundles. For a new
    pair, prepare a review JSON with the same version and fields as the example.
    `run_id`, `run_attempt` and `artifact_id` are positive integers; `commit`
-   is the full Git SHA, `event` is `push` or `workflow_dispatch`, and
-   `artifact_digest` is the Actions `sha256:` digest of the original ZIP.
+   is the full Git SHA, and `event` is `schedule`, `workflow_dispatch` or a
+   legacy `push` for Backend (`push` or `workflow_dispatch` for the pinned
+   Workspace producer). The `artifact_digest` is the Actions `sha256:` digest
+   of the original ZIP.
    Use **Re-run all jobs** if a new attempt is needed: the verifier requires
    the qualification jobs from the selected attempt, even if GitHub reports
    overall success after a partial rerun.

@@ -79,10 +79,10 @@ class RuntimeCandidateTest(unittest.TestCase):
             "Results": [{"Class": "os-pkgs", "Vulnerabilities": findings or []}],
         }))
 
-    def record_all(self):
+    def record_all(self, **context):
         for role in ROLES:
             directory = self.input_for(role)
-            self.invoke("record", directory, role)
+            self.invoke("record", directory, role, **context)
 
     def test_packages_exactly_seven_roles_and_verifies_download(self):
         self.assertEqual(len(ROLES), 7)
@@ -101,14 +101,22 @@ class RuntimeCandidateTest(unittest.TestCase):
     def test_denies_non_candidate_events_and_untrusted_repository(self):
         for override in (
             {"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_EVENT_NAME": "merge_group"},
-            {"GITHUB_EVENT_NAME": "schedule"},
+            {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/feature"},
             {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/feature"},
             {"GITHUB_REPOSITORY": "fork/erp4us"},
         ):
             with self.subTest(override=override):
-                self.invoke("package", self.inputs, self.bundle, error="main push or main dispatch",
+                self.invoke("package", self.inputs, self.bundle, error="Expected canonical main CI",
                             **override)
                 self.assertFalse(self.bundle.exists())
+
+    def test_packages_and_verifies_a_main_nightly(self):
+        context = {"GITHUB_EVENT_NAME": "schedule"}
+        self.record_all(**context)
+        self.invoke("package", self.inputs, self.bundle, **context)
+        self.invoke("verify", self.bundle, **context)
+        self.invoke("verify", self.bundle, GITHUB_EVENT_NAME="workflow_dispatch",
+                    error="Source run attempt or role mismatch")
 
     def test_optional_registry_is_verified_separately_from_the_business_bundle(self):
         registry = self.input_for("registry")
@@ -117,7 +125,7 @@ class RuntimeCandidateTest(unittest.TestCase):
         self.invoke("verify-optional", registry, "registry",
                     GITHUB_RUN_ATTEMPT="4", error="Source run attempt or role mismatch")
         self.invoke("verify-optional", registry, "registry",
-                    GITHUB_EVENT_NAME="pull_request", error="main push or main dispatch")
+                    GITHUB_EVENT_NAME="pull_request", error="Expected canonical main CI")
         self.record_all()
         self.invoke("package", self.inputs, self.bundle, error="expected exactly")
 
@@ -205,7 +213,7 @@ class RuntimeCandidateTest(unittest.TestCase):
         self.invoke("record-reuse", directory, "diagnostics", metadata, error="Scan failed")
         scan.write_text(report + "\n")
         self.invoke("record-reuse", directory, "diagnostics", metadata,
-                    GITHUB_EVENT_NAME="pull_request", error="main push or main dispatch")
+                    GITHUB_EVENT_NAME="pull_request", error="Expected canonical main CI")
         self.invoke("record-reuse", directory, "diagnostics", metadata)
         self.invoke("verify-compose", directory, "diagnostics")
         self.invoke("verify-compose", directory, "diagnostics", GITHUB_RUN_ATTEMPT="4",

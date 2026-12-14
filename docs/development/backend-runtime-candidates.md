@@ -18,9 +18,9 @@ The candidate job verifies the current attempt's `quality-gate` output and
 reuses the original OCI bytes. The three opt-in Automation matrix entries
 produce test-only Docker transfers and never stage backend candidate inputs.
 
-The producer runs only on pushes to `main` and dispatches on `main` of
-`erp4us-org/erp4us`. PRs, merge groups, schedules and other refs keep their
-existing checks. They cannot stage or upload candidate bundles. The producer
+The producer runs only on the nightly schedule and manual dispatches on `main`
+of `erp4us-org/erp4us`. PRs, merge groups, ordinary pushes and other refs
+cannot stage or upload candidate bundles. The producer
 has repository read access and uses Actions artifacts; it has no registry
 publication, OIDC signing or release permissions.
 
@@ -43,9 +43,9 @@ fallback builds, and every selected image is scanned again.
 ### Standard Diagnostics reuse (#499)
 
 The standard Linux amd64 Diagnostics row on canonical main can skip BuildKit
-when a recent successful main push or main dispatch already qualified matching
-build inputs. It looks at the five latest successful main CI runs. A source
-must be in the selected commit's history and have same-attempt successful
+when a recent successful main nightly or dispatch already qualified matching
+build inputs. It looks at the five latest successful main runs per full event.
+A source must be in the selected commit's history and have same-attempt successful
 Diagnostics, `compose`, `quality-gate` and `backend-runtime-candidate` jobs.
 The selector verifies the fresh-build staging ZIP by immutable Actions ID and
 SHA-256, its creation and expiry, the role receipt, and the loaded platform
@@ -81,8 +81,8 @@ build and scan. A hit still performs the native runtime checks and a fresh
 Trivy scan; a failed current scan blocks qualification. Compose loads the
 unchanged Diagnostics OCI archive in the current attempt, verifies its
 platform manifest and uses it in the existing lanes. Other roles, opt-in
-proof images, PRs, merge groups, scheduled CI and isolated benchmark dispatches
-keep their existing build path. A first main run after changing the build
+proof images and isolated benchmark dispatches keep their existing build
+path. A first full main run after changing the build
 recipe seeds a new eligible input.
 
 ## Verify and consume an attempt
@@ -102,7 +102,7 @@ jq -e --arg repo "$repo" --arg attempt "$attempt" --arg run_id "$run_id" '
   (.id | tostring) == $run_id and (.run_attempt | tostring) == $attempt
   and .path == ".github/workflows/ci.yml"
   and .head_repository.full_name == $repo and .head_branch == "main"
-  and (.event == "push" or .event == "workflow_dispatch")
+  and (.event == "schedule" or .event == "workflow_dispatch" or .event == "push")
   and .status == "completed" and .conclusion == "success"
 ' <<< "$run" >/dev/null
 sha=$(jq -er .head_sha <<< "$run")
@@ -124,6 +124,9 @@ GITHUB_EVENT_NAME="$(jq -er .event <<< "$run")" GITHUB_SHA="$sha" \
 GITHUB_RUN_ID="$run_id" GITHUB_RUN_ATTEMPT="$attempt" \
   python3 scripts/quality/runtime-candidate.py verify "$bundle"
 ```
+
+The `push` check preserves verification of historical candidates; current
+main pushes do not produce candidates.
 
 `candidate.json` schema version 1 records the repository, ref, event, commit,
 run ID and attempt (`run_id` and `run_attempt` are decimal strings). Its `images`

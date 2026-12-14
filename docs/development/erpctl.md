@@ -4,7 +4,7 @@ The current build can initialize and inspect local deployment metadata, [validat
 
 ## Try a CI candidate without a checkout
 
-In the repository's Actions tab, open a successful **CI** run on `main` and download `erpctl-linux-amd64-candidate-<commit>` from **Artifacts**. Extract the downloaded ZIP, then run these commands from its contents on Linux amd64:
+In the repository's Actions tab, open a successful nightly or manually dispatched **CI** run on `main` and download `erpctl-linux-amd64-candidate-<commit>` from **Artifacts**. Extract the downloaded ZIP, then run these commands from its contents on Linux amd64:
 
 ```sh
 cat source-commit.txt

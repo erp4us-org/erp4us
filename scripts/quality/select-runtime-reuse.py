@@ -28,11 +28,18 @@ def select(source, output):
         raise ValueError("Checkout does not match the selected revision")
     if backend_build_inputs(source["commit"]) is None:
         return False
-    runs = gh("workflows/ci.yml/runs?branch=main&status=success&per_page=5")["workflow_runs"]
+    # Fast pushes no longer stage OCI inputs. Search the full producer events
+    # directly so intervening pushes cannot hide an unexpired nightly.
+    runs = [
+        run
+        for event in ("schedule", "workflow_dispatch")
+        for run in gh(f"workflows/ci.yml/runs?branch=main&status=success&event={event}&per_page=5")["workflow_runs"]
+    ]
+    runs.sort(key=lambda run: run["created_at"], reverse=True)
     for run in runs:
         run_id = run["id"]
         attempt = run["run_attempt"]
-        if str(run_id) == source["run_id"] or run["event"] not in ("push", "workflow_dispatch"):
+        if str(run_id) == source["run_id"] or run["event"] not in candidate.PRODUCER_EVENTS:
             continue
         # A shallow or unrelated history, unfamiliar context, or changed recipe is a miss.
         if not (inputs := matching_build_inputs(run["head_sha"], source["commit"])):

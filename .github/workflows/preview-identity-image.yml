@@ -10,6 +10,8 @@ on:
       - 'scripts/install-dependency-scanner.sh'
       - 'scripts/scan-preview-identity.sh'
       - 'tests/quality/compose.env'
+  schedule:
+    - cron: '31 2 * * *'
   workflow_dispatch:
 permissions:
   contents: read

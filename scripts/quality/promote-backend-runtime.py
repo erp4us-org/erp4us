@@ -55,12 +55,9 @@ def validate_review(review):
         raise ValueError("Unexpected or missing fields in backend promotion review")
     promotion.require_fields(review, {"schema_version": 2 if REUSE in review else 1}, "Review")
     for kind in {*MEMBERS, REUSE} & review.keys():
-        promotion.validate_identity(review[kind])
-    if REUSE in review and (
-        review[REUSE]["event"] != "push" or review["backend"]["event"] != "push"
-        or review[REUSE]["commit"] == review["backend"]["commit"]
-    ):
-        raise ValueError("Incremental selection requires distinct canonical main push revisions")
+        promotion.validate_identity(review[kind], "backend" if kind == REUSE else kind)
+    if REUSE in review and review[REUSE]["commit"] == review["backend"]["commit"]:
+        raise ValueError("Incremental selection requires distinct canonical main revisions")
     return review
 
 

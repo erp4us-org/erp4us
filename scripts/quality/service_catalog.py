@@ -49,6 +49,8 @@ def main():
             for service, image, args in AUTOMATION_IMAGES
         ]
         print("compose=" + json.dumps({"include": runtime + proofs}, separators=(",", ":")))
+        core = [entry for entry in runtime if entry["service"] in {"master-data", "article-delivery"}]
+        print("core=" + json.dumps({"include": core}, separators=(",", ":")))
         print("arm=" + json.dumps({"include": [
             {"service": e["service"], "arch": "arm64", "runner": "ubuntu-24.04-arm"}
             for e in entries if "arm64" in e["architectures"]
