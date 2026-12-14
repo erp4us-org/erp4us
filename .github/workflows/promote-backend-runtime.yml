@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DESTINATIONS: docs/development/promotion-301/destinations.json
+  DESTINATIONS: infrastructure/promotion/destinations.json
 
 jobs:
   verify:
