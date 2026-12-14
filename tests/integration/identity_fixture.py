@@ -46,6 +46,12 @@ QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.suppl
                      PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
 SCOPED_DEMO_SUBJECT = "synthetic-alpha3-demo"
+# tools/seed/seed_master_data.py: one seeding principal per tenant, so isolation is checked with each one's own token.
+SEED_PERMISSIONS = [f"master-data.{resource}.{action}" for resource in ("unit", "partner", "article")
+                    for action in ("read", "register")] + [
+    "master-data.partner.roles.assign", "master-data.article-commercial.write"]
+SEED_PRINCIPALS = {"synthetic-seed-machine-builder": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b701", TENANT, ORGANIZATION),
+                   "synthetic-seed-small-shop": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b702", OTHER_TENANT, ORGANIZATION)}
 DIRECTORY_READ = "master-data.identity-directory.read"
 DOCUMENT_WRITE_PERMISSIONS = [
     "documents.upload", "documents.document.read", "documents.version.read",
@@ -467,6 +473,9 @@ def initialize():
                  ((TENANT, ORGANIZATION),), ["master-data.article.read"]),
             )
         },
+        **{subject: {"actor_id": actor, "grants": [
+            {"tenant_id": tenant, "organization_id": organization, "permissions": SEED_PERMISSIONS}]}
+           for subject, (actor, tenant, organization) in SEED_PRINCIPALS.items()},
         "synthetic-platform": {"actor_id": "263494cf-c105-473e-9843-38dd023d8a39",
                                "grants": [], "platform_permissions": ["platform.health.read"]},
         "synthetic-nats-operator": {"actor_id": "384d104a-f2cd-4ac7-a2d5-0d8e162da57c",
@@ -585,9 +594,9 @@ def initialize():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["token"]:
-        print(token())
+    if sys.argv[1:2] == ["token"] and len(sys.argv) <= 3:
+        print(token(subject=sys.argv[2]) if len(sys.argv) == 3 else token())
     elif not sys.argv[1:]:
         initialize()
     else:
-        sys.exit("Usage: identity_fixture.py [token]")
+        sys.exit("Usage: identity_fixture.py [token [subject]]")
