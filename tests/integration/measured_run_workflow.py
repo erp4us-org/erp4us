@@ -225,7 +225,7 @@ def prove(call, md, mfg_port, binary, env, mongo, internal_uris):
         ))
         mfg(call, "POST", first_completion, 422, dict(actuals, stockable_residues=[measurement(PRODUCT, "25")]))
         mfg(call, "POST", first_completion, 422, dict(actuals, stockable_residues=[]))
-        assert exact(first_posting, 404, method="POST")[1] is None
+        assert exact(first_posting, 404, method="POST")[1]["status"] == 404
 
         recorded = race(lambda i: mfg(call, "POST", first_completion, (200, 201),
                                      actuals if i else dict(actuals, inputs=actuals["inputs"][::-1])))
