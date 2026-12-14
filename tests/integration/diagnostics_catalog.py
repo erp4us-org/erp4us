@@ -5,6 +5,7 @@ from pathlib import Path
 from secrets import token_hex
 import subprocess
 from tempfile import TemporaryDirectory
+from time import time_ns
 from urllib.error import URLError
 
 from delivery import eventually
@@ -15,6 +16,8 @@ from smoke import mongo_tool
 
 SERVICES = "/v1/admin/services"
 DATABASES = "/v1/admin/databases"
+RUNTIME = "/v2/admin/runtime"
+EVENTS = "/v2/admin/diagnostic-logs?service=manufacturing"
 MANUFACTURING = {
     "id": "manufacturing",
     "display_name": "Manufacturing",
@@ -198,10 +201,89 @@ def check_metadata(credential, uri_token):
         assert withheld_value not in wire
 
 
+def check_runtime_access(runtime, logs):
+    for path, credential, wrong in ((RUNTIME, runtime, logs), (EVENTS, logs, runtime)):
+        assert query(None, path)[0] == 401
+        assert query(wrong, path)[0] == 403
+        for subject in ("synthetic-service-operator", "synthetic-tenant-admin", SCOPED_DEMO_SUBJECT):
+            assert query(token(subject=subject), path)[0] == 403, (path, subject)
+        for key, value in (("x-erp4us-tenant", TENANT), ("x-erp4us-organization", ORGANIZATION)):
+            assert query(credential, path, headers={key: value})[0] == 400
+    assert query(token(subject=SCOPED_DEMO_SUBJECT), "/v1/admin/runtime")[0] == 200
+    assert query(runtime, RUNTIME + "?project=other")[0] == 400
+    for suffix in ("&source=/var/log/messages", "&limit=101", "&service=worker"):
+        assert query(logs, EVENTS + suffix)[0] == 400
+    assert query(logs, "/v2/admin/diagnostic-logs?service=outside-catalog")[0] == 404
+
+
+def check_runtime_projection(directory, runtime, logs):
+    assert query(runtime, RUNTIME)[1]["state"] == "unavailable"
+    assert query(logs, EVENTS)[1]["page"] is None
+    now = time_ns() // 1_000_000
+    project = os.environ["COMPOSE_PROJECT_NAME"]
+    unavailable_feed = {"state": "unsupported", "gap": None, "started_at_unix_ms": None,
+                        "through_unix_ms": None, "window": None}
+    generation = "75f37f4ab1414233ae0f545ba29787bd"
+    artifact = {
+        "version": 2, "project": project, "state": "fresh",
+        "observed_at_unix_ms": now, "expires_at_unix_ms": now + 30_000,
+        "services": {
+            "manufacturing": {"state": "present", "instances": [{"state": "unavailable", "replica": 1}]},
+            "outside-catalog": {"state": "absent", "instances": []},
+        },
+        "logs": {
+            "manufacturing": {
+                "state": "available", "gap": "observer_started",
+                "started_at_unix_ms": now - 1000, "through_unix_ms": now,
+                "window": {"generation": generation, "first": 0, "records": [
+                    {"observed_at_unix_ms": now - 1, "service": "manufacturing", "replica": 1,
+                     "severity": "info", "code": "manufacturing_listening", "correlation_id": None},
+                ]},
+            },
+            "outside-catalog": unavailable_feed,
+        },
+        "versions": {"state": "not_configured"},
+    }
+
+    def publish(**changes):
+        staging = directory / "observation.next"
+        staging.write_text(json.dumps({**artifact, **changes}))
+        staging.chmod(0o444)
+        staging.replace(directory / "observation-v2.json")
+
+    publish()
+    status, inventory = query(runtime, RUNTIME)
+    assert status == 200 and inventory["state"] == "fresh"
+    assert [row["id"] for row in inventory["services"]] == sorted(entry["id"] for entry in CATALOG["services"])
+    rows = {row["id"]: row for row in inventory["services"]}
+    assert rows["manufacturing"]["instances"] == [{"state": "unavailable", "replica": 1}]
+    assert rows["mongo"]["state"] == "unsupported"
+    status, feed = query(logs, EVENTS)
+    assert status == 200 and feed["state"] == "available"
+    assert [event["code"] for event in feed["page"]["records"]] == ["manufacturing_listening"]
+    cursor = feed["page"]["after_cursor"]
+    assert query(logs, EVENTS + "&cursor=" + cursor)[1]["page"]["records"] == []
+    assert query(logs, "/v2/admin/diagnostic-logs?service=worker&cursor=" + cursor)[0] == 410
+
+    publish(project="different-diagnostics-project")
+    assert query(runtime, RUNTIME)[1]["state"] == "unavailable"
+    assert query(logs, EVENTS)[1]["page"] is None
+    assert query(logs, EVENTS + "&cursor=" + cursor)[0] == 410
+    publish(observed_at_unix_ms=now - 40_000, expires_at_unix_ms=now - 10_000)
+    assert query(runtime, RUNTIME)[1]["state"] == "stale"
+    assert query(logs, EVENTS)[1]["state"] == "stale"
+    artifact["logs"]["manufacturing"]["window"]["records"][0]["code"] = PRIVATE
+    publish()
+    assert query(logs, EVENTS)[1]["state"] == "unavailable"
+    assert PRIVATE not in json.dumps(query(logs, EVENTS)[1])
+
+
 def main():
     require_isolated_project()
     service = token(subject="synthetic-service-operator")
     database = token(subject="synthetic-database-operator")
+    runtime = token(subject="synthetic-runtime-operator")
+    logs = token(subject="synthetic-logs-operator")
 
     def unconfigured():
         try:
@@ -211,6 +293,8 @@ def main():
 
     eventually(unconfigured, "Diagnostics with catalog disabled")
     check_access(service, database)
+    check_runtime_access(runtime, logs)
+    assert query(runtime, RUNTIME)[1]["state"] == "unsupported"
     assert query(service, SERVICES)[0] == query(database, DATABASES)[0] == 503
 
     password = token_hex(24)
@@ -218,6 +302,9 @@ def main():
     provision(password)
     check_mongo_role(uri)
     with TemporaryDirectory(prefix="diagnostics-catalog-") as directory:
+        observation_dir = Path(directory, "runtime")
+        observation_dir.mkdir(mode=0o755)
+        observation_dir.chmod(0o755)
         for file, value in (("service-catalog.json", json.dumps(CATALOG)),
                             ("mongo-allowlist.json", json.dumps(ALLOWLIST)), ("mongo-observer-uri", uri)):
             path = Path(directory, file)
@@ -229,6 +316,8 @@ def main():
         try:
             subprocess.run([*configure, *recreate], check=True, timeout=45,
                            env={**os.environ, "ERP4US_DIAGNOSTICS_TEST_DIR": directory})
+            services(service, diagnostics="ready")
+            check_runtime_projection(observation_dir, runtime, logs)
             check_catalog(service)
             check_metadata(database, password)
             try:
