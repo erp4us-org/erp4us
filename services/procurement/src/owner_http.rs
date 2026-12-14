@@ -24,6 +24,17 @@ pub(super) async fn get(
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, Failure> {
     let peer = Peer::new(owner, owner, OWNER_TIMEOUT).map_err(|_| Failure::Unavailable)?;
+    get_from(&peer, bearer, scope, path, query, max_bytes).await
+}
+
+pub(super) async fn get_from(
+    peer: &Peer,
+    bearer: &HeaderValue,
+    scope: Scope,
+    path: String,
+    query: Option<Value>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, Failure> {
     let scope = OwnerScope {
         tenant_id: scope.tenant_id,
         organization_id: scope.organization_id,

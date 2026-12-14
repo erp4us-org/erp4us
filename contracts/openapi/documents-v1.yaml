@@ -257,9 +257,11 @@ paths:
       description: >
         Requires documents.version.read and current owner read authorization for all
         document references, including the specified linked v1 issued purchase order.
-        Reads a released version, verifies its original bytes and extracts untrusted
-        plain-text evidence only. No Procurement preview or write is called.
-        Unusable mail returns an explicit outcome for manual review.
+        For a released EML within the 256 KiB raw limit, verifies the original bytes
+        before parsing and returns only untrusted plain-text evidence. Unsupported
+        media and oversized versions can be identified from metadata. No Procurement
+        preview or write is called. Unusable mail returns an explicit outcome for
+        manual review.
       responses:
         '200':
           description: Read-only extraction outcome with immutable version provenance
@@ -416,6 +418,7 @@ components:
         mime_part:
           type: integer
           minimum: 1
+          maximum: 32
           description: One-based part number in MIME tree order; 1 is the outer message.
         text:
           type: string

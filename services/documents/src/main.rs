@@ -3,6 +3,7 @@ mod content;
 mod documents;
 mod downloads;
 mod http;
+mod mail_evidence;
 mod model;
 mod owners;
 mod storage;

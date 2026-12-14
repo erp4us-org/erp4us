@@ -11,6 +11,7 @@ The optional Documents service stores business documents such as motor datasheet
 | Open a document and its history | `GET /v1/documents/{id}`, `…/versions`, `…/versions/{n}` | `documents.document.read` |
 | Search, filter, sort, page | `GET /v1/documents` | `documents.document.read` (+ `documents.directory.read`, or an owner-authorized `entity_kind`/`entity_id`); owner read required per result |
 | Get a short-lived download | `POST …/versions/{n}/download-grants`, then `POST` to the returned `redeem_path` | `documents.version.read` |
+| Read supplier mail evidence for a linked purchase order | `GET …/versions/{n}/purchase-orders/{purchase_order_id}/mail-evidence` | `documents.version.read` + owner read |
 | Edit title, description, category | `PATCH /v1/documents/{id}` | `documents.metadata.write` |
 | Add or remove a business reference | `POST …/links`, `DELETE …/links/{kind}/{id}` | `documents.link.write` |
 | Manage categories | `GET`/`POST /v1/documents/categories` | `documents.document.read` / `documents.category.manage` |
@@ -112,6 +113,91 @@ Offer native mail as a file download: do not render it, open it automatically
 or fetch remote images. Distinguish invalid or unsupported content (422), a
 size limit (413) and a retryable outage or busy verifier (503).
 
+## Review a supplier confirmation from an attached EML (#623)
+
+The buyer starts on a saved **v1 issued** purchase order, selects a linked
+document and an immutable version, and chooses **Review supplier mail**.
+The [Documents v1 endpoint](../../contracts/openapi/documents-v1.yaml) needs the
+same tenant and organization as the order and the buyer's own bearer:
+
+```text
+GET /v1/documents/{document_id}/versions/{version}/purchase-orders/{purchase_order_id}/mail-evidence
+```
+
+Documents checks that the specified purchase order is still linked and that
+the caller can read every current reference. A successful response for a
+supported EML has `status: text_available`, plain `text`, and provenance
+(`purchase_order_id`, `document_id`, `version`, `sha256`, `media_type`,
+`mime_part`). The part number is one-based in the MIME tree. The byte limit is
+256 KiB for the EML and 4096 UTF-8 bytes / 32 physical lines for decoded text.
+The deterministic reader supports a single unambiguous inline `text/plain`
+body, including within `multipart/mixed` and `multipart/alternative` (32 parts,
+six nesting levels). It supports ASCII and declared UTF-8 and reads 7bit,
+8bit, base64 and quoted-printable text. It does not interpret HTML, open or
+decode attachment bodies, resolve remote resources, or use a model.
+
+The first supported business format is the existing Procurement paste format.
+For example, the decoded text for an issued 20 EA line could be:
+
+```text
+Supplier: SUP-1042
+Purchase order: 00000000-0000-4000-8000-000000000101
+Line: 00000000-0000-4000-8000-000000000102
+Quantity: 20 EA
+Delivery date: 2027-03-17
+```
+
+### Local Workspace handoff
+
+1. Use the `plan_id`, purchase order ID and line IDs from the saved Procurement
+   order. List linked documents using `entity_kind=purchase-order` and its ID.
+   Keep the selected **version** pinned during review. Show the filename and
+   version and offer the existing authorized original-file download. Render
+   the decoded excerpt with text binding, including its line breaks. Mail
+   text, headers and the link are evidence; none authenticates the supplier.
+2. Send `{"text": "<exact decoded text>"}` to `POST
+   /v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview`
+   ([Procurement v2 contract](../../contracts/openapi/procurement-v2.yaml)).
+   Neither this preview nor the Documents read changes the order. Show the
+   matched issued supplier and line, ordered quantity, requested date
+   (or unknown), previous confirmed date (or none), and the proposed date
+   with its source line. Require an exact match to the open order and reviewed
+   line, all extracted fields valid, unchanged EA quantity, and no
+   unrecognized lines before offering a source-backed change.
+3. If the extraction status is anything other than `text_available`, or the
+   owner reports missing, invalid, ambiguous, unmatched or discrepant evidence,
+   explain the reason and offer the existing paste/manual review form. This
+   covers malformed and oversized EML, binary/unsupported encoding, HTML-only
+   mail, MSG and other formats. Do not select among competing bodies or
+   dates. A buyer can record a manually reviewed date for a phone acknowledgment
+   or a corrected excerpt using the same workflow without `mail_source`.
+   Surface access failures and retryable outages separately from unsupported
+   content; do not silently relabel a failed source-backed write as manual.
+4. On an explicit **Record confirmed delivery date** action, call the
+   [existing Procurement v1 command](../../contracts/openapi/procurement-v1.yaml):
+   `POST /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation`.
+   Use `current_confirmation.revision` as `expected_revision`, the matched
+   `supplier.id`, the reviewed `supplier_code`, `confirmed_pieces` and
+   `confirmed_delivery_date`, and the reviewed text as `source_excerpt`.
+   For an unchanged extracted excerpt, send `mail_source` containing
+   `document_id`, `version`, `sha256`, and `mime_part`. Procurement re-reads
+   Documents with the caller's scoped credentials and verifies all four fields,
+   the purchase-order link and the exact excerpt. The date is saved only with
+   `procurement.purchase-order.confirmation.write`. Keep `command_id` and the
+   whole body stable across exact retries. On a 409, reload and review before
+   submitting a different command. Keep review and confirmation keyboard
+   accessible; an unauthorized reader can still inspect the evidence.
+
+Procurement's optional `ERP4US_PROCUREMENT_DOCUMENTS_AUTHORITY` points to the
+trusted private Documents listener (`documents:8100`, or the assigned loopback
+port for local testing). Configure it after the Documents endpoint is
+available. Omitting it leaves manual confirmation available; commands carrying
+mail provenance return 503 until the binding is configured. Documents uses its
+existing `purchase-order` owner configuration. No store migration is required.
+Records without mail provenance remain usable. Older Procurement binaries can
+read the existing confirmation fields but do not expose the new source on
+command receipts; disable the mail action before rolling back.
+
 ## Rules
 
 - **Owner permissions.** Documents forwards the verified scope headers and caller's bearer over the configured private owner connection. Every current reference must pass the owner's read check for metadata, history, directory results and download. A change to links or content also requires the owner's separate attach check on all affected references. A scope-wide directory grant only permits traversal; hidden rows are skipped, and an unavailable owner fails the page closed. Follow `next_cursor` even after an empty page. Cursors expire after 15 minutes and are scoped to the requester and query.
@@ -192,6 +278,9 @@ through their owners. It checks read vs attach authorization, tenant and
 organization denials, an unreadable reference on a shared document, replay
 and byte-identical download of both native formats. The Manufacturing BOM
 integration suite checks the stock-run owner decision on a recorded completion.
+The business suite also follows an uploaded multipart EML through linked
+extraction, typed Procurement preview and explicit apply, including no-write
+preview, denial, stale revision, replay, link removal and manual fallback.
 
 ## Follow-up
 
@@ -202,7 +291,7 @@ integration suite checks the stock-run owner decision on a recorded completion.
 
 ## Not in scope
 
-Queue IMAP and other mailbox ingestion, classification and OCR after the
-attachment foundation ([#192](https://github.com/erp4us-org/erp4us/issues/192),
+IMAP and other mailbox ingestion, classification, OCR and broader supplier
+formats remain follow-ups ([#192](https://github.com/erp4us-org/erp4us/issues/192),
 [#139](https://github.com/erp4us-org/erp4us/issues/139)). Real-data retention,
-legal hold, malware scanning, previews, release and deployment are separate.
+legal hold, malware scanning, release and deployment are separate.
