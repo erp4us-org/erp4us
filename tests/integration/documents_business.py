@@ -233,7 +233,7 @@ def exercise(call, s3, ids):
     assert set(s3.keys()) == before
 
     staged, released = call.upload(eml, document=document, media="message/rfc822", name="quote.eml")
-    doc_id = released["document"]["id"]
+    doc_id = released["document"]["document_id"]
     replay = call.ok(200, "POST", f"/v1/documents/uploads/{staged['upload_id']}/finalize")
     assert replay == released
     msg = msg_fixture()
@@ -248,7 +248,7 @@ def exercise(call, s3, ids):
         assert headers["x-content-type-options"] == "nosniff" and headers["cache-control"] == "no-store"
     for ref in refs:
         query = f"/v1/documents?entity_kind={ref['kind']}&entity_id={ref['id']}"
-        assert [row["id"] for row in call.ok(200, "GET", query, who="reader")["items"]] == [doc_id]
+        assert [row["document_id"] for row in call.ok(200, "GET", query, who="reader")["items"]] == [doc_id]
     path = f"/v1/documents/{doc_id}"
     call.fails(404, "GET", path, who=BLIND_TO_PURCHASE)
     call.fails(404, "POST", path + "/versions/1/download-grants", who=BLIND_TO_PURCHASE)
@@ -290,8 +290,12 @@ def main():
                 client = Client(port)
                 read = config[kind]["path"].replace("{id}", ids[kind])
                 check = config[kind]["attach_path"].replace("{id}", ids[kind])
-                client.ok(200, "GET", read, subject=READER)
-                assert client("GET", check, subject=AUTHOR)[0:3:2] == (204, b"")
+                record = client.ok(200, "GET", read, subject=READER)
+                if kind == "purchase-order":
+                    assert record["order"]["purchase_order_id"] == purchase
+                    assert record["order"]["total"] == "10.00" and record["state"] == "issued"
+                status, headers, body = client("GET", check, subject=AUTHOR)
+                assert (status, headers["cache-control"], body) == (204, "no-store", b"")
                 client.ok(403, "GET", check, subject=READER)
                 for foreign in ((SCOPE[0], identity.OTHER_ORGANIZATION), (identity.OTHER_TENANT, SCOPE[1])):
                     client.ok(404, "GET", read, subject=AUTHOR, scope=foreign)
