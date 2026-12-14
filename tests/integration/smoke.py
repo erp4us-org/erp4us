@@ -5,6 +5,7 @@ import subprocess
 import sys
 from tempfile import TemporaryFile
 import time
+import tomllib
 import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -84,13 +85,16 @@ def verify_outbox(compose, article, traceparent):
     assert len(events) == 1
     event = events[0]
     event.pop("publishedAt", None)
+    manifest = Path(__file__).resolve().parents[2] / "services/master-data/Cargo.toml"
+    with manifest.open("rb") as source:
+        service_version = tomllib.load(source)["package"]["version"]
     assert str(UUID(event["messageId"])) == event["messageId"]
     assert event == {
         "messageId": event["messageId"],
         "messageType": f"v1.business.{article['tenant_id']}.master-data.event.article.registered.v1",
         "protocolVersion": "1.0.0",
         "schemaVersion": "1.0.0",
-        "serviceVersion": "0.2.0",
+        "serviceVersion": service_version,
         "timestamp": article["created_at"],
         "tenantId": article["tenant_id"],
         "organizationId": article["organization_id"],
