@@ -40,6 +40,26 @@ def verify_owner_denials(draft):
     assert request(f"{ORDERS}/{draft['id']}", origin=ORIGIN)[0] == 404
 
 
+def verify_order_read_boundary(detail, saved):
+    status, headers, body = request(detail, origin=ORIGIN)
+    assert (status, body) == (200, saved)
+    assert headers.get_all("Cache-Control") == ["no-store"]
+    assert headers.get_all("WWW-Authenticate") is None
+
+    for expected, options in (
+        (401, {"bearer": None, "scope": None}),
+        (401, {"bearer": "invalid"}),
+        (400, {"scope": None}),
+        (400, {"scope": ("invalid", ORGANIZATION)}),
+        (403, {"bearer": token(subject="synthetic-reader")}),
+        (404, {"scope": (OTHER_TENANT, EXTERNAL_ORGANIZATION)}),
+    ):
+        status, headers, body = request(detail, origin=ORIGIN, **options)
+        assert (status, body) == (expected, None), (expected, status, body)
+        assert headers.get_all("Cache-Control") == ["no-store"], expected
+        assert headers.get_all("WWW-Authenticate") == (["Bearer"] if expected == 401 else None), expected
+
+
 def main():
     wait_until_ready(ORIGIN)
     status, _, partners = request("/v1/partners?role=customer&after=BZ")
@@ -79,11 +99,8 @@ def main():
     assert saved["line"]["unit_price"] == "2490.00"
     assert post({**draft, "pieces": "11"})[0] == 409
     detail = f"{ORDERS}/{draft['id']}"
-    assert request(detail, origin=ORIGIN)[2] == saved
-    assert request(detail, bearer=None, origin=ORIGIN)[0] == 401
-    assert request(detail, bearer=token(subject="synthetic-reader"), origin=ORIGIN)[0] == 403
+    verify_order_read_boundary(detail, saved)
     foreign = (OTHER_TENANT, EXTERNAL_ORGANIZATION)
-    assert request(detail, scope=foreign, origin=ORIGIN)[0] == 404
     assert request(ORDERS, scope=foreign, origin=ORIGIN)[2] == {"items": [], "next_after": None}
     assert request(ORDERS, json.dumps(draft).encode(), scope=foreign, origin=ORIGIN)[0] == 403
     scoped_reader = token(subject="synthetic-admission-operator")

@@ -13,7 +13,7 @@ preview-execution-proof = ["dep:futures-util"]
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
-erp4us-owner-http = { workspace = true, features = ["hyper-transport"] }
+erp4us-owner-http = { workspace = true, features = ["hyper-transport", "response-headers"] }
 erp4us-partner-catalog.workspace = true
 erp4us-service-runtime.workspace = true
 futures-util = { version = "=0.3.32", optional = true }

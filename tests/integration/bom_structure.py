@@ -31,6 +31,7 @@ RELEASER, AUTHOR, READER = "synthetic-bom-releaser", "synthetic-bom-author", "sy
 BOMS = "/v1/manufacturing/boms"
 LEGACY_PLANNER = "synthetic-bom-planner"
 LEGACY = "/v1/manufacturing/bom-revisions"
+PLAN = "/v1/manufacturing/requirements:preview"
 
 
 def manufacturing_policy(directory):
@@ -171,8 +172,10 @@ def explosion_checks(call):
     expect(call, 404, "GET", query(sku="MACHINE-A", revision="Z"))
     expect(call, 404, "GET", query(sku="UNKNOWN"))
     # The legacy requirements preview explodes the same structure with the same result.
-    plan = expect(call, 200, "POST", "/v1/manufacturing/requirements:preview",
-                  {"sku": "MACHINE-A", "revision": "A", "pieces": "10"})
+    status, headers, plan = call("POST", PLAN, {"sku": "MACHINE-A", "revision": "A", "pieces": "10"},
+                                 subject=RELEASER, scope=A)
+    assert status == 200 and headers.get("cache-control") == "no-store"
+    assert "www-authenticate" not in headers
     assert {m["sku"]: m for m in plan["materials"]}["SCREW-M8"]["pieces"] == "360", plan["materials"]
     return ten
 
@@ -538,8 +541,25 @@ def revision_checks(call, md):
 
 
 def access_checks(call):
-    status, _, body = call("GET", BOMS, bearer=False)
+    status, headers, body = call("GET", BOMS, bearer=False)
     assert status == 401 and code(body) == "unauthenticated", (status, body)
+    assert headers.get("cache-control") == "no-store"
+    assert headers.get("www-authenticate") == "Bearer"
+
+    command = {"sku": "MACHINE-A", "revision": "A", "pieces": "10"}
+    for expected, subject, scope, bearer in (
+        (401, RELEASER, None, False),
+        (400, RELEASER, None, True),
+        (400, RELEASER, (TENANT, "invalid"), True),
+        (403, "synthetic-reader", A, True),
+        (403, RELEASER, (identity.OTHER_TENANT, COMPANY_A), True),
+        (404, READER, B, True),
+    ):
+        status, headers, body = call("POST", PLAN, command, subject=subject, scope=scope, bearer=bearer)
+        assert (status, body) == (expected, b""), (expected, status, body)
+        assert headers.get("cache-control") == "no-store", expected
+        assert headers.get("www-authenticate") == ("Bearer" if expected == 401 else None), expected
+
     for method, path, body in (("POST", BOMS, {"sku": "NOPE", "revision": "A"}), ("GET", f"{BOMS}?status=draft", None)):
         expect(call, 403, method, path, body, subject=READER)
     expect(call, 403, "POST", BOMS, {"sku": "NOPE", "revision": "A"}, subject="synthetic-bom-planner")

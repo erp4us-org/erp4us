@@ -14,6 +14,7 @@ use axum::{
     routing::get,
 };
 use erp4us_identity::{Auth, Denial, ORGANIZATION_HEADER, Scope, TENANT_HEADER};
+use erp4us_owner_http::set_no_store_bearer_headers;
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
@@ -99,13 +100,7 @@ fn routes<S: Records>(api: Api<S>) -> Router {
 
 async fn private_response(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if response.status() == StatusCode::UNAUTHORIZED {
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    }
+    set_no_store_bearer_headers(&mut response);
     response
 }
 
@@ -211,7 +206,7 @@ impl<S> Api<S> {
         }
         let tenant = scope_id(headers, TENANT_HEADER)?;
         let organization = scope_id(headers, ORGANIZATION_HEADER)?;
-        let scope = read.map_err(auth_status)?;
+        let scope = read.map_err(Denial::scoped_http_status)?;
         if (scope.tenant, scope.organization) != (tenant, organization)
             || (tenant, organization) != self.allowed_scope
             || scope.actor.is_nil()
@@ -221,17 +216,9 @@ impl<S> Api<S> {
         if let Some(permission) = operation {
             self.auth
                 .authorize(headers, permission)
-                .map_err(auth_status)?;
+                .map_err(Denial::scoped_http_status)?;
         }
         Ok(scope)
-    }
-}
-
-fn auth_status(denial: Denial) -> StatusCode {
-    match denial {
-        Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
-        Denial::InvalidScope => BAD_REQUEST,
-        Denial::Forbidden => StatusCode::FORBIDDEN,
     }
 }
 
