@@ -99,7 +99,7 @@ def exercise():
     for scope in FOREIGN_SCOPES:
         call(joined, origin=PROCUREMENT, subject=READER, scope=scope, statuses=(403,))
         assert call(explanation_path + zone, origin=PROCUREMENT, subject=READER,
-                    scope=scope, statuses=(403,)) is None
+                    scope=scope, statuses=(403,))["status"] == 403
         call(receipts + "/timing", origin=INVENTORY, subject=READER, scope=scope, statuses=(403,))
 
     def snapshot(endpoint=joined, owner_receipts=receipts):

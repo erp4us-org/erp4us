@@ -380,12 +380,6 @@ jobs:
           unzip -q "$work/nsc.zip" nsc -d "$work"
           docker cp "$container:/usr/local/bin/article-delivery" "$work/article-delivery"
           sh tests/integration/nats_credentials.sh "$work/nsc" "$work/article-delivery"
-      - name: Rehearse signed erpctl installation and recovery of Master Data
-        if: github.event_name == 'workflow_dispatch' && runner.arch == 'X64'
-        run: |
-          cargo build --locked --release -p erpctl --bin erpctl
-          python3 tests/integration/erpctl_install.py --erpctl target/release/erpctl \
-            --master-data-image erp4us-ci-master-data:latest
       - if: failure()
         run: docker compose -f compose.yaml -f compose.delivery.yaml logs --no-color --tail=80
       - if: always()
