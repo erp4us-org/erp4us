@@ -9,6 +9,7 @@ use axum::{
     routing::{get, post, put},
 };
 use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_owner_http::set_no_store_bearer_headers;
 use serde::de::DeserializeOwned;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -153,24 +154,12 @@ pub(crate) fn require(app: &App, headers: &HeaderMap, permission: &'static str) 
 }
 
 fn denial(denial: Denial) -> Response {
-    match denial {
-        Denial::Unauthenticated => (
-            [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-            problem(
-                StatusCode::UNAUTHORIZED,
-                "A valid bearer access token is required",
-            ),
-        )
-            .into_response(),
-        Denial::InvalidScope => problem(
-            StatusCode::BAD_REQUEST,
-            "Valid tenant and organization headers are required",
-        ),
-        Denial::Forbidden => problem(
-            StatusCode::FORBIDDEN,
-            "Operation not permitted in the requested scope",
-        ),
-    }
+    let detail = match denial {
+        Denial::Unauthenticated => "A valid bearer access token is required",
+        Denial::InvalidScope => "Valid tenant and organization headers are required",
+        Denial::Forbidden => "Operation not permitted in the requested scope",
+    };
+    problem(denial.scoped_http_status(), detail)
 }
 
 async fn authorize(
@@ -178,14 +167,15 @@ async fn authorize(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let response = match auth.authorize(request.headers(), permission) {
+    let mut response = match auth.authorize(request.headers(), permission) {
         Ok(scope) => {
             request.extensions_mut().insert(scope);
             next.run(request).await
         }
         Err(error) => denial(error),
     };
-    no_store(response)
+    set_no_store_bearer_headers(&mut response);
+    response
 }
 
 async fn ready(State(app): State<App>) -> StatusCode {
@@ -268,6 +258,10 @@ pub(crate) fn router(app: App) -> Router {
         .route(
             "/v1/documents/{id}/versions/{version}/purchase-orders/{purchase_order_id}/mail-evidence",
             get(crate::mail_evidence::read).route_layer(guard("documents.version.read")),
+        )
+        .route(
+            "/v1/documents/{id}/versions/{version}/purchase-orders/{purchase_order_id}/pdf-evidence",
+            get(crate::pdf_evidence::read).route_layer(guard("documents.version.read")),
         )
         .route(
             "/v1/documents/{id}/audit",

@@ -1876,11 +1876,14 @@ components:
             - type: 'null'
           description: Optional verified EML source; omit for manually entered or corrected evidence.
         pdf_source:
-          $ref: '#/components/schemas/SupplierConfirmationPdfSource'
+          oneOf:
+            - $ref: '#/components/schemas/SupplierConfirmationPdfSource'
+            - type: 'null'
       not:
         required: [mail_source, pdf_source]
         properties:
           mail_source: { type: object }
+          pdf_source: { type: object }
     SupplierConfirmationMailSource:
       type: object
       additionalProperties: false

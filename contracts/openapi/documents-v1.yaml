@@ -300,7 +300,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/PurchaseOrderPdfEvidence' }
         '404': { description: The version or required readable purchase-order link is unavailable to the caller }
-        '503': { description: Owner, storage or extraction capacity is unavailable }
+        '503': { description: 'Owner, storage or extraction capacity is unavailable' }
         default: { $ref: '#/components/responses/Failure' }
   /v1/documents/{id}/links/{kind}/{entity}:
     parameters:

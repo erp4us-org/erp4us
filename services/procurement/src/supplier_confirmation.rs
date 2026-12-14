@@ -4,7 +4,7 @@ use crate::{
     delivery_date::DeliveryDate,
     material_plan::{canonical_id, canonical_uuid, pieces},
     purchase_batch::{Batch, ConfirmationLine, IssueFailure},
-    supplier_confirmation_mail::MailSource,
+    supplier_confirmation_source::{MailSource, PdfSource, Source},
     terms::{RequestedDelivery, Supplier},
 };
 use mongodb::bson::DateTime;
@@ -40,17 +40,23 @@ pub(super) struct Command {
     // command shape readable by older binaries.
     #[serde(default, skip_serializing)]
     pub(super) mail_source: Option<MailSource>,
+    #[serde(default, skip_serializing)]
+    pub(super) pdf_source: Option<PdfSource>,
 }
 
 impl Command {
+    pub(super) fn source(&self) -> Option<Source<'_>> {
+        self.mail_source
+            .as_ref()
+            .map(Source::Mail)
+            .or_else(|| self.pdf_source.as_ref().map(Source::Pdf))
+    }
+
     pub(super) fn validate(&self, target: Target) -> Result<(), IssueFailure> {
         let evidence =
             Confirmation::parse(&self.source_excerpt).map_err(|_| IssueFailure::Invalid)?;
         if self.expected_revision < 0
-            || self
-                .mail_source
-                .as_ref()
-                .is_some_and(|source| !source.valid())
+            || !valid_sources(self.mail_source.as_ref(), self.pdf_source.as_ref())
             || !evidence.unrecognized_lines.is_empty()
             || evidence.supplier_code.value.as_ref() != Some(&self.supplier_code)
             || evidence.purchase_order_id.value != Some(target.purchase_order_id)
@@ -73,6 +79,15 @@ impl Command {
             return Err(IssueFailure::Conflict);
         }
         Ok(())
+    }
+}
+
+fn valid_sources(mail: Option<&MailSource>, pdf: Option<&PdfSource>) -> bool {
+    match (mail, pdf) {
+        (None, None) => true,
+        (Some(source), None) => source.valid(),
+        (None, Some(source)) => source.valid(),
+        (Some(_), Some(_)) => false,
     }
 }
 
@@ -133,6 +148,8 @@ pub(super) struct Recorded {
     recorded_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) mail_source: Option<MailSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pdf_source: Option<PdfSource>,
 }
 
 impl Recorded {
@@ -169,10 +186,7 @@ impl Recorded {
             || self.revision < 1
             || Some(self.revision) != command.expected_revision.checked_add(1)
             || self.confirmed_delivery_date != command.confirmed_delivery_date
-            || self
-                .mail_source
-                .as_ref()
-                .is_some_and(|source| !source.valid())
+            || !valid_sources(self.mail_source.as_ref(), self.pdf_source.as_ref())
             || command.confirmed_pieces != ordered_pieces
             || delivery_date(&self.confirmed_delivery_date).is_none()
             || !(issued_at..=DateTime::now()).contains(&recorded_at)
@@ -201,6 +215,7 @@ impl State {
                 .try_to_rfc3339_string()
                 .map_err(|_| IssueFailure::Unavailable)?,
             mail_source: command.mail_source.clone(),
+            pdf_source: command.pdf_source.clone(),
         })
     }
 }

@@ -249,6 +249,7 @@ impl Store {
         let scope = scoped_plan(identity.into(), target.plan_id);
         let mut stored_command = command.clone();
         let mail_source = stored_command.mail_source.take();
+        let pdf_source = stored_command.pdf_source.take();
         if let Some(record) = self
             .0
             .find_one(doc! {"scope": &scope, "command.command_id": command.command_id.to_string()})
@@ -261,6 +262,7 @@ impl Store {
                 || record.target != target
                 || record.command != stored_command
                 || record.result.mail_source != mail_source
+                || record.result.pdf_source != pdf_source
             {
                 return Err(TransactionError::Rule(IssueFailure::Conflict));
             }

@@ -11,7 +11,7 @@ use crate::{
         Command, Confirmation, Recorded, Review, ReviewV2, State as ConfirmationState, StateV2,
         Target,
     },
-    supplier_confirmation_mail::DocumentsOwner,
+    supplier_confirmation_source::DocumentsOwner,
     supplier_confirmation_store::{CommitmentEvidence, Save},
     terms::RequestedDelivery,
 };
@@ -381,7 +381,7 @@ async fn apply(
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     command.validate(target)?;
     let deadline = Instant::now() + SAVE_TIMEOUT;
-    if let Some(source) = &command.mail_source {
+    if let Some(source) = command.source() {
         documents
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
             .verify(
