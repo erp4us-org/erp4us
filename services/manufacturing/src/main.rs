@@ -145,17 +145,7 @@ async fn serve(database: Database) -> io::Result<()> {
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/health/ready",
-            get(move || async move {
-                if probe_lifecycle
-                    .readiness(READY_DEADLINE, async || ping.check().await)
-                    .await
-                    .is_ok()
-                {
-                    StatusCode::NO_CONTENT
-                } else {
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
-            }),
+            get(move || async move { ready(&probe_lifecycle, &ping).await }),
         )
         .route("/v1/manufacturing/products", get(products))
         .route("/v1/manufacturing/requirements:preview", post(plan))
@@ -203,6 +193,18 @@ async fn serve(database: Database) -> io::Result<()> {
             lifecycle.begin_shutdown();
         })
         .await
+}
+
+async fn ready(lifecycle: &Lifecycle, ping: &Ping) -> StatusCode {
+    if lifecycle
+        .readiness(READY_DEADLINE, async || ping.check().await)
+        .await
+        .is_ok()
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
 }
 
 async fn seed(catalogs: Collection<Record>) -> io::Result<()> {
@@ -344,6 +346,37 @@ async fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn readiness_is_unavailable_during_startup_mongo_stall_and_shutdown() {
+        // Accept TCP connections without completing MongoDB's handshake.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!(
+            "mongodb://{}/?serverSelectionTimeoutMS=10000",
+            stalled.local_addr().unwrap()
+        );
+        let client = mongo::open_client(&uri, MONGO_DEADLINE).await.unwrap();
+        let ping = Ping::new(client.database("manufacturing"));
+        let lifecycle = Lifecycle::default();
+        assert_eq!(
+            ready(&lifecycle, &ping).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        assert!(lifecycle.mark_started());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), ready(&lifecycle, &ping))
+                .await
+                .expect("readiness must return before MongoDB's own selection deadline"),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        lifecycle.begin_shutdown();
+        assert_eq!(
+            ready(&lifecycle, &ping).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     #[test]
     fn execution_requires_the_proof_feature_and_exact_runtime_opt_in() {

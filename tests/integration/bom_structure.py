@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -43,7 +44,7 @@ def manufacturing_policy(directory):
 
 
 @contextmanager
-def manufacturing(mongo_uri, master_port, directory, log="manufacturing.log"):
+def manufacturing(mongo_uri, master_port, directory, log="manufacturing.log", *, stop_signal=signal.SIGTERM):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -65,9 +66,29 @@ def manufacturing(mongo_uri, master_port, directory, log="manufacturing.log"):
                 except OSError:
                     assert proc.poll() is None and monotonic() < deadline, output.read_text()
                     sleep(0.1)
+            for kind in ("live", "ready"):
+                status, headers, body = Client(port)("GET", f"/health/{kind}", scope=None, bearer=False)
+                assert (status, headers.get("cache-control"), body) == (204, "no-store", b""), kind
             yield port
+            proc.send_signal(stop_signal)
+            assert proc.wait(timeout=10) == 0, f"Manufacturing failed to drain on {stop_signal.name} ({log})"
         finally:
-            proc.kill()
+            if proc.poll() is None:
+                proc.kill()
+
+
+def startup_errors():
+    cases = (
+        ({}, "MANUFACTURING_MONGODB_URI is required"),
+        ({"MANUFACTURING_MONGODB_URI": "bad://synthetic-uri-marker@localhost"},
+         "invalid MongoDB client configuration"),
+        ({"MANUFACTURING_MONGODB_URI": "mongodb://127.0.0.1:1"}, "ERP4US_IDENTITY_POLICY is required"),
+    )
+    for settings, expected in cases:
+        failed = subprocess.run([str(BINARY)], env={"PATH": os.environ["PATH"], **settings},
+                                timeout=8, capture_output=True, text=True)
+        assert failed.returncode == 1 and expected in failed.stderr, expected
+        assert "synthetic-uri-marker" not in failed.stdout + failed.stderr
 
 
 def code(body):
@@ -713,6 +734,7 @@ def sdk_reads(reader, port, directory):
 
 def main():
     assert BINARY.exists(), f"Build {BINARY} first"
+    startup_errors()
     sdk_reader = build_sdk_reader()
     with TemporaryDirectory() as directory, fixture_replica_databases(
         {"master": "master_data", "manufacturing": "manufacturing"}
@@ -746,7 +768,8 @@ def main():
                             for key, (path, actor) in reads.items()}
         # Restart both owners: released structures, drafts and live facts survive and answer identically.
         with master_data(uris["master"], directory, None, log="master-data-restart.log") as md_port:
-            with manufacturing(uris["manufacturing"], md_port, directory, "restart.log") as port:
+            with manufacturing(uris["manufacturing"], md_port, directory, "restart.log",
+                               stop_signal=signal.SIGINT) as port:
                 call = Client(port)
                 for key, (path, actor) in reads.items():
                     assert expect(call, 200, "GET", path, subject=actor) == snapshot[key], key

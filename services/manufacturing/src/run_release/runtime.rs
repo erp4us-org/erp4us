@@ -112,7 +112,9 @@ pub(crate) async fn completion_relay(
     let result = async {
         let relay = Relay::open(&store, tenant, organization)
             .await
-            .map_err(|_| io::Error::other("Could not initialize Manufacturing completion outbox"))?;
+            .map_err(|_| {
+                io::Error::other("Could not initialize Manufacturing completion outbox")
+            })?;
         tracing::info!("Manufacturing completion relay started");
         relay.run(&broker.jetstream(READ_LIMIT), shutdown).await
     }

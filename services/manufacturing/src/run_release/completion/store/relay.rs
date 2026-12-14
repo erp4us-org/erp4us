@@ -10,7 +10,7 @@ use mongodb::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
-#[cfg(feature = "preview-execution-proof")]
+#[cfg(any(test, feature = "preview-execution-proof"))]
 use std::{io, time::Duration};
 
 const PENDING_INDEX: &str = "scoped_pending_completion";
@@ -131,7 +131,7 @@ impl<'a> Relay<'a> {
         }))
     }
 
-    #[cfg(feature = "preview-execution-proof")]
+    #[cfg(any(test, feature = "preview-execution-proof"))]
     pub(in crate::run_release) async fn run(
         &self,
         jetstream: &JetStream,

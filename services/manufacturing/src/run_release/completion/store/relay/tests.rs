@@ -9,8 +9,12 @@ use crate::run_release::{
     store::tests::fixture_options,
 };
 use erp4us_messaging::{ConnectOptions, Connection, Contract, Delivery, stream};
-use mongodb::Client;
-use std::{num::NonZeroU16, time::Duration};
+use mongodb::{
+    Client,
+    event::{EventHandler, command::CommandEvent},
+};
+use std::{num::NonZeroU16, sync::Arc};
+use tokio::sync::Notify;
 
 async fn connect() -> JetStream {
     let port: NonZeroU16 = std::env::var("MANUFACTURING_COMPLETION_TEST_NATS_PORT")
@@ -46,7 +50,7 @@ async fn record(store: &Store, fixture: Release, completion_command: u128) -> (R
 #[tokio::test]
 #[ignore = "requires a dedicated loopback test replica set and empty JetStream"]
 async fn relay_keeps_pending_until_ack_and_recovers_duplicate_after_restart() {
-    let options = fixture_options().await;
+    let mut options = fixture_options().await;
     let client = Client::with_options(options.clone()).unwrap();
     let store = Store::open(client.default_database().unwrap())
         .await
@@ -148,7 +152,7 @@ async fn relay_keeps_pending_until_ack_and_recovers_duplicate_after_restart() {
         original.stamp.message
     );
 
-    let replacement = Client::with_options(options).unwrap();
+    let replacement = Client::with_options(options.clone()).unwrap();
     let recovered = Store::open(replacement.default_database().unwrap())
         .await
         .unwrap();
@@ -180,20 +184,37 @@ async fn relay_keeps_pending_until_ack_and_recovers_duplicate_after_restart() {
         Outcome::Replay(original)
     );
 
-    assert_eq!(
-        relay.publish_next(&replacement_jetstream).await.unwrap(),
-        Some(Published {
-            sequence: 2,
-            duplicate: false,
-            marked: true
+    // Request shutdown after the second ACK, as MongoDB starts marking the row.
+    // The relay must finish that update before returning.
+    let shutdown = Arc::new(Notify::new());
+    let request_shutdown = shutdown.clone();
+    options.command_event_handler = Some(EventHandler::async_callback(move |event| {
+        let request_shutdown = request_shutdown.clone();
+        Box::pin(async move {
+            if matches!(event, CommandEvent::Started(event) if event.command_name == "update") {
+                request_shutdown.notify_one();
+                tokio::task::yield_now().await;
+            }
         })
-    );
+    }));
+    let draining = Client::with_options(options).unwrap();
+    let draining_store = Store::open(draining.default_database().unwrap())
+        .await
+        .unwrap();
+    let draining_relay = Relay::open(&draining_store, run.tenant, run.organization)
+        .await
+        .unwrap();
+    timeout(
+        READ_LIMIT * 4,
+        draining_relay.run(&replacement_jetstream, shutdown.notified()),
+    )
+    .await
+    .expect("relay must stop after finishing its acknowledged update")
+    .unwrap();
     let wire = stream.get_raw_message(2).await.unwrap();
     assert_eq!(wire.payload.as_ref(), second.envelope.as_bytes());
-    assert_eq!(
-        relay.publish_next(&replacement_jetstream).await.unwrap(),
-        None
-    );
+    assert_eq!(stream.get_info().await.unwrap().state.messages, 2);
+    assert!(draining_relay.next_pending().await.unwrap().is_none());
     for foreign in [foreign_org, foreign_tenant] {
         let row = recovered
             .completions
