@@ -181,7 +181,7 @@ async fn relay_keeps_pending_until_ack_and_recovers_duplicate_after_restart() {
             )
             .await
             .unwrap(),
-        Outcome::Replay(original)
+        Outcome::Replay(original.clone())
     );
 
     // Request shutdown after the second ACK, as MongoDB starts marking the row.
