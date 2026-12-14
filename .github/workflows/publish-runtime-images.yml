@@ -1,0 +1,187 @@
+name: Publish runtime images
+# Build every backend runtime image from one commit, push it to GHCR tagged with that
+# commit SHA and record the digests in images.json / images.lock for erp4us-platform.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run per commit, so every main commit is published; the moving main tag only
+  # follows the current main head (see the images job).
+  group: publish-runtime-images-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CACHE_NAMESPACE: v1
+  REPOSITORY_PREFIX: ghcr.io/erp4us-org/erp4us-runtime-
+
+jobs:
+  services:
+    if: github.repository == 'erp4us-org/erp4us'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      names: ${{ steps.catalog.outputs.names }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Read every runtime from the service catalog
+        id: catalog
+        run: |
+          python3 scripts/quality/service_catalog.py > /dev/null
+          printf 'names=%s\n' "$(jq -c '[.[].service]' services/catalog.json)" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: services
+    name: image (${{ matrix.service }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+      SERVICE: ${{ matrix.service }}
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.services.outputs.names) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          version: v28.5.2
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+          set-host: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          version: v0.31.1
+          cache-binary: false
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - run: sh scripts/install-dependency-scanner.sh trivy "$RUNNER_TEMP/tools"
+      # The same build, checks and scan as CI's compose-images job, sharing its cache scope.
+      - name: Build, verify and scan the exact runtime
+        uses: ./.github/actions/runtime-image
+        with:
+          service: ${{ matrix.service }}
+          arch: amd64
+          evidence-suffix: -publish
+          candidate-input: ${{ runner.temp }}/runtime
+          cache-from: type=gha,scope=${{ matrix.service }}-${{ env.CACHE_NAMESPACE }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,ignore-error=true,scope={0}-{1}', matrix.service, env.CACHE_NAMESPACE) || '' }}
+      - name: Check the Registry ledger command
+        if: matrix.service == 'registry'
+        run: |
+          # Without a configuration the command must fail on the ledger path, not as unknown.
+          if output=$(docker run --rm --pull never --network none --read-only --cap-drop ALL \
+              erp4us-ci-registry:latest provision-model-ledger 2>&1); then
+            echo 'provision-model-ledger succeeded without a configuration' >&2
+            exit 1
+          fi
+          printf '%s\n' "$output"
+          grep -F 'model.budget.ledger_file' <<< "$output"
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the exact scanned manifest and read it back
+        id: push
+        run: |
+          set -euo pipefail
+          repository="$REPOSITORY_PREFIX$SERVICE"
+          digest=$(cat "$RUNNER_TEMP/runtime/image-digest.txt")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          skopeo --version
+          skopeo copy --retry-times 3 --preserve-digests --override-os linux --override-arch amd64 \
+            "oci-archive:$RUNNER_TEMP/runtime/image.oci.tar" "docker://$repository:$GITHUB_SHA"
+          remote="sha256:$(skopeo inspect --raw "docker://$repository:$GITHUB_SHA" | sha256sum | cut -d ' ' -f1)"
+          test "$remote" = "$digest"
+          mkdir "$RUNNER_TEMP/published"
+          printf '%s=%s:%s@%s\n' "$SERVICE" "$repository" "$GITHUB_SHA" "$digest" > "$RUNNER_TEMP/published/$SERVICE.lock"
+          printf 'repository=%s\ndigest=%s\n' "$repository" "$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ steps.push.outputs.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-${{ matrix.service }}
+          path: ${{ runner.temp }}/published
+          if-no-files-found: error
+          retention-days: 1
+
+  images:
+    needs: [services, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: published-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/published
+      - name: Write images.json and images.lock
+        env:
+          NAMES: ${{ needs.services.outputs.names }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/runtime-images"
+          mkdir "$out"
+          test "$(find "$RUNNER_TEMP/published" -type f | wc -l)" = "$(jq length <<< "$NAMES")"
+          for name in $(jq -r '.[]' <<< "$NAMES"); do
+            line=$(cat "$RUNNER_TEMP/published/$name.lock")
+            pattern="^$name=${REPOSITORY_PREFIX//./\\.}$name:$GITHUB_SHA@sha256:[0-9a-f]{64}$"
+            [[ "$line" =~ $pattern ]]
+            printf '%s\n' "$line" >> "$out/images.lock"
+          done
+          jq -Rn --arg commit "$GITHUB_SHA" --arg ref "$GITHUB_REF" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
+            '{schema_version: 1, repository: "erp4us-org/erp4us", commit: $commit, ref: $ref, run: $run,
+              platform: "linux/amd64",
+              images: ([inputs | capture("^(?<k>[^=]+)=(?<v>.+)$") | {(.k): .v}] | add)}' \
+            < "$out/images.lock" > "$out/images.json"
+          {
+            printf '## Runtime images for %s\n\n```\n' "$GITHUB_SHA"
+            cat "$out/images.lock"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-images-${{ github.sha }}
+          path: ${{ runner.temp }}/runtime-images
+          if-no-files-found: error
+          retention-days: 90
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: github.ref == 'refs/heads/main'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move the main tags to this set if it is still the main head
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "main moved on to $head; leaving the main tags to its run"
+            exit 0
+          fi
+          while IFS='=' read -r name reference; do
+            skopeo copy --retry-times 3 --preserve-digests \
+              "docker://${reference%%:*}@${reference##*@}" "docker://$REPOSITORY_PREFIX$name:main"
+          done < "$RUNNER_TEMP/runtime-images/images.lock"
