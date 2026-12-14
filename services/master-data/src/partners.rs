@@ -480,6 +480,19 @@ pub(crate) async fn find(
     }
 }
 
+pub(crate) async fn check_document_attachment(
+    state: State<Store>,
+    scope: Extension<Scope>,
+    id: Path<String>,
+) -> Response {
+    let response = find(state, scope, id).await;
+    if response.status() == StatusCode::OK {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        response
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetAddresses {

@@ -1,6 +1,6 @@
 [package]
 name = "documents"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 axum = "=0.8.9"
+cfb = "=0.17.0"
 erp4us-identity.workspace = true
 erp4us-s3.workspace = true
 erp4us-service-runtime.workspace = true

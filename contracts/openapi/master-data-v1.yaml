@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.9.0
+  version: 0.10.0
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -1943,6 +1943,24 @@ paths:
           content:
             application/json:
               schema: { $ref: ../schemas/partner-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/partners/{id}/document-attach-check:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/PartnerId'
+    get:
+      operationId: checkPartnerDocumentAttachment
+      description: Requires master-data.partner.read and master-data.partner.details.write. Checks a saved partner of any role in the verified scope. Does not change the partner or create a document link.
+      responses:
+        '204':
+          description: This partner may be linked by the caller. The decision applies only to this request.
+          headers:
+            Cache-Control: { required: true, schema: { type: string, const: no-store } }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }

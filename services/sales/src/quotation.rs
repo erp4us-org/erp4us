@@ -24,6 +24,10 @@ pub(crate) fn router() -> Router<Sales> {
     Router::new()
         .route("/v1/sales/quotations", get(list).post(create))
         .route("/v1/sales/quotations/{id}", get(detail).put(update))
+        .route(
+            "/v1/sales/quotations/{id}/document-attach-check",
+            get(check_document_attachment),
+        )
         .route("/v1/sales/quotations/{id}/issue", post(issue))
         .route("/v1/sales/quotations/{id}/accept", post(accept))
         .route("/v1/sales/quotations/{id}/decline", post(decline))
@@ -251,6 +255,22 @@ async fn detail(
     Ok(Json(
         saved.view(OffsetDateTime::now_utc()).map_err(storage)?,
     ))
+}
+
+async fn check_document_attachment(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, StatusCode> {
+    let verified = scope(&app.auth, &headers, READ)?;
+    scope(&app.auth, &headers, WRITE_DRAFT)?;
+    check_id(id)?;
+    app.orders
+        .get_quotation(verified, id)
+        .await
+        .map_err(storage)?
+        .map(|_| StatusCode::NO_CONTENT)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn list(

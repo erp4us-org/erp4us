@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 1.0.0
+  version: 1.1.0
   description: Scoped quotations and orders with whole-piece, EUR-priced catalog lines. The opt-in partial-order reference is separate from the single-line and ship-complete operations. Confirmation commits the commercial snapshot and pending line facts, not an inventory reservation.
 security:
   - AccessToken: []
@@ -75,6 +75,21 @@ paths:
         '409': { $ref: '#/components/responses/QuotationConflict' }
         '422': { description: 'Invalid customer, product revision or quantity' }
         default: { $ref: '#/components/responses/QuotationFailure' }
+  /v1/sales/quotations/{id}/document-attach-check:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: checkSalesQuotationDocumentAttachment
+      description: Requires sales.quotation.read and sales.quotation.draft.write. Checks the saved quotation in the verified scope, regardless of lifecycle state. This request does not change the quotation or create a document link.
+      responses:
+        '204': { $ref: '#/components/responses/DocumentAttachmentAllowed' }
+        '400': { description: Invalid scope or ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing a required scoped grant }
+        '404': { $ref: '#/components/responses/QuotationMissing' }
+        '503': { description: Storage unavailable }
   /v1/sales/quotations/{id}/issue:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -280,6 +295,21 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing exact permission in this scope }
         '404': { description: No matching order in this organization }
+        '503': { description: Storage unavailable }
+  /v1/sales/orders/{id}/document-attach-check:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: checkSalesOrderDocumentAttachment
+      description: Requires sales.order.read and sales.order.draft.create. Checks a saved order in the verified scope, including a confirmed order. This request does not change the order or create a document link.
+      responses:
+        '204': { $ref: '#/components/responses/DocumentAttachmentAllowed' }
+        '400': { description: Invalid scope or ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing a required scoped grant }
+        '404': { description: No matching order in the verified scope }
         '503': { description: Storage unavailable }
   /v1/sales/orders/{id}/confirmation:
     post:
@@ -521,6 +551,10 @@ components:
   headers:
     DispatchNoStore: { required: true, schema: { type: string, const: no-store } }
   responses:
+    DocumentAttachmentAllowed:
+      description: This saved record may be linked by the caller. The decision applies only to this request.
+      headers:
+        Cache-Control: { required: true, schema: { type: string, const: no-store } }
     PartialOrder:
       description: Scoped multi-line Sales snapshot. A create replay returns the original draft with its original line IDs.
       content:

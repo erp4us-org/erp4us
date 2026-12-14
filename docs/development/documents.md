@@ -38,10 +38,85 @@ POST /v1/documents/{document}/versions/1/download-grants → {grant, redeem_path
 POST /v1/documents/downloads/{id} {"grant":"…"}  → the verified bytes + X-Document-Sha256
 ```
 
+## Business references and UI handoff
+
+A buyer can save the original supplier email against both the saved supplier
+quotation and the issued purchase order. A reader who can open only the
+quotation cannot see the shared document or its history through the quotation
+filter or a direct link. For a service-only order, attach to the Sales order
+without looking up a warehouse or manufacturing run.
+
+| `kind` | Scoped owner read (GET 200) | Additional grant for the attach decision (GET 204) |
+| --- | --- | --- |
+| `article` | `GET /v1/articles/{id}` · `master-data.article.read` | `master-data.article.rename` |
+| `sales-quotation` | `GET /v1/sales/quotations/{id}` · `sales.quotation.read` | `sales.quotation.draft.write` |
+| `sales-order` | `GET /v1/sales/orders/{id}` · `sales.order.read` | `sales.order.draft.create` |
+| `supplier-quotation` | `GET /v1/procurement/supplier-quote-drafts/{id}/policy-versioned` · `procurement.supplier-quote-draft.read` | `procurement.supplier-quote-draft.write` |
+| `configured-supplier-quotation` | `GET /v1/procurement/supplier-quote-drafts/{id}/configured-units` · `procurement.supplier-quote-draft.read` | `procurement.supplier-quote-draft.write` |
+| `purchase-order` | `GET /v1/procurement/purchase-orders/{id}` · `procurement.purchase-order.read` | `procurement.purchase-order.issue` |
+| `partner` | `GET /v1/partners/{id}` · `master-data.partner.read` | `master-data.partner.details.write` |
+| `stock-run-completion` | `GET /v1/manufacturing/stock-runs/{id}/completion` · `manufacturing.stock-run.read` | `manufacturing.stock-run.complete` |
+
+Append `/document-attach-check` to the owner read path, except for
+`supplier-quotation`, where the decision path omits `/policy-versioned`.
+Both the read grant and the additional grant apply to the attach check. The
+decision checks the saved object and current grants without changing it or
+performing its business command. The Sales order kind covers `/v1/sales/orders`;
+the purchase kind covers v1 issued order UUIDs. Supplier quote namespaces are
+distinct even when the same UUID is used. The stock run kind covers standalone
+completed whole-EA runs. Exact-v2 purchase orders, partial Sales orders,
+measured runs and composite BOM or production release keys have no mapping.
+
+For a reusable UI component, take `{kind, id}` from the open owner record. Pass
+the selected scope on **every** Documents request. Load
+`GET /v1/documents?entity_kind=supplier-quotation&entity_id=<draft UUID>`,
+following `next_cursor` even after an empty page. Use the same component on the
+linked order or partner page with its own reference. The list does not imply
+write permission. Surface a hidden reference without naming which owner denied
+it, distinguish an outage from an empty list, and refresh after a 409.
+
+Example stage declaration for the following 130-byte file (UTF-8, LF line
+endings and a final newline):
+
+```text
+From: buyer@example.invalid
+Date: Mon, 14 Dec 2026 10:00:00 +0000
+Subject: Quote confirmation
+
+Confirmed for the frozen quantity.
+```
+
+```json
+{
+  "command_id": "save-supplier-email-1",
+  "file_name": "supplier-confirmation.eml",
+  "media_type": "message/rfc822",
+  "size_bytes": 130,
+  "sha256": "67570d819aae58cf1f2c99d5ad8b98567334b9705eafd8fe09fee11c41b6f127",
+  "document": {
+    "title": "Original supplier confirmation",
+    "references": [
+      {"kind": "supplier-quotation", "id": "30c9748a-99e0-4b79-a841-72168b19cc1f"},
+      {"kind": "purchase-order", "id": "72b1be8d-8070-4b28-a03e-b4067a76c063"}
+    ]
+  }
+}
+```
+
+Send the unmodified file to `content_path` using its declared media type, then
+finalize. Keep the command ID stable across retries of the same declaration.
+Use `expected_version` to add an immutable version and `expected_revision` to
+edit links or metadata. Download by posting the grant in the body to
+`redeem_path`, with the same actor and scope. Keep grants out of URLs and logs.
+Offer native mail as a file download: do not render it, open it automatically
+or fetch remote images. Distinguish invalid or unsupported content (422), a
+size limit (413) and a retryable outage or busy verifier (503).
+
 ## Rules
 
 - **Owner permissions.** Documents forwards the verified scope headers and caller's bearer over the configured private owner connection. Every current reference must pass the owner's read check for metadata, history, directory results and download. A change to links or content also requires the owner's separate attach check on all affected references. A scope-wide directory grant only permits traversal; hidden rows are skipped, and an unavailable owner fails the page closed. Follow `next_cursor` even after an empty page. Cursors expire after 15 minutes and are scoped to the requester and query.
-- **Verified content.** The declared media type must match the upload header. Accept PDF, PNG, JPEG, UTF-8 plain text/CSV and JSON; verify byte count, SHA-256 and the format checks before storing and at finalize. Download verifies the immutable release's length and hash before serving as an attachment. These format checks do not approve document content or scan for malware.
+- **Verified content.** The declared media type must match the upload header. Accept PDF, PNG, JPEG, UTF-8 plain text/CSV, JSON and the bounded native mail subset below. Verify byte count, SHA-256 and format before storing and at finalize. Download verifies the immutable release's length and hash before serving as an attachment with `nosniff` and `no-store`. These format checks do not approve document content or scan for malware.
+- **Native mail.** `.eml` (`message/rfc822`) needs a newline-delimited outer header block of at most 64 KiB, lines of at most 998 bytes, one nonempty `From` and `Date`, and a blank separator. `.msg` (`application/vnd.ms-outlook`) needs a strict CFB container and top-level Outlook mail (`IPM.Note` or a supported subclass) properties; the maximum is 4 MiB even when the general limit is higher. Other OLE documents and non-mail Outlook objects are rejected. MIME parts, MSG body streams and attachment payloads are not interpreted or extracted. ZIP, Office documents, `.mbox`, `.pst` and arbitrary `application/octet-stream` are unsupported.
 - **Immutable versions.** Finalize writes the document, the next version and the audit row in one MongoDB transaction. Exactly one competing upload can publish the same next version. A retry of that upload returns its released version alongside the current readable document. A concurrent metadata/link edit asks the caller to retry finalization against the current references.
 - **Short-lived downloads.** A random path ID identifies the Documents URL; a separate secret in the POST body, the same actor and scope, and current owner authorization are required. The secret is stored only as a hash; the default lifetime is 60 seconds. No URL points to S3. Cross-scope use returns 404, and a copied grant in the same scope also records a denial.
 - **Interrupted uploads.** The default expiry is 15 minutes. Upload status reports expiry even if cleanup is still waiting for a write claim to end. Each write claim reserves an unused key. Retries after uncertain storage results allocate another key (up to eight claims per upload). A replaced claim cannot complete or overwrite the replacement. Cleanup atomically marks expired, unreleased uploads abandoned, deletes their exact keys, and retries after a delay. Each bounded cleanup batch handles never-tried and least recently attempted rows first, using a timestamp in MongoDB that survives restart. A failed delete leaves the row eligible for retry and does not prevent attempts on its other unpublished keys. Superseded write keys remain eligible after a successful release and periodic rechecks catch later PUT completions. No cleanup path selects the key of a released version.
@@ -79,7 +154,16 @@ timeouts and unexpected responses fail closed as 503. Enable `attach_path` after
 Master Data supports the decision; remove the setting before rolling that owner
 back to keep Article-backed reads available while disabling new attachments.
 
-Documents uses [`erp4us-s3` pinned at `e5a1034`](https://github.com/erp4us-org/erp4us-sdk/tree/e5a1034f11f2c30d913e8af72308d16025673c8f/crates/erp4us-s3) (Apache-2.0) over the existing AWS SDK dependencies. Each operation has one attempt; the connect deadline is 3 seconds and the operation deadline is 15 seconds, including the full GET body. If a PUT result is uncertain, repeat the Documents content request within the upload lifetime; Documents reconciles the claim and uses a fresh key when another PUT is needed. Roll back the Documents adapter and Cargo dependency/lock change together. The bucket, keys, Mongo records and API are compatible without data conversion.
+Use the table above to configure each enabled kind on its trusted private
+listener. For `purchase-order`, for example, use `host: procurement`,
+`port: 8094`, `path: /v1/procurement/purchase-orders/{id}` and
+`attach_path: /v1/procurement/purchase-orders/{id}/document-attach-check`.
+Deploy the new owner routes before adding configuration. For existing linked
+documents keep their read routes available during rollback: removing a kind
+hides its linked documents until restored. Removing only its attach path
+keeps reads available while disabling new links and content writes.
+
+Documents uses [`erp4us-s3` 0.1.0 at `b9d199c`](https://github.com/erp4us-org/erp4us-sdk/tree/b9d199c90e54e9912615c04dd6e3227b2cea4e38/crates/erp4us-s3) (Apache-2.0) over the existing AWS SDK dependencies. Its `erp4us-identity` 0.1.0 and `erp4us-service-runtime` 0.2.0 resolve to the same exact Git revision. Each S3 operation has one attempt; the connect deadline is 3 seconds and the operation deadline is 15 seconds, including the full GET body. If a PUT result is uncertain, repeat the Documents content request within the upload lifetime; Documents reconciles the claim and uses a fresh key when another PUT is needed. Roll back dependency manifests and lock together. The bucket, keys and Mongo records need no data conversion.
 
 ## Retention, audit and recovery
 
@@ -90,8 +174,9 @@ Documents uses [`erp4us-s3` pinned at `e5a1034`](https://github.com/erp4us-org/e
 ## Run and test locally
 
 ```
-cargo build --locked -p documents -p master-data
+cargo build --locked -p documents -p master-data -p sales -p procurement
 python3 tests/integration/documents.py
+python3 tests/integration/documents_business.py
 ```
 
 Run from the repository root with Docker and synthetic data. The existing CI
@@ -101,14 +186,23 @@ real Master Data and Documents binaries. It checks read-only and foreign-scope
 denials, owner permission withdrawal, competing and immutable versions, and
 interrupted writes with retry and orphan cleanup. With `jsonschema` and
 `PyYAML` installed it also validates live Documents responses against OpenAPI.
+The business suite also starts Sales and Procurement. It uses preloaded Sales
+and supplier quotation snapshots; the partner and purchase order are written
+through their owners. It checks read vs attach authorization, tenant and
+organization denials, an unreadable reference on a shared document, replay
+and byte-identical download of both native formats. The Manufacturing BOM
+integration suite checks the stock-run owner decision on a recorded completion.
 
 ## Follow-up
 
-- **Other entity kinds.** Each owner needs its own published, scoped attach decision before Documents can attach to that kind.
+- **Other entity kinds.** Enable a new kind after its owner publishes a stable scoped lookup and attach decision.
 - **Production storage.** The pinned Garage 1.0.1 fixture rejects anonymous reads but does not enforce conditional PUT. The service sends `If-None-Match: *` and reserves a distinct key for each single PUT so its safety does not depend on that header. The fixture still has an authenticated writer capable of overwriting bytes outside Documents; use a private, dedicated bucket and scoped storage identity. An exact production storage artifact and advisory, operational and recovery evidence still need qualification.
 - **Cleanup policy.** The cleanup interval for real-data operation remains open under [DOC-001](../requirements/catalog/DOC.yaml). The existing development defaults still apply.
 - **Events.** No document events are published yet; consumers poll the directory.
 
 ## Not in scope
 
-OCR, email ingestion, AI classification and retrieval, real-data retention/legal hold, malware scanning, thumbnails, release and deployment.
+Queue IMAP and other mailbox ingestion, classification and OCR after the
+attachment foundation ([#192](https://github.com/erp4us-org/erp4us/issues/192),
+[#139](https://github.com/erp4us-org/erp4us/issues/139)). Real-data retention,
+legal hold, malware scanning, previews, release and deployment are separate.

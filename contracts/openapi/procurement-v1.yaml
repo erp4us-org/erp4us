@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.10.0
+  version: 1.11.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -51,6 +51,58 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing scoped purchase order read grant or actor. }
         '503': { description: 'Storage unavailable, capacity exhausted or stored evidence invalid.' }
+  /v1/procurement/purchase-orders/{id}:
+    parameters: &purchaseOrderByIdParameters
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getIssuedPurchaseOrder
+      description: Requires procurement.purchase-order.read. Reads one immutable v1 issued purchase order by its UUID in the verified scope. This detail does not include receipt observations.
+      responses:
+        '200':
+          description: The scoped issued order and its issuance identity.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssuedPurchaseOrderDetail' }
+        '400': { description: Invalid scope selectors or order UUID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant or actor. }
+        '404': { description: No matching v1 issued order in the verified scope. }
+        '503': { description: 'Storage unavailable, capacity exhausted, ambiguous or invalid stored evidence.' }
+  /v1/procurement/purchase-orders/{id}/document-attach-check:
+    parameters: *purchaseOrderByIdParameters
+    get:
+      operationId: checkPurchaseOrderDocumentAttachment
+      description: Requires procurement.purchase-order.read and procurement.purchase-order.issue. Checks an existing v1 issued order in the verified scope. Does not issue, modify or transmit the purchase order or create a document link.
+      responses:
+        '204': { $ref: '#/components/responses/DocumentAttachmentAllowed' }
+        '400': { description: Invalid scope selectors or order UUID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing a required scoped grant or actor. }
+        '404': { description: No matching v1 issued order in the verified scope. }
+        '503': { description: 'Storage unavailable, capacity exhausted, ambiguous or invalid stored evidence.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}/document-attach-check:
+    parameters: &quoteAttachmentParameters
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: checkSupplierQuotationDocumentAttachment
+      description: Requires procurement.supplier-quote-draft.read and procurement.supplier-quote-draft.write. Checks a saved legacy or policy-versioned supplier quotation in the verified scope. Does not recalculate terms, write a draft or create a document link.
+      responses: &quoteAttachmentResponses
+        '204': { $ref: '#/components/responses/DocumentAttachmentAllowed' }
+        '400': { description: Invalid scope selectors or draft UUID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing a required scoped grant or actor. }
+        '404': { description: No matching quotation in the verified scope. }
+        '503': { description: 'Storage unavailable, capacity exhausted or stored evidence invalid.' }
+  /v1/procurement/supplier-quote-drafts/{draft_id}/configured-units/document-attach-check:
+    parameters: *quoteAttachmentParameters
+    get:
+      operationId: checkConfiguredSupplierQuotationDocumentAttachment
+      description: Requires procurement.supplier-quote-draft.read and procurement.supplier-quote-draft.write. Checks a saved configured-unit quotation in its separate record namespace in the verified scope. Does not recalculate terms, write a draft or create a document link.
+      responses: *quoteAttachmentResponses
   /v1/procurement/proposals/by-plan/{plan_id}/configured-quote-drafts:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -1019,6 +1071,10 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    DocumentAttachmentAllowed:
+      description: This saved record may be linked by the caller. The decision applies only to this request.
+      headers:
+        Cache-Control: { required: true, schema: { type: string, const: no-store } }
     PlannedLineConfiguredQuote:
       description: Frozen exact commercial evidence selected on the planned line.
       content:
@@ -1991,6 +2047,22 @@ components:
       minLength: 73
       maxLength: 73
       description: Opaque continuation token issued by Procurement.
+    IssuedPurchaseOrderDetail:
+      type: object
+      additionalProperties: false
+      required: [plan_id, batch_id, issued_at, state, currency, purchase_order_number, order]
+      properties:
+        plan_id: { $ref: '#/components/schemas/CanonicalId' }
+        batch_id: { $ref: '#/components/schemas/CanonicalId' }
+        issued_at: { type: string, format: date-time }
+        state: { type: string, const: issued }
+        currency: { type: string, const: EUR }
+        purchase_order_number:
+          description: Null for historical orders issued without a number.
+          oneOf:
+            - { $ref: '#/components/schemas/PurchaseOrderNumber' }
+            - { type: 'null' }
+        order: { $ref: '#/components/schemas/IssuedPurchaseOrder' }
     PurchaseOrderDirectoryEntry:
       type: object
       additionalProperties: false

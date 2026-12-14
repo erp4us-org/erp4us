@@ -204,6 +204,24 @@ async fn detail(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
+async fn check_order_document_attachment(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, StatusCode> {
+    let verified = scope(&app.auth, &headers, READ)?;
+    scope(&app.auth, &headers, CREATE)?;
+    if id.is_nil() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    app.orders
+        .get(verified, id)
+        .await
+        .map_err(storage)?
+        .map(|_| StatusCode::NO_CONTENT)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
 async fn list(
     State(app): State<Sales>,
     headers: HeaderMap,
@@ -312,6 +330,10 @@ async fn serve() -> io::Result<()> {
         )
         .route("/v1/sales/orders", get(list).post(create))
         .route("/v1/sales/orders/{id}", get(detail))
+        .route(
+            "/v1/sales/orders/{id}/document-attach-check",
+            get(check_order_document_attachment),
+        )
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
         .route("/v1/sales/order-directory", get(directory::list))
         .route(
