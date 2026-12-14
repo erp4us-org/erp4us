@@ -358,7 +358,11 @@ pub(crate) struct Draft {
     delivery_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmed_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "uuid::serde::hyphenated::option"
+    )]
     confirmation_event_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_quotation: Option<QuotationSource>,
