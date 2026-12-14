@@ -21,6 +21,7 @@ mod dispatch;
 #[cfg(test)]
 #[path = "../../../tests/integration/exact_handoff_broker.rs"]
 mod exact_handoff_broker;
+mod exact_stock;
 mod legacy_stock;
 mod material_plan;
 mod netting;

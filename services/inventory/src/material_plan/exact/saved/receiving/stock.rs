@@ -1,4 +1,5 @@
-use super::{Binding, Lot, Progress, Quantity, Reject, VERSION, field, quantity, record, version};
+use super::{Binding, Lot, Progress, Quantity, Reject, VERSION, field, quantity, record};
+pub(super) use crate::exact_stock::Balance;
 use crate::{
     material_plan::{PlanPath, admitted_path, key, plans},
     stock_admission::{Denied, exact},
@@ -9,44 +10,19 @@ use mongodb::{
     bson::{Document, doc},
     error::{Error, Result},
 };
-use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const BALANCES: &str = "balances";
 pub(super) const MOVEMENTS: &str = "stock_movements";
-
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Balance {
-    pub(super) on_hand: Quantity,
-    pub(super) available: Quantity,
-    increment: Quantity,
-}
 
 pub(super) fn read_balance(
     row: &Document,
     stock: &CatalogStock<'_>,
     increment: &Quantity,
 ) -> Result<Balance> {
-    version(row)?;
-    let balance: Balance = field(row, "exactBalance")?;
-    let invalid = || Error::custom(Reject::InvalidState);
-    if row.get_document("_id") != Ok(&stock.balance_id())
-        || row.contains_key("available")
-        || row.contains_key("onHand")
-        || &balance.increment != increment
-        || balance
-            .available
-            .on_increment(increment)
-            .ok_or_else(invalid)?
-            > balance
-                .on_hand
-                .on_increment(increment)
-                .ok_or_else(invalid)?
-    {
-        return Err(invalid());
-    }
-    Ok(balance)
+    Balance::read(row, stock)
+        .filter(|balance| &balance.increment == increment)
+        .ok_or_else(|| Error::custom(Reject::InvalidState))
 }
 
 pub(super) async fn increase(
@@ -93,7 +69,7 @@ pub(super) async fn increase(
         return Err(invalid());
     }
     balance.on_hand = quantity(physical, &increment.unit).ok_or_else(invalid)?;
-    let row = doc! {"_id": &id, "schemaVersion": VERSION, "exactBalance": record(&balance)?};
+    let row = balance.document(&id)?;
     if fresh {
         balances.insert_one(row).session(session).await?;
     } else {

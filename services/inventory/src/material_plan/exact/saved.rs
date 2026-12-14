@@ -1,6 +1,7 @@
 //! Complete frozen evidence for the internal Inventory owner rehearsal.
 
 use super::{Bom, Quantity, id, object, required_revision};
+use crate::exact_stock::{MICRO, STOCK_LIMIT};
 use crate::material_plan::{Item, UNAVAILABLE};
 use axum::http::StatusCode;
 use mongodb::bson::{self, Document};
@@ -16,8 +17,6 @@ pub(crate) mod relay;
 
 const MAX_LEAVES: usize = 32;
 const MAX_ALLOCATIONS: usize = 128;
-const MICRO: u128 = 1_000_000;
-const STOCK_LIMIT: u128 = 10_u128.pow(24);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]

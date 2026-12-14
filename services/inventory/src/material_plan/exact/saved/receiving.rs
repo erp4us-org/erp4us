@@ -1,7 +1,7 @@
 //! Isolated owner rehearsal. The waiting row is provisioned from frozen
 //! Inventory and Procurement evidence, with no external entry point.
 
-use super::{Basis, MICRO, Pack, Quantity, STOCK_LIMIT, Sourcing, View, frozen_stock};
+use super::{Basis, Pack, Quantity, Sourcing, View, frozen_stock};
 use crate::{preview::scoped, stock_admission, stock_identity::CatalogStock};
 use erp4us_identity::Scope;
 use futures_util::FutureExt;
@@ -177,22 +177,7 @@ impl Binding {
 }
 
 fn quantity(micros: u128, unit: &str) -> Option<Quantity> {
-    if micros >= STOCK_LIMIT {
-        return None;
-    }
-    let whole = micros / MICRO;
-    let fraction = micros % MICRO;
-    let value = if fraction == 0 {
-        whole.to_string()
-    } else {
-        format!("{whole}.{fraction:06}")
-            .trim_end_matches('0')
-            .to_owned()
-    };
-    Some(Quantity {
-        value,
-        unit: unit.to_owned(),
-    })
+    Quantity::from_micros(micros, unit)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

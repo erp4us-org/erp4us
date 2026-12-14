@@ -1,6 +1,7 @@
 //! Frozen shortage evidence in the draft `netted.payload` shape.
 
 use super::{Bson, Document, Item, UNAVAILABLE, bson};
+use crate::exact_stock::Quantity;
 use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
@@ -45,61 +46,6 @@ struct Demand {
     #[serde(with = "id")]
     article_id: Uuid,
     unit_roles_revision: i32,
-}
-
-// Nonnegative owner subset of the pinned SDK Quantity schema.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Quantity {
-    value: String,
-    unit: String,
-}
-
-impl Quantity {
-    fn microunits(&self) -> Option<u128> {
-        let (whole, fraction) = match self.value.split_once('.') {
-            Some((whole, fraction)) if !fraction.is_empty() && !fraction.ends_with('0') => {
-                (whole, fraction)
-            }
-            Some(_) => return None,
-            None => (self.value.as_str(), ""),
-        };
-        if !(1..=16).contains(&self.unit.len())
-            || !self.unit.starts_with(|c: char| c.is_ascii_uppercase())
-            || !self
-                .unit
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-".contains(&b))
-            || !(1..=18).contains(&whole.len())
-            || (whole != "0" && whole.starts_with('0'))
-            || fraction.len() > 6
-            || !whole
-                .bytes()
-                .chain(fraction.bytes())
-                .all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        format!("{whole}{fraction:0<6}").parse().ok()
-    }
-
-    fn positive_microunits(&self) -> Option<u128> {
-        self.microunits().filter(|value| *value != 0)
-    }
-
-    fn on_increment(&self, increment: &Self) -> Option<u128> {
-        if self.unit != increment.unit {
-            return None;
-        }
-        let value = self.microunits()?;
-        value
-            .is_multiple_of(increment.positive_microunits()?)
-            .then_some(value)
-    }
-
-    fn uses_increment(&self, increment: &Self) -> bool {
-        self.on_increment(increment).is_some_and(|value| value > 0)
-    }
 }
 
 mod id {

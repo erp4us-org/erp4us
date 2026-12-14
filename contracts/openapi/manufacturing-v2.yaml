@@ -1,0 +1,220 @@
+openapi: 3.1.0
+info:
+  title: erp4us Manufacturing measured material runs
+  version: 2.0.0
+  description: Immutable KG definitions and actuals for standalone material transformation.
+security:
+  - AccessToken: []
+paths:
+  /v2/manufacturing/measured-definitions/{sku}/{revision}:
+    parameters:
+      - $ref: './manufacturing-v1.yaml#/components/parameters/Tenant'
+      - $ref: './manufacturing-v1.yaml#/components/parameters/Organization'
+      - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/Sku' } }
+      - { in: path, name: revision, required: true, schema: { $ref: '#/components/schemas/Revision' } }
+    get:
+      operationId: getMeasuredDefinition
+      description: Requires manufacturing.measured-run.read. Read the released definition at the exact revision.
+      responses:
+        '200': { $ref: '#/components/responses/Definition' }
+        '400': { description: Invalid scope or definition key }
+        '401': { description: Invalid or missing token }
+        '403': { description: Missing scoped read grant }
+        '404': { description: Definition absent in the verified scope }
+        '503': { description: Evidence unavailable }
+    put:
+      operationId: releaseMeasuredDefinition
+      description: >
+        Requires manufacturing.measured-run.read and manufacturing.measured-run.release.
+        For first release Master Data authorizes Article and Article unit-role reads under the
+        same actor and scope. Release an immutable definition; no stock is written.
+        Pin the current KG stock increment and unit-role revision for each usable Article.
+        The path identifies the good output and its revision. A null input revision is unversioned;
+        a non-null input revision must name the good output of an already released measured definition
+        with a compatible stock pin. Only the listed residue SKUs are eligible as stockable
+        unversioned outputs here. One occurrence per SKU across all roles.
+        Replay the same contents as the original actor, or choose a new revision for changes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [inputs, stockable_residues]
+              properties:
+                inputs:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  items: { $ref: '#/components/schemas/Item' }
+                stockable_residues:
+                  type: array
+                  maxItems: 8
+                  items: { $ref: '#/components/schemas/Sku' }
+      responses:
+        '200': { $ref: '#/components/responses/Definition' }
+        '201': { $ref: '#/components/responses/Definition' }
+        '400': { description: 'Invalid scope, path key or JSON' }
+        '401': { description: Invalid or missing token }
+        '403': { description: Required Manufacturing or Master Data grant denied }
+        '409': { description: Definition already released with a different intent or actor }
+        '413': { description: Body too large }
+        '415': { description: Expected application/json }
+        '422': { description: 'Invalid materials, incompatible input revision or stock unit configuration' }
+        '503': { description: Evidence or confirmed outcome unavailable; retry the same revision and body }
+  /v2/manufacturing/measured-runs/{run_id}/completion:
+    parameters:
+      - $ref: './manufacturing-v1.yaml#/components/parameters/Tenant'
+      - $ref: './manufacturing-v1.yaml#/components/parameters/Organization'
+      - { in: path, name: run_id, required: true, schema: { $ref: '#/components/schemas/Id' } }
+    get:
+      operationId: getMeasuredRunCompletion
+      description: Requires manufacturing.measured-run.read. Immutable measurements are independent of Inventory settlement.
+      responses:
+        '200': { $ref: '#/components/responses/Completion' }
+        '400': { description: Invalid scope or run ID }
+        '401': { description: Invalid or missing token }
+        '403': { description: Missing scoped read grant }
+        '404': { description: Completion absent in the verified scope }
+        '503': { description: Evidence unavailable }
+    post:
+      operationId: recordMeasuredRunCompletion
+      description: >
+        Requires manufacturing.measured-run.read and manufacturing.measured-run.complete.
+        Use the released definition SKU and exact revision. Measure positive actuals for all inputs,
+        the good output and each listed stockable residue; match the frozen increment per material
+        without conversion or rounding. Explicit nonnegative KG variance must equal total input
+        minus good and residue output; it has no stock identity. The warehouse identifies the
+        intended Inventory pool. Replay ignores ordering of inputs and residues and requires the
+        same actor and measurements. Manufacturing commits no stock here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Actuals' }
+      responses:
+        '200': { $ref: '#/components/responses/Completion' }
+        '201': { $ref: '#/components/responses/Completion' }
+        '400': { description: 'Invalid scope, run ID or JSON' }
+        '401': { description: Invalid or missing token }
+        '403': { description: Required Manufacturing grant denied }
+        '404': { description: No released definition at the exact pin in the verified scope }
+        '409': { description: Run ID already used for a different intent or actor }
+        '413': { description: Body too large }
+        '415': { description: Expected application/json }
+        '422': { description: 'Invalid measurement, unmatched material identity, incompatible increment or unreconciled variance' }
+        '503': { description: Evidence or confirmed outcome unavailable; read by run ID or retry exactly }
+components:
+  securitySchemes:
+    AccessToken: { type: http, scheme: bearer }
+  responses:
+    Definition:
+      description: Released material definition and stock pins
+      headers:
+        Cache-Control: { required: true, schema: { const: no-store } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Definition' }
+    Completion:
+      description: Immutable measured material actuals
+      headers:
+        Cache-Control: { required: true, schema: { const: no-store } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Completion' }
+  schemas:
+    Id: { $ref: './inventory-v1.yaml#/components/schemas/CanonicalId' }
+    Sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
+    Revision: { $ref: './manufacturing-v1.yaml#/components/schemas/StockRunRevision' }
+    Item:
+      type: object
+      additionalProperties: false
+      required: [sku, revision]
+      properties:
+        sku: { $ref: '#/components/schemas/Sku' }
+        revision:
+          oneOf:
+            - { $ref: '#/components/schemas/Revision' }
+            - { type: 'null' }
+    KgQuantity:
+      type: object
+      additionalProperties: false
+      required: [value, unit]
+      properties:
+        value: { type: string, pattern: '^(0|[1-9][0-9]{0,17})(\.[0-9]{0,5}[1-9])?(?![\s\S])' }
+        unit: { const: KG }
+    MaterialPin:
+      type: object
+      additionalProperties: false
+      required: [item, role, article_id, unit_roles_revision, stock_increment]
+      properties:
+        item: { $ref: '#/components/schemas/Item' }
+        role: { enum: [input, good_output, stockable_residue] }
+        article_id: { $ref: '#/components/schemas/Id' }
+        unit_roles_revision: { type: integer, format: int32, minimum: 1 }
+        stock_increment: { $ref: '#/components/schemas/KgQuantity' }
+    Definition:
+      type: object
+      additionalProperties: false
+      required: [sku, revision, released_by, materials]
+      properties:
+        sku: { $ref: '#/components/schemas/Sku' }
+        revision: { $ref: '#/components/schemas/Revision' }
+        released_by: { $ref: '#/components/schemas/Id' }
+        materials:
+          type: array
+          minItems: 2
+          maxItems: 25
+          items: { $ref: '#/components/schemas/MaterialPin' }
+    Measurement:
+      type: object
+      additionalProperties: false
+      required: [item, quantity]
+      properties:
+        item: { $ref: '#/components/schemas/Item' }
+        quantity: { $ref: '#/components/schemas/KgQuantity' }
+    Actuals:
+      type: object
+      additionalProperties: false
+      required: [definition_sku, definition_revision, warehouse_id, inputs, good_output, stockable_residues, unexplained_variance]
+      properties:
+        definition_sku: { $ref: '#/components/schemas/Sku' }
+        definition_revision: { $ref: '#/components/schemas/Revision' }
+        warehouse_id: { $ref: '#/components/schemas/Id' }
+        inputs:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items: { $ref: '#/components/schemas/Measurement' }
+        good_output: { $ref: '#/components/schemas/KgQuantity' }
+        stockable_residues:
+          type: array
+          maxItems: 8
+          items: { $ref: '#/components/schemas/Measurement' }
+        unexplained_variance: { $ref: '#/components/schemas/KgQuantity' }
+    MaterialActual:
+      type: object
+      additionalProperties: false
+      required: [pin, quantity]
+      properties:
+        pin: { $ref: '#/components/schemas/MaterialPin' }
+        quantity: { $ref: '#/components/schemas/KgQuantity' }
+    Completion:
+      type: object
+      additionalProperties: false
+      required: [run_id, tenant_id, organization_id, warehouse_id, recorded_by, definition_sku, definition_revision, materials, unexplained_variance]
+      properties:
+        run_id: { $ref: '#/components/schemas/Id' }
+        tenant_id: { $ref: '#/components/schemas/Id' }
+        organization_id: { $ref: '#/components/schemas/Id' }
+        warehouse_id: { $ref: '#/components/schemas/Id' }
+        recorded_by: { $ref: '#/components/schemas/Id' }
+        definition_sku: { $ref: '#/components/schemas/Sku' }
+        definition_revision: { $ref: '#/components/schemas/Revision' }
+        materials:
+          type: array
+          minItems: 2
+          maxItems: 25
+          items: { $ref: '#/components/schemas/MaterialActual' }
+        unexplained_variance: { $ref: '#/components/schemas/KgQuantity' }

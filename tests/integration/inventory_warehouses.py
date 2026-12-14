@@ -26,7 +26,7 @@ SETTLE = "inventory.warehouse-stock.settle"
 
 
 def request(port, path, status, *, method="GET", body=None, subject="synthetic-writer",
-            tenant=identity.TENANT, organization=identity.ORGANIZATION):
+            tenant=identity.TENANT, organization=identity.ORGANIZATION, version=1):
     headers = {"X-Erp4us-Tenant": tenant, "X-Erp4us-Organization": organization}
     if subject:
         headers["Authorization"] = "Bearer " + identity.token(subject=subject)
@@ -34,7 +34,7 @@ def request(port, path, status, *, method="GET", body=None, subject="synthetic-w
         headers["Content-Type"] = "application/json"
     conn = HTTPConnection("127.0.0.1", port, timeout=15)
     try:
-        conn.request(method, "/v1/inventory" + path, json.dumps(body) if body is not None else None, headers)
+        conn.request(method, f"/v{version}/inventory" + path, json.dumps(body) if body is not None else None, headers)
         reply = conn.getresponse()
         data = reply.read()
         assert reply.status in (status if isinstance(status, tuple) else (status,)), (

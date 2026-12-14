@@ -57,18 +57,18 @@ fn owner_status(error: ClientError<TransportError>) -> StatusCode {
 }
 
 #[derive(Deserialize)]
-struct StockRoles {
+pub(crate) struct StockRoles {
     article_id: Uuid,
     tenant_id: Uuid,
     organization_id: Uuid,
-    revision: i32,
-    stock: StockUnit,
+    pub(crate) revision: i32,
+    pub(crate) stock: StockUnit,
 }
 
 #[derive(Deserialize)]
-struct StockUnit {
-    unit: String,
-    increment: String,
+pub(crate) struct StockUnit {
+    pub(crate) unit: String,
+    pub(crate) increment: String,
 }
 
 /// Read the stock configuration of the exact Article pinned by the BOM.
@@ -78,6 +78,18 @@ pub(crate) async fn whole_ea_revision(
     scope: Scope,
     article: Uuid,
 ) -> Result<i32, StatusCode> {
+    let roles = stock_roles(bearer, scope, article).await?;
+    if roles.stock.unit != "EA" || roles.stock.increment != "1" {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    Ok(roles.revision)
+}
+
+pub(crate) async fn stock_roles(
+    bearer: &HeaderValue,
+    scope: Scope,
+    article: Uuid,
+) -> Result<StockRoles, StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     let limit = 4096;
     let reply = peer()
@@ -109,10 +121,7 @@ pub(crate) async fn whole_ea_revision(
     {
         return Err(unavailable);
     }
-    if roles.stock.unit != "EA" || roles.stock.increment != "1" {
-        return Err(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-    Ok(roles.revision)
+    Ok(roles)
 }
 
 /// The caller bounds the complete series of lookups with one deadline.
