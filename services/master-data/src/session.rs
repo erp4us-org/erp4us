@@ -39,6 +39,22 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<&Principal, Denial> {
+        self.auth.authenticate(headers)
+    }
+
+    pub(crate) fn scope_labels(
+        &self,
+        tenant: Uuid,
+        organization: Uuid,
+    ) -> (Option<&str>, Option<&str>) {
+        self.scope_names
+            .get(&(tenant, organization))
+            .map_or((None, None), |entry| {
+                (entry.tenant_name.as_deref(), entry.organization_name.as_deref())
+            })
+    }
+
     pub(crate) fn load(
         auth: Auth,
         actor_names_path: Option<&OsStr>,

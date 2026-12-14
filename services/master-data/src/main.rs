@@ -9,6 +9,7 @@ mod catalog_seed;
 mod classification;
 mod domain;
 mod http;
+mod identity_directory;
 mod image_format;
 mod object_storage;
 mod partners;

@@ -3,7 +3,7 @@ use crate::{
     article_management::{self, Lifecycle, Management},
     article_pack_rules, article_search, article_unit_roles,
     domain::{Article, RegisterArticle, RenameArticle, Scope, validate_article_name, validate_sku},
-    partners, session,
+    identity_directory, partners, session,
     store::{ArticleOrder, InsertError, Store},
     supplier_catalog, supplier_price_preview,
 };
@@ -33,6 +33,7 @@ pub(crate) fn router(store: Store, auth: Auth, session: session::Session) -> Rou
         .merge(crate::classification::routes(auth.clone()))
         .merge(article_management::routes(&auth))
         .merge(article_catalog::routes(&auth))
+        .merge(identity_directory::routes(&auth, session.clone()))
         .merge(crate::article_substitution::routes(&auth))
         .merge(crate::article_images::routes(
             &auth,

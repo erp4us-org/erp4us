@@ -1,0 +1,90 @@
+openapi: 3.1.0
+info:
+  title: Workspace identity directory
+  version: 1.0.0
+  description: Private administration reads. All responses are non-cacheable.
+security:
+  - bearer: []
+paths:
+  /v1/admin/identity/organizations:
+    get:
+      operationId: listIdentityOrganizations
+      description: >
+        Requires master-data.identity-directory.read in the selected tenant and organization.
+        Within that tenant, each returned organization also requires this grant. The
+        directory derives from verified ERP grants; names are the same approved labels
+        used in the session, and are omitted when not configured. This is not a list of
+        organizations with which the caller has no directory grant.
+        Order is ascending organization UUID. Search matches the organization UUID
+        or either approved label by case-insensitive substring.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Search'
+      responses:
+        '200':
+          description: A page of organizations in which the caller may administer the directory.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_after]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 50
+                    items: { $ref: '#/components/schemas/Organization' }
+                  next_after: { $ref: '#/components/schemas/NextAfter' }
+              example:
+                items:
+                  - tenant_id: ddcae139-c1e8-47d2-8b48-349cb6f30ce5
+                    organization_id: 3e793fb5-75a7-45f6-8f66-45a58fcec674
+                    tenant_name: NovaMotion
+                    organization_name: NovaMotion Automation
+                next_after: null
+        '400': { description: Invalid query or scope selector }
+        '401': { description: Missing or invalid bearer access token }
+        '403': { description: No directory grant for the requested scope }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  parameters:
+    Tenant:
+      in: header
+      name: X-Erp4us-Tenant
+      required: true
+      schema: { type: string, format: uuid }
+    Organization:
+      in: header
+      name: X-Erp4us-Organization
+      required: true
+      schema: { type: string, format: uuid }
+    Limit:
+      in: query
+      name: limit
+      schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+    After:
+      in: query
+      name: after
+      description: Exclusive UUID cursor. Keep the same scope and search text across pages.
+      schema: { type: string, format: uuid }
+    Search:
+      in: query
+      name: q
+      description: Plain text. Trimmed; blank or control characters are invalid.
+      schema: { type: string, minLength: 1, maxLength: 120 }
+  schemas:
+    NextAfter:
+      description: Use as the next `after` value; null means the end.
+      type: [string, 'null']
+      format: uuid
+    Organization:
+      type: object
+      required: [tenant_id, organization_id]
+      properties:
+        tenant_id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        tenant_name: { type: string, minLength: 1, maxLength: 120 }
+        organization_name: { type: string, minLength: 1, maxLength: 120 }
