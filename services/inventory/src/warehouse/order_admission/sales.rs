@@ -2,7 +2,10 @@ use super::ConfirmedLine;
 use crate::{netting, owner_http};
 use axum::http::{HeaderValue, StatusCode, uri::Authority};
 use erp4us_identity::Scope;
-use erp4us_owner_http::{AsyncScopedTransport, Method, Request, Scope as OwnerScope};
+use erp4us_owner_http::{
+    AsyncScopedTransport, Method, Request, Scope as OwnerScope,
+    hyper_transport::{JsonResponseError, check_no_store_json_response},
+};
 use erp4us_sales::{AsyncClient, Error, Order, OrderState, Pieces, Unit};
 use erp4us_service_runtime::config::{self, ConfigError};
 use serde::Deserialize;
@@ -136,24 +139,15 @@ pub(crate) async fn read_partial(
             limit,
             &[200],
         )
-        .await
-        .map_err(|_| UNAVAILABLE)?;
-    match reply.response.status {
-        200 => reply
-            .metadata
-            .require_json()
-            .and_then(|()| reply.metadata.require_no_store())
-            .map_err(|_| UNAVAILABLE)?,
-        401 => return Err(StatusCode::UNAUTHORIZED),
-        403 => return Err(StatusCode::FORBIDDEN),
-        404 => return Err(StatusCode::NOT_FOUND),
-        409 => return Err(StatusCode::CONFLICT),
-        _ => return Err(UNAVAILABLE),
-    }
-    let saved: PartialLine = reply
-        .response
-        .decode_bounded(limit)
-        .map_err(|_| UNAVAILABLE)?;
+        .await;
+    let saved: PartialLine =
+        check_no_store_json_response(reply, limit, &[200]).map_err(|error| match error {
+            JsonResponseError::Status(401) => StatusCode::UNAUTHORIZED,
+            JsonResponseError::Status(403) => StatusCode::FORBIDDEN,
+            JsonResponseError::Status(404) => StatusCode::NOT_FOUND,
+            JsonResponseError::Status(409) => StatusCode::CONFLICT,
+            _ => UNAVAILABLE,
+        })?;
     if saved.order_id != order
         || saved.line_id != line
         || saved.confirmation_event_id.is_nil()
@@ -181,4 +175,115 @@ pub(crate) async fn read_partial(
         item,
         requested,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        http::{HeaderMap, header},
+        routing::get,
+    };
+    use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
+    use serde_json::json;
+    use tokio::{net::TcpListener, task::JoinSet};
+
+    #[tokio::test]
+    async fn partial_line_read_preserves_scope_status_mapping_and_response_bounds() {
+        let scope = Scope {
+            tenant: Uuid::from_u128(1),
+            organization: Uuid::from_u128(2),
+            actor: Uuid::from_u128(3),
+        };
+        let order = Uuid::from_u128(4);
+        let line = Uuid::from_u128(5);
+        let event = Uuid::from_u128(6);
+        let bearer = HeaderValue::from_static("Bearer synthetic-caller");
+        let path = format!("/v1/sales/partial-orders/{order}/lines/{line}");
+        let snapshot = json!({
+            "order_id": order,
+            "line_id": line,
+            "order_revision": 2,
+            "confirmation_event_id": event,
+            "sku": "PART-1",
+            "product_revision": "A",
+            "pieces": "3",
+            "unit": "EA",
+            "shipment_terms": "partial-delivery",
+        })
+        .to_string();
+        for (case, status, expected) in [
+            ("at limit", StatusCode::OK, Ok(3)),
+            ("duplicate cache control", StatusCode::OK, Err(UNAVAILABLE)),
+            ("non-JSON content type", StatusCode::OK, Err(UNAVAILABLE)),
+            ("invalid JSON", StatusCode::OK, Err(UNAVAILABLE)),
+            ("oversize", StatusCode::OK, Err(UNAVAILABLE)),
+            (
+                "unauthenticated",
+                StatusCode::UNAUTHORIZED,
+                Err(StatusCode::UNAUTHORIZED),
+            ),
+            ("denied", StatusCode::FORBIDDEN, Err(StatusCode::FORBIDDEN)),
+            ("missing", StatusCode::NOT_FOUND, Err(StatusCode::NOT_FOUND)),
+            ("conflict", StatusCode::CONFLICT, Err(StatusCode::CONFLICT)),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = listener.local_addr().unwrap().to_string().parse().unwrap();
+            let snapshot = snapshot.clone();
+            let app = Router::new().route(
+                &path,
+                get(move |headers: HeaderMap| async move {
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer synthetic-caller");
+                    assert_eq!(headers[TENANT_HEADER], scope.tenant.to_string());
+                    assert_eq!(headers[ORGANIZATION_HEADER], scope.organization.to_string());
+                    if status != StatusCode::OK {
+                        return (status, HeaderMap::new(), " ".repeat(2049));
+                    }
+                    let mut metadata = HeaderMap::new();
+                    metadata.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    metadata.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    let body = match case {
+                        "at limit" => format!("{snapshot:<2048}"),
+                        "oversize" => format!("{snapshot:<2049}"),
+                        "invalid JSON" => "{".into(),
+                        "duplicate cache control" => {
+                            metadata.append(
+                                header::CACHE_CONTROL,
+                                HeaderValue::from_static("no-store"),
+                            );
+                            snapshot
+                        }
+                        "non-JSON content type" => {
+                            metadata.insert(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("text/plain"),
+                            );
+                            snapshot
+                        }
+                        _ => unreachable!(),
+                    };
+                    (status, metadata, body)
+                }),
+            );
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let result = read_partial(&peer, scope, bearer.clone(), order, line, 2)
+                .await
+                .map(|saved| {
+                    assert_eq!(saved.order_id, order);
+                    assert_eq!(saved.line_id, line);
+                    assert_eq!(saved.order_revision, 2);
+                    assert_eq!(saved.confirmation_event_id, event);
+                    assert_eq!(saved.item.sku, "PART-1");
+                    assert_eq!(saved.item.revision.as_deref(), Some("A"));
+                    saved.requested
+                });
+            assert_eq!(result, expected, "{case}");
+            tasks.shutdown().await;
+        }
+    }
 }
