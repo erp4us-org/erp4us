@@ -21,7 +21,8 @@ use tokio::{
 
 pub(crate) const WORKER_ARG: &str = "--read-pdf-evidence";
 const WORKER_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_REPLY_BYTES: u64 = 8192;
+// Printable ASCII and line breaks can each take two bytes in JSON.
+const MAX_REPLY_BYTES: u64 = 2 * MAX_TEXT_BYTES as u64 + 128;
 static EXTRACTIONS: Semaphore = Semaphore::const_new(2);
 
 pub(super) async fn extract(app: &App, version: &VersionRecord) -> Reply<Extraction> {
@@ -55,18 +56,17 @@ async fn extract_in_child(bytes: &[u8]) -> io::Result<Extraction> {
         .take(MAX_REPLY_BYTES + 1);
     let mut reply = Vec::new();
     let exchange = async {
-        let (_, (read, status)) =
-            tokio::join!(async move { stdin.write_all(bytes).await }, async {
-                tokio::join!(stdout.read_to_end(&mut reply), child.wait())
-            },);
-        read?;
-        status
+        let (write, read) = tokio::join!(
+            async move { stdin.write_all(bytes).await },
+            stdout.read_to_end(&mut reply),
+        );
+        Ok::<_, io::Error>((write, read, child.wait().await?))
     };
     let Ok(result) = timeout(WORKER_TIMEOUT, exchange).await else {
         child.kill().await?;
         return Ok(Extraction::PdfLimitExceeded);
     };
-    let status = result?;
+    let (write, read, status) = result?;
     if status
         .signal()
         .is_some_and(|signal| signal == Signal::XCPU.as_raw() || signal == Signal::KILL.as_raw())
@@ -76,6 +76,8 @@ async fn extract_in_child(bytes: &[u8]) -> io::Result<Extraction> {
     if !status.success() || reply.len() as u64 > MAX_REPLY_BYTES {
         return Err(io::Error::other("PDF worker failed"));
     }
+    write?;
+    read?;
     let result: Extraction = serde_json::from_slice(&reply)?;
     if let Extraction::TextAvailable { page, text } = &result
         && (!(1..=MAX_PAGES).contains(page)

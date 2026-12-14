@@ -31,6 +31,7 @@ AUTHOR = doc.WHO["author"]
 READER = doc.WHO["reader"]
 BLIND_TO_PURCHASE = "synthetic-doc-without-purchase-read"
 BLIND_TO_DOCUMENT = "synthetic-buyer-without-version-read"
+BLIND_TO_SALES = "synthetic-buyer-without-sales-order-read"
 CONFIRM_WRITE = "procurement.purchase-order.confirmation.write"
 OWNER_ROUTES = {
     "sales-quotation": ("sales", "/v1/sales/quotations/{id}", ""),
@@ -72,6 +73,13 @@ def fixture_policy():
     principals[BLIND_TO_DOCUMENT] = {
         "actor_id": str(uuid4()),
         "grants": [{**reader, "permissions": [identity.PURCHASE_READ, CONFIRM_WRITE]}],
+    }
+    principals[BLIND_TO_SALES] = {
+        "actor_id": str(uuid4()),
+        "grants": [{
+            **reader,
+            "permissions": [grant for grant in reader["permissions"] if grant != "sales.order.read"],
+        }],
     }
     path.write_text(json.dumps(policy))
 
@@ -452,7 +460,7 @@ def exercise_pdf_confirmation(call, procurement, batch, ids):
                     media_type="application/pdf", status="text_available", page=2, text=text)
     status, headers, body = call("GET", path(1), who="reader")
     assert (status, headers["cache-control"], body) == (200, "no-store", expected)
-    for who, error in ((BLIND_TO_PURCHASE, 404), (BLIND_TO_DOCUMENT, 403)):
+    for who, error in ((BLIND_TO_PURCHASE, 404), (BLIND_TO_SALES, 404), (BLIND_TO_DOCUMENT, 403)):
         call.fails(error, "GET", path(1), who=who)
     call.fails(404, "GET", path(1, str(uuid4())), who="reader")
     for foreign in ((SCOPE[0], identity.OTHER_ORGANIZATION), (identity.OTHER_TENANT, SCOPE[1])):
@@ -476,6 +484,12 @@ def exercise_pdf_confirmation(call, procurement, batch, ids):
             "document_id": document, "version": version, "purchase_order_id": po,
             "sha256": doc.digest(source), "media_type": media, "status": outcome,
         }
+    # The worker protocol must allow JSON escape bytes in a maximum-sized excerpt.
+    quotes = '"' * 4096
+    quoted = evidence_pdf((f"BT /F1 12 Tf 40 700 Td 18 TL ({quotes}) Tj ET".encode(), ""))
+    call.upload(quoted, document_id=document, expected_version=version,
+                media="application/pdf", name="quoted.pdf")
+    assert call.ok(200, "GET", path(version + 1), who="reader")["text"] == quotes
     assert call.ok(200, "GET", path(1), who="reader") == expected
     _, status, _, downloaded = call.download(document, 1, who="reader")
     assert (status, downloaded) == (200, original)
