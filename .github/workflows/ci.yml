@@ -426,6 +426,7 @@ jobs:
         run: |
           docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.diagnostics.yaml up --no-build -d diagnostics
           python3 tests/integration/diagnostics.py
+          python3 tests/integration/diagnostics_catalog.py
       - name: Exercise scoped Sales order drafts with the live catalog owners
         run: |
           docker compose -f compose.yaml -f compose.manufacturing.yaml -f compose.sales.yaml up --no-build -d sales

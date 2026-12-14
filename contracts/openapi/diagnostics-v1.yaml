@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us platform application diagnostics
-  version: 1.3.0
+  version: 1.4.0
 security:
   - AccessToken: []
 paths:
@@ -65,6 +65,49 @@ paths:
         '401': { description: No verified access token }
         '403': { description: Missing platform grant }
         '503': { description: 'Reporting service unavailable or concurrent probe limit reached' }
+  /v1/admin/services:
+    get:
+      operationId: observeServiceCatalog
+      description: >
+        Requires platform.services.read on the verified principal. Accepts no query
+        string or tenant or organization headers. Reports every entry in the operator's
+        service catalog; membership is configured deployment intent, not runtime discovery.
+      responses:
+        '200':
+          description: A fresh on-demand sample; individual readiness checks are independent.
+          headers:
+            Cache-Control:
+              schema: { const: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceCatalog'
+        '400': { description: Query or scope headers are not supported }
+        '401': { description: No verified access token }
+        '403': { description: Missing platform grant }
+        '503': { description: 'Catalog not configured, clock unavailable, or concurrent probe limit reached' }
+  /v1/admin/databases:
+    get:
+      operationId: observeMongoDatabases
+      description: >
+        Requires platform.database.read on the verified principal. Accepts no query
+        string or tenant or organization headers. Observes the configured MongoDB
+        deployment and the exact database and collection allowlist. No documents,
+        database discovery, query execution, or mutations.
+      responses:
+        '200':
+          description: A fresh on-demand sample; individual metadata reads can fail independently.
+          headers:
+            Cache-Control:
+              schema: { const: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MongoDiagnostics'
+        '400': { description: Query or scope headers are not supported }
+        '401': { description: No verified access token }
+        '403': { description: Missing platform grant }
+        '503': { description: 'MongoDB diagnostics not configured, clock unavailable, or concurrent probe limit reached' }
   /v1/admin/nats:
     get:
       operationId: observeNatsDiagnostics
@@ -93,6 +136,132 @@ paths:
         '503': { description: Reporting service unavailable or concurrent probe limit reached }
 components:
   schemas:
+    ServiceCatalog:
+      type: object
+      additionalProperties: false
+      required: [observed_at_unix_ms, expires_at_unix_ms, services]
+      properties:
+        observed_at_unix_ms:
+          type: integer
+          minimum: 0
+          description: UTC milliseconds at sample start.
+        expires_at_unix_ms:
+          type: integer
+          minimum: 0
+          description: Sample start plus 10000 milliseconds. Treat retained evidence as stale at expiry.
+        services:
+          type: array
+          maxItems: 32
+          description: Sorted by stable ID. Optional services appear only when configured.
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, display_name, readiness, version]
+            properties:
+              id: { type: string, pattern: '^[a-z][a-z0-9-]{0,62}$' }
+              display_name: { type: string, minLength: 1, maxLength: 80 }
+              readiness:
+                enum: [ready, unready, unavailable, unknown]
+                description: >
+                  Ready or unready from a current probe; unavailable when a configured probe
+                  gives no usable response before its deadline; unknown when no probe is configured.
+                  These are not container states.
+              version:
+                type: [string, 'null']
+                pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+                maxLength: 32
+                description: Observed release version when available, otherwise null. Not an image identity.
+    MongoDiagnostics:
+      type: object
+      additionalProperties: false
+      required: [observed_at_unix_ms, expires_at_unix_ms, server, databases]
+      properties:
+        observed_at_unix_ms:
+          type: integer
+          minimum: 0
+          description: UTC milliseconds at sample start. The reads do not share an atomic snapshot.
+        expires_at_unix_ms:
+          type: integer
+          minimum: 0
+          description: Sample start plus 10000 milliseconds. Treat retained evidence as stale at expiry.
+        server:
+          type: object
+          additionalProperties: false
+          required: [readiness, version]
+          properties:
+            readiness:
+              enum: [ready, unavailable]
+              description: Authenticated native ping succeeded, or no usable ping result was received.
+            version:
+              type: [string, 'null']
+              pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+              maxLength: 32
+              description: Observed release version when MongoDB reports it, otherwise null.
+        databases:
+          type: array
+          maxItems: 16
+          description: Operator-configured databases sorted by name; excludes non-allowlisted databases.
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, owner_service, storage_bytes, collections]
+            properties:
+              name: { type: string, minLength: 1, maxLength: 63 }
+              owner_service: { type: string, pattern: '^[a-z][a-z0-9-]{0,62}$' }
+              storage_bytes:
+                type: [integer, 'null']
+                minimum: 0
+                description: >
+                  Sum of allocated collection storage (excluding indexes) for the allowlist only.
+                  Null if any listed collection's stats are missing or unavailable.
+              collections:
+                type: array
+                minItems: 1
+                maxItems: 16
+                description: Sorted by name; at most 16 collections across the entire report.
+                items:
+                  $ref: '#/components/schemas/MongoCollectionObservation'
+    MongoCollectionObservation:
+      type: object
+      additionalProperties: false
+      required: [name, state, stats, indexes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80 }
+        state:
+          enum: [observed, missing, unavailable]
+          description: >
+            Observed when MongoDB returned the index inventory (stats can still be null).
+            Missing when MongoDB reported NamespaceNotFound while listing indexes.
+            Unavailable when the namespace could not be checked.
+        stats:
+          type: [object, 'null']
+          additionalProperties: false
+          required: [documents, data_bytes, storage_bytes, index_bytes]
+          description: Storage-engine collection metadata in bytes; document count is an estimate, not a document scan.
+          properties:
+            documents: { type: integer, minimum: 0 }
+            data_bytes: { type: integer, minimum: 0, description: Logical uncompressed document size. }
+            storage_bytes: { type: integer, minimum: 0, description: Allocated collection storage excluding indexes. }
+            index_bytes: { type: integer, minimum: 0, description: Allocated storage for all indexes. }
+        indexes:
+          type: [array, 'null']
+          maxItems: 64
+          description: >
+            Sorted by name with unnamed entries last. Null when not observable.
+            Keys, index predicates, and raw index definitions are withheld.
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, key_count, unique, sparse, hidden]
+            properties:
+              name:
+                type: [string, 'null']
+                maxLength: 80
+                description: Only the standard _id_ index name and explicitly approved names are returned.
+              key_count: { type: integer, minimum: 1, maximum: 32 }
+              unique: { type: boolean }
+              sparse: { type: boolean }
+              hidden: { type: boolean }
     NatsDiagnostics:
       type: object
       additionalProperties: false

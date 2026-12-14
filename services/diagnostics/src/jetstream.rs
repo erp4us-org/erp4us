@@ -1,13 +1,12 @@
 //! Platform observations over the existing fixed-resource, metadata-only broker grant.
 
-use super::{Diagnostics, Observation, PROBE_TIMEOUT, Readiness, platform_denial, unix_ms};
+use super::{Diagnostics, FRESH_MS, Observation, PROBE_TIMEOUT, Readiness, platform_observation};
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, StatusCode, Uri, header},
+    http::{HeaderMap, Uri},
     response::{IntoResponse, Response},
 };
-use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use erp4us_messaging::{AccountErrorKind, Connection, JetStream, State as BrokerState, stream};
 use serde::Serialize;
 use tokio::time::timeout;
@@ -20,7 +19,6 @@ const CONSUMERS: [&str; 3] = [
     "inventory-sales-v1",
     "procurement-material-plans-v1",
 ];
-const FRESH_MS: u64 = 10_000;
 
 #[derive(Default, Serialize)]
 pub(super) struct Counters {
@@ -160,6 +158,19 @@ async fn account(context: &JetStream) -> (Readiness, Option<AccountStorage>) {
             (Readiness::Unready, None)
         }
         _ => (Readiness::Unreachable, None),
+    }
+}
+
+pub(super) async fn readiness(broker: &Connection) -> Readiness {
+    if broker.state() != BrokerState::Connected {
+        return Readiness::Unreachable;
+    }
+    let connections = broker.successful_connections();
+    let (readiness, _) = account(&broker.jetstream(PROBE_TIMEOUT)).await;
+    if broker.state() == BrokerState::Connected && broker.successful_connections() == connections {
+        readiness
+    } else {
+        Readiness::Unreachable
     }
 }
 
@@ -337,23 +348,10 @@ pub(super) async fn diagnostics(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let response = match state.auth.authorize_platform(&headers, NATS_READ) {
-        Err(denial) => platform_denial(denial),
-        Ok(())
-            if uri.query().is_some()
-                || headers.contains_key(TENANT_HEADER)
-                || headers.contains_key(ORGANIZATION_HEADER) =>
-        {
-            StatusCode::BAD_REQUEST.into_response()
-        }
-        Ok(()) => match (state.probes.try_acquire(), unix_ms()) {
-            (Ok(_permit), Some(observed_at)) => {
-                Json(Report::read(&state.broker, observed_at).await).into_response()
-            }
-            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        },
-    };
-    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+    platform_observation(&state, &headers, &uri, NATS_READ, async |observed_at| {
+        Json(Report::read(&state.broker, observed_at).await).into_response()
+    })
+    .await
 }
 
 #[cfg(test)]
