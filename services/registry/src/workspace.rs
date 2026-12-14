@@ -19,7 +19,7 @@ use erp4us_identity::{Auth, Denial, Scope};
 use intent::{
     Catalog, Clarification, Intent, MAX_ASSISTANT_QUESTION_BYTES, MAX_QUESTION_BYTES, Parse,
 };
-use owner::{Missing, Observation, Owners, PlannedPurchaseLine};
+use owner::{ArticleRanking, Missing, Observation, Owners, PlannedPurchaseLine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::{env, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -262,7 +262,7 @@ async fn evaluate(
         }
         let result = workspace
             .owners
-            .search_articles(&goal.text, grants.scope, &bearer)
+            .search_articles(&goal.text, ArticleRanking::Literal, grants.scope, &bearer)
             .await?;
         let classical = ranked_result(result);
         if !evidence_mode {
@@ -305,9 +305,7 @@ async fn evaluate(
         parsed = match parsed {
             Parse::Clarify(Clarification::Unsupported)
             | Parse::Paraphrase(Catalog::Article | Catalog::Stock) => {
-                if let Some(exact) = intent::bare_sku(question) {
-                    Parse::Read(exact)
-                } else if let Some(reason) = intent::requested_action(question) {
+                if let Some(reason) = intent::requested_action(question) {
                     Parse::Clarify(reason)
                 } else if matches!(parsed, Parse::Paraphrase(Catalog::Stock)) && warehouse.is_none()
                 {
@@ -355,6 +353,16 @@ async fn evaluate(
     };
     if !grants.catalog.contains(&intent.catalog()) {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if let Intent::ArticleSearch(text) = &intent {
+        if warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let result = workspace
+            .owners
+            .search_articles(text, ArticleRanking::ExactSkuFirst, grants.scope, &bearer)
+            .await?;
+        return Ok(Json(ranked_result(result)));
     }
     if let Intent::Partner(role, text) = &intent {
         if warehouse.is_some() {

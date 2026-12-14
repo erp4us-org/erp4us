@@ -2,7 +2,7 @@
 //! arguments; paths, owners, scope and credentials are built here.
 use super::super::{
     intent::{self, Catalog, Intent, PartnerRole},
-    owner::{Missing, Observation, Owner, Owners},
+    owner::{ArticleRanking, Missing, Observation, Owner, Owners},
 };
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_identity::Scope;
@@ -275,7 +275,7 @@ pub(super) async fn execute(
     let (evidence, observed) = match invocation.tool {
         Tool::ArticleSearch => {
             let result = owners
-                .search_articles(argument("query"), scope, bearer)
+                .search_articles(argument("query"), ArticleRanking::Literal, scope, bearer)
                 .await;
             return searched(result);
         }

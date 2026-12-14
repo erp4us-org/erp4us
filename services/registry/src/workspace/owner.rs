@@ -22,6 +22,11 @@ const ARTICLE_SEARCH: &str = "/v1/articles:search";
 const PARTNER_SEARCH: &str = "/v1/partners:search";
 const SEARCH_LIMIT: usize = 10;
 
+pub(super) enum ArticleRanking {
+    Literal,
+    ExactSkuFirst,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PlannedPurchaseLine {
@@ -145,18 +150,15 @@ impl Owners {
     pub(super) async fn search_articles(
         &self,
         text: &str,
+        ranking: ArticleRanking,
         scope: Scope,
         bearer: &HeaderValue,
     ) -> Result<(String, Value, bool), StatusCode> {
-        self.search(
-            ARTICLE_SEARCH,
-            serde_json::json!({
-                "query": text, "limit": SEARCH_LIMIT
-            }),
-            scope,
-            bearer,
-        )
-        .await
+        let mut body = serde_json::json!({"query": text, "limit": SEARCH_LIMIT});
+        if matches!(ranking, ArticleRanking::ExactSkuFirst) {
+            body["exact_sku_first"] = Value::Bool(true);
+        }
+        self.search(ARTICLE_SEARCH, body, scope, bearer).await
     }
 
     pub(super) async fn search_partners(
@@ -336,7 +338,12 @@ impl Owners {
                 ),
                 Missing::StockEvidence,
             ),
-            Intent::Partner(..) | Intent::Quote(_) | Intent::SavedQuotes => return None,
+            Intent::ArticleSearch(_)
+            | Intent::Partner(..)
+            | Intent::Quote(_)
+            | Intent::SavedQuotes => {
+                return None;
+            }
         };
         Some(Read {
             target,
