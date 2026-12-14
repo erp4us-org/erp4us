@@ -4,9 +4,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use erp4us_identity::{Auth, Denial, Principal};
-use serde::{Deserialize, Deserializer};
-use serde_json::{Value, value::RawValue};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Number, Value, value::RawValue};
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -39,6 +40,29 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<&Principal, Denial> {
+        self.auth.authenticate(headers)
+    }
+
+    pub(crate) fn actor_label(&self, actor: Uuid) -> Option<&str> {
+        self.display_names.get(&actor).map(String::as_str)
+    }
+
+    pub(crate) fn scope_labels(
+        &self,
+        tenant: Uuid,
+        organization: Uuid,
+    ) -> (Option<&str>, Option<&str>) {
+        self.scope_names
+            .get(&(tenant, organization))
+            .map_or((None, None), |entry| {
+                (
+                    entry.tenant_name.as_deref(),
+                    entry.organization_name.as_deref(),
+                )
+            })
+    }
+
     pub(crate) fn load(
         auth: Auth,
         actor_names_path: Option<&OsStr>,
@@ -72,9 +96,9 @@ impl Session {
         let actor_name = body
             .get("actor_id")
             .and_then(json_uuid)
-            .and_then(|id| self.display_names.get(&id));
+            .and_then(|id| self.actor_label(id));
         if let Some(name) = actor_name {
-            body.insert("display_name".into(), Value::String(name.clone()));
+            body.insert("display_name".into(), Value::String(name.to_owned()));
         }
         let mut enriched = actor_name.is_some();
         if let Some(Value::Array(grants)) = body.get_mut("grants") {
@@ -83,14 +107,16 @@ impl Session {
                     .get("tenant_id")
                     .and_then(json_uuid)
                     .zip(grant.get("organization_id").and_then(json_uuid));
-                if let Some(names) = pair.and_then(|pair| self.scope_names.get(&pair)) {
-                    if let Some(name) = &names.tenant_name {
-                        grant.insert("tenant_name".into(), Value::String(name.clone()));
+                if let Some((tenant_name, organization_name)) =
+                    pair.map(|(tenant, organization)| self.scope_labels(tenant, organization))
+                {
+                    if let Some(name) = tenant_name {
+                        grant.insert("tenant_name".into(), Value::String(name.to_owned()));
                     }
-                    if let Some(name) = &names.organization_name {
-                        grant.insert("organization_name".into(), Value::String(name.clone()));
+                    if let Some(name) = organization_name {
+                        grant.insert("organization_name".into(), Value::String(name.to_owned()));
                     }
-                    enriched = true;
+                    enriched |= tenant_name.is_some() || organization_name.is_some();
                 }
             }
         }
@@ -106,7 +132,7 @@ fn json_uuid(value: &Value) -> Option<Uuid> {
     Uuid::try_parse(value.as_str()?).ok()
 }
 
-fn display_name(name: &str) -> Option<&str> {
+pub(crate) fn display_name(name: &str) -> Option<&str> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > 120
@@ -176,15 +202,73 @@ fn parse_scope_names(reader: impl Read) -> io::Result<ScopeNames> {
 }
 
 pub(crate) async fn read(State(session): State<Session>, headers: HeaderMap) -> Response {
-    let mut response = match session.auth.authenticate(&headers) {
+    no_store(match session.authenticate(&headers) {
         Ok(principal) => session.response_for(principal),
-        Err(Denial::Unauthenticated) => (
+        Err(denial) => session_denial(denial),
+    })
+}
+
+#[derive(Serialize)]
+struct Timing {
+    access_token_expires_at: Number,
+    sso_idle: Expiry,
+    sso_max: Expiry,
+    client_idle: Expiry,
+    client_max: Expiry,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Expiry {
+    Unknown,
+}
+
+pub(crate) async fn timing(State(session): State<Session>, headers: HeaderMap) -> Response {
+    // The pinned SDK validates signature, issuer, audience, type and exp before
+    // we read exp from the same immutable header. This decode grants no authority.
+    no_store(match session.authenticate(&headers) {
+        Ok(_) => match verified_expiry(&headers) {
+            Some(access_token_expires_at) => Json(Timing {
+                access_token_expires_at,
+                sso_idle: Expiry::Unknown,
+                sso_max: Expiry::Unknown,
+                client_idle: Expiry::Unknown,
+                client_max: Expiry::Unknown,
+            })
+            .into_response(),
+            None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
+        Err(denial) => session_denial(denial),
+    })
+}
+
+fn verified_expiry(headers: &HeaderMap) -> Option<Number> {
+    #[derive(Deserialize)]
+    struct Claims {
+        exp: Number,
+    }
+    let (_, token) = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    let claims: Claims = serde_json::from_slice(&payload).ok()?;
+    Some(claims.exp)
+}
+
+fn session_denial(denial: Denial) -> Response {
+    match denial {
+        Denial::Unauthenticated => (
             [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
             StatusCode::UNAUTHORIZED,
         )
             .into_response(),
-        Err(_) => StatusCode::FORBIDDEN.into_response(),
-    };
+        _ => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

@@ -119,6 +119,107 @@ and recreate Master Data. To rename a scope, replace the file and recreate
 Master Data; clients receive the current labels on their next verified session
 read. Neither action changes stored data or identity grants.
 
+## Private Workspace identity administration
+
+The [directory OpenAPI and examples](../../contracts/openapi/master-data-identity-directory-v1.yaml)
+serve an administrator who needs to find a person in a company and see
+their ERP permissions and whether their account is enabled. Grant `master-data.identity-directory.read`
+explicitly in each company they administer. Ordinary business, platform and demo
+grants do not imply this permission. Keep the routes on private administration
+ingress and keep the permission out of public demo policies.
+
+- `GET /v1/admin/identity/organizations` lists companies in the selected tenant
+  for which the caller has the directory grant. It uses the approved session
+  labels and omits unavailable labels. A business grant alone does not list a
+  company here.
+- `GET /v1/admin/identity/users` lists the ERP memberships for the **exact**
+  selected company. The verified policy supplies ERP actor IDs and scoped
+  permissions. It has no named ERP role model; Workspace can display localized
+  labels for the actual permissions. Multiple bindings to one actor in the
+  selected company show the union of assigned permissions, with unknown
+  account status; callers still have only the grants of their own verified binding.
+- Both require the bearer and the usual `X-Erp4us-Tenant` and
+  `X-Erp4us-Organization` selectors. Send `q` for a lowercase substring match
+  (the server lowercases both operands), `limit` (1–50, default 20), and the last
+  `next_after` as `after` until it is null. A user search can return an empty page
+  with a continuation because it checks at most 50 scoped memberships per
+  request. Reset the cursor and clear old results on scope, search or account
+  change. Treat labels as plain text; use a neutral fallback for an omitted
+  name. `429` means busy and `503` means unavailable; neither means no matches.
+
+The user directory is opt-in. Provision a confidential service-account client
+in the **same** Keycloak realm as the configured ERP issuer. Restrict its
+Keycloak permissions to reading user profiles (fine-grained view permission if
+available; `realm-management:view-users` is realm-wide and suitable for the
+disposable fixture). It needs no role management, realm administration,
+impersonation, user management or session mutation rights. Keep its credentials
+server-side. With the Keycloak 26.8.2 reference provider, assign the built-in
+`kc-admin-api` client scope as a **default** scope to this service client, so
+its access token contains the realm's Admin REST API audience and scope. Keep
+Keycloak's Admin API audience validation enabled. Configure Master Data with:
+
+| Setting | Value |
+|---|---|
+| `MASTER_DATA_KEYCLOAK_DIRECTORY_CLIENT_ID` | The dedicated confidential client ID |
+| `MASTER_DATA_KEYCLOAK_DIRECTORY_SECRET_FILE` | Path to a read-only secret file readable by the Master Data process |
+| `SSL_CERT_FILE` (when needed) | Trusted PEM roots for the HTTPS issuer, mounted read-only |
+
+The Master Data process must reach the HTTPS issuer under its configured
+hostname; the owner client derives the token and Admin API routes from that
+issuer and follows no redirects. Both client settings must be present together.
+Master Data indexes the same immutable operator policy used by the verifier at
+startup (up to 16 MiB when this adapter is enabled); replace the mounted policy
+and recreate dependent owners together.
+There is no directory database or separate identity file. The adapter only
+fetches Keycloak accounts for canonical local UUID subjects already bound in the
+requested ERP scope. Status is `enabled`, `disabled`, `not_found` (exact owner
+lookup returned `404`), or `unknown` (e.g. ambiguous binding or nonlocal subject).
+An enabled account does not prove active sign-in. A disabled or missing account
+can still have an ERP policy membership. An approved display name takes
+precedence over Keycloak given/family name. Email, username, issuer subject,
+credentials and grants in other companies are excluded.
+
+Rollback: remove both Keycloak adapter settings and the secret mount, then
+recreate Master Data; authorized callers get `404` for the user listing. Remove
+the directory grant to withdraw both directory capabilities. There is no data
+migration. Existing `GET /v1/session` clients see the same response shape.
+
+For a disposable owner proof, [`identity_directory.py`](../../tests/integration/identity_directory.py)
+generates a realm import and synthetic ERP policy with `prepare <fresh-directory>`.
+Use an isolated network with HTTPS `keycloak:8443`, a trusted test CA as `ca.crt`,
+and `master-data:8080`. Import the generated realm JSON in Keycloak, provision
+Master Data with the generated policy, directory secret and public `jwks`
+output, then run `verify` from the same network. After stopping Keycloak, run
+`outage` against the still-running owner to assert the explicit unavailable
+response. These fixtures are disposable; never import the test realm into a
+shared provider.
+
+### Session timing and remaining owner requirements
+
+[`GET /v1/session/timing`](../../contracts/openapi/master-data-v1.yaml) returns the
+current verified bearer's `exp` as epoch seconds. Even a fresh access token
+does not establish the SSO or refresh session lifetime. The reference
+[Keycloak session representation](https://github.com/keycloak/keycloak/blob/26.8.2/core/src/main/java/org/keycloak/representations/idm/UserSessionRepresentation.java)
+exposes `start`, `lastAccess` and clients, but no authoritative expiry instant.
+[Keycloak's validator](https://github.com/keycloak/keycloak/blob/26.8.2/services/src/main/java/org/keycloak/services/managers/AuthenticationManager.java)
+uses live user and authenticated client session state, including remember-me,
+idle activity and realm/client settings. The public Admin representation lacks
+the inputs for those exact decisions. The four SSO/client idle/max observations
+therefore return `unknown`. A zero, inherited setting or missing evidence must
+not be shown as unlimited, and the token timestamp must not drive a session
+countdown. Platform owns rollout and session policy: agree on the selected
+realm/client policy and an authoritative observation (including an explicit
+owner meaning for unlimited) before offering such a countdown.
+
+The existing ownership boundaries leave these follow-ups under [#389](https://github.com/erp4us-org/erp4us/issues/389):
+
+| Action | Required owner capability |
+|---|---|
+| Create/invite | Provisioning and an ERP membership command with explicit delegation, idempotency, and reconciliation if either owner fails. A Keycloak user alone has no ERP membership. |
+| Change roles/membership | A writable authoritative ERP grant interface with atomic revision comparison, exact tenant/company delegation, a reviewed set of delegable permissions, and audit/replay evidence. The deployed grants are read-only process snapshots. |
+| Deactivate or revoke sessions | A reviewed mapping from the ERP scope to the accounts and sessions it may affect. Keycloak account disable and its Admin user/session logout act across a realm or SSO session, including other clients. Owners using offline JWT verification also need an invalidation policy for already issued access tokens. Existing self sign-out remains available. |
+| Read-only impersonation | An explicitly delegated, expiring credential that all affected owners can recognize and constrain to reads, exact scope and a no-higher-privilege target. It needs audited reason, original and effective identities, and explicit revocable exit. Keycloak's unrestricted target session cannot establish those guarantees. |
+
 ## Scoped business operations
 
 Supplier catalogue stewards need `master-data.supplier-catalog.import` to submit up to 20 bindings to `POST /v1/supplier-catalog:import`. Each entry supplies `supplierId`, exact `value`, and `articleId`; both records must be in the authorized scope and the partner must have the supplier role. Identical retries return `204`, including after an uncertain response. Contradictions return `409` without applying any new bindings. A temporary persistence failure may return `503`; retry the same batch, not a modified one. Lookups use `GET /v1/supplier-catalog?supplierId=<uuid>&value=<encoded-value>` with `master-data.supplier-catalog.read`. An absent binding and a binding in another scope both return `404`. The catalogue is included in whole-database Master Data backups; do not drop it when rolling back the app.

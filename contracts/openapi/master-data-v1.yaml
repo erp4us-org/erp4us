@@ -778,6 +778,39 @@ paths:
                             For display only; it confers no permissions.
         '401': { description: Missing or invalid access token }
         '403': { description: No operator grant policy for the principal }
+  /v1/session/timing:
+    get:
+      operationId: getVerifiedSessionTiming
+      description: >
+        Returns timing evidence for the authenticated bearer only. No scope or
+        session selector. All responses use Cache-Control no-store. This neither
+        introspects nor extends the Keycloak session.
+      responses:
+        '200':
+          description: Verified access-token expiration and current session expiry observability.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token_expires_at, sso_idle, sso_max, client_idle, client_max]
+                properties:
+                  access_token_expires_at:
+                    type: number
+                    minimum: 0
+                    description: Verified bearer exp claim in seconds since the Unix epoch; independent of SSO/client expiry.
+                  sso_idle: { const: unknown }
+                  sso_max: { const: unknown }
+                  client_idle: { const: unknown }
+                  client_max: { const: unknown }
+              example:
+                access_token_expires_at: 1893456000
+                sso_idle: unknown
+                sso_max: unknown
+                client_idle: unknown
+                client_max: unknown
+        '401': { description: 'Missing, expired or invalid bearer access token' }
+        '403': { description: Verified issuer subject has no ERP principal binding }
+        '500': { description: Verified expiry evidence could not be represented }
   /v1/articles:
     parameters:
       - $ref: '#/components/parameters/Tenant'

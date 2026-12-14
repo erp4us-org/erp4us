@@ -46,6 +46,7 @@ QUOTE_PERMISSIONS = ["procurement.supplier-quote-draft.read", "procurement.suppl
                      PACK_READ, "master-data.partner.read"]
 CATALOG_PERMISSIONS = ["master-data.supplier-catalog.import", "master-data.supplier-catalog.read"]
 SCOPED_DEMO_SUBJECT = "synthetic-alpha3-demo"
+DIRECTORY_READ = "master-data.identity-directory.read"
 DOCUMENT_WRITE_PERMISSIONS = [
     "documents.upload", "documents.document.read", "documents.version.read",
     "documents.metadata.write", "documents.link.write", "documents.category.manage",
@@ -138,6 +139,14 @@ def initialize():
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
+        "synthetic-directory-reader": {
+            "actor_id": "b16a09d8-6cdc-43e4-8a4c-a057854ab23f",
+            "grants": [
+                {"tenant_id": tenant, "organization_id": organization, "permissions": [DIRECTORY_READ]}
+                for tenant, organization in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
+                                             (OTHER_TENANT, ORGANIZATION))
+            ] + [grant(TENANT, EXTERNAL_ORGANIZATION, "read")],
+        },
         "synthetic-admission-operator": {
             "actor_id": "2e9fd52c-ece3-4f5c-b605-ad659bbd4ed7",
             "grants": [
