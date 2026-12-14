@@ -158,18 +158,21 @@ async fn call(
         .unwrap()
         .parse::<StatusCode>()
         .unwrap();
-    assert!(
+    let values = |name| {
         headers
             .lines()
-            .any(|line| line == "cache-control: no-store")
+            .filter_map(|line| line.strip_prefix(name))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values("cache-control: "), ["no-store"]);
+    assert_eq!(
+        values("www-authenticate: "),
+        if status == StatusCode::UNAUTHORIZED {
+            &["Bearer"][..]
+        } else {
+            &[]
+        }
     );
-    if status == StatusCode::UNAUTHORIZED {
-        assert!(
-            headers
-                .lines()
-                .any(|line| line == "www-authenticate: Bearer")
-        );
-    }
     (status, body.to_owned())
 }
 
