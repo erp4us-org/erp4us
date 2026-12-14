@@ -118,9 +118,12 @@ struct BudgetConfig {
     monthly_limit_micro_eur: u64,
     /// Required for any metered profile so the cap survives restarts.
     ledger_file: Option<PathBuf>,
-    /// The public demonstration environment currently permits free loopback only.
+    /// Apply the public demonstration ceiling and route policy.
     #[serde(default)]
     public_demo: bool,
+    /// Explicit operator opt-in for a reviewed, priced private HTTPS gateway.
+    #[serde(default)]
+    allow_metered_public_demo: bool,
 }
 
 #[derive(Deserialize)]
@@ -336,7 +339,7 @@ impl Config {
         }
         let ledger = ledger.clone()?;
         let budget = self.budget.as_ref();
-        if budget.is_some_and(|budget| budget.public_demo) && (upstream || cost.is_metered()) {
+        if budget.is_some_and(|budget| !budget.permits(self.egress, cost)) {
             return Err(ConfigError::PublicDemoPaidDisabled);
         }
         if (upstream && !cost.is_metered())
@@ -463,6 +466,15 @@ impl BudgetConfig {
         self.monthly_limit_micro_eur > 0
             && (!self.public_demo || self.monthly_limit_micro_eur <= PUBLIC_DEMO_CEILING_MICRO_EUR)
             && self.ledger_file.as_deref().is_none_or(Path::is_absolute)
+            && (!self.allow_metered_public_demo || (self.public_demo && self.ledger_file.is_some()))
+    }
+
+    fn permits(&self, egress: Egress, cost: Cost) -> bool {
+        !self.public_demo
+            || (matches!(egress, Egress::LoopbackNoUpstream) && !cost.is_metered())
+            || (self.allow_metered_public_demo
+                && matches!(egress, Egress::TrustedHttps)
+                && cost.is_metered())
     }
 }
 

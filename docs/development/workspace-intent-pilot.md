@@ -744,9 +744,22 @@ A metered profile needs an absolute `ledger_file`; a metered prompt is bounded b
 (`max_input_tokens` minus a template allowance) because input tokens cannot be
 verified before the call. Use `public_demo: true` for the public demo. The EUR 20
 calendar-month ceiling (`20000000`) is validated, but the local ledger cannot
-guarantee the provider's final bill. That mode therefore rejects every metered
+guarantee the provider's final bill. By default that mode rejects every metered
 or upstream route (`public_demo_paid_disabled`) and permits only explicitly
-free, no-upstream loopback profiles. Per-request tokens (default 16384), per-session tokens (default 65536,
+free, no-upstream loopback profiles.
+
+An operator who has explicitly approved billable traffic can add
+`"allow_metered_public_demo": true` inside `budget`. Keep `public_demo` true
+and provision the persistent ledger before startup. The opt-in permits only
+metered `trusted_https` upstream profiles; the same €20 maximum and all route,
+scope, token and concurrency limits still apply. The private HTTPS gateway
+must enforce the configured worst-case token bounds, including hidden
+reasoning, without retries or fallback. Review the prices including taxes
+and fees, reconcile the bill, and keep the ledger outside disposable demo
+state so a daily reset does not restore spending capacity. The operator-only
+editable profiles remain restricted to their existing loopback mock policy.
+
+Per-request tokens (default 16384), per-session tokens (default 65536,
 keyed by actor and `session_id`; requests without one share a nil session; at
 most 4096 sessions, idle for one hour resets), model calls per minute (default
 30) and concurrent requests (default 2) apply in addition. The operator status
@@ -835,7 +848,7 @@ Legacy startup routing remains available for installations that do not opt in.
    OpenAI-compatible mock that never forwards upstream. Set `cost: "free"` for
    unmetered mocks. To rehearse metering with synthetic prices, provision and
    retain the existing ledger and use positive prices. In `public_demo` mode,
-   metered profiles are ineligible and the existing EUR 20 ceiling still applies.
+   metered loopback profiles are ineligible and the existing EUR 20 ceiling still applies.
 3. Give authorized readers `registry.workspace-model.admin` and authorized
    editors both that grant and `registry.workspace-model.policy.write` in the
    model scope. Keep the routes on the operator interface. With the verified
