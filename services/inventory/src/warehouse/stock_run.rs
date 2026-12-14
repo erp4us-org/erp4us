@@ -23,7 +23,7 @@ use mongodb::{
     error::{Error, Result},
     options::{CollectionOptions, ReadConcern, WriteConcern},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, time::Duration};
 use uuid::Uuid;
 
@@ -35,7 +35,7 @@ const LIMIT: usize = 8 * 1024;
 pub(super) const MOVEMENT_KIND: &str = "stock-run-posting";
 
 #[derive(Clone)]
-struct ManufacturingPeer(Option<Authority>);
+pub(super) struct ManufacturingPeer(pub(super) Option<Authority>);
 
 pub(crate) fn routes(router: Router<Inventory>) -> io::Result<Router<Inventory>> {
     let authority = match config::parse::<Authority>("INVENTORY_STOCK_RUN_MANUFACTURING_PEER") {
@@ -53,10 +53,8 @@ pub(crate) fn routes(router: Router<Inventory>) -> io::Result<Router<Inventory>>
             ));
         }
     };
-    Ok(router.route(
-        PATH,
-        get(read_posting)
-            .post(post_run)
+    Ok(router.merge(
+        super::measured_run::routes(Router::new().route(PATH, get(read_posting).post(post_run)))
             .layer(Extension(ManufacturingPeer(authority))),
     ))
 }
@@ -155,16 +153,17 @@ impl Completion {
     }
 }
 
-async fn read_completion(
+pub(super) async fn read_owner_completion<T: DeserializeOwned>(
     authority: &Authority,
     scope: Scope,
     bearer: &HeaderValue,
-    run: Uuid,
-) -> std::result::Result<Batch, StatusCode> {
+    path: String,
+    limit: usize,
+) -> std::result::Result<T, StatusCode> {
     let peer = owner_http::peer(authority.as_str(), authority.as_str())?;
     let request = OwnerRequest {
         method: Method::Get,
-        path: format!("/v1/manufacturing/stock-runs/{run}/completion"),
+        path,
         query: None,
         body: None,
     };
@@ -176,18 +175,16 @@ async fn read_completion(
                 organization_id: scope.organization,
             },
             request,
-            LIMIT,
+            limit,
             &[200],
         )
         .await;
-    let completion: Completion =
-        check_no_store_json_response(reply, LIMIT, &[200]).map_err(|error| match error {
-            JsonResponseError::Status(401) => StatusCode::UNAUTHORIZED,
-            JsonResponseError::Status(403) => StatusCode::FORBIDDEN,
-            JsonResponseError::Status(404) => StatusCode::NOT_FOUND,
-            _ => UNAVAILABLE,
-        })?;
-    completion.batch(scope, run)
+    check_no_store_json_response(reply, limit, &[200]).map_err(|error| match error {
+        JsonResponseError::Status(401) => StatusCode::UNAUTHORIZED,
+        JsonResponseError::Status(403) => StatusCode::FORBIDDEN,
+        JsonResponseError::Status(404) => StatusCode::NOT_FOUND,
+        _ => UNAVAILABLE,
+    })
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -239,7 +236,7 @@ fn postings(db: &Database) -> Collection<Saved> {
     db.collection("stock_run_postings")
 }
 
-fn posting_key(scope: Scope, run_id: Uuid) -> Document {
+pub(super) fn posting_key(scope: Scope, run_id: Uuid) -> Document {
     let mut key = preview::scoped(scope.tenant, scope.organization);
     key.insert("runId", run_id.to_string());
     key
@@ -255,11 +252,11 @@ async fn committed(db: &Database, key: &Document) -> Result<Option<Saved>> {
     records.find_one(doc! {"_id": key}).await
 }
 
-fn run_id(id: Uuid) -> std::result::Result<Uuid, StatusCode> {
+pub(super) fn run_id(id: Uuid) -> std::result::Result<Uuid, StatusCode> {
     (!id.is_nil()).then_some(id).ok_or(StatusCode::BAD_REQUEST)
 }
 
-fn status(error: Error) -> StatusCode {
+pub(super) fn status(error: Error) -> StatusCode {
     if error.get_custom::<stock_admission::Denied>()
         == Some(&stock_admission::Denied::IncompatibleRepresentation)
     {
@@ -299,23 +296,35 @@ async fn post_run(
     crate::query::authorize(&inventory.auth, request.headers(), READ)?;
     let scope = crate::query::authorize(&inventory.auth, request.headers(), POST)?;
     let run = run_id(run)?;
-    let (parts, body) = request.into_parts();
-    tokio::time::timeout(Duration::from_secs(2), to_bytes(body, 0))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let headers = empty_body(request).await?;
     let key = posting_key(scope, run);
     let db = &inventory.db;
     if let Some(saved) = bounded_with(committed(db, &key), status).await? {
         return saved.replay(scope).map_err(status);
     }
     let peer = peer.ok_or(UNAVAILABLE)?;
-    let bearer = parts
-        .headers
+    let bearer = headers
         .get(header::AUTHORIZATION)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let batch = read_completion(&peer, scope, bearer, run).await?;
+    let completion: Completion = read_owner_completion(
+        &peer,
+        scope,
+        bearer,
+        format!("/v1/manufacturing/stock-runs/{run}/completion"),
+        LIMIT,
+    )
+    .await?;
+    let batch = completion.batch(scope, run)?;
     bounded_with(post_batch(db, scope, run, key, batch), status).await
+}
+
+pub(super) async fn empty_body(request: Request) -> std::result::Result<HeaderMap, StatusCode> {
+    let (parts, body) = request.into_parts();
+    tokio::time::timeout(Duration::from_secs(2), to_bytes(body, 0))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(parts.headers)
 }
 
 async fn post_batch(

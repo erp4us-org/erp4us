@@ -19,6 +19,11 @@ MFG_READ = "manufacturing.stock-run.read"
 MFG_COMPLETE = "manufacturing.stock-run.complete"
 INV_READ = "inventory.stock-run.read"
 INV_POST = "inventory.stock-run.post"
+MEASURED_READ = "manufacturing.measured-run.read"
+MEASURED_RELEASE = "manufacturing.measured-run.release"
+MEASURED_COMPLETE = "manufacturing.measured-run.complete"
+EXACT_READ = "inventory.measured-run.read"
+EXACT_POST = "inventory.measured-run.post"
 
 
 def grants(directory):
@@ -28,22 +33,25 @@ def grants(directory):
     master = json.loads(master_path.read_text())
     inventory = {**manufacturing, "principals": {}}
     for subject, mfg_permissions, inv_permissions in (
-        (SUPERVISOR, [MFG_READ, MFG_COMPLETE], [INV_READ]),
-        (POSTER, [MFG_READ], [INV_READ, INV_POST, READ, WRITE, STOCK, PLACE, JOURNAL]),
-        (PEER_DENIED, [], [INV_READ, INV_POST]),
+        (SUPERVISOR, [MFG_READ, MFG_COMPLETE, MEASURED_READ, MEASURED_RELEASE, MEASURED_COMPLETE],
+         [INV_READ, EXACT_READ]),
+        (POSTER, [MFG_READ, MEASURED_READ], [INV_READ, INV_POST, READ, WRITE, STOCK, PLACE, JOURNAL,
+                                             EXACT_READ, EXACT_POST]),
+        (PEER_DENIED, [], [INV_READ, INV_POST, EXACT_READ, EXACT_POST]),
     ):
         actor_id = str(uuid4())
         if subject == SUPERVISOR:
             master["principals"][subject] = {
                 "actor_id": actor_id, "grants": [{
                     "tenant_id": identity.TENANT, "organization_id": identity.ORGANIZATION,
-                    "permissions": [identity.UNIT_ROLES_READ],
+                    "permissions": [identity.UNIT_ROLES_READ, "master-data.article.read"],
                 }],
             }
         # Permit scoped reads in other organizations so a foreign key has to be hidden
         # by the owner query, independently of the grant checks.
-        for policy, permissions, read in (
-            (manufacturing, mfg_permissions, MFG_READ), (inventory, inv_permissions, INV_READ),
+        for policy, permissions, reads in (
+            (manufacturing, mfg_permissions, [MFG_READ, MEASURED_READ]),
+            (inventory, inv_permissions, [INV_READ, EXACT_READ]),
         ):
             policy["principals"][subject] = {
                 "actor_id": actor_id,
@@ -51,9 +59,9 @@ def grants(directory):
                     {"tenant_id": identity.TENANT, "organization_id": identity.ORGANIZATION,
                      "permissions": permissions},
                     {"tenant_id": identity.TENANT, "organization_id": identity.OTHER_ORGANIZATION,
-                     "permissions": [read]},
+                     "permissions": reads},
                     {"tenant_id": identity.OTHER_TENANT, "organization_id": identity.ORGANIZATION,
-                     "permissions": [read]},
+                     "permissions": reads},
                 ],
             }
     manufacturing_path.write_text(json.dumps(manufacturing))

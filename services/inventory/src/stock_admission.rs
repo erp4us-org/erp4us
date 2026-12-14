@@ -17,7 +17,6 @@ pub(crate) enum Denied {
     InvalidIdentity,
     IncompatibleRepresentation,
     ConcurrentFirstWrite,
-    #[cfg(test)]
     HistoricalStock,
 }
 
@@ -104,7 +103,6 @@ pub(crate) async fn transaction<T, C>(
         .await
 }
 
-#[cfg(test)]
 pub(crate) mod exact;
 #[cfg(test)]
 mod tests;

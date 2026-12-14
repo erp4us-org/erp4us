@@ -4,6 +4,7 @@ mod directory;
 mod http;
 mod journal;
 mod kanban;
+mod measured_run;
 pub(crate) mod order_admission;
 #[cfg(any(
     test,

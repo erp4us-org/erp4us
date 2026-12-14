@@ -1,4 +1,4 @@
-//! Historical eligibility for the isolated exact stock rehearsal.
+//! Historical eligibility for an exact warehouse pool representation.
 
 use super::{Denied, guards, touch};
 use crate::stock_identity::CatalogStock;
@@ -44,6 +44,21 @@ pub(crate) async fn prove_empty(
             .collect();
         reject_existing(db, collection, filter, session).await?;
     }
+    // Older bin rows use a nested item key; they still belong to this
+    // canonical position and cannot be reinterpreted as free pool stock.
+    reject_existing(
+        db,
+        "balances",
+        doc! {
+            "_id.tenantId": stock.tenant.to_string(),
+            "_id.organizationId": stock.organization.to_string(),
+            "_id.warehouseId": stock.warehouse.to_string(),
+            "_id.item.catalogSku": stock.sku,
+            "_id.item.productRevision": {"$eq": stock.revision, "$exists": true},
+        },
+        session,
+    )
+    .await?;
 
     // Historical netting records commitments inside a plan even when the
     // leaf has no balance or separate hold. Conservatively exclude any

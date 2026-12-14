@@ -55,13 +55,13 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/Definition' }
         '201': { $ref: '#/components/responses/Definition' }
-        '400': { description: Invalid scope, path key or JSON }
+        '400': { description: 'Invalid scope, path key or JSON' }
         '401': { description: Invalid or missing token }
         '403': { description: Required Manufacturing or Master Data grant denied }
         '409': { description: Definition already released with a different intent or actor }
         '413': { description: Body too large }
         '415': { description: Expected application/json }
-        '422': { description: Invalid materials, incompatible input revision or stock unit configuration }
+        '422': { description: 'Invalid materials, incompatible input revision or stock unit configuration' }
         '503': { description: Evidence or confirmed outcome unavailable; retry the same revision and body }
   /v2/manufacturing/measured-runs/{run_id}/completion:
     parameters:
@@ -96,14 +96,14 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/Completion' }
         '201': { $ref: '#/components/responses/Completion' }
-        '400': { description: Invalid scope, run ID or JSON }
+        '400': { description: 'Invalid scope, run ID or JSON' }
         '401': { description: Invalid or missing token }
         '403': { description: Required Manufacturing grant denied }
         '404': { description: No released definition at the exact pin in the verified scope }
         '409': { description: Run ID already used for a different intent or actor }
         '413': { description: Body too large }
         '415': { description: Expected application/json }
-        '422': { description: Invalid measurement, unmatched material identity, incompatible increment or unreconciled variance }
+        '422': { description: 'Invalid measurement, unmatched material identity, incompatible increment or unreconciled variance' }
         '503': { description: Evidence or confirmed outcome unavailable; read by run ID or retry exactly }
 components:
   securitySchemes:

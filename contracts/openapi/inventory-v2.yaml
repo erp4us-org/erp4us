@@ -70,7 +70,7 @@ paths:
                   on_hand: { $ref: '#/components/schemas/KgQuantity' }
                   available: { $ref: '#/components/schemas/KgQuantity' }
                   increment: { $ref: '#/components/schemas/KgQuantity' }
-        '400': { description: Invalid scope, warehouse ID or item key }
+        '400': { description: 'Invalid scope, warehouse ID or item key' }
         '401': { description: Invalid or missing token }
         '403': { description: Missing scoped read grant }
         '404': { description: No scoped exact KG stock balance at that identity }

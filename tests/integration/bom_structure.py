@@ -24,8 +24,11 @@ import identity_fixture as identity
 from article_pim import Client, master_data, percentile, register
 from fixture_mongo import fixture_replica_databases
 import stock_run_workflow as stock_run
+import measured_run_workflow as measured_run
 
-BINARY = Path(os.getenv("MANUFACTURING_BINARY", "target/debug/manufacturing")).resolve()
+BINARY = Path(os.getenv(
+    "MANUFACTURING_BINARY", str(Path(os.getenv("CARGO_TARGET_DIR", "target")) / "debug/manufacturing"),
+)).resolve()
 TENANT, COMPANY_A, COMPANY_B = identity.TENANT, identity.ORGANIZATION, identity.OTHER_ORGANIZATION
 A, B = (TENANT, COMPANY_A), (TENANT, COMPANY_B)
 RELEASER, AUTHOR, READER = "synthetic-bom-releaser", "synthetic-bom-author", "synthetic-bom-reader"
@@ -797,6 +800,8 @@ def main():
                     call, port, inventory, inventory_env, mongo, internal["inventory"],
                     (blank, finished, mass_only),
                 )
+                measured = measured_run.prove(call, md, port, inventory, inventory_env, mongo,
+                                              internal["inventory"])
                 reads = {
                     "directory": (f"{BOMS}?limit=100", READER),
                     "detail": (f"{BOMS}/MACHINE-A/A?include=article-status", AUTHOR),
@@ -807,12 +812,14 @@ def main():
                             for key, (path, actor) in reads.items()}
         # Restart both owners: released structures, drafts and live facts survive and answer identically.
         stock_run.recover_inventory(inventory, inventory_env, runs)
+        measured_run.recover_inventory(inventory, inventory_env, measured)
         with master_data(uris["master"], directory, None, log="master-data-restart.log") as md_port:
             with manufacturing(uris["manufacturing"], md_port, directory, "restart.log",
                                stop_signal=signal.SIGINT) as port:
                 call = Client(port)
                 for run, recorded, _ in runs:
                     assert stock_run.measure_expect(call, "GET", run, 200) == recorded
+                measured_run.recover_manufacturing(call, measured)
                 for key, (path, actor) in reads.items():
                     assert expect(call, 200, "GET", path, subject=actor) == snapshot[key], key
                 assert expect(call, 200, "GET", f"{BOMS}/KIT/B", subject=AUTHOR)["status"] == "draft"
