@@ -132,19 +132,33 @@ impl<'a> Relay<'a> {
     }
 
     #[cfg(feature = "preview-execution-proof")]
-    pub(in crate::run_release) async fn run(&self, jetstream: &JetStream) -> io::Result<()> {
+    pub(in crate::run_release) async fn run(
+        &self,
+        jetstream: &JetStream,
+        shutdown: impl Future<Output = ()>,
+    ) -> io::Result<()> {
         const RETRY_DELAYS: [u64; 4] = [1, 2, 4, 8];
         const IDLE: Duration = Duration::from_millis(300);
+        tokio::pin!(shutdown);
+        let mut delay = Duration::ZERO;
         let mut consecutive_failures = 0;
         loop {
-            match self.publish_next(jetstream).await {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(()),
+                () = tokio::time::sleep(delay) => {},
+            }
+            // Finish the bounded publish/ACK/mark attempt before taking a shutdown
+            // signal. On failure the pending record still supports replay.
+            delay = match self.publish_next(jetstream).await {
                 Ok(Some(published)) => {
                     consecutive_failures = 0;
                     tracing::debug!(?published, "Manufacturing completion publish acknowledged");
+                    Duration::ZERO
                 }
                 Ok(None) => {
                     consecutive_failures = 0;
-                    tokio::time::sleep(IDLE).await;
+                    IDLE
                 }
                 Err(failure) => {
                     tracing::warn!(?failure, "Manufacturing completion remains pending");
@@ -155,9 +169,9 @@ impl<'a> Relay<'a> {
                         io::Error::other("Manufacturing completion relay retries exhausted")
                     })?;
                     consecutive_failures += 1;
-                    tokio::time::sleep(Duration::from_secs(*delay)).await;
+                    Duration::from_secs(*delay)
                 }
-            }
+            };
         }
     }
 }

@@ -2147,6 +2147,7 @@ dependencies = [
  "erp4us-manufacturing",
  "erp4us-messaging",
  "erp4us-owner-http",
+ "erp4us-service-runtime",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2156,7 +2157,6 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
