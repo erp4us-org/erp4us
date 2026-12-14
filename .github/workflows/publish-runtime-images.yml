@@ -3,7 +3,7 @@ name: Publish runtime images
 # commit SHA and record the digests in images.json / images.lock for erp4us-platform.
 on:
   push:
-    branches: [main]
+    branches: [main, feature/publish-images]
   workflow_dispatch:
 
 permissions:
