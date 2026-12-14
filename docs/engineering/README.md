@@ -25,6 +25,9 @@ For an exception to a mandatory engineering rule, record the rule and scope, rat
 
 ## Adoption and maintenance
 
+For version changes to independently deployable Rust services, follow the
+[backend component version policy](component-versions.md).
+
 Start with the [contributor workflow and Definition of Done](agent-workflow.md), [review checklist](review-checklist.md), [quality commands](quality-gates.md), and [initial baseline](baseline.md). Use existing GitHub issues for debt and review related PRs before opening new ones. Record enforcement gaps explicitly; a review-only rule is still a rule.
 
 The website and community repositories reference a reviewed application commit rather than copying these documents. Local runbooks and technology configuration remain with their owning repository. Update a pin in a reviewed PR, verify relevant local checks and links, and retain the previous pin on failure. Do not fetch or execute policy tooling at build time from a mutable external branch.

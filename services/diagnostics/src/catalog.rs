@@ -9,25 +9,33 @@ use axum::{
 };
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use std::{env, io, path::Path};
+use std::{collections::BTreeSet, env, io, path::Path};
 use tokio::time::timeout;
 
 const CONFIG: &str = "ERP4US_DIAGNOSTICS_CATALOG_FILE";
-const PERMISSION: &str = "platform.services.read";
+pub(super) const PERMISSION: &str = "platform.services.read";
 const LIMIT: usize = 32;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Catalog {
-    services: Vec<Service>,
+    pub(super) services: Vec<Service>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Service {
-    id: String,
+pub(super) struct Service {
+    pub(super) id: String,
     display_name: String,
     probe: Probe,
+    #[serde(default)]
+    runtime_service: Option<String>,
+}
+
+impl Service {
+    pub(super) fn runtime_service(&self) -> &str {
+        self.runtime_service.as_deref().unwrap_or(&self.id)
+    }
 }
 
 #[derive(Deserialize)]
@@ -128,9 +136,10 @@ impl Catalog {
         Self::parse(&text).map(Some).ok_or_else(invalid)
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(super) fn parse(text: &str) -> Option<Self> {
         let mut catalog: Self = serde_json::from_str(text).ok()?;
         catalog.services.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let mut runtime_services = BTreeSet::new();
         if catalog.services.len() > LIMIT
             || catalog
                 .services
@@ -142,11 +151,21 @@ impl Catalog {
                     || entry.display_name.chars().count() > 80
                     || entry.display_name.chars().any(char::is_control)
                     || !entry.probe.valid()
+                    || !super::runtime::valid_service_name(entry.runtime_service())
+                    || !runtime_services.insert(entry.runtime_service())
             })
         {
             return None;
         }
         Some(catalog)
+    }
+
+    pub(super) fn service(&self, id: &str) -> Option<&Service> {
+        let index = self
+            .services
+            .binary_search_by(|entry| entry.id.as_str().cmp(id))
+            .ok()?;
+        self.services.get(index)
     }
 }
 
