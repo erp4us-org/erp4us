@@ -240,6 +240,7 @@ def verify_natural_article_search(port, owner, german, *, allow_model):
         ("motor", "motor", seeded["sku"]),
         ("motoren suchen", "motor", seeded["sku"]),
         ("find motor", "motor", seeded["sku"]),
+        ("motro", "motro", seeded["sku"]),
         ("Find servo motro", "servo motro", seeded["sku"]),
         ("Suche GROSSER Motor", "GROSSER Motor", german["sku"]),
         ("nm-motor", "nm-motor", seeded["sku"]),
@@ -292,6 +293,27 @@ def verify_natural_article_search(port, owner, german, *, allow_model):
     evaluate(port, "find one two three four five six seven eight nine", status=422)
     clarify(port, "find motor and buy two", "reorder", **reader)
     clarify(port, "Motoren ändern", "unsupported", **reader)
+
+
+def verify_company_motor_search(port, owner, companies):
+    grants = call(owner, (200,), "/v1/session")[1]["grants"]
+    for company in companies:
+        scope = {"organization": company["organization"]}
+        grant, = [grant for grant in grants if grant["organization_id"] == scope["organization"]]
+        assert (grant["tenant_id"], grant["tenant_name"], grant["organization_name"]) == (
+            identity.TENANT, "NovaMotion", company["name"],
+        )
+        _, data = call(owner, (200,), ARTICLE_SEARCH,
+                       body={"query": "motor", "exact_sku_first": True}, **scope)
+        expected = {"kind": "no_match", "source": "deterministic", "evidence": ARTICLE_SEARCH}
+        if company["prefix"] == "NM2-USA":
+            motor, = data["matches"]
+            assert motor["sku"] == "NM2-USA-00003" and "servo motors" in motor["name"]
+            expected |= {"kind": "answer", "data": data}
+        else:
+            assert data == {"matches": [], "truncated": False}
+        assert evaluate(port, "motoren suchen", allow_model=False, **scope) == expected
+        evaluate(port, "motoren suchen", status=403, subject="synthetic-reader", **scope)
 
 
 def verify_article_retrieval(file, env, article):
@@ -1222,6 +1244,11 @@ def exercise(uris, mongo, internal, directory):
     writer["grants"][0]["permissions"] += [
         "master-data.partner.read", "master-data.partner.register", "master-data.partner.roles.assign",
     ]
+    companies = [company for company in identity.company_catalog()["companies"]
+                 if company["prefix"] in ("NM2-USA", "NM2-SVC")]
+    assert len(companies) == 2
+    writer["grants"].extend(identity.grant(identity.TENANT, company["organization"], "read")
+                            for company in companies)
     policy["principals"]["synthetic-reader"]["grants"] = [
         identity.grant(identity.TENANT, identity.ORGANIZATION, "read")
     ]
@@ -1232,6 +1259,9 @@ def exercise(uris, mongo, internal, directory):
         "INVENTORY_MONGO_URI": uris["inventory"],
         "INVENTORY_TENANT_ID": identity.TENANT,
         "INVENTORY_ORGANIZATION_ID": identity.ORGANIZATION,
+        "MASTER_DATA_SESSION_SCOPE_NAMES": str(
+            Path("contracts/examples/identity/novamotion-session-scope-names.json").resolve()
+        ),
         "INVENTORY_WAREHOUSE_ID": WAREHOUSE,
     }
     db = f'const dbi=new Mongo("{internal["inventory"]}").getDB("inventory");\n'
@@ -1247,11 +1277,14 @@ def exercise(uris, mongo, internal, directory):
 
     seed_article_search(mongo, internal["master_data"])
     seed_partner_search(mongo, internal["master_data"])
-    subprocess.run(
-        [TARGET / "debug" / "master-data", "seed-preview-catalog-v1"], check=True, timeout=30,
-        env=env | {"MASTER_DATA_MONGODB_URI": uris["master_data"],
-                   "ERP4US_DISPOSABLE_CATALOG_SEED": "1", "ERP4US_NOVAMOTION_PROFILE": "v1"},
-    )
+    for profile in ("v1", "v2"):
+        subprocess.run(
+            [TARGET / "debug" / "master-data", "seed-preview-catalog-v1"], check=True, timeout=30,
+            env=env | {"MASTER_DATA_MONGODB_URI": uris["master_data"],
+                       "ERP4US_DISPOSABLE_CATALOG_SEED": "1", "ERP4US_NOVAMOTION_PROFILE": profile,
+                       "ERP4US_NOVAMOTION_ARTICLES": "24", "ERP4US_NOVAMOTION_CUSTOMERS": "6",
+                       "ERP4US_NOVAMOTION_SUPPLIERS": "6"},
+        )
     with master_data(env, uris["master_data"]) as article_port, inventory_http(inventory, env) as stock_port:
         verify_article_search_owner(article_port)
         verify_partner_search_owner(article_port)
@@ -1289,6 +1322,7 @@ def exercise(uris, mongo, internal, directory):
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
             clarify(port, ENGLISH, "model_disabled")
             verify_natural_article_search(port, article_port, german, allow_model=False)
+            verify_company_motor_search(port, article_port, companies)
         verify_article_retrieval(directory / "retrieval.json", workspace_env, article)
         verify_model_admin(file, config, workspace_env)
         with model_provider() as (model_port, seen, _):

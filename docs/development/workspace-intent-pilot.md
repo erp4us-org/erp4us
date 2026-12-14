@@ -334,11 +334,13 @@ Company labels come from the verified `GET /v1/session` grants
 use `tenant_name` and `organization_name` when available, joined by the exact
 IDs. Labels never select scope or grant access. The v1 NovaMotion catalog
 contains `NM-MOTOR` (`Servo motor`) only in its seeded company; the separate
-v2 companies have their own catalogs. A complete empty result in a company
-without a matching Article is expected. No owner upgrade beyond the existing
-`exact_sku_first` contract, data migration or new permission is needed;
-rolling back Registry removes the new routing, and literal catalog search
-remains available.
+v2 companies have their own catalogs. For example, the
+[named v2 fixture](../../contracts/examples/identity/novamotion-session-scope-names.json)
+distinguishes `NovaMotion Components USA`, where a seeded coupling matches
+`motor`, from `NovaMotion Services`, where a complete empty result is expected.
+No owner upgrade beyond the existing `exact_sku_first` contract, data
+migration or new permission is needed; rolling back Registry removes the new
+routing, and literal catalog search remains available.
 
 ### Customer and supplier lookup (#401)
 
