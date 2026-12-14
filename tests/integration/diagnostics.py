@@ -36,7 +36,8 @@ def query(credential=None, path="/v1/admin/application-health", *, method="GET",
                          "/v2/admin/runtime", "/v2/admin/diagnostic-logs")
         if path.split("?", 1)[0] in private_paths and error.status != 405:
             assert error.headers["Cache-Control"] == "no-store"
-            assert not error.read(1)
+            assert error.headers["Content-Type"] == "application/problem+json"
+            assert json.loads(error.read())["status"] == error.status
         return error.status, None
 
 
