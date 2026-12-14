@@ -148,7 +148,7 @@ impl Policy {
         input: &[u8],
         currency: crate::supplier_quotes::Currency,
     ) -> Result<Self, Failure> {
-        Self::parse_for_currency(Some(input), currency.code())
+        Self::parse_for_currency(Some(input), currency.as_str())
     }
 
     fn parse_for_currency(input: Option<&[u8]>, currency: &str) -> Result<Self, Failure> {
@@ -354,19 +354,9 @@ pub(super) fn stage_permission(key: &str) -> Option<String> {
 }
 
 fn threshold_cents(value: &str) -> Option<u64> {
-    let (euros, cents) = value.split_once('.')?;
-    if !(1..=MAX_THRESHOLD_EURO_DIGITS).contains(&euros.len())
-        || (euros.len() > 1 && euros.starts_with('0'))
-        || cents.len() != 2
-        || !euros
-            .bytes()
-            .chain(cents.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    // At most 17 decimal digits after conversion, well within u64.
-    Some(euros.parse::<u64>().ok()? * 100 + cents.parse::<u64>().ok()?)
+    procurement::values::eur(value)
+        .and_then(|amount| u64::try_from(amount.minor_units()).ok())
+        .filter(|cents| *cents <= MAX_THRESHOLD_CENTS)
 }
 
 #[cfg(test)]

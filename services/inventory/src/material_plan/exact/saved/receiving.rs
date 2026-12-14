@@ -2,6 +2,7 @@
 //! Inventory and Procurement evidence, with no external entry point.
 
 use super::{Basis, Pack, Quantity, Sourcing, View, frozen_stock};
+use crate::values::{MICRO, StockQuantity};
 use crate::{preview::scoped, stock_admission, stock_identity::CatalogStock};
 use erp4us_identity::Scope;
 use futures_util::FutureExt;
@@ -114,10 +115,7 @@ impl Binding {
             ),
             None => (
                 "inherited",
-                Quantity {
-                    value: "1".into(),
-                    unit: leaf.stock_increment.unit.clone(),
-                },
+                Quantity::from_micros(MICRO, leaf.stock_increment.unit.as_str())?,
                 None,
                 None,
             ),
@@ -135,7 +133,7 @@ impl Binding {
             && source.ordered_stock == allocation.intent.allocated_stock
             && &conversion.purchase_increment == purchase_increment
             && conversion.stock_increment == leaf.stock_increment
-            && conversion.from.value == "1"
+            && conversion.from.value.to_string() == "1"
             && conversion.from.unit == purchase.unit
             && (
                 conversion.kind.as_str(),
@@ -171,7 +169,7 @@ impl Binding {
                 pack.as_ref(),
                 &conversion.stock_increment,
             )?,
-            &conversion.stock_increment.unit,
+            conversion.stock_increment.unit.as_str(),
         )
     }
 }
@@ -218,7 +216,7 @@ impl Progress {
                 .on_increment(increment)?
                 .checked_add(delta.on_increment(increment)?)?;
             (total <= limit.on_increment(increment)?).then_some(())?;
-            quantity(total, &limit.unit)
+            quantity(total, limit.unit.as_str())
         };
         let purchase = add(
             &self.purchase,
@@ -314,9 +312,9 @@ fn waiting_row(scope: Scope, binding: &Binding) -> Result<Document> {
     let progress = Progress {
         sequence: 0,
         last: None,
-        purchase: quantity(0, &binding.source.ordered_purchase.unit)
+        purchase: quantity(0, binding.source.ordered_purchase.unit.as_str())
             .ok_or_else(|| Error::custom(Reject::InvalidState))?,
-        held: quantity(0, &binding.source.ordered_stock.unit)
+        held: quantity(0, binding.source.ordered_stock.unit.as_str())
             .ok_or_else(|| Error::custom(Reject::InvalidState))?,
     };
     Ok(doc! {

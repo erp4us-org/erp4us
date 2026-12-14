@@ -3,6 +3,7 @@
 //! caller. No part of the original plan or its netting fact is updated.
 
 use crate::netting::{Item, MAX_PIECES, positive};
+use crate::values::count_unit;
 use erp4us_identity::Scope;
 use uuid::Uuid;
 
@@ -356,7 +357,7 @@ fn post_new(
     if issued.actor != command.actor
         || issued.plan.is_nil()
         || issued.plan != plan.key.plan
-        || issued.unit != "EA"
+        || issued.unit != count_unit()
         || !issued.item.valid()
         || !(1..=MAX_PIECES).contains(&issued.ordered)
     {

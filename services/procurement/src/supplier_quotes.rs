@@ -1,90 +1,28 @@
 //! One non-binding supplier quote with a frozen Article rule and exact net line.
-mod decimal;
+mod exact_net;
 #[cfg(test)]
 pub(super) mod exact_order;
 pub(super) mod review;
 pub(super) mod store;
 mod unit_roles;
 
-use self::decimal::{Decimal, ExactNet, net};
+use self::exact_net::ExactNet;
 use crate::{
     Scope, budget_policy::JsonObject, drafts::Status, material_plan::canonical_id, terms::Supplier,
 };
+use erp4us_values::{Decimal, Money, UnitPrice, ValueContext, line_net, line_ratio};
+use procurement::values::{self, is_multiple_of, positive_in, times};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 pub(super) use self::unit_roles::UnitRoles;
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Quantity {
-    pub(super) value: String,
-    pub(super) unit: String,
-}
-
-impl Quantity {
-    fn positive_in(&self, unit: &str) -> Option<Decimal> {
-        if self.unit != unit
-            || !(1..=16).contains(&unit.len())
-            || !unit.starts_with(|c: char| c.is_ascii_uppercase())
-            || !unit
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-".contains(&b))
-        {
-            return None;
-        }
-        Decimal::positive(&self.value, 6).ok()
-    }
-}
+pub(super) use erp4us_values::{Currency, Quantity};
 
 pub(super) fn stock_shortage_valid(shortage: &Quantity, increment: &Quantity) -> bool {
-    increment.positive_in(&increment.unit).is_some_and(|step| {
-        shortage
-            .positive_in(&increment.unit)
-            .is_some_and(|stock| stock.is_multiple_of(&step))
+    positive_in(increment, increment.unit.as_str()).is_some_and(|step| {
+        positive_in(shortage, increment.unit.as_str())
+            .is_some_and(|stock| is_multiple_of(stock, step))
     })
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) enum Currency {
-    #[serde(rename = "EUR")]
-    Eur,
-    #[serde(rename = "USD")]
-    Usd,
-    #[serde(rename = "CHF")]
-    Chf,
-    #[serde(rename = "GBP")]
-    Gbp,
-    #[serde(rename = "CNY")]
-    Cny,
-}
-
-impl Currency {
-    #[cfg(test)]
-    pub(super) const fn code(self) -> &'static str {
-        match self {
-            Self::Eur => "EUR",
-            Self::Usd => "USD",
-            Self::Chf => "CHF",
-            Self::Gbp => "GBP",
-            Self::Cny => "CNY",
-        }
-    }
-
-    const fn minor_scale(self) -> u8 {
-        match self {
-            Self::Eur | Self::Usd | Self::Chf | Self::Gbp | Self::Cny => 2,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct UnitPrice {
-    amount: String,
-    currency: Currency,
-    #[serde(deserialize_with = "object")]
-    per: Quantity,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -98,7 +36,33 @@ pub(super) struct Terms {
     #[serde(deserialize_with = "object")]
     quantity: Quantity,
     #[serde(deserialize_with = "object")]
-    unit_price: UnitPrice,
+    unit_price: QuotePrice,
+}
+
+/// A quoted price as the wire carries it. An unsupported currency is a malformed request;
+/// a basis that is not positive in the quoted unit is a rule failure of [`Terms::calculate`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QuotePrice {
+    amount: Decimal,
+    #[serde(deserialize_with = "quote_currency")]
+    currency: Currency,
+    #[serde(deserialize_with = "object")]
+    per: Quantity,
+}
+
+impl QuotePrice {
+    fn exact(&self) -> Option<UnitPrice> {
+        UnitPrice::new(self.amount, self.currency, self.per.clone()).ok()
+    }
+}
+
+fn quote_currency<'de, D: Deserializer<'de>>(input: D) -> Result<Currency, D::Error> {
+    let currency = Currency::deserialize(input)?;
+    values::quote_currencies()
+        .and_then(|currencies| currencies.check_currency(currency))
+        .map(|()| currency)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Deserialize)]
@@ -169,12 +133,6 @@ pub(super) enum Evidence {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Money {
-    amount: String,
-    currency: Currency,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Rounding {
     policy: String,
     revision: i32,
@@ -198,23 +156,31 @@ impl Policy {
         }
     }
 
-    fn evidence(self, currency: Currency) -> Rounding {
+    const fn rounding(self) -> erp4us_values::Rounding {
+        match self {
+            Self::HalfEven => erp4us_values::Rounding::HalfEven,
+            Self::HalfUp => erp4us_values::Rounding::HalfUp,
+        }
+    }
+
+    fn evidence(self, currency: Currency) -> Result<Rounding, Failure> {
         let (revision, mode) = self.version();
-        Rounding {
+        Ok(Rounding {
             policy: POLICY_ID.into(),
             revision,
             mode: mode.into(),
-            scale: currency.minor_scale(),
-        }
+            scale: currency.minor_digits().ok_or(Failure::Invalid)?,
+        })
     }
 }
 
 impl Calculation {
     fn saved_policy(&self) -> Result<Policy, Failure> {
         let evidence = &self.rounding;
+        let currency = self.terms.unit_price.currency;
         if evidence.policy != POLICY_ID
-            || evidence.scale != self.terms.unit_price.currency.minor_scale()
-            || self.terms.unit_price.currency != self.rounded_net.currency
+            || Some(evidence.scale) != currency.minor_digits()
+            || currency != self.rounded_net.currency()
         {
             return Err(Failure::Unavailable);
         }
@@ -224,9 +190,21 @@ impl Calculation {
             .ok_or(Failure::Unavailable)
     }
 
+    /// Recomputes the saved line from its own terms and stock quantity.
     fn validate_saved_rounding(&self) -> Result<(), Failure> {
         let policy = self.saved_policy()?;
-        if self.unrounded_net.round(self.rounding.scale, policy)? != self.rounded_net.amount {
+        let price = &self.terms.unit_price.exact().ok_or(Failure::Unavailable)?;
+        let priced = if price.per.unit == self.terms.quantity.unit {
+            &self.terms.quantity
+        } else {
+            &self.stock_quantity
+        };
+        let ratio = line_ratio(priced, price).map_err(|_| Failure::Unavailable)?;
+        let rounded =
+            line_net(priced, price, policy.rounding()).map_err(|_| Failure::Unavailable)?;
+        if ExactNet::from_ratio(&ratio).as_ref() != Some(&self.unrounded_net)
+            || rounded != self.rounded_net
+        {
             return Err(Failure::Unavailable);
         }
         Ok(())
@@ -261,20 +239,15 @@ impl Calculation {
     }
 
     pub(super) fn matches_stock_pieces(&self, pieces: u64) -> bool {
-        self.stock_quantity.unit == "EA" && self.stock_quantity.value == pieces.to_string()
+        values::count(pieces).is_ok_and(|count| self.stock_quantity == count)
     }
 
-    pub(super) fn matches_legacy_price(
-        &self,
-        price: crate::terms::Cents,
-        total: crate::terms::Cents,
-    ) -> bool {
+    pub(super) fn matches_legacy_price(&self, price: Money, total: Money) -> bool {
         let basis = &self.terms.unit_price;
-        basis.currency == Currency::Eur
-            && basis.per.unit == "EA"
-            && basis.per.value == "1"
-            && price.canonical_decimal() == basis.amount
-            && total.to_string() == self.rounded_net.amount
+        basis.currency == price.currency()
+            && values::count(1).is_ok_and(|one| basis.per == one)
+            && Decimal::new(price.minor_units(), 2).is_ok_and(|amount| amount == basis.amount)
+            && total == self.rounded_net
     }
 
     pub(super) fn validate_configured(&self, scope: Scope) -> Result<(), Failure> {
@@ -311,16 +284,17 @@ pub(super) enum Failure {
     Unavailable,
 }
 
+/// Owner-published unit codes: `erp4us-values` unit codes without `_`.
 fn valid_unit(unit: &str) -> bool {
-    (1..=16).contains(&unit.len())
-        && unit.starts_with(|c: char| c.is_ascii_uppercase())
-        && unit
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+    unit.parse::<erp4us_values::UnitCode>().is_ok() && !unit.contains('_')
 }
 
 impl PackRule {
     pub(super) fn validate(&self, scope: Scope, article: Uuid) -> Result<(), Failure> {
+        let ratio_valid = ValueContext::new()
+            .with_unit(self.stock_per_purchase.unit.clone(), self.stock_scale)
+            .check_positive(&self.stock_per_purchase)
+            .is_ok();
         if self.article_id != article
             || self.tenant_id != scope.tenant_id
             || self.organization_id != scope.organization_id
@@ -328,10 +302,10 @@ impl PackRule {
             || self.purchase_scale > 6
             || self.stock_scale > 6
             || !valid_unit(&self.purchase_unit)
-            || !valid_unit(&self.stock_per_purchase.unit)
-            || Decimal::positive(&self.stock_per_purchase.value, self.stock_scale).is_err()
-            || (self.purchase_unit == self.stock_per_purchase.unit
-                && (self.stock_per_purchase.value != "1"
+            || !valid_unit(self.stock_per_purchase.unit.as_str())
+            || !ratio_valid
+            || (self.purchase_unit == self.stock_per_purchase.unit.as_str()
+                && (self.stock_per_purchase.value.to_string() != "1"
                     || self.purchase_scale != self.stock_scale))
         {
             return Err(Failure::Unavailable);
@@ -343,32 +317,58 @@ impl PackRule {
 struct Conversion<'a> {
     purchase_unit: &'a str,
     stock_unit: &'a str,
-    purchase_scale: u8,
-    stock_scale: u8,
+    /// The purchase and stock units with their allowed fractional digits.
+    values: ValueContext,
     ratio: Decimal,
     increments: Option<(Decimal, Decimal)>,
 }
 
 impl Evidence {
     fn conversion(&self) -> Result<Conversion<'_>, Failure> {
+        let units = |purchase: &str, purchase_scale, stock: &str, stock_scale| {
+            Ok::<_, Failure>(
+                ValueContext::new()
+                    .with_unit(
+                        purchase.parse().map_err(|_| Failure::Invalid)?,
+                        purchase_scale,
+                    )
+                    .with_unit(stock.parse().map_err(|_| Failure::Invalid)?, stock_scale),
+            )
+        };
         match self {
-            Self::PackRule(rule) => Ok(Conversion {
-                purchase_unit: &rule.purchase_unit,
-                stock_unit: &rule.stock_per_purchase.unit,
-                purchase_scale: rule.purchase_scale,
-                stock_scale: rule.stock_scale,
-                ratio: Decimal::positive(&rule.stock_per_purchase.value, rule.stock_scale)?,
-                increments: None,
-            }),
+            Self::PackRule(rule) => {
+                let stock = &rule.stock_per_purchase;
+                ValueContext::new()
+                    .with_unit(stock.unit.clone(), rule.stock_scale)
+                    .check_positive(stock)
+                    .map_err(|_| Failure::Invalid)?;
+                Ok(Conversion {
+                    purchase_unit: &rule.purchase_unit,
+                    stock_unit: stock.unit.as_str(),
+                    values: units(
+                        &rule.purchase_unit,
+                        rule.purchase_scale,
+                        stock.unit.as_str(),
+                        rule.stock_scale,
+                    )?,
+                    ratio: stock.value,
+                    increments: None,
+                })
+            }
             Self::UnitRoles(roles) => {
-                let ratio = Decimal::positive(&roles.purchase.stock_per_unit, 6)
-                    .map_err(|_| Failure::Unavailable)?;
+                let ratio = roles
+                    .purchase
+                    .stock_per_unit
+                    .parse::<Decimal>()
+                    .ok()
+                    .filter(Decimal::is_positive)
+                    .ok_or(Failure::Unavailable)?;
                 let increments = roles.increments(&ratio)?;
                 Ok(Conversion {
                     purchase_unit: &roles.purchase.unit,
                     stock_unit: &roles.stock.unit,
-                    purchase_scale: 6,
-                    stock_scale: 6,
+                    values: units(&roles.purchase.unit, 6, &roles.stock.unit, 6)
+                        .map_err(|_| Failure::Unavailable)?,
                     ratio,
                     increments: Some(increments),
                 })
@@ -385,48 +385,56 @@ impl Terms {
         policy: Policy,
     ) -> Result<Calculation, Failure> {
         let conversion = evidence.conversion()?;
+        let price = &self.unit_price.exact().ok_or(Failure::Invalid)?;
         if self.quote_reference.trim().is_empty()
             || self.quote_reference.chars().count() > 240
             || self.quote_reference.chars().any(char::is_control)
-            || self.quantity.unit != conversion.purchase_unit
+            || self.quantity.unit.as_str() != conversion.purchase_unit
+            || conversion.values.check_positive(&self.quantity).is_err()
+            || conversion.values.check_positive(&price.per).is_err()
+            || price.amount.is_negative()
         {
             return Err(Failure::Invalid);
         }
-        let quantity = Decimal::positive(&self.quantity.value, conversion.purchase_scale)?;
-        let stock = quantity
-            .multiply(&conversion.ratio)
-            .at_stock_scale(conversion.stock_scale)?;
-        let price = &self.unit_price;
-        let purchase_basis = price.per.unit == conversion.purchase_unit;
-        let (priced_quantity, basis_scale) = if purchase_basis {
-            (&quantity, conversion.purchase_scale)
-        } else if price.per.unit == conversion.stock_unit {
-            (&stock, conversion.stock_scale)
+        let quantity = &self.quantity.value;
+        let stock = times(quantity, &conversion.ratio).ok_or(Failure::Invalid)?;
+        let stock_quantity = Quantity::new(
+            stock,
+            conversion
+                .stock_unit
+                .parse()
+                .map_err(|_| Failure::Invalid)?,
+        );
+        conversion
+            .values
+            .check_positive(&stock_quantity)
+            .map_err(|_| Failure::Invalid)?;
+        let purchase_basis = price.per.unit == self.quantity.unit;
+        let priced = if purchase_basis {
+            &self.quantity
+        } else if price.per.unit == stock_quantity.unit {
+            &stock_quantity
         } else {
             return Err(Failure::Invalid);
         };
-        let basis = Decimal::positive(&price.per.value, basis_scale)?;
         if let Some((purchase_step, stock_step)) = &conversion.increments {
             let basis_step = if purchase_basis {
                 purchase_step
             } else {
                 stock_step
             };
-            if !quantity.is_multiple_of(purchase_step)
-                || !stock.is_multiple_of(stock_step)
-                || !basis.is_multiple_of(basis_step)
+            if !is_multiple_of(quantity, purchase_step)
+                || !is_multiple_of(&stock, stock_step)
+                || !is_multiple_of(&price.per.value, basis_step)
             {
                 return Err(Failure::Invalid);
             }
         }
-        let amount = Decimal::parse(&price.amount, 6)?;
-        let currency = price.currency;
-        let scale = currency.minor_scale();
-        let (unrounded_net, rounded) = net(priced_quantity, &amount, &basis, scale, policy)?;
-        let stock_quantity = Quantity {
-            value: stock.canonical(),
-            unit: conversion.stock_unit.into(),
-        };
+        let ratio = line_ratio(priced, price).map_err(|_| Failure::Invalid)?;
+        let rounded_net =
+            line_net(priced, price, policy.rounding()).map_err(|_| Failure::Invalid)?;
+        let unrounded_net = ExactNet::from_ratio(&ratio).ok_or(Failure::Invalid)?;
+        let rounding = policy.evidence(price.currency)?;
         let (pack_rule, unit_roles) = match evidence {
             Evidence::PackRule(rule) => (Some(rule), None),
             Evidence::UnitRoles(roles) => (None, Some(roles)),
@@ -437,11 +445,8 @@ impl Terms {
             stock_quantity,
             pack_rule,
             unrounded_net,
-            rounded_net: Money {
-                amount: rounded,
-                currency,
-            },
-            rounding: policy.evidence(currency),
+            rounded_net,
+            rounding,
             unit_roles,
         })
     }
@@ -476,15 +481,49 @@ mod tests {
             ("/terms/quantity/value", "0.5"),
             ("/terms/quantity/value", "999999999999999999"),
             ("/terms/unit_price/per/value", "0.5"),
+            ("/terms/unit_price/per/value", "0"),
+            ("/terms/quantity/value", "0"),
         ] {
             let mut change = calculation.clone();
             *change.pointer_mut(field).unwrap() = json!(invalid);
             assert_eq!(calculate(&change), Err(Failure::Invalid), "{field}");
         }
+        let mut unsupported = calculation.clone();
+        unsupported["terms"]["unit_price"]["currency"] = json!("JPY");
+        assert!(serde_json::from_value::<Terms>(unsupported["terms"].clone()).is_err());
         let mut overflow = calculation;
         overflow["terms"]["unit_price"]["amount"] = json!("999999999999999999");
         overflow["terms"]["unit_price"]["per"]["value"] = json!("1");
         assert_eq!(calculate(&overflow), Err(Failure::Invalid));
+    }
+
+    /// Drafts stored before Procurement used `erp4us-values` still read and still pass the
+    /// saved-rounding check, with half-even and half-up evidence.
+    #[test]
+    fn stored_drafts_still_read_and_recompute() {
+        let examples: Value = serde_json::from_str(include_str!(
+            "../../../contracts/examples/procurement/supplier-quote-policy-versioned.json"
+        ))
+        .unwrap();
+        let v1: Value = serde_json::from_str(include_str!(
+            "../../../contracts/examples/procurement/supplier-quote-draft-v1.json"
+        ))
+        .unwrap();
+        for stored in [
+            &examples["historical_half_even_draft"],
+            &examples["half_up_reader_example"],
+            &v1["saved_draft"],
+        ] {
+            let draft: Draft = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(draft.calculation.validate_saved_rounding(), Ok(()));
+            assert_eq!(&serde_json::to_value(&draft).unwrap(), stored);
+            let mut tampered = draft.calculation.clone();
+            tampered.rounded_net = Money::parse("999.99", "EUR").unwrap();
+            assert_eq!(
+                tampered.validate_saved_rounding(),
+                Err(Failure::Unavailable)
+            );
+        }
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn fixture(index: usize, warehouse: Uuid) -> (View, Binding, Quantity, Quantity)
                 unit_roles_revision: conversion.unit_roles_revision,
                 stock_increment: conversion.stock_increment.clone(),
                 gross_stock: source.ordered_stock.clone(),
-                covered_stock: quantity(0, &source.ordered_stock.unit).unwrap(),
+                covered_stock: quantity(0, source.ordered_stock.unit.as_str()).unwrap(),
                 net_shortage_stock: source.ordered_stock.clone(),
                 demand_id: Some(source.demand_id),
             }],
@@ -143,10 +143,11 @@ async fn mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay() {
         let first_receipt = receipt(verified, &first);
         rejected(first_receipt.confirm().await, Reject::Missing);
         let off_increment = Request {
-            accepted: Quantity {
-                value: if index == 0 { "0.5" } else { "0.0501" }.into(),
-                unit: accepted.unit.clone(),
-            },
+            accepted: Quantity::parse(
+                if index == 0 { "0.5" } else { "0.0501" },
+                accepted.unit.as_str(),
+            )
+            .unwrap(),
             ..first.clone()
         };
         rejected(
@@ -222,7 +223,7 @@ async fn mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay() {
         assert_eq!(one.progress.purchase, accepted);
         assert_eq!(one.progress.held, delta);
         assert_eq!(one.physical.on_hand, delta);
-        assert_eq!(one.physical.available.value, "0");
+        assert_eq!(one.physical.available.value.to_string(), "0");
 
         let destination = CatalogStock {
             tenant: verified.tenant,
@@ -300,7 +301,7 @@ async fn mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay() {
         let two = second_receipt.confirm().await.unwrap();
         assert_eq!(two.lot.sequence, 2);
         assert_eq!(
-            two.progress.held.value,
+            two.progress.held.value.to_string(),
             if index == 0 { "24" } else { "0.1" }
         );
         assert_eq!(two.physical.on_hand, two.progress.held);

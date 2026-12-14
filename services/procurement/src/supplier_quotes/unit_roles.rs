@@ -1,5 +1,7 @@
-use super::{Failure, decimal::Decimal, object, valid_unit};
+use super::{Failure, object, valid_unit};
 use crate::{Scope, material_plan::canonical_id};
+use erp4us_values::Decimal;
+use procurement::values::{is_multiple_of, times};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -76,14 +78,16 @@ impl UnitRoles {
     }
 
     pub(super) fn increments(&self, ratio: &Decimal) -> Result<(Decimal, Decimal), Failure> {
-        let owner_value = |text| Decimal::positive(text, 6).map_err(|_| Failure::Unavailable);
+        let owner_value = |text: &str| {
+            text.parse::<Decimal>()
+                .ok()
+                .filter(Decimal::is_positive)
+                .ok_or(Failure::Unavailable)
+        };
         let purchase = owner_value(&self.purchase.increment)?;
         let stock = owner_value(&self.stock.increment)?;
-        let converted_step = purchase
-            .multiply(ratio)
-            .at_stock_scale(6)
-            .map_err(|_| Failure::Unavailable)?;
-        if !converted_step.is_multiple_of(&stock) {
+        let converted_step = times(&purchase, ratio).ok_or(Failure::Unavailable)?;
+        if !is_multiple_of(&converted_step, &stock) {
             return Err(Failure::Unavailable);
         }
         Ok((purchase, stock))

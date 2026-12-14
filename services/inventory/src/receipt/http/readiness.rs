@@ -1,6 +1,7 @@
 //! Permission-checked readiness read for the opted-in execution warehouse.
 
 use super::{UNAVAILABLE, id, private_response};
+use crate::values::count_unit;
 use crate::{
     netting::Item,
     preview::Warehouse,
@@ -163,7 +164,7 @@ impl ReadinessView {
             sku: run.output.sku,
             revision: run.output.revision.ok_or(UNAVAILABLE)?,
             output_pieces: observation.output_pieces.to_string(),
-            unit: "EA",
+            unit: count_unit(),
             observed_at: at.format(&Rfc3339).map_err(|_| UNAVAILABLE)?,
             state,
             inputs: observation

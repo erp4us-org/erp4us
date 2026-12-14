@@ -2,6 +2,7 @@
 //! to be persisted with that effect and published only after commit.
 
 use super::{Destination, Posting};
+use crate::values::count_unit;
 use crate::{
     netting::{Item, positive},
     production_wire::MAX_BODY_BYTES,
@@ -79,7 +80,7 @@ impl Contract for StockPosted {
         .iter()
         .any(Uuid::is_nil)
             || !output.valid()
-            || self.unit != "EA"
+            || self.unit != count_unit()
             || positive(&self.output_pieces).is_none()
         {
             return Err(invalid());
@@ -156,7 +157,7 @@ fn envelope(posting: &Posting<'_, '_>, stamp: Stamp) -> Result<Envelope<StockPos
             plan_id: source.plan_id,
             sku: run.output.sku.clone(),
             revision: run.output.revision.clone().ok_or_else(invalid)?,
-            unit: "EA".into(),
+            unit: count_unit().into(),
             output_pieces: run.output_pieces.to_string(),
             allocation,
         },

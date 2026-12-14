@@ -46,7 +46,7 @@ impl Contract for ReceiptPosted {
     const DELIVERY: Delivery = Delivery::JetStream(STREAM);
 
     fn validate(&self) -> Result<(), Error> {
-        if self.unit != "EA"
+        if self.unit != procurement::values::count_unit()
             || !sku(&self.sku)
             || self
                 .revision

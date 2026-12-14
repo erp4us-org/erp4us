@@ -47,6 +47,7 @@ Events: consumes `sales` order confirmations; publishes material-plan shortages
 | `ERP4US_IDENTITY_POLICY`, `ERP4US_ISSUER_JWKS` | Grants and token verification keys |
 | `ERP4US_BIND` | Listen address (default `127.0.0.1:8093`) |
 | `NATS_URL`, `NATS_PASSWORD` | Broker connection (workers and relays only) |
+| `INVENTORY_COUNT_UNIT` | Unit of whole-piece stock (default `EA`); must match Sales and Procurement |
 | `INVENTORY_SALES_ADMISSION_PEER` | Sales `host:port` for order admissions; unset → admissions return `503` |
 | `INVENTORY_STOCK_RUN_MANUFACTURING_PEER` | Manufacturing authority for stock-run postings |
 | `INVENTORY_SHORTAGE_NOTIFICATION_ACTOR_ID` | Service actor for opt-in shortage alerts |

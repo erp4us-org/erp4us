@@ -57,16 +57,9 @@ impl NetRow {
     }
 }
 
+/// Canonical whole-count text of the configured count unit, `1..=MAX_PIECES`.
 pub(super) fn positive(text: &str) -> Option<i32> {
-    if !(1..=7).contains(&text.len())
-        || text.starts_with('0')
-        || !text.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    text.parse()
-        .ok()
-        .filter(|value| (1..=MAX_PIECES).contains(value))
+    crate::values::whole_count(text, MAX_PIECES)
 }
 
 pub(super) fn checked(

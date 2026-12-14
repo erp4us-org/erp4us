@@ -267,10 +267,7 @@ pub(in super::super) async fn receive(
         let second = Request {
             receipt: Uuid::new_v4(),
             predecessor: Some(first.receipt),
-            accepted: Quantity {
-                value: remaining.into(),
-                unit: first.accepted.unit.clone(),
-            },
+            accepted: Quantity::parse(remaining, first.accepted.unit.as_str()).unwrap(),
             ..first.clone()
         };
         let source_again = binding(&reopened, &receiver, peer.port, sales, &second)
@@ -314,10 +311,7 @@ pub(in super::super) async fn receive(
             Ok(true)
         );
         assert_eq!(posted.progress.purchase, source.source.ordered_purchase);
-        let total = Quantity {
-            value: total.into(),
-            unit: unit.into(),
-        };
+        let total = Quantity::parse(total, unit).unwrap();
         assert_eq!(posted.progress.held, total);
         assert_eq!(posted.physical.on_hand, total);
         assert_eq!(posted.physical.available, quantity(0, unit).unwrap());

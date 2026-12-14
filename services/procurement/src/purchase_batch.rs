@@ -6,7 +6,7 @@ use crate::{
     budget_policy::Policy,
     drafts::Draft,
     material_plan::{BuyRow, canonical_id, revision, sku},
-    terms::{Cents, Currency, MAX_LINES, RequestedDelivery, Saved, StoredLine, Supplier},
+    terms::{Currency, Eur, MAX_LINES, RequestedDelivery, Saved, StoredLine, Supplier},
 };
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
@@ -98,7 +98,7 @@ pub(super) struct Batch {
     #[serde(with = "canonical_id")]
     source_line_id: Uuid,
     currency: Currency,
-    total: Cents,
+    total: Eur,
     orders: Vec<Order>,
 }
 
@@ -109,7 +109,7 @@ struct Order {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     purchase_order_number: Option<String>,
     supplier: Supplier,
-    total: Cents,
+    total: Eur,
     lines: Vec<Line>,
 }
 
@@ -119,8 +119,8 @@ struct Line {
     line_id: Uuid,
     #[serde(flatten)]
     row: BuyRow,
-    unit_price: Cents,
-    line_total: Cents,
+    unit_price: Eur,
+    line_total: Eur,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_delivery: Option<RequestedDelivery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,7 +129,7 @@ struct Line {
 
 struct Group<'a> {
     supplier: &'a Supplier,
-    total: Cents,
+    total: Eur,
     lines: Vec<&'a StoredLine>,
 }
 
@@ -199,7 +199,7 @@ pub(super) struct IssuedBatch {
     policy_revision: i32,
     pub(super) state: IssuedState,
     pub(super) currency: Currency,
-    total: Cents,
+    total: Eur,
     pub(super) issued_at: String,
     pub(super) purchase_orders: Vec<IssuedOrder>,
 }
@@ -217,7 +217,7 @@ pub(super) struct IssuedOrder {
     #[serde(skip)]
     pub(super) purchase_order_number: Option<String>,
     pub(super) supplier: Supplier,
-    total: Cents,
+    total: Eur,
     pub(super) lines: Vec<IssuedLine>,
 }
 
@@ -226,8 +226,8 @@ pub(super) struct IssuedLine {
     pub(super) purchase_line_id: Uuid,
     #[serde(flatten)]
     pub(super) row: BuyRow,
-    unit_price: Cents,
-    line_total: Cents,
+    unit_price: Eur,
+    line_total: Eur,
 }
 
 // The receipt source is deliberately not the commercial batch or private audit.
@@ -405,7 +405,7 @@ impl Batch {
             supplier: order.supplier.clone(),
             sku: item.into(),
             revision: pin.map(str::to_owned),
-            unit: "EA",
+            unit: procurement::values::count_unit(),
             ordered_pieces: line
                 .row
                 .whole_pieces()
@@ -567,7 +567,7 @@ impl Batch {
                     purchase_line_id: line.line_id,
                     sku: item.into(),
                     revision: pin.map(str::to_owned),
-                    unit: "EA",
+                    unit: procurement::values::count_unit(),
                     ordered_pieces: pieces.to_string(),
                 });
             }
@@ -620,6 +620,7 @@ fn approved_groups<'a>(
             return Err(Failure::InvalidSnapshot);
         }
     }
+    let zero = Eur::zero().map_err(|_| Failure::Overflow)?;
     let mut groups = BTreeMap::new();
     for stored in lines {
         let line = &stored.line;
@@ -642,7 +643,7 @@ fn approved_groups<'a>(
         }
         let group = groups.entry(supplier.id).or_insert_with(|| Group {
             supplier,
-            total: Cents::ZERO,
+            total: zero,
             lines: Vec::new(),
         });
         if group.supplier != supplier {
@@ -654,7 +655,7 @@ fn approved_groups<'a>(
             .map_err(|_| Failure::Overflow)?;
         group.lines.push(stored);
     }
-    let total = groups.values().try_fold(Cents::ZERO, |total, group| {
+    let total = groups.values().try_fold(zero, |total, group| {
         total
             .checked_add(group.total)
             .map_err(|_| Failure::Overflow)

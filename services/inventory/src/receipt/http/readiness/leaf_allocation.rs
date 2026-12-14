@@ -3,6 +3,7 @@ use crate::receipt::{
     Reject,
     mongo::{Failure, LeafAllocation, LeafSnapshot, Unresolved},
 };
+use crate::values::count_unit;
 use axum::{
     Json,
     extract::{Path, State, rejection::PathRejection},
@@ -103,7 +104,7 @@ impl View {
             plan_id,
             sku: snapshot.sku,
             product_revision: snapshot.product_revision,
-            unit: "EA",
+            unit: count_unit(),
             observed_at: snapshot
                 .observed_at
                 .format(&Rfc3339)

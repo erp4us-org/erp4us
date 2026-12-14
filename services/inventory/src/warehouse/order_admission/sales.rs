@@ -84,11 +84,7 @@ fn eligible(
         revision: Some(snapshot.line.product_revision),
     };
     let quantity = snapshot.line.quantity;
-    let requested = (quantity.unit.as_str() == "EA")
-        .then(|| netting::positive(&quantity.value.to_string()))
-        .flatten()
-        .filter(|quantity| *quantity <= 1000)
-        .ok_or(UNAVAILABLE)?;
+    let requested = crate::values::counted(&quantity, 1000).ok_or(UNAVAILABLE)?;
     if !item.valid() {
         return Err(UNAVAILABLE);
     }

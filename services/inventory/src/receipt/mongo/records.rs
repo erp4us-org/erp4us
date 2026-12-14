@@ -3,6 +3,7 @@ use super::{
     PlanRowKey, PurchaseLine, ReceiptEffect, Reject, SalesLine, Saved, Selection, StockKey,
     check_replay,
 };
+use crate::values::count_unit;
 use crate::{
     line_key,
     netting::{Item, MAX_PIECES, positive},
@@ -266,7 +267,7 @@ pub(super) fn plan_header(
     if record.get_document("_id") != Ok(&key)
         || id(plan, "order_id")? != sales.order
         || id(plan, "line_id")? != sales.line
-        || plan.get_str("unit") != Ok("EA")
+        || plan.get_str("unit") != Ok(count_unit())
     {
         return Err(Reject::InvalidState);
     }

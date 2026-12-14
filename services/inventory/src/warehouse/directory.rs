@@ -3,6 +3,7 @@
 //! one bulk layout read, so a page never costs a request per row.
 use super::{Layout, MAX_LOCATIONS, Reject, journal, stock, store};
 use crate::exact_stock;
+use crate::values::count_unit;
 use erp4us_identity::Scope;
 use mongodb::{
     Database,
@@ -324,7 +325,7 @@ fn read(row: &Document) -> Result<Hit> {
             location_path: None,
             sku: row.get_str("_sku").map_err(Error::custom)?.to_owned(),
             revision: text(row.get("_rev"))?,
-            unit: "EA",
+            unit: count_unit(),
             quantities: stock::Quantities::from_row(row, location_id.is_some())?,
         },
     })

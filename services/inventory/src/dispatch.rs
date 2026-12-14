@@ -3,6 +3,7 @@
 //! source in the envelope are evidence, not credentials.
 
 use crate::netting::{Item, positive};
+use crate::values::count_unit;
 use erp4us_messaging::{Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,7 +76,7 @@ impl Contract for ShipComplete {
         .iter()
         .any(Uuid::is_nil)
             || self.dispatch_id == self.confirmation_event_id
-            || self.unit != "EA"
+            || self.unit != count_unit()
             || !self.item().valid()
             || self.quantity().is_none()
         {

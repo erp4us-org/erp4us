@@ -1,4 +1,5 @@
 use super::{Reject, store};
+use crate::values::count_unit;
 use crate::{legacy_stock, netting::Item, stock_admission, stock_identity::CatalogStock};
 use erp4us_identity::Scope;
 use futures_util::FutureExt;
@@ -249,7 +250,7 @@ pub(super) async fn observe(
         warehouse_id: warehouse,
         location_id: location,
         item,
-        unit: "EA",
+        unit: count_unit(),
         count_snapshot,
         total: (!buckets.is_empty()).then(|| Quantities::new(available, physical)),
         buckets,

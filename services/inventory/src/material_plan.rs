@@ -1,3 +1,4 @@
+use crate::values::count_unit;
 use crate::{
     line_key,
     netting::{self, Item, NetError, NetRow, Node},
@@ -176,7 +177,7 @@ struct Demand {
 impl Demand {
     fn read(scope: Scope, order: Uuid, line: Uuid, row: &Document) -> Option<Self> {
         let stock = row.get_document("stock").ok()?;
-        if stock.get_str("unit") != Ok("EA")
+        if stock.get_str("unit") != Ok(count_unit())
             || stock.get_str("tenantId").ok()? != scope.tenant.to_string()
             || stock.get_str("organizationId").ok()? != scope.organization.to_string()
         {
@@ -598,7 +599,7 @@ async fn commit_plan(
             .clone()
             .ok_or_else(|| Error::custom(PlanningFailure::LineChanged))?,
         pieces: demand.pieces.to_string(),
-        unit: "EA".into(),
+        unit: count_unit().into(),
         created_at: created_at.clone(),
         production,
         materials,

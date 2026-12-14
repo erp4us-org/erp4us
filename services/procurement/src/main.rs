@@ -53,11 +53,7 @@ enum Input {
     Get { shortage_id: Uuid },
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
-enum Unit {
-    #[serde(rename = "EA")]
-    Each,
-}
+use procurement::values::{self, CountUnit as Unit};
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -180,6 +176,10 @@ async fn main() -> ExitCode {
     if mode.is_some()
         && let Err(error) = telemetry::init_json()
     {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(error) = values::configure() {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }

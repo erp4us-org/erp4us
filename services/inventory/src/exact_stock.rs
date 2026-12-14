@@ -1,93 +1,20 @@
 //! The exact pool representation shared by held receipts and free-stock postings.
 
 use crate::stock_identity::CatalogStock;
+pub(crate) use crate::values::{MICRO, STOCK_LIMIT, StockQuantity};
+pub(crate) use erp4us_values::Quantity;
 use mongodb::bson::{self, Document, doc};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const VERSION: i32 = 2;
-pub(crate) const MICRO: u128 = 1_000_000;
-pub(crate) const STOCK_LIMIT: u128 = 10_u128.pow(24);
 
-/// Bulk EA readers omit exact pools without hiding unknown or mixed legacy rows.
+/// Bulk count-unit readers omit exact pools without hiding unknown or mixed legacy rows.
 pub(crate) fn pool_shape() -> Document {
     doc! {
         "schemaVersion": VERSION,
         "exactBalance": {"$type": "object"},
         "onHand": {"$exists": false},
         "available": {"$exists": false},
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Quantity {
-    pub(crate) value: String,
-    pub(crate) unit: String,
-}
-
-impl Quantity {
-    pub(crate) fn from_micros(micros: u128, unit: &str) -> Option<Self> {
-        if micros >= STOCK_LIMIT {
-            return None;
-        }
-        let whole = micros / MICRO;
-        let fraction = micros % MICRO;
-        let value = if fraction == 0 {
-            whole.to_string()
-        } else {
-            format!("{whole}.{fraction:06}")
-                .trim_end_matches('0')
-                .to_owned()
-        };
-        Some(Self {
-            value,
-            unit: unit.to_owned(),
-        })
-    }
-
-    pub(crate) fn microunits(&self) -> Option<u128> {
-        let (whole, fraction) = match self.value.split_once('.') {
-            Some((whole, fraction)) if !fraction.is_empty() && !fraction.ends_with('0') => {
-                (whole, fraction)
-            }
-            Some(_) => return None,
-            None => (self.value.as_str(), ""),
-        };
-        if !(1..=16).contains(&self.unit.len())
-            || !self.unit.starts_with(|c: char| c.is_ascii_uppercase())
-            || !self
-                .unit
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-".contains(&b))
-            || !(1..=18).contains(&whole.len())
-            || (whole != "0" && whole.starts_with('0'))
-            || fraction.len() > 6
-            || !whole
-                .bytes()
-                .chain(fraction.bytes())
-                .all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        format!("{whole}{fraction:0<6}").parse().ok()
-    }
-
-    pub(crate) fn positive_microunits(&self) -> Option<u128> {
-        self.microunits().filter(|value| *value != 0)
-    }
-
-    pub(crate) fn on_increment(&self, increment: &Self) -> Option<u128> {
-        if self.unit != increment.unit {
-            return None;
-        }
-        let value = self.microunits()?;
-        value
-            .is_multiple_of(increment.positive_microunits()?)
-            .then_some(value)
-    }
-
-    pub(crate) fn uses_increment(&self, increment: &Self) -> bool {
-        self.on_increment(increment).is_some_and(|value| value > 0)
     }
 }
 
@@ -120,5 +47,45 @@ impl Balance {
             "_id": id, "schemaVersion": VERSION,
             "exactBalance": bson::to_document(self).map_err(mongodb::error::Error::custom)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    /// A pool as Inventory stored it before it used `erp4us-values`: the same text shape.
+    #[test]
+    fn stored_pools_still_read() {
+        let stock = CatalogStock {
+            tenant: Uuid::from_u128(1),
+            organization: Uuid::from_u128(2),
+            warehouse: Uuid::from_u128(3),
+            sku: "NM-OIL",
+            revision: None,
+        };
+        let stored = |on_hand: &str| {
+            doc! {
+                "_id": stock.balance_id(), "schemaVersion": 2,
+                "exactBalance": {
+                    "onHand": {"value": on_hand, "unit": "KG"},
+                    "available": {"value": "0.5", "unit": "KG"},
+                    "increment": {"value": "0.005", "unit": "KG"},
+                },
+            }
+        };
+        let balance = Balance::read(&stored("1.25"), &stock).unwrap();
+        assert_eq!(balance.on_hand.microunits(), Some(1_250_000));
+        assert_eq!(
+            balance.document(&stock.balance_id()).unwrap(),
+            stored("1.25")
+        );
+        for invalid in ["1.250", "01.25", "-1", "0.4", "1.251"] {
+            assert!(
+                Balance::read(&stored(invalid), &stock).is_none(),
+                "{invalid}"
+            );
+        }
     }
 }

@@ -2,6 +2,7 @@ use crate::Scope;
 use erp4us_messaging::{
     Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope as SubjectScope,
 };
+use procurement::values::{CountUnit, whole_count};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -40,7 +41,7 @@ pub(super) struct BuyRow {
     sku: String,
     #[serde(deserialize_with = "required_revision")]
     revision: Option<String>,
-    unit: Unit,
+    unit: CountUnit,
     pieces: String,
 }
 
@@ -50,16 +51,8 @@ impl BuyRow {
     }
 
     pub(super) fn whole_pieces(&self) -> Option<u64> {
-        pieces(&self.pieces)
-            .then(|| self.pieces.parse().ok())
-            .flatten()
+        whole_count(&self.pieces, MAX_PIECES)
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-enum Unit {
-    #[serde(rename = "EA")]
-    Each,
 }
 
 // Missing and explicitly null are different on the wire.
@@ -80,11 +73,11 @@ pub(super) fn revision(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// Largest whole count of one v1 purchase line.
+pub(super) const MAX_PIECES: u64 = 1_000_000;
+
 pub(super) fn pieces(value: &str) -> bool {
-    (1..=7).contains(&value.len())
-        && !value.starts_with('0')
-        && value.bytes().all(|b| b.is_ascii_digit())
-        && value.parse::<u32>().is_ok_and(|n| n <= 1_000_000)
+    whole_count(value, MAX_PIECES).is_some()
 }
 
 pub(super) fn canonical_uuid(value: &str) -> Option<Uuid> {

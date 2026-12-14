@@ -10,6 +10,7 @@ use crate::{
 use erp4us_messaging::{
     Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope as SubjectScope,
 };
+use procurement::values::{is_multiple_of, least_common_multiple, microunits, times};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -57,7 +58,7 @@ impl Contract for Posted {
                 .as_deref()
                 .is_some_and(|value| !revision(value))
             || self.receipt_sequence < 1
-            || positive(&self.accepted_stock, &self.accepted_stock.unit).is_err()
+            || positive(&self.accepted_stock, self.accepted_stock.unit.as_str()).is_err()
         {
             return Err(Error::InvalidEnvelope("exact receipt payload"));
         }
@@ -118,35 +119,38 @@ pub(crate) fn check_order(fact: &Posted, order: &Order) -> Result<Limit, Error> 
         .iter()
         .find(|line| line.purchase_line_id == fact.purchase_line_id)
         .ok_or_else(invalid)?;
-    let unit = &line.ordered_stock.unit;
+    let unit = line.ordered_stock.unit.as_str();
     let accepted = positive(&fact.accepted_stock, unit).map_err(|_| invalid())?;
     let increment = positive(&line.conversion.stock_increment, unit).map_err(|_| invalid())?;
     let limit = positive(&line.ordered_stock, unit).map_err(|_| invalid())?;
     // Stock-only evidence must also represent an exact lot on the frozen
     // purchase increment, not simply fit the finer stock increment.
     let conversion = &line.conversion;
-    let purchase_step = positive(&conversion.purchase_increment, &line.ordered_purchase.unit)
-        .map_err(|_| invalid())?;
+    let purchase_step = positive(
+        &conversion.purchase_increment,
+        line.ordered_purchase.unit.as_str(),
+    )
+    .map_err(|_| invalid())?;
     let factor = positive(&conversion.to, unit).map_err(|_| invalid())?;
-    let converted_step = purchase_step.multiply(&factor);
+    let converted_step = times(&purchase_step, &factor).ok_or_else(invalid)?;
     if line.demand_id != fact.demand_id
         || line.allocation_id != fact.allocation_id
         || line.sku != fact.sku
         || line.revision != fact.revision
-        || !accepted.is_multiple_of(&increment)
-        || !accepted.is_multiple_of(&converted_step)
-        || !limit.at_least(&accepted)
+        || !is_multiple_of(&accepted, &increment)
+        || !is_multiple_of(&accepted, &converted_step)
+        || limit < accepted
     {
         return Err(invalid());
     }
-    let accepted = accepted.microunits().map_err(|_| invalid())?;
-    let ordered = limit.microunits().map_err(|_| invalid())?;
+    let accepted = microunits(&accepted).ok_or_else(invalid)?;
+    let ordered = microunits(&limit).ok_or_else(invalid)?;
     // For steps finer than six decimal places, scale the stock increment to
     // common integer units first. The LCM is the minimum representable lot.
-    let minimum_step = increment
-        .least_common_multiple(&converted_step)
-        .microunits()
-        .map_err(|_| invalid())?;
+    let minimum_step = least_common_multiple(&increment, &converted_step)
+        .as_ref()
+        .and_then(microunits)
+        .ok_or_else(invalid)?;
     let preceding = u128::try_from(fact.receipt_sequence - 1).map_err(|_| invalid())?;
     if accepted + preceding * minimum_step > ordered {
         return Err(invalid());

@@ -5,6 +5,7 @@ mod sales;
 pub(super) mod settlement;
 
 use super::{Layout, Reject, stock, store};
+use crate::values::count_unit;
 use crate::{consumer::ConfirmedOrder, line_key, netting::Item, preview, stock_admission};
 use erp4us_identity::Scope;
 use erp4us_messaging::Envelope;
@@ -201,7 +202,7 @@ async fn admit_once(
         warehouse_revision: command.expected_warehouse_revision,
         sku: line.item.sku.clone(),
         product_revision,
-        unit: "EA".into(),
+        unit: count_unit().into(),
         requested: line.requested.to_string(),
         allocated: (line.requested - shortage).to_string(),
         shortage: shortage.to_string(),

@@ -1,4 +1,5 @@
 use crate::preview::{self, Rule, Warehouse};
+use crate::values::{CountUnit, whole_count};
 use erp4us_messaging::{
     AckKind, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, Kind, Layer, Route,
     Scope, consumer, stream,
@@ -23,25 +24,14 @@ pub(super) struct ConfirmedOrder {
     revision: u32,
     pub sku: String,
     pub product_revision: String,
-    unit: Unit,
+    unit: CountUnit,
     pieces: String,
 }
 
-#[derive(Deserialize, Serialize)]
-enum Unit {
-    #[serde(rename = "EA")]
-    Each,
-}
-
 impl ConfirmedOrder {
+    /// The v1 Sales event carries whole pieces of the count unit as text.
     pub(super) fn quantity(&self) -> Option<i32> {
-        if self.pieces.starts_with('0')
-            || !(1..=4).contains(&self.pieces.len())
-            || !self.pieces.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        self.pieces.parse().ok().filter(|n| (1..=1000).contains(n))
+        whole_count(&self.pieces, 1000)
     }
 }
 

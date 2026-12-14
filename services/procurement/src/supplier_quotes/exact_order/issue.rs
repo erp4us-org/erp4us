@@ -46,9 +46,9 @@ impl Allocation {
             && self.conversion.article_id == article_id
             && self.conversion.unit_roles_revision == unit_roles_revision
             && self.conversion.stock_increment == *increment
-            && positive(shortage, &self.ordered_stock.unit).is_ok_and(|shortage| {
-                positive(&self.ordered_stock, &increment.unit)
-                    .is_ok_and(|allocated| shortage.at_least(&allocated))
+            && positive(shortage, self.ordered_stock.unit.as_str()).is_ok_and(|shortage| {
+                positive(&self.ordered_stock, increment.unit.as_str())
+                    .is_ok_and(|allocated| shortage >= allocated)
             })
     }
 }
@@ -97,9 +97,9 @@ impl SelectedQuote {
                     conversion.unit_roles_revision,
                     conversion.rule_id.zip(conversion.rule_revision),
                 )
-            || roles.purchase.increment != conversion.purchase_increment.value
-            || roles.stock.increment != conversion.stock_increment.value
-            || roles.purchase.stock_per_unit != conversion.to.value
+            || roles.purchase.increment != conversion.purchase_increment.value.to_string()
+            || roles.stock.increment != conversion.stock_increment.value.to_string()
+            || roles.purchase.stock_per_unit != conversion.to.value.to_string()
             || !self.offer_matches(now)
         {
             return Err(InvalidEvidence);
@@ -114,14 +114,15 @@ impl SelectedQuote {
                 .offer
                 .computed_net(&saved.terms.quantity, &saved.stock_quantity, now)
                 .is_ok_and(|(exact, amount)| {
-                    exact == saved.unrounded_net && amount == saved.rounded_net.amount
+                    exact == saved.unrounded_net && amount == saved.rounded_net
                 })
     }
 
     pub(crate) fn budget_amount(&self) -> Result<(&'static str, u64, String), InvalidEvidence> {
         let net = &self.draft.calculation().rounded_net;
-        let cents = u64::try_from(posted_minor_units(&net.amount)?).map_err(|_| InvalidEvidence)?;
-        Ok((net.currency.code(), cents, net.amount.clone()))
+        let cents = u64::try_from(posted_minor_units(net)?).map_err(|_| InvalidEvidence)?;
+        let currency = procurement::values::currency_code(net.currency()).ok_or(InvalidEvidence)?;
+        Ok((currency, cents, net.amount()))
     }
 
     pub(crate) fn issue(
@@ -177,10 +178,7 @@ impl SelectedQuote {
     ) -> Order {
         let saved = self.draft.calculation();
         let (numerator, denominator) = saved.unrounded_net.ratio();
-        let net = PostedMoney {
-            amount: saved.rounded_net.amount.clone(),
-            currency: saved.rounded_net.currency,
-        };
+        let net: PostedMoney = saved.rounded_net;
         Order {
             draft_id: command.draft_id,
             plan_id: allocation.plan_id,
@@ -195,7 +193,7 @@ impl SelectedQuote {
                 mode: "half-up".to_owned(),
                 scope: "line-net".to_owned(),
             },
-            document_net: net.clone(),
+            document_net: net,
             lines: vec![Line {
                 purchase_line_id,
                 demand_id: allocation.demand_id,

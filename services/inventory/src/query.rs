@@ -1,3 +1,4 @@
+use crate::values::count_unit;
 use crate::{line_key, material_plan, preview, stock_threshold};
 use axum::{
     Extension, Json, Router,
@@ -92,7 +93,7 @@ struct Reservation {
 
 fn view(order_id: Uuid, line_id: Uuid, row: &Document) -> Option<Reservation> {
     let stock = row.get_document("stock").ok()?;
-    if stock.get_str("unit") != Ok("EA") {
+    if stock.get_str("unit") != Ok(count_unit()) {
         return None;
     }
     let quantity = |name| {
@@ -107,7 +108,7 @@ fn view(order_id: Uuid, line_id: Uuid, row: &Document) -> Option<Reservation> {
         warehouse_id: Uuid::parse_str(stock.get_str("warehouseId").ok()?).ok()?,
         sku: stock.get_str("catalogSku").ok()?.into(),
         product_revision: stock.get_str("productRevision").ok()?.into(),
-        unit: "EA",
+        unit: count_unit(),
         requested: quantity("requested")?,
         reserved: quantity("reserved")?,
         outstanding: quantity("outstanding")?,

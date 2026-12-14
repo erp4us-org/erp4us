@@ -9,6 +9,7 @@ use super::{
     },
     store,
 };
+use crate::values::StockQuantity;
 use crate::{
     exact_stock::{Balance, Quantity, VERSION},
     netting::Item,
@@ -131,7 +132,7 @@ impl Completion {
             || self.warehouse_id.is_nil()
             || self.recorded_by.is_nil()
             || !(2..=25).contains(&self.materials.len())
-            || self.unexplained_variance.unit != KG
+            || self.unexplained_variance.unit.as_str() != KG
         {
             return Err(UNAVAILABLE);
         }
@@ -144,7 +145,7 @@ impl Completion {
                 || !skus.insert(&pin.item.sku)
                 || pin.article_id.is_nil()
                 || pin.unit_roles_revision < 1
-                || pin.stock_increment.unit != KG
+                || pin.stock_increment.unit.as_str() != KG
             {
                 return Err(UNAVAILABLE);
             }
