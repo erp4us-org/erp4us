@@ -73,9 +73,14 @@ async fn main() -> io::Result<()> {
     tracing::info!(address = %listener.local_addr()?, "Master Data listening");
     let client = store.database().client().clone();
     let sweeper = tokio::spawn(article_images::sweep_forever(store.clone()));
-    let result = axum::serve(listener, http::router(store, auth, session, users))
-        .with_graceful_shutdown(signal.recv())
-        .await;
+    let result = axum::serve(
+        listener,
+        http::router(store, auth, session, users).layer(axum::middleware::map_response(
+            erp4us_owner_http::problem::fill_empty_errors,
+        )),
+    )
+    .with_graceful_shutdown(signal.recv())
+    .await;
     sweeper.abort();
     let _ = sweeper.await;
     // A completed page may drop a live Mongo cursor after its lookahead.

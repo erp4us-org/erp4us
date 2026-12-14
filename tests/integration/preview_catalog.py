@@ -185,7 +185,8 @@ def verify_unavailable(compose, reader, row):
             '{$set: {revision: "unreadable"}}).modifiedCount)',
         ) == 1
         status, headers, problem = request("/v1/articles?sku_prefix=NM-", bearer=reader)
-        assert status == 503 and problem == {"status": 503, "detail": "Persistence unavailable"}
+        assert status == 503 and problem == {"type": "about:blank", "title": "Service Unavailable",
+                                             "status": 503, "detail": "Persistence unavailable"}
         assert headers.get_content_type() == "application/problem+json"
         assert headers["Cache-Control"] == "no-store"
         assert search(reader, row["sku"], sku_first=True, expected=503) == problem

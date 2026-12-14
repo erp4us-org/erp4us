@@ -17,7 +17,7 @@ axum = "=0.8.9"
 erp4us-article-catalog = { workspace = true, features = ["hyper-transport"] }
 erp4us-identity.workspace = true
 erp4us-messaging = { workspace = true, optional = true }
-erp4us-owner-http = { workspace = true, features = ["hyper-transport", "response-headers"] }
+erp4us-owner-http = { workspace = true, features = ["hyper-transport", "response-headers", "problem"] }
 erp4us-service-runtime.workspace = true
 http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", features = ["client", "http1"] }

@@ -284,12 +284,17 @@ pub(super) async fn serve(
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let signal = ShutdownSignal::install()?;
     lifecycle.mark_started();
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            signal.recv().await;
-            lifecycle.begin_shutdown();
-        })
-        .await;
+    let result = axum::serve(
+        listener,
+        router.layer(axum::middleware::map_response(
+            erp4us_owner_http::problem::fill_empty_errors,
+        )),
+    )
+    .with_graceful_shutdown(async move {
+        signal.recv().await;
+        lifecycle.begin_shutdown();
+    })
+    .await;
     if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
         tracing::warn!(%error, "Inventory storage cleanup did not complete");
     }

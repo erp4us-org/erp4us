@@ -308,7 +308,8 @@ def verify_lookup_failure(compose, reader):
         for endpoint, query in lookups:
             assert request(endpoint, bearer=reader, method="HEAD")[0] == 204
             status, headers, entity = request(f"{endpoint}?{urlencode(query)}", bearer=reader)
-            assert status == 503 and entity == {"status": 503, "detail": "Persistence unavailable"}
+            assert status == 503 and entity == {"type": "about:blank", "title": "Service Unavailable",
+                                            "status": 503, "detail": "Persistence unavailable"}
             assert headers["Cache-Control"] == "no-store"
             assert headers.get_content_type() == "application/problem+json"
     finally:

@@ -117,6 +117,9 @@ pub(crate) struct Api {
 
 #[derive(Serialize)]
 struct Problem<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    title: &'static str,
     status: u16,
     code: &'static str,
     detail: &'a str,
@@ -186,6 +189,8 @@ impl IntoResponse for Api {
             self.status,
             [(header::CONTENT_TYPE, "application/problem+json")],
             Json(Problem {
+                kind: erp4us_owner_http::problem::ABOUT_BLANK,
+                title: self.status.canonical_reason().unwrap_or("Error"),
                 status: self.status.as_u16(),
                 code: self.code,
                 detail: &self.detail,

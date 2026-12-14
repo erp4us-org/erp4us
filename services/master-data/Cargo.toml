@@ -12,6 +12,7 @@ base64 = "=0.22.1"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
 erp4us-s3.workspace = true
+erp4us-owner-http = { workspace = true, features = ["problem"] }
 erp4us-service-runtime.workspace = true
 futures-util = "=0.3.32"
 http-body-util = "=0.1.5"

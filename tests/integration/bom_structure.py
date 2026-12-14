@@ -371,7 +371,8 @@ def article_read_checks(call, md):
     assert exact["id"] == hyphens["id"]
     query = {"query": "---", "limit": 10}
     rejected = expect(md, 422, "POST", catalog, query, subject=AUTHOR, scope=B)
-    assert rejected == {"status": 422, "detail": "Invalid Article search query"}
+    assert rejected == {"type": "about:blank", "title": "Unprocessable Entity", "status": 422,
+                        "detail": "Invalid Article search query"}
     expect(md, 403, "POST", catalog, query, subject=READER, scope=B)
     command = {"sku": "---", "revision": "SDK"}
     expect(call, 503, "POST", BOMS, command, subject=AUTHOR, scope=B, error="unavailable")

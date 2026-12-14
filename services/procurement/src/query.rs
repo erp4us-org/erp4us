@@ -722,7 +722,10 @@ pub(super) async fn serve() -> io::Result<()> {
                 budget_policy,
                 auth,
                 operations,
-            }),
+            })
+            .layer(axum::middleware::map_response(
+                erp4us_owner_http::problem::fill_empty_errors,
+            )),
     )
     .await
 }
