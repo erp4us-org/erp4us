@@ -50,11 +50,11 @@ struct App {
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    telemetry::init_json().map_err(io::Error::other)?;
+    telemetry::init_json().map_err(|error| io::Error::other(error.to_string()))?;
     let uri = required("MANUFACTURING_MONGODB_URI")?;
     let client = mongo::open_client(&uri, MONGO_DEADLINE)
         .await
-        .map_err(io::Error::other)?;
+        .map_err(|error| io::Error::other(error.to_string()))?;
     let result = run(client.database("manufacturing")).await;
     if let Err(error) = mongo::shutdown(client, MONGO_DEADLINE).await {
         tracing::warn!(%error, "Manufacturing storage cleanup did not complete");
@@ -238,7 +238,7 @@ fn seed_scope(key: &'static str) -> io::Result<Uuid> {
 }
 
 fn required(key: &'static str) -> io::Result<String> {
-    config::required(key).map_err(io::Error::other)
+    config::required(key).map_err(|error| io::Error::other(error.to_string()))
 }
 
 fn preview_diagnostic_codes() -> bool {
