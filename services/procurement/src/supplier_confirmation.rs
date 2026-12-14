@@ -373,7 +373,8 @@ impl Confirmation {
 
 fn quantity(value: &str) -> Option<String> {
     value
-        .strip_suffix(" EA")
+        .strip_suffix(procurement::values::count_unit())
+        .and_then(|value| value.strip_suffix(' '))
         .filter(|value| pieces(value))
         .map(str::to_owned)
 }

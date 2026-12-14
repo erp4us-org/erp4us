@@ -2829,6 +2829,7 @@ dependencies = [
  "erp4us-owner-http",
  "erp4us-partner-catalog",
  "erp4us-service-runtime",
+ "erp4us-values",
  "futures-util",
  "hex",
  "http-body-util",

@@ -3,7 +3,9 @@ use crate::{
     drafts::{Draft, Status},
     material_plan::{BuyRow, canonical_id, required_revision, revision, sku},
 };
+use erp4us_values::Money;
 use mongodb::bson::DateTime;
+use procurement::values;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -23,66 +25,64 @@ pub(super) enum Failure {
     Unavailable,
 }
 
+/// A nonnegative EUR amount. The v1 terms wire carries it as text with two decimals.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Cents(u64);
+pub(super) struct Eur(Money);
 
-impl Cents {
-    pub(super) const ZERO: Self = Self(0);
+impl Eur {
+    pub(super) fn zero() -> Result<Self, Failure> {
+        Money::zero(erp4us_values::Currency::EUR)
+            .map(Self)
+            .map_err(|_| Failure::Invalid)
+    }
 
     fn parse(value: &str) -> Option<Self> {
-        let (euros, cents) = value.split_once('.')?;
-        if euros.is_empty()
-            || (euros.len() > 1 && euros.starts_with('0'))
-            || cents.len() != 2
-            || !euros
-                .bytes()
-                .chain(cents.bytes())
-                .all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        euros
-            .parse::<u64>()
-            .ok()?
-            .checked_mul(100)?
-            .checked_add(cents.parse().ok()?)
-            .map(Self)
+        values::eur(value).and_then(Self::bounded)
+    }
+
+    /// Budget approvals count EUR cents in `u64`; larger amounts are rejected.
+    fn bounded(money: Money) -> Option<Self> {
+        u64::try_from(money.minor_units()).ok().map(|_| Self(money))
     }
 
     pub(super) fn checked_mul(self, pieces: u64) -> Result<Self, Failure> {
-        self.0.checked_mul(pieces).map(Self).ok_or(Failure::Invalid)
+        values::eur_line(&self.0, pieces)
+            .ok()
+            .and_then(Self::bounded)
+            .ok_or(Failure::Invalid)
     }
 
     pub(super) fn checked_add(self, other: Self) -> Result<Self, Failure> {
         self.0
-            .checked_add(other.0)
-            .map(Self)
+            .checked_add(&other.0)
+            .ok()
+            .and_then(Self::bounded)
             .ok_or(Failure::Invalid)
     }
 
     pub(super) fn as_u64(self) -> u64 {
+        // `bounded` admits only amounts whose minor units fit.
+        u64::try_from(self.0.minor_units()).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn money(self) -> Money {
         self.0
     }
-
-    pub(super) fn canonical_decimal(self) -> String {
-        let fixed = self.to_string();
-        fixed.trim_end_matches('0').trim_end_matches('.').into()
-    }
 }
 
-impl fmt::Display for Cents {
+impl fmt::Display for Eur {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}.{:02}", self.0 / 100, self.0 % 100)
+        formatter.write_str(&self.0.amount())
     }
 }
 
-impl Serialize for Cents {
+impl Serialize for Eur {
     fn serialize<S: Serializer>(&self, output: S) -> Result<S::Ok, S::Error> {
         output.collect_str(self)
     }
 }
 
-impl<'de> Deserialize<'de> for Cents {
+impl<'de> Deserialize<'de> for Eur {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         Self::parse(&String::deserialize(input)?)
             .ok_or_else(|| de::Error::custom("expected canonical EUR cents"))
@@ -91,12 +91,12 @@ impl<'de> Deserialize<'de> for Cents {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
-pub(super) struct UnitPrice(pub(super) Cents);
+pub(super) struct UnitPrice(pub(super) Eur);
 
 impl<'de> Deserialize<'de> for UnitPrice {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        let cents = Cents::deserialize(input)?;
-        (cents.0 <= MAX_UNIT_CENTS)
+        let cents = Eur::deserialize(input)?;
+        (cents.as_u64() <= MAX_UNIT_CENTS)
             .then_some(Self(cents))
             .ok_or_else(|| de::Error::custom("EUR unit price exceeds limit"))
     }
@@ -166,7 +166,7 @@ pub(super) struct Line {
     pub(super) original: BuyRow,
     pub(super) supplier: Supplier,
     pub(super) unit_price: UnitPrice,
-    pub(super) line_total: Cents,
+    pub(super) line_total: Eur,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -215,7 +215,7 @@ pub(super) struct Terms<L = Line> {
     pub revision: i32,
     currency: Currency,
     lines: Vec<L>,
-    total: Cents,
+    total: Eur,
 }
 
 impl Terms<StoredLine> {
@@ -246,7 +246,7 @@ impl Terms<StoredLine> {
         &self.lines
     }
 
-    pub(super) fn total(&self) -> Cents {
+    pub(super) fn total(&self) -> Eur {
         self.total
     }
 }
@@ -491,7 +491,7 @@ impl BoundCommand<'_> {
         actor_id: Uuid,
     ) -> Result<Saved, Failure> {
         let mut lines = Vec::with_capacity(self.lines.len());
-        let mut total = Cents::ZERO;
+        let mut total = Eur::zero()?;
         for (row, choice, pieces) in self.lines {
             let supplier = suppliers
                 .get(&choice.supplier_id)
@@ -574,7 +574,7 @@ pub(super) mod tests {
     fn cents_preserve_canonical_exact_prices_and_check_arithmetic() {
         for (value, expected) in [("0.00", 0), ("0.07", 7), ("9999999.99", 999_999_999)] {
             let unit: UnitPrice = serde_json::from_value(json!(value)).unwrap();
-            assert_eq!(unit.0, Cents(expected));
+            assert_eq!(unit.0.as_u64(), expected);
             assert_eq!(serde_json::to_value(unit).unwrap(), json!(value));
         }
         for invalid in [
@@ -592,14 +592,18 @@ pub(super) mod tests {
         ] {
             assert!(serde_json::from_value::<UnitPrice>(invalid).is_err());
         }
-        let line = Cents(MAX_UNIT_CENTS).checked_mul(1_000_000).unwrap();
+        let eur = |text| Eur::parse(text).unwrap();
+        let line = eur("9999999.99").checked_mul(1_000_000).unwrap();
         assert_eq!(line.to_string(), "9999999990000.00");
         let total = (0..MAX_LINES)
-            .try_fold(Cents(0), |total, _| total.checked_add(line))
+            .try_fold(Eur::zero().unwrap(), |total, _| total.checked_add(line))
             .unwrap();
         assert_eq!(total.to_string(), "319999999680000.00");
-        assert_eq!(Cents(u64::MAX).checked_add(Cents(1)), Err(Failure::Invalid));
-        assert_eq!(Cents(u64::MAX).checked_mul(2), Err(Failure::Invalid));
+        let largest = eur("184467440737095516.15");
+        assert_eq!(largest.as_u64(), u64::MAX);
+        assert_eq!(largest.checked_add(eur("0.01")), Err(Failure::Invalid));
+        assert_eq!(largest.checked_mul(2), Err(Failure::Invalid));
+        assert!(Eur::parse("184467440737095516.16").is_none());
     }
 
     #[test]

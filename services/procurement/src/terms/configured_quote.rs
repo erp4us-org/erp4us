@@ -61,7 +61,7 @@ fn compatible(line: &Line, quote: &Quote) -> bool {
     matches_line(line, quote.calculation())
         && quote
             .calculation()
-            .matches_legacy_price(line.unit_price.0, line.line_total)
+            .matches_legacy_price(line.unit_price.0.money(), line.line_total.money())
 }
 
 impl Saved {

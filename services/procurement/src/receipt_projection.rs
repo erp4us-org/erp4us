@@ -11,10 +11,11 @@
 
 use crate::{
     Scope,
-    material_plan::{pieces as valid_pieces, revision, sku},
+    material_plan::{MAX_PIECES, revision, sku},
     receipt_wire::{MAX_BODY_BYTES, ReceiptPosted},
 };
 use erp4us_messaging::Envelope;
+use procurement::values::{count_unit, whole_count};
 use uuid::Uuid;
 
 const MAX_SEQUENCE: u32 = 1_000_000;
@@ -49,7 +50,7 @@ impl LineKey<'_> {
         .any(Uuid::is_nil)
             || !sku(self.sku)
             || !self.revision.is_none_or(revision)
-            || self.unit != "EA"
+            || self.unit != count_unit()
         {
             return Err(Invalid::Line);
         }
@@ -66,10 +67,9 @@ enum Invalid {
 }
 
 fn positive_pieces(value: &str) -> Result<u32, Invalid> {
-    if !valid_pieces(value) {
-        return Err(Invalid::Pieces);
-    }
-    value.parse().map_err(|_| Invalid::Pieces)
+    whole_count(value, MAX_PIECES)
+        .and_then(|pieces| u32::try_from(pieces).ok())
+        .ok_or(Invalid::Pieces)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -7,6 +7,7 @@ use crate::{
     material_plan::{canonical_id, canonical_uuid},
     terms::{Currency, Supplier, UnitPrice},
 };
+use erp4us_values::{Decimal, UnitCode};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use url::Url;
 use uuid::Uuid;
@@ -121,32 +122,17 @@ fn valid_text(value: &str) -> bool {
     value.chars().count() <= 240 && !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
+/// A positive quantity below one million with at most three decimals.
 fn valid_quantity(value: &str) -> bool {
-    let (whole, fraction) = match value.split_once('.') {
-        Some((whole, fraction))
-            if (1..=3).contains(&fraction.len())
-                && !fraction.ends_with('0')
-                && fraction.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            (whole, Some(fraction))
-        }
-        Some(_) => return false,
-        None => (value, None),
-    };
-    (1..=6).contains(&whole.len())
-        && whole.bytes().all(|byte| byte.is_ascii_digit())
-        && (!whole.starts_with('0') || (whole == "0" && fraction.is_some()))
+    value.parse::<Decimal>().is_ok_and(|quantity| {
+        quantity.is_positive()
+            && quantity.scale() <= 3
+            && Decimal::new(1_000_000, 0).is_ok_and(|limit| quantity < limit)
+    })
 }
 
 fn valid_unit(value: &str) -> bool {
-    value.len() <= 16
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_uppercase())
-        && value.bytes().all(|byte| {
-            byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-        })
+    value.parse::<UnitCode>().is_ok()
 }
 
 impl Source {
@@ -181,7 +167,7 @@ impl Command {
             line: Line {
                 description,
                 quantity: Some(quantity),
-                unit: Some("EA".into()),
+                unit: Some(procurement::values::count_unit().into()),
                 price: None,
                 supplier_id: None,
                 source: None,

@@ -1,11 +1,12 @@
 use crate::{
     Scope,
-    material_plan::{canonical_id, pieces as positive_pieces},
+    material_plan::{MAX_PIECES, canonical_id},
     owner_http,
     purchase_batch::{Batch, ConfirmationLine},
 };
 use axum::http::HeaderValue;
 use mongodb::bson::DateTime;
+use procurement::values::count_or_zero;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, time::Duration};
 use tokio::time::{Instant, timeout_at};
@@ -215,10 +216,7 @@ impl Timing {
 }
 
 fn pieces(value: &str) -> Option<u32> {
-    if value == "0" || positive_pieces(value) {
-        return value.parse().ok();
-    }
-    None
+    count_or_zero(value, MAX_PIECES).and_then(|pieces| u32::try_from(pieces).ok())
 }
 
 fn utc(value: &str) -> Option<DateTime> {

@@ -1,15 +1,13 @@
 //! Frozen Procurement v3 order evidence for the internal owner rehearsal.
 
-use super::{
-    Currency, Policy, Quantity, UnitPrice,
-    decimal::{Decimal, net},
-    object,
-};
+use super::{Currency, Policy, Quantity, exact_net::ExactNet, object};
 use crate::{
     budget_policy::JsonObject,
     material_plan::{canonical_id, required_revision, revision, sku},
 };
+use erp4us_values::{Decimal, Money, UnitPrice, line_net, line_ratio};
 use jiff::Timestamp;
+use procurement::values::{is_multiple_of, positive_in, times};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -60,13 +58,7 @@ struct Rounding {
     scope: String,
 }
 
-// Exact-order subset of SDK Money: one supported currency, two minor digits.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct PostedMoney {
-    amount: String,
-    currency: Currency,
-}
+type PostedMoney = Money;
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -215,21 +207,22 @@ struct SourceLine {
 }
 
 fn positive(quantity: &Quantity, unit: &str) -> Result<Decimal, InvalidEvidence> {
-    quantity.positive_in(unit).ok_or(InvalidEvidence)
+    positive_in(quantity, unit).copied().ok_or(InvalidEvidence)
 }
 
 impl Conversion {
     fn check(&self, purchase: &Quantity, stock: &Quantity) -> Result<(), InvalidEvidence> {
-        let purchase_step = positive(&self.purchase_increment, &purchase.unit)?;
-        let stock_step = positive(&self.stock_increment, &stock.unit)?;
-        let ordered = positive(purchase, &purchase.unit)?;
-        let received = positive(stock, &stock.unit)?;
-        positive(&self.from, &purchase.unit)?;
-        let factor = positive(&self.to, &stock.unit)?;
+        let (purchase_unit, stock_unit) = (purchase.unit.as_str(), stock.unit.as_str());
+        let purchase_step = positive(&self.purchase_increment, purchase_unit)?;
+        let stock_step = positive(&self.stock_increment, stock_unit)?;
+        let ordered = positive(purchase, purchase_unit)?;
+        let received = positive(stock, stock_unit)?;
+        positive(&self.from, purchase_unit)?;
+        let factor = positive(&self.to, stock_unit)?;
         let pin_valid = match self.kind {
             ConversionKind::Inherited => {
                 purchase.unit == stock.unit
-                    && self.to.value == "1"
+                    && self.to.value.to_string() == "1"
                     && self.purchase_increment == self.stock_increment
                     && self.rule_id.is_none()
                     && self.rule_revision.is_none()
@@ -238,15 +231,15 @@ impl Conversion {
                 purchase.unit != stock.unit
                     && self.rule_id.is_some()
                     && self.rule_revision.is_some_and(|revision| revision > 0)
-                    && factor.is_multiple_of(&stock_step)
+                    && is_multiple_of(&factor, &stock_step)
             }
         };
         if !pin_valid
             || self.unit_roles_revision < 1
-            || self.from.value != "1"
-            || !ordered.is_multiple_of(&purchase_step)
-            || !received.is_multiple_of(&stock_step)
-            || ordered.multiply(&factor).canonical() != stock.value
+            || self.from.value.to_string() != "1"
+            || !is_multiple_of(&ordered, &purchase_step)
+            || !is_multiple_of(&received, &stock_step)
+            || times(&ordered, &factor) != Some(stock.value)
         {
             return Err(InvalidEvidence);
         }
@@ -269,18 +262,18 @@ impl Offer {
         purchase: &Quantity,
         stock: &Quantity,
         issued: Timestamp,
-    ) -> Result<(super::decimal::ExactNet, String), InvalidEvidence> {
-        let on_basis = |basis: &Quantity| match basis.unit.as_str() {
-            unit if unit == purchase.unit => positive(purchase, unit),
-            unit if unit == stock.unit => positive(stock, unit),
+    ) -> Result<(ExactNet, Money), InvalidEvidence> {
+        let on_basis = |basis: &Quantity| match &basis.unit {
+            unit if *unit == purchase.unit => Ok(purchase),
+            unit if *unit == stock.unit => Ok(stock),
             _ => Err(InvalidEvidence),
         };
         let tier = &self.tier;
-        let unit = &purchase.unit;
+        let unit = purchase.unit.as_str();
         let ordered = positive(purchase, unit)?;
         let minimum = positive(&self.minimum_order, unit)?;
         let increment = positive(&self.order_increment, unit)?;
-        let threshold = positive(&tier.threshold, &tier.threshold.unit)?;
+        let threshold = positive(&tier.threshold, tier.threshold.unit.as_str())?;
         let priced = &tier.unit_price;
         let start = tier
             .valid_from
@@ -293,16 +286,21 @@ impl Offer {
         if self.offer_revision < 1
             || tier.tier_revision < 1
             || !(start <= issued && issued < end)
-            || !ordered.at_least(&minimum)
-            || !ordered.is_multiple_of(&increment)
-            || !on_basis(&tier.threshold)?.at_least(&threshold)
+            || ordered < minimum
+            || !is_multiple_of(&ordered, &increment)
+            || on_basis(&tier.threshold)?.value < threshold
+            || priced.amount.is_negative()
         {
             return Err(InvalidEvidence);
         }
-        let amount = Decimal::parse(&priced.amount, 6).map_err(|_| InvalidEvidence)?;
-        let basis = positive(&priced.per, &priced.per.unit)?;
-        net(&on_basis(&priced.per)?, &amount, &basis, 2, Policy::HalfUp)
-            .map_err(|_| InvalidEvidence)
+        let quantity = on_basis(&priced.per)?;
+        let ratio = line_ratio(quantity, priced).map_err(|_| InvalidEvidence)?;
+        let rounded =
+            line_net(quantity, priced, Policy::HalfUp.rounding()).map_err(|_| InvalidEvidence)?;
+        Ok((
+            ExactNet::from_ratio(&ratio).ok_or(InvalidEvidence)?,
+            rounded,
+        ))
     }
 }
 
@@ -328,8 +326,8 @@ impl Line {
                 self.unrounded_net.numerator.as_str(),
                 self.unrounded_net.denominator.as_str(),
             )
-            || self.line_net.amount != rounded
-            || self.line_net.currency != currency
+            || self.line_net != rounded
+            || self.line_net.currency() != currency
             || self.selected_offer.tier.unit_price.currency != currency
         {
             return Err(InvalidEvidence);
@@ -338,21 +336,11 @@ impl Line {
     }
 }
 
-fn posted_minor_units(amount: &str) -> Result<u128, InvalidEvidence> {
-    let (whole, fraction) = amount.split_once('.').ok_or(InvalidEvidence)?;
-    if !(1..=18).contains(&whole.len())
-        || (whole != "0" && whole.starts_with('0'))
-        || fraction.len() != 2
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
+fn posted_minor_units(amount: &Money) -> Result<u128, InvalidEvidence> {
+    if amount.currency().minor_digits() != Some(2) {
         return Err(InvalidEvidence);
     }
-    format!("{whole}{fraction}")
-        .parse()
-        .map_err(|_| InvalidEvidence)
+    u128::try_from(amount.minor_units()).map_err(|_| InvalidEvidence)
 }
 
 impl Order {
@@ -381,9 +369,9 @@ impl Order {
             }
             previous = Some(line.allocation_id);
             // At most 32 amounts with 18 integer digits and two minor digits.
-            total += line.checked_net(self.document_net.currency, issued)?;
+            total += line.checked_net(self.document_net.currency(), issued)?;
         }
-        if total != posted_minor_units(&self.document_net.amount)? {
+        if total != posted_minor_units(&self.document_net)? {
             return Err(InvalidEvidence);
         }
         Ok(self)

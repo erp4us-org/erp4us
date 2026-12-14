@@ -217,12 +217,12 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     let make_policy = |currency: Currency, budget_at: &str| {
         Policy::parse_exact(&serde_json::to_vec(&json!({
         "schema_version": 1, "tenant_id": TENANT, "organization_id": ORG,
-        "policy_id": policy_id, "revision": 1, "currency": currency.code(),
+        "policy_id": policy_id, "revision": 1, "currency": currency.as_str(),
         "require_distinct_approvers": true,
         "stages": [{"key":"review","minimum_amount":"0.00"}, {"key":"budget","minimum_amount":budget_at}],
     })).unwrap(), currency).unwrap()
     };
-    let policy = make_policy(Currency::Eur, "10.00");
+    let policy = make_policy(Currency::EUR, "10.00");
 
     let fixtures = orders();
     let mut case = quote_from(&fixtures[0], 0);
@@ -407,9 +407,9 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
 
     let mut results = Vec::new();
     for (index, (fixture, expected_amount, currency)) in [
-        (&case, "0.11", Currency::Eur),
-        (&kg, "100.00", Currency::Eur),
-        (&second_supplier, "2.51", Currency::Usd),
+        (&case, "0.11", Currency::EUR),
+        (&kg, "100.00", Currency::EUR),
+        (&second_supplier, "2.51", Currency::USD),
     ]
     .into_iter()
     .enumerate()
@@ -794,7 +794,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         assert_eq!(first_view["proposal_id"], json!(target.draft_id));
         assert_eq!(first_view["plan_id"], json!(target.plan_id));
         assert_eq!(first_view["total"], expected_amount);
-        assert_eq!(first_view["currency"], currency.code());
+        assert_eq!(first_view["currency"], currency.as_str());
         assert_eq!(
             store
                 .approve(&reviewer, &local, target, first.clone(), &policy, now)
@@ -915,8 +915,8 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
             );
         }
 
-        if currency == Currency::Usd {
-            let eur_only = make_policy(Currency::Eur, "10.00");
+        if currency == Currency::USD {
+            let eur_only = make_policy(Currency::EUR, "10.00");
             assert_eq!(
                 store
                     .issue(&issuer, &local, command, &eur_only, now)
@@ -941,7 +941,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         let verified = serde_json::to_value(&order).unwrap();
         assert_eq!(
             verified["document_net"],
-            json!({"amount":expected_amount, "currency":currency.code()})
+            json!({"amount":expected_amount, "currency":currency.as_str()})
         );
         assert_eq!(
             verified["supplier_id"],

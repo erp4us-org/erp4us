@@ -1,12 +1,17 @@
-//! Deterministic, read-only planning for a single purchase line in whole pieces (EA).
+//! Deterministic, read-only planning for a single purchase line in whole pieces of the
+//! configured count unit ([`crate::values::count_unit`], `EA` by default).
 //!
 //! The caller interprets input with [`Intent::parse`] or [`Intent::new`], then supplies
 //! scoped owner reads to [`preview`]. This module has no owner client or dispatch path.
 
+use crate::values;
 use axum::http::HeaderMap;
 use erp4us_identity::{Auth, Scope};
+use erp4us_values::Money;
 use serde::Serialize;
 use uuid::Uuid;
+
+const MAX_PIECES: u64 = 1_000_000;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum ArticleLookup<'a> {
@@ -57,11 +62,12 @@ impl<'a> Intent<'a> {
             .ok_or(InvalidIntent::UnsupportedSyntax)?;
         let pieces = if count == twenty {
             20
+        } else if count.bytes().all(|byte| byte.is_ascii_digit()) {
+            values::whole_count(count, MAX_PIECES)
+                .and_then(|pieces| u32::try_from(pieces).ok())
+                .ok_or(InvalidIntent::InvalidQuantity)?
         } else {
-            if count.starts_with('0') || !count.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(InvalidIntent::InvalidQuantity);
-            }
-            count.parse().map_err(|_| InvalidIntent::InvalidQuantity)?
+            return Err(InvalidIntent::InvalidQuantity);
         };
         Self::new(ArticleLookup::ExactName(name), pieces)
     }
@@ -79,7 +85,7 @@ impl<'a> Intent<'a> {
         if !valid {
             return Err(InvalidIntent::InvalidArticle);
         }
-        if !(1..=1_000_000).contains(&pieces) {
+        if !(1..=MAX_PIECES).contains(&u64::from(pieces)) {
             return Err(InvalidIntent::InvalidQuantity);
         }
         Ok(Self { article, pieces })
@@ -233,6 +239,7 @@ pub struct Review<'a> {
     pub machine: &'a ProductPin<'a>,
     pub proposal_id: Uuid,
     pub pieces: u32,
+    /// The configured count unit.
     pub unit: &'static str,
     pub supplier: &'a Partner<'a>,
     pub total_eur: String,
@@ -335,13 +342,14 @@ fn plan<'a>(
     let plan = evidence.plan.as_ref().ok_or(Blocker::PlanMissing)?;
     let row = match_shortage(plan, machine, plan_id, article, intent.pieces)?;
     let (supplier_id, eur_unit_price) = reviewed_terms(plan, row, expected_revision)?;
-    let unit_cents = unit_cents(eur_unit_price).ok_or(Blocker::PriceUnavailable)?;
+    let unit_price = unit_price(eur_unit_price).ok_or(Blocker::PriceUnavailable)?;
     let supplier = evidence
         .partner
         .as_ref()
         .filter(|partner| !supplier_id.is_nil() && partner.id == supplier_id && partner.is_supplier)
         .ok_or(Blocker::SupplierUnavailable)?;
-    let total_cents = unit_cents * u64::from(intent.pieces);
+    let total = values::eur_line(&unit_price, u64::from(intent.pieces))
+        .map_err(|_| Blocker::PriceUnavailable)?;
     Ok(Review {
         tenant_id: scope.tenant,
         organization_id: scope.organization,
@@ -350,9 +358,9 @@ fn plan<'a>(
         machine,
         proposal_id: plan.proposal_id,
         pieces: intent.pieces,
-        unit: "EA",
+        unit: values::count_unit(),
         supplier,
-        total_eur: format!("{}.{:02}", total_cents / 100, total_cents % 100),
+        total_eur: total.amount(),
         command: ProposedSaveTerms {
             plan_id,
             body: SaveTermsBody {
@@ -473,19 +481,9 @@ fn reviewed_terms<'a>(
     Ok((supplier_id, eur_unit_price))
 }
 
-fn unit_cents(price: &str) -> Option<u64> {
-    let (euros, cents) = price.split_once('.')?;
-    if !(1..=7).contains(&euros.len())
-        || (euros.len() > 1 && euros.starts_with('0'))
-        || cents.len() != 2
-        || !euros
-            .bytes()
-            .chain(cents.bytes())
-            .all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    Some(euros.parse::<u64>().ok()? * 100 + cents.parse::<u64>().ok()?)
+/// EUR per one counted unit, below ten million.
+fn unit_price(price: &str) -> Option<Money> {
+    values::eur(price).filter(|price| price.minor_units() < 1_000_000_000)
 }
 
 #[cfg(test)]

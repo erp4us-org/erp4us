@@ -187,7 +187,7 @@ impl Preview {
             organization_id: identity.organization,
             actor_id: identity.actor,
             quantity,
-            unit: "EA",
+            unit: procurement::values::count_unit(),
             resolution,
         }
     }
