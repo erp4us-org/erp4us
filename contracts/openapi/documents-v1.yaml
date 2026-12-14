@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Documents
-  version: 1.2.0
+  version: 1.3.0
   description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound URL and grant redeemed at this service. All current references must be readable to return a document or its versions. Upload and link changes additionally require separate attach authorization for the affected references. If an owner cannot answer, the request fails closed.
 security:
   - AccessToken: []
@@ -273,6 +273,35 @@ paths:
         '404': { description: The version or required readable purchase-order link is unavailable to the caller }
         '503': { description: An owner or the store is unavailable or extraction is busy }
         default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/{id}/versions/{version}/purchase-orders/{purchase_order_id}/pdf-evidence:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+      - $ref: '#/components/parameters/VersionNumber'
+      - in: path
+        name: purchase_order_id
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: readPurchaseOrderPdfEvidence
+      description: >
+        Requires documents.version.read and current owner read authorization for every
+        reference, including the specified linked v1 issued purchase order. Reads one
+        immutable version and verifies the original bytes before PDF parsing. Returns
+        one bounded, untrusted excerpt from a single unambiguous text page. Does not
+        render, follow external references, interpret actions, run OCR, or change an order.
+      responses:
+        '200':
+          description: Read-only extraction outcome with immutable version provenance
+          headers:
+            Cache-Control: { schema: { const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseOrderPdfEvidence' }
+        '404': { description: The version or required readable purchase-order link is unavailable to the caller }
+        '503': { description: Owner, storage or extraction capacity is unavailable }
+        default: { $ref: '#/components/responses/Failure' }
   /v1/documents/{id}/links/{kind}/{entity}:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -433,6 +462,39 @@ components:
         not:
           anyOf:
             - required: [mime_part]
+            - required: [text]
+    PurchaseOrderPdfEvidence:
+      type: object
+      additionalProperties: false
+      required: [document_id, version, purchase_order_id, sha256, media_type, status]
+      properties:
+        document_id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+        purchase_order_id: { type: string, format: uuid }
+        sha256: { $ref: '#/components/schemas/Sha256' }
+        media_type: { type: string }
+        status:
+          type: string
+          enum: [text_available, ambiguous_text, malformed_pdf, encrypted_pdf, scan_or_no_text, unsupported_pdf, unsupported_media_type, pdf_limit_exceeded]
+        page:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: One-based page in PDF page-tree order.
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: Untrusted excerpt, at most 4096 UTF-8 bytes and 32 lines; render as text only.
+      if:
+        properties: { status: { const: text_available } }
+      then:
+        required: [page, text]
+        properties: { media_type: { const: application/pdf } }
+      else:
+        not:
+          anyOf:
+            - required: [page]
             - required: [text]
     EntityKind:
       type: string
