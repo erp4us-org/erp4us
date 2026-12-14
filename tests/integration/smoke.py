@@ -533,6 +533,54 @@ def verify_session_names():
     print("Verified session actor and scope names, scope denials and account switching passed")
 
 
+def verify_identity_directory():
+    organizations = "/v1/admin/identity/organizations"
+    users = "/v1/admin/identity/users"
+    reader = token(subject="synthetic-directory-reader")
+    for path in (organizations, users):
+        assert request(path, bearer=reader, scope=None)[0] == 400
+        assert request(path, bearer=None)[0] == 401
+        for bearer in (token(subject="synthetic-reader"), token(subject="synthetic-platform"),
+                       token(subject="synthetic-alpha3-demo"), token(subject="unbound", actor_id=ACTOR)):
+            status, headers, _ = request(path, bearer=bearer)
+            assert status == 403 and headers["Cache-Control"] == "no-store"
+        for scope in ((TENANT, EXTERNAL_ORGANIZATION), (OTHER_TENANT, OTHER_ORGANIZATION)):
+            assert request(path, bearer=reader, scope=scope)[0] == 403
+    assert request(users, bearer=reader)[0] == 404
+    status, headers, page = request(organizations + "?limit=1", bearer=reader)
+    assert status == 200 and headers["Cache-Control"] == "no-store"
+    assert page == {"items": [{
+        "tenant_id": TENANT, "organization_id": ORGANIZATION,
+        "tenant_name": "NovaMotion", "organization_name": "NovaMotion Drives",
+    }], "next_after": ORGANIZATION}
+    status, _, page = request(organizations + "?after=" + ORGANIZATION, bearer=reader)
+    assert status == 200 and page == {"items": [{
+        "tenant_id": TENANT, "organization_id": OTHER_ORGANIZATION,
+        "tenant_name": "NovaMotion", "organization_name": "NovaMotion Field Service",
+    }], "next_after": None}
+    assert request(organizations + "?q=FIELD+SERVICE", bearer=reader)[2] == page
+    assert request(organizations + "?q=external", bearer=reader)[2] == {"items": [], "next_after": None}
+    assert request(organizations, bearer=reader, scope=(OTHER_TENANT, ORGANIZATION))[2] == {
+        "items": [{"tenant_id": OTHER_TENANT, "organization_id": ORGANIZATION, "tenant_name": "External Example"}],
+        "next_after": None,
+    }
+    for invalid in ("q=%00", "q=+", "limit=51", "limit=0", "after=invalid", "q=x&q=y",
+                    f"organization_id={OTHER_ORGANIZATION}"):
+        assert request(organizations + "?" + invalid, bearer=reader)[0] == 400
+
+    timing = "/v1/session/timing"
+    expiry = int(time.time()) + 240
+    status, headers, body = request(timing, bearer=token(exp=expiry), scope=None)
+    assert status == 200 and headers["Cache-Control"] == "no-store"
+    assert body == {
+        "access_token_expires_at": expiry,
+        "sso_idle": "unknown", "sso_max": "unknown", "client_idle": "unknown", "client_max": "unknown",
+    }
+    status, headers, _ = request(timing, bearer=token(subject="unbound"), scope=None)
+    assert status == 403 and headers["Cache-Control"] == "no-store"
+    print("Verified private organization paging, search, scope denials and bearer expiry")
+
+
 def main():
     compose = [os.environ["COMPOSE_BIN"]] if "COMPOSE_BIN" in os.environ else ["docker", "compose"]
 
@@ -552,15 +600,17 @@ def main():
     altered_signature = ("B" if signature[0] == "A" else "A") + signature[1:]
     if "--session-display-names" in sys.argv:
         verify_session_names()
+        verify_identity_directory()
     for unauthorized in (None, "not-a-token", token(iss="https://other.invalid"),
                          token(aud="different-api"), token(exp=int(time.time()) - 1),
                          token(nbf=int(time.time()) + 600), token(header_type="JWT", typ="ID"),
                          f"{signed_data}.{altered_signature}"):
         status, headers, _ = request(collection, payload, bearer=unauthorized)
         assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
-        status, headers, body = request("/v1/session", bearer=unauthorized, scope=None)
-        assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
-        assert headers["Cache-Control"] == "no-store" and body is None
+        for path in ("/v1/session", "/v1/session/timing"):
+            status, headers, body = request(path, bearer=unauthorized, scope=None)
+            assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
+            assert headers["Cache-Control"] == "no-store" and body is None
     assert request(collection, payload, writer, None)[0] == 400
     assert request(collection, payload, writer, ("not-a-uuid", ORGANIZATION))[0] == 400
     assert request(collection, payload, token(subject="unbound"))[0] == 403

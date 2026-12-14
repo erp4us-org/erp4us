@@ -54,7 +54,7 @@ async fn main() -> io::Result<()> {
     }
     let identity_policy = config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?;
     let issuer_keys = config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?;
-    let auth = erp4us_identity::Auth::load(&identity_policy, &issuer_keys)?;
+    let (auth, users) = identity_directory::load_identity(&identity_policy, &issuer_keys)?;
     let session = session::Session::load(
         auth.clone(),
         env::var_os("MASTER_DATA_SESSION_DISPLAY_NAMES").as_deref(),
@@ -73,7 +73,7 @@ async fn main() -> io::Result<()> {
     tracing::info!(address = %listener.local_addr()?, "Master Data listening");
     let client = store.database().client().clone();
     let sweeper = tokio::spawn(article_images::sweep_forever(store.clone()));
-    let result = axum::serve(listener, http::router(store, auth, session))
+    let result = axum::serve(listener, http::router(store, auth, session, users))
         .with_graceful_shutdown(signal.recv())
         .await;
     sweeper.abort();

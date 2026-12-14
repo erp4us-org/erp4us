@@ -2168,10 +2168,15 @@ name = "master-data"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "erp4us-identity",
  "erp4us-messaging",
  "erp4us-s3",
  "erp4us-service-runtime",
+ "futures-util",
+ "http-body-util",
+ "hyper-rustls",
+ "hyper-util",
  "image",
  "mongodb",
  "serde",
@@ -2179,9 +2184,11 @@ dependencies = [
  "sha2",
  "time",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
+ "url",
  "uuid",
 ]
 

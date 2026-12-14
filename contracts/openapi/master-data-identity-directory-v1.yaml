@@ -47,6 +47,50 @@ paths:
         '400': { description: Invalid query or scope selector }
         '401': { description: Missing or invalid bearer access token }
         '403': { description: No directory grant for the requested scope }
+  /v1/admin/identity/users:
+    get:
+      operationId: listIdentityUsers
+      description: >
+        Requires master-data.identity-directory.read in the exact selected scope and
+        an enabled Keycloak directory adapter. Lists ERP policy memberships for that
+        pair, ascending ERP actor UUID. The owner resolves only subject IDs already
+        bound in this scope. Search matches actor UUID or the displayed name by
+        case-insensitive substring. Each search can inspect at most 50 memberships.
+        A short or empty page with a non-null cursor requires another request.
+        Names and account status are observations at page time, not a snapshot.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Search'
+      responses:
+        '200':
+          description: A page of scoped ERP memberships with linked account evidence.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_after]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 50
+                    items: { $ref: '#/components/schemas/User' }
+                  next_after: { $ref: '#/components/schemas/NextAfter' }
+              example:
+                items:
+                  - actor_id: 242a290f-4bbc-438e-aefe-e3697a8bcd16
+                    display_name: Robin Example
+                    account_status: enabled
+                    permissions: [master-data.article.read]
+                next_after: null
+        '400': { description: Invalid query or scope selector }
+        '401': { description: Missing or invalid bearer access token }
+        '403': { description: No directory grant for the requested scope }
+        '404': { description: Keycloak directory adapter is disabled }
+        '429': { description: Too many concurrent directory requests }
+        '503': { description: Account owner not reachable or unable to verify the page; no partial result }
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer }
@@ -88,3 +132,29 @@ components:
         organization_id: { type: string, format: uuid }
         tenant_name: { type: string, minLength: 1, maxLength: 120 }
         organization_name: { type: string, minLength: 1, maxLength: 120 }
+    User:
+      type: object
+      required: [actor_id, account_status, permissions]
+      properties:
+        actor_id: { type: string, format: uuid }
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Approved ERP display name or accepted Keycloak given/family name. Omitted if unavailable.
+        account_status:
+          enum: [enabled, disabled, not_found, unknown]
+          description: >
+            Keycloak account enabled/disabled, exact owner lookup returned 404,
+            or account association unknown (e.g. nonlocal ID or multiple subjects
+            for one actor). Independent of the configured ERP membership and of
+            whether any session or access token is still active.
+        permissions:
+          type: array
+          uniqueItems: true
+          items: { type: string }
+          description: >
+            Sorted distinct permissions configured in this scope for the actor.
+            When several subject bindings share an actor ID, this is their union;
+            it does not imply a bearer has that combined authority. Realm-wide
+            roles and grants in other organizations are not exposed.

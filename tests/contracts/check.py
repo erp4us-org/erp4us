@@ -1160,6 +1160,16 @@ def check_article_reader(api, response_schema, previous):
 
 
 validate_url(OPENAPI.as_uri())
+directory_path = ROOT / "openapi/master-data-identity-directory-v1.yaml"
+validate_url(directory_path.as_uri())
+directory_api = yaml.safe_load(directory_path.read_text())
+for name in ("organizations", "users"):
+    path = f"/v1/admin/identity/{name}"
+    example = directory_api["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+    pointer = path.replace("/", "~1")
+    resources = Registry().with_resource(directory_path.as_uri(), DRAFT202012.create_resource(directory_api))
+    schema = {"$ref": f"{directory_path.as_uri()}#/paths/{pointer}/get/responses/200/content/application~1json/schema"}
+    Draft202012Validator(schema, registry=resources, format_checker=FormatChecker()).validate(example)
 validate_url((ROOT / "openapi/manufacturing-v1.yaml").as_uri())
 manufacturing_v2_path = ROOT / "openapi/manufacturing-v2.yaml"
 validate_url(manufacturing_v2_path.as_uri())
