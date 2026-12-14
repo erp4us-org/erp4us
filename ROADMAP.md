@@ -24,10 +24,42 @@ mostly by talking to the assistant:
 The end-to-end test for the whole goal is [#644](https://github.com/erp4us-org/erp4us/issues/644).
 All work for this goal is in the milestone **Goal 1: Quotation to shipment** of each repository.
 
-## Later
+## Capability map
 
-Invoicing and payments, accounting, own production, several warehouses, other industries.
-These start only after Goal 1 works end to end.
+The long-term scope of erp4us: 16 business stages and 4 cross-cutting areas. Each goal is a
+vertical cut through this map that a real business can use end to end. Issues carry a `stage:NN`
+or `area:X0N` label. ● = part of Goal 1.
+
+| Stage | Scope | Goal 1 |
+|---|---|---|
+| 01 | Quantities, units, prices and currencies | ● |
+| 02 | Master data, business partners, articles | ● |
+| 03 | Inventory, stock and warehouse | ● |
+| 04 | Sales, quotations and orders | ● |
+| 05 | Procurement and suppliers | ● |
+| 06 | Manufacturing, BOM and production | |
+| 07 | Fulfillment, shipping and delivery | ● |
+| 08 | Resources, capacity and planning | |
+| 09 | Costing, actuals and forecasting | |
+| 10 | Projects, services and workforce | |
+| 11 | Finance and controlling | |
+| 12 | Quality and traceability | |
+| 13 | Assets, rental and maintenance | |
+| 14 | Documents, PLM and external integrations | |
+| 15 | Regulatory intelligence and compliance | |
+| 16 | Solution designer and industry adaptation | |
+
+| Area | Scope | Goal 1 |
+|---|---|---|
+| X01 | SDK and architecture | ● |
+| X02 | Platform, delivery and operations | ● |
+| X03 | Workspace, UX and the assistant | ● |
+| X04 | Documentation and community | |
+
+## Next goals
+
+After Goal 1 works end to end, the next goal adds own production (stage 06, for example a small
+sawmill or workshop), followed by invoicing and accounting (stage 11).
 
 ## How we decide
 
