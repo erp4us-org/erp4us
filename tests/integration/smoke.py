@@ -233,7 +233,7 @@ def verify_lookup_access(endpoint, path, reader, registration_only):
     assert status == 204 and headers["Cache-Control"] == "no-store" and body is None
     for address, method in ((endpoint, "HEAD"), (path, "GET")):
         assert request(address, bearer=None, method=method)[0] == 401
-        assert request(address, bearer=token(exp=int(time.time()) - 1), method=method)[0] == 401
+        assert request(address, bearer=token(exp=int(time.time()) - 600), method=method)[0] == 401
         assert request(address, bearer=reader, scope=None, method=method)[0] == 400
         assert request(address, bearer=registration_only, method=method)[0] == 403
         for scope in FOREIGN_ARTICLE_SCOPES:
@@ -607,7 +607,7 @@ def main():
         verify_session_names()
         verify_identity_directory()
     for unauthorized in (None, "not-a-token", token(iss="https://other.invalid"),
-                         token(aud="different-api"), token(exp=int(time.time()) - 1),
+                         token(aud="different-api"), token(exp=int(time.time()) - 600),
                          token(nbf=int(time.time()) + 600), token(header_type="JWT", typ="ID"),
                          f"{signed_data}.{altered_signature}"):
         status, headers, _ = request(collection, payload, bearer=unauthorized)

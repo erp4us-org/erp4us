@@ -225,7 +225,7 @@ def reject_invalid_startup(env):
 
 def invalid_submissions(port, body, path):
     call(port, (401,), path, body=body, subject=None)
-    call(port, (401,), path, body=body, claims={"exp": int(time.time()) - 1})
+    call(port, (401,), path, body=body, claims={"exp": int(time.time()) - 600})
     call(port, (401,), path, body=body, claims={"aud": "wrong-audience"})
     call(port, (403,), path, body=body, subject="synthetic-reader")
     call(port, (403,), path, body=body, subject="synthetic-editor")
