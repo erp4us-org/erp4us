@@ -8,7 +8,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Query, State, rejection::QueryRejection},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     routing::get,
 };
@@ -17,10 +17,66 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 pub(super) fn routes(observer: Option<Observer>) -> Router<Api> {
-    Router::new().route(
-        "/v1/procurement/purchase-orders",
-        get(move |state, headers, query| read(state, headers, query, observer)),
+    Router::new()
+        .route(
+            "/v1/procurement/purchase-orders",
+            get(move |state, headers, query| read(state, headers, query, observer)),
+        )
+        .route("/v1/procurement/purchase-orders/{id}", get(read_order))
+        .route(
+            "/v1/procurement/purchase-orders/{id}/document-attach-check",
+            get(check_document_attachment),
+        )
+}
+
+async fn read_order(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(order_id): Path<String>,
+) -> Result<Json<Entry>, StatusCode> {
+    scoped_order(api, headers, order_id, false).await.map(Json)
+}
+
+async fn check_document_attachment(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(order_id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    scoped_order(api, headers, order_id, true).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn scoped_order(
+    api: Api,
+    headers: HeaderMap,
+    order_id: String,
+    attach: bool,
+) -> Result<Entry, StatusCode> {
+    let scope = purchase_identity(&api.auth, &headers, attach)?.into();
+    let order_id = id(&order_id)?;
+    let search = Search {
+        number: None,
+        order_id: Some(order_id),
+        supplier_id: None,
+        supplier_code: None,
+        sku: None,
+    };
+    bounded(
+        &api.operations,
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move {
+            let mut rows = api
+                .terms
+                .purchases()
+                .directory(scope, search, None, 1)
+                .await?;
+            if rows.len() > 1 {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            rows.pop().ok_or(StatusCode::NOT_FOUND)
+        },
     )
+    .await
 }
 
 #[derive(Deserialize)]

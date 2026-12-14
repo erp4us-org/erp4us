@@ -29,11 +29,13 @@ use erp4us_identity::Scope;
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const MAX_LIVE_UPLOADS: u64 = 20;
 const CLAIM_SECONDS: u64 = 60;
 const MAX_WRITE_ATTEMPTS: i32 = 8;
+static MSG_VALIDATORS: Semaphore = Semaphore::const_new(2);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -135,7 +137,12 @@ pub(crate) async fn stage(
     if request.size_bytes <= 0 {
         return Err(invalid("size_bytes must be positive"));
     }
-    if request.size_bytes as u64 > app.config.max_bytes as u64 {
+    let max_bytes = if media_type == content::MSG {
+        app.config.max_bytes.min(content::MAX_MSG_BYTES)
+    } else {
+        app.config.max_bytes
+    };
+    if request.size_bytes as u64 > max_bytes as u64 {
         return Err(problem(
             StatusCode::PAYLOAD_TOO_LARGE,
             "The document exceeds the configured size limit",
@@ -453,13 +460,7 @@ pub(crate) async fn content(
     if declared != Some(upload.media_type.as_str()) {
         return Err(invalid("Content-Type must equal the declared media type"));
     }
-    if body.len() as i64 != upload.size_bytes {
-        return Err(invalid("The content size differs from the declaration"));
-    }
-    if content::sha256_hex(&body) != upload.sha256 {
-        return Err(invalid("The content checksum differs from the declaration"));
-    }
-    content::validate(&upload.media_type, &body).map_err(invalid)?;
+    verify_content(&upload, &body).await?;
     if upload.state == STORED {
         return Ok(json(StatusCode::OK, &view(&upload)));
     }
@@ -513,6 +514,34 @@ pub(crate) async fn content(
     )
     .await;
     Ok(json(StatusCode::OK, &view(&upload)))
+}
+
+async fn verify_content(upload: &UploadRecord, bytes: &Bytes) -> Reply<()> {
+    if bytes.len() as i64 != upload.size_bytes {
+        return Err(invalid("The content size differs from the declaration"));
+    }
+    if content::sha256_hex(bytes) != upload.sha256 {
+        return Err(invalid("The content checksum differs from the declaration"));
+    }
+    if upload.media_type != content::MSG {
+        return content::validate(&upload.media_type, bytes).map_err(invalid);
+    }
+    // Keep compound-file parsing off the async executor. The worker keeps its
+    // slot even if the request disconnects; rejected capacity can be retried.
+    let permit = MSG_VALIDATORS.try_acquire().map_err(|_| {
+        problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Mail validation is busy; retry the request",
+        )
+    })?;
+    let bytes = bytes.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        content::validate(content::MSG, &bytes)
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(invalid)
 }
 
 fn unavailable_storage() -> Fail {
@@ -597,7 +626,7 @@ pub(crate) async fn finalize(
     }
 
     let bytes = match app.storage.get(&upload.storage_key).await {
-        Ok(bytes) => bytes,
+        Ok(bytes) => Bytes::from(bytes),
         Err(StorageError::NotFound) => {
             return reject(
                 &app,
@@ -612,10 +641,10 @@ pub(crate) async fn finalize(
         }
         Err(_) => return Err(unavailable_storage()),
     };
-    if bytes.len() as i64 != upload.size_bytes
-        || content::sha256_hex(&bytes) != upload.sha256
-        || content::validate(&upload.media_type, &bytes).is_err()
-    {
+    if let Err(error) = verify_content(&upload, &bytes).await {
+        if error.status() != StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(error);
+        }
         return reject(
             &app,
             &headers,

@@ -104,7 +104,18 @@ fn pending() -> PendingCommand {
 
 #[test]
 fn pending_bytes_match_the_wire_fixture_and_keep_the_original_identity() {
-    let (mut saved, stamp, expected) = fixture();
+    let (mut saved, stamp, mut expected) = fixture();
+    // The historical bytes and headers still decode after a component bump.
+    let historical = serde_json::to_vec(&expected.envelope).unwrap();
+    let prior =
+        Envelope::<ShipComplete>::decode(&expected.subject, &expected.headers(), &historical)
+            .unwrap();
+    assert_eq!(prior.message_id, stamp.message_id);
+    expected.replace_metadata(
+        "serviceVersion",
+        "Erp4us-Service-Version",
+        env!("CARGO_PKG_VERSION"),
+    );
     let pending = PendingCommand::prepare(&saved, stamp).unwrap();
     let actual: Value = serde_json::from_slice(&pending.body).unwrap();
     assert_eq!(actual, expected.envelope);

@@ -210,6 +210,18 @@ pub(crate) fn router(
             )),
         )
         .route(
+            "/v1/partners/{id}/document-attach-check",
+            get(partners::check_document_attachment)
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), "master-data.partner.details.write"),
+                    authorize,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), "master-data.partner.read"),
+                    authorize,
+                )),
+        )
+        .route(
             "/v1/partners/{id}/update-details",
             post(partners::update_details).layer(middleware::from_fn_with_state(
                 (auth.clone(), "master-data.partner.details.write"),

@@ -4,10 +4,13 @@
 //! evidence of a valid document. Each allowed type is checked for its
 //! structure. This is not malware or macro clearance.
 use sha2::{Digest, Sha256};
+use std::io::{Cursor, Read};
 
 pub(crate) const PDF: &str = "application/pdf";
 pub(crate) const EML: &str = "message/rfc822";
-pub(crate) const MEDIA_TYPES: [&str; 7] = [
+pub(crate) const MSG: &str = "application/vnd.ms-outlook";
+pub(crate) const MAX_MSG_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MEDIA_TYPES: [&str; 8] = [
     PDF,
     "image/png",
     "image/jpeg",
@@ -15,6 +18,7 @@ pub(crate) const MEDIA_TYPES: [&str; 7] = [
     "text/csv",
     "application/json",
     EML,
+    MSG,
 ];
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -45,6 +49,7 @@ pub(crate) fn validate(media_type: &str, bytes: &[u8]) -> Result<(), &'static st
             .map(drop)
             .map_err(|_| "The content is not valid JSON"),
         EML => eml(bytes),
+        MSG => msg(bytes).ok_or("The content is not a supported Outlook MSG mail file"),
         _ => Err("Unsupported media type"),
     }
 }
@@ -68,7 +73,9 @@ fn eml(bytes: &[u8]) -> Result<(), &'static str> {
             };
         }
         if line.len() > LINE_LIMIT
-            || line.iter().any(|&byte| matches!(byte, 0..=8 | 10..=31 | 127))
+            || line
+                .iter()
+                .any(|&byte| matches!(byte, 0..=8 | 10..=31 | 127))
         {
             return Err(INVALID);
         }
@@ -113,6 +120,76 @@ enum RequiredHeader {
     From,
     Date,
     Other,
+}
+
+// MS-OXMSG: a top-level Message object has a 32-byte properties header,
+// 16-byte property entries, and a separate PidTagMessageClass value stream.
+// Check only a bounded Outlook mail subset. Never open body or attachment
+// streams. A compound file signature alone also matches unrelated documents.
+fn msg(bytes: &[u8]) -> Option<()> {
+    const PROPERTIES: &str = "/__properties_version1.0";
+    if bytes.len() > MAX_MSG_BYTES {
+        return None;
+    }
+    let mut file = cfb::CompoundFile::open_strict(Cursor::new(bytes)).ok()?;
+    let mut properties = file.open_stream(PROPERTIES).ok()?;
+    let length = usize::try_from(properties.len()).ok()?;
+    if !(48..=64 * 1024).contains(&length) || !(length - 32).is_multiple_of(16) {
+        return None;
+    }
+    let mut header = [0; 32];
+    properties.read_exact(&mut header).ok()?;
+    if header[..8] != [0; 8] || header[24..] != [0; 8] {
+        return None;
+    }
+    let mut class = None;
+    let mut property = [0; 16];
+    for _ in 0..(length - 32) / 16 {
+        properties.read_exact(&mut property).ok()?;
+        let tag = match property[..4] {
+            [0x1e, 0x00, 0x1a, 0x00] => ("/__substg1.0_001A001E", false),
+            [0x1f, 0x00, 0x1a, 0x00] => ("/__substg1.0_001A001F", true),
+            _ => continue,
+        };
+        if class.replace(tag).is_some() {
+            return None;
+        }
+    }
+    let (path, unicode) = class?;
+    let mut stream = file.open_stream(path).ok()?;
+    let length = usize::try_from(stream.len()).ok()?;
+    if !(1..=512).contains(&length) {
+        return None;
+    }
+    let mut buffer = [0; 512];
+    let value = &mut buffer[..length];
+    stream.read_exact(value).ok()?;
+    let name = if unicode {
+        let (pairs, remainder) = value.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        String::from_utf16(
+            &pairs
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .ok()?
+    } else {
+        std::str::from_utf8(value).ok()?.to_owned()
+    };
+    let name = name.trim_end_matches('\0');
+    let suffix = name.strip_prefix("IPM.Note")?;
+    (suffix.is_empty()
+        || suffix.strip_prefix('.').is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        }))
+    .then_some(())
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -312,7 +389,13 @@ mod tests {
     #[test]
     fn validates_only_the_bounded_outer_mail_headers() {
         assert!(validate(EML, b"From:\r\n sender@example.invalid\r\nDate: Mon, 14 Dec 2026 10:00:00 +0000\r\nContent-Type: text/html\r\n\r\n<b>Untrusted</b>\x00").is_ok());
-        assert!(validate(EML, b"From: a@example.invalid\nDate: Mon, 14 Dec 2026 10:00:00 +0000\n\n").is_ok());
+        assert!(
+            validate(
+                EML,
+                b"From: a@example.invalid\nDate: Mon, 14 Dec 2026 10:00:00 +0000\n\n"
+            )
+            .is_ok()
+        );
         for invalid in [
             &b"From: a@example.invalid\n\n"[..],
             b"From: a@example.invalid\nDate: today\n",
@@ -323,10 +406,44 @@ mod tests {
         ] {
             assert!(validate(EML, invalid).is_err());
         }
-        let long_line = format!("From: a@example.invalid\nDate: today\nX: {}\n\n", "a".repeat(998));
+        let long_line = format!(
+            "From: a@example.invalid\nDate: today\nX: {}\n\n",
+            "a".repeat(998)
+        );
         assert!(validate(EML, long_line.as_bytes()).is_err());
-        let long_header = format!("From: a@example.invalid\nDate: today\n{}\n", "X: a\n".repeat(14_000));
+        let long_header = format!(
+            "From: a@example.invalid\nDate: today\n{}\n",
+            "X: a\n".repeat(14_000)
+        );
         assert!(validate(EML, long_header.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn outlook_mail_needs_a_checked_message_class_and_property_stream() {
+        use std::io::Write;
+
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        assert!(validate(MSG, file.into_inner().get_ref()).is_err());
+        file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        let mut properties = [0; 48];
+        properties[32..36].copy_from_slice(&0x001A_001Fu32.to_le_bytes());
+        file.create_stream("/__properties_version1.0")
+            .unwrap()
+            .write_all(&properties)
+            .unwrap();
+        let class = "/__substg1.0_001A001F";
+        for (name, accepted) in [("IPM.Appointment", false), ("IPM.Note", true)] {
+            let value: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            file.create_stream(class)
+                .unwrap()
+                .write_all(&value)
+                .unwrap();
+            let bytes = file.into_inner().into_inner();
+            assert_eq!(validate(MSG, &bytes).is_ok(), accepted);
+            file = cfb::CompoundFile::open_strict(Cursor::new(bytes)).unwrap();
+        }
+        assert!(validate(MSG, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1").is_err());
+        assert!(validate(MSG, &vec![0; MAX_MSG_BYTES + 1]).is_err());
     }
 
     #[test]

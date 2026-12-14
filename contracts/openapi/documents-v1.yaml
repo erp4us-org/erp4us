@@ -48,7 +48,6 @@ paths:
       requestBody:
         required: true
         content:
-          application/octet-stream: { schema: { type: string, format: binary } }
           application/pdf: { schema: { type: string, format: binary } }
           image/png: { schema: { type: string, format: binary } }
           image/jpeg: { schema: { type: string, format: binary } }
@@ -56,13 +55,14 @@ paths:
           text/csv: { schema: { type: string, format: binary } }
           application/json: { schema: { type: string, format: binary } }
           message/rfc822: { schema: { type: string, format: binary } }
+          application/vnd.ms-outlook: { schema: { type: string, format: binary } }
       responses:
         '200': { $ref: '#/components/responses/Upload' }
         '409': { description: A write is in flight or the upload reached its retry limit }
         '410': { description: The upload expired }
         '413': { description: The content exceeds the configured maximum }
         '422': { description: 'Content type, size, checksum or structure differs from the declaration' }
-        '503': { description: Object storage is unavailable; retry the same request }
+        '503': { description: Object storage or mail validation is unavailable; retry the same request }
         default: { $ref: '#/components/responses/Failure' }
   /v1/documents/uploads/{id}/finalize:
     parameters:
@@ -78,7 +78,7 @@ paths:
         '409': { description: 'No content has been stored yet, or the document changed concurrently' }
         '410': { description: The upload expired or was cleaned up }
         '422': { description: The stored bytes or the upload no longer verify }
-        '503': { description: Object storage or an owner is unavailable; retry the same request }
+        '503': { description: 'Object storage, an owner or mail validation is unavailable; retry the same request' }
         default: { $ref: '#/components/responses/Failure' }
   /v1/documents:
     parameters:
@@ -371,11 +371,22 @@ components:
         status: { type: integer }
         detail: { type: string }
     Sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
-    EntityKind: { type: string, pattern: '^[a-z][a-z0-9-]*$', maxLength: 32, description: 'A business object kind such as article. Each kind needs a configured owner endpoint.' }
+    EntityKind:
+      type: string
+      pattern: '^[a-z][a-z0-9-]*$'
+      maxLength: 32
+      description: Each kind needs trusted owner configuration. Shipped owner decisions cover article, partner, sales-quotation, sales-order, supplier-quotation, configured-supplier-quotation, purchase-order and stock-run-completion under the documented record namespaces.
     CategoryCode: { type: string, pattern: '^[a-z][a-z0-9-]*$', maxLength: 40 }
     MediaType:
       type: string
-      description: Native `.eml` uses `message/rfc822`. Validation checks a bounded, newline-terminated outer header block (maximum 64 KiB, 998 bytes per line) with nonempty From and Date fields and a blank separator. The body is opaque; the service preserves the original message bytes.
+      description: >
+        Native `.eml` uses `message/rfc822`. Validation checks a bounded,
+        newline-terminated outer header block (maximum 64 KiB, 998 bytes per line)
+        with nonempty From and Date fields and a blank separator. `.msg` uses
+        `application/vnd.ms-outlook` and accepts a strict compound-file subset
+        with top-level Outlook mail (IPM.Note) properties, capped at 4 MiB or
+        the configured file limit, whichever is smaller. Message bodies and
+        attachments are opaque; the service preserves the original bytes.
       enum:
         - application/pdf
         - image/png
@@ -384,6 +395,7 @@ components:
         - text/csv
         - application/json
         - message/rfc822
+        - application/vnd.ms-outlook
     Reference:
       type: object
       required: [kind, id]

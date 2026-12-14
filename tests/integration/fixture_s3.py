@@ -131,9 +131,11 @@ def fixture_s3(bucket="article-images"):
         config.write_text(CONFIG.format(rpc=secrets.token_hex(32), region=REGION))
         config.chmod(0o644)
         run("docker", "pull", "--quiet", IMAGE)
-        container = run("docker", "run", "-d", "-p", f"127.0.0.1:{port}:3900",
-                        "-v", f"{config}:/etc/garage.toml:ro", IMAGE).splitlines()[-1]
+        container = run("docker", "create", "-p", f"127.0.0.1:{port}:3900", IMAGE)
         try:
+            # The disposable daemon need not be allowed to mount host paths.
+            run("docker", "cp", str(config), f"{container}:/etc/garage.toml")
+            run("docker", "start", container)
             store = Store(container, port, bucket, access_key, secret_key)
             garage = ["docker", "exec", container, "/garage"]
             deadline = monotonic() + 30
