@@ -616,7 +616,7 @@ def main():
         for path in ("/v1/session", "/v1/session/timing"):
             status, headers, body = request(path, bearer=unauthorized, scope=None)
             assert status == 401 and headers["WWW-Authenticate"] == "Bearer"
-            assert headers["Cache-Control"] == "no-store" and body is None
+            assert headers["Cache-Control"] == "no-store" and body["status"] == 401
     assert request(collection, payload, writer, None)[0] == 400
     assert request(collection, payload, writer, ("not-a-uuid", ORGANIZATION))[0] == 400
     assert request(collection, payload, token(subject="unbound"))[0] == 403
