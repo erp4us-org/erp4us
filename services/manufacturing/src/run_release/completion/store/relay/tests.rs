@@ -67,7 +67,7 @@ async fn relay_keeps_pending_until_ack_and_recovers_duplicate_after_restart() {
     );
 
     let (original_release, original) = record(&store, release(), 9).await;
-    let run = &original.actuals.command.run;
+    let run = original.actuals.command.run.clone();
     let mut second = release();
     second.intent.run.line = Uuid::from_u128(21);
     second.intent.command = Uuid::from_u128(22);
@@ -117,7 +117,7 @@ async fn relay_keeps_pending_until_ack_and_recovers_duplicate_after_restart() {
     let corrupt = store
         .completions
         .update_one(
-            doc! {"_id": run_key(run)},
+            doc! {"_id": run_key(&run)},
             doc! {"$set": {"outbox.envelope": "{}"}},
         )
         .await
@@ -131,7 +131,7 @@ async fn relay_keeps_pending_until_ack_and_recovers_duplicate_after_restart() {
     let repaired = store
         .completions
         .update_one(
-            doc! {"_id": run_key(run)},
+            doc! {"_id": run_key(&run)},
             doc! {"$set": {"outbox.envelope": &original.envelope}},
         )
         .await
@@ -170,7 +170,7 @@ async fn relay_keeps_pending_until_ack_and_recovers_duplicate_after_restart() {
     );
     assert_eq!(stream.get_info().await.unwrap().state.messages, 1);
     assert_eq!(
-        recovered.by_run(run).await.unwrap().as_ref(),
+        recovered.by_run(&run).await.unwrap().as_ref(),
         Some(&original)
     );
     assert_eq!(
@@ -181,7 +181,7 @@ async fn relay_keeps_pending_until_ack_and_recovers_duplicate_after_restart() {
             )
             .await
             .unwrap(),
-        Outcome::Replay(original.clone())
+        Outcome::Replay(original)
     );
 
     // Request shutdown after the second ACK, as MongoDB starts marking the row.
