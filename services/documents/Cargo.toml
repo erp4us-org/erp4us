@@ -1,6 +1,6 @@
 [package]
 name = "documents"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -10,6 +10,7 @@ license.workspace = true
 axum = "=0.8.9"
 cfb = "=0.17.0"
 erp4us-identity.workspace = true
+erp4us-owner-http = { workspace = true, features = ["response-headers"] }
 erp4us-s3.workspace = true
 erp4us-service-runtime.workspace = true
 http-body-util = "=0.1.5"
@@ -24,6 +25,11 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lopdf = { version = "=0.48.0", default-features = false }
+rustix = { version = "=1.1.6", features = ["process"] }
+tokio = { version = "=1.54.1", features = ["io-util", "process"] }
 
 [lints]
 workspace = true

@@ -21,6 +21,7 @@ use axum::{
     routing::get,
 };
 use erp4us_identity::{Auth, Denial, ORGANIZATION_HEADER, TENANT_HEADER};
+use erp4us_owner_http::set_no_store_bearer_headers;
 use serde::{Deserialize, Serialize};
 use std::{env, future::Future, io, sync::Arc, time::Duration};
 use tokio::{
@@ -106,11 +107,7 @@ fn authorize(
 ) -> Result<erp4us_identity::Scope, StatusCode> {
     let scope = auth
         .authorize(headers, permission)
-        .map_err(|error| match error {
-            Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
-            Denial::InvalidScope => StatusCode::BAD_REQUEST,
-            Denial::Forbidden => StatusCode::FORBIDDEN,
-        })?;
+        .map_err(Denial::scoped_http_status)?;
     if scope.tenant.is_nil() || scope.organization.is_nil() {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -637,7 +634,7 @@ pub(super) async fn serve() -> io::Result<()> {
         crate::supplier_quotes::store::Store::open_configured(store.database()).await?;
     let supplier_quote_review_key =
         crate::supplier_quotes::review::ReviewKey::load()?.map(Arc::new);
-    let confirmation_documents = crate::supplier_confirmation_mail::DocumentsOwner::from_env()?;
+    let confirmation_documents = crate::supplier_confirmation_source::DocumentsOwner::from_env()?;
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
     let ready_operations = operations.clone();
@@ -710,13 +707,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .layer(middleware::from_fn(
                 |request: Request, next: Next| async move {
                     let mut response = next.run(request).await;
-                    let status = response.status();
-                    let headers = response.headers_mut();
-                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                    if status == StatusCode::UNAUTHORIZED {
-                        headers
-                            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                    }
+                    set_no_store_bearer_headers(&mut response);
                     response
                 },
             ))
