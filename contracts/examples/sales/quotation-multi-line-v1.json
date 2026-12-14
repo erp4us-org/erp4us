@@ -1,0 +1,92 @@
+{
+  "create_quotation": {
+    "id": "0c5d8e2a-7f41-4b6a-9e3d-2a1b4c6d8e01",
+    "offer": {
+      "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+      "lines": [
+        { "sku": "NM-1000", "product_revision": "A", "quantity": { "value": "3", "unit": "EA" } },
+        {
+          "sku": "NM-2000",
+          "product_revision": "A",
+          "quantity": { "value": "7", "unit": "EA" },
+          "discount_percent": "12.5"
+        },
+        {
+          "sku": "NM-2000",
+          "product_revision": "A",
+          "quantity": { "value": "1", "unit": "EA" },
+          "unit_price": { "amount": "0.105", "currency": "EUR", "per": { "value": "1", "unit": "EA" } }
+        }
+      ],
+      "discount_percent": "2.5"
+    }
+  },
+  "quotation": {
+    "id": "0c5d8e2a-7f41-4b6a-9e3d-2a1b4c6d8e01",
+    "revision": 3,
+    "status": "accepted",
+    "created_at": "2026-12-01T09:00:00Z",
+    "updated_at": "2026-12-01T10:00:00Z",
+    "offer": {
+      "customer": {
+        "id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+        "revision": 1,
+        "code": "CUS-SYNTH",
+        "name": "Synthetic Customer",
+        "profile": {
+          "contact": "Synthetic Buyer",
+          "address": { "street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE" },
+          "delivery_address": { "street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE" },
+          "payment_days": 30,
+          "currency": "EUR",
+          "language": "de"
+        }
+      },
+      "lines": [
+        {
+          "id": "9b2e6c1d-0a4f-4c3e-8d2b-7e5f1a9c3d20",
+          "sku": "NM-1000",
+          "product_revision": "A",
+          "name": "Synthetic module",
+          "quantity": { "value": "3", "unit": "EA" },
+          "unit_price": { "amount": "2490.5", "currency": "EUR", "per": { "value": "1", "unit": "EA" } },
+          "net": { "amount": "7471.50", "currency": "EUR" }
+        },
+        {
+          "id": "4e7a1c2b-3d5f-4a6b-8c9d-0e1f2a3b4c5d",
+          "sku": "NM-2000",
+          "product_revision": "A",
+          "name": "Synthetic frame kit",
+          "quantity": { "value": "7", "unit": "EA" },
+          "unit_price": { "amount": "890", "currency": "EUR", "per": { "value": "1", "unit": "EA" } },
+          "discount_percent": "12.5",
+          "net": { "amount": "5451.25", "currency": "EUR" }
+        },
+        {
+          "id": "5f8b2d3c-4e6a-4b7c-9d0e-1f2a3b4c5d6e",
+          "sku": "NM-2000",
+          "product_revision": "A",
+          "name": "Synthetic frame kit",
+          "quantity": { "value": "1", "unit": "EA" },
+          "unit_price": { "amount": "0.105", "currency": "EUR", "per": { "value": "1", "unit": "EA" } },
+          "net": { "amount": "0.10", "currency": "EUR" }
+        }
+      ],
+      "currency": "EUR",
+      "subtotal": { "amount": "12922.85", "currency": "EUR" },
+      "discount": { "percent": "2.5", "amount": { "amount": "323.07", "currency": "EUR" } },
+      "total": { "amount": "12599.78", "currency": "EUR" }
+    },
+    "quotation_number": "SQ-00000001",
+    "issued_at": "2026-12-01T09:30:00Z",
+    "issued_by": "8d4f2c1a-6b3e-4f5a-9c7d-2e1f0a3b4c5d",
+    "valid_until": "2026-12-31T23:00:00Z",
+    "issued_revision": 2,
+    "decision": {
+      "outcome": "accepted",
+      "decided_at": "2026-12-01T10:00:00Z",
+      "recorded_by": "8d4f2c1a-6b3e-4f5a-9c7d-2e1f0a3b4c5d",
+      "revision": 3
+    }
+  }
+}

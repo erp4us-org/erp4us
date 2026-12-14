@@ -3,13 +3,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import subprocess
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from delivery import eventually
 from identity_fixture import ACTOR, ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
 from sales_confirmation import COMPOSE, mongo_confirmation
 from sales_drafts import ORDERS, ORIGIN, directory, post
-from smoke import mongo_eval, request, wait_until_ready
+from smoke import is_problem, mongo_eval, request, wait_until_ready
 
 
 QUOTES = "/v1/sales/quotations"
@@ -36,6 +38,29 @@ def new_offer(offer, **options):
     return sales(QUOTES, {"id": str(uuid4()), "offer": offer}, **options)
 
 
+def single(offer, **line):
+    return {**offer, "lines": [{**offer["lines"][0], **line}]}
+
+
+def order_fields(offer):
+    line = offer["lines"][0]
+    return {"customer_id": offer["customer_id"], "sku": line["sku"],
+            "product_revision": line["product_revision"], "quantity": line["quantity"]}
+
+
+def pdf(path):
+    req = Request(ORIGIN + path + "/pdf", headers={
+        "Authorization": f"Bearer {token()}", "X-Erp4us-Tenant": TENANT,
+        "X-Erp4us-Organization": ORGANIZATION,
+    })
+    try:
+        response = urlopen(req, timeout=7)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        return response.status, response.headers, response.read()
+
+
 def change_price(old, new):
     # Fixture-only catalog mutation; Sales reads the actual Manufacturing HTTP API.
     selector = json.dumps({
@@ -50,9 +75,10 @@ def change_price(old, new):
 def lifecycle(offer):
     client_input = {"id": str(uuid4()), "offer": offer}
     path = f"{QUOTES}/{client_input['id']}"
-    assert sales(QUOTES, {**client_input, "offer": {**offer, "lines": [offer, offer]}})[0] == 400
-    assert sales(QUOTES, {**client_input, "offer": {**offer, "quantity": each("3.5")}})[0] == 422
-    assert sales(QUOTES, {**client_input, "offer": {**offer, "quantity": "3"}})[0] == 400
+    assert sales(QUOTES, {**client_input, "offer": {**offer, **order_fields(offer)}})[0] == 400
+    assert sales(QUOTES, {**client_input, "offer": {**offer, "lines": []}})[0] == 422
+    assert sales(QUOTES, {**client_input, "offer": single(offer, quantity=each("3.5"))})[0] == 422
+    assert sales(QUOTES, {**client_input, "offer": single(offer, quantity="3")})[0] == 400
     assert sales(path)[0] == 404
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = pool.map(lambda _: sales(QUOTES, client_input), range(2))
@@ -61,12 +87,13 @@ def lifecycle(offer):
     assert second[2] == original and first[1]["Cache-Control"] == "no-store"
     assert original["status"] == "draft" and original["revision"] == 1
     assert "quotation_number" not in original
-    assert sales(QUOTES, {**client_input, "offer": {**offer, "quantity": each("5")}})[0] == 409
+    assert sales(QUOTES, {**client_input, "offer": single(offer, quantity=each("5"))})[0] == 409
     assert sales(path + "/accept", {"expected_revision": 1})[0] == 409
     assert sales(path + "/issue", {"expected_revision": 1, "valid_until": deadline(-60)})[0] == 422
+    assert pdf(path)[0] == 409
 
     def update(revision):
-        return sales(path, {"expected_revision": revision, "offer": {**offer, "quantity": each("10")}},
+        return sales(path, {"expected_revision": revision, "offer": single(offer, quantity=each("10"))},
                      method="PUT")
 
     status, _, revised = update(1)
@@ -80,6 +107,11 @@ def lifecycle(offer):
     assert issued["issued_revision"] == 3 and issued["offer"] == revised["offer"]
     assert update(3)[0] == 409
     assert sales(path + "/accept", {"expected_revision": 2})[0] == 409
+    status, headers, document = pdf(path)
+    assert status == 200 and headers["Content-Type"] == "application/pdf"
+    assert headers["Content-Disposition"] == f'inline; filename="{issued["quotation_number"]}.pdf"'
+    assert document.startswith(b"%PDF-1.4") and issued["quotation_number"].encode() in document
+    assert pdf(path)[2] == document
     return client_input, original, issued
 
 
@@ -108,6 +140,8 @@ def verify_terminal_offers(offer, accepted_number):
     assert status == 200 and issued_decline["quotation_number"] != accepted_number
     status, _, declined = sales(declined_path + "/decline", {"expected_revision": 2})
     assert status == 200 and declined["status"] == "declined"
+    assert sales(declined_path + "/decline", {"expected_revision": 2})[0:3:2] == (200, declined)
+    assert sales(declined_path + "/accept", {"expected_revision": 2})[0] == 409
     assert sales(declined_path + "/accept", {"expected_revision": 3})[0] == 409
 
     status, _, issued_expiry = sales(expiring_path + "/issue", {
@@ -118,7 +152,11 @@ def verify_terminal_offers(offer, accepted_number):
     expired = sales(expiring_path)[2]
     assert expired == {**issued_expiry, "status": "expired"}
     for outcome in ("accept", "decline"):
-        assert sales(f"{expiring_path}/{outcome}", {"expected_revision": 2})[0] == 409
+        status, headers, problem = sales(f"{expiring_path}/{outcome}", {"expected_revision": 2})
+        assert status == 422 and is_problem(problem, 422)
+        assert headers["Content-Type"] == "application/problem+json"
+        assert sales(f"{expiring_path}/{outcome}", {"expected_revision": 1})[0] == 409
+    assert pdf(expiring_path)[0] == 200
     for path, revision in ((declined_path, 3), (expiring_path, 2)):
         assert sales(path + "/conversion", {
             "expected_revision": revision, "command_id": str(uuid4()), "order_id": str(uuid4()),
@@ -142,17 +180,21 @@ def convert_and_verify(path, offer, issued, command):
     change_price("2490.00", "2500.07")
     try:
         status, _, new_price = new_offer(offer)
-        assert status == 201 and new_price["offer"]["line"]["unit_price"] == {
+        assert status == 201 and new_price["offer"]["lines"][0]["unit_price"] == {
             "amount": "2500.07", "currency": "EUR", "per": each("1")}
-        assert new_price["offer"]["line"]["net"] == eur("7500.21")
+        assert new_price["offer"]["lines"][0]["net"] == eur("7500.21")
+        issued_pdf = pdf(path)[2]
         status, _, accepted = sales(path + "/accept", {"expected_revision": 3})
         assert status == 200 and accepted["status"] == "accepted" and accepted["revision"] == 4
+        assert sales(path + "/accept", {"expected_revision": 3})[0:3:2] == (200, accepted)
+        assert sales(path + "/decline", {"expected_revision": 3})[0] == 409
+        assert pdf(path)[2] == issued_pdf
         assert accepted["offer"] == issued["offer"]
         assert accepted["decision"]["outcome"] == "accepted"
         assert accepted["decision"]["recorded_by"] == ACTOR
         assert convert({**command, "expected_revision": 3})[0] == 409
         occupied = str(uuid4())
-        assert post({"id": occupied, **offer})[0] == 201
+        assert post({"id": occupied, **order_fields(offer)})[0] == 201
         assert convert({**command, "order_id": occupied})[0] == 409
         assert sales(path)[2] == accepted  # A duplicate order ID rolls back the quote write.
 
@@ -180,13 +222,14 @@ def convert_and_verify(path, offer, issued, command):
     assert convert({**winning_command, "expected_revision": 5})[0] == 409
     assert order["status"] == "draft" and order["revision"] == 1
     assert order["customer"] == issued["offer"]["customer"]
-    assert order["line"] == {**issued["offer"]["line"], "id": order["line"]["id"]}
-    assert order["line"]["id"] != issued["offer"]["line"]["id"]
+    quoted = issued["offer"]["lines"][0]
+    assert order["line"] == {**quoted, "id": order["line"]["id"]}
+    assert order["line"]["id"] != quoted["id"]
     assert order["total"] == eur("24900.00") and order["currency"] == "EUR"
     assert order["source_quotation"] == {
         "id": issued["id"], "quotation_number": issued["quotation_number"], "accepted_revision": 4,
     }
-    assert post({"id": order["id"], **offer, "quantity": each("10")})[0] == 409
+    assert post({"id": order["id"], **order_fields(offer), "quantity": each("10")})[0] == 409
     order_path = f"{ORDERS}/{order['id']}"
     assert sales(order_path)[2] == order
     assert mongo_confirmation(order["id"]) is None
@@ -204,7 +247,7 @@ def convert_and_verify(path, offer, issued, command):
     outbox = json.loads(mongo_confirmation(order["id"])["envelope_json"])
     assert outbox["payload"] == {
         "orderId": order["id"], "revision": 2, "lineId": order["line"]["id"],
-        "sku": offer["sku"], "productRevision": offer["product_revision"], "unit": "EA", "pieces": "10",
+        "sku": quoted["sku"], "productRevision": quoted["product_revision"], "unit": "EA", "pieces": "10",
     }
 
     subprocess.run([*COMPOSE, "restart", "sales"], check=True, timeout=45)
@@ -214,12 +257,54 @@ def convert_and_verify(path, offer, issued, command):
     assert sales(order_path)[2] == confirmed and sales(path)[2] == quote
 
 
+def verify_multi_line(customer_id):
+    line = {"sku": "NM-1000", "product_revision": "A", "quantity": each("2")}
+    offer = {"customer_id": customer_id, "discount_percent": "5", "lines": [
+        line,
+        {"sku": "NM-2000", "product_revision": "A", "quantity": each("3"), "discount_percent": "12.5"},
+        {**line, "quantity": each("1"),
+         "unit_price": {"amount": "1999.995", "currency": "EUR", "per": each("1")}},
+    ]}
+    assert new_offer({**offer, "lines": [line] * 51})[0] == 422
+    assert new_offer({**offer, "lines": [{**line, "sku": "NM-9999"}]})[0] == 422
+    assert new_offer({**offer, "discount_percent": "100.5"})[0] == 422
+    assert new_offer({**offer, "discount_percent": "2.50"})[0] == 400
+    assert new_offer({**offer, "lines": [line] * 50})[0] == 201
+    status, _, draft = new_offer(offer)
+    assert status == 201 and draft["offer"]["currency"] == "EUR"
+    lines = draft["offer"]["lines"]
+    assert [item["net"] for item in lines] == [eur("4980.00"), eur("2336.25"), eur("2000.00")]
+    assert [item["unit_price"]["amount"] for item in lines] == ["2490", "890", "1999.995"]
+    assert lines[1]["discount_percent"] == "12.5" and "discount_percent" not in lines[0]
+    assert len({item["id"] for item in lines}) == 3
+    # 9316.25 × 5 % = 465.8125 → 465.81, rounded once.
+    assert draft["offer"]["subtotal"] == eur("9316.25")
+    assert draft["offer"]["discount"] == {"percent": "5", "amount": eur("465.81")}
+    assert draft["offer"]["total"] == eur("8850.44")
+
+    path = f"{QUOTES}/{draft['id']}"
+    status, _, issued = sales(path + "/issue", {"expected_revision": 1, "valid_until": deadline(600)})
+    assert status == 200 and issued["offer"] == draft["offer"]
+    status, headers, document = pdf(path)
+    assert status == 200 and headers["Content-Type"] == "application/pdf" and headers["Cache-Control"] == "no-store"
+    assert b"(8,850.44 EUR)" in document and b"(-465.81 EUR)" in document and pdf(path)[2] == document
+    status, _, accepted = sales(path + "/accept", {"expected_revision": 2})
+    assert status == 200 and accepted["status"] == "accepted"
+    status, _, problem = sales(path + "/conversion", {
+        "expected_revision": 3, "command_id": str(uuid4()), "order_id": str(uuid4()),
+    })
+    assert status == 422 and is_problem(problem, 422)
+    assert sales(path)[2] == accepted
+
+
 def main():
     wait_until_ready(ORIGIN)
     status, _, customers = request("/v1/partners?role=customer&after=BZ")
     assert status == 200
     atlas = next(item for item in customers["items"] if item["code"] == "CUS-ATLAS")
-    offer = {"customer_id": atlas["id"], "sku": "NM-1000", "product_revision": "A", "quantity": each("3")}
+    offer = {"customer_id": atlas["id"], "lines": [
+        {"sku": "NM-1000", "product_revision": "A", "quantity": each("3")},
+    ]}
     original_input, original, issued = lifecycle(offer)
     path = f"{QUOTES}/{issued['id']}"
     command = {"expected_revision": 4, "command_id": str(uuid4()), "order_id": str(uuid4())}
@@ -227,7 +312,8 @@ def main():
     convert_and_verify(path, offer, issued, command)
     assert sales(QUOTES, original_input)[2] == original
     verify_terminal_offers(offer, issued["quotation_number"])
-    print("Sales quotation snapshots, permissions, lifecycle, atomic conversion and restart verified")
+    verify_multi_line(atlas["id"])
+    print("Sales quotation lines, discounts, PDF, permissions, lifecycle, atomic conversion and restart verified")
 
 
 if __name__ == "__main__":

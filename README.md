@@ -28,6 +28,15 @@ docker compose up --build -d
 python3 tests/integration/smoke.py --restart
 ```
 
+To load synthetic master data for a machine builder (for a second company use the subject
+`synthetic-seed-small-shop`, tenant `a260610d-ebcf-4bb7-b871-9d221ace30a8` and `--profile small-shop`):
+
+```sh
+ERP4US_SEED_TOKEN=$(python3 tests/integration/identity_fixture.py token synthetic-seed-machine-builder) \
+  python3 tools/seed/seed_master_data.py --tenant ddcae139-c1e8-47d2-8b48-349cb6f30ce5 \
+  --organization 3e793fb5-75a7-45f6-8f66-45a58fcec674 --profile machine-builder
+```
+
 The API listens on `127.0.0.1:8080`. `docker compose down -v` deletes the database.
 Further services are added with the `compose.*.yaml` overlays, for example
 `docker compose -f compose.yaml -f compose.sales.yaml up --build -d`.

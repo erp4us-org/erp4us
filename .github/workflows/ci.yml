@@ -360,6 +360,7 @@ jobs:
       - run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d
       - run: python3 tests/integration/delivery.py
       - run: python3 tests/integration/config.py
+      - run: python3 tests/integration/master_data_seed.py
       - name: Verify NATS credentials-file authentication over TLS
         if: runner.arch == 'X64'
         run: |
