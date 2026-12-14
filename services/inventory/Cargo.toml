@@ -11,6 +11,7 @@ preview-execution-proof = []
 preview-receiving-proof = []
 
 [dependencies]
+erp4us-article-code.workspace = true
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-manufacturing.workspace = true

@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+erp4us-article-code.workspace = true
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true

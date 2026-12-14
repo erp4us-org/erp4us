@@ -10,6 +10,7 @@ license.workspace = true
 preview-execution-proof = ["dep:futures-util"]
 
 [dependencies]
+erp4us-article-code.workspace = true
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true

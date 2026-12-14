@@ -1,0 +1,52 @@
+# Architecture
+
+```mermaid
+flowchart LR
+  U[Person] --> UI[Angular workspace]
+  UI -->|question| A[Assistant<br/>registry service]
+  UI -->|commands| S
+  AG[External agent] -->|same APIs| S
+  A -->|scoped reads, proposals| S[Business services]
+  A -.->|optional| M[Language model<br/>local or remote]
+  S --> DB[(MongoDB<br/>one database per service)]
+  S <-->|events| N[NATS JetStream]
+  IDP[OIDC provider<br/>Keycloak] -.->|tokens| UI
+```
+
+## Services
+
+| Service | Owns |
+|---|---|
+| master-data | Articles, units, business partners (customers and suppliers) |
+| sales | Quotations, orders, order confirmation, dispatch |
+| procurement | Purchase proposals, supplier quotes, purchase orders |
+| inventory | Warehouse, stock ledger, reservations, goods receipt, shortages |
+| documents | Uploaded files (PDF, mail) in S3-compatible storage |
+| registry | Assistant: questions in natural language, intent, proposals, notifications |
+| diagnostics | Read-only health of the running stack for operators |
+| article-delivery | Article event relay and receipt consumer |
+| manufacturing | Bills of material and production runs (not needed for the current focus) |
+
+## The assistant
+
+The assistant is the main way to use erp4us. It turns a question ("What is missing for order 42?",
+"Which purchase orders are late?") into scoped, read-only calls to the owning services and answers
+with the facts it used. For changes it prepares a command; nothing is written until a permitted
+person confirms it. A language model is optional: deterministic search and direct navigation work
+without one, and the operator chooses a local or remote model.
+
+## Rules
+
+- Each service owns its invariants, database, indexes and migrations; others use only its published
+  API or events.
+- Tenant and organization come from the verified access token and are part of every query, unique
+  index and event. Service and agent calls get the same checks as people.
+- Writes and their events are committed together (transactional outbox); consumers deduplicate.
+  Delivery is at least once, never assumed exactly once. No distributed transactions.
+- Quantities have a unit, money has an ISO 4217 currency, both are exact decimals. Business dates
+  are separate from UTC timestamps.
+- Wire formats: OpenAPI 3.1 and JSON Schema in [`contracts/`](../contracts), NATS subjects and
+  envelope per [nats-messaging](specifications/nats-messaging.md).
+
+Decisions are recorded in [`adr/`](adr); security assumptions in the
+[threat model](architecture/threat-model.md).

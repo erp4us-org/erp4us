@@ -56,12 +56,10 @@ impl PlannedPurchaseLine {
                 .supplier_id
                 .as_deref()
                 .is_some_and(|id| !canonical_id(id))
-            || self.sku.as_ref().is_some_and(|sku| {
-                !(1..=64).contains(&sku.len())
-                    || !sku
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
-            })
+            || self
+                .sku
+                .as_ref()
+                .is_some_and(|sku| !erp4us_article_code::is_valid(sku))
             || self
                 .revision
                 .as_ref()

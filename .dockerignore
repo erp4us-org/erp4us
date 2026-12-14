@@ -9,6 +9,8 @@
 !infrastructure/compose/start-mongo.sh
 !infrastructure/compose/init-master-data.sh
 !infrastructure/compose/init-replica-set.sh
+!crates/erp4us-article-code/Cargo.toml
+!crates/erp4us-article-code/src/**
 !crates/erp4us-model-adapter/Cargo.toml
 !crates/erp4us-model-adapter/src/**
 !crates/erpctl/Cargo.toml

@@ -19,12 +19,8 @@ pub(crate) struct RenameArticle {
 }
 
 pub(crate) fn validate_sku(sku: &str) -> Result<(), &'static str> {
-    if !(1..=32).contains(&sku.len())
-        || !sku
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err("SKU must have 1–32 uppercase ASCII letters, digits or hyphens");
+    if !erp4us_article_code::is_valid(sku) {
+        return Err(erp4us_article_code::RULE);
     }
     Ok(())
 }

@@ -99,7 +99,7 @@ fn item_with_revision<'de, D: serde::Deserializer<'de>>(
 }
 
 fn valid_item(item: &Item) -> bool {
-    item.valid() && item.sku.len() <= 32 && !matches!(item.revision.as_deref(), Some("." | ".."))
+    item.valid() && !matches!(item.revision.as_deref(), Some("." | ".."))
 }
 
 #[derive(Clone, Deserialize, Serialize)]

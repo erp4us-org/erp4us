@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/erp4us-article-code",
     "crates/erp4us-model-adapter",
     "crates/erpctl",
     "services/master-data",
@@ -21,17 +22,18 @@ edition = "2024"
 rust-version = "1.100"
 
 [workspace.dependencies]
-erp4us-article-catalog = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.1.0" }
-erp4us-identity = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.1.0" }
-erp4us-manufacturing = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.1.0" }
-erp4us-messaging = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.1.0" }
-erp4us-notifications = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.1.0" }
-erp4us-owner-http = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.1.0" }
-erp4us-partner-catalog = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.1.0" }
-erp4us-procurement = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.2.0" }
-erp4us-s3 = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.1.0" }
-erp4us-sales = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.1.0" }
-erp4us-service-runtime = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "23e541e70d5d91615882dd39844ab3c59e075a46", version = "0.2.0", features = ["json-tracing", "mongo"] }
+erp4us-article-code = { path = "crates/erp4us-article-code", version = "0.1.0" }
+erp4us-article-catalog = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.1.0" }
+erp4us-identity = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.1.0" }
+erp4us-manufacturing = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.1.0" }
+erp4us-messaging = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.1.0" }
+erp4us-notifications = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.1.0" }
+erp4us-owner-http = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.1.0" }
+erp4us-partner-catalog = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.1.0" }
+erp4us-procurement = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.2.0" }
+erp4us-s3 = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.1.0" }
+erp4us-sales = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.1.0" }
+erp4us-service-runtime = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "ba1d17e679ded85a5dfcf72de143c87d0be7745e", version = "0.2.0", features = ["json-tracing", "mongo"] }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.157"
 uuid = { version = "=1.29.3", features = ["serde"] }

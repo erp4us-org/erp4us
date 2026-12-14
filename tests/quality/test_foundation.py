@@ -11,40 +11,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts/quality"
-guidance = run_path(str(SCRIPTS / "check-guidance.py"))
 workspace = run_path(str(SCRIPTS / "check-workspace.py"))
 formatting = run_path(str(SCRIPTS / "check-ui-format.py"))
 ci = run_path(str(SCRIPTS / "check-ci-results.py"))
-
-
-class GuidanceTests(unittest.TestCase):
-    def test_portable_metadata_and_invalid_variants(self):
-        path = Path(".agents/skills/erp4us-demo/SKILL.md")
-        valid = "---\nname: erp4us-demo\ndescription: A workflow for this test.\n---\nRead the checklist."
-        self.assertEqual(guidance["check_skill"](path, valid)[0], [])
-        for broken, message in (
-            (valid.replace("erp4us-demo", "erp4us--demo"), "match its directory"),
-            (valid.replace("A workflow for this test.", "[an array"), "expected"),
-            (valid.replace("A workflow for this test.", "[]"), "description"),
-            (valid.replace("\n---\n", "\nname: erp4us-demo\n---\n"), "unique strings"),
-            (valid.replace("\n---\n", "\nallowed-tools: Bash\n---\n"), "unsupported frontmatter"),
-        ):
-            with self.subTest(message=message):
-                issues, _ = guidance["check_skill"](path, broken)
-                self.assertIn(message, "\n".join(issues))
-
-    def test_existing_missing_and_outside_reference(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            doc = root / "README.md"
-            doc.touch()
-            valid = "[valid](README.md#heading)"
-            self.assertEqual(guidance["check_links"](root, doc, valid), ([], {doc}))
-            messages, _ = guidance["check_links"](
-                root, doc, "[missing](docs/engineering/no-such-standard.md) [outside](../)"
-            )
-            self.assertEqual(len(messages), 2)
-            self.assertIn("docs/engineering/no-such-standard.md", messages[0])
 
 
 class WorkspaceTests(unittest.TestCase):

@@ -1,3 +1,3 @@
-# Retained erpctl
+# Retained erpctl copy
 
-This workspace member is a [backend compatibility path](../../docs/engineering/repository-compatibility.md). Implement new public installation and lifecycle behavior in [erp4us-platform](https://github.com/erp4us-org/erp4us-platform). Keep the backend candidate and rehearsal consumers working during reviewed synchronization.
+The maintained `erpctl` lives in [erp4us-platform](https://github.com/erp4us-org/erp4us-platform). This copy only serves backend CI and is scheduled for removal.

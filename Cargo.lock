@@ -1249,7 +1249,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "erp4us-article-catalog"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "erp4us-owner-http",
  "serde",
@@ -1258,9 +1258,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp4us-article-code"
+version = "0.1.0"
+
+[[package]]
 name = "erp4us-identity"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "axum",
  "jsonwebtoken",
@@ -1272,7 +1276,7 @@ dependencies = [
 [[package]]
 name = "erp4us-manufacturing"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "erp4us-owner-http",
  "serde",
@@ -1282,7 +1286,7 @@ dependencies = [
 [[package]]
 name = "erp4us-messaging"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "async-nats",
  "semver",
@@ -1309,7 +1313,7 @@ dependencies = [
 [[package]]
 name = "erp4us-notifications"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "erp4us-identity",
  "erp4us-messaging",
@@ -1323,7 +1327,7 @@ dependencies = [
 [[package]]
 name = "erp4us-owner-http"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "axum",
  "form_urlencoded",
@@ -1340,7 +1344,7 @@ dependencies = [
 [[package]]
 name = "erp4us-partner-catalog"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "erp4us-owner-http",
  "serde",
@@ -1351,7 +1355,7 @@ dependencies = [
 [[package]]
 name = "erp4us-procurement"
 version = "0.2.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "erp4us-owner-http",
  "serde",
@@ -1362,7 +1366,7 @@ dependencies = [
 [[package]]
 name = "erp4us-s3"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-runtime-api",
@@ -1375,7 +1379,7 @@ dependencies = [
 [[package]]
 name = "erp4us-sales"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "erp4us-owner-http",
  "erp4us-partner-catalog",
@@ -1387,7 +1391,7 @@ dependencies = [
 [[package]]
 name = "erp4us-service-runtime"
 version = "0.2.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=23e541e70d5d91615882dd39844ab3c59e075a46#23e541e70d5d91615882dd39844ab3c59e075a46"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=ba1d17e679ded85a5dfcf72de143c87d0be7745e#ba1d17e679ded85a5dfcf72de143c87d0be7745e"
 dependencies = [
  "mongodb",
  "thiserror",
@@ -2010,6 +2014,7 @@ name = "inventory"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "erp4us-article-code",
  "erp4us-identity",
  "erp4us-manufacturing",
  "erp4us-messaging",
@@ -2333,6 +2338,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "erp4us-article-catalog",
+ "erp4us-article-code",
  "erp4us-identity",
  "erp4us-manufacturing",
  "erp4us-messaging",
@@ -2356,6 +2362,7 @@ version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "erp4us-article-code",
  "erp4us-identity",
  "erp4us-messaging",
  "erp4us-owner-http",
@@ -2802,6 +2809,7 @@ name = "procurement"
 version = "0.4.0"
 dependencies = [
  "axum",
+ "erp4us-article-code",
  "erp4us-identity",
  "erp4us-messaging",
  "erp4us-owner-http",
@@ -2965,6 +2973,7 @@ name = "registry"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "erp4us-article-code",
  "erp4us-identity",
  "erp4us-messaging",
  "erp4us-model-adapter",
@@ -3106,6 +3115,7 @@ name = "sales"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "erp4us-article-code",
  "erp4us-identity",
  "erp4us-messaging",
  "erp4us-owner-http",
