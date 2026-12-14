@@ -131,14 +131,12 @@ fn after_prefix<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     })
 }
 
+/// Read a SKU a person typed in any letter case; a bare run of hyphens is not one.
 pub(super) fn sku(value: &str) -> Option<String> {
-    (!value.is_empty()
-        && value.len() <= 32
-        && value.bytes().any(|byte| byte.is_ascii_alphanumeric())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
-    .then(|| value.to_ascii_uppercase())
+    if !value.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    erp4us_article_code::normalize(value)
 }
 
 fn name(value: &str) -> Option<String> {

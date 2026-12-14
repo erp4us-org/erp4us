@@ -123,7 +123,7 @@ paths:
         - in: query
           name: sku
           required: true
-          schema: { type: string, pattern: '^[A-Z0-9-]{1,64}$' }
+          schema: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
         - in: query
           name: revision
           description: Exact planned material revision. Omit only for a line with no material revision.
@@ -1164,7 +1164,7 @@ components:
       properties:
         command_id: { $ref: '#/components/schemas/CanonicalId' }
         expected_revision: { type: integer, minimum: 1, maximum: 2147483647 }
-        sku: { type: string, pattern: '^[A-Z0-9-]{1,64}$' }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
         revision: { type: [string, 'null'], pattern: '^[A-Za-z0-9._-]{1,32}$' }
         quote_draft_id: { $ref: '#/components/schemas/CanonicalId' }
     PlannedLineConfiguredQuote:
@@ -1575,7 +1575,7 @@ components:
       type: string
       format: uuid
       not: { const: '00000000-0000-0000-0000-000000000000' }
-    Sku: { type: string, pattern: '^[A-Z0-9-]{1,64}(?![\s\S])' }
+    Sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
     Revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
     OptionalRevision:
       oneOf:

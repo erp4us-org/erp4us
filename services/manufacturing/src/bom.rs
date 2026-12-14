@@ -93,10 +93,7 @@ impl Revision {
 }
 
 pub(crate) fn valid_sku(sku: &str) -> bool {
-    (1..=32).contains(&sku.len())
-        && sku
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+    erp4us_article_code::is_valid(sku)
 }
 
 pub(crate) fn valid_revision(revision: &str) -> bool {

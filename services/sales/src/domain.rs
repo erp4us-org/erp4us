@@ -46,10 +46,7 @@ impl CreateDraft {
 }
 
 pub(crate) fn valid_sku(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+    erp4us_article_code::is_valid(value)
 }
 
 pub(crate) fn valid_product_revision(value: &str) -> bool {
