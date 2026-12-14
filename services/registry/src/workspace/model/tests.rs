@@ -39,6 +39,37 @@ const QUESTION: &str = "Could you pull up SKU A-123 for me?";
 const VALID: &str = r#"{"intent":"article_sku","sku":"A-123"}"#;
 const ARTICLE: Catalog = Catalog::Article;
 
+#[test]
+fn public_demo_metering_requires_opt_in_private_https_and_a_ledger_within_the_ceiling() {
+    let metered = serde_json::from_value::<Cost>(
+        json!({"metered":{"input_micro_eur_per_million":120000,"output_micro_eur_per_million":180000}}),
+    )
+    .unwrap();
+    let mut budget = BudgetConfig {
+        monthly_limit_micro_eur: PUBLIC_DEMO_CEILING_MICRO_EUR,
+        ledger_file: Some("/budget/ledger.json".into()),
+        public_demo: true,
+        allow_metered_public_demo: false,
+    };
+    assert!(budget.valid());
+    assert!(budget.permits(Egress::LoopbackNoUpstream, Cost::Free));
+    assert!(!budget.permits(Egress::TrustedHttps, metered));
+    budget.allow_metered_public_demo = true;
+    assert!(budget.valid());
+    assert!(budget.permits(Egress::TrustedHttps, metered));
+    assert!(!budget.permits(Egress::TrustedHttps, Cost::Free));
+    assert!(!budget.permits(Egress::LoopbackNoUpstream, metered));
+
+    budget.monthly_limit_micro_eur += 1;
+    assert!(!budget.valid());
+    budget.monthly_limit_micro_eur -= 1;
+    budget.ledger_file = None;
+    assert!(!budget.valid());
+    budget.ledger_file = Some("/budget/ledger.json".into());
+    budget.public_demo = false;
+    assert!(!budget.valid());
+}
+
 #[tokio::test]
 async fn provider_neutral_supplier_quote_fixture_cannot_resolve_or_authorize_terms() {
     const QUESTION: &str = "Review supplier quote: 2 cases of 12, EUR .45 per 100";
