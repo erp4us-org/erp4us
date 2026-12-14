@@ -8,13 +8,14 @@ mod structure;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
 };
 use domain::{Catalog, Demand, PlanError};
 use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_owner_http::set_no_store_bearer_headers;
 use erp4us_service_runtime::{
     config,
     lifecycle::{Lifecycle, ShutdownSignal},
@@ -154,14 +155,7 @@ async fn serve(database: Database) -> io::Result<()> {
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
                 let mut response: Response = next.run(request).await;
-                response
-                    .headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                if response.status() == StatusCode::UNAUTHORIZED {
-                    response
-                        .headers_mut()
-                        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                }
+                set_no_store_bearer_headers(&mut response);
                 response
             },
         ))
@@ -255,11 +249,7 @@ fn scope_filter(tenant: Uuid, organization: Uuid) -> Document {
 
 fn authorize(auth: &Auth, headers: &HeaderMap, permission: &str) -> Result<Scope, StatusCode> {
     auth.authorize(headers, permission)
-        .map_err(|denial| match denial {
-            Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
-            Denial::InvalidScope => StatusCode::BAD_REQUEST,
-            Denial::Forbidden => StatusCode::FORBIDDEN,
-        })
+        .map_err(Denial::scoped_http_status)
 }
 
 async fn load_record(app: &App, scope: Scope) -> Result<Option<Record>, StatusCode> {

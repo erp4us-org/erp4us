@@ -10,13 +10,14 @@ mod store;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{get, post},
 };
 use domain::{CreateDraft, Draft};
 use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_owner_http::set_no_store_bearer_headers;
 use erp4us_service_runtime::{
     config,
     lifecycle::{Lifecycle, ShutdownSignal},
@@ -67,11 +68,7 @@ const CONFIRM: &str = "sales.order.confirm";
 
 fn scope(auth: &Auth, headers: &HeaderMap, permission: &str) -> Result<Scope, StatusCode> {
     auth.authorize(headers, permission)
-        .map_err(|denied| match denied {
-            Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
-            Denial::InvalidScope => StatusCode::BAD_REQUEST,
-            Denial::Forbidden => StatusCode::FORBIDDEN,
-        })
+        .map_err(Denial::scoped_http_status)
 }
 
 async fn create(
@@ -331,15 +328,8 @@ async fn serve() -> io::Result<()> {
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
                 let mut response: Response = next.run(request).await;
+                set_no_store_bearer_headers(&mut response);
                 response
-                    .headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                if response.status() == StatusCode::UNAUTHORIZED {
-                    response
-                        .headers_mut()
-                        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                }
-                response.into_response()
             },
         ))
         .with_state(Sales {
