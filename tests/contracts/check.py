@@ -368,6 +368,46 @@ def check_execution_readiness_api(inventory):
         assert not readiness.is_valid({**blocked, "inputs": [invalid]})
 
 
+def check_stock_run_apis(manufacturing, inventory):
+    run, warehouse, bin_id, actor = (str(uuid4()) for _ in range(4))
+    actuals = dict(sku="CUT-BLANK", revision="A", bom_version=2, warehouse_id=warehouse,
+                   location_id=bin_id, unit="EA", planned_output="10", good_output="7",
+                   unexplained_shortfall="3", inputs=[dict(sku="RAW-BAR", revision=None, quantity="10")])
+    mfg_path = "/v1/manufacturing/stock-runs/{run_id}/completion"
+    operations = manufacturing["paths"][mfg_path]
+    request_schema = operations["post"]["requestBody"]["content"]["application/json"]["schema"]
+    request = Draft202012Validator({**request_schema, "components": manufacturing["components"]},
+                                  format_checker=FormatChecker())
+    request.validate(actuals)
+    for invalid in (
+        {"unit": "KG"}, {"good_output": 7}, {"good_output": "7.0"}, {"good_output": "7\n"},
+        {"inputs": [dict(sku="RAW-BAR", quantity="10")]}, {"tenant_id": str(uuid4())},
+    ):
+        assert not request.is_valid(actuals | invalid)
+    response_schema = manufacturing["components"]["responses"]["StockRunCompletion"]["content"][
+        "application/json"]["schema"]
+    response = Draft202012Validator({**response_schema, "components": manufacturing["components"]},
+                                   format_checker=FormatChecker())
+    pins = [dict(sku=sku, article_id=str(uuid4()), unit_roles_revision=1) for sku in ("RAW-BAR", "CUT-BLANK")]
+    completion = actuals | dict(run_id=run, tenant_id=str(uuid4()), organization_id=str(uuid4()),
+                               recorded_by=actor, unit_role_pins=pins)
+    response.validate(completion)
+    assert not response.is_valid(completion | {"unit_role_pins": []})
+
+    inv_path = "/v1/inventory/stock-runs/{run_id}/posting"
+    assert "requestBody" not in inventory["paths"][inv_path]["post"]
+    schema = api_validator(inventory, "StockRunPosting")
+    movements = [
+        dict(movement_id=str(uuid4()), sku="RAW-BAR", revision=None, quantity="-10"),
+        dict(movement_id=str(uuid4()), sku="CUT-BLANK", revision="A", quantity="7"),
+    ]
+    posting = dict(run_id=run, posting_id=str(uuid4()), warehouse_id=warehouse, location_id=bin_id,
+                   posted_by=actor, posted_at="2026-12-14T00:00:00Z", unit="EA", movements=movements)
+    schema.validate(posting)
+    for bad_quantity in ("0", "7.5", "07", "-1000001"):
+        assert not schema.is_valid(posting | {"movements": [movements[0], movements[1] | {"quantity": bad_quantity}]})
+
+
 def check_stock_threshold_api(inventory):
     path = "/v1/inventory/warehouses/{warehouse_id}/stock-threshold"
     assert set(inventory["paths"][path]) == {"get"}
@@ -1155,6 +1195,7 @@ check_managed_kanban_api(inventory_api)
 manufacturing_api = yaml.safe_load((ROOT / "openapi/manufacturing-v1.yaml").read_text())
 check_production_release_api(manufacturing_api)
 check_production_completion_contracts(manufacturing_api)
+check_stock_run_apis(manufacturing_api, inventory_api)
 check_production_stock_posted()
 check_dispatch_contracts(yaml.safe_load((ROOT / "openapi/sales-v1.yaml").read_text()))
 check_receipt_contracts(procurement_api, inventory_api)

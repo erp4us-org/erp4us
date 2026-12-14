@@ -15,6 +15,7 @@ mod relocation;
 mod reservation;
 mod stock;
 mod stock_count;
+pub(super) mod stock_run;
 mod store;
 mod transfer;
 

@@ -3,7 +3,7 @@
 
 use crate::{
     App,
-    bom::{valid_revision, valid_sku},
+    bom::{article, valid_revision, valid_sku},
     structure::{self, Api, Reply, model},
 };
 use axum::{
@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const PATH: &str = "/v1/manufacturing/stock-runs/{run_id}/completion";
-const READ: &str = "manufacturing.production-run.read";
-const COMPLETE: &str = "manufacturing.production-run.complete";
+const READ: &str = "manufacturing.stock-run.read";
+const COMPLETE: &str = "manufacturing.stock-run.complete";
 const SCHEMA: i32 = 1;
 const MAX_INPUTS: usize = 32;
 
@@ -66,6 +66,52 @@ fn invalid_actuals() -> Api {
         "invalid_stock_run_actuals",
         "Expected exact whole EA measurements and an explicit good-output shortfall",
     )
+}
+
+#[derive(Serialize, Deserialize)]
+struct UnitRolePin {
+    sku: String,
+    article_id: Uuid,
+    unit_roles_revision: i32,
+}
+
+async fn unit_role_pins(
+    bom: &model::BomDoc,
+    bearer: &axum::http::HeaderValue,
+    scope: Scope,
+) -> Reply<Vec<UnitRolePin>> {
+    let mut articles: Vec<_> = bom
+        .lines
+        .iter()
+        .map(|line| (&line.sku, line.article_id))
+        .collect();
+    articles.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    articles.push((&bom.sku, bom.article_id));
+    let mut pins = Vec::with_capacity(articles.len());
+    for (sku, article) in articles {
+        let invalid = || {
+            Api::invalid(
+                "stock_unit_not_whole_ea",
+                "Every BOM input and output needs an explicit EA stock unit with increment 1",
+            )
+        };
+        let article_id = article
+            .map(|id| Uuid::from_bytes(id.bytes()))
+            .filter(|id| !id.is_nil())
+            .ok_or_else(invalid)?;
+        let unit_roles_revision = article::whole_ea_revision(bearer, scope, article_id)
+            .await
+            .map_err(|status| match status {
+                StatusCode::UNPROCESSABLE_ENTITY => invalid(),
+                other => Api::from(other),
+            })?;
+        pins.push(UnitRolePin {
+            sku: sku.clone(),
+            article_id,
+            unit_roles_revision,
+        });
+    }
+    Ok(pins)
 }
 
 impl Actuals {
@@ -133,8 +179,12 @@ impl Actuals {
 
 #[derive(Serialize, Deserialize)]
 struct Key {
+    // Both the stored raw BSON and the BSON query document use string UUIDs.
+    #[serde(with = "uuid::serde::hyphenated")]
     tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
     organization_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
     run_id: Uuid,
 }
 
@@ -166,6 +216,7 @@ pub(crate) struct Saved {
     schema_version: i32,
     recorded_by: Uuid,
     actuals: Actuals,
+    unit_role_pins: Vec<UnitRolePin>,
 }
 
 #[derive(Serialize)]
@@ -175,6 +226,7 @@ struct Completion {
     recorded_by: Uuid,
     #[serde(flatten)]
     actuals: Actuals,
+    unit_role_pins: Vec<UnitRolePin>,
 }
 
 fn unavailable() -> Api {
@@ -200,6 +252,7 @@ impl Saved {
             key: self.key,
             recorded_by: self.recorded_by,
             actuals: self.actuals,
+            unit_role_pins: self.unit_role_pins,
         })
     }
 }
@@ -239,6 +292,7 @@ async fn complete(
 ) -> Reply<(StatusCode, Json<Completion>)> {
     structure::require(&app, request.headers(), READ)?;
     let scope = structure::require(&app, request.headers(), COMPLETE)?;
+    let bearer = structure::bearer(request.headers())?;
     let key = Key::verified(scope, run_id)?;
     let mut actuals: Actuals = structure::body(request).await?;
     let planned = actuals.normalize()?;
@@ -252,11 +306,13 @@ async fn complete(
             .await?
             .ok_or_else(|| Api::not_found("No released authored BOM at this pin"))?;
         actuals.check_bom(&bom, planned)?;
+        let unit_role_pins = unit_role_pins(&bom, &bearer, scope).await?;
         let saved = Saved {
             key,
             schema_version: SCHEMA,
             recorded_by: scope.actor,
             actuals,
+            unit_role_pins,
         };
         match records.insert_one(&saved).await {
             Ok(_) => Ok((StatusCode::CREATED, Json(saved.view()?))),

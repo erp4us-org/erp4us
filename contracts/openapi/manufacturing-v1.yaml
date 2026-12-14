@@ -13,7 +13,7 @@ paths:
       - { in: path, name: run_id, required: true, schema: { type: string, format: uuid } }
     get:
       operationId: getStockRunCompletion
-      description: Requires manufacturing.production-run.read. Read immutable completion evidence in the verified scope. This is not Inventory posting evidence.
+      description: Requires manufacturing.stock-run.read. Read immutable completion evidence in the verified scope. This is not Inventory posting evidence.
       responses:
         '200': { $ref: '#/components/responses/StockRunCompletion' }
         '400': { description: Invalid scope or run ID }
@@ -24,7 +24,10 @@ paths:
     post:
       operationId: recordStockRunCompletion
       description: >
-        Requires manufacturing.production-run.read and manufacturing.production-run.complete.
+        Requires manufacturing.stock-run.read and manufacturing.stock-run.complete. For a first
+        completion Master Data independently requires master-data.article-unit-roles.read for the
+        same caller. Every pinned Article must have explicit stock unit EA and increment 1; the
+        observed unit-role revisions are frozen in the completion.
         Provide a non-nil run ID, a released authored BOM SKU/revision and its exact version, and
         the warehouse and bin where this batch is to be posted. This standalone run has no Sales plan
         or reservations. Each direct input is measured independently in whole EA and must equal the
@@ -44,15 +47,15 @@ paths:
       responses:
         '201': { $ref: '#/components/responses/StockRunCompletion' }
         '200': { $ref: '#/components/responses/StockRunCompletion' }
-        '400': { description: Invalid scope, run ID or JSON }
+        '400': { description: 'Invalid scope, run ID or JSON' }
         '401': { description: Missing or invalid access token }
-        '403': { description: Missing read or completion permission }
+        '403': { description: Missing Manufacturing permission or Master Data unit-role read permission }
         '404': { description: No released authored BOM at this pin in the verified scope }
         '409': { description: BOM version changed or run ID already used for a different intent or actor }
         '413': { description: Body too large }
         '415': { description: Expected application/json }
-        '422': { description: Unsupported unit, identity, quantity or variance, or measurements do not match the pinned batch inputs }
-        '503': { description: Storage or confirmed outcome unavailable; read by run ID or retry exactly }
+        '422': { description: 'Unsupported unit, identity, quantity or variance; missing or incompatible stock unit roles; or measurements differ from pinned batch inputs' }
+        '503': { description: Owner evidence or confirmed outcome unavailable; read by run ID or retry exactly }
   /v1/manufacturing/products:
     get:
       operationId: listManufacturingProducts
@@ -584,12 +587,24 @@ components:
             allOf:
               - $ref: '#/components/schemas/StockRunActuals'
               - type: object
-                required: [run_id, tenant_id, organization_id, recorded_by]
+                required: [run_id, tenant_id, organization_id, recorded_by, unit_role_pins]
                 properties:
                   run_id: { type: string, format: uuid }
                   tenant_id: { type: string, format: uuid }
                   organization_id: { type: string, format: uuid }
                   recorded_by: { type: string, format: uuid }
+                  unit_role_pins:
+                    description: Exact Master Data Article and EA stock-unit configuration revisions; sorted direct inputs followed by the output.
+                    type: array
+                    minItems: 2
+                    maxItems: 33
+                    items:
+                      type: object
+                      required: [sku, article_id, unit_roles_revision]
+                      properties:
+                        sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
+                        article_id: { type: string, format: uuid }
+                        unit_roles_revision: { type: integer, minimum: 1 }
     BomRevision:
       description: Saved immutable planning definition. Use its exact SKU and revision to preview requirements.
       content:
@@ -641,7 +656,7 @@ components:
       type: object
       required: [sku, revision, bom_version, warehouse_id, location_id, unit, planned_output, good_output, unexplained_shortfall, inputs]
       properties:
-        sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
         revision: { $ref: '#/components/schemas/StockRunRevision' }
         bom_version: { type: integer, format: int64, minimum: 1 }
         warehouse_id: { type: string, format: uuid }
@@ -649,7 +664,7 @@ components:
         unit: { const: EA }
         planned_output: { $ref: '#/components/schemas/StockRunPieces' }
         good_output: { $ref: '#/components/schemas/StockRunPieces' }
-        unexplained_shortfall: { type: string, pattern: '^(0|[1-9][0-9]{0,5})$' }
+        unexplained_shortfall: { type: string, pattern: '^(0|[1-9][0-9]{0,5})(?![\s\S])' }
         inputs:
           type: array
           minItems: 1
@@ -659,7 +674,7 @@ components:
             additionalProperties: false
             required: [sku, revision, quantity]
             properties:
-              sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+              sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
               revision:
                 oneOf:
                   - { $ref: '#/components/schemas/StockRunRevision' }
@@ -667,10 +682,10 @@ components:
               quantity: { $ref: '#/components/schemas/StockRunPieces' }
     StockRunPieces:
       type: string
-      pattern: '^([1-9][0-9]{0,5}|1000000)$'
+      pattern: '^([1-9][0-9]{0,5}|1000000)(?![\s\S])'
     StockRunRevision:
       type: string
-      pattern: '^[A-Za-z0-9._-]{1,32}$'
+      pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])'
       not: { enum: ['.', '..'] }
     ArticleSku:
       $ref: '../schemas/register-article-v1.json#/properties/sku'

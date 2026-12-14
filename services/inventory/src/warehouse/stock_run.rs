@@ -1,0 +1,410 @@
+//! Physical posting of standalone Manufacturing completions. No request
+//! quantities reach Inventory's balance writer.
+
+use super::{Reject, http::bounded_with, journal, stock, store};
+use crate::{netting, owner_http, preview, query::Inventory, stock_admission};
+use axum::{
+    Extension, Json, Router,
+    body::to_bytes,
+    extract::{Path, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, uri::Authority},
+    routing::get,
+};
+use erp4us_identity::Scope;
+use erp4us_owner_http::{
+    Method, Request as OwnerRequest, Scope as OwnerScope,
+    hyper_transport::{JsonResponseError, check_no_store_json_response},
+};
+use erp4us_service_runtime::config::{self, ConfigError};
+use futures_util::FutureExt;
+use mongodb::{
+    ClientSession, Collection, Database,
+    bson::{DateTime, Document, doc},
+    error::{Error, Result},
+    options::{CollectionOptions, ReadConcern, WriteConcern},
+};
+use serde::{Deserialize, Serialize};
+use std::{io, time::Duration};
+use uuid::Uuid;
+
+const PATH: &str = "/v1/inventory/stock-runs/{run_id}/posting";
+const READ: &str = "inventory.stock-run.read";
+const POST: &str = "inventory.stock-run.post";
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const LIMIT: usize = 8 * 1024;
+pub(super) const MOVEMENT_KIND: &str = "stock-run-posting";
+
+#[derive(Clone)]
+struct ManufacturingPeer(Option<Authority>);
+
+pub(crate) fn routes(router: Router<Inventory>) -> io::Result<Router<Inventory>> {
+    let authority = match config::parse::<Authority>("INVENTORY_STOCK_RUN_MANUFACTURING_PEER") {
+        Ok(peer)
+            if !peer.host().is_empty()
+                && peer.port_u16().is_some_and(|port| port > 0)
+                && !peer.as_str().contains('@') =>
+        {
+            Some(peer)
+        }
+        Err(ConfigError::Missing(_)) => None,
+        _ => {
+            return Err(io::Error::other(
+                "Inventory stock runs require a trusted host:port",
+            ));
+        }
+    };
+    Ok(router.route(
+        PATH,
+        get(read_posting)
+            .post(post_run)
+            .layer(Extension(ManufacturingPeer(authority))),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Completion {
+    run_id: Uuid,
+    tenant_id: Uuid,
+    organization_id: Uuid,
+    warehouse_id: Uuid,
+    location_id: Uuid,
+    sku: String,
+    revision: String,
+    unit: String,
+    good_output: String,
+    inputs: Vec<Input>,
+    unit_role_pins: Vec<UnitRolePin>,
+}
+
+#[derive(Deserialize)]
+struct Input {
+    sku: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    revision: Option<String>,
+    quantity: String,
+}
+
+#[derive(Deserialize)]
+struct UnitRolePin {
+    sku: String,
+    article_id: Uuid,
+    unit_roles_revision: i32,
+}
+
+struct Batch {
+    warehouse: Uuid,
+    location: Uuid,
+    deltas: Vec<Delta>,
+}
+
+struct Delta {
+    item: netting::Item,
+    quantity: i32,
+}
+
+impl Completion {
+    fn batch(self, scope: Scope, run: Uuid) -> std::result::Result<Batch, StatusCode> {
+        if self.run_id != run
+            || self.tenant_id != scope.tenant
+            || self.organization_id != scope.organization
+            || self.warehouse_id.is_nil()
+            || self.location_id.is_nil()
+            || self.unit != "EA"
+            || !(1..=32).contains(&self.inputs.len())
+        {
+            return Err(UNAVAILABLE);
+        }
+        let output = netting::Item {
+            sku: self.sku,
+            revision: Some(self.revision),
+        };
+        let good = netting::positive(&self.good_output).ok_or(UNAVAILABLE)?;
+        if !output.valid() || self.inputs.windows(2).any(|xs| xs[0].sku >= xs[1].sku) {
+            return Err(UNAVAILABLE);
+        }
+        let mut deltas = Vec::with_capacity(self.inputs.len() + 1);
+        for input in self.inputs {
+            let item = netting::Item {
+                sku: input.sku,
+                revision: input.revision,
+            };
+            if !item.valid() || item.sku == output.sku {
+                return Err(UNAVAILABLE);
+            }
+            deltas.push(Delta {
+                item,
+                quantity: -netting::positive(&input.quantity).ok_or(UNAVAILABLE)?,
+            });
+        }
+        deltas.push(Delta {
+            item: output,
+            quantity: good,
+        });
+        if self.unit_role_pins.len() != deltas.len()
+            || self.unit_role_pins.iter().zip(&deltas).any(|(pin, delta)| {
+                pin.sku != delta.item.sku || pin.article_id.is_nil() || pin.unit_roles_revision < 1
+            })
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(Batch {
+            warehouse: self.warehouse_id,
+            location: self.location_id,
+            deltas,
+        })
+    }
+}
+
+async fn read_completion(
+    authority: &Authority,
+    scope: Scope,
+    bearer: &HeaderValue,
+    run: Uuid,
+) -> std::result::Result<Batch, StatusCode> {
+    let peer = owner_http::peer(authority.as_str(), authority.as_str())?;
+    let request = OwnerRequest {
+        method: Method::Get,
+        path: format!("/v1/manufacturing/stock-runs/{run}/completion"),
+        query: None,
+        body: None,
+    };
+    let reply = peer
+        .send(
+            bearer,
+            OwnerScope {
+                tenant_id: scope.tenant,
+                organization_id: scope.organization,
+            },
+            request,
+            LIMIT,
+            &[200],
+        )
+        .await;
+    let completion: Completion =
+        check_no_store_json_response(reply, LIMIT, &[200]).map_err(|error| match error {
+            JsonResponseError::Status(401) => StatusCode::UNAUTHORIZED,
+            JsonResponseError::Status(403) => StatusCode::FORBIDDEN,
+            JsonResponseError::Status(404) => StatusCode::NOT_FOUND,
+            _ => UNAVAILABLE,
+        })?;
+    completion.batch(scope, run)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Posting {
+    run_id: Uuid,
+    posting_id: Uuid,
+    warehouse_id: Uuid,
+    location_id: Uuid,
+    posted_by: Uuid,
+    posted_at: String,
+    unit: String,
+    movements: Vec<Movement>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Movement {
+    movement_id: Uuid,
+    #[serde(flatten)]
+    item: netting::Item,
+    quantity: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Saved {
+    #[serde(rename = "_id")]
+    key: Document,
+    schema_version: i32,
+    posting: Posting,
+}
+
+impl Saved {
+    fn view(self) -> Result<Posting> {
+        if self.schema_version != stock::SCHEMA {
+            return Err(Error::custom("Unsupported stock run posting"));
+        }
+        Ok(self.posting)
+    }
+
+    fn replay(self, scope: Scope) -> Result<(StatusCode, Json<Posting>)> {
+        let posting = self.view()?;
+        if posting.posted_by != scope.actor {
+            return Err(Error::custom(Reject::Conflict));
+        }
+        Ok((StatusCode::OK, Json(posting)))
+    }
+}
+
+fn postings(db: &Database) -> Collection<Saved> {
+    db.collection("stock_run_postings")
+}
+
+fn posting_key(scope: Scope, run_id: Uuid) -> Document {
+    let mut key = preview::scoped(scope.tenant, scope.organization);
+    key.insert("runId", run_id.to_string());
+    key
+}
+
+async fn committed(db: &Database, key: &Document) -> Result<Option<Saved>> {
+    let records = db.collection_with_options::<Saved>(
+        "stock_run_postings",
+        CollectionOptions::builder()
+            .read_concern(ReadConcern::majority())
+            .build(),
+    );
+    records.find_one(doc! {"_id": key}).await
+}
+
+fn run_id(id: Uuid) -> std::result::Result<Uuid, StatusCode> {
+    (!id.is_nil()).then_some(id).ok_or(StatusCode::BAD_REQUEST)
+}
+
+fn status(error: Error) -> StatusCode {
+    if error.get_custom::<stock_admission::Denied>()
+        == Some(&stock_admission::Denied::IncompatibleRepresentation)
+    {
+        StatusCode::CONFLICT
+    } else {
+        super::http::storage_status(error)
+    }
+}
+
+async fn read_posting(
+    State(inventory): State<Inventory>,
+    headers: HeaderMap,
+    Path(run): Path<Uuid>,
+) -> std::result::Result<Json<Posting>, StatusCode> {
+    let scope = crate::query::authorize(&inventory.auth, &headers, READ)?;
+    let key = posting_key(scope, run_id(run)?);
+    bounded_with(
+        async {
+            committed(&inventory.db, &key)
+                .await?
+                .map(Saved::view)
+                .transpose()
+        },
+        status,
+    )
+    .await?
+    .map(Json)
+    .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn post_run(
+    State(inventory): State<Inventory>,
+    Extension(ManufacturingPeer(peer)): Extension<ManufacturingPeer>,
+    Path(run): Path<Uuid>,
+    request: Request,
+) -> std::result::Result<(StatusCode, Json<Posting>), StatusCode> {
+    crate::query::authorize(&inventory.auth, request.headers(), READ)?;
+    let scope = crate::query::authorize(&inventory.auth, request.headers(), POST)?;
+    let run = run_id(run)?;
+    let (parts, body) = request.into_parts();
+    tokio::time::timeout(Duration::from_secs(2), to_bytes(body, 0))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let key = posting_key(scope, run);
+    let db = &inventory.db;
+    if let Some(saved) = bounded_with(committed(db, &key), status).await? {
+        return saved.replay(scope).map_err(status);
+    }
+    let peer = peer.ok_or(UNAVAILABLE)?;
+    let bearer = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let batch = read_completion(&peer, scope, bearer, run).await?;
+    bounded_with(post_batch(db, scope, run, key, batch), status).await
+}
+
+async fn post_batch(
+    db: &Database,
+    scope: Scope,
+    run: Uuid,
+    key: Document,
+    batch: Batch,
+) -> Result<(StatusCode, Json<Posting>)> {
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .read_concern(ReadConcern::snapshot())
+        .write_concern(WriteConcern::majority())
+        .and_run((db, key, batch), |session, (db, key, batch)| {
+            async move {
+                let postings = postings(db);
+                if let Some(saved) = postings
+                    .find_one(doc! {"_id": &*key})
+                    .session(&mut *session)
+                    .await?
+                {
+                    return saved.replay(scope);
+                }
+                let posting = apply(db, session, scope, run, batch).await?;
+                let saved = Saved {
+                    key: key.clone(),
+                    schema_version: stock::SCHEMA,
+                    posting,
+                };
+                postings.insert_one(&saved).session(session).await?;
+                Ok((StatusCode::CREATED, Json(saved.view()?)))
+            }
+            .boxed()
+        })
+        .await
+}
+
+async fn apply(
+    db: &Database,
+    session: &mut ClientSession,
+    scope: Scope,
+    run: Uuid,
+    batch: &Batch,
+) -> Result<Posting> {
+    let warehouse = store::key(scope, batch.warehouse);
+    let layout = store::load_for_update(db, &warehouse, session).await?;
+    if !layout.warehouse.active
+        || !layout
+            .location(batch.location)
+            .map_err(Error::custom)?
+            .active
+    {
+        return Err(Error::custom(Reject::Conflict));
+    }
+    let posting = Uuid::new_v4();
+    let at = DateTime::now();
+    let ledger = store::ledger(db);
+    let mut movements = Vec::with_capacity(batch.deltas.len());
+    for delta in &batch.deltas {
+        let stock = stock::stock_key(scope, batch.warehouse, &delta.item);
+        let pool = stock.balance_id();
+        stock_admission::legacy(db, &pool, session).await?;
+        let position = stock.located_balance_id(batch.location);
+        stock::shift(db, session, &position, true, delta.quantity).await?;
+        let movement = Uuid::new_v4();
+        ledger
+            .insert_one(doc! {
+                "_id": {"stock": pool, "kind": MOVEMENT_KIND, "movementId": movement.to_string()},
+                "schemaVersion": stock::SCHEMA, "postingId": posting.to_string(),
+                "runId": run.to_string(), "locationId": batch.location.to_string(),
+                "quantity": delta.quantity, "createdAt": at, "actor": scope.actor.to_string(),
+            })
+            .session(&mut *session)
+            .await?;
+        movements.push(Movement {
+            movement_id: movement,
+            item: delta.item.clone(),
+            quantity: delta.quantity.to_string(),
+        });
+    }
+    Ok(Posting {
+        run_id: run,
+        posting_id: posting,
+        warehouse_id: batch.warehouse,
+        location_id: batch.location,
+        posted_at: journal::timestamp(at)?,
+        posted_by: scope.actor,
+        unit: "EA".to_owned(),
+        movements,
+    })
+}

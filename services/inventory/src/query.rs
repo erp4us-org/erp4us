@@ -235,7 +235,7 @@ pub(super) async fn serve(
     let router = if automation.is_some() {
         router
     } else {
-        crate::warehouse::routes(router)
+        crate::warehouse::stock_run::routes(crate::warehouse::routes(router))?
             .layer(Extension(crate::warehouse::order_admission::sales_peer()?))
             .route(
                 material_plan::shortages::PATH,
