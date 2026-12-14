@@ -8,6 +8,7 @@ pub(super) const MAX_ASSISTANT_QUESTION_BYTES: usize = 600;
 pub(super) enum Intent {
     Sku(String),
     Name(String),
+    ArticleSearch(String),
     Partner(PartnerRole, String),
     Stock(u32),
     Quote(Commercial),
@@ -64,7 +65,7 @@ impl Catalog {
 impl Intent {
     pub(super) fn catalog(&self) -> Catalog {
         match self {
-            Self::Sku(_) | Self::Name(_) => Catalog::Article,
+            Self::Sku(_) | Self::Name(_) | Self::ArticleSearch(_) => Catalog::Article,
             Self::Partner(..) => Catalog::Partner,
             Self::Stock(_) => Catalog::Stock,
             Self::Quote(_) => Catalog::Quote,
@@ -109,13 +110,16 @@ const SKUS: &[&str] = &[
     "find article with sku",
     "show me the article with sku",
     "find product by sku",
-    "show product",
     "finde artikel mit sku",
     "zeige mir den artikel mit sku",
     "finde produkt nach sku",
-    "zeige produkt",
+];
+const ARTICLE_LOOKUP: &[&str] = &[
+    "find articles",
     "find article",
     "finde artikel",
+    "show product",
+    "zeige produkt",
 ];
 
 fn after_prefix<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -284,8 +288,8 @@ pub(super) fn requested_action(text: &str) -> Option<Clarification> {
     }
 }
 
-/// A question that is nothing but an Article SKU is an exact lookup, not a model task.
-pub(super) fn bare_sku(text: &str) -> Option<Intent> {
+/// A bare identifier with letters, digits and a hyphen is an exact SKU lookup.
+fn bare_sku(text: &str) -> Option<Intent> {
     let token = text.trim();
     let segments = token.split('-').count();
     (segments >= 2
@@ -293,6 +297,43 @@ pub(super) fn bare_sku(text: &str) -> Option<Intent> {
         && token.bytes().any(|byte| byte.is_ascii_alphabetic()))
     .then(|| sku(token).map(Intent::Sku))
     .flatten()
+}
+
+fn article_search(question: &str, article_lookup: Option<&str>) -> Option<Parse> {
+    let query = article_lookup
+        .or_else(|| after_prefix(question, &["search for", "find", "finde", "suche"]))
+        .or_else(|| {
+            let (query, verb) = question.rsplit_once(char::is_whitespace)?;
+            verb.eq_ignore_ascii_case("suchen").then(|| query.trim())
+        })
+        .or_else(|| {
+            // Unmarked multiword questions belong to goal routing, not to an Article fallback.
+            (question.chars().all(|c| c.is_alphanumeric() || c == '-')
+                && question.chars().any(char::is_alphanumeric))
+            .then_some(question)
+        })?;
+    if query.is_empty() || query.eq_ignore_ascii_case("suchen") {
+        return Some(Parse::Clarify(Clarification::ArticleFilter));
+    }
+    if query.contains([';', '?', '!'])
+        || words(&query.to_lowercase()).any(|word| matches!(word, "then" | "dann"))
+    {
+        return Some(Parse::Clarify(Clarification::Unsupported));
+    }
+    // Closed aliases for the workspace vocabulary. The owner still ranks and
+    // verifies every match; arbitrary names, compounds and typos stay with it.
+    let query = query
+        .split_whitespace()
+        .map(|term| {
+            if term.eq_ignore_ascii_case("motoren") || term.eq_ignore_ascii_case("motors") {
+                "motor"
+            } else {
+                term
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(Parse::Read(Intent::ArticleSearch(query)))
 }
 
 pub(super) fn parse(text: &str) -> Parse {
@@ -332,12 +373,14 @@ pub(super) fn parse(text: &str) -> Parse {
         });
     }
     let sku_argument = after_prefix(question, SKUS);
-    if let Some(value) = sku_argument
-        && !matches!(
-            value.to_ascii_lowercase().as_str(),
-            "sku" | "mit" | "with" | "named"
-        )
-        && let Some(value) = sku(value)
+    let article_lookup = after_prefix(question, ARTICLE_LOOKUP);
+    if let Some(value) = sku_argument.or_else(|| {
+        article_lookup
+            .filter(|value| value.bytes().any(|b| b.is_ascii_digit()) || value.contains('-'))
+    }) && !matches!(
+        value.to_ascii_lowercase().as_str(),
+        "sku" | "mit" | "with" | "named"
+    ) && let Some(value) = sku(value)
     {
         return Parse::Read(Intent::Sku(value));
     }
@@ -387,15 +430,26 @@ pub(super) fn parse(text: &str) -> Parse {
             Parse::Paraphrase(Catalog::Stock)
         };
     }
-    if !article_question(&lower) {
-        return Parse::Clarify(Clarification::Unsupported);
-    }
     if sku_argument.is_some_and(str::is_empty)
-        || matches!(lower.as_str(), "sku" | "article" | "artikel")
+        || article_lookup.is_some_and(str::is_empty)
+        || matches!(lower.as_str(), "sku" | "article" | "articles" | "artikel")
     {
         return Parse::Clarify(Clarification::ArticleFilter);
     }
-    Parse::Paraphrase(Catalog::Article)
+    if sku_argument.is_some()
+        || article_lookup.is_some_and(|value| {
+            after_prefix(value, &["sku", "with", "mit", "by", "nach"]).is_some()
+        })
+    {
+        return Parse::Paraphrase(Catalog::Article);
+    }
+    if let Some(exact) = bare_sku(question) {
+        return Parse::Read(exact);
+    }
+    if article_lookup.is_none() && article_question(&lower) {
+        return Parse::Paraphrase(Catalog::Article);
+    }
+    article_search(question, article_lookup).unwrap_or(Parse::Clarify(Clarification::Unsupported))
 }
 
 #[derive(Deserialize)]
@@ -524,6 +578,55 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn natural_article_lookups_extract_only_the_search_terms() {
+        for (text, query) in [
+            ("Motor", "Motor"),
+            ("Motoren suchen?", "motor"),
+            ("Servo motoren SUCHEN", "Servo motor"),
+            ("find motor", "motor"),
+            ("search for servo motro", "servo motro"),
+            ("find article motor", "motor"),
+            ("find articles servo motor", "servo motor"),
+            ("Finde Artikel Großer Motor", "Großer Motor"),
+            ("nm-motor", "nm-motor"),
+        ] {
+            assert!(
+                matches!(parse(text), Parse::Read(Intent::ArticleSearch(value)) if value == query),
+                "{text}"
+            );
+        }
+        assert!(matches!(parse("nm-1000"), Parse::Read(Intent::Sku(value)) if value == "NM-1000"));
+        assert!(
+            matches!(parse("Find article a-123"), Parse::Read(Intent::Sku(value)) if value == "A-123")
+        );
+        for (text, reason) in [
+            ("find", Clarification::ArticleFilter),
+            ("Find article", Clarification::ArticleFilter),
+            ("find motor and buy two", Clarification::Reorder),
+            ("Motoren ändern", Clarification::Unsupported),
+            ("find motor; ship one", Clarification::Unsupported),
+            ("find motor then ship it", Clarification::Unsupported),
+            (
+                "How should I plan the assembly?",
+                Clarification::Unsupported,
+            ),
+        ] {
+            assert!(
+                matches!(parse(text), Parse::Clarify(actual) if actual == reason),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            parse("Find customer NovaMotion"),
+            Parse::Read(Intent::Partner(PartnerRole::Customer, _))
+        ));
+        assert!(matches!(
+            parse("Find stock below 10 pieces"),
+            Parse::Paraphrase(Catalog::Stock)
+        ));
     }
 
     #[test]

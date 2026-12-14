@@ -264,8 +264,8 @@ send a literal query to the same scoped endpoint, for example
 `{"text":"Motro 48V","mode":"article_search_v1","allow_model":false}`.
 This explicit mode admits only Article SKU and name, ignores `allow_model`,
 and rejects warehouse, quote, and planned-line selections. Use up to 120
-characters and eight normalized terms. Other mode values
-return 400; omitting the mode preserves existing intent parsing and clarification.
+characters and eight normalized terms. Unrecognized mode values
+return 400; omit the mode to use goal routing.
 Registry and [Master Data](../../contracts/openapi/master-data-v1.yaml) both
 require `master-data.article.read` in the selected tenant and organization.
 The owner receives the bearer and verified scope selectors via
@@ -294,6 +294,53 @@ Typos are limited to terms of 4–32 characters containing letters. Every query
 term must match the name to qualify there, and the weakest term determines
 the rank. Ties use ascending binary SKU order. Candidates are rechecked
 against the actual Article; sharing a search key alone cannot produce a hit.
+
+### Natural Article lookup (#610)
+
+For the conversational input ([UI #282](https://github.com/erp4us-org/erp4us-ui/issues/282)),
+send `{"text":"Motoren suchen"}` to `POST /v1/workspace/goals` with the same
+bearer and selected tenant and organization. The same deterministic routing
+applies in `assistant_v1`. Examples:
+
+| Input | Read |
+|---|---|
+| `motor`, `find motor`, `Motoren suchen?` | Ranked Article search for `motor` |
+| `find servo motro`, `Suche großer Motor` | Ranked Article search for the multiword terms; Master Data verifies any typo matches |
+| `nm-motor` | Ranked Article search, exact `NM-MOTOR` SKU first even if another Article's name is `nm-motor` |
+| `NM-1000`, `Find article with SKU NM-MOTOR` | Exact owner SKU lookup; a missing SKU does not trigger a fuzzy search |
+| `Find article named Servo motor` | Exact owner name lookup |
+
+A bare single term is an Article lookup after existing goal rules are applied.
+Use a supported read form (for example `find`, `search for`, `finde`, `suche`, or
+final `suchen`) for multiword terms, or use `article_search_v1` for text already
+known to be literal. The natural route maps the standalone terms `motoren` and
+`motors` to `motor`; this is neither general translation nor compound-word
+splitting. Existing stock, partner and quote routing still applies. Write
+requests do not fall back to ranked search. The ranked read does not accept a
+warehouse selector or quote/line context.
+
+The ranked response uses the v1 `answer`/`no_match` envelope above with
+`source: "deterministic"` and `evidence: "/v1/articles:search"`. Keep the
+selected scope when opening any returned Article ID. Empty with
+`truncated: true` remains an incomplete `answer`; only a complete empty search
+is `no_match`. Invalid owner search terms return 422, insufficient scope/grants
+return 403, and unavailable owner evidence returns 503. Recognized Article
+reads bypass provider calls and model budgets regardless of `allow_model` or
+provider health. Other goals that require optional model help retain their
+existing disabled, unavailable, timeout and budget clarifications.
+
+Company labels come from the verified `GET /v1/session` grants
+([#584 scope labels](identity.md#optional-session-company-and-tenant-labels)):
+use `tenant_name` and `organization_name` when available, joined by the exact
+IDs. Labels never select scope or grant access. The v1 NovaMotion catalog
+contains `NM-MOTOR` (`Servo motor`) only in its seeded company; the separate
+v2 companies have their own catalogs. For example, the
+[named v2 fixture](../../contracts/examples/identity/novamotion-session-scope-names.json)
+distinguishes `NovaMotion Components USA`, where a seeded coupling matches
+`motor`, from `NovaMotion Services`, where a complete empty result is expected.
+No owner upgrade beyond the existing `exact_sku_first` contract, data
+migration or new permission is needed; rolling back Registry removes the new
+routing, and literal catalog search remains available.
 
 ### Customer and supplier lookup (#401)
 

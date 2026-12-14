@@ -29,7 +29,10 @@ MODEL_POLICY = f"{MODEL_STATUS}/policy"
 MODEL_POLICY_WRITE = "registry.workspace-model.policy.write"
 PROBE_PROMPT = 'Registry synthetic connection test. Return {"ok":true}.'
 ARTICLE = "/v1/articles:find-by-sku?sku=NM-1000"
-NAME = "/v1/articles:find-by-name?name=Synthetic+Article"
+ARTICLE_NAME = "NovaMotion Linear Module 1000"
+NAME = "/v1/articles:find-by-name?name=NovaMotion+Linear+Module+1000"
+ASSISTANT_QUESTION = f"Which parts correspond to {ARTICLE_NAME}?"
+ASSISTANT_ANSWER = f"NM-1000 is {ARTICLE_NAME}."
 ENGLISH = "Could you pull up SKU NM-1000 for me?"
 GERMAN_ARTICLE = "Welcher Artikel gehört zur SKU NM-1000?"
 GERMAN = "Bitte zeig den Lagerbestand unter 10 Stück."
@@ -229,10 +232,94 @@ def verify_article_search_registry(port):
     call(port, (400,), GOAL, body={"text": "Motro 48V", "mode": "partner_search"})
 
 
+def verify_natural_article_search(port, owner, german, *, allow_model):
+    reader = {"subject": "synthetic-reader"}
+    seeded = {"id": "93ab6547-59f9-4372-9abb-d43515ef0304", "sku": "NM-MOTOR",
+              "name": "Servo motor", "revision": 1}
+    for text, query, expected_sku in [
+        ("motor", "motor", seeded["sku"]),
+        ("motoren suchen", "motor", seeded["sku"]),
+        ("find motor", "motor", seeded["sku"]),
+        ("motro", "motro", seeded["sku"]),
+        ("Find servo motro", "servo motro", seeded["sku"]),
+        ("Suche GROSSER Motor", "GROSSER Motor", german["sku"]),
+        ("nm-motor", "nm-motor", seeded["sku"]),
+        ("find nm-motor", "nm-motor", seeded["sku"]),
+        ("find commissioning consultation", "commissioning consultation", "SVC-COMMISSION"),
+    ]:
+        _, owner_data = call(owner, (200,), ARTICLE_SEARCH,
+                             body={"query": query, "exact_sku_first": True}, **reader)
+        assert expected_sku in [row["sku"] for row in owner_data["matches"]], (text, owner_data)
+        if query == "nm-motor":
+            # An exact whole-name match otherwise outranks a case-insensitive SKU.
+            assert owner_data["matches"][0] == seeded, owner_data
+            assert owner_data["matches"][1]["sku"] == "A610-NAME", owner_data
+        expected = {"kind": "answer", "source": "deterministic", "evidence": ARTICLE_SEARCH, "data": owner_data}
+        body = {"text": text, "allow_model": allow_model}
+        for request in (body, body | {"mode": "assistant_v1"}):
+            assert call(port, (200,), GOAL, body=request, **reader)[1] == expected, text
+
+    # Literal clients keep passing the original text and keep their ranking.
+    for query in ("motoren suchen", "nm-motor"):
+        _, literal = call(owner, (200,), ARTICLE_SEARCH, body={"query": query}, **reader)
+        _, result = call(port, (200,), GOAL, body={"text": query, "mode": "article_search_v1"}, **reader)
+        if query == "nm-motor":
+            assert literal["matches"][0]["sku"] == "A610-NAME"
+            assert result["data"] == literal
+        else:
+            assert literal == {"matches": [], "truncated": False}
+            assert result == {"kind": "no_match", "source": "deterministic", "evidence": ARTICLE_SEARCH}
+
+    exact_path = "/v1/articles:find-by-sku?sku=NM-MOTOR"
+    exact = call(owner, (200,), exact_path, **reader)[1]
+    assert evaluate(port, "Find article with SKU nm-motor", **reader, allow_model=allow_model) == {
+        "kind": "answer", "source": "deterministic", "evidence": exact_path, "data": exact,
+    }
+    no_match = {"kind": "no_match", "source": "deterministic", "evidence": ARTICLE_SEARCH}
+    assert evaluate(port, "find qzxqzxqzx", **reader, allow_model=allow_model) == no_match
+    assert evaluate(port, "find actuator unknown", **reader, allow_model=allow_model) == {
+        "kind": "answer", "source": "deterministic", "evidence": ARTICLE_SEARCH,
+        "data": {"matches": [], "truncated": True},
+    }
+    for scope in ({"tenant": identity.OTHER_TENANT}, {"organization": identity.OTHER_ORGANIZATION}):
+        body = {"query": "servo motor", "exact_sku_first": True}
+        call(owner, (403,), ARTICLE_SEARCH, body=body, problem=True, **reader, **scope)
+        evaluate(port, "find servo motor", status=403, **reader, **scope)
+        assert evaluate(port, "find servo motor", **scope) == no_match
+    evaluate(port, "find motor", subject=None, status=401)
+    evaluate(port, "find motor", subject="synthetic-planning-reader", status=403)
+    evaluate(port, "find motor", warehouse=WAREHOUSE, status=400)
+    evaluate(port, "find " + "x" * 121, status=422)
+    evaluate(port, "find one two three four five six seven eight nine", status=422)
+    clarify(port, "find motor and buy two", "reorder", **reader)
+    clarify(port, "Motoren ändern", "unsupported", **reader)
+
+
+def verify_company_motor_search(port, owner, companies):
+    grants = call(owner, (200,), "/v1/session")[1]["grants"]
+    for company in companies:
+        scope = {"organization": company["organization"]}
+        grant, = [grant for grant in grants if grant["organization_id"] == scope["organization"]]
+        assert (grant["tenant_id"], grant["tenant_name"], grant["organization_name"]) == (
+            identity.TENANT, "NovaMotion", company["name"],
+        )
+        _, data = call(owner, (200,), ARTICLE_SEARCH,
+                       body={"query": "motor", "exact_sku_first": True}, **scope)
+        expected = {"kind": "no_match", "source": "deterministic", "evidence": ARTICLE_SEARCH}
+        if company["prefix"] == "NM2-USA":
+            motor, = data["matches"]
+            assert motor["sku"] == "NM2-USA-00003" and "servo motors" in motor["name"]
+            expected |= {"kind": "answer", "data": data}
+        else:
+            assert data == {"matches": [], "truncated": False}
+        assert evaluate(port, "motoren suchen", allow_model=False, **scope) == expected
+        evaluate(port, "motoren suchen", status=403, subject="synthetic-reader", **scope)
+
+
 def verify_article_retrieval(file, env, article):
     def row(article_id, reader=identity.ACTOR):
         return {
-            "query": "Synthetic Article", "reader": reader,
+            "query": ARTICLE_NAME, "reader": reader,
             "candidate": {"article_id": article_id, "revision": article["revision"]},
         }
 
@@ -244,7 +331,7 @@ def verify_article_retrieval(file, env, article):
         "service_parts": {"state": "ready", "rows": [row(article["id"]), row(motor), row(str(uuid4()), None)]},
     }
     file.write_text(json.dumps(fixture))
-    body = {"text": "Synthetic Article", "mode": "article_evidence_v1", "allow_model": True}
+    body = {"text": ARTICLE_NAME, "mode": "article_evidence_v1", "allow_model": True}
     with registry(env | {"ERP4US_ARTICLE_RETRIEVAL_FIXTURE": str(file)}) as (port, _):
         classical = call(port, (200,), GOAL, body=body | {"mode": "article_search_v1"})[1]
         result = call(port, (200,), GOAL, body=body)[1]
@@ -355,9 +442,9 @@ def model_provider(tls=None, *, assistant=False, connection_test=False, pause_fi
             results = prompt["tool_results"]
             if results:
                 assert results[0]["data"]["matches"][0]["sku"] == "NM-1000"
-                output = {"action": "final", "answer": "NM-1000 is Synthetic Article.", "evidence": [1]}
+                output = {"action": "final", "answer": ASSISTANT_ANSWER, "evidence": [1]}
             else:
-                output = {"action": "call_tool", "tool": "article_search", "arguments": {"query": "Synthetic Article"}}
+                output = {"action": "call_tool", "tool": "article_search", "arguments": {"query": ARTICLE_NAME}}
             payload = {"choices": [{
                 "message": {"role": "assistant", "content": json.dumps(output)}, "finish_reason": "stop",
             }]}
@@ -608,7 +695,7 @@ def verify(port, article, by_name, stock_path, seen, *, embedding_reason=None):
         assert evaluate(port, text) == {
             "kind": "answer", "source": "deterministic", "evidence": ARTICLE, "data": article,
         }
-    assert evaluate(port, "Finde Artikel mit Bezeichnung Synthetic Article") == {
+    assert evaluate(port, f"Finde Artikel mit Bezeichnung {ARTICLE_NAME}") == {
         "kind": "answer", "source": "deterministic", "evidence": NAME, "data": by_name,
     }
     empty = evaluate(port, "Which items have fewer than 1 pieces in stock?", warehouse=WAREHOUSE)
@@ -800,7 +887,7 @@ def verify_assistant(file, config, env):
         model["assistant"] = {}
         model["budget"] = {"monthly_limit_micro_eur": 20_000_000, "public_demo": True}
         file.write_text(json.dumps(candidate))
-        question = {"text": "Which parts correspond to Synthetic Article?", "mode": "assistant_v1"}
+        question = {"text": ASSISTANT_QUESTION, "mode": "assistant_v1"}
         with registry(env) as (port, _):
             budget = model_status(port)["effective"]["budget"]
             assert budget == {"state": "unknown", "reason": "not_persistent", "currency": "EUR",
@@ -813,7 +900,7 @@ def verify_assistant(file, config, env):
             assert not seen
             _, result = call(port, (200,), GOAL, body=question | {"allow_model": True})
             assert result["kind"] == "assistant_answer" and result["grounding"] == "verified", result
-            assert result["answer"] == "NM-1000 is Synthetic Article.", result
+            assert result["answer"] == ASSISTANT_ANSWER, result
             step, = result["steps"]
             assert step["evidence"] == "/v1/articles:search" and step["outcome"] == "found", step
             assert step["data"]["matches"][0]["sku"] == "NM-1000", step
@@ -844,7 +931,7 @@ def verify_editable_policy(file, config, env, mongo, uri, article):
                     **options)
 
     def ask(port, *, scope=None, **fields):
-        body = {"text": "Which parts correspond to Synthetic Article?", "mode": "assistant_v1",
+        body = {"text": ASSISTANT_QUESTION, "mode": "assistant_v1",
                 "allow_model": True}
         return call(port, (200,), GOAL, body=body | fields, **(scope or {}))[1]
 
@@ -940,7 +1027,7 @@ def verify_editable_policy(file, config, env, mongo, uri, article):
             finally:
                 proceed.set()
             assert running.result(timeout=10)["kind"] == "assistant_answer" and len(seen_first) == 2
-            assert ask(port, effort="deep")["answer"] == "NM-1000 is Synthetic Article."
+            assert ask(port, effort="deep")["answer"] == ASSISTANT_ANSWER
             assert ask(port)["reason"] == "model_budget", "route edit reset the call rate window"
             assert len(seen_second) == 2
             status = model_status(port)["effective"]
@@ -1157,6 +1244,11 @@ def exercise(uris, mongo, internal, directory):
     writer["grants"][0]["permissions"] += [
         "master-data.partner.read", "master-data.partner.register", "master-data.partner.roles.assign",
     ]
+    companies = [company for company in identity.company_catalog()["companies"]
+                 if company["prefix"] in ("NM2-USA", "NM2-SVC")]
+    assert len(companies) == 2
+    writer["grants"].extend(identity.grant(identity.TENANT, company["organization"], "read")
+                            for company in companies)
     policy["principals"]["synthetic-reader"]["grants"] = [
         identity.grant(identity.TENANT, identity.ORGANIZATION, "read")
     ]
@@ -1167,6 +1259,9 @@ def exercise(uris, mongo, internal, directory):
         "INVENTORY_MONGO_URI": uris["inventory"],
         "INVENTORY_TENANT_ID": identity.TENANT,
         "INVENTORY_ORGANIZATION_ID": identity.ORGANIZATION,
+        "MASTER_DATA_SESSION_SCOPE_NAMES": str(
+            Path("contracts/examples/identity/novamotion-session-scope-names.json").resolve()
+        ),
         "INVENTORY_WAREHOUSE_ID": WAREHOUSE,
     }
     db = f'const dbi=new Mongo("{internal["inventory"]}").getDB("inventory");\n'
@@ -1180,13 +1275,24 @@ def exercise(uris, mongo, internal, directory):
         return mongo(db + 'print(EJSON.stringify(dbi.balances.find().sort({_id:1}).toArray()))')
     before = snapshot()
 
+    for profile in ("v1", "v2"):
+        subprocess.run(
+            [TARGET / "debug" / "master-data", "seed-preview-catalog-v1"], check=True, timeout=30,
+            env=env | {"MASTER_DATA_MONGODB_URI": uris["master_data"],
+                       "ERP4US_DISPOSABLE_CATALOG_SEED": "1", "ERP4US_NOVAMOTION_PROFILE": profile,
+                       "ERP4US_NOVAMOTION_ARTICLES": "24", "ERP4US_NOVAMOTION_CUSTOMERS": "6",
+                       "ERP4US_NOVAMOTION_SUPPLIERS": "6"},
+        )
+    # Keep the legacy rows for the normal owner startup backfill rather than
+    # consuming the seed command's deadline on that separate assertion.
     seed_article_search(mongo, internal["master_data"])
     seed_partner_search(mongo, internal["master_data"])
     with master_data(env, uris["master_data"]) as article_port, inventory_http(inventory, env) as stock_port:
         verify_article_search_owner(article_port)
         verify_partner_search_owner(article_port)
-        assert call(article_port, (201,), "/v1/articles:register",
-                    body={"sku": "NM-1000", "name": "Synthetic Article"})[0] == 201
+        _, german = call(article_port, (201,), "/v1/articles:register",
+                         body={"sku": "A610-DE", "name": "Großer Motor für Förderanlage"})
+        call(article_port, (201,), "/v1/articles:register", body={"sku": "A610-NAME", "name": "nm-motor"})
         article = call(article_port, (200,), ARTICLE)[1]
         by_name = call(article_port, (200,), NAME)[1]
         with registry(env) as (port, _):
@@ -1217,6 +1323,8 @@ def exercise(uris, mongo, internal, directory):
                     call(port, (403,), f"{URL}/{transition}", body={"expectedRevision": str(uuid4())}, **options)
             assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
             clarify(port, ENGLISH, "model_disabled")
+            verify_natural_article_search(port, article_port, german, allow_model=False)
+            verify_company_motor_search(port, article_port, companies)
         verify_article_retrieval(directory / "retrieval.json", workspace_env, article)
         verify_model_admin(file, config, workspace_env)
         with model_provider() as (model_port, seen, _):
@@ -1231,6 +1339,7 @@ def exercise(uris, mongo, internal, directory):
             file.write_text(json.dumps(config))
             with registry(workspace_env) as (port, _):
                 verify_article_search_registry(port)
+                verify_natural_article_search(port, article_port, german, allow_model=True)
                 verify_partner_search_registry(port, article_port)
                 assert not seen, "deterministic Article or partner search invoked the model"
                 verify(port, article, by_name, stock_path, seen)
@@ -1252,6 +1361,7 @@ def exercise(uris, mongo, internal, directory):
             with registry(workspace_env) as (port, _):
                 clarify(port, ENGLISH, "model_unavailable")
                 assert evaluate(port, "Find article with SKU NM-1000")["data"] == article
+                assert evaluate(port, "motoren suchen")["evidence"] == ARTICLE_SEARCH
                 verify_health(port, "configured", "unavailable")
         verify_quote(file, config, workspace_env)
         verify_saved_quotes(file, config, workspace_env)
@@ -1259,6 +1369,12 @@ def exercise(uris, mongo, internal, directory):
         verify_editable_policy(file, config, workspace_env, mongo, internal["registry"], article)
         verify_https(file, config, workspace_env, article, by_name, stock_path)
         assert call(article_port, (200,), ARTICLE)[1] == article
+        with socket.socket() as offline_owner:
+            offline_owner.bind(("127.0.0.1", 0))
+            file.write_text(json.dumps({"master_data": f"127.0.0.1:{offline_owner.getsockname()[1]}",
+                                        "inventory": config["inventory"]}))
+            with registry(workspace_env) as (port, _):
+                evaluate(port, "find motor", status=503, allow_model=False)
     assert snapshot() == before, "workspace reads changed the persisted stock balances"
 
 
