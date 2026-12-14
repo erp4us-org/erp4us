@@ -1,4 +1,5 @@
 mod article_catalog;
+mod article_commercial;
 mod article_images;
 mod article_management;
 mod article_pack_rules;

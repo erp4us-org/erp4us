@@ -1279,6 +1279,48 @@ paths:
         '415': { $ref: '#/components/responses/Problem' }
         '422': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/set-commercial:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+    post:
+      operationId: setArticleCommercial
+      description: >
+        Requires master-data.article-commercial.write. Replaces the Article kind (machine, spare_part
+        or bought_in_part), its sales and purchase unit prices and its preferred supplier with lead time
+        in whole days if expected_revision matches, and increments the Article revision. Omitted prices
+        or supplier are cleared. Prices are exact, non-negative and per a positive quantity basis; amounts
+        are canonical decimal strings. The preferred supplier must be a partner with the supplier role in
+        the same company, otherwise 422. getArticle, findArticleBySku and this response return the facts
+        as commercial. An absent or foreign Article produces the same 404. Request bodies are limited to 4096 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: ../schemas/set-article-commercial-v1.json }
+            example:
+              expected_revision: 1
+              kind: bought_in_part
+              sales_price: { amount: '18.9', currency: EUR, per: { value: '1', unit: EA } }
+              purchase_price: { amount: '7.25', currency: EUR, per: { value: '1', unit: EA } }
+              preferred_supplier: { partner_id: 7d0c7a3e-63a1-4d61-9a43-5f1f6c2b9e10, lead_time_days: 14 }
+      responses:
+        '200':
+          description: The Article with its new revision and commercial facts.
+          content:
+            application/json:
+              schema: { $ref: ../schemas/article-v1.json }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '500': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles:catalog:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -1977,9 +2019,10 @@ paths:
         Replace the name and optionally the non-address fields of an existing
         profile at the expected partner revision. Requires `master-data.partner.details.write`.
         Code, identity, roles and addresses are unchanged. Omitting profile_details
-        or sending null preserves all profile fields. A stale revision or an
-        attempt to edit profile fields on a partner without a profile returns 409
-        and makes no change.
+        or sending null preserves all profile fields. A partner without a profile
+        gets one from its first profile_details, built from its current billing and
+        delivery addresses. A stale revision, or profile_details for a partner with
+        neither a profile nor addresses, returns 409 and makes no change.
       requestBody:
         required: true
         content:

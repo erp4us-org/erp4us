@@ -37,6 +37,7 @@ pub(crate) fn router(
     Router::new()
         .merge(crate::classification::routes(auth.clone()))
         .merge(article_management::routes(&auth))
+        .merge(crate::article_commercial::routes(&auth))
         .merge(article_catalog::routes(&auth))
         .merge(identity_directory::routes(&auth, session.clone(), users))
         .merge(crate::article_substitution::routes(&auth))
@@ -297,7 +298,7 @@ async fn ready(State(store): State<Store>) -> StatusCode {
 }
 
 #[derive(Serialize)]
-struct ArticleView {
+pub(crate) struct ArticleView {
     id: Uuid,
     tenant_id: Uuid,
     organization_id: Uuid,
@@ -308,6 +309,8 @@ struct ArticleView {
     created_at: OffsetDateTime,
     sku: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commercial: Option<crate::article_commercial::Commercial>,
 }
 
 impl From<Article> for ArticleView {
@@ -322,6 +325,7 @@ impl From<Article> for ArticleView {
             created_at: article.created_at,
             sku: article.sku,
             name: article.name,
+            commercial: article.commercial,
         }
     }
 }

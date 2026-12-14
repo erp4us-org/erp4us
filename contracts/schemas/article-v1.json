@@ -12,6 +12,7 @@
     "revision": { "type": "integer", "minimum": 1 },
     "created_at": { "type": "string", "format": "date-time" },
     "sku": { "$ref": "register-article-v1.json#/properties/sku" },
-    "name": { "$ref": "register-article-v1.json#/properties/name" }
+    "name": { "$ref": "register-article-v1.json#/properties/name" },
+    "commercial": { "$ref": "article-commercial-v1.json" }
   }
 }

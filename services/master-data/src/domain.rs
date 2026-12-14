@@ -56,6 +56,9 @@ pub(crate) struct Article {
     /// active, regular Article.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) management: Option<crate::article_management::Management>,
+    /// Absent until someone sets the Article kind, prices or preferred supplier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) commercial: Option<crate::article_commercial::Commercial>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +111,7 @@ impl Article {
             sku,
             name,
             management: None,
+            commercial: None,
         })
     }
 }
