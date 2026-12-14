@@ -1,4 +1,6 @@
-//! Released material definitions and immutable measured KG actuals.
+//! Released material definitions, planned requirements and immutable measured KG actuals.
+
+mod planning;
 
 use crate::{
     App,
@@ -9,7 +11,7 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
-    routing::get,
+    routing::{get, post, put},
 };
 use erp4us_article_catalog::NewDocumentUse;
 use erp4us_identity::Scope;
@@ -29,12 +31,21 @@ const COMPLETE: &str = "manufacturing.measured-run.complete";
 const SCHEMA: i32 = 1;
 const MAX_INPUTS: usize = 16;
 const MAX_RESIDUES: usize = 8;
+const MICROS_PER_UNIT: u128 = 1_000_000;
 
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route(
             "/v2/manufacturing/measured-definitions/{sku}/{revision}",
             get(get_definition).put(release),
+        )
+        .route(
+            "/v2/manufacturing/measured-definitions/{sku}/{revision}/planned-yield",
+            put(planning::set_yield),
+        )
+        .route(
+            "/v2/manufacturing/measured-definitions/{sku}/{revision}/requirements:preview",
+            post(planning::preview),
         )
         .route(
             "/v2/manufacturing/measured-runs/{run_id}/completion",
@@ -67,26 +78,32 @@ struct Quantity {
 
 impl Quantity {
     fn micros(&self) -> Option<u128> {
-        let (whole, fraction) = match self.value.split_once('.') {
-            Some((whole, fraction)) if !fraction.is_empty() && !fraction.ends_with('0') => {
-                (whole, fraction)
-            }
-            Some(_) => return None,
-            None => (self.value.as_str(), ""),
-        };
-        if self.unit != "KG"
-            || !(1..=18).contains(&whole.len())
-            || (whole != "0" && whole.starts_with('0'))
-            || fraction.len() > 6
-            || !whole
-                .bytes()
-                .chain(fraction.bytes())
-                .all(|b| b.is_ascii_digit())
-        {
+        if self.unit != "KG" {
             return None;
         }
-        format!("{whole}{fraction:0<6}").parse().ok()
+        decimal_micros(&self.value)
     }
+}
+
+fn decimal_micros(value: &str) -> Option<u128> {
+    let (whole, fraction) = match value.split_once('.') {
+        Some((whole, fraction)) if !fraction.is_empty() && !fraction.ends_with('0') => {
+            (whole, fraction)
+        }
+        Some(_) => return None,
+        None => (value, ""),
+    };
+    if !(1..=18).contains(&whole.len())
+        || (whole != "0" && whole.starts_with('0'))
+        || fraction.len() > 6
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    format!("{whole}{fraction:0<6}").parse().ok()
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
@@ -350,6 +367,7 @@ type CompletionRecord = Record<Actuals, Completion>;
 pub(crate) struct Records {
     definitions: Collection<DefinitionRecord>,
     completions: Collection<CompletionRecord>,
+    planned_yields: Collection<planning::YieldRecord>,
 }
 
 impl Records {
@@ -366,6 +384,7 @@ impl Records {
         Self {
             definitions: collection(db, "measured_run_definitions"),
             completions: collection(db, "measured_run_completions"),
+            planned_yields: collection(db, "measured_run_planned_yields"),
         }
     }
 }
@@ -472,16 +491,15 @@ async fn get_definition(
 ) -> Reply<Json<Definition>> {
     let scope = require(&app, &headers, READ)?;
     let (sku, revision) = path_key(&sku, &revision)?;
-    within(async {
-        read(
-            &app.measured_runs.definitions,
-            definition_key(scope, &sku, &revision),
-        )
+    let key = definition_key(scope, &sku, &revision);
+    within(async { released_definition(&app.measured_runs, key).await.map(Json) }).await
+}
+
+async fn released_definition(records: &Records, key: Document) -> Reply<Definition> {
+    read(&records.definitions, key)
         .await?
-        .map(|r| Json(r.view))
+        .map(|r| r.view)
         .ok_or_else(|| Api::not_found("No measured definition at this pin"))
-    })
-    .await
 }
 
 async fn release(
@@ -548,13 +566,10 @@ async fn complete(
         if let Some(record) = read(&records.completions, key.clone()).await? {
             return record.replay(scope.actor, &intent);
         }
-        let definition = read(
-            &records.definitions,
-            definition_key(scope, &intent.definition_sku, &intent.definition_revision),
-        )
-        .await?
-        .ok_or_else(|| Api::not_found("No measured definition at this pin"))?;
-        let materials = intent.measure(definition.view)?;
+        let definition_key =
+            definition_key(scope, &intent.definition_sku, &intent.definition_revision);
+        let definition = released_definition(records, definition_key).await?;
+        let materials = intent.measure(definition)?;
         let view = Completion {
             run_id,
             tenant_id: scope.tenant,

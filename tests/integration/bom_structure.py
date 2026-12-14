@@ -800,8 +800,7 @@ def main():
                     call, port, inventory, inventory_env, mongo, internal["inventory"],
                     (blank, finished, mass_only),
                 )
-                measured = measured_run.prove(call, md, port, inventory, inventory_env, mongo,
-                                              internal["inventory"])
+                 measured = measured_run.prove(call, md, port, inventory, inventory_env, mongo, internal)
                 reads = {
                     "directory": (f"{BOMS}?limit=100", READER),
                     "detail": (f"{BOMS}/MACHINE-A/A?include=article-status", AUTHOR),

@@ -408,6 +408,29 @@ def check_stock_run_apis(manufacturing, inventory):
         assert not schema.is_valid(posting | {"movements": [movements[0], movements[1] | {"quantity": bad_quantity}]})
 
 
+def check_measured_planning_contract(manufacturing):
+    root = "/v2/manufacturing/measured-definitions/{sku}/{revision}"
+    allowance = manufacturing["paths"][root + "/planned-yield"]["put"]
+    preview = manufacturing["paths"][root + "/requirements:preview"]["post"]
+    assert allowance["operationId"] == "setMeasuredPlannedYield"
+    assert preview["operationId"] == "previewMeasuredRequirements"
+
+    def request(operation):
+        body = operation["requestBody"]["content"]["application/json"]["schema"]
+        return Draft202012Validator({**body, "components": manufacturing["components"]})
+
+    set_yield = request(allowance)
+    for rate in ("0.000001", "0.7", "1"):
+        set_yield.validate({"planned_yield": rate})
+    for bad in (0.7, None, "0", "0.70", "0.0000001", "1.01", "70", "0.7\n"):
+        assert not set_yield.is_valid({"planned_yield": bad})
+    target = request(preview)
+    target.validate({"target_output": {"value": "70.25", "unit": "KG"}})
+    for value, unit in (("70", "EA"), ("70000", "G"), (70, "KG"), ("70.0000001", "KG")):
+        assert not target.is_valid({"target_output": {"value": value, "unit": unit}})
+    assert not target.is_valid({"target_output": {"value": "70", "unit": "KG"}, "planned_yield": "0.8"})
+
+
 def check_stock_threshold_api(inventory):
     path = "/v1/inventory/warehouses/{warehouse_id}/stock-threshold"
     assert set(inventory["paths"][path]) == {"get"}
@@ -1138,7 +1161,9 @@ def check_article_reader(api, response_schema, previous):
 
 validate_url(OPENAPI.as_uri())
 validate_url((ROOT / "openapi/manufacturing-v1.yaml").as_uri())
-validate_url((ROOT / "openapi/manufacturing-v2.yaml").as_uri())
+manufacturing_v2_path = ROOT / "openapi/manufacturing-v2.yaml"
+validate_url(manufacturing_v2_path.as_uri())
+check_measured_planning_contract(yaml.safe_load(manufacturing_v2_path.read_text()))
 validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())

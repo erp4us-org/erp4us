@@ -88,7 +88,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/PlannedYield' }
         '201': { $ref: '#/components/responses/PlannedYield' }
-        '400': { description: Invalid scope, path key or JSON }
+        '400': { description: 'Invalid scope, path key or JSON' }
         '401': { description: Invalid or missing token }
         '403': { description: Required Manufacturing grant denied }
         '404': { description: Definition absent in the verified scope }
@@ -132,14 +132,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/MeasuredRequirement' }
-        '400': { description: Invalid scope, path key or JSON }
+        '400': { description: 'Invalid scope, path key or JSON' }
         '401': { description: Invalid or missing token }
         '403': { description: Missing scoped read grant }
         '404': { description: Definition absent in the verified scope }
         '409': { description: Released definition has no configured planned yield }
         '413': { description: Body too large }
         '415': { description: Expected application/json }
-        '422': { description: Invalid target quantity or unit, incompatible output increment, or gross result outside the quantity range }
+        '422': { description: 'Invalid target quantity or unit, incompatible output increment, or gross result outside the quantity range' }
         '503': { description: Evidence unavailable }
   /v2/manufacturing/measured-runs/{run_id}/completion:
     parameters:

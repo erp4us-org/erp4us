@@ -1,6 +1,6 @@
 - id: MFG-001
   title: Reconcile measured outputs rather than assumed yield
-  description: Record actual inputs, measured yields and unexplained differences at each revisioned production stage separately from plan.
+  description: Preview gross demand from a revision-pinned planned yield and record actual inputs, measured yields and unexplained differences separately.
   rationale: A single finished-item quantity loses co-product and waste evidence.
   type: business
   domain: MFG
@@ -20,6 +20,9 @@
   - UOM-001
   milestone: M4
   acceptance:
+  - For a single-input stage targeting 70 kg of good output at 70% planned yield, preview 100 kg gross input
+    at the released definition revision. Round up once to the pinned input increment when needed. Deny
+    out-of-scope callers and leave stock, ledger and actuals unchanged. A service-only order requires no material preview.
   - For 100 kg input record 70 kg recovery and 25 kg residue; show 5 kg variance without silently changing either
     output.
   - For a partial batch, post authorized actual consumption, outputs, scrap and rework with exact item units and
@@ -41,10 +44,14 @@
   issues:
   - 46
   - 441
-  prs: []
-  contracts: []
-  tests: []
+  - 608
+  prs:
+  - 609
+  contracts:
+  - contracts/openapi/manufacturing-v2.yaml
+  tests:
+  - tests/integration/measured_run_workflow.py
   evidence: []
   questions:
   - What tolerances require approval?
-  revision: 2
+  revision: 3
