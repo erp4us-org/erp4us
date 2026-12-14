@@ -3,6 +3,7 @@ mod domain;
 mod priced_product_seed;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 mod run_release;
+mod stock_run;
 mod structure;
 
 use axum::{
@@ -47,6 +48,7 @@ struct App {
     catalogs: Collection<Record>,
     boms: Collection<structure::model::BomDoc>,
     claims: Collection<Document>,
+    stock_runs: Collection<stock_run::Saved>,
 }
 
 #[tokio::main]
@@ -133,6 +135,7 @@ async fn serve(database: Database) -> io::Result<()> {
     let catalogs = database.collection("catalogs");
     let boms = database.collection("bom_revisions");
     let claims = database.collection("bom_pin_claims");
+    let stock_runs = stock_run::records(&database);
     structure::store::ensure_indexes(&boms)
         .await
         .map_err(storage_failure)?;
@@ -152,6 +155,7 @@ async fn serve(database: Database) -> io::Result<()> {
         .route("/v1/manufacturing/requirements:preview", post(plan))
         .merge(bom::routes())
         .merge(structure::routes())
+        .merge(stock_run::routes())
         .layer(middleware::from_fn(
             |request: Request, next: Next| async move {
                 let mut response: Response = next.run(request).await;
@@ -165,6 +169,7 @@ async fn serve(database: Database) -> io::Result<()> {
             catalogs,
             boms,
             claims,
+            stock_runs,
         });
     #[cfg(feature = "preview-execution-proof")]
     let router = match execution_routes {

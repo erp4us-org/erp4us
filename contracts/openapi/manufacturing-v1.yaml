@@ -1,11 +1,58 @@
 openapi: 3.1.0
 info:
   title: erp4us Manufacturing planning
-  version: 1.1.0
+  version: 1.2.0
   description: Gross planning against a stored, revisioned manufacturing structure, plus proposed synthetic run release and measurement contracts, plus revision-aware BOM authoring, multi-level explosion and where-used navigation (additive in 1.1.0). Manufacturing does not post stock.
 security:
   - AccessToken: []
 paths:
+  /v1/manufacturing/stock-runs/{run_id}/completion:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: run_id, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getStockRunCompletion
+      description: Requires manufacturing.production-run.read. Read immutable completion evidence in the verified scope. This is not Inventory posting evidence.
+      responses:
+        '200': { $ref: '#/components/responses/StockRunCompletion' }
+        '400': { description: Invalid scope or run ID }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing read permission }
+        '404': { description: No completion in the verified scope }
+        '503': { description: Completion evidence unavailable }
+    post:
+      operationId: recordStockRunCompletion
+      description: >
+        Requires manufacturing.production-run.read and manufacturing.production-run.complete.
+        Provide a non-nil run ID, a released authored BOM SKU/revision and its exact version, and
+        the warehouse and bin where this batch is to be posted. This standalone run has no Sales plan
+        or reservations. Each direct input is measured independently in whole EA and must equal the
+        released pieces per output times the planned batch size. A raw leaf with no BOM revision
+        retains null; a subassembly must use its exact pinned revision. Planned and good output
+        are positive; the explicit unexplained good-output shortfall equals planned minus good.
+        It is expressed in output EA and is not mass balance, scrap, residue or a stock movement.
+        One completion per scoped run ID; only the same actor and exact intent (regardless of input
+        order) can replay it. A new physical batch needs a new run ID. No Inventory effects occur here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf: [{ $ref: '#/components/schemas/StockRunActuals' }]
+              unevaluatedProperties: false
+      responses:
+        '201': { $ref: '#/components/responses/StockRunCompletion' }
+        '200': { $ref: '#/components/responses/StockRunCompletion' }
+        '400': { description: Invalid scope, run ID or JSON }
+        '401': { description: Missing or invalid access token }
+        '403': { description: Missing read or completion permission }
+        '404': { description: No released authored BOM at this pin in the verified scope }
+        '409': { description: BOM version changed or run ID already used for a different intent or actor }
+        '413': { description: Body too large }
+        '415': { description: Expected application/json }
+        '422': { description: Unsupported unit, identity, quantity or variance, or measurements do not match the pinned batch inputs }
+        '503': { description: Storage or confirmed outcome unavailable; read by run ID or retry exactly }
   /v1/manufacturing/products:
     get:
       operationId: listManufacturingProducts
@@ -529,6 +576,20 @@ components:
     Tenant: { name: X-Erp4us-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
     Organization: { name: X-Erp4us-Organization, in: header, required: true, schema: { type: string, format: uuid } }
   responses:
+    StockRunCompletion:
+      description: Immutable scoped completion evidence
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/StockRunActuals'
+              - type: object
+                required: [run_id, tenant_id, organization_id, recorded_by]
+                properties:
+                  run_id: { type: string, format: uuid }
+                  tenant_id: { type: string, format: uuid }
+                  organization_id: { type: string, format: uuid }
+                  recorded_by: { type: string, format: uuid }
     BomRevision:
       description: Saved immutable planning definition. Use its exact SKU and revision to preview requirements.
       content:
@@ -576,6 +637,41 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/RecordedProductionRunCompletion' }
   schemas:
+    StockRunActuals:
+      type: object
+      required: [sku, revision, bom_version, warehouse_id, location_id, unit, planned_output, good_output, unexplained_shortfall, inputs]
+      properties:
+        sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+        revision: { $ref: '#/components/schemas/StockRunRevision' }
+        bom_version: { type: integer, format: int64, minimum: 1 }
+        warehouse_id: { type: string, format: uuid }
+        location_id: { type: string, format: uuid }
+        unit: { const: EA }
+        planned_output: { $ref: '#/components/schemas/StockRunPieces' }
+        good_output: { $ref: '#/components/schemas/StockRunPieces' }
+        unexplained_shortfall: { type: string, pattern: '^(0|[1-9][0-9]{0,5})$' }
+        inputs:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: object
+            additionalProperties: false
+            required: [sku, revision, quantity]
+            properties:
+              sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+              revision:
+                oneOf:
+                  - { $ref: '#/components/schemas/StockRunRevision' }
+                  - { type: 'null' }
+              quantity: { $ref: '#/components/schemas/StockRunPieces' }
+    StockRunPieces:
+      type: string
+      pattern: '^([1-9][0-9]{0,5}|1000000)$'
+    StockRunRevision:
+      type: string
+      pattern: '^[A-Za-z0-9._-]{1,32}$'
+      not: { enum: ['.', '..'] }
     ArticleSku:
       $ref: '../schemas/register-article-v1.json#/properties/sku'
     BomRevisionCode:
