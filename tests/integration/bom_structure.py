@@ -7,6 +7,7 @@ carries a real signed token. Usage, from the repository root:
     cargo build -p manufacturing -p master-data -p inventory && python3 tests/integration/bom_structure.py
 """
 
+from http import HTTPStatus
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from contextlib import contextmanager
@@ -561,7 +562,8 @@ def access_checks(call):
         (404, READER, B, True),
     ):
         status, headers, body = call("POST", PLAN, command, subject=subject, scope=scope, bearer=bearer)
-        assert (status, body) == (expected, b""), (expected, status, body)
+        problem = {"type": "about:blank", "title": HTTPStatus(expected).phrase, "status": expected}
+        assert (status, body) == (expected, problem), (expected, status, body)
         assert headers.get("cache-control") == "no-store", expected
         assert headers.get("www-authenticate") == ("Bearer" if expected == 401 else None), expected
 
