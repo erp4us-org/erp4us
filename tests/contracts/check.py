@@ -1138,6 +1138,7 @@ def check_article_reader(api, response_schema, previous):
 
 validate_url(OPENAPI.as_uri())
 validate_url((ROOT / "openapi/manufacturing-v1.yaml").as_uri())
+validate_url((ROOT / "openapi/manufacturing-v2.yaml").as_uri())
 validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())
@@ -1170,6 +1171,7 @@ validate_url((ROOT / "openapi/diagnostics-runtime-preview-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/sales-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/documents-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/inventory-v1.yaml").as_uri())
+validate_url((ROOT / "openapi/inventory-v2.yaml").as_uri())
 validate_url((ROOT / "openapi/procurement-v1.yaml").as_uri())
 procurement_v2_path = ROOT / "openapi/procurement-v2.yaml"
 validate_url(procurement_v2_path.as_uri())
