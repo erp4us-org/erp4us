@@ -1,4 +1,4 @@
-use super::{Reject, stock, store};
+use super::{Reject, stock, stock_run, store};
 use erp4us_identity::Scope;
 use mongodb::{
     ClientSession, Database, IndexModel,
@@ -51,6 +51,7 @@ impl Stream {
                 "preview-opening",
                 "purchase-receipt",
                 "production-posting",
+                stock_run::MOVEMENT_KIND,
                 "dispatch-posting",
             ],
         }
@@ -392,6 +393,35 @@ impl Movement {
     fn physical(document: &Document, key: &Document, kind: String, at: DateTime) -> Result<Self> {
         let quantity = document.get_i32("quantity").map_err(Error::custom)?;
         let location_id = uuid(document, "locationId")?;
+        if kind == stock_run::MOVEMENT_KIND {
+            let invalid = || Error::custom("Invalid standalone production movement");
+            let location_id = location_id.ok_or_else(invalid)?;
+            let movement_id = uuid(key, "movementId")?.ok_or_else(invalid)?;
+            let posting_id = uuid(document, "postingId")?.ok_or_else(invalid)?;
+            if quantity == 0 || uuid(document, "runId")?.is_none() {
+                return Err(invalid());
+            }
+            let bin = || Endpoint {
+                location_id: Some(location_id),
+                warehouse_id: None,
+            };
+            return Ok(Self {
+                kind: "production-posting".into(),
+                recorded_at: timestamp(at)?,
+                actor: string(document, "actor")?,
+                item: Item::read(key.get_document("stock").map_err(Error::custom)?)?,
+                unit: "EA",
+                quantity: quantity.to_string(),
+                warehouse_delta: quantity.to_string(),
+                source: (quantity < 0).then(bin),
+                destination: (quantity > 0).then(bin),
+                references: References {
+                    movement_id: Some(movement_id),
+                    posting_id: Some(posting_id),
+                    ..References::default()
+                },
+            });
+        }
         let source_location_id = uuid(document, "sourceLocationId")?;
         let receipt_id = uuid(key, "receiptId")?;
         let posting_id = uuid(document, "postingId")?;

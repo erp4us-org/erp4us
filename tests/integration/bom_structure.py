@@ -4,7 +4,7 @@ Runs the built Manufacturing and Master Data binaries against one disposable Mon
 replica set. Articles are registered through Master Data and every Manufacturing call
 carries a real signed token. Usage, from the repository root:
 
-    cargo build -p manufacturing -p master-data && python3 tests/integration/bom_structure.py
+    cargo build -p manufacturing -p master-data -p inventory && python3 tests/integration/bom_structure.py
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +23,7 @@ from urllib.parse import urlencode
 import identity_fixture as identity
 from article_pim import Client, master_data, percentile, register
 from fixture_mongo import fixture_replica_databases
+import stock_run_workflow as stock_run
 
 BINARY = Path(os.getenv("MANUFACTURING_BINARY", "target/debug/manufacturing")).resolve()
 TENANT, COMPANY_A, COMPANY_B = identity.TENANT, identity.ORGANIZATION, identity.OTHER_ORGANIZATION
@@ -757,12 +758,15 @@ def main():
     startup_errors()
     sdk_reader = build_sdk_reader()
     with TemporaryDirectory() as directory, fixture_replica_databases(
-        {"master": "master_data", "manufacturing": "manufacturing"}
+        {"master": "master_data", "manufacturing": "manufacturing", "inventory": "inventory"}
     ) as (uris, mongo, internal):
         identity.DIRECTORY = Path(directory) / "identity"
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
         identity.initialize()
         manufacturing_policy(directory)
+        inventory, inventory_env = stock_run.inventory_settings(
+            uris["inventory"], stock_run.grants(directory),
+        )
         with master_data(uris["master"], directory, None) as md_port:
             md = Client(md_port)
             with manufacturing(uris["manufacturing"], md_port, directory) as port:
@@ -778,6 +782,21 @@ def main():
                 directory_checks(call)
                 article_read_checks(call, md)
                 sdk_reads(sdk_reader, port, directory)
+                for code in ("EA", "KG"):
+                    md.ok(201, "POST", "/v1/units:register", {"code": code}, subject="synthetic-writer")
+                for sku in ("RAW-BAR", "Z-CAP", "CUT-BLANK", "FINISHED-SHAFT", "MASS-ONLY"):
+                    article = register(md, sku, sku)
+                    unit = "KG" if sku == "MASS-ONLY" else "EA"
+                    md.ok(201, "POST", f"/v1/articles/{article['id']}/unit-roles",
+                          {"expected_revision": 0, "stock": {"unit": unit, "increment": "1"}},
+                          subject="synthetic-writer")
+                blank = author(call, "CUT-BLANK", "A", [("RAW-BAR", 1, None), ("Z-CAP", 1, None)])
+                finished = author(call, "FINISHED-SHAFT", "B", [("CUT-BLANK", 1, "A")])
+                mass_only = author(call, "MASS-ONLY", "A", [("RAW-BAR", 1, None), ("Z-CAP", 1, None)])
+                runs = stock_run.prove_stock_runs(
+                    call, port, inventory, inventory_env, mongo, internal["inventory"],
+                    (blank, finished, mass_only),
+                )
                 reads = {
                     "directory": (f"{BOMS}?limit=100", READER),
                     "detail": (f"{BOMS}/MACHINE-A/A?include=article-status", AUTHOR),
@@ -787,10 +806,13 @@ def main():
                 snapshot = {key: expect(call, 200, "GET", path, subject=actor)
                             for key, (path, actor) in reads.items()}
         # Restart both owners: released structures, drafts and live facts survive and answer identically.
+        stock_run.recover_inventory(inventory, inventory_env, runs)
         with master_data(uris["master"], directory, None, log="master-data-restart.log") as md_port:
             with manufacturing(uris["manufacturing"], md_port, directory, "restart.log",
                                stop_signal=signal.SIGINT) as port:
                 call = Client(port)
+                for run, recorded, _ in runs:
+                    assert stock_run.measure_expect(call, "GET", run, 200) == recorded
                 for key, (path, actor) in reads.items():
                     assert expect(call, 200, "GET", path, subject=actor) == snapshot[key], key
                 assert expect(call, 200, "GET", f"{BOMS}/KIT/B", subject=AUTHOR)["status"] == "draft"

@@ -103,7 +103,7 @@ async fn bounded<T>(operation: impl Future<Output = MongoResult<T>>) -> Result<T
     bounded_with(operation, storage_status).await
 }
 
-fn storage_status(error: mongodb::error::Error) -> StatusCode {
+pub(super) fn storage_status(error: mongodb::error::Error) -> StatusCode {
     match error.get_custom::<Reject>() {
         Some(Reject::Missing) => StatusCode::NOT_FOUND,
         Some(Reject::Conflict) => StatusCode::CONFLICT,
@@ -112,7 +112,7 @@ fn storage_status(error: mongodb::error::Error) -> StatusCode {
     }
 }
 
-async fn bounded_with<T, E: From<StatusCode>>(
+pub(super) async fn bounded_with<T, E: From<StatusCode>>(
     operation: impl Future<Output = MongoResult<T>>,
     classify: impl FnOnce(mongodb::error::Error) -> E,
 ) -> Result<T, E> {

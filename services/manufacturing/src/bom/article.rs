@@ -6,8 +6,11 @@ use erp4us_article_catalog::{
 use erp4us_identity::Scope;
 use erp4us_owner_http::{
     Method, Request,
-    hyper_transport::{Error as TransportError, Peer},
+    hyper_transport::{
+        Error as TransportError, JsonResponseError, Peer, check_no_store_json_response,
+    },
 };
+use serde::Deserialize;
 use std::{collections::BTreeMap, env, sync::OnceLock, time::Duration};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -51,6 +54,65 @@ fn owner_status(error: ClientError<TransportError>) -> StatusCode {
         ClientError::Owner(OwnerError::Forbidden) => StatusCode::FORBIDDEN,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+#[derive(Deserialize)]
+struct StockRoles {
+    article_id: Uuid,
+    tenant_id: Uuid,
+    organization_id: Uuid,
+    revision: i32,
+    stock: StockUnit,
+}
+
+#[derive(Deserialize)]
+struct StockUnit {
+    unit: String,
+    increment: String,
+}
+
+/// Read the stock configuration of the exact Article pinned by the BOM.
+/// A BOM expressed in EA is not by itself evidence that this Article stocks in EA.
+pub(crate) async fn whole_ea_revision(
+    bearer: &HeaderValue,
+    scope: Scope,
+    article: Uuid,
+) -> Result<i32, StatusCode> {
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let limit = 4096;
+    let reply = peer()
+        .ok_or(unavailable)?
+        .send(
+            bearer,
+            owner_scope(scope),
+            Request {
+                method: Method::Get,
+                path: format!("/v1/articles/{article}/unit-roles"),
+                query: None,
+                body: None,
+            },
+            limit,
+            &[200],
+        )
+        .await;
+    let roles: StockRoles =
+        check_no_store_json_response(reply, limit, &[200]).map_err(|error| match error {
+            JsonResponseError::Status(401) => StatusCode::UNAUTHORIZED,
+            JsonResponseError::Status(403) => StatusCode::FORBIDDEN,
+            JsonResponseError::Status(404) => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => unavailable,
+        })?;
+    if roles.article_id != article
+        || roles.tenant_id != scope.tenant
+        || roles.organization_id != scope.organization
+        || roles.revision < 1
+    {
+        return Err(unavailable);
+    }
+    if roles.stock.unit != "EA" || roles.stock.increment != "1" {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    Ok(roles.revision)
 }
 
 /// The caller bounds the complete series of lookups with one deadline.
