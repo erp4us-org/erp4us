@@ -1,36 +1,43 @@
-# Proposed NovaMotion ship-complete dispatch v1
+# Ship-complete dispatch v1
 
-The dispatcher requests all ten `NM-1000/A` modules for the confirmed Atlas line under explicit ship-complete terms. Sales owns the dispatch record and Inventory owns physical posting. This draft covers only the synthetic policy in the [execution proposal](../docs/rfc/novamotion-execution-preview.md#dispatch-and-evidence) for [#119](https://github.com/erp4us-org/erp4us/issues/119). [#51](https://github.com/erp4us-org/erp4us/issues/51)'s `6 + 4` shipment, carrier/customer acceptance and later return remain separate contracts. A partial receipt never grants partial shipment terms. A service-only order has no eligible stock dispatch.
+A dispatcher ships **all** outstanding pieces of a confirmed Sales line that was confirmed with
+`shipment_terms: "ship-complete"`. Sales owns the dispatch record; Inventory owns the stock posting.
+Partial shipment, carrier handoff, customer acceptance and returns are not part of this contract.
 
-The exclusive disposable Automation profile uses the same interfaces for all three `NM2-AUT-00002/A` assemblies on the original `NM2-AUT-CUSTOMER-002` line, with explicit ship-complete terms frozen at confirmation. Inventory requires the exact persisted final-run posting behind that line's current hold in the Automation warehouse. Release, completion, stock posting and dispatch are separate steps. Sales' `shipped` state records the dispatch stock posting; it does not record delivery or proof of delivery. The profile uses the existing dispatch roles with a separate scoped dispatcher and must not share a broker with the legacy execution workers: the v1 durable filters are tenant-wide. No production-result relay is required by this flow; Inventory verifies its own committed production record in the dispatch transaction.
+## HTTP (Sales)
 
-## Sales intent and recovery
+`POST` and `GET /v1/sales/orders/{order_id}/lines/{line_id}/dispatch` – see
+[openapi/sales-v1.yaml](openapi/sales-v1.yaml) and
+[examples/sales/novamotion-ship-complete-v1.json](examples/sales/novamotion-ship-complete-v1.json).
 
-The [Sales API](openapi/sales-v1.yaml) proposes `POST` and `GET` on `/v1/sales/orders/{order_id}/lines/{line_id}/dispatch`. Authorize the tenant, organization and actor before lookup, treating the two headers as scope selectors. Use current Sales read permission for `GET` and both read and the proposed dispatch permission for `POST`; a request cannot grant itself either. The path identifies the line, and the body binds the action to a caller-generated command ID, the expected confirmed order revision and the exact number of pieces. The owner obtains the ship-complete term, product pin and full outstanding quantity from persisted scoped records. A line with no such term is ineligible. The request cannot supply terms, warehouse, stock evidence, actor, commercial snapshot or posting evidence.
+The body carries a caller-generated command ID, the expected confirmed order revision and the exact
+number of pieces. Sales reads the ship-complete term, product pin and outstanding quantity from its
+own records.
 
-- `409 order_changed`: stale expected revision. `409 dispatch_ineligible`: unconfirmed or ineligible line. `409 ship_complete_required`: the submitted quantity differs from all outstanding pieces. For six against the Atlas line's ten, neither a Sales intent nor an Inventory command is saved.
-- `202 pending`: Sales atomically committed one immutable intent, the authorized actor and the pending Inventory command. Acknowledge the action without implying physical shipment. Enforce uniqueness by scoped order/line and by scoped command ID. Repeating the same ID, selectors, expected revision and quantity as the original currently authorized actor returns `200` with the dispatch's current state. A changed command or actor conflicts (`409 dispatch_conflict`). This retry does not publish or post a second dispatch.
-- `GET` reopens the scoped record after an uncertain response or new sign-in without reissuing an action. `pending` means no matching committed posting has been accepted by Sales. Only `shipped` includes the Inventory `posting_id` and its UTC `posted_at` timestamp. For an uncertain `503` on submission, use `GET` or an identical retry; neither a timeout nor a broker acknowledgement establishes shipment.
+- `202 pending` – intent and the Inventory command are committed together. An identical retry by the
+  same actor returns `200` with the current state; a changed command returns `409 dispatch_conflict`.
+- `409 order_changed` (stale revision), `409 dispatch_ineligible`, `409 ship_complete_required`
+  (quantity is not the full outstanding quantity).
+- `GET` returns `pending` or `shipped`; only `shipped` includes Inventory's `posting_id` and
+  `posted_at`. A timeout or broker ack never means shipped.
 
-See the [HTTP example](examples/sales/novamotion-ship-complete-v1.json).
+## Messages
 
-## Durable handoff and committed result
+| Message | Subject | Stream |
+|---|---|---|
+| [Ship-complete command](schemas/nats-inventory-dispatch-ship-complete-v1.json) (Sales → Inventory) | `v1.business.<tenant>.inventory.command.dispatch.ship-complete.v1` | `ERP4US_BUSINESS_COMMANDS_V1` |
+| [Stock posted](schemas/nats-inventory-dispatch-stock-posted-v1.json) (Inventory → Sales) | `v1.business.<tenant>.inventory.event.dispatch.stock-posted.v1` | `ERP4US_BUSINESS_EVENTS_V1` |
 
-Both messages use the [versioned NATS protocol](../docs/specifications/nats-messaging.md), exact protocol and schema ranges `[1.0.0, 1.0.0]` and an exact tenant filter. Each receiver requires an authorized publisher principal and independently verifies the receiving operation and organization against scoped owner records. The body is limited to 7 KiB. Only validated, immutable outbox bytes are published with the original `Nats-Msg-Id`, and an outbox advances only after broker acknowledgement. Operator replay preserves the subject, envelope and business identities; only the transport deduplication header takes the protocol's replay form.
+Envelope and headers follow [nats-messaging](../docs/specifications/nats-messaging.md); bodies are
+at most 7 KiB, quantities are whole `EA` from 1 to 1000. Both sides publish from the outbox.
 
-| Message | Subject | Stream | Owner boundary |
-|---|---|---|---|
-| [Ship-complete command](schemas/nats-inventory-dispatch-ship-complete-v1.json) ([wire example](examples/nats/inventory-dispatch-ship-complete-v1.json)) | `v1.business.<tenant-uuid>.inventory.command.dispatch.ship-complete.v1` | `ERP4US_BUSINESS_COMMANDS_V1` | Sales (`erp4us.sales`) issues the command for its saved intent; Inventory receives it and decides whether to post. |
-| [Stock posted](schemas/nats-inventory-dispatch-stock-posted-v1.json) ([wire example](examples/nats/inventory-dispatch-stock-posted-v1.json)) | `v1.business.<tenant-uuid>.inventory.event.dispatch.stock-posted.v1` | `ERP4US_BUSINESS_EVENTS_V1` | Inventory (`erp4us.inventory`) attests to its committed posting; Sales receives it for its saved intent. |
+## Rules
 
-The command's fresh `messageId` begins a new correlation, with no causation ID. Its UTC timestamp is the Sales request time. The Sales-assigned `dispatchId` is independent of both the HTTP command ID and the wire message ID. The payload identifies the exact order/line, original Sales `confirmationEventId`, pinned SKU and product revision, and full quantity as canonical decimal whole `EA` from 1 through 1000. Confirm the exact reservation's original confirmation, line, pin and quantity locally. A source label or originating actor in the envelope is attribution, never proof of a principal, delegated authority or current stock.
-
-Inside its own transaction, Inventory derives the warehouse and verifies that the line's currently eligible hold equals the full request and has verified physical backing. If ownership or backing cannot be established, or posting would leave insufficient on-hand stock to cover other holds and free availability, it makes no posting. Free stock, expected receipts, another line's or parent's hold and earlier reports of allocated stock cannot satisfy the check. Posting atomically reduces physical on-hand, clears the line's hold, leaves free availability unchanged, and commits the ledger movement, deduplication record and result outbox. Serialize the writes with other stock and reservation updates. Acknowledge the command only after committing the effect and inbox, or after proving an exact replay of an already committed outcome.
-
-The result has a fresh `messageId` and a distinct Inventory-assigned `postingId`. It repeats the exact dispatch tuple from the command, carries the original verified dispatcher for attribution, uses the command message ID as `causationId`, propagates its correlation and records Inventory's UTC posting instant. It reports the one fully posted quantity, without warehouse, stock balances, prices or customer data. Sales checks the authorized Inventory source and scope, exact pending dispatch tuple, actor and causal IDs before committing its inbox and `shipped` record together. That record is evidence of the physical stock posting; it does not attest to carrier handoff or customer acceptance.
-
-Both owners check the original scoped message identity and the scoped dispatch business key. Inventory also enforces the scoped order/line uniqueness for the posting. Sales binds the one accepted scoped posting ID to its dispatch. Exact replay changes neither owner even after the broker deduplication window. Conflicting IDs, changed content and mismatched outcomes cannot advance the stock or Sales state. Retry transient missing evidence or dependency failures with bounded backoff. A known short hold is a denial; do not wait for later production or receipts and automatically ship. Require a durable redacted quarantine reference before terminating a denied, invalid, conflicting or exhausted delivery. An unresolved result leaves Sales pending; no replacement, terminal failure, override or repair operation is defined here.
-
-## Compatibility and approval
-
-This is additive: the isolated proof accepts optional `shipment_terms: "ship-complete"` on draft creation and exposes the term on the order line when saved. Confirmation freezes the term; the confirmation event retains its existing schema. Earlier lines without a term remain ineligible. The isolated test uses the reviewed actors, exact publisher principals and tenant filters. Exhausted pending dispatch reconciliation and coordinated restore remain separate acceptance checks. Deploy matching receivers before enabling publication; a rollback must stop new intents and preserve saved intent, inbox, posting and outbox state for reconciliation. Static examples validate the representations; runtime tests verify authorization, delivery and posting.
+- Inventory posts only if the line's current hold equals the full requested quantity and is backed
+  by physical stock. Free stock, expected receipts and other lines' holds never count. Posting
+  reduces on-hand, clears the hold and writes the ledger movement, dedup record and result outbox
+  in one transaction. A short hold is a denial, not a wait.
+- The result's `causationId` is the command's message ID. Sales verifies source, scope, dispatch
+  tuple and actor before recording `shipped` with its inbox entry.
+- Both owners deduplicate by message ID and by dispatch business key; replays change nothing.
+- `shipped` records the stock posting, not delivery to the customer.
