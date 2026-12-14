@@ -534,7 +534,8 @@ def verify_session_names():
     status, headers, body = request(
         path, bearer=token(subject="unbound", actor_id=ACTOR, name="Robin Example"),
     )
-    assert status == 403 and headers["Cache-Control"] == "no-store" and body is None
+    assert status == 403 and headers["Cache-Control"] == "no-store"
+    assert headers.get_content_type() == "application/problem+json" and body["status"] == 403
     print("Verified session actor and scope names, scope denials and account switching passed")
 
 
