@@ -4,6 +4,7 @@ use crate::{
     delivery_date::DeliveryDate,
     material_plan::{canonical_id, canonical_uuid, pieces},
     purchase_batch::{Batch, ConfirmationLine, IssueFailure},
+    supplier_confirmation_mail::MailSource,
     terms::{RequestedDelivery, Supplier},
 };
 use mongodb::bson::DateTime;
@@ -34,7 +35,11 @@ pub(super) struct Command {
     supplier_code: String,
     confirmed_pieces: String,
     confirmed_delivery_date: String,
-    source_excerpt: String,
+    pub(super) source_excerpt: String,
+    // The verified source is persisted in the receipt. Keep the historical
+    // command shape readable by older binaries.
+    #[serde(default, skip_serializing)]
+    pub(super) mail_source: Option<MailSource>,
 }
 
 impl Command {
@@ -42,6 +47,10 @@ impl Command {
         let evidence =
             Confirmation::parse(&self.source_excerpt).map_err(|_| IssueFailure::Invalid)?;
         if self.expected_revision < 0
+            || self
+                .mail_source
+                .as_ref()
+                .is_some_and(|source| !source.valid())
             || !evidence.unrecognized_lines.is_empty()
             || evidence.supplier_code.value.as_ref() != Some(&self.supplier_code)
             || evidence.purchase_order_id.value != Some(target.purchase_order_id)
@@ -122,6 +131,8 @@ pub(super) struct Recorded {
     previous_confirmed_delivery_date: Option<String>,
     confirmed_delivery_date: String,
     recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mail_source: Option<MailSource>,
 }
 
 impl Recorded {
@@ -158,6 +169,10 @@ impl Recorded {
             || self.revision < 1
             || Some(self.revision) != command.expected_revision.checked_add(1)
             || self.confirmed_delivery_date != command.confirmed_delivery_date
+            || self
+                .mail_source
+                .as_ref()
+                .is_some_and(|source| !source.valid())
             || command.confirmed_pieces != ordered_pieces
             || delivery_date(&self.confirmed_delivery_date).is_none()
             || !(issued_at..=DateTime::now()).contains(&recorded_at)
@@ -185,6 +200,7 @@ impl State {
             recorded_at: now
                 .try_to_rfc3339_string()
                 .map_err(|_| IssueFailure::Unavailable)?,
+            mail_source: command.mail_source.clone(),
         })
     }
 }

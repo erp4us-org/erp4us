@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "documents"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "cfb",
@@ -1081,6 +1081,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mail-parser",
  "mongodb",
  "serde",
  "serde_json",
@@ -1125,6 +1126,16 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "encodify"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab7f638cb35e10aa08efd439d11ddcbeef7d52dd987c4956a6ff2cc1061020f3"
+dependencies = [
+ "memchr",
+ "simdutf8",
+]
 
 [[package]]
 name = "equivalent"
@@ -1514,6 +1525,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "foldhash",
+]
+
+[[package]]
+name = "hashify"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04a037b1848eada162d6534c206770180e6bfc0eaa97292250c3e7179d8b1f73"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2154,6 +2176,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mail-parser"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cf90f9a98c022f60db5c29f57aad3c844136cfd850dff03ddf4ddc692fea06d"
+dependencies = [
+ "encodify",
+ "hashify",
+ "memchr",
+ "simdutf8",
+]
+
+[[package]]
 name = "manufacturing"
 version = "0.2.0"
 dependencies = [
@@ -2609,7 +2643,7 @@ dependencies = [
 
 [[package]]
 name = "procurement"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "erp4us-identity",

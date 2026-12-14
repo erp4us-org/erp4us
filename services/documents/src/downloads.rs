@@ -6,8 +6,7 @@
 use crate::{
     content,
     http::{App, Reply, db_error, fail as problem, no_store, not_found, parse_json, parse_uuid},
-    model::{AuditRecord, GrantRecord, rfc3339},
-    storage::StorageError,
+    model::{AuditRecord, GrantRecord, VersionRecord, rfc3339},
     uploads::{audit, readable},
 };
 use axum::{
@@ -178,23 +177,7 @@ pub(crate) async fn redeem(
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
-    let bytes = match app.storage.get(&version.storage_key).await {
-        Ok(bytes) => bytes,
-        Err(StorageError::NotFound | StorageError::Exists) | Err(StorageError::Unavailable) => {
-            tracing::warn!("A released document object could not be read");
-            return Err(problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Document storage is unavailable",
-            ));
-        }
-    };
-    if content::sha256_hex(&bytes) != version.sha256 || bytes.len() as i64 != version.size_bytes {
-        tracing::error!("A released document failed its integrity check");
-        return Err(problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "The stored document failed its integrity check",
-        ));
-    }
+    let bytes = verified_bytes(&app, &version).await?;
     unexpired(&grant)?;
     let current = app
         .store
@@ -238,4 +221,22 @@ fn unexpired(grant: &GrantRecord) -> Reply<()> {
         return Err(problem(StatusCode::GONE, "The download grant expired"));
     }
     Ok(())
+}
+
+pub(crate) async fn verified_bytes(app: &App, version: &VersionRecord) -> Reply<Vec<u8>> {
+    let bytes = app.storage.get(&version.storage_key).await.map_err(|_| {
+        tracing::warn!("A released document object could not be read");
+        problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Document storage is unavailable",
+        )
+    })?;
+    if bytes.len() as i64 != version.size_bytes || content::sha256_hex(&bytes) != version.sha256 {
+        tracing::error!("A released document failed its integrity check");
+        return Err(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The stored document failed its integrity check",
+        ));
+    }
+    Ok(bytes)
 }

@@ -55,6 +55,7 @@ SHAPES = (
     ("POST", r"/v1/documents/[^/]+/links", "Document"),
     ("DELETE", r"/v1/documents/[^/]+/links/[^/]+/[^/?]+", "Document"),
     ("GET", r"/v1/documents/[^/]+/versions/\d+", "Version"),
+    ("GET", r"/v1/documents/[^/]+/versions/\d+/purchase-orders/[^/]+/mail-evidence", "PurchaseOrderMailEvidence"),
     ("POST", r"/v1/documents/[^/]+/versions/\d+/download-grants", "DownloadGrant"),
     ("POST", r"/v1/documents/categories", "Category"),
 )
@@ -127,10 +128,11 @@ def articles_outside_scope(mongo, uri, articles):
 
 
 @contextmanager
-def documents(uri, directory, s3, owners, *, log, upload_ttl=300, sweep=1, secret=None, storage_endpoint=None):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+def documents(uri, directory, s3, owners, *, log, upload_ttl=300, sweep=1, secret=None, storage_endpoint=None, port=None):
+    if port is None:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
     secret_file = Path(directory) / "documents-s3-secret"
     secret_file.write_text(secret or s3.secret_key)
     owners_file = Path(directory) / "owners.json"

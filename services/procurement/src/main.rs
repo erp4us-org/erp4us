@@ -20,6 +20,7 @@ mod receipt_projection;
 mod receipt_wire;
 mod store;
 mod supplier_confirmation;
+mod supplier_confirmation_mail;
 mod supplier_confirmation_store;
 mod supplier_quotes;
 mod terms;

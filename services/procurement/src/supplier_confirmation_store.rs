@@ -247,6 +247,8 @@ impl Store {
         session: &mut ClientSession,
     ) -> Result<Save, TransactionError<IssueFailure>> {
         let scope = scoped_plan(identity.into(), target.plan_id);
+        let mut stored_command = command.clone();
+        let mail_source = stored_command.mail_source.take();
         if let Some(record) = self
             .0
             .find_one(doc! {"scope": &scope, "command.command_id": command.command_id.to_string()})
@@ -257,7 +259,8 @@ impl Store {
             record.check().map_err(TransactionError::Rule)?;
             if record.actor_id != identity.actor
                 || record.target != target
-                || &record.command != command
+                || record.command != stored_command
+                || record.result.mail_source != mail_source
             {
                 return Err(TransactionError::Rule(IssueFailure::Conflict));
             }
@@ -276,7 +279,7 @@ impl Store {
             scope,
             target,
             actor_id: identity.actor,
-            command: command.clone(),
+            command: stored_command,
             result,
         };
         self.0.insert_one(&record).session(session).await?;

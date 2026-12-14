@@ -11,6 +11,7 @@ use crate::{
         Command, Confirmation, Recorded, Review, ReviewV2, State as ConfirmationState, StateV2,
         Target,
     },
+    supplier_confirmation_mail::DocumentsOwner,
     supplier_confirmation_store::{CommitmentEvidence, Save},
     terms::RequestedDelivery,
 };
@@ -32,7 +33,7 @@ use uuid::Uuid;
 const BODY_LIMIT: usize = 8 * 1024;
 const WRITE_PERMISSION: &str = "procurement.purchase-order.confirmation.write";
 
-pub(super) fn routes() -> Router<Api> {
+pub(super) fn routes(documents: Option<Arc<DocumentsOwner>>) -> Router<Api> {
     Router::new()
         .route(
             "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview",
@@ -40,7 +41,9 @@ pub(super) fn routes() -> Router<Api> {
         )
         .route(
             "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/{purchase_order_id}/lines/{purchase_line_id}/supplier-confirmation",
-            get(current).post(apply).layer(DefaultBodyLimit::max(BODY_LIMIT)),
+            get(current)
+                .post(move |state, path, request| apply(state, path, request, documents))
+                .layer(DefaultBodyLimit::max(BODY_LIMIT)),
         )
         .route(
             "/v2/procurement/proposals/by-plan/{plan_id}/purchase-orders/confirmation-preview",
@@ -367,15 +370,29 @@ async fn apply(
     State(api): State<Api>,
     Path(path): Path<LinePath>,
     request: Request,
+    documents: Option<Arc<DocumentsOwner>>,
 ) -> Result<(StatusCode, Json<Recorded>), StatusCode> {
     let identity = purchase_identity(&api.auth, request.headers(), false)?;
     authorize(&api.auth, request.headers(), WRITE_PERMISSION)?;
     let target = path.target()?;
+    let bearer = request.headers().get(header::AUTHORIZATION).cloned();
     let Json(JsonObject(command)) = Json::<JsonObject<Command>>::from_request(request, &api)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     command.validate(target)?;
     let deadline = Instant::now() + SAVE_TIMEOUT;
+    if let Some(source) = &command.mail_source {
+        documents
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .verify(
+                identity.into(),
+                &bearer.ok_or(StatusCode::UNAUTHORIZED)?,
+                target.purchase_order_id,
+                source,
+                &command.source_excerpt,
+            )
+            .await?;
+    }
     bounded(&api.operations.clone(), deadline, async move {
         command.check_issued_line(&issued_line(&api, identity, target).await?)?;
         match api

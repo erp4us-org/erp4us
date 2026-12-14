@@ -77,7 +77,7 @@ async fn mongo_serves_scoped_issuance_and_latest_delivery_without_an_open_balanc
     let store = Store::new(db.clone());
     let terms = store.open_terms().await.unwrap();
     let router = expected_supply_http::routes()
-        .merge(supplier_confirmation_http::routes())
+        .merge(supplier_confirmation_http::routes(None))
         .with_state(Api {
             supplier_quote_review_key: None,
             manual_drafts: store.open_manual_drafts().await.unwrap(),

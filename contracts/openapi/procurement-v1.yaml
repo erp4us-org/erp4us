@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.11.0
+  version: 1.12.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -870,8 +870,14 @@ paths:
         must be present exactly once and match the typed values, path IDs, and issuance snapshot;
         extra nonblank lines are rejected. Only unchanged EA quantities can be applied.
         The excerpt is retained as buyer-attributed evidence and does not authenticate the supplier.
+        For mail evidence, send mail_source with the exact decoded excerpt returned by Documents.
+        Procurement rechecks the linked EML version, digest, MIME part and excerpt through Documents
+        using the caller's credentials before saving. The caller also needs documents.version.read
+        and read access to every current reference. A manually entered or corrected excerpt omits
+        mail_source.
         A command ID is unique within the verified scope and plan for this operation. An exact
-        retry by the same actor returns its original result, even after newer confirmations.
+        retry by the same actor returns its original result, even after newer confirmations,
+        subject to current authorization and source verification when supplied.
         Issuance remains immutable. No external message or receipt is generated.
         JSON bodies are limited to 8192 bytes and responses are not cacheable.
       requestBody:
@@ -897,9 +903,9 @@ paths:
         '400': { description: 'Invalid scope selectors, IDs, JSON or incomplete, ambiguous or inconsistent evidence' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Missing required grant in the verified scope }
-        '404': { description: No matching issued line in the verified scope }
-        '409': { description: 'Stale revision, supplier or quantity mismatch, or conflicting command ID reuse' }
-        '503': { description: Operation capacity exhausted or persistence unavailable; retry the identical command }
+        '404': { description: No matching issued line or no readable linked EML version in the verified scope }
+        '409': { description: 'Stale revision, supplier, quantity or mail source mismatch, or conflicting command ID reuse' }
+        '503': { description: 'Operation capacity exhausted, persistence unavailable, or Documents unavailable for mail verification; retry the identical command' }
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/expected-supply:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -1864,6 +1870,20 @@ components:
         confirmed_pieces: { $ref: '#/components/schemas/Pieces' }
         confirmed_delivery_date: { $ref: '#/components/schemas/SupplierCalendarDate' }
         source_excerpt: { type: string, minLength: 1, maxLength: 4096, description: Reviewed labeled excerpt; maximum 4096 UTF-8 bytes and 32 physical lines. }
+        mail_source:
+          oneOf:
+            - $ref: '#/components/schemas/SupplierConfirmationMailSource'
+            - type: 'null'
+          description: Optional verified EML source; omit for manually entered or corrected evidence.
+    SupplierConfirmationMailSource:
+      type: object
+      additionalProperties: false
+      required: [document_id, version, sha256, mime_part]
+      properties:
+        document_id: { $ref: '#/components/schemas/CanonicalId' }
+        version: { type: integer, minimum: 1, maximum: 9223372036854775807 }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}(?![\s\S])' }
+        mime_part: { type: integer, minimum: 1, maximum: 4294967295 }
     SupplierConfirmationResult:
       type: object
       additionalProperties: false
@@ -1875,6 +1895,7 @@ components:
           oneOf: [{ $ref: '#/components/schemas/SupplierCalendarDate' }, { type: 'null' }]
         confirmed_delivery_date: { $ref: '#/components/schemas/SupplierCalendarDate' }
         recorded_at: { type: string, format: date-time }
+        mail_source: { $ref: '#/components/schemas/SupplierConfirmationMailSource' }
     PreviewSupplierConfirmation:
       type: object
       additionalProperties: false

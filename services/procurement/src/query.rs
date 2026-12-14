@@ -637,6 +637,7 @@ pub(super) async fn serve() -> io::Result<()> {
         crate::supplier_quotes::store::Store::open_configured(store.database()).await?;
     let supplier_quote_review_key =
         crate::supplier_quotes::review::ReviewKey::load()?.map(Arc::new);
+    let confirmation_documents = crate::supplier_confirmation_mail::DocumentsOwner::from_env()?;
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
     let ready_operations = operations.clone();
@@ -671,7 +672,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(manual_preview_http::routes())
             .merge(supplier_quote_http::routes())
             .merge(configured_quote_http::routes())
-            .merge(supplier_confirmation_http::routes())
+            .merge(supplier_confirmation_http::routes(confirmation_documents))
             .merge(supplier_confirmation_http::observed_delivery_routes(
                 receipt_timing_enabled,
                 delivery_explanation_enabled,
