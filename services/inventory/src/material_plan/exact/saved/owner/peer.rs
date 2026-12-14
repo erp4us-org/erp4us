@@ -30,6 +30,9 @@ pub(super) fn router(inventory: Inventory, procurement_actor: Uuid) -> Router {
             get(allocation),
         )
         .with_state((inventory, procurement_actor))
+        .layer(axum::middleware::map_response(
+            erp4us_owner_http::problem::fill_empty_errors,
+        ))
 }
 
 fn delegated_scope(

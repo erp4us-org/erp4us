@@ -648,7 +648,7 @@ components:
     StructureProblem:
       description: Problem document with a stable code and optional per-line issues.
       content:
-        application/json:
+        application/problem+json:
           schema: { $ref: '#/components/schemas/StructureProblem' }
     BomDetail:
       description: One BOM revision with its component lines and, for authored revisions, its revision history.
@@ -990,10 +990,11 @@ components:
             materials: { type: array, items: { $ref: '#/components/schemas/StructureTotal' } }
             assemblies: { type: array, items: { $ref: '#/components/schemas/StructureTotal' } }
     StructureProblem:
+      allOf:
+        - $ref: '../schemas/problem-v1.json'
       type: object
-      required: [status, code, detail]
+      required: [type, title, status, code, detail]
       properties:
-        status: { type: integer }
         code:
           type: string
           description: >

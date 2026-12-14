@@ -288,7 +288,10 @@ async fn main() -> io::Result<()> {
                 preview,
                 runtime,
             })
-            .merge(restart),
+            .merge(restart)
+            .layer(axum::middleware::map_response(
+                erp4us_owner_http::problem::fill_empty_errors,
+            )),
     )
     .await
 }

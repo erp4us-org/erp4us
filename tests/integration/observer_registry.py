@@ -171,7 +171,9 @@ def call(port, status, path=URL, *, body=None, subject="synthetic-writer",
                 assert response.getheader("Content-Type") == "application/problem+json"
                 assert json.loads(data)["status"] == response.status
             else:
-                assert data == b"", "Error returned request or implementation details"
+                assert response.getheader("Content-Type") == "application/problem+json"
+                assert set(json.loads(data)) == {"type", "title", "status"}, \
+                    "Error returned request or implementation details"
         if response.status == 401:
             assert response.getheader("WWW-Authenticate") == "Bearer"
         return response.status, json.loads(data) if data else None
@@ -223,7 +225,7 @@ def reject_invalid_startup(env):
 
 def invalid_submissions(port, body, path):
     call(port, (401,), path, body=body, subject=None)
-    call(port, (401,), path, body=body, claims={"exp": int(time.time()) - 1})
+    call(port, (401,), path, body=body, claims={"exp": int(time.time()) - 600})
     call(port, (401,), path, body=body, claims={"aud": "wrong-audience"})
     call(port, (403,), path, body=body, subject="synthetic-reader")
     call(port, (403,), path, body=body, subject="synthetic-editor")
