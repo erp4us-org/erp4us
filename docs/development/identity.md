@@ -122,8 +122,8 @@ read. Neither action changes stored data or identity grants.
 ## Private Workspace identity administration
 
 The [directory OpenAPI and examples](../../contracts/openapi/master-data-identity-directory-v1.yaml)
-serve an administrator who needs to find a person in a company and identify
-their ERP permissions and sign-in status. Grant `master-data.identity-directory.read`
+serve an administrator who needs to find a person in a company and see
+their ERP permissions and whether their account is enabled. Grant `master-data.identity-directory.read`
 explicitly in each company they administer. Ordinary business, platform and demo
 grants do not imply this permission. Keep the routes on private administration
 ingress and keep the permission out of public demo policies.
@@ -135,9 +135,9 @@ ingress and keep the permission out of public demo policies.
 - `GET /v1/admin/identity/users` lists the ERP memberships for the **exact**
   selected company. The verified policy supplies ERP actor IDs and scoped
   permissions. It has no named ERP role model; Workspace can display localized
-  labels for the actual permissions. Multiple bindings to one actor show the
-  union of assigned permissions, with unknown account status; callers still
-  have only the grants of their own verified binding.
+  labels for the actual permissions. Multiple bindings to one actor in the
+  selected company show the union of assigned permissions, with unknown
+  account status; callers still have only the grants of their own verified binding.
 - Both require the bearer and the usual `X-Erp4us-Tenant` and
   `X-Erp4us-Organization` selectors. Send `q` for a lowercase substring match
   (the server lowercases both operands), `limit` (1–50, default 20), and the last
@@ -153,7 +153,10 @@ Keycloak permissions to reading user profiles (fine-grained view permission if
 available; `realm-management:view-users` is realm-wide and suitable for the
 disposable fixture). It needs no role management, realm administration,
 impersonation, user management or session mutation rights. Keep its credentials
-server-side. Configure Master Data with:
+server-side. With the Keycloak 26.8.2 reference provider, assign the built-in
+`kc-admin-api` client scope as a **default** scope to this service client, so
+its access token contains the realm's Admin REST API audience and scope. Keep
+Keycloak's Admin API audience validation enabled. Configure Master Data with:
 
 | Setting | Value |
 |---|---|
@@ -180,6 +183,16 @@ Rollback: remove both Keycloak adapter settings and the secret mount, then
 recreate Master Data; authorized callers get `404` for the user listing. Remove
 the directory grant to withdraw both directory capabilities. There is no data
 migration. Existing `GET /v1/session` clients see the same response shape.
+
+For a disposable owner proof, [`identity_directory.py`](../../tests/integration/identity_directory.py)
+generates a realm import and synthetic ERP policy with `prepare <fresh-directory>`.
+Use an isolated network with HTTPS `keycloak:8443`, a trusted test CA as `ca.crt`,
+and `master-data:8080`. Import the generated realm JSON in Keycloak, provision
+Master Data with the generated policy, directory secret and public `jwks`
+output, then run `verify` from the same network. After stopping Keycloak, run
+`outage` against the still-running owner to assert the explicit unavailable
+response. These fixtures are disposable; never import the test realm into a
+shared provider.
 
 ### Session timing and remaining owner requirements
 

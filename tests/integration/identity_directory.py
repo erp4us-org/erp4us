@@ -19,7 +19,7 @@ REALM = "erp4us-directory-proof"
 ISSUER = f"https://keycloak:8443/realms/{REALM}"
 OWNER = "http://master-data:8080"
 AUDIENCE = "erp4us-master-data"
-BROWSER_FIXTURE = "test-token-client"
+TOKEN_CLIENT = "test-token-client"
 DIRECTORY_CLIENT = "directory-reader"
 ADMIN = "10000000-0000-4000-8000-000000000001"
 READER = "10000000-0000-4000-8000-000000000002"
@@ -69,9 +69,11 @@ def prepare(directory):
         "clients": [
             {"clientId": DIRECTORY_CLIENT, "protocol": "openid-connect", "secret": service_secret,
              "serviceAccountsEnabled": True, "publicClient": False,
+             # Built-in scope supplies the Keycloak 26.8 Admin REST API audience.
+             "defaultClientScopes": ["roles", "kc-admin-api"],
              "standardFlowEnabled": False, "directAccessGrantsEnabled": False},
             # Only the disposable realm uses direct grants to get signed test bearers.
-            {"clientId": BROWSER_FIXTURE, "protocol": "openid-connect", "publicClient": True,
+            {"clientId": TOKEN_CLIENT, "protocol": "openid-connect", "publicClient": True,
              "standardFlowEnabled": False, "directAccessGrantsEnabled": True,
              "protocolMappers": [{"name": "ERP audience", "protocol": "openid-connect",
                                   "protocolMapper": "oidc-audience-mapper",
@@ -103,7 +105,7 @@ def keycloak_http(directory):
 
 def wait_jwks(directory):
     client = keycloak_http(directory)
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
         try:
             with client.open(ISSUER + "/protocol/openid-connect/certs", timeout=3) as response:
@@ -134,7 +136,7 @@ def issue_bearers(directory):
     passwords = json.loads((directory / "passwords.json").read_text(encoding="utf-8"))
     tokens = {}
     for login in ("avery", "robin", "unbound"):
-        data = urlencode({"grant_type": "password", "client_id": BROWSER_FIXTURE,
+        data = urlencode({"grant_type": "password", "client_id": TOKEN_CLIENT,
                           "username": login, "password": passwords[login]}).encode()
         with client.open(ISSUER + "/protocol/openid-connect/token", data=data, timeout=5) as response:
             tokens[login] = json.load(response)["access_token"]
