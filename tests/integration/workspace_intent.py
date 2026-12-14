@@ -1275,8 +1275,6 @@ def exercise(uris, mongo, internal, directory):
         return mongo(db + 'print(EJSON.stringify(dbi.balances.find().sort({_id:1}).toArray()))')
     before = snapshot()
 
-    seed_article_search(mongo, internal["master_data"])
-    seed_partner_search(mongo, internal["master_data"])
     for profile in ("v1", "v2"):
         subprocess.run(
             [TARGET / "debug" / "master-data", "seed-preview-catalog-v1"], check=True, timeout=30,
@@ -1285,6 +1283,10 @@ def exercise(uris, mongo, internal, directory):
                        "ERP4US_NOVAMOTION_ARTICLES": "24", "ERP4US_NOVAMOTION_CUSTOMERS": "6",
                        "ERP4US_NOVAMOTION_SUPPLIERS": "6"},
         )
+    # Keep the legacy rows for the normal owner startup backfill rather than
+    # consuming the seed command's deadline on that separate assertion.
+    seed_article_search(mongo, internal["master_data"])
+    seed_partner_search(mongo, internal["master_data"])
     with master_data(env, uris["master_data"]) as article_port, inventory_http(inventory, env) as stock_port:
         verify_article_search_owner(article_port)
         verify_partner_search_owner(article_port)

@@ -264,7 +264,7 @@ send a literal query to the same scoped endpoint, for example
 `{"text":"Motro 48V","mode":"article_search_v1","allow_model":false}`.
 This explicit mode admits only Article SKU and name, ignores `allow_model`,
 and rejects warehouse, quote, and planned-line selections. Use up to 120
-characters and eight normalized terms. Other mode values
+characters and eight normalized terms. Unrecognized mode values
 return 400; omit the mode to use goal routing.
 Registry and [Master Data](../../contracts/openapi/master-data-v1.yaml) both
 require `master-data.article.read` in the selected tenant and organization.
