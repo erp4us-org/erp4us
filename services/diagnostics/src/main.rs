@@ -1,4 +1,5 @@
 //! Diagnostic observations and the restricted demonstrator restart owner boundary.
+mod catalog;
 mod heartbeat;
 mod jetstream;
 mod preview;
@@ -7,18 +8,20 @@ mod restart;
 use axum::{
     Json, Router,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_identity::{Auth, Denial};
+use erp4us_identity::{Auth, Denial, ORGANIZATION_HEADER, TENANT_HEADER};
 use erp4us_messaging::{ConnectOptions, Connection};
 use http_body_util::Empty;
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use std::{
-    env, io,
+    env, fs,
+    io::{self, Read},
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -30,6 +33,7 @@ use tokio::{
 
 const PERMISSION: &str = "platform.health.read";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const FRESH_MS: u64 = 10_000;
 
 #[derive(Clone)]
 struct Diagnostics {
@@ -37,6 +41,7 @@ struct Diagnostics {
     broker: Connection,
     heartbeat: heartbeat::Observer,
     probes: Arc<Semaphore>,
+    catalog: Option<Arc<catalog::Catalog>>,
     preview: Option<Arc<preview::Source>>,
 }
 
@@ -87,27 +92,41 @@ struct Report {
     article_relay_heartbeat: heartbeat::Report,
 }
 
-async fn status(target: Target) -> Option<StatusCode> {
-    let stream = TcpStream::connect((target.host, target.port)).await.ok()?;
+async fn http_probe(host: &str, port: u16, path: &str) -> Option<(StatusCode, Option<String>)> {
+    let stream = TcpStream::connect((host, port)).await.ok()?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .ok()?;
-    let request = Request::get(target.path)
-        .header(header::HOST, target.host)
+    let request = Request::get(path)
+        .header(header::HOST, host)
         .header(header::CONNECTION, "close")
         .body(Empty::<Bytes>::new())
         .ok()?;
     let mut task = tokio::task::JoinSet::new();
     task.spawn(connection);
-    sender
-        .send_request(request)
-        .await
-        .ok()
-        .map(|response| response.status())
+    let response = sender.send_request(request).await.ok()?;
+    let version = response
+        .headers()
+        .get("x-erp4us-service-version")
+        .and_then(|value| value.to_str().ok())
+        .and_then(release_version);
+    Some((response.status(), version))
+}
+
+fn release_version(value: &str) -> Option<String> {
+    (value.len() <= 32 && erp4us_messaging::Version::parse(value).is_ok()).then(|| value.to_owned())
 }
 
 async fn observe(target: Target) -> Observation {
-    let readiness = match timeout(PROBE_TIMEOUT, status(target)).await.ok().flatten() {
+    let status = timeout(
+        PROBE_TIMEOUT,
+        http_probe(target.host, target.port, target.path),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|(code, _)| code);
+    let readiness = match status {
         Some(code) if code == target.healthy_status => Readiness::Ready,
         Some(_) => Readiness::Unready,
         None => Readiness::Unreachable,
@@ -140,6 +159,30 @@ fn platform_denial(denial: Denial) -> Response {
     }
 }
 
+async fn platform_observation(
+    state: &Diagnostics,
+    headers: &HeaderMap,
+    uri: &Uri,
+    permission: &str,
+    observe: impl AsyncFnOnce(u64) -> Response,
+) -> Response {
+    let response = match state.auth.authorize_platform(headers, permission) {
+        Err(denial) => platform_denial(denial),
+        Ok(())
+            if uri.query().is_some()
+                || headers.contains_key(TENANT_HEADER)
+                || headers.contains_key(ORGANIZATION_HEADER) =>
+        {
+            StatusCode::BAD_REQUEST.into_response()
+        }
+        Ok(()) => match (state.probes.try_acquire(), unix_ms()) {
+            (Ok(_permit), Some(observed_at)) => observe(observed_at).await,
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
 fn unix_ms() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -169,6 +212,19 @@ fn required(name: &str) -> io::Result<String> {
     env::var(name).map_err(|_| io::Error::other(format!("{name} is required")))
 }
 
+fn read_config(path: &Path, limit: u64) -> io::Result<String> {
+    // Error messages name the configuration setting at the call site, never its contents.
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_string(&mut text)?;
+    if u64::try_from(text.len()).is_ok_and(|bytes| bytes <= limit) {
+        Ok(text)
+    } else {
+        Err(io::Error::other("configuration exceeds size limit"))
+    }
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     tracing_subscriber::fmt().json().init();
@@ -181,6 +237,7 @@ async fn main() -> io::Result<()> {
         Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(io::Error::other(error)),
     };
+    let catalog = catalog::Catalog::load()?.map(Arc::new);
     let restart = restart::routes(auth.clone());
     let (broker, heartbeat) = heartbeat::Observer::connect(
         &required("NATS_URL")?,
@@ -203,6 +260,7 @@ async fn main() -> io::Result<()> {
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
             .route("/v1/admin/application-health", get(health))
+            .route("/v1/admin/services", get(catalog::services))
             .route("/v1/admin/nats", get(jetstream::diagnostics))
             .route("/v1/admin/runtime", get(preview::runtime))
             .route("/v1/admin/diagnostic-logs", get(preview::logs))
@@ -211,6 +269,7 @@ async fn main() -> io::Result<()> {
                 broker,
                 heartbeat,
                 probes: Arc::new(Semaphore::new(4)),
+                catalog,
                 preview,
             })
             .merge(restart),
