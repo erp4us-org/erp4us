@@ -34,6 +34,7 @@ paths:
                     observed_at_unix_ms: 1800000000000
                     expires_at_unix_ms: 1800000030000
                     services:
+                      - { id: mongo, state: unsupported, instances: [] }
                       - id: worker
                         state: present
                         instances:
@@ -53,7 +54,6 @@ paths:
                             writable_layer_bytes: { state: unsupported, value: null }
                             volume_mount_count: 1
                             volume_used_bytes: { state: unsupported, value: null }
-                      - { id: mongo, state: unsupported, instances: [] }
                     versions: { state: not_configured }
                 expired:
                   value:

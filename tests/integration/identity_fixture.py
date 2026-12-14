@@ -466,13 +466,22 @@ def initialize():
                                     "grants": [], "platform_permissions": ["platform.nats.read"]},
         "synthetic-service-operator": {"actor_id": "a32470d5-771b-4183-b15b-1c85ba7ba60b",
                                       "grants": [], "platform_permissions": ["platform.services.read"]},
+        "synthetic-runtime-operator": {
+            "actor_id": "9ef0de39-6735-4e1b-8efa-e4bdcf322706", "grants": [],
+            "platform_permissions": ["platform.services.read", "platform.runtime.read"],
+        },
+        "synthetic-logs-operator": {
+            "actor_id": "66cd4659-d305-439b-8184-5c0eda3c85ba", "grants": [],
+            "platform_permissions": ["platform.logs.read"],
+        },
         "synthetic-database-operator": {"actor_id": "7833e780-d075-4c54-9a65-75ca41f244a2",
                                        "grants": [], "platform_permissions": ["platform.database.read"]},
         "synthetic-tenant-admin": {
             "actor_id": "b9e32693-3d5a-45fb-8d75-fbfeee48bf28",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                         "permissions": ["documents.category.manage", "platform.nats.read",
-                                        "platform.services.read", "platform.database.read"]}],
+                                        "platform.services.read", "platform.database.read",
+                                        "platform.runtime.read", "platform.logs.read"]}],
         },
         "synthetic-registration": {"actor_id": "935c486c-37bc-4408-9629-7857100ba57c",
                                    "grants": [grant(TENANT, OTHER_ORGANIZATION, "register"),

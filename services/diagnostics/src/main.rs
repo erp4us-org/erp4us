@@ -5,6 +5,7 @@ mod jetstream;
 mod mongo;
 mod preview;
 mod restart;
+mod runtime;
 
 use axum::{
     Json, Router,
@@ -45,6 +46,7 @@ struct Diagnostics {
     catalog: Option<Arc<catalog::Catalog>>,
     mongo: Option<mongo::Observer>,
     preview: Option<Arc<preview::Source>>,
+    runtime: Option<Arc<runtime::Observer>>,
 }
 
 #[derive(Clone, Copy)]
@@ -245,6 +247,7 @@ async fn main() -> io::Result<()> {
         Err(error) => return Err(io::Error::other(error)),
     };
     let catalog = catalog::Catalog::load()?.map(Arc::new);
+    let runtime = runtime::Observer::load(catalog.as_deref())?.map(Arc::new);
     let mongo = mongo::Observer::load().await?;
     let restart = restart::routes(auth.clone());
     let (broker, heartbeat) = heartbeat::Observer::connect(
@@ -273,6 +276,8 @@ async fn main() -> io::Result<()> {
             .route("/v1/admin/nats", get(jetstream::diagnostics))
             .route("/v1/admin/runtime", get(preview::runtime))
             .route("/v1/admin/diagnostic-logs", get(preview::logs))
+            .route("/v2/admin/runtime", get(runtime::inventory))
+            .route("/v2/admin/diagnostic-logs", get(runtime::logs))
             .with_state(Diagnostics {
                 auth,
                 broker,
@@ -281,6 +286,7 @@ async fn main() -> io::Result<()> {
                 catalog,
                 mongo,
                 preview,
+                runtime,
             })
             .merge(restart),
     )

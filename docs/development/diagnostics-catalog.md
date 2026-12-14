@@ -5,6 +5,9 @@ responds, then check storage and index metadata for explicitly approved
 collections. The [Diagnostics v1 OpenAPI](../../contracts/openapi/diagnostics-v1.yaml)
 defines both reads. Use the existing Diagnostics origin (loopback `8091` in
 the source preview) through the existing authenticated admin access path.
+For per-replica observations and scoped event windows, use
+[configured runtime diagnostics](diagnostics-runtime-v2.md) and join on
+the catalog's existing service IDs.
 
 | Request | Explicit verified platform grant |
 |---|---|
@@ -39,7 +42,8 @@ permission in the operator's `platform_permissions`, separate from tenant
   "services": [
     { "id": "article-relay", "display_name": "Article Relay", "probe": { "kind": "none" } },
     { "id": "diagnostics", "display_name": "Diagnostics", "probe": { "kind": "diagnostics" } },
-    { "id": "jetstream", "display_name": "NATS / JetStream", "probe": { "kind": "jetstream" } },
+    { "id": "jetstream", "display_name": "NATS / JetStream", "probe": { "kind": "jetstream" },
+      "runtime_service": "nats" },
     { "id": "manufacturing", "display_name": "Manufacturing",
       "probe": { "kind": "http", "host": "manufacturing", "port": 8090,
                  "path": "/health/ready", "ready_status": 204 } },
@@ -82,7 +86,7 @@ Example from `GET /v1/admin/services`, with Manufacturing stopped:
   "expires_at_unix_ms": 1797237010000,
   "services": [
     { "id": "article-relay", "display_name": "Article Relay", "readiness": "unknown", "version": null },
-    { "id": "diagnostics", "display_name": "Diagnostics", "readiness": "ready", "version": "0.1.0" },
+    { "id": "diagnostics", "display_name": "Diagnostics", "readiness": "ready", "version": "0.2.0" },
     { "id": "jetstream", "display_name": "NATS / JetStream", "readiness": "ready", "version": null },
     { "id": "manufacturing", "display_name": "Manufacturing", "readiness": "unavailable", "version": null },
     { "id": "mongo", "display_name": "MongoDB", "readiness": "ready", "version": "8.0.38" }

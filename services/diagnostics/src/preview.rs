@@ -20,14 +20,14 @@ use std::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-const RUNTIME_READ: &str = "platform.runtime.read";
-const LOGS_READ: &str = "platform.logs.read";
+pub(super) const RUNTIME_READ: &str = "platform.runtime.read";
+pub(super) const LOGS_READ: &str = "platform.logs.read";
 const ARTIFACT_PATH: &str = "/run/erp4us/diagnostics/observation-v1.json";
 const ARTIFACT_BYTES: u64 = 5 * 1024 * 1024;
-const FRESH_MS: u64 = 30_000;
-const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
-const MAX_TIMESTAMP: u64 = 253_402_300_799_999;
-const PAGE_LIMIT: usize = 100;
+pub(super) const FRESH_MS: u64 = 30_000;
+pub(super) const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+pub(super) const MAX_TIMESTAMP: u64 = 253_402_300_799_999;
+pub(super) const PAGE_LIMIT: usize = 100;
 
 pub(super) struct Source {
     project: String,
@@ -38,6 +38,10 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn new(project: String) -> io::Result<Self> {
+        Self::at_path(project, ARTIFACT_PATH.into())
+    }
+
+    pub(super) fn at_path(project: String, path: PathBuf) -> io::Result<Self> {
         if project.is_empty()
             || project.len() > 63
             || matches!(project.as_str(), "erp4us" | "erp4us-preview")
@@ -51,46 +55,60 @@ impl Source {
         }
         Ok(Self {
             project,
-            path: ARTIFACT_PATH.into(),
+            path,
             readers: Arc::new(Semaphore::new(2)),
             signing_key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
                 .map_err(|_| io::Error::other("Cannot initialize diagnostics cursor key"))?,
         })
     }
 
-    async fn read(self: &Arc<Self>) -> Result<Option<Artifact>, StatusCode> {
+    pub(super) async fn read<T: Send + 'static>(
+        self: &Arc<Self>,
+        decode: fn(&[u8], &str) -> Option<T>,
+    ) -> Result<Option<T>, StatusCode> {
         let permit = Arc::clone(&self.readers)
             .try_acquire_owned()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let source = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            read_artifact(&source.path, &source.project)
+            let bytes = read_artifact(&source.path)?;
+            decode(&bytes, &source.project)
         })
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
 
-    fn signed_message(&self, actor: Uuid, payload: &[u8]) -> Vec<u8> {
-        let mut message = Vec::with_capacity(16 + payload.len() + self.project.len());
+    fn signed_message(&self, actor: Uuid, scope: &str, payload: &[u8]) -> Vec<u8> {
+        let mut message = Vec::with_capacity(17 + payload.len() + self.project.len() + scope.len());
         message.extend_from_slice(actor.as_bytes());
         message.extend_from_slice(payload);
         message.extend_from_slice(self.project.as_bytes());
+        if !scope.is_empty() {
+            message.push(0);
+            message.extend_from_slice(scope.as_bytes());
+        }
         message
     }
 
-    fn encode_cursor(&self, actor: Uuid, anchor: Anchor) -> String {
+    fn encode_scoped_cursor(&self, actor: Uuid, scope: &str, anchor: Anchor) -> String {
         let mut data = Vec::with_capacity(65);
         data.push(anchor.direction as u8);
         data.extend_from_slice(anchor.generation.as_bytes());
         data.extend_from_slice(&anchor.position.to_be_bytes());
         data.extend_from_slice(&anchor.issued_at.to_be_bytes());
-        let tag = hmac::sign(&self.signing_key, &self.signed_message(actor, &data));
+        let tag = hmac::sign(&self.signing_key, &self.signed_message(actor, scope, &data));
         data.extend_from_slice(tag.as_ref());
         URL_SAFE_NO_PAD.encode(data)
     }
 
-    fn decode_cursor(&self, actor: Uuid, token: &str, now: u64) -> Result<Anchor, StatusCode> {
+    pub(super) fn decode_scoped_cursor(
+        &self,
+        actor: Uuid,
+        scope: &str,
+        token: &str,
+        now: u64,
+    ) -> Result<Anchor, StatusCode> {
         if token.len() != 87 {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -101,8 +119,12 @@ impl Source {
             .ok_or(StatusCode::BAD_REQUEST)?;
         let (payload, tag) = bytes.split_at(33);
         // A cursor from a prior Diagnostics process has an obsolete signing key.
-        hmac::verify(&self.signing_key, &self.signed_message(actor, payload), tag)
-            .map_err(|_| StatusCode::GONE)?;
+        hmac::verify(
+            &self.signing_key,
+            &self.signed_message(actor, scope, payload),
+            tag,
+        )
+        .map_err(|_| StatusCode::GONE)?;
         let direction = match bytes[0] {
             0 => Direction::Before,
             1 => Direction::After,
@@ -124,6 +146,10 @@ impl Source {
         }
         Ok(anchor)
     }
+
+    fn decode_cursor(&self, actor: Uuid, token: &str, now: u64) -> Result<Anchor, StatusCode> {
+        self.decode_scoped_cursor(actor, "", token, now)
+    }
 }
 
 #[derive(Deserialize)]
@@ -135,7 +161,7 @@ struct Artifact {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     services: Option<Services>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    logs: Option<LogWindow>,
+    logs: Option<Window<LogRecord>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -156,10 +182,10 @@ enum RuntimeState {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LogWindow {
-    generation: Uuid,
-    first: u64,
-    records: Vec<LogRecord>,
+pub(super) struct Window<T> {
+    pub(super) generation: Uuid,
+    pub(super) first: u64,
+    pub(super) records: Vec<T>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -208,7 +234,7 @@ impl LogRecord {
     }
 }
 
-fn read_artifact(path: &Path, project: &str) -> Option<Artifact> {
+fn read_artifact(path: &Path) -> Option<Vec<u8>> {
     // The operator owns the mount; the application only reads its fixed regular file.
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > ARTIFACT_BYTES {
@@ -223,7 +249,7 @@ fn read_artifact(path: &Path, project: &str) -> Option<Artifact> {
     if bytes.len() as u64 > ARTIFACT_BYTES {
         return None;
     }
-    decode_artifact(&bytes, project)
+    Some(bytes)
 }
 
 fn decode_artifact(bytes: &[u8], project: &str) -> Option<Artifact> {
@@ -234,18 +260,15 @@ fn decode_artifact(bytes: &[u8], project: &str) -> Option<Artifact> {
         .then_some(artifact)
 }
 
-impl LogWindow {
+impl Window<LogRecord> {
     fn valid(&self, observed: u64) -> bool {
         !self.generation.is_nil()
-            && self.first.checked_add(self.records.len() as u64).is_some()
+            && self.valid_sequence(|record| record.observed_at_unix_ms)
             && self.records.iter().all(|record| {
                 record.allowed()
                     && record.observed_at_unix_ms > observed.saturating_sub(RETENTION_MS)
                     && record.observed_at_unix_ms < observed
             })
-            && self
-                .records
-                .is_sorted_by_key(|record| record.observed_at_unix_ms)
     }
 }
 
@@ -285,7 +308,7 @@ enum Direction {
     After = 1,
 }
 
-struct Anchor {
+pub(super) struct Anchor {
     direction: Direction,
     generation: Uuid,
     position: u64,
@@ -293,8 +316,8 @@ struct Anchor {
 }
 
 #[derive(Serialize)]
-struct LogPage<'a> {
-    records: &'a [LogRecord],
+pub(super) struct LogPage<'a, T> {
+    records: &'a [T],
     before_cursor: Option<String>,
     after_cursor: String,
     gap_before: bool,
@@ -303,21 +326,38 @@ struct LogPage<'a> {
 #[derive(Serialize)]
 struct LogReport<'a> {
     state: &'static str,
-    page: Option<LogPage<'a>>,
+    page: Option<LogPage<'a, LogRecord>>,
 }
 
-impl LogWindow {
-    fn page(
+pub(super) struct CursorContext<'a> {
+    pub(super) source: &'a Source,
+    pub(super) actor: Uuid,
+    pub(super) scope: &'a str,
+    pub(super) now: u64,
+}
+
+impl<T> Window<T> {
+    pub(super) fn valid_sequence(&self, timestamp: impl Fn(&T) -> u64) -> bool {
+        self.first.checked_add(self.records.len() as u64).is_some()
+            && self.records.is_sorted_by_key(timestamp)
+    }
+
+    pub(super) fn scoped_page(
         &self,
-        source: &Source,
-        actor: Uuid,
+        context: CursorContext<'_>,
         anchor: Option<Anchor>,
         limit: usize,
-        now: u64,
-    ) -> Result<LogPage<'_>, StatusCode> {
-        let floor = self.records.partition_point(|record| {
-            record.observed_at_unix_ms <= now.saturating_sub(RETENTION_MS)
-        });
+        timestamp: impl Fn(&T) -> u64,
+    ) -> Result<LogPage<'_, T>, StatusCode> {
+        let CursorContext {
+            source,
+            actor,
+            scope,
+            now,
+        } = context;
+        let floor = self
+            .records
+            .partition_point(|record| timestamp(record) <= now.saturating_sub(RETENTION_MS));
         let end = self.records.len();
         let (start, stop) = match anchor {
             None => (end.saturating_sub(limit).max(floor), end),
@@ -339,8 +379,9 @@ impl LogWindow {
             }
         };
         let cursor = |direction, position| {
-            source.encode_cursor(
+            source.encode_scoped_cursor(
                 actor,
+                scope,
                 Anchor {
                     direction,
                     generation: self.generation,
@@ -358,6 +399,29 @@ impl LogWindow {
     }
 }
 
+impl Window<LogRecord> {
+    fn page(
+        &self,
+        source: &Source,
+        actor: Uuid,
+        anchor: Option<Anchor>,
+        limit: usize,
+        now: u64,
+    ) -> Result<LogPage<'_, LogRecord>, StatusCode> {
+        self.scoped_page(
+            CursorContext {
+                source,
+                actor,
+                scope: "",
+                now,
+            },
+            anchor,
+            limit,
+            |record| record.observed_at_unix_ms,
+        )
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LogQuery {
@@ -365,11 +429,11 @@ struct LogQuery {
     cursor: Option<String>,
 }
 
-fn no_store(response: Response) -> Response {
+pub(super) fn no_store(response: Response) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
-fn has_scope(headers: &HeaderMap) -> bool {
+pub(super) fn has_scope(headers: &HeaderMap) -> bool {
     headers.contains_key(TENANT_HEADER) || headers.contains_key(ORGANIZATION_HEADER)
 }
 
@@ -457,7 +521,7 @@ async fn logs_response(
 
 async fn read(source: Option<&Arc<Source>>) -> Result<Option<Artifact>, StatusCode> {
     match source {
-        Some(source) => source.read().await,
+        Some(source) => source.read(decode_artifact).await,
         None => Ok(None),
     }
 }
@@ -529,7 +593,7 @@ mod tests {
     #[test]
     fn bounded_pages_continue_in_order_and_disclose_gaps() {
         let source = Source::new(PROJECT.into()).unwrap();
-        let mut window = LogWindow {
+        let mut window = Window {
             first: 500,
             generation: GENERATION,
             records: (0..205).map(entry).collect(),
@@ -585,8 +649,9 @@ mod tests {
     #[test]
     fn cursor_is_bound_to_verified_actor_scope_expiry_and_signature() {
         let source = Source::new(PROJECT.into()).unwrap();
-        let token = source.encode_cursor(
+        let token = source.encode_scoped_cursor(
             ACTOR,
+            "",
             Anchor {
                 direction: Direction::After,
                 generation: GENERATION,
@@ -631,7 +696,7 @@ mod tests {
         assert!(serde_json::from_value::<LogRecord>(record).is_err());
         let mut entry = entry(0);
         entry.service = LogService::ArticleRelay;
-        let window = LogWindow {
+        let window = Window {
             first: 0,
             generation: GENERATION,
             records: vec![entry],
