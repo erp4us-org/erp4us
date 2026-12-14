@@ -1,16 +1,15 @@
 use crate::{
     PageQuery, Sales, catalog, command_rejection,
-    domain::{CommercialSnapshot, CreateDraft, Draft},
+    domain::{Draft, OfferInput, QuoteOffer},
     scope, storage,
 };
 use axum::{
     Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, post},
 };
 use erp4us_identity::Scope;
-use erp4us_values::{Quantity, ValueError};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -33,62 +32,21 @@ pub(crate) fn router() -> Router<Sales> {
         .route("/v1/sales/quotations/{id}/accept", post(accept))
         .route("/v1/sales/quotations/{id}/decline", post(decline))
         .route("/v1/sales/quotations/{id}/conversion", post(convert))
+        .route("/v1/sales/quotations/{id}/pdf", get(pdf))
+        // Up to 50 lines with price overrides and discounts.
+        .layer(DefaultBodyLimit::max(32 * 1024))
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct OfferInput {
-    #[serde(with = "uuid::serde::hyphenated")]
-    customer_id: Uuid,
-    sku: String,
-    product_revision: String,
-    quantity: Quantity,
-}
-
-/// A stored quotation input from before Sales used exact values.
-#[derive(Deserialize)]
-pub(crate) struct LegacyOfferInput {
-    #[serde(with = "uuid::serde::hyphenated")]
-    customer_id: Uuid,
-    sku: String,
-    product_revision: String,
-    pieces: String,
-}
-
-impl TryFrom<LegacyOfferInput> for OfferInput {
-    type Error = ValueError;
-
-    fn try_from(old: LegacyOfferInput) -> Result<Self, ValueError> {
-        Ok(Self {
-            customer_id: old.customer_id,
-            sku: old.sku,
-            product_revision: old.product_revision,
-            quantity: Quantity::parse(&old.pieces, "EA")?,
-        })
+async fn price(
+    input: &OfferInput,
+    headers: &HeaderMap,
+    scope: Scope,
+) -> Result<QuoteOffer, StatusCode> {
+    if !input.is_valid() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-}
-
-impl OfferInput {
-    async fn snapshot(
-        &self,
-        id: Uuid,
-        headers: &HeaderMap,
-        scope: Scope,
-    ) -> Result<CommercialSnapshot, StatusCode> {
-        let input = CreateDraft {
-            id,
-            customer_id: self.customer_id,
-            sku: self.sku.clone(),
-            product_revision: self.product_revision.clone(),
-            quantity: self.quantity.clone(),
-            shipment_terms: None,
-        };
-        if !input.is_valid() {
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
-        }
-        let (customer, product) = catalog::resolve(headers, scope, &input).await?;
-        CommercialSnapshot::new(&input, customer, product).ok_or(StatusCode::SERVICE_UNAVAILABLE)
-    }
+    let (customer, products) = catalog::snapshots(headers, scope, input.customer_id).await?;
+    QuoteOffer::new(input, customer, &products).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 #[derive(Deserialize)]
@@ -136,7 +94,7 @@ pub(crate) enum Status {
     Expired,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Decision {
     Accepted,
@@ -174,7 +132,7 @@ pub(crate) struct Quotation {
     pub status: Status,
     pub created_at: String,
     pub updated_at: String,
-    pub offer: CommercialSnapshot,
+    pub offer: QuoteOffer,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub issuance: Option<Issuance>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,6 +165,9 @@ pub(crate) enum Change<T> {
     Saved(T),
     Missing,
     Conflict,
+    /// The state forbids the command for a business reason: an expired offer, or an offer that
+    /// a single-line order cannot represent.
+    Rejected,
 }
 
 impl<T> Change<T> {
@@ -215,6 +176,7 @@ impl<T> Change<T> {
             Self::Saved(value) => Ok(Json(value)),
             Self::Missing => Err(StatusCode::NOT_FOUND),
             Self::Conflict => Err(StatusCode::CONFLICT),
+            Self::Rejected => Err(StatusCode::UNPROCESSABLE_ENTITY),
         }
     }
 }
@@ -244,7 +206,7 @@ async fn create(
             .ok_or(StatusCode::CONFLICT);
     }
 
-    let offer = input.offer.snapshot(input.id, &headers, scope).await?;
+    let offer = price(&input.offer, &headers, scope).await?;
     let saved = app
         .orders
         .insert_quotation(scope, input.id, &input.offer, offer)
@@ -332,7 +294,7 @@ async fn update(
     if !saved.can_edit(input.expected_revision) {
         return Err(StatusCode::CONFLICT);
     }
-    let offer = input.offer.snapshot(id, &headers, scope).await?;
+    let offer = price(&input.offer, &headers, scope).await?;
     app.orders
         .update_quotation(scope, id, input.expected_revision, offer)
         .await
@@ -424,4 +386,30 @@ async fn convert(
         Conversion::Created(order) => Ok((StatusCode::CREATED, Json(order))),
         Conversion::Replayed(order) => Ok((StatusCode::OK, Json(order))),
     }
+}
+
+/// The printable quotation of an issued revision. Drafts have no document yet.
+async fn pdf(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+    let scope = scope(&app.auth, &headers, READ)?;
+    check_id(id)?;
+    let saved = app
+        .orders
+        .get_quotation(scope, id)
+        .await
+        .map_err(storage)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let (number, document) = saved.document().ok_or(StatusCode::CONFLICT)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    let disposition = HeaderValue::try_from(format!("inline; filename=\"{number}.pdf\""))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    Ok((headers, document))
 }

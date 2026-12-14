@@ -818,10 +818,7 @@ def check_sales_values(sales):
     example = load(ROOT / "examples/sales/order-exact-values-v1.json")
     draft = api_validator(sales, "CreateDraft", path=path)
     order = api_validator(sales, "Order", path=path)
-    offer = api_validator(sales, "QuotationOfferInput", path=path)
     draft.validate(example["create_draft"])
-    offer.validate({key: example["create_draft"][key]
-                    for key in ("customer_id", "sku", "product_revision", "quantity")})
     order.validate(example["order"])
     for quantity in ("3", 3, {"value": "0", "unit": "EA"}, {"value": "1001", "unit": "EA"},
                      {"value": "1.5", "unit": "EA"}, {"value": "3", "unit": "KG"},
@@ -836,6 +833,42 @@ def check_sales_values(sales):
                          ("unit_price", {**line["unit_price"], "per": {"value": "10", "unit": "EA"}})):
         assert not order.is_valid({**example["order"], "line": {**line, field: value}})
     assert not order.is_valid({**example["order"], "total": "7471.50"})
+    check_sales_quotations(sales)
+
+
+def check_sales_quotations(sales):
+    path = ROOT / "openapi/sales-v1.yaml"
+    example = load(ROOT / "examples/sales/quotation-multi-line-v1.json")
+    create = api_validator(sales, "CreateQuotation", path=path)
+    quotation = api_validator(sales, "Quotation", path=path)
+    create.validate(example["create_quotation"])
+    quotation.validate(example["quotation"])
+    offer = example["create_quotation"]["offer"]
+    line = offer["lines"][0]
+    for lines in ([], [line] * 51):
+        assert not create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": lines}})
+    assert create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": [line] * 50}})
+    single = {key: line[key] for key in ("sku", "product_revision", "quantity")}
+    assert not create.is_valid({**example["create_quotation"],
+                                "offer": {"customer_id": offer["customer_id"], **single}})
+    for percent in ("0", "2.5", "12.05", "99.99", "100"):
+        assert create.is_valid({**example["create_quotation"], "offer": {**offer, "discount_percent": percent}})
+    for percent in (2.5, "2.50", "100.5", "101", "-1", "0.125", "05"):
+        assert not create.is_valid({**example["create_quotation"], "offer": {**offer, "discount_percent": percent}})
+        lines = [{**line, "discount_percent": percent}]
+        assert not create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": lines}})
+    price = {"amount": "1", "currency": "EUR", "per": {"value": "1", "unit": "EA"}}
+    for invalid in ({**price, "amount": "-1"}, {**price, "currency": "USD"},
+                    {**price, "per": {"value": "10", "unit": "EA"}}, "1.00"):
+        lines = [{**line, "unit_price": invalid}]
+        assert not create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": lines}})
+    viewed = example["quotation"]
+    for field in ("subtotal", "total", "lines", "currency"):
+        broken = {key: value for key, value in viewed["offer"].items() if key != field}
+        assert not quotation.is_valid({**viewed, "offer": broken}), field
+    assert not quotation.is_valid({**viewed, "offer": {**viewed["offer"], "currency": "USD"}})
+    assert sales["paths"]["/v1/sales/quotations/{id}/pdf"]["get"]["responses"]["200"]["content"] == {
+        "application/pdf": {"schema": {"type": "string", "contentMediaType": "application/pdf"}}}
 
 
 def check_dispatch_contracts(sales):

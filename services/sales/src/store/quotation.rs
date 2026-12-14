@@ -1,9 +1,12 @@
 use super::{SavedOrder, Sequence, Store, duplicate_key, order_filter, scoped};
 use crate::{
-    domain::{CommercialSnapshot, Draft, QuotationSource, stored},
+    domain::{
+        CommercialSnapshot, Draft, Heading, LegacyOfferInput, OfferInput, QuotationSource,
+        QuoteOffer, render_quotation, stored,
+    },
     quotation::{
         Change, Conversion, ConversionView, ConvertQuotation, CustomerDecision, Decision, Issuance,
-        LegacyOfferInput, OfferInput, Quotation, Status,
+        Quotation, Status,
     },
 };
 use erp4us_identity::Scope;
@@ -30,8 +33,10 @@ pub(crate) struct SavedQuotation {
     revision: u32,
     #[serde(deserialize_with = "stored::<_, OfferInput, LegacyOfferInput>")]
     original_input: OfferInput,
-    original_offer: CommercialSnapshot,
-    offer: CommercialSnapshot,
+    #[serde(deserialize_with = "stored::<_, QuoteOffer, CommercialSnapshot>")]
+    original_offer: QuoteOffer,
+    #[serde(deserialize_with = "stored::<_, QuoteOffer, CommercialSnapshot>")]
+    offer: QuoteOffer,
     #[serde(skip_serializing_if = "Option::is_none")]
     issuance: Option<Issuance>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,6 +95,30 @@ impl SavedQuotation {
                 converted_at: saved.converted_at,
                 converted_by: saved.converted_by,
             }),
+        })
+    }
+
+    /// The quotation number and printable document of an issued quotation. The issued
+    /// snapshot is frozen, so every read renders the same bytes.
+    pub(crate) fn document(&self) -> Option<(&str, Vec<u8>)> {
+        let issuance = self.issuance.as_ref()?;
+        let heading = Heading {
+            number: &issuance.quotation_number,
+            issued_at: &issuance.issued_at,
+            valid_until: &issuance.valid_until,
+        };
+        Some((
+            &issuance.quotation_number,
+            render_quotation(&heading, &self.offer),
+        ))
+    }
+
+    /// A repeated decision by the same actor at the same expected revision.
+    fn decision_replay(&self, scope: Scope, revision: u32, outcome: Decision) -> bool {
+        self.decision.as_ref().is_some_and(|decision| {
+            decision.outcome == outcome
+                && decision.recorded_by == scope.actor.to_string()
+                && revision.checked_add(1) == Some(decision.revision)
         })
     }
 
@@ -187,12 +216,12 @@ impl Store {
         scope: Scope,
         id: Uuid,
         input: &OfferInput,
-        offer: CommercialSnapshot,
+        offer: QuoteOffer,
     ) -> Result<Option<Quotation>, Error> {
         let now = OffsetDateTime::now_utc();
         let recorded_at = timestamp(now)?;
         let saved = SavedQuotation {
-            schema_version: 1,
+            schema_version: 2,
             tenant_id: scope.tenant.to_string(),
             organization_id: scope.organization.to_string(),
             id,
@@ -247,7 +276,7 @@ impl Store {
         scope: Scope,
         id: Uuid,
         revision: u32,
-        offer: CommercialSnapshot,
+        offer: QuoteOffer,
     ) -> Result<Change<Quotation>, Error> {
         let mut filter = revision_filter(scope, id, revision);
         filter.insert("issuance", doc! { "$exists": false });
@@ -287,8 +316,13 @@ impl Store {
             return Ok(Change::Missing);
         };
         let now = OffsetDateTime::now_utc();
-        if saved.revision != revision || saved.status(now)? != Status::Issued {
-            return Ok(Change::Conflict);
+        if saved.decision_replay(scope, revision, outcome) {
+            return Ok(Change::Saved(saved.view(now)?));
+        }
+        match saved.status(now)? {
+            Status::Expired if saved.revision == revision => return Ok(Change::Rejected),
+            Status::Issued if saved.revision == revision => {}
+            _ => return Ok(Change::Conflict),
         }
         let decision = CustomerDecision {
             outcome,
@@ -296,13 +330,24 @@ impl Store {
             recorded_by: scope.actor.to_string(),
             revision: next_revision(revision)?,
         };
-        self.change_quotation(
-            revision_filter(scope, id, revision),
-            doc! { "decision": document(&decision)? },
-            revision,
-            now,
-        )
-        .await
+        let change = self
+            .change_quotation(
+                revision_filter(scope, id, revision),
+                doc! { "decision": document(&decision)? },
+                revision,
+                now,
+            )
+            .await?;
+        if !matches!(change, Change::Conflict) {
+            return Ok(change);
+        }
+        // A concurrent identical command may have won; report its result.
+        match self.get_quotation(scope, id).await? {
+            Some(saved) if saved.decision_replay(scope, revision, outcome) => {
+                Ok(Change::Saved(saved.view(now)?))
+            }
+            _ => Ok(Change::Conflict),
+        }
     }
 
     pub(crate) async fn issue_quotation(
@@ -454,10 +499,14 @@ impl Store {
             converted_by: actor,
             converted_at: timestamp(now)?,
         };
-        let order_input = saved.offer.order_input(input.order_id);
+        // Orders stay single-line until #638.
+        let Some(offer) = saved.offer.order_snapshot() else {
+            return Ok(Change::Rejected);
+        };
+        let order_input = offer.order_input(input.order_id);
         let order = Draft::from_quotation(
             input.order_id,
-            saved.offer,
+            offer,
             conversion.converted_at.clone(),
             QuotationSource {
                 id,
@@ -485,9 +534,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn reads_quotations_stored_before_exact_values() {
-        let actor = Uuid::from_u128(3);
+    /// A single-line quotation as stored before exact values.
+    fn legacy(actor: Uuid) -> SavedQuotation {
         let address =
             doc! {"street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE"};
         let offer = doc! {
@@ -535,12 +583,20 @@ mod tests {
             "original_offer": offer.clone(),
             "offer": offer,
         };
-        let saved: SavedQuotation = bson::from_slice(&bson::to_vec(&old).unwrap()).unwrap();
+        bson::from_slice(&bson::to_vec(&old).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn reads_quotations_stored_before_exact_values() {
+        let actor = Uuid::from_u128(3);
+        let saved = legacy(actor);
         let retry: OfferInput = serde_json::from_value(json!({
             "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
-            "sku": "NM-1000",
-            "product_revision": "A",
-            "quantity": {"value": "3", "unit": "EA"},
+            "lines": [{
+                "sku": "NM-1000",
+                "product_revision": "A",
+                "quantity": {"value": "3", "unit": "EA"},
+            }],
         }))
         .unwrap();
         let scope = Scope {
@@ -548,18 +604,56 @@ mod tests {
             organization: Uuid::from_u128(2),
             actor,
         };
+        assert!(saved.document().is_none(), "drafts have no document");
+        assert!(saved.offer.order_snapshot().is_some());
         let view = serde_json::to_value(saved.create_retry(scope, &retry).unwrap()).unwrap();
+        let line = &view["offer"]["lines"][0];
+        assert_eq!(line["quantity"], json!({"value": "3", "unit": "EA"}));
+        assert_eq!(line["net"], json!({"amount": "0.21", "currency": "EUR"}));
+        assert_eq!(line["id"], "9b2e6c1d-0a4f-4c3e-8d2b-7e5f1a9c3d20");
+        assert_eq!(view["offer"]["lines"].as_array().unwrap().len(), 1);
+        for total in ["subtotal", "total"] {
+            assert_eq!(
+                view["offer"][total],
+                json!({"amount": "0.21", "currency": "EUR"})
+            );
+        }
+        assert!(view["offer"].get("discount").is_none());
+
+        // A rewritten document uses the multi-line shape and reads back unchanged.
+        let saved = legacy(actor);
+        let current: SavedQuotation =
+            bson::from_slice(&bson::to_vec(&bson::to_document(&saved).unwrap()).unwrap()).unwrap();
+        assert_eq!(current.original_input, retry);
         assert_eq!(
-            view["offer"]["line"]["quantity"],
-            json!({"value": "3", "unit": "EA"})
+            serde_json::to_value(current.offer).unwrap(),
+            serde_json::to_value(saved.offer).unwrap()
         );
-        assert_eq!(
-            view["offer"]["line"]["net"],
-            json!({"amount": "0.21", "currency": "EUR"})
-        );
-        assert_eq!(
-            view["offer"]["total"],
-            json!({"amount": "0.21", "currency": "EUR"})
-        );
+    }
+
+    #[test]
+    fn decisions_replay_only_for_the_same_actor_outcome_and_revision() {
+        let actor = Uuid::from_u128(3);
+        let scope = Scope {
+            tenant: Uuid::from_u128(1),
+            organization: Uuid::from_u128(2),
+            actor,
+        };
+        let mut saved = legacy(actor);
+        assert!(!saved.decision_replay(scope, 2, Decision::Accepted));
+        saved.decision = Some(CustomerDecision {
+            outcome: Decision::Accepted,
+            decided_at: "2026-12-02T09:00:00Z".into(),
+            recorded_by: actor.to_string(),
+            revision: 3,
+        });
+        assert!(saved.decision_replay(scope, 2, Decision::Accepted));
+        assert!(!saved.decision_replay(scope, 3, Decision::Accepted));
+        assert!(!saved.decision_replay(scope, 2, Decision::Declined));
+        let other = Scope {
+            actor: Uuid::from_u128(4),
+            ..scope
+        };
+        assert!(!saved.decision_replay(other, 2, Decision::Accepted));
     }
 }
