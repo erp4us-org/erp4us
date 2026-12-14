@@ -77,9 +77,14 @@ async fn serve() -> io::Result<()> {
     tracing::info!(address = %listener.local_addr()?, "Documents listening");
     let client = app.store.client().clone();
     let sweeper = tokio::spawn(cleanup::sweep_forever(app.clone(), sweep));
-    let result = axum::serve(listener, http::router(app))
-        .with_graceful_shutdown(signal.recv())
-        .await;
+    let result = axum::serve(
+        listener,
+        http::router(app).layer(axum::middleware::map_response(
+            erp4us_owner_http::problem::fill_empty_errors,
+        )),
+    )
+    .with_graceful_shutdown(signal.recv())
+    .await;
     sweeper.abort();
     let _ = sweeper.await;
     if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {

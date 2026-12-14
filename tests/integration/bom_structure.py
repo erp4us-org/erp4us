@@ -7,6 +7,7 @@ carries a real signed token. Usage, from the repository root:
     cargo build -p manufacturing -p master-data -p inventory && python3 tests/integration/bom_structure.py
 """
 
+from http import HTTPStatus
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from contextlib import contextmanager
@@ -371,7 +372,8 @@ def article_read_checks(call, md):
     assert exact["id"] == hyphens["id"]
     query = {"query": "---", "limit": 10}
     rejected = expect(md, 422, "POST", catalog, query, subject=AUTHOR, scope=B)
-    assert rejected == {"status": 422, "detail": "Invalid Article search query"}
+    assert rejected == {"type": "about:blank", "title": "Unprocessable Entity", "status": 422,
+                        "detail": "Invalid Article search query"}
     expect(md, 403, "POST", catalog, query, subject=READER, scope=B)
     command = {"sku": "---", "revision": "SDK"}
     expect(call, 503, "POST", BOMS, command, subject=AUTHOR, scope=B, error="unavailable")
@@ -560,7 +562,8 @@ def access_checks(call):
         (404, READER, B, True),
     ):
         status, headers, body = call("POST", PLAN, command, subject=subject, scope=scope, bearer=bearer)
-        assert (status, body) == (expected, b""), (expected, status, body)
+        problem = {"type": "about:blank", "title": HTTPStatus(expected).phrase, "status": expected}
+        assert (status, body) == (expected, problem), (expected, status, body)
         assert headers.get("cache-control") == "no-store", expected
         assert headers.get("www-authenticate") == ("Bearer" if expected == 401 else None), expected
 

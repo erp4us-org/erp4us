@@ -1,5 +1,6 @@
 """Verify Inventory startup and HTTP health using the existing Mongo fixture."""
 from contextlib import closing
+import json
 from http.client import HTTPConnection
 from pathlib import Path
 import signal
@@ -17,7 +18,12 @@ def health(port, kind, expected):
         response = client.getresponse()
         assert response.status == expected, (kind, response.status, expected)
         assert response.getheader("Cache-Control") == "no-store"
-        assert response.read() == b""
+        data = response.read()
+        if expected >= 400:
+            assert response.getheader("Content-Type") == "application/problem+json"
+            assert set(json.loads(data)) == {"type", "title", "status"}
+        else:
+            assert data == b""
 
 
 def prove_runtime(inventory, env):

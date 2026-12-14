@@ -32,21 +32,9 @@ pub(crate) struct App {
     pub(crate) config: Config,
 }
 
-#[derive(serde::Serialize)]
-struct Problem {
-    status: u16,
-    detail: &'static str,
-}
-
 pub(crate) fn problem(status: StatusCode, detail: &'static str) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/problem+json")],
-        Json(Problem {
-            status: status.as_u16(),
-            detail,
-        }),
-    )
+    erp4us_owner_http::problem::Problem::new(status)
+        .with_detail(detail)
         .into_response()
 }
 

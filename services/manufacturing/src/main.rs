@@ -191,12 +191,17 @@ async fn serve(database: Database) -> io::Result<()> {
     if preview_diagnostic_codes() {
         println!("erp4us-diagnostic-v1 manufacturing_listening");
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            signal.recv().await;
-            lifecycle.begin_shutdown();
-        })
-        .await
+    axum::serve(
+        listener,
+        router.layer(axum::middleware::map_response(
+            erp4us_owner_http::problem::fill_empty_errors,
+        )),
+    )
+    .with_graceful_shutdown(async move {
+        signal.recv().await;
+        lifecycle.begin_shutdown();
+    })
+    .await
 }
 
 async fn ready(lifecycle: &Lifecycle, ping: &Ping) -> StatusCode {

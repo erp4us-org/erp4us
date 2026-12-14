@@ -271,7 +271,10 @@ async fn main() -> io::Result<()> {
             .with_state(registry)
             .merge(workspace)
             .merge(notifications)
-            .layer(middleware::map_response(response_headers)),
+            .layer(middleware::map_response(response_headers))
+            .layer(axum::middleware::map_response(
+                erp4us_owner_http::problem::fill_empty_errors,
+            )),
     )
     .with_graceful_shutdown(signal.recv())
     .await;
