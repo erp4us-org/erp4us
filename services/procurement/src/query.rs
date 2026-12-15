@@ -72,6 +72,7 @@ struct Api {
     configured_supplier_quotes: crate::supplier_quotes::store::Store,
     supplier_quote_review_key: Option<Arc<crate::supplier_quotes::review::ReviewKey>>,
     order_purchases: crate::order_purchasing::store::Store,
+    letterheads: crate::letterhead::Letterheads,
     inventory: crate::order_purchasing::owners::Inventory,
     terms: terms_store::Store,
     approvals: approval_store::Store,
@@ -642,6 +643,7 @@ pub(super) async fn serve() -> io::Result<()> {
     let confirmation_documents = crate::supplier_confirmation_source::DocumentsOwner::from_env()?;
     let order_purchases = crate::order_purchasing::store::Store::open(store.database()).await?;
     let inventory = crate::order_purchasing::owners::Inventory::from_env()?;
+    let letterheads = crate::letterhead::Letterheads::open(store.database()).await?;
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
     let ready_operations = operations.clone();
@@ -728,6 +730,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 configured_supplier_quotes,
                 supplier_quote_review_key,
                 order_purchases,
+                letterheads,
                 inventory,
                 terms,
                 approvals,

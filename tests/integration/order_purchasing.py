@@ -4,6 +4,8 @@ the proposed delivery date."""
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from delivery import eventually
@@ -24,6 +26,19 @@ def call(path, command=None, *, origin=PROCUREMENT, subject=BUYER, **options):
     payload = json.dumps(command).encode() if command is not None else None
     options.setdefault("bearer", token(subject=subject))
     return request(path, payload, origin=origin, **options)
+
+
+def printed(path, subject=BUYER):
+    """The printed purchase order: status, content type and bytes."""
+    req = Request(PROCUREMENT + path + "/pdf", headers={
+        "Authorization": f"Bearer {token(subject=subject)}",
+        "X-Erp4us-Tenant": TENANT, "X-Erp4us-Organization": ORGANIZATION})
+    try:
+        response = urlopen(req, timeout=7)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        return response.status, response.headers.get("Content-Type"), response.read()
 
 
 def price(amount):
@@ -201,12 +216,18 @@ def main():
     path = f"/v1/procurement/order-purchase-orders/{draft['purchase_order_id']}"
     issue = {"command_id": str(uuid4()), "expected_revision": 1}
     assert call(path + "/issue", issue, subject="synthetic-writer")[0] == 403
+    assert printed(path)[0] == 409  # a draft has no document yet
     status, _, issued = call(path + "/issue", issue)
     assert status == 200 and issued["state"] == "issued" and issued["revision"] == 2, issued
     assert issued["purchase_order_number"].startswith("PO-") and issued["issued_at"]
     assert call(path + "/issue", issue)[2] == issued
     assert call(path + "/issue", {**issue, "command_id": str(uuid4())})[0] == 409
     assert call(path)[2] == issued
+    status, media, document = printed(path)
+    assert (status, media) == (200, "application/pdf") and document.startswith(b"%PDF-"), status
+    assert issued["purchase_order_number"].encode() in document
+    assert printed(path)[2] == document  # every print renders the same bytes
+    assert printed(path, subject="synthetic-goods-receiver")[0] == 403
     ordered = parts(order["id"])["NM-1000"]
     assert (ordered["drafted"]["value"], ordered["ordered"]["value"]) == ("0", "2")
     # The issued purchase order is now a source the date can name.
