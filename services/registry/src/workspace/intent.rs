@@ -62,6 +62,10 @@ pub(super) enum Catalog {
     DeliveryDate,
     /// Prepare setting the delivery date of a Sales order to the proposed date.
     OrderDeliveryDate,
+    /// What is below its minimum stock and what to buy to bring it back up.
+    Reorder,
+    /// Prepare purchase orders for stock: the reorder proposal or stated lines.
+    StockPurchase,
 }
 
 /// What Procurement needs to propose a delivery date: the grants of the purchase proposal.
@@ -132,7 +136,14 @@ impl Catalog {
             ],
             Self::StockImport => &["inventory.stock-correction.write"],
             Self::OrderRemainderCancellation => &["sales.order.cancel", "sales.order.read"],
-            Self::DeliveryDate => DELIVERY_DATE_READS,
+            Self::DeliveryDate | Self::Reorder => DELIVERY_DATE_READS,
+            Self::StockPurchase => &[
+                "procurement.purchase-order.draft.write",
+                "procurement.purchase-order.read",
+                "inventory.reservation.read",
+                "master-data.article.read",
+                "master-data.partner.read",
+            ],
             Self::OrderDeliveryDate => &[
                 "sales.order.change",
                 "sales.order.read",
@@ -171,7 +182,9 @@ impl Catalog {
             | Self::StockImport
             | Self::OrderRemainderCancellation
             | Self::DeliveryDate
-            | Self::OrderDeliveryDate => None,
+            | Self::OrderDeliveryDate
+            | Self::Reorder
+            | Self::StockPurchase => None,
         }
     }
 }

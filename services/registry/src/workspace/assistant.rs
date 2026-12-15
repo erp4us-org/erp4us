@@ -9,6 +9,7 @@
 mod actions;
 mod delivery;
 mod process;
+mod stock;
 mod tools;
 
 use super::{

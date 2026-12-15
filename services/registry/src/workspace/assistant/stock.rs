@@ -1,0 +1,266 @@
+//! Buying for stock (#681): "What do I need to reorder?" lists the articles below their minimum
+//! stock and the purchase orders Procurement proposes for them. "Order what needs reordering"
+//! prepares saving that proposal as draft purchase orders, which a person confirms. Asking
+//! orders nothing; a draft is sent to no supplier until it is issued.
+use super::{
+    actions::{Kind, Prepared},
+    process::{Language, Run, text},
+    tools::{Outcome, Tool},
+};
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const QUESTION: &[(&str, Language)] = &[
+    ("what do i need to reorder", Language::English),
+    ("what do we need to reorder", Language::English),
+    ("what needs to be reordered", Language::English),
+    ("what needs reordering", Language::English),
+    ("what should i reorder", Language::English),
+    ("what should we reorder", Language::English),
+    ("what is below minimum stock", Language::English),
+    ("which articles are below minimum stock", Language::English),
+    ("was muss ich nachbestellen", Language::German),
+    ("was müssen wir nachbestellen", Language::German),
+    ("was muss nachbestellt werden", Language::German),
+    ("was ist unter mindestbestand", Language::German),
+    ("welche artikel sind unter mindestbestand", Language::German),
+];
+
+const COMMAND: &[(&str, Language)] = &[
+    ("order what needs reordering", Language::English),
+    ("order what needs to be reordered", Language::English),
+    ("reorder what is below minimum stock", Language::English),
+    ("create the reorder purchase orders", Language::English),
+    ("draft the reorder purchase orders", Language::English),
+    (
+        "bestelle nach, was nachbestellt werden muss",
+        Language::German,
+    ),
+    (
+        "bestelle nach was nachbestellt werden muss",
+        Language::German,
+    ),
+    ("bestelle, was nachbestellt werden muss", Language::German),
+    ("bestelle was nachbestellt werden muss", Language::German),
+    ("lege die nachbestellungen an", Language::German),
+];
+
+fn exactly(lower: &str, shapes: &[(&str, Language)]) -> Option<Language> {
+    shapes
+        .iter()
+        .find(|(shape, _)| *shape == lower)
+        .map(|(_, language)| *language)
+}
+
+/// The reorder question, answered without a proposal.
+pub(super) fn reorder_question(lower: &str) -> Option<Language> {
+    exactly(lower, QUESTION)
+}
+
+/// The reorder command, which prepares saving the proposal as drafts.
+pub(super) fn reorder_command(lower: &str) -> Option<Language> {
+    exactly(lower, COMMAND)
+}
+
+fn pieces(value: &Value) -> &str {
+    text(&value["value"]).unwrap_or("?")
+}
+
+fn money(value: &Value) -> String {
+    format!(
+        "{} {}",
+        text(&value["amount"]).unwrap_or("?"),
+        text(&value["currency"]).unwrap_or_default()
+    )
+}
+
+fn reason(reason: &str) -> (&'static str, &'static str) {
+    match reason {
+        "unknown_article" => ("no such article", "kein solcher Artikel"),
+        "no_preferred_supplier" => ("no preferred supplier", "kein bevorzugter Lieferant"),
+        "supplier_unavailable" => (
+            "the preferred supplier is no longer a supplier",
+            "der bevorzugte Lieferant ist kein Lieferant mehr",
+        ),
+        "no_purchase_price" => ("no purchase price", "kein Einkaufspreis"),
+        _ => ("a price not per piece", "ein Preis nicht pro Stück"),
+    }
+}
+
+/// Says what is below its minimum stock and what Procurement proposes; true if there is a
+/// purchase order to propose.
+fn say_proposal(run: &mut Run<'_>, proposal: &Value) -> bool {
+    let rows = proposal["articles"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        run.say(
+            "No article is below its minimum stock, counting free stock and open purchase orders less what waiting orders need.".to_owned(),
+            "Kein Artikel ist unter seinem Mindestbestand, gerechnet mit freiem Bestand und offenen Bestellungen abzüglich dessen, was wartende Aufträge brauchen.".to_owned(),
+        );
+    } else {
+        let (mut english, mut german) = (Vec::new(), Vec::new());
+        for row in &rows {
+            let sku = text(&row["sku"]).unwrap_or_default();
+            let name = text(&row["name"]).unwrap_or_default();
+            let (minimum, free, ordered, waiting, reorder) = (
+                pieces(&row["minimum_stock"]),
+                pieces(&row["available"]),
+                pieces(&row["on_order"]),
+                pieces(&row["waiting"]),
+                pieces(&row["reorder"]),
+            );
+            english.push(format!(
+                "{sku} ({name}): minimum {minimum}, {free} free, {ordered} on order, {waiting} needed by waiting orders, reorder {reorder}"
+            ));
+            german.push(format!(
+                "{sku} ({name}): Mindestbestand {minimum}, {free} frei, {ordered} bestellt, {waiting} für wartende Aufträge, nachbestellen {reorder}"
+            ));
+        }
+        run.say(
+            format!("Below minimum stock: {}.", english.join("; ")),
+            format!("Unter Mindestbestand: {}.", german.join("; ")),
+        );
+    }
+    let orders = proposal["purchase_orders"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for order in &orders {
+        let supplier = &order["supplier"];
+        let who = format!(
+            "{} ({})",
+            text(&supplier["name"]).unwrap_or_default(),
+            text(&supplier["code"]).unwrap_or_default()
+        );
+        let lines = order["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|line| {
+                format!(
+                    "{} EA {}",
+                    pieces(&line["quantity"]),
+                    text(&line["sku"]).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (total, date) = (
+            money(&order["total"]),
+            text(&order["expected_date"]).unwrap_or_default(),
+        );
+        run.say(
+            format!("Proposed purchase order from {who}: {lines}, total {total}, expected {date}."),
+            format!(
+                "Vorgeschlagene Bestellung bei {who}: {lines}, Summe {total}, erwartet am {date}."
+            ),
+        );
+    }
+    let unresolved = proposal["unresolved"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !unresolved.is_empty() {
+        let (mut english, mut german) = (Vec::new(), Vec::new());
+        for row in &unresolved {
+            let sku = text(&row["sku"]).unwrap_or_default();
+            let (why, warum) = reason(text(&row["reason"]).unwrap_or_default());
+            english.push(format!("{sku} ({why})"));
+            german.push(format!("{sku} ({warum})"));
+        }
+        run.say(
+            format!(
+                "Not proposed, buy by hand or complete the article: {}.",
+                english.join(", ")
+            ),
+            format!(
+                "Nicht vorgeschlagen, bitte von Hand bestellen oder den Artikel ergänzen: {}.",
+                german.join(", ")
+            ),
+        );
+    }
+    if proposal["complete"] == json!(false) {
+        run.say(
+            "Only the first 200 articles with a minimum stock were checked.".to_owned(),
+            "Nur die ersten 200 Artikel mit Mindestbestand wurden geprüft.".to_owned(),
+        );
+    }
+    !orders.is_empty()
+}
+
+/// Answers "What do I need to reorder?" without a proposal.
+pub(super) async fn answer_reorder(run: &mut Run<'_>) -> Result<(), StatusCode> {
+    let (outcome, proposal) = run.primary(Tool::ReorderProposal, json!({})).await?;
+    if outcome != Outcome::Found {
+        run.say(
+            "Procurement could not propose a reorder right now.".to_owned(),
+            "Procurement konnte gerade keine Nachbestellung vorschlagen.".to_owned(),
+        );
+        return Ok(());
+    }
+    if say_proposal(run, &proposal) {
+        run.say(
+            "Say \"Order what needs reordering\" to draft these purchase orders. Asking ordered nothing.".to_owned(),
+            "Sagen Sie \"Bestelle nach, was nachbestellt werden muss\", um diese Bestellungen als Entwurf anzulegen. Die Frage hat nichts bestellt.".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Prepares saving the current reorder proposal as draft purchase orders for stock.
+pub(super) async fn prepare_reorder(run: &mut Run<'_>) -> Result<(), StatusCode> {
+    let (outcome, proposal) = run.read(Tool::ReorderProposal, json!({})).await?;
+    if outcome != Outcome::Found {
+        run.say(
+            "Procurement could not propose a reorder right now.".to_owned(),
+            "Procurement konnte gerade keine Nachbestellung vorschlagen.".to_owned(),
+        );
+        return Ok(());
+    }
+    if !say_proposal(run, &proposal) {
+        return Ok(());
+    }
+    run.say(
+        "Confirming saves these purchase orders as drafts; nothing goes to a supplier until each is issued. If what is on order changes first, Procurement saves nothing.".to_owned(),
+        "Bestätigen legt diese Bestellungen als Entwürfe an; an Lieferanten geht nichts, bevor sie freigegeben sind. Ändert sich vorher, was bestellt ist, legt Procurement nichts an.".to_owned(),
+    );
+    run.prepared = Some(Prepared {
+        kind: Kind::ReorderPurchaseOrders,
+        path: "/v1/procurement/reorder-purchase-orders".to_owned(),
+        body: json!({"command_id": Uuid::new_v4()}),
+        summary: String::new(),
+        details: json!({
+            "articles": proposal["articles"],
+            "purchase_orders": proposal["purchase_orders"],
+            "unresolved": proposal["unresolved"],
+        }),
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reorder_sentences_are_recognized_exactly() {
+        assert_eq!(
+            reorder_question("what do i need to reorder"),
+            Some(Language::English)
+        );
+        assert_eq!(
+            reorder_question("was muss ich nachbestellen"),
+            Some(Language::German)
+        );
+        assert_eq!(reorder_question("what do i need to reorder today"), None);
+        assert_eq!(
+            reorder_command("order what needs reordering"),
+            Some(Language::English)
+        );
+        assert_eq!(
+            reorder_command("bestelle nach, was nachbestellt werden muss"),
+            Some(Language::German)
+        );
+        assert_eq!(reorder_command("what do i need to reorder"), None);
+    }
+}

@@ -58,6 +58,8 @@ pub(super) enum Tool {
     SalesOrderById,
     DeliveryDate,
     OrderDeliveryDate,
+    /// What is below its minimum stock and the purchase orders that would bring it back up.
+    ReorderProposal,
 }
 
 /// User-selected canonical identifiers the model can neither read nor choose.
@@ -75,7 +77,7 @@ pub(in crate::workspace) struct ShortageSelection {
 }
 
 impl Tool {
-    pub(super) const ALL: [Self; 25] = [
+    pub(super) const ALL: [Self; 26] = [
         Self::ArticleSearch,
         Self::ArticleBySku,
         Self::ArticleGet,
@@ -101,6 +103,7 @@ impl Tool {
         Self::SalesOrderById,
         Self::DeliveryDate,
         Self::OrderDeliveryDate,
+        Self::ReorderProposal,
     ];
 
     pub(super) const fn name(self) -> &'static str {
@@ -130,6 +133,7 @@ impl Tool {
             Self::SalesOrderById => "sales_order_by_id",
             Self::DeliveryDate => "delivery_date",
             Self::OrderDeliveryDate => "order_delivery_date",
+            Self::ReorderProposal => "reorder_proposal",
         }
     }
 
@@ -149,6 +153,7 @@ impl Tool {
                 | Self::SalesOrderById
                 | Self::DeliveryDate
                 | Self::OrderDeliveryDate
+                | Self::ReorderProposal
         )
     }
 
@@ -173,6 +178,7 @@ impl Tool {
             Self::StockImportGet => Catalog::StockImport,
             Self::SalesOrderById => Catalog::SalesOrder,
             Self::DeliveryDate | Self::OrderDeliveryDate => Catalog::DeliveryDate,
+            Self::ReorderProposal => Catalog::Reorder,
         }
     }
 
@@ -201,7 +207,8 @@ impl Tool {
             | Self::PurchaseProposal
             | Self::PurchaseOrderByNumber
             | Self::DeliveryDate
-            | Self::OrderDeliveryDate => Owner::Procurement,
+            | Self::OrderDeliveryDate
+            | Self::ReorderProposal => Owner::Procurement,
             Self::SalesProducts => Owner::Manufacturing,
             Self::SearchDocuments => Owner::Documents,
         }
@@ -259,7 +266,8 @@ impl Tool {
             | Self::StockImportGet
             | Self::SalesOrderById
             | Self::DeliveryDate
-            | Self::OrderDeliveryDate => "",
+            | Self::OrderDeliveryDate
+            | Self::ReorderProposal => "",
         }
     }
 
@@ -443,7 +451,8 @@ pub(super) fn validate(
         | Tool::StockImportGet
         | Tool::SalesOrderById
         | Tool::DeliveryDate
-        | Tool::OrderDeliveryDate => return Err(InvalidArguments),
+        | Tool::OrderDeliveryDate
+        | Tool::ReorderProposal => return Err(InvalidArguments),
     };
     Ok(Invocation { tool, arguments })
 }
@@ -666,6 +675,18 @@ pub(super) fn sources(invocation: &Invocation, executed: &Executed) -> Vec<Citat
         Tool::OrderPurchaseOrders | Tool::LatePurchaseOrders => {
             list(data, "items").filter_map(purchase_order).collect()
         }
+        Tool::ReorderProposal => vec![Citation {
+            service: Owner::Procurement.service(),
+            resource: "reorder_proposal",
+            id: String::new(),
+            label: None,
+            api: evidence(),
+            ui: None,
+            version: None,
+            page: None,
+            support: None,
+            basis: Basis::CurrentFact,
+        }],
         Tool::DeliveryDate | Tool::OrderDeliveryDate => {
             let order = canonical(&data["sales_order_id"]);
             vec![Citation {
@@ -1032,6 +1053,13 @@ pub(super) async fn execute(
             );
             return read(owners, Owner::Sales, evidence, scope, bearer, |data| {
                 list(data, "items").next().is_some()
+            })
+            .await;
+        }
+        Tool::ReorderProposal => {
+            let evidence = "/v1/procurement/reorder-proposal".to_owned();
+            return read(owners, Owner::Procurement, evidence, scope, bearer, |_| {
+                true
             })
             .await;
         }

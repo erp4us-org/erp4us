@@ -46,7 +46,7 @@ const WRITERS: [&str; 20] = [
     "sales.order.cancel",
     "sales.order.change",
 ];
-const WRITES: [&str; 10] = [
+const WRITES: [&str; 12] = [
     "/v1/sales/quotations",
     "/v1/sales/quotations/00000000-0000-4000-8000-0000000000e1/conversion",
     "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/purchase-orders",
@@ -57,6 +57,8 @@ const WRITES: [&str; 10] = [
     "/v1/inventory/stock-imports/00000000-0000-4000-8000-0000000000f4/apply",
     "/v1/sales/orders/00000000-0000-4000-8000-0000000000c5/remainder-cancellation",
     "/v1/sales/orders/00000000-0000-4000-8000-0000000000c1/change",
+    "/v1/procurement/reorder-purchase-orders",
+    "/v1/procurement/order-purchase-orders",
 ];
 
 fn each(value: u32) -> Value {
@@ -70,6 +72,30 @@ fn eur(amount: &str) -> Value {
 fn read(seen: &super::support::Seen) -> (u16, Value) {
     let body: Value = serde_json::from_str(&seen.body).unwrap_or(Value::Null);
     match seen.path.as_str() {
+        "/v1/partners:search" if body["role"] == "supplier" => (
+            200,
+            json!({"matches": [{"id": SUPPLIER_ID, "code": "SUP-WORKS",
+                "name": "Synthetic Supply", "roles": ["supplier"]}], "truncated": false}),
+        ),
+        "/v1/procurement/reorder-proposal" => (
+            200,
+            json!({"complete": true, "articles": [
+                {"sku": "NM-2000", "product_revision": "B", "name": "Spare",
+                 "minimum_stock": each(20), "available": each(6), "on_order": each(2),
+                 "waiting": each(3), "reorder": each(15)},
+                {"sku": "NM-3000", "product_revision": null, "name": "Seal kit",
+                 "minimum_stock": each(10), "available": each(0), "on_order": each(0),
+                 "waiting": each(0), "reorder": each(10)}],
+                "purchase_orders": [{"supplier": {"id": SUPPLIER_ID, "code": "SUP-WORKS",
+                                                   "name": "Synthetic Supply"},
+                    "currency": "EUR", "expected_date": "2026-12-25", "total": eur("75.00"),
+                    "lines": [{"sku": "NM-2000", "product_revision": "B", "name": "Spare",
+                               "quantity": each(15),
+                               "unit_price": {"amount": "5", "currency": "EUR", "per": each(1)},
+                               "net": eur("75.00"), "lead_time_days": 10}]}],
+                "unresolved": [{"sku": "NM-3000", "product_revision": null, "name": "Seal kit",
+                                "missing": each(10), "reason": "no_preferred_supplier"}]}),
+        ),
         "/v1/partners:search" => {
             let mut matches = vec![json!({"id": CUSTOMER_ID, "code": "CUST-SYN",
                 "name": "Synthetic Works", "roles": ["customer"]})];
@@ -875,4 +901,69 @@ async fn a_proposed_delivery_date_is_set_on_the_order_only_after_confirmation() 
     );
     assert!(answer.contains("sales.order.change"), "{body}");
     assert_eq!(writes(&owner).len(), 1);
+}
+
+#[tokio::test]
+async fn stock_is_reordered_and_bought_only_after_confirmation() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let goal = |text: &str| json!({"text": text, "mode": "assistant_v1", "allow_model": false});
+    // The question answers and proposes nothing.
+    let (status, body) = gateway
+        .send(TENANT, &goal("What do I need to reorder?"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["source"], "deterministic");
+    assert_eq!(
+        body["answer"],
+        "Below minimum stock: NM-2000 (Spare): minimum 20, 6 free, 2 on order, 3 needed by \
+         waiting orders, reorder 15; NM-3000 (Seal kit): minimum 10, 0 free, 0 on order, 0 \
+         needed by waiting orders, reorder 10. Proposed purchase order from Synthetic Supply \
+         (SUP-WORKS): 15 EA NM-2000, total 75.00 EUR, expected 2026-12-25. Not proposed, buy by \
+         hand or complete the article: NM-3000 (no preferred supplier). Say \"Order what needs \
+         reordering\" to draft these purchase orders. Asking ordered nothing."
+    );
+    assert!(body["proposal"].is_null(), "{body}");
+
+    let (status, body) = gateway
+        .send(TENANT, &goal("Order what needs reordering"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "reorder_purchase_orders");
+    assert_eq!(
+        proposal["permission"],
+        "procurement.purchase-order.draft.write"
+    );
+    assert_eq!(proposal["request"]["path"], WRITES[10]);
+    assert!(proposal["request"]["body"]["command_id"].is_string());
+    assert!(writes(&owner).is_empty());
+    let confirmation = proposal["confirm"].as_str().unwrap();
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 201);
+    assert_eq!(writes(&owner).len(), 1);
+
+    // A stated purchase order for stock names the supplier and the articles.
+    let (status, body) = gateway
+        .send(TENANT, &goal("Order 3 of machines from Synthetic Supply"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["answer"],
+        "Create a draft purchase order for stock from Synthetic Supply (SUP-WORKS): 3 EA NM-1000 \
+         Machine NM. Procurement prices it at each article's purchase price when it saves the \
+         draft; nothing is sent to the supplier until the order is issued."
+    );
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "stock_purchase_order");
+    assert_eq!(proposal["request"]["path"], WRITES[11]);
+    let request = &proposal["request"]["body"];
+    assert_eq!(request["supplier_id"], SUPPLIER_ID);
+    assert_eq!(
+        request["lines"],
+        json!([{"sku": "NM-1000", "quantity": each(3)}])
+    );
+    assert_eq!(writes(&owner).len(), 1);
+    let confirmation = proposal["confirm"].as_str().unwrap();
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 201);
+    assert_eq!(writes(&owner).len(), 2);
 }
