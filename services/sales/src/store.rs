@@ -1,8 +1,8 @@
 use crate::{
     delivery::{self, OrderCancelled, OrderChanged, OrderConfirmed, Outgoing},
     domain::{
-        CancelOrder, ChangeOrder, CreateDraft, Draft, LegacyCreateDraft, Line, OrderView, Rejected,
-        ServiceDone, Shipment, ShipmentTerms, Status, stored,
+        CancelOrder, ChangeOrder, CreateDraft, Draft, LegacyCreateDraft, Line, OrderView,
+        ReduceOrder, Rejected, ServiceDone, Shipment, ShipmentTerms, Status, stored,
     },
 };
 use erp4us_identity::Scope;
@@ -107,6 +107,8 @@ struct Confirmation {
 enum CommandKind {
     Change,
     Cancel,
+    /// Cancel the open rest of a partly shipped order.
+    Reduce,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -419,13 +421,14 @@ pub(crate) enum Shipped {
     Conflict,
 }
 
-/// A change or cancel command for [`Store::mutate`].
+/// A change, cancel or open-rest cancellation command for [`Store::mutate`].
 pub(crate) enum OrderMutation<'a> {
     Change {
         input: &'a ChangeOrder,
         priced: &'a [Line],
     },
     Cancel(&'a CancelOrder),
+    Reduce(&'a ReduceOrder),
 }
 
 impl OrderMutation<'_> {
@@ -433,13 +436,20 @@ impl OrderMutation<'_> {
         match self {
             Self::Change { .. } => CommandKind::Change,
             Self::Cancel(_) => CommandKind::Cancel,
+            Self::Reduce(_) => CommandKind::Reduce,
         }
+    }
+
+    /// Only the open rest may be cancelled once something shipped.
+    fn after_shipment(&self) -> bool {
+        matches!(self, Self::Reduce(_))
     }
 
     fn command_id(&self) -> Uuid {
         match self {
             Self::Change { input, .. } => input.command_id,
             Self::Cancel(input) => input.command_id,
+            Self::Reduce(input) => input.command_id,
         }
     }
 
@@ -447,6 +457,7 @@ impl OrderMutation<'_> {
         match self {
             Self::Change { input, .. } => input.expected_revision,
             Self::Cancel(input) => input.expected_revision,
+            Self::Reduce(input) => input.expected_revision,
         }
     }
 
@@ -454,17 +465,31 @@ impl OrderMutation<'_> {
         match self {
             Self::Change { input, .. } => serde_json::to_string(input),
             Self::Cancel(input) => serde_json::to_string(input),
+            Self::Reduce(input) => serde_json::to_string(input),
         }
         .map_err(Error::custom)
     }
 
-    fn apply(&self, order: &Draft, scope: Scope, at: OffsetDateTime) -> Result<Draft, Rejected> {
+    fn apply(
+        &self,
+        order: &Draft,
+        (shipments, services_done): (&[Shipment], &[ServiceDone]),
+        scope: Scope,
+        at: OffsetDateTime,
+    ) -> Result<Draft, Rejected> {
         let timestamp = at
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| Rejected::Invalid)?;
         match self {
             Self::Change { input, priced } => order.changed(input, priced, at.date(), timestamp),
             Self::Cancel(input) => order.cancel(input, scope.actor.to_string(), timestamp),
+            Self::Reduce(input) => order.reduced(
+                input,
+                shipments,
+                services_done,
+                scope.actor.to_string(),
+                timestamp,
+            ),
         }
     }
 
@@ -477,7 +502,7 @@ impl OrderMutation<'_> {
         traceparent: Option<String>,
     ) -> Result<OutboxEvent, Error> {
         let (message_id, json) = match self {
-            Self::Change { .. } => {
+            Self::Change { .. } | Self::Reduce(_) => {
                 let event = delivery::envelope(scope, OrderChanged(after.fact()), traceparent)
                     .map_err(Error::custom)?;
                 (event.message_id, serde_json::to_string(&event))
@@ -863,11 +888,18 @@ impl Store {
         if before.revision() != command.expected_revision() {
             return Ok(Mutation::Conflict);
         }
-        if !order.shipments.is_empty() || self.dispatched(session, scope, id).await? {
+        if (!order.shipments.is_empty() && !command.after_shipment())
+            || self.dispatched(session, scope, id).await?
+        {
             return Ok(Mutation::Rejected);
         }
         let now = OffsetDateTime::now_utc();
-        let Ok(after) = command.apply(&before, scope, now) else {
+        let Ok(after) = command.apply(
+            &before,
+            (&order.shipments, &order.services_done),
+            scope,
+            now,
+        ) else {
             return Ok(Mutation::Rejected);
         };
         let record = OrderCommand {

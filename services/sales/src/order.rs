@@ -1,9 +1,11 @@
-//! Change and cancel an order before anything ships, mark its service lines done, and its
+//! Change and cancel an order before anything ships, cancel its open rest after, mark its
+//! service lines done, and its
 //! printable order confirmation.
 use crate::{
     READ, Sales, catalog, command_rejection,
     domain::{
-        CancelOrder, ChangeOrder, Heading, OrderView, Status, price_new_lines, render_document,
+        CancelOrder, ChangeOrder, Heading, OrderView, ReduceOrder, Status, price_new_lines,
+        render_document,
     },
     scope, storage,
     store::{MarkedDone, Mutation, OrderMutation},
@@ -25,6 +27,10 @@ pub(crate) fn router() -> Router<Sales> {
     Router::new()
         .route("/v1/sales/orders/{id}/change", post(change))
         .route("/v1/sales/orders/{id}/cancellation", post(cancel))
+        .route(
+            "/v1/sales/orders/{id}/remainder-cancellation",
+            post(cancel_remainder),
+        )
         .route(
             "/v1/sales/orders/{id}/service-lines/{line_id}/done",
             post(service_done),
@@ -98,6 +104,29 @@ async fn cancel(
     reply(
         app.orders
             .mutate(scope, id, OrderMutation::Cancel(&input), trace)
+            .await
+            .map_err(storage)?,
+    )
+}
+
+/// Cancels the open rest of a confirmed, partly shipped order (the customer no longer wants
+/// it): named lines shrink to a quantity not below what shipped, or every line to what shipped.
+/// The change event lets Inventory release the reservations to waiting orders.
+async fn cancel_remainder(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    input: Result<Json<ReduceOrder>, JsonRejection>,
+) -> Result<Json<OrderView>, StatusCode> {
+    let scope = scope(&app.auth, &headers, CANCEL)?;
+    let Json(input) = input.map_err(command_rejection)?;
+    if id.is_nil() || !input.well_formed() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let trace = traceparent(&headers).map(str::to_owned);
+    reply(
+        app.orders
+            .mutate(scope, id, OrderMutation::Reduce(&input), trace)
             .await
             .map_err(storage)?,
     )

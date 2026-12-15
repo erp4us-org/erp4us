@@ -649,10 +649,52 @@ async fn book(
             balance
         }
     };
-    let available =
-        legacy_stock::available(&balance).map_err(|_| reject(Rejected::Inconsistent))?;
+    let served = serve(
+        session,
+        db,
+        (scope.tenant, scope.organization),
+        &balance,
+        quantity,
+    )
+    .await?;
+    Ok(served
+        .into_iter()
+        .map(|served| Allocation {
+            sales_order_id: served.sales_order_id,
+            line_id: served.line_id,
+            sku: line.sku.clone(),
+            product_revision: line.product_revision.clone(),
+            quantity: served.quantity,
+            delivery_date: served.delivery_date,
+        })
+        .collect())
+}
+
+/// Pieces handed to one waiting Sales order line.
+pub(crate) struct Served {
+    pub(crate) sales_order_id: Uuid,
+    pub(crate) line_id: Uuid,
+    pub(crate) quantity: i32,
+    pub(crate) delivery_date: Option<String>,
+}
+
+/// Adds `received` pieces to the pool of `balance` and hands its free stock to the waiting
+/// Sales order lines: the earliest delivery date first, then the earliest reservation. The
+/// caller holds the pool's admission guard in `session`.
+pub(crate) async fn serve(
+    session: &mut ClientSession,
+    db: &Database,
+    (tenant, organization): (Uuid, Uuid),
+    balance: &Document,
+    received: i32,
+) -> Result<Vec<Served>> {
+    let stock = balance
+        .get_document("_id")
+        .map_err(|_| reject(Rejected::Inconsistent))?;
+    let balances = db.collection::<Document>("balances");
+    let available = legacy_stock::available(balance).map_err(|_| reject(Rejected::Inconsistent))?;
     let mut free = available
-        .checked_add(quantity)
+        .checked_add(received)
         .filter(|free| *free <= i32::MAX / 2)
         .ok_or_else(|| reject(Rejected::OverReceipt))?;
     let rows: Vec<Document> = preview::reservations(db)
@@ -669,14 +711,14 @@ async fn book(
         .collect();
     let dates = delivery_dates(
         db,
-        scope.tenant,
-        scope.organization,
+        tenant,
+        organization,
         order_ids.into_iter(),
         Some(&mut *session),
     )
     .await?;
     let mut waiting = waiting_lines(&rows, &dates)?;
-    let mut allocations = Vec::new();
+    let mut served = Vec::new();
     for (index, take) in share(free, &mut waiting) {
         let line_waiting = &waiting[index];
         let row = &rows[line_waiting.row];
@@ -703,31 +745,36 @@ async fn book(
             .session(&mut *session)
             .await?;
         if result.matched_count != 1 {
-            return Err(Error::custom("reservation changed during the receipt"));
+            return Err(Error::custom(
+                "reservation changed while serving waiting orders",
+            ));
         }
         free -= take;
-        allocations.push(Allocation {
+        served.push(Served {
             sales_order_id: line_waiting.order_id,
             line_id: line_waiting.line_id,
-            sku: line.sku.clone(),
-            product_revision: line.product_revision.clone(),
             quantity: take,
             delivery_date: line_waiting.delivery_date.clone(),
         });
     }
+    if free == available && received == 0 {
+        return Ok(served);
+    }
     let mut update = doc! {"$set": {"available": free}};
     // A pool that tracks physical stock counts the goods on hand as well.
-    if balance.contains_key("onHand") {
-        update.insert("$inc", doc! {"onHand": quantity});
+    if balance.contains_key("onHand") && received != 0 {
+        update.insert("$inc", doc! {"onHand": received});
     }
     let result = balances
         .update_one(doc! {"_id": stock, "available": available}, update)
         .session(&mut *session)
         .await?;
     if result.matched_count != 1 {
-        return Err(Error::custom("stock balance changed during the receipt"));
+        return Err(Error::custom(
+            "stock balance changed while serving waiting orders",
+        ));
     }
-    Ok(allocations)
+    Ok(served)
 }
 
 /// The command as the API receives it, validated.
