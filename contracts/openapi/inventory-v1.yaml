@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.4.0
+  version: 1.5.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -1860,6 +1860,52 @@ paths:
               schema: { $ref: '#/components/schemas/PurchaseReceiptConflict' }
         '413': { description: Request body exceeds the bounded request limit }
         '503': { description: 'The source or local intent cannot be verified, storage is unavailable, or preparation outcome is uncertain' }
+  /v1/assistant/tools:
+    get:
+      operationId: listAssistantToolsInventory
+      tags: [Assistant]
+      description: >
+        The assistant's typed read tools of this owner that the caller may run in the requested
+        scope (article_stock). An authenticated caller without any of their permissions gets an empty list.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: The tools.
+          content:
+            application/json:
+              schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Catalog' }
+        '400': { description: Invalid tenant or organization header. }
+        '401': { description: No valid bearer token. }
+  /v1/assistant/tools/{name}:
+    post:
+      operationId: runAssistantToolInventory
+      tags: [Assistant]
+      description: >
+        Runs one read tool with the caller's own credentials and the permission its catalog entry
+        names. Arguments are checked against the tool's parameters; nothing is written.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: name, required: true, schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Name' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200':
+          description: The typed result.
+          content:
+            application/json:
+              schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Table' }
+        '400': { description: Invalid scope headers or a body that is not JSON. }
+        '401': { description: No valid bearer token. }
+        '403': { description: The caller lacks the tool's permission. }
+        '404': { description: No such tool. }
+        '422': { description: 'Unknown, missing or invalid arguments.' }
+        '503': { description: Persistence unavailable. }
 components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }

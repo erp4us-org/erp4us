@@ -58,6 +58,11 @@ impl Query {
         Some((query, usize::from(request.limit)))
     }
 
+    /// A text search as the assistant's article tool runs it: exact SKU first.
+    pub(crate) fn text(text: &str) -> Option<Self> {
+        Self::parse(text, true)
+    }
+
     fn pageable(text: &str) -> Option<Self> {
         Self::parse(text, true)
     }

@@ -206,6 +206,25 @@ def where_used_checks(call):
     top = usage("SCREW-M8", mode="top-level")
     assert [(i["top_level"]["identifier"], i["path_count"], i["quantity_per_top_level_piece"]) for i in top["items"]] == [
         ("MACHINE-A/A", 3, "36"), ("MACHINE-B/A", 2, "24")]
+    # The assistant's typed tools answer the same facts as tables, in the caller's scope.
+    catalog = expect(call, 200, "GET", "/v1/assistant/tools", subject=READER)
+    assert [tool["name"] for tool in catalog["tools"]] == ["bom_where_used", "bom_components"], catalog
+    table = expect(call, 200, "POST", "/v1/assistant/tools/bom_where_used", {"sku": "screw-m8"}, subject=READER)
+    assert table["kind"] == "article" and table["query"]["arguments"] == {"sku": "screw-m8"}
+    assert [(r["sku"], r["relation"], r["quantity"]) for r in table["rows"]] == [
+        ("DRIVE", "direct", {"value": "8", "unit": "EA"}), ("FRAME", "direct", {"value": "16", "unit": "EA"}),
+        ("GRIPPER", "direct", {"value": "4", "unit": "EA"}),
+        ("MACHINE-A", "indirect", {"value": "36", "unit": "EA"}),
+        ("MACHINE-B", "indirect", {"value": "24", "unit": "EA"})], table["rows"]
+    top_rows = expect(call, 200, "POST", "/v1/assistant/tools/bom_where_used",
+                      {"sku": "SCREW-M8", "level": "top_level"})["rows"]
+    assert [row["sku"] for row in top_rows] == ["MACHINE-A", "MACHINE-B"]
+    exploded = expect(call, 200, "GET", "/v1/manufacturing/explosions?sku=MACHINE-A&view=summary")
+    parts = expect(call, 200, "POST", "/v1/assistant/tools/bom_components", {"sku": "MACHINE-A", "level": "materials"})
+    assert {r["sku"]: r["quantity"]["value"] for r in parts["rows"]} == {
+        m["sku"]: m["quantity"] for m in exploded["materials"]}, parts
+    expect(call, 422, "POST", "/v1/assistant/tools/bom_where_used", {"sku": "SCREW-M8", "level": "x"})
+    expect(call, 404, "POST", "/v1/assistant/tools/bom_explode_everything", {})
     # An assembly revision: direct use is a path of length one, indirect use is longer.
     drive = usage("DRIVE", revision="A")
     assert [(i["cursor"], i["relation"], i["quantity_per_top_level_piece"]) for i in drive["items"]] == [
