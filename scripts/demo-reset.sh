@@ -17,6 +17,7 @@ export COMPOSE_PROJECT_NAME=erp4us-preview
 export DEV_NATS_DIAGNOSTICS_PASSWORD DEV_SALES_MONGO_PASSWORD DEV_NATS_SALES_RELAY_PASSWORD
 export DEV_INVENTORY_MONGO_PASSWORD DEV_NATS_INVENTORY_PASSWORD
 export DEV_NATS_INVENTORY_PLAN_PASSWORD DEV_PROCUREMENT_MONGO_PASSWORD DEV_NATS_PROCUREMENT_PASSWORD
+export DEV_NATS_PROCUREMENT_RELAY_PASSWORD DEV_NATS_INVENTORY_RELAY_PASSWORD
 DEV_NATS_DIAGNOSTICS_PASSWORD=$(openssl rand -hex 32)
 DEV_SALES_MONGO_PASSWORD=$(openssl rand -hex 32)
 DEV_NATS_SALES_RELAY_PASSWORD=$(openssl rand -hex 32)
@@ -25,6 +26,8 @@ DEV_NATS_INVENTORY_PASSWORD=$(openssl rand -hex 32)
 DEV_NATS_INVENTORY_PLAN_PASSWORD=$(openssl rand -hex 32)
 DEV_PROCUREMENT_MONGO_PASSWORD=$(openssl rand -hex 32)
 DEV_NATS_PROCUREMENT_PASSWORD=$(openssl rand -hex 32)
+DEV_NATS_PROCUREMENT_RELAY_PASSWORD=$(openssl rand -hex 32)
+DEV_NATS_INVENTORY_RELAY_PASSWORD=$(openssl rand -hex 32)
 docker compose --project-name erp4us-preview --env-file .erp4us-preview/compose.env \
     -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml \
     -f compose.preview-identity.yaml -f compose.diagnostics.yaml -f compose.sales.yaml \

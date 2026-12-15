@@ -192,6 +192,8 @@ async fn main() -> ExitCode {
         Some("consume-exact-plans") => consumer::consume_exact().await,
         Some("provision-automation-receipts") => consumer::provision_receipts().await,
         Some("consume-automation-receipts") => consumer::consume_receipts().await,
+        Some("relay") => order_purchasing::events::relay().await,
+        Some("consume-purchase-receipts") => order_purchasing::events::consume_receipts().await,
         Some(_) => Err(io::Error::other("Unknown Procurement role")),
     };
     match outcome {

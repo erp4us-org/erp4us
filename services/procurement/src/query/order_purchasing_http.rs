@@ -10,7 +10,10 @@ use crate::{
     material_plan::{canonical_id, canonical_uuid},
     order_purchasing::{
         Availability, Proposal, UnresolvedPart, availability, owners, propose,
-        store::{Change, Failure, MAX_PAGE, PurchaseOrder, Selection, State as OrderState},
+        store::{
+            Change, Failure, LineDate, MAX_PAGE, PurchaseOrder, Selection, State as OrderState,
+            SupplierConfirmation,
+        },
     },
 };
 use axum::{
@@ -27,6 +30,9 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 const DRAFT_PERMISSION: &str = "procurement.purchase-order.draft.write";
+const CONFIRMATION_PERMISSION: &str = "procurement.purchase-order.confirmation.write";
+const MAX_REFERENCE: usize = 64;
+const MAX_LINES: usize = 50;
 const ARTICLE_READ_PERMISSION: &str = "master-data.article.read";
 const INVENTORY_READ_PERMISSION: &str = "inventory.reservation.read";
 const BODY_LIMIT: usize = 2 * 1024;
@@ -59,7 +65,14 @@ pub(super) fn routes() -> Router<Api> {
             "/v1/procurement/order-purchase-orders/{id}/cancellation",
             post(cancel).layer(DefaultBodyLimit::max(BODY_LIMIT)),
         )
+        .route(
+            "/v1/procurement/order-purchase-orders/{id}/supplier-confirmation",
+            post(confirm).layer(DefaultBodyLimit::max(CONFIRMATION_BODY_LIMIT)),
+        )
 }
+
+/// A confirmation can name a delivery date for each of up to 50 lines.
+const CONFIRMATION_BODY_LIMIT: usize = 8 * 1024;
 
 impl From<Failure> for StatusCode {
     fn from(error: Failure) -> Self {
@@ -354,34 +367,114 @@ struct Cancel {
     reason: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirm {
+    #[serde(with = "canonical_id")]
+    command_id: Uuid,
+    expected_revision: i32,
+    delivery_date: String,
+    #[serde(default)]
+    supplier_reference: Option<String>,
+    #[serde(default)]
+    lines: Vec<LineDate>,
+}
+
+/// A calendar date in its canonical `YYYY-MM-DD` form.
+fn date(value: &str) -> Result<Date, StatusCode> {
+    value
+        .parse::<Date>()
+        .ok()
+        .filter(|date| date.to_string() == value)
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+fn valid_reference(reference: &str) -> bool {
+    (1..=MAX_REFERENCE).contains(&reference.chars().count())
+        && reference.trim() == reference
+        && !reference.chars().any(char::is_control)
+}
+
+impl Confirm {
+    fn confirmation(self) -> Result<(Uuid, i32, SupplierConfirmation), StatusCode> {
+        if self.lines.len() > MAX_LINES
+            || self
+                .supplier_reference
+                .as_deref()
+                .is_some_and(|reference| !valid_reference(reference))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let lines = self
+            .lines
+            .iter()
+            .map(|line| Ok((line.line_id, date(&line.delivery_date)?)))
+            .collect::<Result<_, StatusCode>>()?;
+        Ok((
+            self.command_id,
+            self.expected_revision,
+            SupplierConfirmation {
+                delivery_date: date(&self.delivery_date)?,
+                supplier_reference: self.supplier_reference,
+                lines,
+            },
+        ))
+    }
+}
+
 fn valid_reason(reason: &str) -> bool {
     (1..=MAX_REASON).contains(&reason.chars().count())
         && reason.trim() == reason
         && !reason.chars().any(char::is_control)
 }
 
+#[derive(Clone, Copy)]
+enum Kind {
+    Issue,
+    Confirm,
+    Cancel,
+}
+
 async fn change(
     api: Api,
     path: String,
     request: Request,
-    cancel: bool,
+    kind: Kind,
 ) -> Result<Json<PurchaseOrder>, StatusCode> {
-    let identity = purchase_identity(&api.auth, request.headers(), true)?;
-    authorize(&api.auth, request.headers(), ISSUE_PURCHASE_PERMISSION)?;
-    let order = id(&path)?;
-    let (command_id, expected_revision, change) = if cancel {
-        let command: Cancel = body(&api, request).await?;
-        if !valid_reason(&command.reason) {
-            return Err(StatusCode::BAD_REQUEST);
+    let identity = match kind {
+        Kind::Issue | Kind::Cancel => {
+            let identity = purchase_identity(&api.auth, request.headers(), true)?;
+            authorize(&api.auth, request.headers(), ISSUE_PURCHASE_PERMISSION)?;
+            identity
         }
-        (
-            command.command_id,
-            command.expected_revision,
-            Change::Cancel(command.reason),
-        )
-    } else {
-        let command: Issue = body(&api, request).await?;
-        (command.command_id, command.expected_revision, Change::Issue)
+        Kind::Confirm => {
+            let identity = purchase_identity(&api.auth, request.headers(), false)?;
+            authorize(&api.auth, request.headers(), CONFIRMATION_PERMISSION)?;
+            identity
+        }
+    };
+    let order = id(&path)?;
+    let (command_id, expected_revision, change) = match kind {
+        Kind::Cancel => {
+            let command: Cancel = body(&api, request).await?;
+            if !valid_reason(&command.reason) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            (
+                command.command_id,
+                command.expected_revision,
+                Change::Cancel(command.reason),
+            )
+        }
+        Kind::Issue => {
+            let command: Issue = body(&api, request).await?;
+            (command.command_id, command.expected_revision, Change::Issue)
+        }
+        Kind::Confirm => {
+            let command: Confirm = body(&api, request).await?;
+            let (command_id, expected_revision, confirmation) = command.confirmation()?;
+            (command_id, expected_revision, Change::Confirm(confirmation))
+        }
     };
     if expected_revision < 1 {
         return Err(StatusCode::BAD_REQUEST);
@@ -414,7 +507,7 @@ async fn issue(
     Path(order): Path<String>,
     request: Request,
 ) -> Result<Json<PurchaseOrder>, StatusCode> {
-    change(api, order, request, false).await
+    change(api, order, request, Kind::Issue).await
 }
 
 async fn cancel(
@@ -422,7 +515,15 @@ async fn cancel(
     Path(order): Path<String>,
     request: Request,
 ) -> Result<Json<PurchaseOrder>, StatusCode> {
-    change(api, order, request, true).await
+    change(api, order, request, Kind::Cancel).await
+}
+
+async fn confirm(
+    State(api): State<Api>,
+    Path(order): Path<String>,
+    request: Request,
+) -> Result<Json<PurchaseOrder>, StatusCode> {
+    change(api, order, request, Kind::Confirm).await
 }
 
 #[cfg(test)]
@@ -443,8 +544,38 @@ mod tests {
             Query::<ListQuery>::try_from_uri(&format!("/x?{query}").parse().unwrap()).is_ok()
         };
         assert!(parse("overdue=true&state=issued&limit=5"));
-        assert!(!parse("state=received"));
+        assert!(parse("state=partly_received&overdue=true"));
+        assert!(parse("state=received"));
+        assert!(!parse("state=delivered"));
         assert!(!parse("tenant_id=x"));
         assert!(!parse("overdue=yes"));
+    }
+
+    #[test]
+    fn a_confirmation_has_canonical_dates_and_a_plain_reference() {
+        let command = |value: serde_json::Value| {
+            serde_json::from_value::<Confirm>(value)
+                .map_err(|_| StatusCode::BAD_REQUEST)
+                .and_then(Confirm::confirmation)
+        };
+        let base = serde_json::json!({
+            "command_id": Uuid::from_u128(1), "expected_revision": 2,
+            "delivery_date": "2027-01-20", "supplier_reference": "AB-778",
+            "lines": [{"line_id": Uuid::from_u128(3), "delivery_date": "2027-01-27"}],
+        });
+        let (_, revision, confirmation) = command(base.clone()).unwrap();
+        assert_eq!(revision, 2);
+        assert_eq!(confirmation.lines[0].1, Date::constant(2027, 1, 27));
+        for (field, value) in [
+            ("delivery_date", serde_json::json!("2027-1-20")),
+            ("delivery_date", serde_json::json!("2027-02-30")),
+            ("supplier_reference", serde_json::json!(" padded")),
+            ("supplier_reference", serde_json::json!("")),
+            ("tenant_id", serde_json::json!(Uuid::from_u128(9))),
+        ] {
+            let mut bad = base.clone();
+            bad[field] = value;
+            assert_eq!(command(bad).err(), Some(StatusCode::BAD_REQUEST), "{field}");
+        }
     }
 }

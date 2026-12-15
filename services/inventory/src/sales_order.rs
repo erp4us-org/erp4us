@@ -75,7 +75,7 @@ fn line_id(row: &Document) -> Option<Uuid> {
         .and_then(|id| Uuid::parse_str(id).ok())
 }
 
-fn plain(row: &Document) -> bool {
+pub(crate) fn plain(row: &Document) -> bool {
     row.keys().all(|key| PLAIN_LINE.contains(&key.as_str()))
 }
 
@@ -280,14 +280,22 @@ async fn apply_once(
                 } else {
                     "active"
                 };
+                let mut set = doc! {
+                    "state": state, "messageId": fact.message_id.to_string(),
+                    "updatedAt": DateTime::now(), "schemaVersion": 1,
+                };
+                // Goods receipt serves waiting orders by this date.
+                if fact.whole_order && fact.intent != Intent::Cancelled {
+                    set.insert(
+                        "deliveryDate",
+                        fact.delivery_date.clone().map_or(Bson::Null, Bson::String),
+                    );
+                }
                 orders(db)
                     .update_one(
                         doc! {"_id": &order_key},
                         doc! {
-                            "$set": {
-                                "state": state, "messageId": fact.message_id.to_string(),
-                                "updatedAt": DateTime::now(), "schemaVersion": 1,
-                            },
+                            "$set": set,
                             "$max": {"revision": i64::from(fact.revision)},
                             "$unset": {"blocked": ""},
                         },
@@ -481,6 +489,7 @@ mod tests {
             intent,
             lines,
             whole_order: true,
+            delivery_date: None,
         }
     }
 

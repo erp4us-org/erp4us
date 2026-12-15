@@ -1032,6 +1032,87 @@ paths:
         '403': { description: Missing reservation read grant }
         '404': { description: No confirmed lines of this order in the authorized scope }
         '503': { description: Inventory storage unavailable or stored rows inconsistent }
+  /v1/inventory/purchase-orders/{purchase_order_id}/receipts:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: purchase_order_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getPurchaseOrderReceipts
+      description: >
+        Requires inventory.reservation.read in the verified organization. What Inventory expects
+        from an issued Procurement purchase order (learned from its issued event), what was
+        received per line and each receipt with the reservations it filled. A read only.
+      responses:
+        '200':
+          description: The purchase order's receipts in the authorized scope.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseOrderReceipts' }
+        '400': { description: Invalid scope or purchase order reference }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing reservation read grant }
+        '404': { description: No issued purchase order known in the authorized scope }
+        '503': { description: Inventory storage unavailable or stored rows inconsistent }
+    post:
+      operationId: receivePurchaseOrder
+      description: >
+        Requires inventory.purchase-receipt.write in the verified organization and a person or
+        agent actor. Books goods received against an issued purchase order, fully or partly, in
+        one transaction: the stock of each article grows, and all free stock of the article goes
+        to its short reservations, earliest Sales delivery date first (orders without a date
+        last), then the oldest reservation; lines held by warehouse work are left alone.
+        Receiving more than is still open on a line, or a line that is not on the order, is
+        rejected (422). Procurement learns the received totals from
+        inventory.event.purchase-receipt.recorded.v1. command_id is the receipt ID: a retry by
+        the same actor with the same lines returns the recorded receipt (200); different lines
+        are a conflict.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReceiveOrderPurchaseOrder' }
+      responses:
+        '201':
+          description: The recorded receipt.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseReceipt' }
+        '200':
+          description: The receipt recorded earlier by this command.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurchaseReceipt' }
+        '400': { description: 'Invalid scope, reference or body' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing receipt grant or no actor }
+        '404': { description: No issued purchase order known in the authorized scope }
+        '409': { description: 'The order was cancelled, or command_id was used for other lines' }
+        '422': { description: 'More than is still open on a line, or a line not on the order' }
+        '503': { description: 'Inventory storage unavailable, busy or stored rows inconsistent' }
+  /v1/inventory/article-stock:
+    get:
+      operationId: getArticleStock
+      description: >
+        Requires inventory.reservation.read in the verified organization. Per warehouse: the
+        stock of one article, the open order lines waiting for it in the order received goods
+        are allocated to them, and the issued purchase orders still bringing it. A read only.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ReceiptSku' } }
+        - { in: query, name: product_revision, schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' } }
+      responses:
+        '200':
+          description: The article's stock in the authorized scope.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleStock' }
+        '400': { description: Invalid scope or query }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing reservation read grant }
+        '404': { description: No stock pool of this article in the authorized scope }
+        '503': { description: Inventory storage unavailable or stored rows inconsistent }
   /v1/inventory/reservations/{order_id}/{line_id}:
     get:
       operationId: getOrderLineReservation
@@ -1740,12 +1821,15 @@ components:
     SalesOrderStockCoverage:
       type: object
       additionalProperties: false
-      required: [order_id, state, sales_revision, blocked, lines]
+      required: [order_id, state, sales_revision, blocked, delivery_date, lines]
       properties:
         order_id: { $ref: '#/components/schemas/CanonicalId' }
         state: { enum: [active, cancelled] }
         sales_revision: { oneOf: [{ type: integer, minimum: 1 }, { type: 'null' }] }
         blocked: { type: boolean, description: A later order change waits because a line is held by warehouse work. }
+        delivery_date:
+          description: The requested delivery date; received goods go to the earliest date first.
+          oneOf: [{ type: string, format: date }, { type: 'null' }]
         lines:
           type: array
           maxItems: 200
@@ -1765,6 +1849,157 @@ components:
                 description: Physical stock of the article; null where the pool does not track it.
                 oneOf: [{ $ref: '#/components/schemas/CoverageQuantity' }, { type: 'null' }]
               available: { $ref: '#/components/schemas/CoverageQuantity' }
+    ReceiptQuantity:
+      description: Whole pieces in the count unit.
+      $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+      properties:
+        value: { pattern: '^(?:0|[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
+        unit: { const: EA }
+    ReceivedQuantity:
+      description: Whole pieces in the count unit, at least one.
+      $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+      properties:
+        value: { pattern: '^(?:[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
+        unit: { const: EA }
+    ReceiveOrderPurchaseOrder:
+      type: object
+      additionalProperties: false
+      required: [command_id, lines]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId', description: Also the receipt ID. }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 50
+          description: Each purchase order line at most once, with a positive quantity.
+          items:
+            type: object
+            additionalProperties: false
+            required: [line_id, quantity]
+            properties:
+              line_id: { $ref: '#/components/schemas/CanonicalId' }
+              quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
+    PurchaseReceipt:
+      type: object
+      additionalProperties: false
+      required: [receipt_id, purchase_order_id, purchase_order_number, recorded_at, lines, allocations]
+      properties:
+        receipt_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_order_number: { oneOf: [{ type: string, pattern: '^[A-Z0-9-]{1,32}$' }, { type: 'null' }] }
+        recorded_at: { type: string, format: date-time }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [line_id, sku, product_revision, quantity, received_total, ordered]
+            properties:
+              line_id: { $ref: '#/components/schemas/CanonicalId' }
+              sku: { $ref: '#/components/schemas/ReceiptSku' }
+              product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
+              quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
+              received_total: { $ref: '#/components/schemas/ReceivedQuantity' }
+              ordered: { $ref: '#/components/schemas/ReceivedQuantity' }
+        allocations:
+          type: array
+          description: >
+            Reservations this receipt filled, in the order they were served: earliest Sales
+            delivery date first (orders without a date last), then the oldest reservation.
+          items:
+            type: object
+            additionalProperties: false
+            required: [sales_order_id, line_id, sku, product_revision, quantity, delivery_date]
+            properties:
+              sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+              line_id: { $ref: '#/components/schemas/CanonicalId' }
+              sku: { $ref: '#/components/schemas/ReceiptSku' }
+              product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
+              quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
+              delivery_date: { oneOf: [{ type: string, format: date }, { type: 'null' }] }
+    ReceiptSku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+    ReceiptRevision: { oneOf: [{ type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' }, { type: 'null' }] }
+    PurchaseOrderReceipts:
+      type: object
+      additionalProperties: false
+      required: [purchase_order_id, purchase_order_number, sales_order_id, state, expected_date, lines, receipts]
+      properties:
+        purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_order_number: { oneOf: [{ type: string, pattern: '^[A-Z0-9-]{1,32}$' }, { type: 'null' }] }
+        sales_order_id: { oneOf: [{ $ref: '#/components/schemas/CanonicalId' }, { type: 'null' }] }
+        state: { enum: [open, received, cancelled] }
+        expected_date: { oneOf: [{ type: string, format: date }, { type: 'null' }] }
+        lines:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [line_id, sku, product_revision, ordered, received, open]
+            properties:
+              line_id: { $ref: '#/components/schemas/CanonicalId' }
+              sku: { $ref: '#/components/schemas/ReceiptSku' }
+              product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
+              ordered: { $ref: '#/components/schemas/ReceiptQuantity' }
+              received: { $ref: '#/components/schemas/ReceiptQuantity' }
+              open: { $ref: '#/components/schemas/ReceiptQuantity' }
+        receipts: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/PurchaseReceipt' } }
+    ArticleStock:
+      type: object
+      additionalProperties: false
+      required: [sku, product_revision, warehouses]
+      properties:
+        sku: { $ref: '#/components/schemas/ReceiptSku' }
+        product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
+        warehouses:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            type: object
+            additionalProperties: false
+            required: [warehouse_id, in_stock, available, reserved, outstanding, on_order, orders, purchase_orders]
+            properties:
+              warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+              in_stock:
+                description: Physical stock; null where the pool does not track it.
+                oneOf: [{ $ref: '#/components/schemas/ReceiptQuantity' }, { type: 'null' }]
+              available: { $ref: '#/components/schemas/ReceiptQuantity', description: Stock nobody has reserved. }
+              reserved: { $ref: '#/components/schemas/ReceiptQuantity' }
+              outstanding: { $ref: '#/components/schemas/ReceiptQuantity', description: Demand still waiting for stock. }
+              on_order: { $ref: '#/components/schemas/ReceiptQuantity', description: Issued and not yet received. }
+              orders:
+                type: array
+                maxItems: 500
+                description: Open order lines in the order received goods are allocated to them.
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [sales_order_id, line_id, delivery_date, needed, reserved, outstanding]
+                  properties:
+                    sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+                    line_id: { $ref: '#/components/schemas/CanonicalId' }
+                    delivery_date: { oneOf: [{ type: string, format: date }, { type: 'null' }] }
+                    needed: { $ref: '#/components/schemas/ReceiptQuantity' }
+                    reserved: { $ref: '#/components/schemas/ReceiptQuantity' }
+                    outstanding: { $ref: '#/components/schemas/ReceiptQuantity' }
+              purchase_orders:
+                type: array
+                maxItems: 500
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [purchase_order_id, purchase_order_number, line_id, expected_date, ordered, received, open]
+                  properties:
+                    purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+                    purchase_order_number: { oneOf: [{ type: string, pattern: '^[A-Z0-9-]{1,32}$' }, { type: 'null' }] }
+                    line_id: { $ref: '#/components/schemas/CanonicalId' }
+                    expected_date: { oneOf: [{ type: string, format: date }, { type: 'null' }] }
+                    ordered: { $ref: '#/components/schemas/ReceiptQuantity' }
+                    received: { $ref: '#/components/schemas/ReceiptQuantity' }
+                    open: { $ref: '#/components/schemas/ReceiptQuantity' }
     CoverageQuantity:
       description: Whole pieces in the count unit.
       $ref: '../schemas/business-values-v1.json#/$defs/Quantity'

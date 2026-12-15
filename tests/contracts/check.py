@@ -1267,14 +1267,16 @@ def check_order_purchasing(procurement, inventory):
     order = api_validator(procurement, "OrderPurchaseOrder", path=path)
     issue = api_validator(procurement, "IssueOrderPurchaseOrder", path=path)
     cancel = api_validator(procurement, "CancelOrderPurchaseOrder", path=path)
+    confirm = api_validator(procurement, "ConfirmOrderPurchaseOrder", path=path)
     coverage.validate(example["stock_coverage"])
+    confirm.validate(example["confirm"])
     availability.validate(example["availability"])
     proposal.validate(example["proposal"])
     create.validate(example["create_drafts"])
     created.validate(example["created_drafts"])
     issue.validate(example["issue"])
     cancel.validate(example["cancel"])
-    for name in ("issued", "overdue", "cancelled"):
+    for name in ("issued", "overdue", "confirmed", "partly_received", "received", "cancelled"):
         order.validate(example[name])
 
     # Availability is Inventory's coverage plus what this order's purchase orders cover.
@@ -1294,9 +1296,22 @@ def check_order_purchasing(procurement, inventory):
         assert int(po["total"]["amount"].replace(".", "")) == cents
     drafted = example["created_drafts"]["purchase_orders"][0]
     assert drafted["state"] == "draft" and drafted["purchase_order_number"] is None
-    assert [{k: v for k, v in line.items() if k != "line_id"} for line in drafted["lines"]] == proposed
+    assert [{k: v for k, v in line.items() if k not in ("line_id", "received")} for line in drafted["lines"]] == proposed
+    assert all(line["received"]["value"] == "0" for line in drafted["lines"])
     assert example["issued"]["revision"] == example["issue"]["expected_revision"] + 1
     assert example["cancelled"]["revision"] == example["cancel"]["expected_revision"] + 1
+    assert example["confirmed"]["revision"] == example["confirm"]["expected_revision"] + 1
+    assert example["confirmed"]["confirmation"]["delivery_date"] == example["confirm"]["delivery_date"]
+    # The receipt state follows the received quantities.
+    for name, state in (("issued", "issued"), ("partly_received", "partly_received"), ("received", "received")):
+        lines = example[name]["lines"]
+        received = [int(line["received"]["value"]) for line in lines]
+        ordered = [int(line["quantity"]["value"]) for line in lines]
+        assert example[name]["state"] == state
+        assert (state == "received") == (received == ordered) and (state == "issued") == (not any(received))
+    for bad in ({"supplier_reference": " padded"}, {"supplier_reference": "x" * 65}, {"delivery_date": "08.01.2027"},
+                {"lines": [{"line_id": str(uuid4())}]}, {"tenant_id": str(uuid4())}):
+        assert not confirm.is_valid({**example["confirm"], **bad}), bad
 
     # Values keep their exact shapes; unknown fields and client scope are rejected.
     part = example["availability"]["parts"][0]
@@ -1312,11 +1327,13 @@ def check_order_purchasing(procurement, inventory):
         assert not issue.is_valid({**example["issue"], **bad}), bad
     for reason in ("", " padded", "line\nbreak", "x" * 501):
         assert not cancel.is_valid({**example["cancel"], "reason": reason}), reason
-    for bad in ({"state": "received"}, {"purchase_order_number": "42"}, {"total": "4800.00"},
+    for bad in ({"state": "delivered"}, {"purchase_order_number": "42"}, {"total": "4800.00"},
                 {"lines": []}, {"overdue": "no"}):
         assert not order.is_valid({**example["issued"], **bad}), bad
     line = example["issued"]["lines"][0]
     assert not order.is_valid({**example["issued"], "lines": [{**line, "extra": 1}]})
+    assert not order.is_valid({**example["issued"], "lines": [{k: v for k, v in line.items() if k != "received"}]})
+    assert not order.is_valid({k: v for k, v in example["issued"].items() if k != "confirmation"})
     assert not order.is_valid({**example["issued"], "lines": [{k: v for k, v in line.items() if k != "line_id"}]})
     paths = procurement["paths"]
     assert {"get"} <= set(paths["/v1/procurement/sales-orders/{order_id}/availability"])
@@ -1325,9 +1342,76 @@ def check_order_purchasing(procurement, inventory):
     assert "/v1/inventory/sales-orders/{order_id}/stock-coverage" in inventory["paths"]
     for route in ("/v1/procurement/sales-orders/{order_id}/purchase-orders",
                   "/v1/procurement/order-purchase-orders/{id}/issue",
-                  "/v1/procurement/order-purchase-orders/{id}/cancellation"):
+                  "/v1/procurement/order-purchase-orders/{id}/cancellation",
+                  "/v1/procurement/order-purchase-orders/{id}/supplier-confirmation"):
         responses = paths[route]["post"]["responses"]
         assert responses["409"] == {"$ref": "#/components/responses/OrderPurchaseProblem"}, route
+
+
+def check_goods_receipt(inventory):
+    """Receipts against issued purchase orders and the events between Procurement and Inventory."""
+    path = ROOT / "openapi/inventory-v1.yaml"
+    receive = api_validator(inventory, "ReceiveOrderPurchaseOrder", path=path)
+    receipt = api_validator(inventory, "PurchaseReceipt", path=path)
+    receipts = api_validator(inventory, "PurchaseOrderReceipts", path=path)
+    article = api_validator(inventory, "ArticleStock", path=path)
+    example = load(ROOT / "examples/inventory/goods-receipt-v1.json")
+    receive.validate(example["receive"])
+    receipt.validate(example["receipt"])
+    receipts.validate(example["receipts"])
+    article.validate(example["article_stock"])
+    issued = load(ROOT / "examples/nats/procurement-purchase-order-issued-v1.json")
+    cancelled = load(ROOT / "examples/nats/procurement-purchase-order-cancelled-v1.json")
+    recorded = load(ROOT / "examples/nats/inventory-purchase-receipt-recorded-v1.json")
+    issued_wire = validator("nats-procurement-purchase-order-issued-v1.json")
+    cancelled_wire = validator("nats-procurement-purchase-order-cancelled-v1.json")
+    recorded_wire = validator("nats-inventory-purchase-receipt-recorded-v1.json")
+    issued_wire.validate(issued)
+    cancelled_wire.validate(cancelled)
+    recorded_wire.validate(recorded)
+
+    # One purchase order across both owners: what was issued is what is expected and received.
+    assert receipt_line_ids(example["receipt"]) == [line["lineId"] for line in issued["payload"]["lines"]]
+    assert example["receipts"]["receipts"] == [example["receipt"]]
+    assert example["receipt"]["receipt_id"] == example["receive"]["command_id"] == recorded["payload"]["receiptId"]
+    for line, sent in zip(example["receipt"]["lines"], recorded["payload"]["lines"]):
+        assert (line["quantity"], line["received_total"]) == (sent["quantity"], sent["receivedTotal"])
+    allocated = sum(int(row["quantity"]["value"]) for row in example["receipt"]["allocations"])
+    assert allocated <= sum(int(line["quantity"]["value"]) for line in example["receipt"]["lines"])
+    dates = [row["delivery_date"] or "9999-12-31" for row in example["receipt"]["allocations"]]
+    assert dates == sorted(dates), "the order due first is served first"
+    [stock] = example["article_stock"]["warehouses"]
+    order_dates = [row["delivery_date"] or "9999-12-31" for row in stock["orders"]]
+    assert order_dates == sorted(order_dates)
+    for row in example["receipts"]["lines"]:
+        assert int(row["open"]["value"]) == int(row["ordered"]["value"]) - int(row["received"]["value"])
+
+    # Values keep their exact shapes; unknown fields and client scope are rejected.
+    line = example["receive"]["lines"][0]
+    for bad in ({"quantity": {"value": "0", "unit": "EA"}}, {"quantity": {"value": "1.5", "unit": "EA"}},
+                {"quantity": {"value": "1", "unit": "KG"}}, {"quantity": "1"}, {"extra": 1}):
+        assert not receive.is_valid({**example["receive"], "lines": [{**line, **bad}]}), bad
+    for bad in ({"lines": []}, {"tenant_id": str(uuid4())}, {"command_id": "x"}):
+        assert not receive.is_valid({**example["receive"], **bad}), bad
+    assert not receipts.is_valid({**example["receipts"], "state": "partly_received"})
+    for bad in ({"revision": 1}, {"lines": []}, {"expectedDate": "06.01.2027"}, {"tenantId": str(uuid4())}):
+        assert not issued_wire.is_valid({**issued, "payload": {**issued["payload"], **bad}}), bad
+    assert not cancelled_wire.is_valid({**cancelled, "payload": {**cancelled["payload"], "revision": 2}})
+    assert not cancelled_wire.is_valid({**cancelled, "sourceService": "erp4us.inventory"})
+    sent = recorded["payload"]["lines"][0]
+    for bad in ({"quantity": {"value": "0", "unit": "EA"}}, {"receivedTotal": {"value": "1", "unit": "KG"}}):
+        assert not recorded_wire.is_valid({**recorded, "payload": {**recorded["payload"], "lines": [{**sent, **bad}]}})
+    assert not recorded_wire.is_valid({**recorded, "messageType": issued["messageType"]})
+    for event in (issued, cancelled, recorded):
+        assert len(json.dumps(event).encode()) < 64 * 1024
+    paths = inventory["paths"]
+    post = paths["/v1/inventory/purchase-orders/{purchase_order_id}/receipts"]["post"]["responses"]
+    assert {"200", "201", "404", "409", "422"} <= set(post)
+    assert {"get"} <= set(paths["/v1/inventory/article-stock"])
+
+
+def receipt_line_ids(receipt):
+    return [line["line_id"] for line in receipt["lines"]]
 
 
 def check_article_reader(api, response_schema, previous):
@@ -1435,6 +1519,7 @@ check_dispatch_contracts(sales_api)
 check_sales_values(sales_api)
 check_receipt_contracts(procurement_api, inventory_api)
 check_order_purchasing(procurement_api, inventory_api)
+check_goods_receipt(inventory_api)
 supply_path = procurement_api["paths"][
     "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/expected-supply"
 ]

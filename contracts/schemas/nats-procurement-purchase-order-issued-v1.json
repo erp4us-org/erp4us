@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A purchase order raised for a Sales order was issued: Inventory expects its lines. Deliveries are at least once; apply each purchase order once.",
+  "$ref": "nats-envelope-v1.json",
+  "required": [
+    "tenantId",
+    "organizationId",
+    "actor"
+  ],
+  "properties": {
+    "messageType": {
+      "pattern": "^v1\\.business\\.[0-9a-f-]{36}\\.procurement\\.event\\.purchase-order\\.issued\\.v1$"
+    },
+    "protocolVersion": {
+      "const": "1.0.0"
+    },
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "sourceService": {
+      "const": "erp4us.procurement"
+    },
+    "actor": {
+      "properties": {
+        "id": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "purchaseOrderId",
+        "purchaseOrderNumber",
+        "revision",
+        "salesOrderId",
+        "supplierId",
+        "expectedDate",
+        "lines"
+      ],
+      "properties": {
+        "purchaseOrderId": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        },
+        "purchaseOrderNumber": {
+          "$ref": "#/$defs/number"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "salesOrderId": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        },
+        "supplierId": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        },
+        "expectedDate": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "lines": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "lineId",
+              "sku",
+              "productRevision",
+              "quantity"
+            ],
+            "properties": {
+              "lineId": {
+                "$ref": "nats-envelope-v1.json#/$defs/id"
+              },
+              "sku": {
+                "$ref": "#/$defs/sku"
+              },
+              "productRevision": {
+                "$ref": "#/$defs/revision"
+              },
+              "quantity": {
+                "$ref": "#/$defs/pieces"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sku": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "not": {
+        "pattern": "[^A-Z0-9-]"
+      }
+    },
+    "revision": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "not": {
+            "pattern": "[^A-Za-z0-9._-]"
+          }
+        }
+      ]
+    },
+    "number": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "not": {
+        "pattern": "[^A-Z0-9-]"
+      }
+    },
+    "pieces": {
+      "$ref": "business-values-v1.json#/$defs/Quantity",
+      "description": "Whole pieces of the count unit, 1 to 1000000.",
+      "properties": {
+        "value": {
+          "pattern": "^(?:[1-9][0-9]{0,5}|1000000)(?![\\s\\S])"
+        },
+        "unit": {
+          "const": "EA"
+        }
+      }
+    }
+  }
+}

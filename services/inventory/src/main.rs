@@ -26,6 +26,7 @@ mod legacy_stock;
 mod material_plan;
 mod netting;
 mod order_coverage;
+mod order_receipt;
 mod owner_http;
 mod preview;
 #[cfg(any(test, feature = "preview-execution-proof"))]
@@ -270,6 +271,12 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
         Some("seed-preview") => preview::seed(execution).await,
         Some("provision-consumer") => consumer::provision(preview::Warehouse::load_legacy()?).await,
         Some("consume") => consumer::consume(preview::Warehouse::load_legacy()?).await,
+        Some("consume-purchase-orders") => {
+            order_receipt::events::consume(preview::Warehouse::load_legacy()?).await
+        }
+        Some("relay-purchase-receipts") => {
+            order_receipt::events::relay(preview::Warehouse::load_legacy()?).await
+        }
         Some("relay-plans") => {
             material_plan::handoff::relay(preview::Warehouse::load_legacy()?).await
         }

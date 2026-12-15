@@ -161,8 +161,34 @@ macro_rules! order_contract {
 
 impl OrderLines {
     fn valid(&self, first_revision: u32) -> bool {
-        !self.order_id.is_nil() && self.revision >= first_revision && valid_lines(&self.lines)
+        !self.order_id.is_nil()
+            && self.revision >= first_revision
+            && self.delivery_date.as_deref().is_none_or(valid_date)
+            && valid_lines(&self.lines)
     }
+}
+
+/// A canonical `YYYY-MM-DD` calendar date: it sorts as text.
+pub(super) fn valid_date(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    let number = |range: std::ops::Range<usize>| {
+        bytes[range.clone()]
+            .iter()
+            .all(u8::is_ascii_digit)
+            .then(|| date[range].parse::<i32>().ok())
+            .flatten()
+    };
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day)) = (number(0..4), number(5..7), number(8..10)) else {
+        return false;
+    };
+    u8::try_from(month)
+        .ok()
+        .and_then(|month| time::Month::try_from(month).ok())
+        .zip(u8::try_from(day).ok())
+        .is_some_and(|(month, day)| time::Date::from_calendar_date(year, month, day).is_ok())
 }
 
 order_contract!(OrderConfirmed, "confirmed", "2.0.0", |event| event
@@ -216,6 +242,8 @@ pub(super) struct OrderFact {
     pub lines: Vec<FactLine>,
     /// False for a v1 line confirmation: it names one line, not the order's line set.
     pub whole_order: bool,
+    /// The requested delivery date of a confirmed or changed order, if agreed.
+    pub delivery_date: Option<String>,
 }
 
 /// A decoded Sales order event of any version Inventory reads.
@@ -294,24 +322,28 @@ impl SalesEvent {
             Self::Confirmed(event) => {
                 let order = &event.payload.0;
                 let lines = fact_lines(&order.lines)?;
-                Some(OrderFact::new(
+                let mut fact = OrderFact::new(
                     event,
                     order.order_id,
                     order.revision,
                     Intent::Confirmed,
                     lines,
-                ))
+                );
+                fact.delivery_date = order.delivery_date.clone();
+                Some(fact)
             }
             Self::Changed(event) => {
                 let order = &event.payload.0;
                 let lines = fact_lines(&order.lines)?;
-                Some(OrderFact::new(
+                let mut fact = OrderFact::new(
                     event,
                     order.order_id,
                     order.revision,
                     Intent::Changed,
                     lines,
-                ))
+                );
+                fact.delivery_date = order.delivery_date.clone();
+                Some(fact)
             }
             Self::Cancelled(event) => {
                 let order = &event.payload;
@@ -364,6 +396,7 @@ impl OrderFact {
             intent,
             lines,
             whole_order: true,
+            delivery_date: None,
         }
     }
 }
@@ -473,7 +506,8 @@ pub(super) async fn provision(warehouse: Warehouse) -> io::Result<()> {
             "Inventory durable policy does not match configuration",
         ));
     }
-    Ok(())
+    // Purchase orders raised for Sales orders: the goods the warehouse expects.
+    crate::order_receipt::events::provision(warehouse).await
 }
 
 pub(super) async fn consume(warehouse: Warehouse) -> io::Result<()> {

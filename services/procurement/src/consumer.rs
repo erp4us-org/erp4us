@@ -85,7 +85,9 @@ fn check_policy(
 pub(super) async fn provision() -> io::Result<()> {
     let (scope, _) = v1_scope()?;
     let filter = subject(scope).map_err(broker_unavailable)?;
-    provision_v1(DURABLE, filter).await
+    provision_v1(DURABLE, filter).await?;
+    // Inventory's receipts of purchase orders raised for Sales orders.
+    crate::order_purchasing::events::provision(scope).await
 }
 
 pub(super) async fn provision_receipts() -> io::Result<()> {

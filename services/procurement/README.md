@@ -10,8 +10,10 @@ issued or sent to a supplier without an explicit command from a permitted person
 | Role | Purpose |
 |---|---|
 | `serve` | HTTP API (default port 8094) |
-| `provision-consumer` | Operator step: create the `procurement-material-plans-v1` durable on `ERP4US_BUSINESS_EVENTS_V1` |
+| `provision-consumer` | Operator step: create the `procurement-material-plans-v1` and `procurement-purchase-receipts-v1` durables on `ERP4US_BUSINESS_EVENTS_V1` |
 | `consume` | Worker: turn `inventory` material-plan events into draft proposals |
+| `relay` | Publish purchase order issued/cancelled events from the order outbox |
+| `consume-purchase-receipts` | Worker: record Inventory's received totals on purchase orders raised for Sales orders |
 | `consume-exact-plans` | Worker for the v2 material-plan events (`ERP4US_BUSINESS_EVENTS_V2`) |
 | `provision-automation-receipts`, `consume-automation-receipts` | Opt-in receipt projection (`ERP4US_PROCUREMENT_AUTOMATION_RECEIPTS=1`) |
 | *(none)* | Legacy stdin/stdout shortage adapter used by `tests/integration/procurement.py` |
@@ -31,7 +33,8 @@ Contracts: `contracts/openapi/procurement-v1.yaml` and `procurement-v2.yaml`. Ma
   – what a Sales order is missing (needed, in stock, reserved, drafted, ordered, missing), the
   proposal of one purchase order per preferred supplier, and the command that saves it as drafts
 - `/v1/procurement/order-purchase-orders` (`?sales_order_id=&supplier_id=&state=&overdue=true`),
-  `/{id}`, `/{id}/issue`, `/{id}/cancellation` – purchase orders raised for Sales orders
+  `/{id}`, `/{id}/issue`, `/{id}/supplier-confirmation`, `/{id}/cancellation` – purchase orders
+  raised for Sales orders; states `draft`, `issued`, `partly_received`, `received`, `cancelled`
 - `/v2/.../terms` (with requested delivery dates), `/v2/.../supplier-confirmation`,
   `/v2/.../delivery-reliability`; `/health/live`, `/health/ready`
 

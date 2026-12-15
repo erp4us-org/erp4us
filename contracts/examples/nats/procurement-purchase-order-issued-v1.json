@@ -1,0 +1,35 @@
+{
+  "messageType": "v1.business.ddcae139-c1e8-47d2-8b48-349cb6f30ce5.procurement.event.purchase-order.issued.v1",
+  "messageId": "4f6b2a1d-8c3e-4d5f-9a7b-1e2c3d4f5a61",
+  "correlationId": "4f6b2a1d-8c3e-4d5f-9a7b-1e2c3d4f5a61",
+  "protocolVersion": "1.0.0",
+  "schemaVersion": "1.0.0",
+  "serviceVersion": "0.1.0",
+  "timestamp": "2026-12-16T08:00:00Z",
+  "sourceService": "erp4us.procurement",
+  "tenantId": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+  "organizationId": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
+  "actor": {
+    "id": "6f1d8a52-3c47-4b9e-9a0d-5e2b7c41f803",
+    "kind": "user"
+  },
+  "payload": {
+    "purchaseOrderId": "9b4d2e6f-1a3c-4e5b-8d7f-6c0a2b4e8f19",
+    "purchaseOrderNumber": "PO-00000042",
+    "revision": 2,
+    "salesOrderId": "5d1c3a8e-2f47-4c1b-9e6a-0b8f7d2c4e11",
+    "supplierId": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+    "expectedDate": "2027-01-06",
+    "lines": [
+      {
+        "lineId": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
+        "sku": "NM-1000",
+        "productRevision": "A",
+        "quantity": {
+          "value": "2",
+          "unit": "EA"
+        }
+      }
+    ]
+  }
+}

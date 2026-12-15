@@ -7,6 +7,7 @@
 //! twice. The proposal groups the missing parts by each article's preferred supplier (Master
 //! Data) into one purchase order per supplier and currency. Computing it writes nothing; drafts
 //! are created only by an explicit command.
+pub(super) mod events;
 pub(super) mod owners;
 pub(super) mod store;
 

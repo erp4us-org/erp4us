@@ -1,10 +1,14 @@
-//! Purchase orders raised for Sales orders: drafts per supplier, issue and cancellation.
+//! Purchase orders raised for Sales orders: drafts per supplier, issue, supplier confirmation,
+//! received quantities and cancellation.
 //!
 //! Every write runs in one transaction behind the Procurement write guard of the Sales order
-//! (draft creation) or of the purchase order (issue, cancel), so concurrent commands on the
-//! same target serialize. Commands carry a client `command_id`; a retry returns the original
-//! result and the same ID with another intent is a conflict.
-use super::{OnOrder, Part, ProposedLine, ProposedOrder, UnresolvedPart, expected_date};
+//! (draft creation) or of the purchase order (issue, confirm, cancel, receipt), so concurrent
+//! writes to the same target serialize. Commands carry a client `command_id`; a retry returns
+//! the original result and the same ID with another intent is a conflict. Issue and
+//! cancellation of an issued order append their event to the order's outbox in the same write.
+use super::{
+    OnOrder, Part, Pieces, ProposedLine, ProposedOrder, UnresolvedPart, events, expected_date,
+};
 use crate::{
     Scope,
     material_plan::canonical_id,
@@ -41,8 +45,20 @@ pub(crate) enum Failure {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State {
     Draft,
+    /// Sent to the supplier, nothing received yet.
     Issued,
+    /// Some, not all, of the ordered quantity is received.
+    PartlyReceived,
+    /// Every line is received in full.
+    Received,
     Cancelled,
+}
+
+impl State {
+    /// Issued and still waiting for goods.
+    pub(crate) fn open(self) -> bool {
+        matches!(self, Self::Issued | Self::PartlyReceived)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -51,6 +67,20 @@ pub(crate) struct Line {
     pub line_id: Uuid,
     #[serde(flatten)]
     pub line: ProposedLine,
+    /// What Inventory reports as received into the warehouse for this line.
+    #[serde(default)]
+    pub received: Pieces,
+}
+
+/// The receipt state of an issued order with these lines.
+fn receipt_state(lines: &[Line]) -> State {
+    if lines.iter().all(|line| line.received >= line.line.quantity) {
+        State::Received
+    } else if lines.iter().any(|line| line.received.0 > 0) {
+        State::PartlyReceived
+    } else {
+        State::Issued
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -73,6 +103,40 @@ struct Cancelled {
     actor_id: Uuid,
     #[serde(with = "canonical_id")]
     command_id: Uuid,
+}
+
+/// The supplier's order confirmation: when it will deliver, for the order and per line.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Confirmed {
+    delivery_date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supplier_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lines: Vec<ConfirmedLine>,
+    confirmed_at: DateTime,
+    #[serde(with = "canonical_id")]
+    actor_id: Uuid,
+    #[serde(with = "canonical_id")]
+    command_id: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmedLine {
+    #[serde(with = "canonical_id")]
+    line_id: Uuid,
+    delivery_date: String,
+}
+
+/// One event in a purchase order's outbox.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OutboxEvent {
+    #[serde(with = "canonical_id")]
+    pub message_id: Uuid,
+    pub envelope_json: String,
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -100,6 +164,14 @@ struct Record {
     issued: Option<Issued>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cancelled: Option<Cancelled>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed: Option<Confirmed>,
+    /// The latest confirmed delivery date of the order or any of its lines; the due date once
+    /// confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<OutboxEvent>,
     schema_version: i32,
 }
 
@@ -117,12 +189,31 @@ pub(crate) struct PurchaseOrder {
     /// When the goods are due: issue date plus the longest lead time (for a draft: if it were
     /// issued on the day it was created).
     pub expected_date: String,
-    /// Issued, the expected date has passed and the goods are not received.
+    /// Issued, not fully received and the due date (the confirmed delivery date, else the
+    /// expected date) has passed.
     pub overdue: bool,
     pub lines: Vec<Line>,
     pub created_at: String,
     pub issued_at: Option<String>,
+    pub confirmation: Option<Confirmation>,
     pub cancellation: Option<Cancellation>,
+}
+
+/// The supplier's confirmation as the API shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct Confirmation {
+    pub delivery_date: String,
+    pub supplier_reference: Option<String>,
+    pub lines: Vec<LineDate>,
+    pub confirmed_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LineDate {
+    #[serde(with = "canonical_id")]
+    pub line_id: Uuid,
+    pub delivery_date: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -138,17 +229,35 @@ fn rfc3339(value: DateTime) -> Result<String, Failure> {
 }
 
 impl Record {
+    fn consistent(&self) -> bool {
+        self.schema_version == SCHEMA_VERSION
+            && !self.lines.is_empty()
+            && (self.state == State::Draft) == (self.issued.is_none() && self.cancelled.is_none())
+            && (self.state == State::Cancelled) == self.cancelled.is_some()
+            && (self.issued.is_some() || self.confirmed.is_none())
+            && (self.confirmed.is_some() == self.confirmed_date.is_some())
+            && self
+                .lines
+                .iter()
+                .all(|line| line.received <= line.line.quantity)
+            && (self.state == State::Cancelled
+                || (self.state == State::Draft
+                    && self.lines.iter().all(|line| line.received.0 == 0))
+                || (self.issued.is_some() && self.state == receipt_state(&self.lines)))
+    }
+
+    /// When the goods are due: the confirmed delivery date, else the expected date.
+    fn due_date(&self) -> &str {
+        self.confirmed_date
+            .as_deref()
+            .unwrap_or(&self.expected_date)
+    }
+
     fn view(self, today: Date) -> Result<PurchaseOrder, Failure> {
-        if self.schema_version != SCHEMA_VERSION
-            || self.lines.is_empty()
-            || (self.state == State::Draft) != (self.issued.is_none() && self.cancelled.is_none())
-            || (self.state == State::Cancelled) != self.cancelled.is_some()
-            || (self.state == State::Issued && self.issued.is_none())
-        {
+        if !self.consistent() {
             return Err(Failure::Unavailable);
         }
-        // Goods receipt does not report against these orders yet, so an issued order is open.
-        let overdue = self.state == State::Issued && self.expected_date < today.to_string();
+        let overdue = self.state.open() && self.due_date() < today.to_string().as_str();
         Ok(PurchaseOrder {
             purchase_order_id: self.purchase_order_id,
             purchase_order_number: self.issued.as_ref().map(|issued| issued.number.clone()),
@@ -165,6 +274,24 @@ impl Record {
             issued_at: self
                 .issued
                 .map(|issued| rfc3339(issued.issued_at))
+                .transpose()?,
+            confirmation: self
+                .confirmed
+                .map(|confirmed| {
+                    Ok(Confirmation {
+                        delivery_date: confirmed.delivery_date,
+                        supplier_reference: confirmed.supplier_reference,
+                        lines: confirmed
+                            .lines
+                            .into_iter()
+                            .map(|line| LineDate {
+                                line_id: line.line_id,
+                                delivery_date: line.delivery_date,
+                            })
+                            .collect(),
+                        confirmed_at: rfc3339(confirmed.confirmed_at)?,
+                    })
+                })
                 .transpose()?,
             cancellation: self
                 .cancelled
@@ -229,9 +356,46 @@ pub(crate) struct Selection {
     pub limit: usize,
 }
 
+/// A supplier's order confirmation as a command states it; dates are valid calendar dates.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SupplierConfirmation {
+    pub delivery_date: Date,
+    pub supplier_reference: Option<String>,
+    pub lines: Vec<(Uuid, Date)>,
+}
+
 pub(crate) enum Change {
     Issue,
+    Confirm(SupplierConfirmation),
     Cancel(String),
+}
+
+/// What recording a receipt from Inventory did.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Received {
+    Applied,
+    /// The received quantities were already at least as high.
+    Unchanged,
+}
+
+/// A purchase order with an unpublished event, for the relay.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Pending {
+    #[serde(rename = "_id", with = "canonical_id")]
+    pub purchase_order_id: Uuid,
+    #[serde(with = "canonical_id")]
+    pub tenant_id: Uuid,
+    #[serde(with = "canonical_id")]
+    pub organization_id: Uuid,
+    events: Vec<OutboxEvent>,
+}
+
+impl Pending {
+    /// The oldest unpublished event of the order.
+    pub(crate) fn next(&self) -> Option<&OutboxEvent> {
+        self.events.iter().find(|event| event.pending)
+    }
 }
 
 #[derive(Clone)]
@@ -252,6 +416,15 @@ impl Store {
                 index(doc! {"tenantId": 1, "organizationId": 1, "state": 1, "expectedDate": 1}),
                 index(doc! {"tenantId": 1, "organizationId": 1, "supplier.id": 1, "_id": 1}),
                 index(doc! {"tenantId": 1, "organizationId": 1, "_id": 1}),
+                index(doc! {"tenantId": 1, "organizationId": 1, "state": 1, "confirmedDate": 1}),
+                IndexModel::builder()
+                    .keys(doc! {"tenantId": 1, "events.pending": 1, "_id": 1})
+                    .options(
+                        mongodb::options::IndexOptions::builder()
+                            .partial_filter_expression(doc! {"events.pending": true})
+                            .build(),
+                    )
+                    .build(),
             ])
             .max_time(DB_TIMEOUT)
             .await
@@ -272,7 +445,10 @@ impl Store {
     fn open_filter(scope: Scope, sales_order_id: Uuid) -> Document {
         let mut filter = scoped(scope);
         filter.insert("salesOrderId", sales_order_id.to_string());
-        filter.insert("state", doc! {"$in": ["draft", "issued"]});
+        filter.insert(
+            "state",
+            doc! {"$in": ["draft", "issued", "partly_received"]},
+        );
         filter
     }
 
@@ -281,14 +457,15 @@ impl Store {
         for record in records {
             for line in &record.lines {
                 let entry = open.entry(line.line.part.clone()).or_default();
-                let field = match record.state {
-                    State::Draft => &mut entry.drafted,
-                    State::Issued => &mut entry.ordered,
-                    State::Cancelled => continue,
+                let (field, open) = match record.state {
+                    State::Draft => (&mut entry.drafted, line.line.quantity),
+                    // What is received is in the warehouse, not on order any more.
+                    State::Issued | State::PartlyReceived => {
+                        (&mut entry.ordered, line.line.quantity.less(line.received))
+                    }
+                    State::Received | State::Cancelled => continue,
                 };
-                *field = field
-                    .checked_add(line.line.quantity)
-                    .ok_or(Failure::Unavailable)?;
+                *field = field.checked_add(open).ok_or(Failure::Unavailable)?;
             }
         }
         Ok(open)
@@ -427,6 +604,7 @@ impl Store {
                     .map(|line| Line {
                         line_id: Uuid::new_v4(),
                         line: line.clone(),
+                        received: Pieces(0),
                     })
                     .collect(),
                 expected_date: order.expected_date.clone(),
@@ -434,6 +612,9 @@ impl Store {
                 created_by: *actor_id,
                 issued: None,
                 cancelled: None,
+                confirmed: None,
+                confirmed_date: None,
+                events: Vec::new(),
                 schema_version: SCHEMA_VERSION,
             };
             store
@@ -496,11 +677,21 @@ impl Store {
             filter.insert("supplier.id", id.to_string());
         }
         if selection.overdue {
-            if selection.state.is_some_and(|state| state != State::Issued) {
-                return Ok(Vec::new());
-            }
-            filter.insert("state", "issued");
-            filter.insert("expectedDate", doc! {"$lt": today.to_string()});
+            let states = match selection.state {
+                None => vec!["issued", "partly_received"],
+                Some(State::Issued) => vec!["issued"],
+                Some(State::PartlyReceived) => vec!["partly_received"],
+                Some(_) => return Ok(Vec::new()),
+            };
+            let today = today.to_string();
+            filter.insert("state", doc! {"$in": states});
+            filter.insert(
+                "$or",
+                vec![
+                    doc! {"confirmedDate": {"$exists": false}, "expectedDate": {"$lt": &today}},
+                    doc! {"confirmedDate": {"$lt": &today}},
+                ],
+            );
         } else if let Some(state) = selection.state {
             filter.insert(
                 "state",
@@ -594,9 +785,16 @@ impl Store {
             .await?
             .ok_or(TransactionError::Rule(Failure::NotFound))?;
         let rule = TransactionError::Rule;
+        if !record.consistent() {
+            return Err(rule(Failure::Unavailable));
+        }
         // A retry of the command that made the current state returns it unchanged.
         let applied = match change {
             Change::Issue => record.issued.as_ref().map(|i| (i.command_id, i.actor_id)),
+            Change::Confirm(_) => record
+                .confirmed
+                .as_ref()
+                .map(|c| (c.command_id, c.actor_id)),
             Change::Cancel(_) => record
                 .cancelled
                 .as_ref()
@@ -636,19 +834,54 @@ impl Store {
                     .next_number(*scope, session)
                     .await?
                     .ok_or(rule(Failure::Unavailable))?;
+                let event = events::issued(
+                    *scope,
+                    *actor_id,
+                    events::PurchaseOrderIssued {
+                        purchase_order_id: record.purchase_order_id,
+                        purchase_order_number: number.clone(),
+                        revision,
+                        sales_order_id: record.sales_order_id,
+                        supplier_id: record.supplier.id,
+                        expected_date: expected.clone(),
+                        lines: record.lines.iter().map(events::IssuedLine::from).collect(),
+                    },
+                )
+                .map_err(|_| rule(Failure::Unavailable))?;
                 let issued = Issued {
                     number,
                     issued_at: now,
                     actor_id: *actor_id,
                     command_id: *command_id,
                 };
+                doc! {
+                    "$set": {
+                        "state": "issued", "revision": revision, "expectedDate": expected,
+                        "issued": bson::to_bson(&issued).map_err(|_| rule(Failure::Unavailable))?,
+                    },
+                    "$push": {"events": outbox(event).map_err(rule)?},
+                }
+            }
+            Change::Confirm(confirmation) => {
+                if !record.state.open() {
+                    return Err(rule(Failure::Conflict));
+                }
+                let confirmed =
+                    confirm(&record, confirmation, now, *actor_id, *command_id).map_err(rule)?;
+                let latest = confirmation
+                    .lines
+                    .iter()
+                    .map(|(_, date)| *date)
+                    .chain([confirmation.delivery_date])
+                    .max()
+                    .unwrap_or(confirmation.delivery_date);
                 doc! {"$set": {
-                    "state": "issued", "revision": revision, "expectedDate": expected,
-                    "issued": bson::to_bson(&issued).map_err(|_| rule(Failure::Unavailable))?,
+                    "revision": revision, "confirmedDate": latest.to_string(),
+                    "confirmed": bson::to_bson(&confirmed).map_err(|_| rule(Failure::Unavailable))?,
                 }}
             }
             Change::Cancel(reason) => {
-                if record.state == State::Cancelled {
+                if matches!(record.state, State::Cancelled | State::Received) {
                     return Err(rule(Failure::Conflict));
                 }
                 let cancelled = Cancelled {
@@ -657,10 +890,30 @@ impl Store {
                     actor_id: *actor_id,
                     command_id: *command_id,
                 };
-                doc! {"$set": {
+                let mut update = doc! {"$set": {
                     "state": "cancelled", "revision": revision,
                     "cancelled": bson::to_bson(&cancelled).map_err(|_| rule(Failure::Unavailable))?,
-                }}
+                }};
+                // Only an issued order was announced; a draft is cancelled silently.
+                if record.state.open() {
+                    let event = events::cancelled(
+                        *scope,
+                        *actor_id,
+                        events::PurchaseOrderCancelled {
+                            purchase_order_id: record.purchase_order_id,
+                            purchase_order_number: record
+                                .issued
+                                .as_ref()
+                                .map(|issued| issued.number.clone())
+                                .ok_or(rule(Failure::Unavailable))?,
+                            revision,
+                            reason: reason.clone(),
+                        },
+                    )
+                    .map_err(|_| rule(Failure::Unavailable))?;
+                    update.insert("$push", doc! {"events": outbox(event).map_err(rule)?});
+                }
+                update
             }
         };
         filter.insert("revision", record.revision);
@@ -673,6 +926,175 @@ impl Store {
             .ok_or(rule(Failure::Conflict))?;
         updated.view(*today).map_err(rule)
     }
+}
+
+impl Store {
+    /// Records the received totals Inventory reports for lines of an issued order. Totals only
+    /// grow, so a repeated or older report changes nothing.
+    pub(crate) async fn record_receipt(
+        &self,
+        guard: &WriteGuard,
+        scope: Scope,
+        id: Uuid,
+        totals: Vec<events::ReceivedLine>,
+        deadline: Instant,
+    ) -> Result<Received, Failure> {
+        let context = (self, scope, id, totals);
+        guard
+            .write(
+                (scope, id),
+                deadline,
+                Failure::Unavailable,
+                &context,
+                |context, session| Box::pin(Self::apply_receipt(context, session)),
+            )
+            .await
+    }
+
+    async fn apply_receipt(
+        (store, scope, id, totals): &(&Self, Scope, Uuid, Vec<events::ReceivedLine>),
+        session: &mut ClientSession,
+    ) -> Tx<Received> {
+        let rule = TransactionError::Rule;
+        let mut filter = scoped(*scope);
+        filter.insert("_id", id.to_string());
+        let mut record = store
+            .orders
+            .find_one(filter.clone())
+            .session(&mut *session)
+            .await?
+            .ok_or(rule(Failure::NotFound))?;
+        if !record.consistent() {
+            return Err(rule(Failure::Unavailable));
+        }
+        if record.issued.is_none() {
+            return Err(rule(Failure::Conflict));
+        }
+        let mut changed = false;
+        for total in totals {
+            let line = record
+                .lines
+                .iter_mut()
+                .find(|line| line.line_id == total.line_id)
+                .ok_or(rule(Failure::Conflict))?;
+            if line.line.part.sku != total.sku
+                || line.line.part.product_revision != total.product_revision
+                || total.received_total > line.line.quantity
+            {
+                return Err(rule(Failure::Conflict));
+            }
+            if total.received_total > line.received {
+                line.received = total.received_total;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(Received::Unchanged);
+        }
+        // A cancelled order keeps its state; what arrived before the cancellation is recorded.
+        let state = if record.state == State::Cancelled {
+            State::Cancelled
+        } else {
+            receipt_state(&record.lines)
+        };
+        let revision = record
+            .revision
+            .checked_add(1)
+            .ok_or(rule(Failure::Conflict))?;
+        filter.insert("revision", record.revision);
+        let result = store
+            .orders
+            .update_one(
+                filter,
+                doc! {"$set": {
+                    "revision": revision,
+                    "state": bson::to_bson(&state).map_err(|_| rule(Failure::Unavailable))?,
+                    "lines": bson::to_bson(&record.lines).map_err(|_| rule(Failure::Unavailable))?,
+                }},
+            )
+            .session(&mut *session)
+            .await?;
+        if result.matched_count != 1 {
+            return Err(rule(Failure::Conflict));
+        }
+        Ok(Received::Applied)
+    }
+
+    /// The order with the oldest unpublished event in the tenant.
+    pub(crate) async fn next_event(&self, tenant: Uuid) -> Result<Option<Pending>, Failure> {
+        self.orders
+            .clone_with_type::<Pending>()
+            .find_one(doc! {"tenantId": tenant.to_string(), "events.pending": true})
+            .projection(doc! {"_id": 1, "tenantId": 1, "organizationId": 1, "events": 1})
+            .sort(doc! {"_id": 1})
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)
+    }
+
+    pub(crate) async fn mark_sent(&self, pending: &Pending) -> Result<(), Failure> {
+        let Some(event) = pending.next() else {
+            return Ok(());
+        };
+        self.orders
+            .update_one(
+                doc! {
+                    "_id": pending.purchase_order_id.to_string(),
+                    "tenantId": pending.tenant_id.to_string(),
+                    "organizationId": pending.organization_id.to_string(),
+                    "events": {"$elemMatch": {
+                        "messageId": event.message_id.to_string(), "pending": true,
+                    }},
+                },
+                doc! {"$set": {"events.$.pending": false, "events.$.publishedAt": DateTime::now()}},
+            )
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        Ok(())
+    }
+}
+
+fn outbox<T: erp4us_messaging::Contract + Serialize>(
+    event: erp4us_messaging::Envelope<T>,
+) -> Result<Document, Failure> {
+    let entry = OutboxEvent {
+        message_id: event.message_id,
+        envelope_json: serde_json::to_string(&event).map_err(|_| Failure::Unavailable)?,
+        pending: true,
+    };
+    bson::to_document(&entry).map_err(|_| Failure::Unavailable)
+}
+
+/// The confirmation record; every confirmed line must be a line of the order, once.
+fn confirm(
+    record: &Record,
+    confirmation: &SupplierConfirmation,
+    now: DateTime,
+    actor_id: Uuid,
+    command_id: Uuid,
+) -> Result<Confirmed, Failure> {
+    let mut lines = Vec::with_capacity(confirmation.lines.len());
+    for (index, (line_id, date)) in confirmation.lines.iter().enumerate() {
+        if !record.lines.iter().any(|line| line.line_id == *line_id)
+            || confirmation.lines[..index]
+                .iter()
+                .any(|(other, _)| other == line_id)
+        {
+            return Err(Failure::Invalid);
+        }
+        lines.push(ConfirmedLine {
+            line_id: *line_id,
+            delivery_date: date.to_string(),
+        });
+    }
+    Ok(Confirmed {
+        delivery_date: confirmation.delivery_date.to_string(),
+        supplier_reference: confirmation.supplier_reference.clone(),
+        lines,
+        confirmed_at: now,
+        actor_id,
+        command_id,
+    })
 }
 
 fn replayed(receipt: Receipt, actor_id: Uuid, sales_order_id: Uuid) -> Result<Created, Failure> {
@@ -722,6 +1144,7 @@ mod tests {
             lines: vec![Line {
                 line_id: Uuid::from_u128(6),
                 line,
+                received: Pieces(0),
             }],
             expected_date: "2027-01-03".into(),
             created_at: DateTime::from_millis(0),
@@ -738,6 +1161,9 @@ mod tests {
                 actor_id: actor,
                 command_id: Uuid::from_u128(10),
             }),
+            confirmed: None,
+            confirmed_date: None,
+            events: Vec::new(),
             schema_version: SCHEMA_VERSION,
         }
     }
@@ -768,6 +1194,96 @@ mod tests {
         assert!(!record(State::Draft).view(after).unwrap().overdue);
         let cancelled = record(State::Cancelled).view(after).unwrap();
         assert!(!cancelled.overdue && cancelled.cancellation.is_some());
+    }
+
+    #[test]
+    fn received_quantities_set_the_state_and_leave_the_open_remainder_on_order() {
+        let part = Part {
+            sku: "MB-GUIDE".into(),
+            product_revision: Some("A".into()),
+        };
+        let mut partly = record(State::PartlyReceived);
+        partly.lines[0].received = Pieces(2);
+        assert_eq!(receipt_state(&partly.lines), State::PartlyReceived);
+        assert_eq!(
+            Store::sum(&[partly.clone()]).unwrap()[&part].ordered,
+            Pieces(3)
+        );
+        let mut full = record(State::Received);
+        full.lines[0].received = Pieces(5);
+        assert_eq!(receipt_state(&full.lines), State::Received);
+        // A received order is not on order any more.
+        assert_eq!(
+            Store::sum(&[full.clone()])
+                .unwrap()
+                .get(&part)
+                .copied()
+                .unwrap_or_default(),
+            OnOrder::default()
+        );
+        let late = Date::constant(2027, 2, 1);
+        assert!(partly.clone().view(late).unwrap().overdue);
+        assert!(!full.clone().view(late).unwrap().overdue);
+        let json = serde_json::to_value(full.view(late).unwrap()).unwrap();
+        assert_eq!(json["state"], "received");
+        assert_eq!(
+            json["lines"][0]["received"],
+            json!({"value": "5", "unit": "EA"})
+        );
+        // The state must match the received quantities.
+        let mut wrong = record(State::Issued);
+        wrong.lines[0].received = Pieces(1);
+        assert_eq!(wrong.view(late), Err(Failure::Unavailable));
+        let mut over = record(State::Received);
+        over.lines[0].received = Pieces(6);
+        assert_eq!(over.view(late), Err(Failure::Unavailable));
+    }
+
+    #[test]
+    fn a_confirmed_delivery_date_replaces_the_expected_date_for_overdue() {
+        let mut confirmed = record(State::Issued);
+        let supplier = SupplierConfirmation {
+            delivery_date: Date::constant(2027, 1, 10),
+            supplier_reference: Some("AB-778".into()),
+            lines: vec![(Uuid::from_u128(6), Date::constant(2027, 1, 12))],
+        };
+        confirmed.confirmed = Some(
+            confirm(
+                &confirmed,
+                &supplier,
+                DateTime::from_millis(3000),
+                Uuid::from_u128(8),
+                Uuid::from_u128(11),
+            )
+            .unwrap(),
+        );
+        confirmed.confirmed_date = Some("2027-01-12".into());
+        // Expected on the 3rd, confirmed for the 12th: not overdue on the 5th.
+        let view = confirmed.clone().view(Date::constant(2027, 1, 5)).unwrap();
+        assert!(!view.overdue);
+        assert_eq!(
+            view.confirmation.unwrap().lines[0].delivery_date,
+            "2027-01-12"
+        );
+        assert!(confirmed.view(Date::constant(2027, 1, 13)).unwrap().overdue);
+        let foreign = SupplierConfirmation {
+            lines: vec![(Uuid::from_u128(99), Date::constant(2027, 1, 12))],
+            ..supplier.clone()
+        };
+        let base = record(State::Issued);
+        let at = DateTime::from_millis(0);
+        assert_eq!(
+            confirm(&base, &foreign, at, Uuid::from_u128(8), Uuid::from_u128(1)),
+            Err(Failure::Invalid)
+        );
+        let twice = SupplierConfirmation {
+            lines: vec![supplier.lines[0], supplier.lines[0]],
+            ..supplier
+        };
+        assert_eq!(
+            confirm(&base, &twice, at, Uuid::from_u128(8), Uuid::from_u128(1)),
+            Err(Failure::Invalid)
+        );
     }
 
     #[test]

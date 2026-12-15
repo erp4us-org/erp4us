@@ -1,0 +1,606 @@
+//! Goods receipt for purchase orders and stock per article. Reads never write; a receipt is an
+//! explicit, idempotent command.
+use super::{
+    Allocation, Command, ExpectedOrder, MAX_LINES, MAX_PIECES, OrderState, Receipt,
+    ReceivedQuantity, Rejected, delivery_dates, order_key, orders, pieces, priority, receipts,
+    waiting_filter,
+};
+use crate::{
+    legacy_stock, preview,
+    query::{Inventory, authorize},
+    values::{count_unit, counted},
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use erp4us_values::Quantity;
+use futures_util::TryStreamExt;
+use mongodb::{
+    Database,
+    bson::{Bson, Document, doc},
+};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use uuid::Uuid;
+
+const READ: &str = "inventory.reservation.read";
+const RECEIVE: &str = "inventory.purchase-receipt.write";
+const MAX_RECEIPTS: i64 = 100;
+const MAX_BALANCES: i64 = 10;
+/// A receipt names up to 50 lines.
+const BODY_LIMIT: usize = 8 * 1024;
+const DB_TIME: Duration = Duration::from_secs(8);
+
+pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
+    router
+        .route(
+            "/v1/inventory/purchase-orders/{purchase_order_id}/receipts",
+            get(read_order)
+                .post(receive)
+                .layer(DefaultBodyLimit::max(BODY_LIMIT)),
+        )
+        .route("/v1/inventory/article-stock", get(article_stock))
+}
+
+fn id(value: &str) -> Result<Uuid, StatusCode> {
+    Uuid::try_parse(value)
+        .ok()
+        .filter(|id| !id.is_nil() && id.hyphenated().to_string() == value)
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+fn count(value: i32) -> Result<Quantity, StatusCode> {
+    pieces(value).ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn status(error: &mongodb::error::Error) -> StatusCode {
+    match error.get_custom::<Rejected>() {
+        Some(Rejected::NotFound) => StatusCode::NOT_FOUND,
+        Some(Rejected::Conflict) => StatusCode::CONFLICT,
+        Some(Rejected::OverReceipt) => StatusCode::UNPROCESSABLE_ENTITY,
+        Some(Rejected::Inconsistent) | None => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn bounded<T>(
+    operation: impl Future<Output = mongodb::error::Result<T>>,
+) -> Result<T, StatusCode> {
+    tokio::time::timeout(DB_TIME, operation)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|error| status(&error))
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct ReceiptLineView {
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    quantity: Quantity,
+    received_total: Quantity,
+    ordered: Quantity,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct AllocationView {
+    sales_order_id: Uuid,
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    quantity: Quantity,
+    delivery_date: Option<String>,
+}
+
+/// A recorded receipt: what was booked and which waiting order lines got it.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct ReceiptView {
+    receipt_id: Uuid,
+    purchase_order_id: Uuid,
+    purchase_order_number: Option<String>,
+    recorded_at: String,
+    lines: Vec<ReceiptLineView>,
+    allocations: Vec<AllocationView>,
+}
+
+impl ReceiptView {
+    pub(super) fn of(receipt: &Receipt, number: Option<String>) -> Option<Self> {
+        Some(Self {
+            receipt_id: receipt.key.receipt_id,
+            purchase_order_id: receipt.purchase_order_id,
+            purchase_order_number: number,
+            recorded_at: receipt
+                .recorded_at
+                .try_to_rfc3339_string()
+                .unwrap_or_default(),
+            lines: receipt
+                .lines
+                .iter()
+                .map(|line| {
+                    Some(ReceiptLineView {
+                        line_id: line.line_id,
+                        sku: line.sku.clone(),
+                        product_revision: line.product_revision.clone(),
+                        quantity: pieces(line.quantity)?,
+                        received_total: pieces(line.received_total)?,
+                        ordered: pieces(line.ordered)?,
+                    })
+                })
+                .collect::<Option<_>>()?,
+            allocations: receipt
+                .allocations
+                .iter()
+                .map(allocation)
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
+fn allocation(allocation: &Allocation) -> Option<AllocationView> {
+    Some(AllocationView {
+        sales_order_id: allocation.sales_order_id,
+        line_id: allocation.line_id,
+        sku: allocation.sku.clone(),
+        product_revision: allocation.product_revision.clone(),
+        quantity: pieces(allocation.quantity)?,
+        delivery_date: allocation.delivery_date.clone(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiveLine {
+    line_id: String,
+    quantity: Quantity,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receive {
+    command_id: String,
+    lines: Vec<ReceiveLine>,
+}
+
+impl Receive {
+    fn lines(&self) -> Result<Vec<ReceivedQuantity>, StatusCode> {
+        if !(1..=MAX_LINES).contains(&self.lines.len()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut lines: Vec<ReceivedQuantity> = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            let line_id = id(&line.line_id)?;
+            if lines.iter().any(|other| other.line_id == line_id) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            lines.push(ReceivedQuantity {
+                line_id,
+                quantity: counted(&line.quantity, MAX_PIECES).ok_or(StatusCode::BAD_REQUEST)?,
+            });
+        }
+        Ok(lines)
+    }
+}
+
+async fn receive(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(purchase_order_id): Path<String>,
+    payload: Result<Json<Receive>, JsonRejection>,
+) -> Result<(StatusCode, Json<ReceiptView>), StatusCode> {
+    let scope = authorize(&state.auth, &headers, RECEIVE)?;
+    if scope.actor.is_nil() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let purchase_order_id = id(&purchase_order_id)?;
+    let Json(request) = payload.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let command = Command {
+        scope,
+        purchase_order_id,
+        receipt_id: id(&request.command_id)?,
+        lines: request.lines()?,
+    };
+    let (receipt, created) = bounded(super::receive(&state.db, &command)).await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(receipt)))
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct ExpectedLineView {
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    ordered: Quantity,
+    received: Quantity,
+    open: Quantity,
+}
+
+/// What Inventory expects of a purchase order and what it received.
+#[derive(Debug, PartialEq, Serialize)]
+struct OrderReceipts {
+    purchase_order_id: Uuid,
+    purchase_order_number: Option<String>,
+    sales_order_id: Option<Uuid>,
+    state: OrderState,
+    expected_date: Option<String>,
+    lines: Vec<ExpectedLineView>,
+    receipts: Vec<ReceiptView>,
+}
+
+fn expected_lines(order: &ExpectedOrder) -> Result<Vec<ExpectedLineView>, StatusCode> {
+    order
+        .lines
+        .iter()
+        .map(|line| {
+            let open = if order.state == OrderState::Cancelled {
+                0
+            } else {
+                line.ordered - line.received
+            };
+            Ok(ExpectedLineView {
+                line_id: line.line_id,
+                sku: line.sku.clone(),
+                product_revision: line.product_revision.clone(),
+                ordered: count(line.ordered)?,
+                received: count(line.received)?,
+                open: count(open)?,
+            })
+        })
+        .collect()
+}
+
+async fn read_order(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(purchase_order_id): Path<String>,
+) -> Result<Json<OrderReceipts>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ)?;
+    let purchase_order_id = id(&purchase_order_id)?;
+    let db = &state.db;
+    bounded(async {
+        let Some(order) = orders(db)
+            .find_one(doc! {"_id": order_key(scope.tenant, scope.organization, purchase_order_id)?})
+            .await?
+            .filter(|order| !order.lines.is_empty())
+        else {
+            return Ok(Err(StatusCode::NOT_FOUND));
+        };
+        if !order.consistent() {
+            return Ok(Err(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        let recorded: Vec<Receipt> = receipts(db)
+            .find(doc! {
+                "_id.tenantId": scope.tenant.to_string(),
+                "_id.organizationId": scope.organization.to_string(),
+                "purchaseOrderId": purchase_order_id.to_string(),
+            })
+            .sort(doc! {"recordedAt": 1})
+            .limit(MAX_RECEIPTS)
+            .await?
+            .try_collect()
+            .await?;
+        let lines = match expected_lines(&order) {
+            Ok(lines) => lines,
+            Err(status) => return Ok(Err(status)),
+        };
+        let Some(views) = recorded
+            .iter()
+            .map(|receipt| ReceiptView::of(receipt, order.purchase_order_number.clone()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(Err(StatusCode::SERVICE_UNAVAILABLE));
+        };
+        Ok(Ok(OrderReceipts {
+            purchase_order_id,
+            purchase_order_number: order.purchase_order_number.clone(),
+            sales_order_id: order.sales_order_id,
+            state: order.state,
+            expected_date: order.expected_date.clone(),
+            lines,
+            receipts: views,
+        }))
+    })
+    .await?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArticleQuery {
+    sku: String,
+    product_revision: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct WaitingOrder {
+    sales_order_id: Uuid,
+    line_id: Uuid,
+    delivery_date: Option<String>,
+    needed: Quantity,
+    reserved: Quantity,
+    outstanding: Quantity,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct ExpectedReceipt {
+    purchase_order_id: Uuid,
+    purchase_order_number: Option<String>,
+    line_id: Uuid,
+    expected_date: Option<String>,
+    ordered: Quantity,
+    received: Quantity,
+    open: Quantity,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct WarehouseStock {
+    warehouse_id: Uuid,
+    /// Physical stock; `null` where the pool does not track it.
+    in_stock: Option<Quantity>,
+    /// Stock nobody has reserved.
+    available: Quantity,
+    /// Reserved for Sales order lines.
+    reserved: Quantity,
+    /// Needed by Sales order lines and not reserved yet.
+    outstanding: Quantity,
+    /// Still open on issued purchase orders.
+    on_order: Quantity,
+    /// Open Sales order lines in the order received stock is allocated to them.
+    orders: Vec<WaitingOrder>,
+    purchase_orders: Vec<ExpectedReceipt>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct ArticleStock {
+    sku: String,
+    product_revision: Option<String>,
+    warehouses: Vec<WarehouseStock>,
+}
+
+fn valid_revision(revision: &str) -> bool {
+    (1..=32).contains(&revision.len())
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+async fn article_stock(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    query: Result<Query<ArticleQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<ArticleStock>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ)?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !erp4us_article_code::is_valid(&query.sku)
+        || query
+            .product_revision
+            .as_deref()
+            .is_some_and(|revision| !valid_revision(revision))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = &state.db;
+    let warehouses = bounded(stock_of(db, scope, &query)).await??;
+    if warehouses.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(ArticleStock {
+        sku: query.sku,
+        product_revision: query.product_revision,
+        warehouses,
+    }))
+}
+
+async fn stock_of(
+    db: &Database,
+    scope: erp4us_identity::Scope,
+    query: &ArticleQuery,
+) -> mongodb::error::Result<Result<Vec<WarehouseStock>, StatusCode>> {
+    let balances: Vec<Document> = db
+        .collection::<Document>("balances")
+        .find(doc! {
+            "_id.tenantId": scope.tenant.to_string(),
+            "_id.organizationId": scope.organization.to_string(),
+            "_id.catalogSku": &query.sku,
+            "_id.productRevision": query.product_revision.clone().map_or(Bson::Null, Bson::String),
+            "_id.unit": count_unit(),
+        })
+        .limit(MAX_BALANCES)
+        .await?
+        .try_collect()
+        .await?;
+    let mut warehouses = Vec::with_capacity(balances.len());
+    for balance in &balances {
+        match warehouse_stock(db, scope, balance).await? {
+            Ok(stock) => warehouses.push(stock),
+            Err(status) => return Ok(Err(status)),
+        }
+    }
+    Ok(Ok(warehouses))
+}
+
+async fn warehouse_stock(
+    db: &Database,
+    scope: erp4us_identity::Scope,
+    balance: &Document,
+) -> mongodb::error::Result<Result<WarehouseStock, StatusCode>> {
+    const BROKEN: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+    let Ok(stock) = balance.get_document("_id") else {
+        return Ok(Err(BROKEN));
+    };
+    let Some(warehouse_id) = stock
+        .get_str("warehouseId")
+        .ok()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
+        return Ok(Err(BROKEN));
+    };
+    let Ok(available) = legacy_stock::available(balance) else {
+        return Ok(Err(BROKEN));
+    };
+    let in_stock = match balance.get("onHand") {
+        None => None,
+        Some(value) => match value.as_i32().filter(|n| *n >= available) {
+            Some(n) => Some(n),
+            None => return Ok(Err(BROKEN)),
+        },
+    };
+    let rows: Vec<Document> = preview::reservations(db)
+        .find(waiting_filter(stock, false))
+        .limit(500)
+        .await?
+        .try_collect()
+        .await?;
+    let order_ids: Vec<Uuid> = rows
+        .iter()
+        .filter_map(|row| super::row_ids(row).map(|ids| ids.0))
+        .collect();
+    let dates = delivery_dates(
+        db,
+        scope.tenant,
+        scope.organization,
+        order_ids.into_iter(),
+        None,
+    )
+    .await?;
+    let mut orders_view = Vec::with_capacity(rows.len());
+    let (mut reserved, mut outstanding) = (0_i32, 0_i32);
+    let mut waiting = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let (Some((order_id, line_id)), Ok(needed), Ok(held), Ok(short)) = (
+            super::row_ids(row),
+            row.get_i32("requested"),
+            row.get_i32("reserved"),
+            row.get_i32("outstanding"),
+        ) else {
+            return Ok(Err(BROKEN));
+        };
+        reserved = reserved.saturating_add(held);
+        outstanding = outstanding.saturating_add(short);
+        waiting.push((
+            super::Waiting {
+                row: index,
+                order_id,
+                line_id,
+                delivery_date: dates.get(&order_id).cloned().flatten(),
+                reserved_since: row
+                    .get_datetime("createdAt")
+                    .map(|at| at.timestamp_millis())
+                    .unwrap_or(i64::MAX),
+                outstanding: short,
+            },
+            needed,
+            held,
+        ));
+    }
+    let mut ordered: Vec<super::Waiting> =
+        waiting.iter().map(|(line, _, _)| line.clone()).collect();
+    priority(&mut ordered);
+    for line in ordered {
+        let (_, needed, held) = waiting[line.row].clone();
+        let (Some(needed), Some(held), Some(short)) =
+            (pieces(needed), pieces(held), pieces(line.outstanding))
+        else {
+            return Ok(Err(BROKEN));
+        };
+        orders_view.push(WaitingOrder {
+            sales_order_id: line.order_id,
+            line_id: line.line_id,
+            delivery_date: line.delivery_date,
+            needed,
+            reserved: held,
+            outstanding: short,
+        });
+    }
+    let expected: Vec<ExpectedOrder> = orders(db)
+        .find(doc! {
+            "_id.tenantId": scope.tenant.to_string(),
+            "_id.organizationId": scope.organization.to_string(),
+            "lines.stock": stock,
+            "state": "open",
+        })
+        .limit(200)
+        .await?
+        .try_collect()
+        .await?;
+    let mut on_order = 0_i32;
+    let mut purchase_orders = Vec::new();
+    for order in &expected {
+        for line in order.lines.iter().filter(|line| &line.stock == stock) {
+            let open = line.ordered - line.received;
+            on_order = on_order.saturating_add(open);
+            let (Some(ordered), Some(received), Some(open)) =
+                (pieces(line.ordered), pieces(line.received), pieces(open))
+            else {
+                return Ok(Err(BROKEN));
+            };
+            purchase_orders.push(ExpectedReceipt {
+                purchase_order_id: order.key.purchase_order_id,
+                purchase_order_number: order.purchase_order_number.clone(),
+                line_id: line.line_id,
+                expected_date: order.expected_date.clone(),
+                ordered,
+                received,
+                open,
+            });
+        }
+    }
+    purchase_orders.sort_by(|a, b| {
+        (&a.expected_date, a.purchase_order_id).cmp(&(&b.expected_date, b.purchase_order_id))
+    });
+    let quantity = |value: i32| pieces(value).ok_or(BROKEN);
+    let view = (|| {
+        Ok(WarehouseStock {
+            warehouse_id,
+            in_stock: in_stock.map(quantity).transpose()?,
+            available: quantity(available)?,
+            reserved: quantity(reserved)?,
+            outstanding: quantity(outstanding)?,
+            on_order: quantity(on_order)?,
+            orders: orders_view,
+            purchase_orders,
+        })
+    })();
+    Ok(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_receipt_names_each_line_once_in_whole_pieces() {
+        let parse = |value: serde_json::Value| {
+            serde_json::from_value::<Receive>(value)
+                .map_err(|_| StatusCode::BAD_REQUEST)
+                .and_then(|receive| receive.lines())
+        };
+        let line = |quantity: &str| serde_json::json!({"line_id": Uuid::from_u128(6), "quantity": {"value": quantity, "unit": "EA"}});
+        let command = |lines| serde_json::json!({"command_id": Uuid::from_u128(1), "lines": lines});
+        assert_eq!(
+            parse(command(serde_json::json!([line("2")]))).unwrap(),
+            [ReceivedQuantity {
+                line_id: Uuid::from_u128(6),
+                quantity: 2
+            }]
+        );
+        for bad in [
+            command(serde_json::json!([])),
+            command(serde_json::json!([line("0")])),
+            command(serde_json::json!([line("1.5")])),
+            command(serde_json::json!([line("2"), line("1")])),
+            serde_json::json!({"command_id": Uuid::from_u128(1), "lines": [line("1")], "tenant_id": "x"}),
+        ] {
+            assert_eq!(
+                parse(bad.clone()).err(),
+                Some(StatusCode::BAD_REQUEST),
+                "{bad}"
+            );
+        }
+    }
+}

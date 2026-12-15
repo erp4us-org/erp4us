@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "An issued or partly received purchase order was cancelled: what was not received yet will not come.",
+  "$ref": "nats-envelope-v1.json",
+  "required": [
+    "tenantId",
+    "organizationId",
+    "actor"
+  ],
+  "properties": {
+    "messageType": {
+      "pattern": "^v1\\.business\\.[0-9a-f-]{36}\\.procurement\\.event\\.purchase-order\\.cancelled\\.v1$"
+    },
+    "protocolVersion": {
+      "const": "1.0.0"
+    },
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "sourceService": {
+      "const": "erp4us.procurement"
+    },
+    "actor": {
+      "properties": {
+        "id": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "purchaseOrderId",
+        "purchaseOrderNumber",
+        "revision",
+        "reason"
+      ],
+      "properties": {
+        "purchaseOrderId": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        },
+        "purchaseOrderNumber": {
+          "$ref": "#/$defs/number"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 3
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "^\\S(?:[^\\x00-\\x1f\\x7f]*\\S)?(?![\\s\\S])"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "number": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "not": {
+        "pattern": "[^A-Z0-9-]"
+      }
+    }
+  }
+}
