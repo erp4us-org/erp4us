@@ -39,13 +39,16 @@ Contracts: `contracts/openapi/inventory-v1.yaml` and `inventory-v2.yaml`. Under 
   (more is `422`), books the physical stock out and numbers the delivery note (`DN-…`)
 - `article-stock?sku=&product_revision=` – per warehouse: stock, waiting order lines in allocation
   order and open purchase orders of one article
+- `stock-corrections` (+ `preview`) – book a count of one article as one correction, or its
+  opening stock: found pieces go to waiting order lines, missing ones come from free stock and
+  then from the order lines served last, which the result names
 - `reservations/{order_id}/{line_id}` and its `material-plan` (shortages, procurement handoff,
   purchase-order receipts)
 - `kanban/replenishment-points`, `kanban/requests`
 - `/v2/inventory/warehouses/{id}/exact-stock`; `/health/live`, `/health/ready`
 
 Each operation needs its own grant (`inventory.warehouse.read|write`, `inventory.reservation.read`,
-`inventory.warehouse-stock.reserve|settle`, `inventory.purchase-receipt.write`, `inventory.shipment.write`, `inventory.material-plan.send`,
+`inventory.warehouse-stock.reserve|settle`, `inventory.purchase-receipt.write`, `inventory.shipment.write`, `inventory.stock-correction.write`, `inventory.material-plan.send`,
 `inventory.stock-threshold.read`, `inventory.kanban.*`, ...).
 
 Events: consumes `sales` order confirmations, changes and cancellations (the latest revision wins; a line already held by warehouse work is not changed and the order is recorded as blocked in `sales_orders`); consumes Procurement purchase order issued/cancelled events; publishes material-plan shortages

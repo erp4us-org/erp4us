@@ -1090,6 +1090,107 @@ paths:
         '409': { description: 'The order was cancelled, or command_id was used for other lines' }
         '422': { description: 'More than is still open on a line, or a line not on the order' }
         '503': { description: 'Inventory storage unavailable, busy or stored rows inconsistent' }
+  /v1/inventory/stock-corrections/preview:
+    get:
+      operationId: previewStockCorrection
+      description: >
+        Requires inventory.reservation.read in the verified organization. What counting
+        `counted` pieces of an article in the company's warehouse would book now: the physical
+        stock Inventory expects, the difference, free stock afterwards, the waiting order lines
+        that would get found pieces (earliest delivery date first) and the order lines that would
+        give reserved pieces back (the line served last first) when free stock does not cover
+        missing ones. An article Inventory keeps no stock for yet expects nothing (opening stock).
+        A read only.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ReceiptSku' } }
+        - { in: query, name: product_revision, schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' } }
+        - { in: query, name: counted, required: true, schema: { type: string, pattern: '^(?:0|[1-9][0-9]{0,5}|1000000)$' } }
+      responses:
+        '200':
+          description: What the count would book.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StockCorrectionOutcome' }
+        '400': { description: Invalid scope or query }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing reservation read grant }
+        '409': { description: 'The company has no warehouse, or reserved pieces held by warehouse work would have to be taken back' }
+        '503': { description: Inventory storage unavailable or stored rows inconsistent }
+  /v1/inventory/stock-corrections:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: listStockCorrections
+      description: >
+        Requires inventory.reservation.read in the verified organization. The booked
+        corrections of one article, newest first, at most 100. A read only.
+      parameters:
+        - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ReceiptSku' } }
+      responses:
+        '200':
+          description: The article's corrections.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 100
+                    items: { $ref: '#/components/schemas/StockCorrection' }
+        '400': { description: Invalid scope or query }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing reservation read grant }
+        '503': { description: Inventory storage unavailable or stored rows inconsistent }
+    post:
+      operationId: correctStock
+      description: >
+        Requires inventory.stock-correction.write and an actor in the verified organization.
+        Books the counted quantity of an article in the company's warehouse as exactly one stock
+        correction, in one transaction, with the effect previewStockCorrection describes; the
+        first correction of an article sets its opening stock. With `expected`, the correction
+        is refused (409) when the physical stock is no longer that quantity, so a goods
+        movement between preview and confirmation is never booked silently. A count equal to
+        the expected stock books nothing (422). command_id is the correction ID: a retry by the
+        same actor with the same body returns the booked correction (200); a different body is
+        a conflict.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [command_id, sku, counted, reason]
+              properties:
+                command_id: { $ref: '#/components/schemas/CanonicalId' }
+                sku: { $ref: '#/components/schemas/ReceiptSku' }
+                product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
+                counted: { $ref: '#/components/schemas/ReceiptQuantity' }
+                expected: { $ref: '#/components/schemas/ReceiptQuantity' }
+                reason: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        '201':
+          description: The booked correction.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StockCorrection' }
+        '200':
+          description: The correction booked earlier by this command.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StockCorrection' }
+        '400': { description: 'Invalid scope or body' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing correction grant or no actor }
+        '409': { description: 'The stock is no longer as expected, command_id was used for another correction, the company has no warehouse, or reserved pieces held by warehouse work would have to be taken back' }
+        '422': { description: The count equals the expected stock }
+        '503': { description: 'Inventory storage unavailable, busy or stored rows inconsistent' }
   /v1/inventory/sales-orders/{order_id}/shipments:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
@@ -1947,6 +2048,61 @@ components:
       properties:
         value: { pattern: '^(?:0|[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
         unit: { const: EA }
+    StockCorrectionLine:
+      type: object
+      additionalProperties: false
+      required: [sales_order_id, line_id, delivery_date, quantity]
+      properties:
+        sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        line_id: { $ref: '#/components/schemas/CanonicalId' }
+        delivery_date: { oneOf: [{ type: string, format: date }, { type: 'null' }] }
+        quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
+    StockCorrectionOutcome:
+      type: object
+      additionalProperties: false
+      required: [sku, product_revision, warehouse_id, expected, counted, difference, available, allocations, withdrawals]
+      properties:
+        sku: { $ref: '#/components/schemas/ReceiptSku' }
+        product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
+        warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected: { $ref: '#/components/schemas/ReceiptQuantity', description: Physical stock before the count. }
+        counted: { $ref: '#/components/schemas/ReceiptQuantity' }
+        difference:
+          description: Counted minus expected, in whole pieces; negative when pieces are missing.
+          $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+          properties:
+            value: { pattern: '^(?:0|-?[1-9][0-9]{0,6})(?![\s\S])' }
+            unit: { const: EA }
+        available: { $ref: '#/components/schemas/ReceiptQuantity', description: Free stock after the correction. }
+        allocations:
+          description: Waiting order lines that get found pieces.
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/StockCorrectionLine' }
+        withdrawals:
+          description: Order lines that give reserved pieces back and wait for them again.
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/StockCorrectionLine' }
+    StockCorrection:
+      description: A booked correction; the outcome fields as in StockCorrectionOutcome.
+      type: object
+      additionalProperties: false
+      required: [correction_id, sku, product_revision, warehouse_id, expected, counted, difference, available, allocations, withdrawals, reason, recorded_at, recorded_by]
+      properties:
+        correction_id: { $ref: '#/components/schemas/CanonicalId' }
+        sku: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/sku' }
+        product_revision: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/product_revision' }
+        warehouse_id: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/warehouse_id' }
+        expected: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/expected' }
+        counted: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/counted' }
+        difference: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/difference' }
+        available: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/available' }
+        allocations: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/allocations' }
+        withdrawals: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/withdrawals' }
+        reason: { type: string, minLength: 1, maxLength: 200 }
+        recorded_at: { type: string, format: date-time }
+        recorded_by: { $ref: '#/components/schemas/CanonicalId' }
     ReceivedQuantity:
       description: Whole pieces in the count unit, at least one.
       $ref: '../schemas/business-values-v1.json#/$defs/Quantity'

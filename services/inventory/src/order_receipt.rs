@@ -36,7 +36,7 @@ pub(crate) const MAX_PIECES: i32 = 1_000_000;
 /// A Sales order has at most 50 lines, so its purchase orders have at most 50.
 pub(crate) const MAX_LINES: usize = 50;
 /// Bound on the waiting order lines read for one article.
-const MAX_WAITING: i64 = 500;
+pub(crate) const MAX_WAITING: i64 = 500;
 const SCHEMA_VERSION: i32 = 1;
 
 /// Why a receipt is refused.
@@ -480,18 +480,18 @@ async fn apply_once(
 
 /// A Sales order line waiting for stock of one article.
 #[derive(Clone, Debug, PartialEq)]
-struct Waiting {
-    row: usize,
-    order_id: Uuid,
-    line_id: Uuid,
-    delivery_date: Option<String>,
-    reserved_since: i64,
-    outstanding: i32,
+pub(crate) struct Waiting {
+    pub(crate) row: usize,
+    pub(crate) order_id: Uuid,
+    pub(crate) line_id: Uuid,
+    pub(crate) delivery_date: Option<String>,
+    pub(crate) reserved_since: i64,
+    pub(crate) outstanding: i32,
 }
 
 /// Who is served first: the earliest delivery date (none last), then the earliest
 /// reservation, then order and line ID.
-fn priority(waiting: &mut [Waiting]) {
+pub(crate) fn priority(waiting: &mut [Waiting]) {
     waiting.sort_by(|a, b| {
         (
             a.delivery_date.is_none(),
@@ -508,7 +508,7 @@ fn priority(waiting: &mut [Waiting]) {
 }
 
 /// How much of `free` each waiting line gets, in priority order.
-fn share(mut free: i32, waiting: &mut [Waiting]) -> Vec<(usize, i32)> {
+pub(crate) fn share(mut free: i32, waiting: &mut [Waiting]) -> Vec<(usize, i32)> {
     priority(waiting);
     let mut takes = Vec::new();
     for (index, line) in waiting.iter().enumerate() {
@@ -524,7 +524,7 @@ fn share(mut free: i32, waiting: &mut [Waiting]) -> Vec<(usize, i32)> {
     takes
 }
 
-fn row_ids(row: &Document) -> Option<(Uuid, Uuid)> {
+pub(crate) fn row_ids(row: &Document) -> Option<(Uuid, Uuid)> {
     let key = row.get_document("_id").ok()?;
     Some((
         Uuid::parse_str(key.get_str("orderId").ok()?).ok()?,
@@ -533,7 +533,7 @@ fn row_ids(row: &Document) -> Option<(Uuid, Uuid)> {
 }
 
 /// Requested delivery dates of the given Sales orders, as Inventory last applied them.
-async fn delivery_dates(
+pub(crate) async fn delivery_dates(
     db: &Database,
     tenant: Uuid,
     organization: Uuid,
@@ -572,7 +572,7 @@ async fn delivery_dates(
 }
 
 /// Open reservation rows of Sales order lines on this stock.
-fn waiting_filter(stock: &Document, short_only: bool) -> Document {
+pub(crate) fn waiting_filter(stock: &Document, short_only: bool) -> Document {
     let mut filter = doc! {
         "stock": stock, "sourceEventId": {"$exists": true}, "cancellation": {"$exists": false},
         // A fully shipped line waits for nothing.

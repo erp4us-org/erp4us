@@ -381,7 +381,7 @@ struct ArticleRevisions {
     revisions: Vec<ArticleStock>,
 }
 
-fn valid_revision(revision: &str) -> bool {
+pub(crate) fn valid_revision(revision: &str) -> bool {
     (1..=32).contains(&revision.len())
         && revision
             .bytes()
