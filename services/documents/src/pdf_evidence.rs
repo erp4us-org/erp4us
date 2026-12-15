@@ -13,11 +13,13 @@ use erp4us_identity::Scope;
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
+mod pages;
+#[cfg(target_os = "linux")]
 mod parser;
 #[cfg(target_os = "linux")]
 mod worker;
 #[cfg(target_os = "linux")]
-pub(crate) use worker::{WORKER_ARG, run_worker};
+pub(crate) use worker::{TEXT_WORKER_ARG, WORKER_ARG, page_text, run_text_worker, run_worker};
 
 const MAX_PDF_BYTES: usize = 512 * 1024;
 const MAX_PAGES: usize = 8;
@@ -35,6 +37,24 @@ enum Extraction {
     MalformedPdf,
     AmbiguousText,
     PdfLimitExceeded,
+}
+
+/// Text of each page with text, for the search index.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum PdfText {
+    Pages { pages: Vec<PageText> },
+    NoText,
+    Encrypted,
+    Malformed,
+    LimitExceeded,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PageText {
+    pub(crate) page: u32,
+    pub(crate) text: String,
 }
 
 pub(crate) async fn read(

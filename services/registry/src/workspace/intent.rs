@@ -48,6 +48,8 @@ pub(super) enum Catalog {
     GoodsReceipt,
     /// Prepare a shipment of what is ready for a Sales order.
     Shipment,
+    /// Search passages of stored documents.
+    Documents,
 }
 
 impl Catalog {
@@ -100,6 +102,8 @@ impl Catalog {
                 "sales.order.read",
                 "inventory.reservation.read",
             ],
+            // Passages are document content: the grants for reading a document version.
+            Self::Documents => &["documents.document.read", "documents.version.read"],
         }
     }
 
@@ -123,7 +127,8 @@ impl Catalog {
             | Self::QuotationConversion
             | Self::PurchaseDrafts
             | Self::GoodsReceipt
-            | Self::Shipment => None,
+            | Self::Shipment
+            | Self::Documents => None,
         }
     }
 }

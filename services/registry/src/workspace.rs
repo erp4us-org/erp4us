@@ -2,6 +2,7 @@
 mod admin;
 mod assistant;
 mod intent;
+mod knowledge;
 mod model;
 mod owner;
 mod proposal;
@@ -35,6 +36,8 @@ struct Config {
     procurement: Option<SocketAddr>,
     sales: Option<SocketAddr>,
     manufacturing: Option<SocketAddr>,
+    /// Documents, for the assistant's document search.
+    documents: Option<SocketAddr>,
     model: Option<model::Config>,
 }
 
@@ -213,7 +216,7 @@ struct Grants {
 
 impl Grants {
     fn resolve(auth: &Auth, headers: &HeaderMap, quote_enabled: bool) -> Result<Self, StatusCode> {
-        let mut catalog = Vec::with_capacity(15);
+        let mut catalog = Vec::with_capacity(16);
         let mut denied = Vec::new();
         let mut scope = None;
         // Missing a grant for one operation need not prevent another authorized observation.
@@ -233,6 +236,7 @@ impl Grants {
             Catalog::PurchaseDrafts,
             Catalog::GoodsReceipt,
             Catalog::Shipment,
+            Catalog::Documents,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
@@ -672,6 +676,7 @@ fn router(
         config.procurement,
         config.sales,
         config.manufacturing,
+        config.documents,
     )
     .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
     let model = config

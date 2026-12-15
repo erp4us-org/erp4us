@@ -10,6 +10,7 @@ license.workspace = true
 axum = "=0.8.9"
 cfb = "=0.17.0"
 erp4us-identity.workspace = true
+erp4us-model-adapter = { version = "=0.1.0", path = "../../crates/erp4us-model-adapter" }
 erp4us-owner-http = { workspace = true, features = ["response-headers", "problem"] }
 erp4us-s3.workspace = true
 erp4us-service-runtime.workspace = true

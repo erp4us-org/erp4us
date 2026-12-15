@@ -229,7 +229,8 @@ def verify_exact(port, seen):
     cited = sources(answer)
     assert cited[("sales", "sales_order")] == {
         "service": "sales", "resource": "sales_order", "id": ORDER_ID, "label": "SO-00000042",
-        "api": f"/v1/sales/orders/{ORDER_ID}", "ui": f"/sales/orders/{ORDER_ID}"}, cited
+        "api": f"/v1/sales/orders/{ORDER_ID}", "ui": f"/sales/orders/{ORDER_ID}",
+        "basis": "current_fact"}, cited
     assert cited[("procurement", "purchase_order")]["api"] == \
         f"/v1/procurement/order-purchase-orders/{PURCHASE_ORDER_ID}"
     assert identity.TENANT not in json.dumps(answer)

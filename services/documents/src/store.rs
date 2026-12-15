@@ -8,6 +8,7 @@ use crate::model::{
     MAX_CATEGORIES, REJECTED, RELEASED, STAGED, STORED, UploadRecord, VersionRecord, WRITING,
     scoped, search_terms,
 };
+use crate::search::{ChunkRecord, IndexJob};
 use erp4us_identity::Scope;
 use erp4us_service_runtime::mongo;
 use mongodb::{
@@ -21,17 +22,21 @@ use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const TRANSACTION_ATTEMPTS: usize = 3;
+const RELEASE_ATTEMPTS: u32 = 6;
+const RELEASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);
 
 #[derive(Clone)]
 pub(crate) struct Store {
-    database: Database,
-    documents: Collection<DocumentRecord>,
-    versions: Collection<VersionRecord>,
+    pub(crate) database: Database,
+    pub(crate) documents: Collection<DocumentRecord>,
+    pub(crate) versions: Collection<VersionRecord>,
     uploads: Collection<UploadRecord>,
     categories: Collection<CategoryRecord>,
     grants: Collection<GrantRecord>,
     audit: Collection<AuditRecord>,
     directory_cursors: Collection<Document>,
+    pub(crate) index_jobs: Collection<IndexJob>,
+    pub(crate) chunks: Collection<ChunkRecord>,
     ping: Arc<mongo::Ping>,
 }
 
@@ -59,7 +64,7 @@ pub(crate) struct DirectoryPosition {
     pub(crate) id: String,
 }
 
-fn index(keys: Document, unique: bool, name: &str) -> IndexModel {
+pub(crate) fn index(keys: Document, unique: bool, name: &str) -> IndexModel {
     IndexModel::builder()
         .keys(keys)
         .options(
@@ -91,10 +96,13 @@ impl Store {
             grants: database.collection("download_grants"),
             audit: database.collection("document_audit"),
             directory_cursors: database.collection("document_directory_cursors"),
+            index_jobs: database.collection("document_index_jobs"),
+            chunks: database.collection("document_chunks"),
             ping: Arc::new(mongo::Ping::new(database.clone())),
             database,
         };
         store.ensure_indexes().await?;
+        store.ensure_search_indexes().await?;
         Ok(store)
     }
 
@@ -371,9 +379,14 @@ impl Store {
                 .try_release(scope, upload, document, version, audit)
                 .await
             {
+                // Concurrent finalizations of one upload conflict until the first commits;
+                // back off so a retry sees the committed release and replays it.
                 Err(error)
-                    if attempt < TRANSACTION_ATTEMPTS
-                        && error.contains_label("TransientTransactionError") => {}
+                    if attempt < RELEASE_ATTEMPTS
+                        && error.contains_label("TransientTransactionError") =>
+                {
+                    tokio::time::sleep(RELEASE_BACKOFF * attempt).await;
+                }
                 other => return other,
             }
         }
@@ -452,6 +465,11 @@ impl Store {
             };
             self.versions
                 .insert_one(version)
+                .session(&mut session)
+                .await?;
+            // Indexing for search runs later in the background; the job commits with the version.
+            self.index_jobs
+                .insert_one(IndexJob::for_version(version))
                 .session(&mut session)
                 .await?;
             self.audit.insert_one(audit).session(&mut session).await?;
