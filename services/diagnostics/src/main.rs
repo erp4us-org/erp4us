@@ -1,4 +1,4 @@
-//! Diagnostic observations and the restricted demonstrator restart owner boundary.
+//! Diagnostic observations and the owner boundary for restarting and updating services.
 mod catalog;
 mod heartbeat;
 mod jetstream;

@@ -1,4 +1,5 @@
-//! Owner-side confirmation boundary for one demonstrator service.
+//! Owner-side confirmation boundary for restarting, updating and rolling back one
+//! service through the host agent of the installation.
 
 mod host;
 
@@ -9,7 +10,7 @@ use axum::{
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use erp4us_identity::{Auth, ORGANIZATION_HEADER, TENANT_HEADER};
 use futures_util::{
@@ -26,15 +27,44 @@ use std::{
 use uuid::Uuid;
 
 const PERMISSION: &str = "platform.service.restart";
+const UPDATE_PERMISSION: &str = "platform.service.update";
+const MAX_REFERENCE: usize = 256;
+const MAX_RELEASES: usize = 32;
 const VALIDITY_MS: u64 = 60_000;
 const VALIDITY: Duration = Duration::from_millis(VALIDITY_MS);
 const RETENTION: Duration = Duration::from_secs(300);
 const MAX_PLANS: usize = 128;
 
+/// The services the host agent may restart or update one at a time. Diagnostics itself,
+/// Keycloak and the one-shot jobs are updated with the whole installation (`erpctl update`).
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum ServiceId {
+    MasterData,
+    Registry,
+    Documents,
+    Ui,
+    Sales,
+    Procurement,
+    Inventory,
     Manufacturing,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    #[default]
+    Restart,
+    /// To the image that the platform's images.lock names.
+    Update,
+    /// Back to the image the service ran before its last update.
+    Rollback,
+}
+
+impl Operation {
+    fn is_restart(&self) -> bool {
+        *self == Self::Restart
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
@@ -42,6 +72,24 @@ enum ServiceId {
 struct Target {
     deployment_id: Uuid,
     service_id: ServiceId,
+    #[serde(default, skip_serializing_if = "Operation::is_restart")]
+    operation: Operation,
+}
+
+/// The image reference a service runs now and the one an update or rollback starts.
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    from: String,
+    to: String,
+}
+
+fn reference(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_REFERENCE
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:/@_-".contains(&b))
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
@@ -51,14 +99,47 @@ enum RuntimeState {
     Exited,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     revision: Uuid,
     state: RuntimeState,
+    /// Present exactly for an update or a rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<Change>,
 }
 
-#[derive(Clone, Copy, Serialize, Debug)]
+impl Snapshot {
+    fn fits(&self, operation: Operation) -> bool {
+        !self.revision.is_nil()
+            && match (&self.change, operation) {
+                (None, Operation::Restart) => true,
+                (Some(change), Operation::Update | Operation::Rollback) => {
+                    reference(&change.from) && reference(&change.to) && change.from != change.to
+                }
+                _ => false,
+            }
+    }
+}
+
+/// Installed, available and previous image of one service, as the host agent reports them.
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    service_id: ServiceId,
+    installed: String,
+    available: Option<String>,
+    previous: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ReleaseRow {
+    #[serde(flatten)]
+    release: Release,
+    update_available: bool,
+}
+
+#[derive(Clone, Serialize, Debug)]
 struct Preview {
     preview_id: Uuid,
     target: Target,
@@ -71,26 +152,43 @@ struct Preview {
 struct Confirmation {
     preview_id: Uuid,
     target: Target,
+    #[serde(default)]
     confirm_restart: bool,
+    #[serde(default)]
+    confirm_update: bool,
+}
+
+impl Confirmation {
+    fn confirmed(&self) -> bool {
+        match self.target.operation {
+            Operation::Restart => self.confirm_restart && !self.confirm_update,
+            Operation::Update | Operation::Rollback => self.confirm_update && !self.confirm_restart,
+        }
+    }
 }
 
 trait Host: Send + Sync {
     fn snapshot(&self, target: Target) -> BoxFuture<'_, Result<Snapshot, Reason>>;
 
+    fn releases(&self) -> BoxFuture<'_, Result<Vec<Release>, Reason>>;
+
     // Compare the entire snapshot and check expiry under the shared lifecycle lock
-    // before changing anything. Ok requires verification of the restarted service.
-    // HostUnavailable means no mutation; uncertainty after dispatch requires recovery.
-    fn compare_and_restart(
+    // before changing anything. The success reason requires a healthy service; a failed
+    // update that is back on its previous image is RolledBack. HostUnavailable means no
+    // mutation; uncertainty after dispatch requires recovery.
+    fn compare_and_run(
         &self,
         actor: Uuid,
         preview: Preview,
-    ) -> BoxFuture<'_, Result<(), Reason>>;
+    ) -> BoxFuture<'_, Result<Reason, Reason>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Reason {
     RestartVerified,
+    UpdateVerified,
+    RolledBack,
     RecoveryRequired,
     InvalidRequest,
     ConfirmationRequired,
@@ -99,14 +197,27 @@ enum Reason {
     StateChanged,
     HostUnavailable,
     OwnerUnavailable,
+    /// Nothing to update to or roll back to.
+    NoChange,
 }
 
 impl Reason {
     fn state(self) -> ProgressState {
         match self {
             Self::RestartVerified => ProgressState::Restarted,
+            Self::UpdateVerified => ProgressState::Updated,
+            Self::RolledBack => ProgressState::RolledBack,
             Self::RecoveryRequired => ProgressState::RecoveryRequired,
             _ => ProgressState::NotStarted,
+        }
+    }
+
+    fn succeeded(self, operation: Operation) -> bool {
+        match operation {
+            Operation::Restart => self == Self::RestartVerified,
+            Operation::Update | Operation::Rollback => {
+                matches!(self, Self::UpdateVerified | Self::RolledBack)
+            }
         }
     }
 }
@@ -114,14 +225,15 @@ impl Reason {
 impl IntoResponse for Reason {
     fn into_response(self) -> Response {
         let status = match self {
-            Self::RestartVerified => StatusCode::OK,
-            Self::RecoveryRequired | Self::HostUnavailable | Self::OwnerUnavailable => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::RestartVerified | Self::UpdateVerified => StatusCode::OK,
+            Self::RolledBack
+            | Self::RecoveryRequired
+            | Self::HostUnavailable
+            | Self::OwnerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::InvalidRequest | Self::ConfirmationRequired => StatusCode::BAD_REQUEST,
             Self::TargetDenied => StatusCode::FORBIDDEN,
             Self::PreviewGone => StatusCode::GONE,
-            Self::StateChanged => StatusCode::CONFLICT,
+            Self::StateChanged | Self::NoChange => StatusCode::CONFLICT,
         };
         (
             status,
@@ -147,6 +259,8 @@ enum ProgressState {
     NotStarted,
     RecoveryRequired,
     Restarted,
+    Updated,
+    RolledBack,
 }
 
 type Outcome = Shared<BoxFuture<'static, Reason>>;
@@ -187,6 +301,9 @@ impl Boundary {
     async fn preview(&self, actor: Uuid, target: Target) -> Result<Preview, Reason> {
         self.check_target(target)?;
         let snapshot = self.host.snapshot(target).await?;
+        if !snapshot.fits(target.operation) {
+            return Err(Reason::HostUnavailable);
+        }
         let mut plans = self.plans.lock().map_err(|_| Reason::OwnerUnavailable)?;
         let issued = Instant::now();
         plans.retain(|_, plan| issued.duration_since(plan.issued) < RETENTION);
@@ -212,7 +329,7 @@ impl Boundary {
         };
         slot.insert(Plan {
             actor,
-            preview,
+            preview: preview.clone(),
             issued,
             outcome: None,
         });
@@ -226,8 +343,34 @@ impl Boundary {
         }
     }
 
+    async fn releases(&self) -> Result<Vec<ReleaseRow>, Reason> {
+        if self.deployment.is_none() {
+            return Err(Reason::HostUnavailable);
+        }
+        let releases = self.host.releases().await?;
+        let valid = releases.len() <= MAX_RELEASES
+            && releases.iter().all(|release| {
+                reference(&release.installed)
+                    && release.available.as_deref().is_none_or(reference)
+                    && release.previous.as_deref().is_none_or(reference)
+            });
+        if !valid {
+            return Err(Reason::HostUnavailable);
+        }
+        Ok(releases
+            .into_iter()
+            .map(|release| ReleaseRow {
+                update_available: release
+                    .available
+                    .as_ref()
+                    .is_some_and(|available| *available != release.installed),
+                release,
+            })
+            .collect())
+    }
+
     fn confirm(&self, actor: Uuid, request: Confirmation) -> Result<Outcome, Reason> {
-        if !request.confirm_restart {
+        if !request.confirmed() {
             return Err(Reason::ConfirmationRequired);
         }
         self.check_target(request.target)?;
@@ -241,7 +384,7 @@ impl Boundary {
             return Err(Reason::PreviewGone);
         }
         if let Some(outcome) = &plan.outcome {
-            tracing::info!(%actor, deployment = %request.target.deployment_id, service = ?request.target.service_id, action = "replay", "Service restart audit");
+            tracing::info!(%actor, deployment = %request.target.deployment_id, service = ?request.target.service_id, operation = ?request.target.operation, action = "replay", "Service operation audit");
             return Ok(outcome.clone());
         }
         let now = unix_ms().ok_or(Reason::OwnerUnavailable)?;
@@ -249,17 +392,19 @@ impl Boundary {
             plan.outcome = Some(std::future::ready(Reason::PreviewGone).boxed().shared());
             return Err(Reason::PreviewGone);
         }
-        tracing::info!(%actor, deployment = %request.target.deployment_id, service = ?request.target.service_id, action = "confirmation_accepted", "Service restart audit");
+        tracing::info!(%actor, deployment = %request.target.deployment_id, service = ?request.target.service_id, operation = ?request.target.operation, change = ?plan.preview.snapshot.change, action = "confirmation_accepted", "Service operation audit");
         // Consume once under the owner lock. The bounded task owns dispatch even
         // if the HTTP caller disconnects, and replays share its terminal result.
         let host = Arc::clone(&self.host);
-        let preview = plan.preview;
+        let preview = plan.preview.clone();
         let outcome = tokio::spawn(async move {
-            let reason = match host.compare_and_restart(actor, preview).await {
-                Ok(()) => Reason::RestartVerified,
+            let target = preview.target;
+            let reason = match host.compare_and_run(actor, preview).await {
+                Ok(reason) if reason.succeeded(target.operation) => reason,
+                Ok(_) => Reason::RecoveryRequired,
                 Err(reason) => reason,
             };
-            tracing::info!(%actor, deployment = %preview.target.deployment_id, service = ?preview.target.service_id, action = "dispatch_outcome", ?reason, "Service restart audit");
+            tracing::info!(%actor, deployment = %target.deployment_id, service = ?target.service_id, operation = ?target.operation, action = "dispatch_outcome", ?reason, "Service operation audit");
             reason
         })
         .map(|result| result.unwrap_or(Reason::RecoveryRequired))
@@ -278,19 +423,71 @@ pub(super) fn routes(auth: Auth) -> Router {
     router(auth, Boundary::new(deployment, host::LocalHost::from_env()))
 }
 
-fn router(auth: Auth, boundary: Boundary) -> Router {
-    Router::new()
-        .route("/v1/admin/service-restarts:preview", post(preview))
-        .route("/v1/admin/service-restarts:execute", post(execute))
-        .layer(DefaultBodyLimit::max(1024))
-        .route_layer(middleware::from_fn_with_state(auth, authorize))
-        .with_state(Arc::new(boundary))
+/// Which routes a request came through: restarts and updates need their own permission
+/// and accept only their own operations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Restart,
+    Update,
+    Releases,
 }
 
-async fn authorize(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
-    let response = match auth.platform_actor(request.headers(), PERMISSION) {
+impl Family {
+    fn permission(self) -> &'static str {
+        match self {
+            Self::Restart => PERMISSION,
+            Self::Update => UPDATE_PERMISSION,
+            Self::Releases => super::catalog::PERMISSION,
+        }
+    }
+
+    fn accepts(self, operation: Operation) -> bool {
+        match self {
+            Self::Restart => operation == Operation::Restart,
+            Self::Update => matches!(operation, Operation::Update | Operation::Rollback),
+            Self::Releases => false,
+        }
+    }
+}
+
+fn router(auth: Auth, boundary: Boundary) -> Router {
+    let boundary = Arc::new(boundary);
+    let family = |family: Family, routes: Router<Arc<Boundary>>| {
+        routes
+            .layer(DefaultBodyLimit::max(1024))
+            .route_layer(middleware::from_fn_with_state(
+                (auth.clone(), family),
+                authorize,
+            ))
+            .with_state(Arc::clone(&boundary))
+    };
+    Router::new()
+        .merge(family(
+            Family::Restart,
+            Router::new()
+                .route("/v1/admin/service-restarts:preview", post(preview))
+                .route("/v1/admin/service-restarts:execute", post(execute)),
+        ))
+        .merge(family(
+            Family::Update,
+            Router::new()
+                .route("/v1/admin/service-updates:preview", post(preview))
+                .route("/v1/admin/service-updates:execute", post(execute)),
+        ))
+        .merge(family(
+            Family::Releases,
+            Router::new().route("/v1/admin/service-releases", get(releases)),
+        ))
+}
+
+async fn authorize(
+    State((auth, family)): State<(Auth, Family)>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let response = match auth.platform_actor(request.headers(), family.permission()) {
         Err(denial) => {
-            tracing::info!(action = "authorization_denied", "Service restart audit");
+            tracing::info!(action = "authorization_denied", "Service operation audit");
             platform_denial(denial)
         }
         Ok(actor) => {
@@ -299,10 +496,11 @@ async fn authorize(State(auth): State<Auth>, mut request: Request, next: Next) -
                 || headers.contains_key(TENANT_HEADER)
                 || headers.contains_key(ORGANIZATION_HEADER)
             {
-                tracing::info!(%actor, action = "invalid_selectors", "Service restart audit");
+                tracing::info!(%actor, action = "invalid_selectors", "Service operation audit");
                 Reason::InvalidRequest.into_response()
             } else {
                 request.extensions_mut().insert(actor);
+                request.extensions_mut().insert(family);
                 next.run(request).await
             }
         }
@@ -313,19 +511,22 @@ async fn authorize(State(auth): State<Auth>, mut request: Request, next: Next) -
 async fn preview(
     State(boundary): State<Arc<Boundary>>,
     Extension(actor): Extension<Uuid>,
+    Extension(family): Extension<Family>,
     input: Result<Json<Target>, JsonRejection>,
 ) -> Response {
     let result = match input {
-        Ok(Json(target)) => boundary.preview(actor, target).await,
-        Err(_) => Err(Reason::InvalidRequest),
+        Ok(Json(target)) if family.accepts(target.operation) => {
+            boundary.preview(actor, target).await
+        }
+        _ => Err(Reason::InvalidRequest),
     };
     match result {
         Ok(preview) => {
-            tracing::info!(%actor, deployment = %preview.target.deployment_id, service = ?preview.target.service_id, action = "preview_issued", "Service restart audit");
+            tracing::info!(%actor, deployment = %preview.target.deployment_id, service = ?preview.target.service_id, operation = ?preview.target.operation, action = "preview_issued", "Service operation audit");
             Json(preview).into_response()
         }
         Err(reason) => {
-            tracing::info!(%actor, action = "preview_rejected", ?reason, "Service restart audit");
+            tracing::info!(%actor, action = "preview_rejected", ?reason, "Service operation audit");
             reason.into_response()
         }
     }
@@ -334,14 +535,29 @@ async fn preview(
 async fn execute(
     State(boundary): State<Arc<Boundary>>,
     Extension(actor): Extension<Uuid>,
+    Extension(family): Extension<Family>,
     input: Result<Json<Confirmation>, JsonRejection>,
 ) -> Reason {
     let reason = match input {
-        Ok(Json(request)) => boundary.execute(actor, request).await,
-        Err(_) => Reason::InvalidRequest,
+        Ok(Json(request)) if family.accepts(request.target.operation) => {
+            boundary.execute(actor, request).await
+        }
+        _ => Reason::InvalidRequest,
     };
-    tracing::info!(%actor, action = "execute_outcome", ?reason, "Service restart audit");
+    tracing::info!(%actor, action = "execute_outcome", ?reason, "Service operation audit");
     reason
+}
+
+#[derive(Serialize)]
+struct Releases {
+    services: Vec<ReleaseRow>,
+}
+
+async fn releases(State(boundary): State<Arc<Boundary>>) -> Response {
+    match boundary.releases().await {
+        Ok(services) => Json(Releases { services }).into_response(),
+        Err(reason) => reason.into_response(),
+    }
 }
 
 #[cfg(test)]
