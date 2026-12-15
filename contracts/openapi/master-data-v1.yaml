@@ -2207,6 +2207,114 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/imports:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    post:
+      operationId: checkImport
+      description: >-
+        Upload one spreadsheet of customers and suppliers or of Articles and get its dry run.
+        Requires master-data.import.check. Nothing but the import itself is stored: no partner or
+        Article is written before the import is applied. The header row names the template
+        columns in any order, case-insensitive (spaces and hyphens read as underscores); other
+        columns are ignored and listed. A header with `sku` makes an Article file, one with `code`
+        a partner file.
+
+
+        Partners: `code`, `name`, `roles` (customer, supplier or both) and, all or none of them,
+        `contact`, `street`, `postal_code`, `city`, `country` (DE), `payment_days`, `currency`
+        (EUR), `language` (de). A new partner gets the address as billing and delivery address.
+        Roles are only added, never removed.
+
+
+        Articles: `sku`, `name` and, to set the commercial facts, `kind` (machine, spare_part,
+        bought_in_part) with `currency`, `sales_price`, `purchase_price`, `price_per` (default 1)
+        per `unit` (default EA), and `supplier_code` with `lead_time_days` together. With a kind the
+        row replaces all commercial facts, so empty price or supplier cells clear them. Decimals
+        may use a decimal comma.
+
+
+        Partners are matched by code and Articles by SKU (both upper-cased), so the same file
+        imported again creates nothing. At most 2000 rows and 1 MiB; CSV may be UTF-8 or
+        Windows-1252 and separated by comma, semicolon or tab; of an XLSX workbook the first sheet
+        is read.
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema: { type: string }
+          application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+            schema: { type: string, format: binary }
+      responses:
+        '201':
+          description: The checked import with one report row per data row
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/imports/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: only
+        in: query
+        required: false
+        schema: { enum: [errors] }
+        description: Only the first 100 error rows; the counts still cover the whole file.
+    get:
+      operationId: getImport
+      description: An import with its dry run and, once applied, its result. Requires master-data.import.check.
+      responses:
+        '200':
+          description: The import
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/imports/{id}/apply:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: applyImport
+      description: >-
+        Write the import. Requires master-data.import.apply. Every row is checked again against
+        the current records and written with the rules of the single-record commands; a bad row
+        does not stop the others. A repeated apply answers the recorded result; 409 while another
+        apply of the same import runs. Any request body is ignored.
+      responses:
+        '200':
+          description: The applied import with its result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   securitySchemes:
     AccessToken:
@@ -2320,6 +2428,68 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
   schemas:
+    ImportRow:
+      type: object
+      additionalProperties: false
+      required: [row, key, status]
+      properties:
+        row: { type: integer, minimum: 1, description: Spreadsheet row number; the header is row 1 in a file without leading blank rows. }
+        key: { type: string, description: Partner code or SKU, empty when the row has none. }
+        status:
+          enum: [new, changed, unchanged, error, created, updated]
+          description: new, changed and unchanged in the dry run; created, updated, unchanged and error after apply.
+        changes:
+          type: array
+          items: { enum: [roles, address, name, contact, payment_days, currency, language, kind, sales_price, purchase_price, preferred_supplier] }
+        errors:
+          type: array
+          items: { type: string }
+    ImportCounts:
+      type: object
+      additionalProperties: false
+      required: [new, changed, unchanged, error, created, updated]
+      properties:
+        new: { type: integer, minimum: 0 }
+        changed: { type: integer, minimum: 0 }
+        unchanged: { type: integer, minimum: 0 }
+        error: { type: integer, minimum: 0 }
+        created: { type: integer, minimum: 0 }
+        updated: { type: integer, minimum: 0 }
+    Import:
+      type: object
+      additionalProperties: false
+      required: [id, kind, status, created_at, created_by, ignored_columns, check, result]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { enum: [partners, articles] }
+        status: { enum: [checked, applying, applied] }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string, format: uuid }
+        ignored_columns:
+          type: array
+          items: { type: string }
+        check:
+          type: object
+          additionalProperties: false
+          required: [counts, rows]
+          properties:
+            counts: { $ref: '#/components/schemas/ImportCounts' }
+            rows:
+              type: array
+              items: { $ref: '#/components/schemas/ImportRow' }
+        result:
+          oneOf:
+            - type: 'null'
+            - type: object
+              additionalProperties: false
+              required: [applied_at, applied_by, counts, rows]
+              properties:
+                applied_at: { type: string, format: date-time }
+                applied_by: { type: string, format: uuid }
+                counts: { $ref: '#/components/schemas/ImportCounts' }
+                rows:
+                  type: array
+                  items: { $ref: '#/components/schemas/ImportRow' }
     CompanyProfileDetails:
       type: object
       required: [legal_name, address]

@@ -1,0 +1,608 @@
+//! Import customers, suppliers or Articles from one spreadsheet.
+//!
+//! Uploading a file (`POST /v1/imports`, CSV or XLSX in a fixed column template) only checks it:
+//! the rows are kept with a dry-run report (new, changed, unchanged or error per row number) and
+//! no partner or Article is written. Applying the import (`POST /v1/imports/{id}/apply`) checks
+//! every row again against the current records and writes the good rows through the same rules
+//! as the single-record API; bad rows do not block good ones. Partners are matched by code and
+//! Articles by SKU, so importing the same file again creates nothing twice. A repeated apply
+//! returns the recorded result.
+mod articles;
+pub(crate) mod table;
+
+use crate::{
+    domain::Scope,
+    http::{authorize, problem, unavailable},
+    store::Store,
+};
+use axum::{
+    Extension, Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
+    http::{HeaderMap, StatusCode, header},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use erp4us_identity::Auth;
+use mongodb::{
+    Collection, Database, IndexModel,
+    bson::{self, DateTime, doc},
+    options::ReturnDocument,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, time::Duration};
+use table::Unreadable;
+use uuid::Uuid;
+
+const CHECK: &str = "master-data.import.check";
+const APPLY: &str = "master-data.import.apply";
+pub(crate) const MAX_FILE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_ROWS: usize = 2000;
+/// An apply that stopped half way (a restart) may be taken over after this long.
+const STALE_APPLY: Duration = Duration::from_secs(10 * 60);
+
+pub(crate) fn routes(auth: &Auth) -> Router<Store> {
+    Router::new()
+        .route(
+            "/v1/imports",
+            post(check)
+                .layer(DefaultBodyLimit::max(MAX_FILE_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    (auth.clone(), CHECK),
+                    authorize,
+                )),
+        )
+        .route(
+            "/v1/imports/{id}",
+            get(find).layer(middleware::from_fn_with_state(
+                (auth.clone(), CHECK),
+                authorize,
+            )),
+        )
+        .route(
+            "/v1/imports/{id}/apply",
+            post(apply).layer(middleware::from_fn_with_state(
+                (auth.clone(), APPLY),
+                authorize,
+            )),
+        )
+}
+
+/// What one file holds; told by its header row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    Partners,
+    Articles,
+}
+
+impl Kind {
+    pub(crate) const fn columns(self) -> &'static [&'static str] {
+        match self {
+            Self::Partners => crate::partners::import::COLUMNS,
+            Self::Articles => articles::COLUMNS,
+        }
+    }
+
+    /// `sku` makes an Article file, `code` a partner file.
+    fn of(header: &[String]) -> Option<Self> {
+        if header.iter().any(|column| column == "sku") {
+            Some(Self::Articles)
+        } else if header.iter().any(|column| column == "code") {
+            Some(Self::Partners)
+        } else {
+            None
+        }
+    }
+}
+
+/// One data row: its spreadsheet row number and the non-empty cells of known columns.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Row {
+    pub(crate) row: u32,
+    pub(crate) cells: BTreeMap<String, String>,
+}
+
+impl Row {
+    pub(crate) fn get(&self, column: &str) -> Option<&str> {
+        self.cells.get(column).map(String::as_str)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Status {
+    /// Dry run: the row would create a record.
+    New,
+    /// Dry run: the row would change the listed fields.
+    Changed,
+    Unchanged,
+    Error,
+    /// Applied: the record was created.
+    Created,
+    /// Applied: the listed fields were changed.
+    Updated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Report {
+    pub(crate) row: u32,
+    /// The partner code or SKU; empty when the row has none.
+    pub(crate) key: String,
+    pub(crate) status: Status,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) errors: Vec<String>,
+}
+
+impl Report {
+    pub(crate) fn error(row: u32, key: &str, errors: Vec<String>) -> Self {
+        Self {
+            row,
+            key: key.to_owned(),
+            status: Status::Error,
+            changes: Vec::new(),
+            errors,
+        }
+    }
+}
+
+/// Later rows that repeat the key of an earlier row are errors; the first one counts.
+pub(crate) fn repeated(rows: &[(u32, String)]) -> BTreeMap<u32, String> {
+    let mut first = BTreeMap::new();
+    let mut repeats = BTreeMap::new();
+    for (row, key) in rows {
+        if key.is_empty() {
+            continue;
+        }
+        match first.get(key) {
+            Some(earlier) => {
+                repeats.insert(*row, format!("Repeats {key} of row {earlier}"));
+            }
+            None => {
+                first.insert(key.clone(), *row);
+            }
+        }
+    }
+    repeats
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Checked,
+    Applying,
+    Applied,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Import {
+    #[serde(rename = "_id", with = "uuid::serde::hyphenated")]
+    id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    organization_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    created_by: Uuid,
+    created_at: String,
+    kind: Kind,
+    ignored_columns: Vec<String>,
+    rows: Vec<Row>,
+    check: Vec<Report>,
+    phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_at: Option<DateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied: Option<Applied>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Applied {
+    applied_at: String,
+    #[serde(with = "uuid::serde::hyphenated")]
+    applied_by: Uuid,
+    rows: Vec<Report>,
+}
+
+#[derive(Default, Serialize)]
+struct Counts {
+    new: usize,
+    changed: usize,
+    unchanged: usize,
+    error: usize,
+    created: usize,
+    updated: usize,
+}
+
+fn counts(reports: &[Report]) -> Counts {
+    let mut counts = Counts::default();
+    for report in reports {
+        *match report.status {
+            Status::New => &mut counts.new,
+            Status::Changed => &mut counts.changed,
+            Status::Unchanged => &mut counts.unchanged,
+            Status::Error => &mut counts.error,
+            Status::Created => &mut counts.created,
+            Status::Updated => &mut counts.updated,
+        } += 1;
+    }
+    counts
+}
+
+impl Import {
+    fn view(&self) -> serde_json::Value {
+        let status = match self.phase {
+            Phase::Checked => "checked",
+            Phase::Applying => "applying",
+            Phase::Applied => "applied",
+        };
+        serde_json::json!({
+            "id": self.id,
+            "kind": self.kind,
+            "status": status,
+            "created_at": self.created_at,
+            "created_by": self.created_by,
+            "ignored_columns": self.ignored_columns,
+            "check": {"counts": counts(&self.check), "rows": self.check},
+            "result": self.applied.as_ref().map(|applied| serde_json::json!({
+                "applied_at": applied.applied_at,
+                "applied_by": applied.applied_by,
+                "counts": counts(&applied.rows),
+                "rows": applied.rows,
+            })),
+        })
+    }
+}
+
+fn collection(database: &Database) -> Collection<Import> {
+    database.collection("imports")
+}
+
+pub(crate) async fn ensure_index(database: &Database) -> mongodb::error::Result<()> {
+    collection(database)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"tenant_id": 1, "organization_id": 1, "created_at": -1})
+                .build(),
+        )
+        .await
+        .map(drop)
+}
+
+/// The known columns and rows of a file, or why it cannot be imported at all.
+fn rows_of(table: table::Table) -> Result<(Kind, Vec<String>, Vec<Row>), &'static str> {
+    let header: Vec<String> = table
+        .header
+        .iter()
+        .map(|column| column.trim().to_lowercase().replace([' ', '-'], "_"))
+        .collect();
+    let kind = Kind::of(&header).ok_or(
+        "The header row must name the template columns: code, name, roles, … for partners or sku, name, kind, … for Articles",
+    )?;
+    let mut known = BTreeMap::new();
+    let mut ignored = Vec::new();
+    for (index, column) in header.iter().enumerate() {
+        if kind.columns().contains(&column.as_str()) && !known.values().any(|c| c == column) {
+            known.insert(index, column.clone());
+        } else if !column.is_empty() {
+            ignored.push(table.header[index].clone());
+        }
+    }
+    if table.rows.is_empty() {
+        return Err("The file has no rows below the header");
+    }
+    if table.rows.len() > MAX_ROWS {
+        return Err("A file may hold at most 2000 rows");
+    }
+    let rows = table
+        .rows
+        .into_iter()
+        .map(|(row, cells)| Row {
+            row,
+            cells: cells
+                .into_iter()
+                .enumerate()
+                .filter(|(_, value)| !value.is_empty())
+                .filter_map(|(index, value)| Some((known.get(&index)?.clone(), value)))
+                .collect(),
+        })
+        .collect();
+    Ok((kind, ignored, rows))
+}
+
+async fn plan(
+    store: &Store,
+    scope: Scope,
+    kind: Kind,
+    rows: &[Row],
+) -> mongodb::error::Result<Vec<Report>> {
+    match kind {
+        Kind::Partners => crate::partners::import::run(store, scope, rows, false).await,
+        Kind::Articles => articles::run(store, scope, rows, false).await,
+    }
+}
+
+async fn check(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let media_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let table = match table::read(media_type, &body) {
+        Ok(table) => table,
+        Err(Unreadable::MediaType) => {
+            return problem(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Upload a CSV (text/csv) or XLSX file",
+            );
+        }
+        Err(Unreadable::Content(detail)) => {
+            return problem(StatusCode::UNPROCESSABLE_ENTITY, detail);
+        }
+    };
+    let (kind, ignored_columns, rows) = match rows_of(table) {
+        Ok(parts) => parts,
+        Err(detail) => return problem(StatusCode::UNPROCESSABLE_ENTITY, detail),
+    };
+    let check = match plan(&store, scope, kind, &rows).await {
+        Ok(check) => check,
+        Err(error) => return unavailable("check_import", error),
+    };
+    let import = Import {
+        id: Uuid::new_v4(),
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+        created_by: scope.actor,
+        created_at: crate::article_management::now(),
+        kind,
+        ignored_columns,
+        rows,
+        check,
+        phase: Phase::Checked,
+        claimed_at: None,
+        applied: None,
+    };
+    match collection(store.database()).insert_one(&import).await {
+        Ok(_) => (
+            StatusCode::CREATED,
+            [(header::LOCATION, format!("/v1/imports/{}", import.id))],
+            Json(import.view()),
+        )
+            .into_response(),
+        Err(error) => unavailable("store_import", error),
+    }
+}
+
+fn import_id(id: &str) -> Option<Uuid> {
+    Uuid::try_parse(id)
+        .ok()
+        .filter(|parsed| !parsed.is_nil() && parsed.to_string() == id)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindQuery {
+    only: Option<Only>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Only {
+    Errors,
+}
+
+/// At most this many rows answer `only=errors`; the counts still tell all.
+const MAX_ERROR_ROWS: usize = 100;
+
+async fn find(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+    query: Result<Query<FindQuery>, QueryRejection>,
+) -> Response {
+    let Some(id) = import_id(&id) else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid import ID");
+    };
+    let Ok(Query(query)) = query else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid import query");
+    };
+    match collection(store.database())
+        .find_one(Store::scoped_id(scope, id))
+        .await
+    {
+        Ok(Some(mut import)) => {
+            let view = import.view();
+            if let Some(Only::Errors) = query.only {
+                let errors = |rows: &mut Vec<Report>| {
+                    rows.retain(|row| row.status == Status::Error);
+                    rows.truncate(MAX_ERROR_ROWS);
+                };
+                errors(&mut import.check);
+                if let Some(applied) = import.applied.as_mut() {
+                    errors(&mut applied.rows);
+                }
+                let mut short = import.view();
+                // The counts stay those of the whole file.
+                short["check"]["counts"] = view["check"]["counts"].clone();
+                if !view["result"].is_null() {
+                    short["result"]["counts"] = view["result"]["counts"].clone();
+                }
+                return Json(short).into_response();
+            }
+            Json(view).into_response()
+        }
+        Ok(None) => problem(StatusCode::NOT_FOUND, "Import not found"),
+        Err(error) => unavailable("find_import", error),
+    }
+}
+
+async fn apply(
+    State(store): State<Store>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(id) = import_id(&id) else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid import ID");
+    };
+    let imports = collection(store.database());
+    let stale =
+        DateTime::from_millis(DateTime::now().timestamp_millis() - STALE_APPLY.as_millis() as i64);
+    let mut filter = Store::scoped_id(scope, id);
+    filter.insert(
+        "$or",
+        vec![
+            doc! {"phase": "checked"},
+            doc! {"phase": "applying", "claimed_at": {"$lt": stale}},
+        ],
+    );
+    let claimed = imports
+        .find_one_and_update(
+            filter,
+            doc! {"$set": {"phase": "applying", "claimed_at": DateTime::now()}},
+        )
+        .return_document(ReturnDocument::After)
+        .await;
+    let import = match claimed {
+        Ok(Some(import)) => import,
+        Ok(None) => {
+            return match imports.find_one(Store::scoped_id(scope, id)).await {
+                Ok(Some(import)) if import.phase == Phase::Applied => {
+                    Json(import.view()).into_response()
+                }
+                Ok(Some(_)) => problem(StatusCode::CONFLICT, "This import is being applied now"),
+                Ok(None) => problem(StatusCode::NOT_FOUND, "Import not found"),
+                Err(error) => unavailable("apply_import", error),
+            };
+        }
+        Err(error) => return unavailable("apply_import", error),
+    };
+    let rows = match import.kind {
+        Kind::Partners => crate::partners::import::run(&store, scope, &import.rows, true).await,
+        Kind::Articles => articles::run(&store, scope, &import.rows, true).await,
+    };
+    let rows = match rows {
+        Ok(rows) => rows,
+        // The claim runs out and the next apply checks every row again.
+        Err(error) => return unavailable("apply_import", error),
+    };
+    let applied = Applied {
+        applied_at: crate::article_management::now(),
+        applied_by: scope.actor,
+        rows,
+    };
+    let encoded = match bson::to_bson(&applied) {
+        Ok(encoded) => encoded,
+        Err(_) => {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot encode the import result",
+            );
+        }
+    };
+    let done = imports
+        .find_one_and_update(
+            Store::scoped_id(scope, id),
+            doc! {"$set": {"phase": "applied", "applied": encoded}, "$unset": {"claimed_at": ""}},
+        )
+        .return_document(ReturnDocument::After)
+        .await;
+    match done {
+        Ok(Some(import)) => Json(import.view()).into_response(),
+        Ok(None) => problem(StatusCode::NOT_FOUND, "Import not found"),
+        Err(error) => unavailable("apply_import", error),
+    }
+}
+
+/// A decimal as people type it (`12,50`, `12.50`, `12`) in the canonical form of the value types.
+pub(crate) fn decimal(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = if text.contains('.') {
+        text.to_owned()
+    } else {
+        text.replacen(',', ".", 1)
+    };
+    let text = match text.split_once('.') {
+        Some((whole, fraction)) => {
+            let fraction = fraction.trim_end_matches('0');
+            if fraction.is_empty() {
+                whole.to_owned()
+            } else {
+                format!("{whole}.{fraction}")
+            }
+        }
+        None => text,
+    };
+    text.parse::<erp4us_values::Decimal>()
+        .ok()
+        .map(|value| value.to_string())
+}
+
+/// A whole number in `range`, also when a spreadsheet wrote it as `30.0`.
+pub(crate) fn whole(text: &str, range: std::ops::RangeInclusive<u16>) -> Option<u16> {
+    let canonical = decimal(text)?;
+    canonical
+        .parse::<u16>()
+        .ok()
+        .filter(|value| range.contains(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(csv: &str) -> Result<(Kind, Vec<String>, Vec<Row>), &'static str> {
+        rows_of(table::read(table::CSV, csv.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn the_header_tells_the_kind_and_unknown_columns_are_ignored() {
+        let (kind, ignored, read) = rows("SKU;Name;Note\nP-1;Bracket;keep dry\n").unwrap();
+        assert_eq!(kind, Kind::Articles);
+        assert_eq!(ignored, ["Note"]);
+        assert_eq!(read[0].row, 2);
+        assert_eq!(read[0].get("sku"), Some("P-1"));
+        assert_eq!(read[0].get("name"), Some("Bracket"));
+        assert_eq!(read[0].cells.len(), 2);
+        let (kind, _, _) = rows("code,name,roles\nK-1,Muster,customer\n").unwrap();
+        assert_eq!(kind, Kind::Partners);
+        assert!(rows("article,title\nP-1,Bracket\n").is_err());
+        assert!(rows("sku,name\n").is_err());
+        let many = format!("sku\n{}", "P-1\n".repeat(MAX_ROWS + 1));
+        assert!(rows(&many).is_err());
+    }
+
+    #[test]
+    fn later_rows_with_the_same_key_are_named() {
+        let repeats = repeated(&[(2, "K-1".into()), (3, "K-2".into()), (4, "K-1".into())]);
+        assert_eq!(
+            repeats.into_iter().collect::<Vec<_>>(),
+            [(4, "Repeats K-1 of row 2".to_owned())]
+        );
+    }
+
+    #[test]
+    fn decimals_are_read_as_people_type_them() {
+        for (text, expected) in [
+            ("12,50", Some("12.5")),
+            ("12.50", Some("12.5")),
+            ("12", Some("12")),
+            ("1001.0", Some("1001")),
+            ("0.4525", Some("0.4525")),
+            ("1.234,5", None),
+            ("abc", None),
+            ("", None),
+        ] {
+            assert_eq!(decimal(text).as_deref(), expected, "{text}");
+        }
+        assert_eq!(whole("30.0", 0..=365), Some(30));
+        assert_eq!(whole("366", 0..=365), None);
+        assert_eq!(whole("2.5", 0..=365), None);
+    }
+}
