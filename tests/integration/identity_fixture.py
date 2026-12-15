@@ -159,6 +159,12 @@ def initialize():
                 "inventory.reservation.read", "inventory.purchase-receipt.write",
             ]},
         ]},
+        # Ships confirmed orders from their reserved stock and prints the delivery note.
+        "synthetic-shipper": {"actor_id": "4d8e2f6a-1c3b-4e5d-9a7f-0b2c4d6e8f10", "grants": [
+            {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
+                "inventory.reservation.read", "inventory.shipment.write", "sales.order.read",
+            ]},
+        ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
         "synthetic-directory-reader": {

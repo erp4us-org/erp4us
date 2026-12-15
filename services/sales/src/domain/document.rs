@@ -1,7 +1,7 @@
-//! Printable Sales documents (quotation, order confirmation): a plain A4 PDF built from a saved
-//! snapshot only, so the same revision always renders the same bytes. Text uses the standard
+//! Printable Sales documents (quotation, order confirmation, delivery note): a plain A4 PDF built
+//! from a saved snapshot only, so the same revision or shipment always renders the same bytes. Text uses the standard
 //! Helvetica fonts in WinAnsi encoding; characters outside it print as `?`.
-use super::{Draft, Line, Offer, Status};
+use super::{Customer, DeliveryNote, Draft, Line, Offer, Status};
 use erp4us_values::{Decimal, Money, UnitPrice};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 
@@ -30,6 +30,8 @@ pub(crate) struct Heading {
     facts: Vec<(&'static str, String)>,
     notice: Option<String>,
     terms: Vec<String>,
+    /// Print the delivery address instead of the customer's address.
+    ship_to: bool,
 }
 
 impl Heading {
@@ -44,6 +46,7 @@ impl Heading {
                 ("Valid until", date(valid_until, true)),
             ],
             notice: None,
+            ship_to: false,
             terms: vec![format!(
                 "This quotation is valid until {}.",
                 date(valid_until, true)
@@ -88,9 +91,42 @@ impl Heading {
             number: number.to_owned(),
             facts,
             notice,
+            ship_to: false,
             terms: vec![
                 "We confirm your order with the following lines.".to_owned(),
                 delivery,
+            ],
+        }
+    }
+
+    /// The delivery note of one shipment of an order.
+    pub(crate) fn delivery_note(note: &DeliveryNote) -> Self {
+        let number = note.shipment.delivery_note_number.clone();
+        let mut facts = vec![
+            ("Delivery note", number.clone()),
+            ("Date", date(&note.shipment.shipped_at, false)),
+            ("Order", note.order_number.to_owned()),
+        ];
+        if let Some(day) = note.order.delivery_date() {
+            facts.push(("Delivery date", day.to_owned()));
+        }
+        let state = if note.complete {
+            "This delivery completes your order."
+        } else {
+            "Partial delivery: the open quantities follow in a later delivery."
+        };
+        Self {
+            title: "Delivery note",
+            number,
+            facts,
+            notice: None,
+            ship_to: true,
+            terms: vec![
+                format!(
+                    "We deliver the following goods for order {}.",
+                    note.order_number
+                ),
+                state.to_owned(),
             ],
         }
     }
@@ -264,13 +300,12 @@ impl Pages {
     }
 }
 
-fn header(pages: &mut Pages, heading: &Heading, offer: &Offer) {
+fn header(pages: &mut Pages, heading: &Heading, customer: &Customer) {
     let top = pages.y;
     pages.grey(true);
     pages.left(REGULAR, 9.0, LEFT, top, "[Company letterhead]");
     pages.grey(false);
     pages.right(BOLD, 20.0, RIGHT, top - 6.0, heading.title);
-    let customer = offer.customer();
     let customer_number = [("Customer no.", customer.code.clone())];
     let mut y = top - 34.0;
     for (label, value) in heading.facts.iter().chain(&customer_number) {
@@ -281,10 +316,14 @@ fn header(pages: &mut Pages, heading: &Heading, offer: &Offer) {
         y -= 13.0;
     }
 
-    let address = &customer.profile.address;
+    let (label, address) = if heading.ship_to {
+        ("Ship to", &customer.profile.delivery_address)
+    } else {
+        ("Customer", &customer.profile.address)
+    };
     let mut y = top - 60.0;
     pages.grey(true);
-    pages.left(REGULAR, 7.0, LEFT, y + 14.0, "Customer");
+    pages.left(REGULAR, 7.0, LEFT, y + 14.0, label);
     pages.grey(false);
     let name = fit(&customer.name, BOLD, 11.0, 280.0);
     pages.text(BOLD, 11.0, LEFT, y, &name);
@@ -370,14 +409,95 @@ fn totals(pages: &mut Pages, heading: &Heading, offer: &Offer) {
 /// Renders the document as PDF bytes.
 pub(crate) fn render(heading: &Heading, offer: &Offer) -> Vec<u8> {
     let mut pages = Pages::new();
-    header(&mut pages, heading, offer);
+    header(&mut pages, heading, offer.customer());
     table_head(&mut pages);
     for (index, line) in offer.lines().iter().enumerate() {
         row(&mut pages, index + 1, line);
     }
     totals(&mut pages, heading, offer);
-    let pages = pages.finish();
+    assemble(heading, pages.finish())
+}
 
+/// Delivery note columns: right edges of the quantities.
+const ORDERED: f32 = 360.0;
+const DELIVERED: f32 = 425.0;
+const DELIVERED_TOTAL: f32 = 485.0;
+
+fn delivery_head(pages: &mut Pages) {
+    let y = pages.y;
+    pages.left(BOLD, 9.0, POSITION, y, "Pos.");
+    pages.left(BOLD, 9.0, ARTICLE, y, "Article");
+    pages.right(BOLD, 9.0, ORDERED, y, "Ordered");
+    pages.right(BOLD, 9.0, DELIVERED, y, "Delivered");
+    pages.right(BOLD, 9.0, DELIVERED_TOTAL, y, "In total");
+    pages.right(BOLD, 9.0, RIGHT, y, "Open");
+    pages.rule(y - 6.0, 0.8);
+    pages.y = y - 20.0;
+}
+
+/// Renders the delivery note of one shipment as PDF bytes: what was delivered per line, what
+/// was delivered in total and what is still open. No prices.
+pub(crate) fn render_delivery_note(note: &DeliveryNote) -> Vec<u8> {
+    let heading = Heading::delivery_note(note);
+    let mut pages = Pages::new();
+    header(&mut pages, &heading, note.order.offer().customer());
+    delivery_head(&mut pages);
+    for (index, line) in note.lines.iter().enumerate() {
+        if pages.reserve(ROW) {
+            delivery_head(&mut pages);
+        }
+        let y = pages.y;
+        pages.left(REGULAR, 9.0, POSITION, y, &(index + 1).to_string());
+        let name = fit(&line.name, REGULAR, 9.0, ORDERED - ARTICLE - 60.0);
+        pages.text(REGULAR, 9.0, ARTICLE, y, &name);
+        pages.grey(true);
+        let reference = match &line.product_revision {
+            Some(revision) => format!("{} rev. {revision}", line.sku),
+            None => line.sku.clone(),
+        };
+        pages.left(REGULAR, 7.5, ARTICLE, y - 10.0, &reference);
+        pages.grey(false);
+        let or_dash = |quantity: &Option<erp4us_values::Quantity>| {
+            quantity
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), ToString::to_string)
+        };
+        pages.right(REGULAR, 9.0, ORDERED, y, &or_dash(&line.ordered));
+        pages.right(BOLD, 9.0, DELIVERED, y, &line.delivered.to_string());
+        pages.right(
+            REGULAR,
+            9.0,
+            DELIVERED_TOTAL,
+            y,
+            &line.delivered_total.to_string(),
+        );
+        pages.right(REGULAR, 9.0, RIGHT, y, &or_dash(&line.open));
+        pages.y = y - ROW;
+    }
+    pages.reserve(80.0);
+    pages.rule(pages.y + ROW - 14.0, 0.5);
+    let mut y = pages.y - 10.0;
+    for text in &heading.terms {
+        let bytes = fit(text, REGULAR, 9.0, RIGHT - LEFT);
+        pages.text(REGULAR, 9.0, LEFT, y, &bytes);
+        y -= 13.0;
+    }
+    y -= 30.0;
+    pages.left(REGULAR, 9.0, LEFT, y, "Goods received in good order:");
+    pages
+        .page
+        .set_line_width(0.5)
+        .move_to(LEFT, y - 30.0)
+        .line_to(LEFT + 200.0, y - 30.0)
+        .stroke();
+    pages.grey(true);
+    pages.left(REGULAR, 7.0, LEFT, y - 40.0, "Date, signature");
+    pages.grey(false);
+    assemble(&heading, pages.finish())
+}
+
+/// The PDF file of rendered pages, with the page footer.
+fn assemble(heading: &Heading, pages: Vec<Content>) -> Vec<u8> {
     let catalog = Ref::new(1);
     let tree = Ref::new(2);
     let regular = Ref::new(3);
@@ -571,6 +691,71 @@ mod tests {
         );
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("(CANCELLED on 2026-12-15: Customer withdrew)"));
+    }
+
+    #[test]
+    fn a_delivery_note_shows_delivered_total_and_open_quantities_without_prices() {
+        use crate::domain::shipment::{
+            ShipmentStatus,
+            tests::{each, shipment},
+        };
+        use crate::domain::{QuotationSource, delivery_note, fulfillment};
+        use uuid::Uuid;
+        let source = QuotationSource {
+            id: Uuid::from_u128(1),
+            quotation_number: "SQ-00000042".into(),
+            accepted_revision: 2,
+        };
+        let order = Draft::from_quotation(
+            Uuid::from_u128(2),
+            &offer(2),
+            "2026-12-14T09:30:00Z".into(),
+            source,
+            Some("2027-01-20".into()),
+        )
+        .confirmed("2026-12-14T10:00:00Z".into(), Uuid::from_u128(3));
+        let [first, second] = [0, 1].map(|index| order.offer().lines()[index].id);
+        let state = fulfillment(&order, &[]).unwrap();
+        assert_eq!(state.status, ShipmentStatus::NotShipped);
+        assert_eq!(state.lines[0].open, each("3"));
+        let shipments = [
+            shipment(10, "DN-00000001", &[(first, "1", "1"), (second, "3", "3")]),
+            shipment(11, "DN-00000004", &[(first, "2", "3")]),
+        ];
+        let partly = fulfillment(&order, &shipments[..1]).unwrap();
+        assert_eq!(partly.status, ShipmentStatus::PartlyShipped);
+        assert_eq!(
+            (&partly.lines[0].shipped, &partly.lines[0].open),
+            (&each("1"), &each("2"))
+        );
+        assert_eq!(partly.lines[1].open.to_string(), "0 EA");
+        let done = fulfillment(&order, &shipments).unwrap();
+        assert_eq!(done.status, ShipmentStatus::Shipped);
+        assert_eq!(done.shipments.len(), 2);
+
+        let note = delivery_note("SO-00000007", &order, &shipments, 0).unwrap();
+        assert!(!note.complete);
+        let bytes = render_delivery_note(&note);
+        let text = String::from_utf8_lossy(&bytes);
+        for expected in [
+            "(Delivery note)",
+            "(DN-00000001)",
+            "(SO-00000007)",
+            "(2026-12-16)",
+            "(Ship to)",
+            "(In total)",
+            "(Partial delivery: the open quantities follow in a later delivery.)",
+            "(2 EA)",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        assert!(!text.contains("EUR"), "no prices on a delivery note");
+        assert_eq!(render_delivery_note(&note), bytes);
+        let last = delivery_note("SO-00000007", &order, &shipments, 1).unwrap();
+        assert!(last.complete);
+        let text = String::from_utf8_lossy(&render_delivery_note(&last)).into_owned();
+        assert!(text.contains("(This delivery completes your order.)"));
+        assert!(delivery_note("SO-00000007", &order, &shipments, 2).is_none());
     }
 
     #[test]

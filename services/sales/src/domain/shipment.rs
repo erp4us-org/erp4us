@@ -1,0 +1,224 @@
+//! What left the warehouse for an order. Inventory books shipments out of reserved stock and
+//! reports each one; Sales keeps them on the order to show shipped and open quantities and to
+//! print the delivery note.
+use super::{Draft, Line, Status, valid_line_quantity};
+use erp4us_values::{Decimal, Quantity};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// One line of a shipment: this shipment's quantity and the line's running total.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct ShippedLine {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub line_id: Uuid,
+    pub sku: String,
+    pub product_revision: Option<String>,
+    pub quantity: Quantity,
+    pub shipped_total: Quantity,
+}
+
+/// A shipment as Inventory recorded it, with its delivery note number.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct Shipment {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub shipment_id: Uuid,
+    pub delivery_note_number: String,
+    pub shipped_at: String,
+    pub lines: Vec<ShippedLine>,
+}
+
+impl Shipment {
+    /// Whole EA within the Sales line rule, and never more in this shipment than in total.
+    pub(crate) fn valid(&self) -> bool {
+        (1..=super::MAX_LINES).contains(&self.lines.len())
+            && self.lines.iter().all(|line| {
+                valid_line_quantity(&line.quantity)
+                    && valid_line_quantity(&line.shipped_total)
+                    && line.quantity.value <= line.shipped_total.value
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ShipmentStatus {
+    NotShipped,
+    PartlyShipped,
+    Shipped,
+}
+
+/// Ordered, shipped and still open quantity of one order line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct LineFulfillment {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub line_id: Uuid,
+    pub ordered: Quantity,
+    pub shipped: Quantity,
+    pub open: Quantity,
+}
+
+/// The shipping state of a confirmed order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Fulfillment {
+    pub status: ShipmentStatus,
+    pub lines: Vec<LineFulfillment>,
+    pub shipments: Vec<Shipment>,
+}
+
+/// The highest running total the shipments report for a line, if any shipped.
+fn shipped(shipments: &[Shipment], line_id: Uuid) -> Option<Decimal> {
+    shipments
+        .iter()
+        .flat_map(|shipment| &shipment.lines)
+        .filter(|line| line.line_id == line_id)
+        .map(|line| line.shipped_total.value)
+        .max()
+}
+
+fn line_fulfillment(line: &Line, shipments: &[Shipment]) -> Option<LineFulfillment> {
+    let ordered = line.quantity().clone();
+    let done = shipped(shipments, line.id).unwrap_or(Decimal::new(0, 0).ok()?);
+    let open = ordered
+        .value
+        .checked_sub(&done)
+        .ok()
+        .filter(|open| !open.is_negative())
+        .unwrap_or(Decimal::new(0, 0).ok()?);
+    Some(LineFulfillment {
+        line_id: line.id,
+        shipped: Quantity::new(done, ordered.unit.clone()),
+        open: Quantity::new(open, ordered.unit.clone()),
+        ordered,
+    })
+}
+
+/// Per line of the order: ordered, shipped and open after `shipments`.
+fn lines(order: &Draft, shipments: &[Shipment]) -> Option<Vec<LineFulfillment>> {
+    order
+        .offer()
+        .lines()
+        .iter()
+        .map(|line| line_fulfillment(line, shipments))
+        .collect()
+}
+
+fn status(lines: &[LineFulfillment]) -> ShipmentStatus {
+    if lines.iter().all(|line| line.shipped.value.is_zero()) {
+        ShipmentStatus::NotShipped
+    } else if lines.iter().all(|line| line.open.value.is_zero()) {
+        ShipmentStatus::Shipped
+    } else {
+        ShipmentStatus::PartlyShipped
+    }
+}
+
+/// The shipping state of a confirmed or cancelled order; drafts have none.
+pub(crate) fn fulfillment(order: &Draft, shipments: &[Shipment]) -> Option<Fulfillment> {
+    if order.status() == Status::Draft {
+        return None;
+    }
+    let lines = lines(order, shipments)?;
+    Some(Fulfillment {
+        status: status(&lines),
+        lines,
+        shipments: shipments.to_vec(),
+    })
+}
+
+/// One printed line of a delivery note.
+pub(crate) struct NoteLine {
+    pub name: String,
+    pub sku: String,
+    pub product_revision: Option<String>,
+    pub ordered: Option<Quantity>,
+    pub delivered: Quantity,
+    pub delivered_total: Quantity,
+    pub open: Option<Quantity>,
+}
+
+/// The delivery note of the shipment at `index`, as the order stood after it.
+pub(crate) struct DeliveryNote<'a> {
+    pub order_number: &'a str,
+    pub order: &'a Draft,
+    pub shipment: &'a Shipment,
+    pub lines: Vec<NoteLine>,
+    /// Every order line is shipped in full with this shipment.
+    pub complete: bool,
+}
+
+pub(crate) fn delivery_note<'a>(
+    order_number: &'a str,
+    order: &'a Draft,
+    shipments: &'a [Shipment],
+    index: usize,
+) -> Option<DeliveryNote<'a>> {
+    let shipment = shipments.get(index)?;
+    let until = &shipments[..=index];
+    let after = lines(order, until)?;
+    let lines = shipment
+        .lines
+        .iter()
+        .map(|shipped| {
+            let line = order
+                .offer()
+                .lines()
+                .iter()
+                .find(|line| line.id == shipped.line_id);
+            let state = after.iter().find(|line| line.line_id == shipped.line_id);
+            NoteLine {
+                name: line.map_or_else(|| shipped.sku.clone(), |line| line.name().to_owned()),
+                sku: shipped.sku.clone(),
+                product_revision: shipped.product_revision.clone(),
+                ordered: state.map(|state| state.ordered.clone()),
+                delivered: shipped.quantity.clone(),
+                delivered_total: shipped.shipped_total.clone(),
+                open: state.map(|state| state.open.clone()),
+            }
+        })
+        .collect();
+    Some(DeliveryNote {
+        order_number,
+        order,
+        shipment,
+        lines,
+        complete: status(&after) == ShipmentStatus::Shipped,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn each(value: &str) -> Quantity {
+        Quantity::parse(value, "EA").unwrap()
+    }
+
+    pub(crate) fn shipment(id: u128, number: &str, lines: &[(Uuid, &str, &str)]) -> Shipment {
+        Shipment {
+            shipment_id: Uuid::from_u128(id),
+            delivery_note_number: number.into(),
+            shipped_at: "2026-12-16T09:00:00Z".into(),
+            lines: lines
+                .iter()
+                .map(|(line_id, quantity, total)| ShippedLine {
+                    line_id: *line_id,
+                    sku: "NM-1000".into(),
+                    product_revision: Some("A".into()),
+                    quantity: each(quantity),
+                    shipped_total: each(total),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_shipment_ships_whole_each_and_never_more_than_its_total() {
+        let line = Uuid::from_u128(1);
+        assert!(shipment(1, "DN-00000001", &[(line, "2", "3")]).valid());
+        assert!(!shipment(1, "DN-00000001", &[(line, "3", "2")]).valid());
+        assert!(!shipment(1, "DN-00000001", &[]).valid());
+        let mut half = shipment(1, "DN-00000001", &[(line, "1", "1")]);
+        half.lines[0].quantity = Quantity::parse("0.5", "EA").unwrap();
+        assert!(!half.valid());
+    }
+}

@@ -1,0 +1,117 @@
+{
+  "ship": {
+    "command_id": "a4c6e8f0-1b3d-4f5a-9c7e-2d4f6a8b0c43",
+    "lines": [
+      {
+        "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+        "quantity": {
+          "value": "1",
+          "unit": "EA"
+        }
+      }
+    ]
+  },
+  "shipment": {
+    "shipment_id": "a4c6e8f0-1b3d-4f5a-9c7e-2d4f6a8b0c43",
+    "sales_order_id": "5f2c8e1a-9d4b-4c6e-a3f7-1b2d4e6f8a10",
+    "delivery_note_number": "DN-00000002",
+    "shipped_at": "2027-01-08T09:15:00Z",
+    "lines": [
+      {
+        "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+        "sku": "NM-1000",
+        "product_revision": "A",
+        "quantity": {
+          "value": "1",
+          "unit": "EA"
+        },
+        "shipped_total": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "ordered": {
+          "value": "3",
+          "unit": "EA"
+        }
+      }
+    ]
+  },
+  "order_shipments": {
+    "sales_order_id": "5f2c8e1a-9d4b-4c6e-a3f7-1b2d4e6f8a10",
+    "lines": [
+      {
+        "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+        "sku": "NM-1000",
+        "product_revision": "A",
+        "ordered": {
+          "value": "3",
+          "unit": "EA"
+        },
+        "shipped": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "ready": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "outstanding": {
+          "value": "1",
+          "unit": "EA"
+        }
+      }
+    ],
+    "shipments": [
+      {
+        "shipment_id": "e1f3a5c7-9b2d-4f6a-8c0e-1d3f5a7b9c65",
+        "sales_order_id": "5f2c8e1a-9d4b-4c6e-a3f7-1b2d4e6f8a10",
+        "delivery_note_number": "DN-00000001",
+        "shipped_at": "2027-01-06T14:00:00Z",
+        "lines": [
+          {
+            "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+            "sku": "NM-1000",
+            "product_revision": "A",
+            "quantity": {
+              "value": "1",
+              "unit": "EA"
+            },
+            "shipped_total": {
+              "value": "1",
+              "unit": "EA"
+            },
+            "ordered": {
+              "value": "3",
+              "unit": "EA"
+            }
+          }
+        ]
+      },
+      {
+        "shipment_id": "a4c6e8f0-1b3d-4f5a-9c7e-2d4f6a8b0c43",
+        "sales_order_id": "5f2c8e1a-9d4b-4c6e-a3f7-1b2d4e6f8a10",
+        "delivery_note_number": "DN-00000002",
+        "shipped_at": "2027-01-08T09:15:00Z",
+        "lines": [
+          {
+            "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+            "sku": "NM-1000",
+            "product_revision": "A",
+            "quantity": {
+              "value": "1",
+              "unit": "EA"
+            },
+            "shipped_total": {
+              "value": "2",
+              "unit": "EA"
+            },
+            "ordered": {
+              "value": "3",
+              "unit": "EA"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

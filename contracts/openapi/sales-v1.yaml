@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 4.0.0
-  description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities, EUR unit prices per 1 EA, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; each confirmation, change and cancellation of a confirmed order publishes an order event with every line. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
+  version: 4.1.0
+  description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities, EUR unit prices per 1 EA, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every line. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
 paths:
@@ -456,6 +456,35 @@ paths:
         '403': { description: Missing exact permission in this scope }
         '404': { description: No matching order in this organization }
         '409': { description: 'The order is a draft or has no order number' }
+        '503': { description: Storage unavailable }
+  /v1/sales/orders/{id}/shipments/{shipment_id}/delivery-note:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
+      - { in: path, name: shipment_id, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
+    get:
+      operationId: getSalesOrderDeliveryNotePdf
+      description: >-
+        Requires sales.order.read. The delivery note (A4 PDF) of one shipment of the order, as
+        Inventory reported it in inventory.event.shipment.recorded.v1: the delivery address,
+        the order number and per shipped line what was ordered, delivered now, delivered in
+        total and is still open; no prices. The same shipment always renders the same bytes.
+        A shipment shows here shortly after Inventory recorded it. Not stored in Documents.
+      responses:
+        '200':
+          description: The delivery note document
+          headers:
+            Content-Disposition: { required: true, schema: { type: string, pattern: '^inline; filename="DN-[0-9]{8}\.pdf"$' } }
+            Cache-Control: { required: true, schema: { type: string, const: no-store } }
+          content:
+            application/pdf:
+              schema: { type: string, contentMediaType: application/pdf }
+        '400': { description: Invalid scope or ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing exact permission in this scope }
+        '404': { description: No matching order or no such shipment of it (yet) in this organization }
+        '409': { description: The order has no order number }
         '503': { description: Storage unavailable }
   /v1/sales/order-directory:
     get:
@@ -1105,6 +1134,7 @@ components:
         updated_at: { type: string, format: date-time, description: Time of the last change }
         delivery_date: { $ref: '#/components/schemas/DeliveryDate' }
         source_quotation: { $ref: '#/components/schemas/QuotationSource' }
+        fulfillment: { $ref: '#/components/schemas/Fulfillment' }
         cancellation:
           type: object
           required: [reason, cancelled_at, cancelled_by]
@@ -1112,6 +1142,60 @@ components:
             reason: { type: string, minLength: 1, maxLength: 500 }
             cancelled_at: { type: string, format: date-time }
             cancelled_by: { type: string, format: uuid }
+    ShippedQuantity:
+      description: Whole EA, from 0 through 1000.
+      $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+      properties:
+        value: { pattern: '^(?:0|[1-9][0-9]{0,2}|1000)(?![\s\S])' }
+        unit: { const: EA }
+    Fulfillment:
+      description: >-
+        Shipped and open quantities of a confirmed or cancelled order, from the shipments
+        Inventory reported; drafts have none. not_shipped until something ships, shipped once
+        nothing is open on any line, partly_shipped in between. An order with a shipment takes
+        no further change or cancellation.
+      type: object
+      additionalProperties: false
+      required: [status, lines, shipments]
+      properties:
+        status: { enum: [not_shipped, partly_shipped, shipped] }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [line_id, ordered, shipped, open]
+            properties:
+              line_id: { $ref: '#/components/schemas/DirectoryUuid' }
+              ordered: { $ref: '#/components/schemas/LineQuantity' }
+              shipped: { $ref: '#/components/schemas/ShippedQuantity' }
+              open: { $ref: '#/components/schemas/ShippedQuantity' }
+        shipments:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [shipment_id, delivery_note_number, shipped_at, lines]
+            properties:
+              shipment_id: { $ref: '#/components/schemas/DirectoryUuid' }
+              delivery_note_number: { type: string, pattern: '^DN-[0-9]{8}(?![\s\S])' }
+              shipped_at: { type: string, format: date-time }
+              lines:
+                type: array
+                minItems: 1
+                maxItems: 50
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [line_id, sku, product_revision, quantity, shipped_total]
+                  properties:
+                    line_id: { $ref: '#/components/schemas/DirectoryUuid' }
+                    sku: { type: string }
+                    product_revision: { oneOf: [{ type: string }, { type: 'null' }] }
+                    quantity: { $ref: '#/components/schemas/LineQuantity', description: Delivered with this shipment. }
+                    shipped_total: { $ref: '#/components/schemas/LineQuantity', description: Delivered for the line so far. }
     DeliveryDate:
       description: Requested delivery date for the whole order (ISO calendar date); set at conversion or by a change, never in the past when set.
       type: string

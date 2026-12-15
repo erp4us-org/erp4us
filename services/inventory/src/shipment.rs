@@ -1,0 +1,623 @@
+//! Shipments of confirmed Sales orders.
+//!
+//! Only stock reserved (allocated) for an order line can ship. A shipment command books out
+//! full or partial line quantities in one transaction: the line's reservation shrinks by the
+//! shipped quantity and records it as `shipped`, and the physical stock of the article goes
+//! down by the same amount (free stock does not change; reserved stock was never free). The
+//! shipment gets the next delivery note number and its `shipment.recorded.v1` event commits
+//! with it; the relay publishes the event so Sales can show shipped and open quantities and
+//! print the delivery note.
+//!
+//! A reservation row keeps `requested` as what is still to ship, so reserved plus outstanding
+//! stays equal to it; the line ordered `requested + shipped`. A line held by other warehouse
+//! work (admission, material plan, fulfillment) does not ship here.
+pub(crate) mod events;
+pub(crate) mod http;
+
+use crate::{
+    order_receipt::{MAX_LINES, MAX_PIECES, pieces},
+    preview, sales_order, stock_admission,
+};
+use futures_util::{FutureExt, TryStreamExt};
+use mongodb::{
+    ClientSession, Collection, Database, IndexModel,
+    bson::{self, Bson, DateTime, Document, doc},
+    error::{Error, Result},
+    options::{IndexOptions, ReturnDocument},
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const SHIPMENTS: &str = "shipments";
+const SEQUENCES: &str = "delivery_note_sequences";
+const SCHEMA_VERSION: i32 = 1;
+/// Removed lines stay as released rows; far above 50 open lines.
+const MAX_ROWS: i64 = 200;
+/// Bound on the shipments read for one order.
+pub(crate) const MAX_SHIPMENTS: i64 = 100;
+
+/// Why a shipment is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Rejected {
+    /// No confirmed lines of this order in the caller's scope.
+    NotFound,
+    /// The order is cancelled or waits for a change, a line is held by warehouse work, or the
+    /// command ID was used for another shipment.
+    Conflict,
+    /// A line is not on the order or more than is reserved for it would ship.
+    OverShipment,
+    /// A stored row does not have the shape Inventory writes.
+    Inconsistent,
+}
+
+fn reject(rule: Rejected) -> Error {
+    Error::custom(rule)
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShipmentKey {
+    #[serde(with = "uuid::serde::hyphenated")]
+    tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    organization_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    shipment_id: Uuid,
+}
+
+/// One line of a shipment command.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShippedQuantity {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub line_id: Uuid,
+    pub quantity: i32,
+}
+
+/// One shipped line: this shipment's quantity, the line's running total and what it ordered.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShipmentLine {
+    #[serde(with = "uuid::serde::hyphenated")]
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    quantity: i32,
+    shipped_total: i32,
+    ordered: i32,
+}
+
+/// A recorded shipment with its outbox event.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Shipment {
+    #[serde(rename = "_id")]
+    key: ShipmentKey,
+    #[serde(with = "uuid::serde::hyphenated")]
+    sales_order_id: Uuid,
+    delivery_note_number: String,
+    #[serde(with = "uuid::serde::hyphenated")]
+    actor_id: Uuid,
+    request: Vec<ShippedQuantity>,
+    lines: Vec<ShipmentLine>,
+    shipped_at: DateTime,
+    #[serde(with = "uuid::serde::hyphenated")]
+    message_id: Uuid,
+    envelope_json: String,
+    pending: bool,
+    schema_version: i32,
+}
+
+fn shipments(db: &Database) -> Collection<Shipment> {
+    db.collection(SHIPMENTS)
+}
+
+/// Indexes for an order's shipments and for the relay.
+pub(crate) async fn indexes(db: &Database) -> Result<()> {
+    shipments(db)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"_id.tenantId": 1, "pending": 1, "shippedAt": 1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"pending": true})
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {
+                    "_id.tenantId": 1, "_id.organizationId": 1, "salesOrderId": 1, "shippedAt": 1,
+                })
+                .build(),
+        ])
+        .await?;
+    Ok(())
+}
+
+/// The command as the API receives it, validated.
+pub(crate) struct Command {
+    pub scope: erp4us_identity::Scope,
+    pub order_id: Uuid,
+    pub shipment_id: Uuid,
+    pub lines: Vec<ShippedQuantity>,
+}
+
+/// What may ship from a reservation row: its line, what is still to ship, what is reserved and
+/// what shipped before.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OpenLine {
+    pub line_id: Uuid,
+    pub sku: String,
+    pub product_revision: Option<String>,
+    pub requested: i32,
+    pub reserved: i32,
+    pub outstanding: i32,
+    pub shipped: i32,
+}
+
+impl OpenLine {
+    /// The row as a shippable line; `None` if the row is not one Inventory writes.
+    pub(crate) fn of(row: &Document) -> Option<Self> {
+        let count = |field| {
+            row.get_i32(field)
+                .ok()
+                .filter(|n| (0..=MAX_PIECES).contains(n))
+        };
+        let (requested, reserved, outstanding) = (
+            count("requested")?,
+            count("reserved")?,
+            count("outstanding")?,
+        );
+        let shipped = match row.get("shipped") {
+            None => 0,
+            Some(_) => count("shipped")?,
+        };
+        if reserved.checked_add(outstanding)? != requested
+            || requested.checked_add(shipped)? > MAX_PIECES
+        {
+            return None;
+        }
+        let stock = row.get_document("stock").ok()?;
+        Some(Self {
+            line_id: Uuid::parse_str(row.get_document("_id").ok()?.get_str("lineId").ok()?).ok()?,
+            sku: stock.get_str("catalogSku").ok()?.to_owned(),
+            product_revision: stock.get_str("productRevision").ok().map(str::to_owned),
+            requested,
+            reserved,
+            outstanding,
+            shipped,
+        })
+    }
+
+    pub(crate) fn ordered(&self) -> i32 {
+        self.requested + self.shipped
+    }
+}
+
+/// Reservation rows of a Sales order's confirmed lines, oldest first.
+pub(crate) async fn order_rows(
+    db: &Database,
+    tenant: Uuid,
+    organization: Uuid,
+    order_id: Uuid,
+    session: Option<&mut ClientSession>,
+) -> Result<Vec<Document>> {
+    let filter = doc! {
+        "_id.tenantId": tenant.to_string(),
+        "_id.organizationId": organization.to_string(),
+        "_id.orderId": order_id.to_string(),
+        "sourceEventId": {"$exists": true},
+    };
+    let sort = doc! {"createdAt": 1, "_id.lineId": 1};
+    let reservations = preview::reservations(db);
+    match session {
+        Some(session) => {
+            reservations
+                .find(filter)
+                .sort(sort)
+                .limit(MAX_ROWS)
+                .session(&mut *session)
+                .await?
+                .stream(&mut *session)
+                .try_collect()
+                .await
+        }
+        None => {
+            reservations
+                .find(filter)
+                .sort(sort)
+                .limit(MAX_ROWS)
+                .await?
+                .try_collect()
+                .await
+        }
+    }
+}
+
+/// Inventory's record of a Sales order: cancelled, or waiting for a change it could not apply.
+async fn order_held(
+    session: &mut ClientSession,
+    db: &Database,
+    scope: erp4us_identity::Scope,
+    order_id: Uuid,
+) -> Result<bool> {
+    let mut key = preview::scoped(scope.tenant, scope.organization);
+    key.insert("orderId", order_id.to_string());
+    let record = db
+        .collection::<Document>("sales_orders")
+        .find_one(doc! {"_id": key})
+        .session(&mut *session)
+        .await?;
+    Ok(record.is_some_and(|record| {
+        record.get_str("state") == Ok("cancelled") || record.contains_key("blocked")
+    }))
+}
+
+/// Records a shipment once. Returns the shipment and whether this call recorded it.
+pub(crate) async fn ship(db: &Database, command: &Command) -> Result<(http::ShipmentView, bool)> {
+    // Create the counter outside the transaction so concurrent first shipments share it.
+    db.collection::<Document>(SEQUENCES)
+        .update_one(
+            doc! {"_id": preview::scoped(command.scope.tenant, command.scope.organization)},
+            doc! {"$setOnInsert": {"last": 0_i64}},
+        )
+        .upsert(true)
+        .await?;
+    let (shipment, created) =
+        stock_admission::transaction(db, (db, command), |session, (db, command)| {
+            ship_once(session, db, command).boxed()
+        })
+        .await?;
+    let view = http::ShipmentView::of(&shipment).ok_or_else(|| reject(Rejected::Inconsistent))?;
+    Ok((view, created))
+}
+
+fn shipment_key(command: &Command) -> Result<Bson> {
+    bson::to_bson(&ShipmentKey {
+        tenant_id: command.scope.tenant,
+        organization_id: command.scope.organization,
+        shipment_id: command.shipment_id,
+    })
+    .map_err(Error::custom)
+}
+
+async fn next_number(
+    session: &mut ClientSession,
+    db: &Database,
+    scope: erp4us_identity::Scope,
+) -> Result<String> {
+    let sequence = db
+        .collection::<Document>(SEQUENCES)
+        .find_one_and_update(
+            doc! {
+                "_id": preview::scoped(scope.tenant, scope.organization),
+                "last": {"$gte": 0_i64, "$lt": 99_999_999_i64},
+            },
+            doc! {"$inc": {"last": 1_i64}},
+        )
+        .return_document(ReturnDocument::After)
+        .session(session)
+        .await?
+        .ok_or_else(|| Error::custom("delivery note sequence missing or exhausted"))?;
+    let last = sequence
+        .get_i64("last")
+        .map_err(|_| reject(Rejected::Inconsistent))?;
+    Ok(format!("DN-{last:08}"))
+}
+
+/// Books out `quantity` of one line: the reservation and the physical stock shrink.
+async fn book_out(
+    session: &mut ClientSession,
+    db: &Database,
+    scope: erp4us_identity::Scope,
+    row: &Document,
+    line: &OpenLine,
+    quantity: i32,
+) -> Result<()> {
+    let stock = row
+        .get_document("stock")
+        .map_err(|_| reject(Rejected::Inconsistent))?;
+    for (field, expected) in [
+        ("tenantId", scope.tenant),
+        ("organizationId", scope.organization),
+    ] {
+        if stock.get_str(field) != Ok(expected.to_string().as_str()) {
+            return Err(reject(Rejected::Inconsistent));
+        }
+    }
+    stock_admission::legacy(db, stock, session).await?;
+    let balances = db.collection::<Document>("balances");
+    let balance = balances
+        .find_one(doc! {"_id": stock})
+        .session(&mut *session)
+        .await?
+        .ok_or_else(|| reject(Rejected::Inconsistent))?;
+    let available =
+        crate::legacy_stock::available(&balance).map_err(|_| reject(Rejected::Inconsistent))?;
+    // A pool that tracks physical stock loses the goods that leave.
+    if let Some(on_hand) = balance.get("onHand") {
+        let on_hand = on_hand
+            .as_i32()
+            .filter(|n| *n - quantity >= available)
+            .ok_or_else(|| reject(Rejected::Inconsistent))?;
+        let result = balances
+            .update_one(
+                doc! {"_id": stock, "available": available, "onHand": on_hand},
+                doc! {"$set": {"onHand": on_hand - quantity}},
+            )
+            .session(&mut *session)
+            .await?;
+        if result.matched_count != 1 {
+            return Err(Error::custom("stock balance changed during the shipment"));
+        }
+    }
+    let mut filter = doc! {"_id": row.get("_id")};
+    for (field, value) in [
+        ("requested", line.requested),
+        ("reserved", line.reserved),
+        ("outstanding", line.outstanding),
+    ] {
+        filter.insert(field, value);
+    }
+    let result = preview::reservations(db)
+        .update_one(
+            filter,
+            doc! {"$set": {
+                "requested": line.requested - quantity,
+                "reserved": line.reserved - quantity,
+                "shipped": line.shipped + quantity,
+                "updatedAt": DateTime::now(),
+            }},
+        )
+        .session(&mut *session)
+        .await?;
+    if result.matched_count != 1 {
+        return Err(Error::custom("reservation changed during the shipment"));
+    }
+    Ok(())
+}
+
+async fn ship_once(
+    session: &mut ClientSession,
+    db: &Database,
+    command: &Command,
+) -> Result<(Shipment, bool)> {
+    let scope = command.scope;
+    let key = shipment_key(command)?;
+    if let Some(shipment) = shipments(db)
+        .find_one(doc! {"_id": &key})
+        .session(&mut *session)
+        .await?
+    {
+        if shipment.sales_order_id != command.order_id
+            || shipment.actor_id != scope.actor
+            || shipment.request != command.lines
+        {
+            return Err(reject(Rejected::Conflict));
+        }
+        return Ok((shipment, false));
+    }
+    let rows = order_rows(
+        db,
+        scope.tenant,
+        scope.organization,
+        command.order_id,
+        Some(&mut *session),
+    )
+    .await?;
+    if rows.is_empty() {
+        return Err(reject(Rejected::NotFound));
+    }
+    if order_held(session, db, scope, command.order_id).await? {
+        return Err(reject(Rejected::Conflict));
+    }
+    let mut lines = Vec::with_capacity(command.lines.len());
+    for shipped in &command.lines {
+        let row = rows
+            .iter()
+            .find(|row| {
+                row.get_document("_id")
+                    .ok()
+                    .and_then(|key| key.get_str("lineId").ok())
+                    == Some(shipped.line_id.to_string().as_str())
+            })
+            .ok_or_else(|| reject(Rejected::OverShipment))?;
+        if row.contains_key("cancellation") {
+            return Err(reject(Rejected::OverShipment));
+        }
+        if !sales_order::plain_or_shipped(row) {
+            return Err(reject(Rejected::Conflict));
+        }
+        let line = OpenLine::of(row).ok_or_else(|| reject(Rejected::Inconsistent))?;
+        if shipped.quantity > line.reserved {
+            return Err(reject(Rejected::OverShipment));
+        }
+        book_out(session, db, scope, row, &line, shipped.quantity).await?;
+        lines.push(ShipmentLine {
+            line_id: line.line_id,
+            sku: line.sku.clone(),
+            product_revision: line.product_revision.clone(),
+            quantity: shipped.quantity,
+            shipped_total: line.shipped + shipped.quantity,
+            ordered: line.ordered(),
+        });
+    }
+    let number = next_number(session, db, scope).await?;
+    let shipped_at = DateTime::now();
+    let event = events::recorded(
+        scope,
+        events::ShipmentRecorded {
+            shipment_id: command.shipment_id,
+            delivery_note_number: number.clone(),
+            sales_order_id: command.order_id,
+            shipped_at: shipped_at
+                .try_to_rfc3339_string()
+                .map_err(|_| reject(Rejected::Inconsistent))?,
+            lines: lines
+                .iter()
+                .map(|line| {
+                    Ok(events::ShippedLine {
+                        line_id: line.line_id,
+                        sku: line.sku.clone(),
+                        product_revision: line.product_revision.clone(),
+                        quantity: pieces(line.quantity)
+                            .ok_or_else(|| reject(Rejected::Inconsistent))?,
+                        shipped_total: pieces(line.shipped_total)
+                            .ok_or_else(|| reject(Rejected::Inconsistent))?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        },
+    )
+    .map_err(Error::custom)?;
+    let shipment = Shipment {
+        key: ShipmentKey {
+            tenant_id: scope.tenant,
+            organization_id: scope.organization,
+            shipment_id: command.shipment_id,
+        },
+        sales_order_id: command.order_id,
+        delivery_note_number: number,
+        actor_id: scope.actor,
+        request: command.lines.clone(),
+        lines,
+        shipped_at,
+        message_id: event.message_id,
+        envelope_json: serde_json::to_string(&event).map_err(Error::custom)?,
+        pending: true,
+        schema_version: SCHEMA_VERSION,
+    };
+    shipments(db)
+        .insert_one(&shipment)
+        .session(&mut *session)
+        .await
+        .map_err(stock_admission::retry_first_write)?;
+    Ok((shipment, true))
+}
+
+/// The recorded shipments of one order, oldest first.
+async fn of_order(
+    db: &Database,
+    scope: erp4us_identity::Scope,
+    order_id: Uuid,
+) -> Result<Vec<Shipment>> {
+    shipments(db)
+        .find(doc! {
+            "_id.tenantId": scope.tenant.to_string(),
+            "_id.organizationId": scope.organization.to_string(),
+            "salesOrderId": order_id.to_string(),
+        })
+        .sort(doc! {"shippedAt": 1})
+        .limit(MAX_SHIPMENTS)
+        .await?
+        .try_collect()
+        .await
+}
+
+/// The oldest shipment with an unpublished event in the tenant.
+async fn next_event(db: &Database, tenant: Uuid) -> Result<Option<Shipment>> {
+    shipments(db)
+        .find_one(doc! {"_id.tenantId": tenant.to_string(), "pending": true})
+        .sort(doc! {"shippedAt": 1})
+        .await
+}
+
+async fn mark_sent(db: &Database, shipment: &Shipment) -> Result<()> {
+    shipments(db)
+        .update_one(
+            doc! {
+                "_id": bson::to_bson(&shipment.key).map_err(Error::custom)?,
+                "messageId": shipment.message_id.to_string(),
+                "pending": true,
+            },
+            doc! {"$set": {"pending": false, "publishedAt": DateTime::now()}},
+        )
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(requested: i32, reserved: i32, shipped: Option<i32>) -> Document {
+        let mut row = doc! {
+            "_id": {"tenantId": "t", "organizationId": "o", "orderId": Uuid::from_u128(1).to_string(),
+                    "lineId": Uuid::from_u128(2).to_string()},
+            "stock": {"tenantId": "t", "catalogSku": "NM-1000", "productRevision": "A"},
+            "requested": requested, "reserved": reserved, "outstanding": requested - reserved,
+            "schemaVersion": 1, "sourceEventId": "x",
+        };
+        if let Some(shipped) = shipped {
+            row.insert("shipped", shipped);
+        }
+        row
+    }
+
+    #[test]
+    fn a_line_ordered_what_is_still_to_ship_plus_what_shipped() {
+        let line = OpenLine::of(&row(3, 2, Some(2))).unwrap();
+        assert_eq!(
+            (
+                line.requested,
+                line.reserved,
+                line.outstanding,
+                line.shipped
+            ),
+            (3, 2, 1, 2)
+        );
+        assert_eq!(line.ordered(), 5);
+        assert_eq!(line.sku, "NM-1000");
+        assert_eq!(line.product_revision.as_deref(), Some("A"));
+        assert_eq!(OpenLine::of(&row(4, 4, None)).unwrap().ordered(), 4);
+        // Fully shipped: nothing is left to ship.
+        assert_eq!(OpenLine::of(&row(0, 0, Some(4))).unwrap().ordered(), 4);
+        let mut broken = row(3, 2, None);
+        broken.insert("outstanding", 2);
+        assert!(OpenLine::of(&broken).is_none());
+        let mut negative = row(3, 2, None);
+        negative.insert("shipped", -1);
+        assert!(OpenLine::of(&negative).is_none());
+    }
+
+    #[test]
+    fn shipments_are_stored_in_their_own_shape() {
+        let shipment = Shipment {
+            key: ShipmentKey {
+                tenant_id: Uuid::from_u128(1),
+                organization_id: Uuid::from_u128(2),
+                shipment_id: Uuid::from_u128(3),
+            },
+            sales_order_id: Uuid::from_u128(4),
+            delivery_note_number: "DN-00000001".into(),
+            actor_id: Uuid::from_u128(5),
+            request: vec![ShippedQuantity {
+                line_id: Uuid::from_u128(6),
+                quantity: 2,
+            }],
+            lines: vec![ShipmentLine {
+                line_id: Uuid::from_u128(6),
+                sku: "NM-1000".into(),
+                product_revision: Some("A".into()),
+                quantity: 2,
+                shipped_total: 3,
+                ordered: 5,
+            }],
+            shipped_at: DateTime::from_millis(0),
+            message_id: Uuid::from_u128(7),
+            envelope_json: "{}".into(),
+            pending: true,
+            schema_version: SCHEMA_VERSION,
+        };
+        let stored = bson::to_document(&shipment).unwrap();
+        assert_eq!(
+            stored.get_document("_id").unwrap().get_str("shipmentId"),
+            Ok(Uuid::from_u128(3).to_string().as_str())
+        );
+        assert_eq!(
+            stored.get_str("salesOrderId"),
+            Ok(Uuid::from_u128(4).to_string().as_str())
+        );
+        assert_eq!(bson::from_document::<Shipment>(stored).unwrap(), shipment);
+    }
+}

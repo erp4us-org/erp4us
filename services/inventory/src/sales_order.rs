@@ -79,6 +79,21 @@ pub(crate) fn plain(row: &Document) -> bool {
     row.keys().all(|key| PLAIN_LINE.contains(&key.as_str()))
 }
 
+/// A plain line, or one that already shipped part of its quantity (see `shipment`).
+pub(crate) fn plain_or_shipped(row: &Document) -> bool {
+    row.keys()
+        .all(|key| key == "shipped" || PLAIN_LINE.contains(&key.as_str()))
+}
+
+/// What the line ordered: what is still to ship plus what shipped.
+fn ordered(row: &Document) -> Option<i32> {
+    let shipped = match row.get("shipped") {
+        None => 0,
+        Some(_) => row.get_i32("shipped").ok()?,
+    };
+    row.get_i32("requested").ok()?.checked_add(shipped)
+}
+
 fn admitted(row: &Document) -> bool {
     row.contains_key("locatedAdmission") || row.contains_key("partialAdmission")
 }
@@ -128,7 +143,7 @@ fn plan(
         if row.contains_key("cancellation") || row.get_document("stock") != Ok(&stock) {
             return Ok(Err("line-conflict"));
         }
-        if row.get_i32("requested") == Ok(line.requested) {
+        if ordered(row) == Some(line.requested) {
             continue;
         }
         if !plain(row) {
@@ -590,6 +605,36 @@ mod tests {
             .unwrap(),
             Err("line-conflict")
         );
+    }
+
+    #[test]
+    fn a_partly_shipped_line_keeps_what_it_ordered_and_changes_no_more() {
+        let mut shipped = row(11, 1);
+        shipped.insert("shipped", 2);
+        assert!(!plain(&shipped) && plain_or_shipped(&shipped));
+        assert_eq!(ordered(&shipped), Some(3));
+        let rows = [row(10, 2), shipped];
+        let unchanged = fact(Intent::Changed, vec![line(10, 1), line(11, 3)]);
+        assert_eq!(
+            plan(WAREHOUSE, &unchanged, &rows).unwrap(),
+            Ok(vec![Step::Adjust {
+                row: 0,
+                requested: 1
+            }])
+        );
+        for change in [
+            fact(Intent::Changed, vec![line(10, 2), line(11, 4)]),
+            fact(Intent::Changed, vec![line(10, 2)]),
+            fact(Intent::Cancelled, vec![line(10, 2), line(11, 3)]),
+        ] {
+            assert_eq!(
+                plan(WAREHOUSE, &change, &rows).unwrap(),
+                Err("line-in-progress")
+            );
+        }
+        let mut held = row(12, 1);
+        held.insert("materialPlanId", "x");
+        assert!(!plain_or_shipped(&held));
     }
 
     #[test]

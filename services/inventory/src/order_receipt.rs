@@ -575,6 +575,8 @@ async fn delivery_dates(
 fn waiting_filter(stock: &Document, short_only: bool) -> Document {
     let mut filter = doc! {
         "stock": stock, "sourceEventId": {"$exists": true}, "cancellation": {"$exists": false},
+        // A fully shipped line waits for nothing.
+        "requested": {"$gt": 0},
     };
     if short_only {
         filter.insert("outstanding", doc! {"$gt": 0});
@@ -585,8 +587,8 @@ fn waiting_filter(stock: &Document, short_only: bool) -> Document {
 fn waiting_lines(rows: &[Document], dates: &HashMap<Uuid, Option<String>>) -> Result<Vec<Waiting>> {
     let mut waiting = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
-        // A line that warehouse work holds is not changed here.
-        if !sales_order::plain(row) {
+        // A line that warehouse work holds is not changed here; a partly shipped one is.
+        if !sales_order::plain_or_shipped(row) {
             continue;
         }
         let (order_id, line_id) = row_ids(row).ok_or_else(|| reject(Rejected::Inconsistent))?;

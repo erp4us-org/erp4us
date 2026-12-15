@@ -20,6 +20,7 @@ service_password=$(openssl rand -hex 32)
     printf 'DEV_NATS_PROCUREMENT_PASSWORD=%s\n' "$(openssl rand -hex 32)"
     printf 'DEV_NATS_PROCUREMENT_RELAY_PASSWORD=%s\n' "$(openssl rand -hex 32)"
     printf 'DEV_NATS_INVENTORY_RELAY_PASSWORD=%s\n' "$(openssl rand -hex 32)"
+    printf 'DEV_NATS_SALES_INVENTORY_PASSWORD=%s\n' "$(openssl rand -hex 32)"
     printf 'DEV_RECEIPTS_MONGO_PASSWORD=%s\n' "$(openssl rand -hex 32)"
     printf 'DEV_MANUFACTURING_MONGO_PASSWORD=%s\n' "$(openssl rand -hex 32)"
     printf 'DEV_SALES_MONGO_PASSWORD=%s\n' "$(openssl rand -hex 32)"

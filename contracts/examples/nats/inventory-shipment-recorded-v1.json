@@ -1,0 +1,37 @@
+{
+  "messageType": "v1.business.ddcae139-c1e8-47d2-8b48-349cb6f30ce5.inventory.event.shipment.recorded.v1",
+  "messageId": "b5d7f9a1-2c4e-4a6b-8d0f-3e5a7b9c1d54",
+  "correlationId": "b5d7f9a1-2c4e-4a6b-8d0f-3e5a7b9c1d54",
+  "protocolVersion": "1.0.0",
+  "schemaVersion": "1.0.0",
+  "serviceVersion": "0.1.0",
+  "timestamp": "2027-01-08T09:15:00Z",
+  "sourceService": "erp4us.inventory",
+  "tenantId": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+  "organizationId": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
+  "actor": {
+    "id": "4d8e2f6a-1c3b-4e5d-9a7f-0b2c4d6e8f10",
+    "kind": "user"
+  },
+  "payload": {
+    "shipmentId": "a4c6e8f0-1b3d-4f5a-9c7e-2d4f6a8b0c43",
+    "deliveryNoteNumber": "DN-00000002",
+    "salesOrderId": "5f2c8e1a-9d4b-4c6e-a3f7-1b2d4e6f8a10",
+    "shippedAt": "2027-01-08T09:15:00Z",
+    "lines": [
+      {
+        "lineId": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+        "sku": "NM-1000",
+        "productRevision": "A",
+        "quantity": {
+          "value": "1",
+          "unit": "EA"
+        },
+        "shippedTotal": {
+          "value": "2",
+          "unit": "EA"
+        }
+      }
+    ]
+  }
+}
