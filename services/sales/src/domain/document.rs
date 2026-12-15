@@ -872,7 +872,8 @@ mod tests {
             json!({"amount": "23.78", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}),
         )
         .unwrap();
-        let screws = Product::article("PRT-3028".into(), "Synthetic screw".into(), price).unwrap();
+        let screws =
+            Product::article("PRT-3028".into(), "Synthetic screw".into(), price, false).unwrap();
         let input: OfferInput = serde_json::from_value(json!({
             "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
             "lines": [{"sku": "PRT-3028", "quantity": {"value": "250", "unit": "EA"}}],
@@ -969,21 +970,21 @@ mod tests {
         )
         .confirmed("2026-12-14T10:00:00Z".into(), Uuid::from_u128(3));
         let [first, second] = [0, 1].map(|index| order.offer().lines()[index].id);
-        let state = fulfillment(&order, &[]).unwrap();
+        let state = fulfillment(&order, &[], &[]).unwrap();
         assert_eq!(state.status, ShipmentStatus::NotShipped);
         assert_eq!(state.lines[0].open, each("3"));
         let shipments = [
             shipment(10, "DN-00000001", &[(first, "1", "1"), (second, "3", "3")]),
             shipment(11, "DN-00000004", &[(first, "2", "3")]),
         ];
-        let partly = fulfillment(&order, &shipments[..1]).unwrap();
+        let partly = fulfillment(&order, &shipments[..1], &[]).unwrap();
         assert_eq!(partly.status, ShipmentStatus::PartlyShipped);
         assert_eq!(
             (&partly.lines[0].shipped, &partly.lines[0].open),
             (&each("1"), &each("2"))
         );
         assert_eq!(partly.lines[1].open.to_string(), "0 EA");
-        let done = fulfillment(&order, &shipments).unwrap();
+        let done = fulfillment(&order, &shipments, &[]).unwrap();
         assert_eq!(done.status, ShipmentStatus::Shipped);
         assert_eq!(done.shipments.len(), 2);
 

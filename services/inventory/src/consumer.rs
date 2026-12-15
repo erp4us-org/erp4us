@@ -114,8 +114,10 @@ pub(super) struct OrderCancelled {
 /// Sales rule: an order has 1 to 50 lines.
 const MAX_LINES: usize = 50;
 
+/// The goods lines of an order. An order of service lines only has none: Inventory keeps
+/// nothing reserved for it.
 fn valid_lines(lines: &[OrderLine]) -> bool {
-    (1..=MAX_LINES).contains(&lines.len())
+    lines.len() <= MAX_LINES
         && lines.iter().enumerate().all(|(index, line)| {
             !line.line_id.is_nil()
                 && valid_item(&line.sku, line.product_revision.as_deref())
@@ -740,6 +742,22 @@ mod tests {
     }
 
     #[test]
+    fn an_order_of_services_only_has_no_goods_lines_to_reserve() {
+        let text = include_str!("../../../contracts/examples/nats/sales-order-confirmed-v2.json");
+        let mut event: serde_json::Value = serde_json::from_str(text).unwrap();
+        event["payload"]["lines"] = serde_json::json!([]);
+        let event: Envelope<OrderConfirmed> = serde_json::from_value(event).unwrap();
+        event.validate().unwrap();
+        let warehouse = Warehouse {
+            tenant: event.tenant_id.unwrap(),
+            organization: event.organization_id.unwrap(),
+            id: Uuid::from_u128(7),
+        };
+        let fact = permitted(warehouse, &SalesEvent::Confirmed(event)).unwrap();
+        assert!(fact.lines.is_empty());
+    }
+
+    #[test]
     fn keeps_master_data_articles_without_a_product_revision() {
         let text = include_str!("../../../contracts/examples/nats/sales-order-confirmed-v2.json");
         let mut event: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -783,7 +801,6 @@ mod tests {
         let line = base["payload"]["lines"][0].clone();
         for (path, value) in [
             ("/payload/revision", serde_json::json!(2)),
-            ("/payload/lines", serde_json::json!([])),
             (
                 "/payload/lines",
                 serde_json::json!([line.clone(), line.clone()]),
@@ -791,6 +808,7 @@ mod tests {
             ("/payload/lines/0/quantity/value", serde_json::json!("0.5")),
             ("/payload/lines/0/quantity/value", serde_json::json!("1001")),
             ("/payload/lines/0/quantity/unit", serde_json::json!("KG")),
+            ("/payload/lines/0/quantity/unit", serde_json::json!("H")),
             ("/payload/lines/0/sku", serde_json::json!("not valid")),
         ] {
             let mut changed = base.clone();

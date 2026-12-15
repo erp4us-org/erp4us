@@ -22,25 +22,34 @@ pub(crate) fn letterhead_fixture() -> Letterhead {
 }
 pub(crate) use offer::{LegacyOfferInput, LineInput, MAX_LINES, Offer, OfferInput};
 pub(crate) use shipment::{
-    DeliveryNote, Fulfillment, Shipment, ShippedLine, delivery_note, fulfillment,
+    DeliveryNote, Fulfillment, ServiceDone, Shipment, ShippedLine, delivery_note, fulfillment,
 };
 
-/// Sales prices and counts whole pieces only.
+/// Goods are sold in whole pieces.
 const EACH: &str = "EA";
-/// Sales rule: one line has at most 1000 EA.
+/// Services (installation, commissioning, training) are sold in hours, to the hundredth.
+const HOURS: &str = "H";
+/// Sales rule: one line has at most 1000 EA or 1000 H.
 const MAX_EACH: i128 = 1000;
 
-/// What Sales accepts on the wire: whole `EA` priced in `EUR`.
+/// What Sales accepts on the wire: whole `EA` or hours (`H`, two decimals) priced in `EUR`.
 fn sales_values() -> Result<ValueContext, ValueError> {
     ValueContext::new()
         .with_unit(EACH.parse()?, 0)
+        .with_unit(HOURS.parse()?, 2)
         .with_currency(Currency::EUR)
 }
 
-/// Sales rule for an order or quotation line: 1 to 1000 whole EA.
+/// Sales rule for an order or quotation line: 1 to 1000 whole EA, or more than 0 and up to
+/// 1000 H.
 pub(crate) fn valid_line_quantity(quantity: &Quantity) -> bool {
     sales_values().is_ok_and(|values| values.check_positive(quantity).is_ok())
         && Decimal::new(MAX_EACH, 0).is_ok_and(|max| quantity.value <= max)
+}
+
+/// Sales rule for what Inventory reserves and ships: 1 to 1000 whole EA.
+pub(crate) fn valid_pieces(quantity: &Quantity) -> bool {
+    quantity.unit.as_str() == EACH && valid_line_quantity(quantity)
 }
 
 fn each(value: &str) -> Result<Quantity, ValueError> {
@@ -51,11 +60,11 @@ fn each(value: &str) -> Result<Quantity, ValueError> {
 /// as `unit` plus `pieces` text. These two functions are the only conversions between that
 /// shape and [`Quantity`].
 pub(crate) fn v1_pieces(quantity: &Quantity) -> Option<String> {
-    valid_line_quantity(quantity).then(|| quantity.value.to_string())
+    valid_pieces(quantity).then(|| quantity.value.to_string())
 }
 
 pub(crate) fn from_v1_pieces(pieces: &str) -> Option<Quantity> {
-    each(pieces).ok().filter(valid_line_quantity)
+    each(pieces).ok().filter(valid_pieces)
 }
 
 /// The product owner publishes `price_eur` as EUR text per one EA. This is the only place
@@ -190,7 +199,7 @@ impl CreateDraft {
             && !self.customer_id.is_nil()
             && valid_sku(&self.sku)
             && valid_product_revision(&self.product_revision)
-            && valid_line_quantity(&self.quantity)
+            && valid_pieces(&self.quantity)
     }
 }
 
@@ -275,7 +284,8 @@ impl Customer {
 }
 
 /// A sellable article with its current sales price: a Manufacturing product revision, or a
-/// Master Data article sold as it is (no product revision).
+/// Master Data article sold as it is (no product revision). A Master Data service is sold per
+/// hour; everything else per EA.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Product {
     pub sku: String,
@@ -302,10 +312,16 @@ impl Product {
     }
 
     /// A Master Data article with its sales price, which may be per more than one EA (e.g. EUR
-    /// 4.50 per 100 EA). `None` when the price breaks the Sales price rule (EUR per a positive
-    /// whole number of EA, not negative).
-    pub(crate) fn article(sku: String, name: String, price: UnitPrice) -> Option<Self> {
-        offer::valid_price(&price).then_some(Self {
+    /// 4.50 per 100 EA). `None` when the price breaks the Sales price rule (EUR, not negative,
+    /// per a positive number of H for a `service`, else of whole EA).
+    pub(crate) fn article(
+        sku: String,
+        name: String,
+        price: UnitPrice,
+        service: bool,
+    ) -> Option<Self> {
+        let unit = if service { HOURS } else { EACH };
+        (offer::valid_price(&price) && price.per.unit.as_str() == unit).then_some(Self {
             sku,
             revision: None,
             name,
@@ -443,8 +459,8 @@ impl OrderView {
         self.order.id
     }
 
-    pub(crate) fn with_shipments(mut self, shipments: &[Shipment]) -> Self {
-        self.fulfillment = fulfillment(&self.order, shipments);
+    pub(crate) fn with_shipments(mut self, shipments: &[Shipment], done: &[ServiceDone]) -> Self {
+        self.fulfillment = fulfillment(&self.order, shipments, done);
         self
     }
 }
@@ -535,6 +551,11 @@ impl Line {
 
     pub(crate) fn sku(&self) -> &str {
         &self.sku
+    }
+
+    /// A service line, sold in hours: never reserved or shipped, only marked done.
+    pub(crate) fn is_service(&self) -> bool {
+        self.quantity.unit.as_str() == HOURS
     }
 
     pub(crate) fn product_revision(&self) -> Option<&str> {
@@ -718,7 +739,14 @@ impl Draft {
             order_id: self.id,
             revision: self.revision,
             delivery_date: self.delivery_date.clone(),
-            lines: self.offer.lines().iter().map(Line::fact).collect(),
+            // Inventory reserves and ships goods; service lines are only marked done in Sales.
+            lines: self
+                .offer
+                .lines()
+                .iter()
+                .filter(|line| !line.is_service())
+                .map(Line::fact)
+                .collect(),
         }
     }
 
@@ -773,6 +801,105 @@ mod tests {
     }
 
     #[test]
+    fn service_lines_are_hours_to_the_hundredth_and_never_pieces() {
+        for valid in ["16", "2.5", "0.25", "1000"] {
+            let hours = Quantity::parse(valid, "H").unwrap();
+            assert!(valid_line_quantity(&hours), "{valid}");
+            assert!(!valid_pieces(&hours), "{valid}");
+            assert_eq!(v1_pieces(&hours), None);
+        }
+        for invalid in ["0", "0.125", "1000.01", "-1"] {
+            let hours = Quantity::parse(invalid, "H").unwrap();
+            assert!(!valid_line_quantity(&hours), "{invalid}");
+        }
+        assert!(valid_pieces(&each("1000").unwrap()));
+    }
+
+    #[test]
+    fn an_order_publishes_only_its_goods_lines_and_marks_services_done() {
+        let hourly: UnitPrice = serde_json::from_value(
+            json!({"amount": "95", "currency": "EUR", "per": {"value": "1", "unit": "H"}}),
+        )
+        .unwrap();
+        let commissioning = Product::article(
+            "SRV-1000".into(),
+            "Commissioning".into(),
+            hourly.clone(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            Product::article("SRV-1000".into(), "Commissioning".into(), hourly, false),
+            None
+        );
+        let machine =
+            Product::revision_of("NM-1000".into(), "A".into(), "Machine".into(), "1200.00")
+                .unwrap();
+        let goods = Line::priced(machine, each("1").unwrap()).unwrap();
+        let hours =
+            Line::priced(commissioning.clone(), Quantity::parse("2.5", "H").unwrap()).unwrap();
+        assert!(Line::priced(commissioning, each("2").unwrap()).is_none());
+        assert_eq!(
+            serde_json::to_value(&hours).unwrap()["net"],
+            json!({"amount": "237.50", "currency": "EUR"})
+        );
+        let customer = serde_json::from_value(bson::from_document(customer()).unwrap()).unwrap();
+        let offer = Offer::single(customer, goods.clone())
+            .unwrap()
+            .with_lines(vec![goods, hours])
+            .unwrap();
+        let source = QuotationSource {
+            id: Uuid::from_u128(1),
+            quotation_number: "SQ-00000042".into(),
+            accepted_revision: 2,
+        };
+        let order = Draft::from_quotation(
+            Uuid::from_u128(2),
+            &offer,
+            "2026-12-14T09:30:00Z".into(),
+            source,
+            None,
+        )
+        .confirmed("2026-12-14T10:00:00Z".into(), Uuid::from_u128(3));
+        let (goods, service) = match order.offer().lines() {
+            [goods, service] => (goods.clone(), service.clone()),
+            _ => panic!("two lines"),
+        };
+        assert!(service.is_service() && !goods.is_service());
+        let fact = order.fact();
+        assert_eq!(fact.lines.len(), 1);
+        assert_eq!(fact.lines[0].line_id, goods.id);
+
+        let open =
+            serde_json::to_value(order.clone().into_view().with_shipments(&[], &[])).unwrap();
+        let fulfillment = &open["fulfillment"];
+        assert_eq!(fulfillment["status"], "not_shipped");
+        assert_eq!(fulfillment["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fulfillment["services"],
+            json!([{"line_id": service.id, "ordered": {"value": "2.5", "unit": "H"},
+                    "status": "open"}])
+        );
+        let done = [ServiceDone {
+            line_id: service.id,
+            done_at: "2026-12-15T16:00:00Z".into(),
+            done_by: Uuid::from_u128(9),
+        }];
+        let shipped = [super::shipment::tests::shipment(
+            1,
+            "DN-00000001",
+            &[(goods.id, "1", "1")],
+        )];
+        let view = serde_json::to_value(order.into_view().with_shipments(&shipped, &done)).unwrap();
+        assert_eq!(view["fulfillment"]["status"], "shipped");
+        assert_eq!(view["fulfillment"]["services"][0]["status"], "done");
+        assert_eq!(
+            view["fulfillment"]["services"][0]["done_by"],
+            Uuid::from_u128(9).to_string()
+        );
+    }
+
+    #[test]
     fn line_net_and_total_are_exact_money() {
         let product =
             Product::revision_of("NM-1000".into(), "A".into(), "Module".into(), "0.07").unwrap();
@@ -792,7 +919,8 @@ mod tests {
             json!({"amount": "23.78", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}),
         )
         .unwrap();
-        let screws = Product::article("PRT-3028".into(), "Synthetic screw".into(), price).unwrap();
+        let screws =
+            Product::article("PRT-3028".into(), "Synthetic screw".into(), price, false).unwrap();
         let line = Line::priced(screws, each("250").unwrap()).unwrap();
         let customer = serde_json::from_value(bson::from_document(customer()).unwrap()).unwrap();
         let source = QuotationSource {
@@ -907,7 +1035,7 @@ mod tests {
             serde_json::from_value(fulfillment["shipments"].clone()).unwrap();
         let order: Draft = serde_json::from_value(stored).unwrap();
         assert_eq!(
-            serde_json::to_value(order.into_view().with_shipments(&shipments)).unwrap(),
+            serde_json::to_value(order.into_view().with_shipments(&shipments, &[])).unwrap(),
             example["order"]
         );
     }

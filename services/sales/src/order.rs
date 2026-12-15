@@ -1,11 +1,12 @@
-//! Change and cancel an order before anything ships, and its printable order confirmation.
+//! Change and cancel an order before anything ships, mark its service lines done, and its
+//! printable order confirmation.
 use crate::{
     READ, Sales, catalog, command_rejection,
     domain::{
         CancelOrder, ChangeOrder, Heading, OrderView, Status, price_new_lines, render_document,
     },
     scope, storage,
-    store::{Mutation, OrderMutation},
+    store::{MarkedDone, Mutation, OrderMutation},
     traceparent,
 };
 use axum::{
@@ -18,11 +19,16 @@ use uuid::Uuid;
 
 const CHANGE: &str = "sales.order.change";
 const CANCEL: &str = "sales.order.cancel";
+const SERVICE_DONE: &str = "sales.order.service-done";
 
 pub(crate) fn router() -> Router<Sales> {
     Router::new()
         .route("/v1/sales/orders/{id}/change", post(change))
         .route("/v1/sales/orders/{id}/cancellation", post(cancel))
+        .route(
+            "/v1/sales/orders/{id}/service-lines/{line_id}/done",
+            post(service_done),
+        )
         .route("/v1/sales/orders/{id}/pdf", get(pdf))
         // A change can name up to 50 lines.
         .layer(DefaultBodyLimit::max(32 * 1024))
@@ -95,6 +101,29 @@ async fn cancel(
             .await
             .map_err(storage)?,
     )
+}
+
+/// Marks a service line of a confirmed order done: no stock, no delivery note. Repeating it
+/// returns the order unchanged.
+async fn service_done(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path((id, line_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<OrderView>, StatusCode> {
+    let scope = scope(&app.auth, &headers, SERVICE_DONE)?;
+    if id.is_nil() || line_id.is_nil() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    match app
+        .orders
+        .mark_service_done(scope, id, line_id)
+        .await
+        .map_err(storage)?
+    {
+        MarkedDone::Saved(order) => Ok(Json(*order)),
+        MarkedDone::Missing => Err(StatusCode::NOT_FOUND),
+        MarkedDone::Rejected => Err(StatusCode::UNPROCESSABLE_ENTITY),
+    }
 }
 
 /// The order confirmation of a confirmed order at its current revision. Drafts have none.

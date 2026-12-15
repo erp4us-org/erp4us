@@ -1,7 +1,7 @@
 //! What left the warehouse for an order. Inventory books shipments out of reserved stock and
 //! reports each one; Sales keeps them on the order to show shipped and open quantities and to
 //! print the delivery note.
-use super::{Draft, Line, Status, valid_line_quantity};
+use super::{Draft, Line, Status, valid_pieces};
 use erp4us_values::{Decimal, Quantity};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -32,8 +32,8 @@ impl Shipment {
     pub(crate) fn valid(&self) -> bool {
         (1..=super::MAX_LINES).contains(&self.lines.len())
             && self.lines.iter().all(|line| {
-                valid_line_quantity(&line.quantity)
-                    && valid_line_quantity(&line.shipped_total)
+                valid_pieces(&line.quantity)
+                    && valid_pieces(&line.shipped_total)
                     && line.quantity.value <= line.shipped_total.value
             })
     }
@@ -57,12 +57,48 @@ pub(crate) struct LineFulfillment {
     pub open: Quantity,
 }
 
-/// The shipping state of a confirmed order.
+/// A service line someone marked done.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct ServiceDone {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub line_id: Uuid,
+    pub done_at: String,
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub done_by: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ServiceStatus {
+    Open,
+    Done,
+}
+
+/// A service line of the order: open until someone marks it done. It has no delivery note.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ServiceFulfillment {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub line_id: Uuid,
+    pub ordered: Quantity,
+    pub status: ServiceStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "uuid::serde::hyphenated::option"
+    )]
+    pub done_by: Option<Uuid>,
+}
+
+/// The shipping state of a confirmed order: its goods lines and shipments, and whether its
+/// service lines are done.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Fulfillment {
     pub status: ShipmentStatus,
     pub lines: Vec<LineFulfillment>,
     pub shipments: Vec<Shipment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceFulfillment>,
 }
 
 /// The highest running total the shipments report for a line, if any shipped.
@@ -92,13 +128,38 @@ fn line_fulfillment(line: &Line, shipments: &[Shipment]) -> Option<LineFulfillme
     })
 }
 
-/// Per line of the order: ordered, shipped and open after `shipments`.
+/// Per goods line of the order: ordered, shipped and open after `shipments`.
 fn lines(order: &Draft, shipments: &[Shipment]) -> Option<Vec<LineFulfillment>> {
     order
         .offer()
         .lines()
         .iter()
+        .filter(|line| !line.is_service())
         .map(|line| line_fulfillment(line, shipments))
+        .collect()
+}
+
+/// Per service line of the order: open or done.
+fn services(order: &Draft, done: &[ServiceDone]) -> Vec<ServiceFulfillment> {
+    order
+        .offer()
+        .lines()
+        .iter()
+        .filter(|line| line.is_service())
+        .map(|line| {
+            let done = done.iter().find(|done| done.line_id == line.id);
+            ServiceFulfillment {
+                line_id: line.id,
+                ordered: line.quantity().clone(),
+                status: if done.is_some() {
+                    ServiceStatus::Done
+                } else {
+                    ServiceStatus::Open
+                },
+                done_at: done.map(|done| done.done_at.clone()),
+                done_by: done.map(|done| done.done_by),
+            }
+        })
         .collect()
 }
 
@@ -113,7 +174,11 @@ fn status(lines: &[LineFulfillment]) -> ShipmentStatus {
 }
 
 /// The shipping state of a confirmed or cancelled order; drafts have none.
-pub(crate) fn fulfillment(order: &Draft, shipments: &[Shipment]) -> Option<Fulfillment> {
+pub(crate) fn fulfillment(
+    order: &Draft,
+    shipments: &[Shipment],
+    done: &[ServiceDone],
+) -> Option<Fulfillment> {
     if order.status() == Status::Draft {
         return None;
     }
@@ -122,6 +187,7 @@ pub(crate) fn fulfillment(order: &Draft, shipments: &[Shipment]) -> Option<Fulfi
         status: status(&lines),
         lines,
         shipments: shipments.to_vec(),
+        services: services(order, done),
     })
 }
 

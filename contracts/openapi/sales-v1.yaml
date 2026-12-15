@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: erp4us Sales
   version: 4.2.0
-  description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA), line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every line. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
+  description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities for goods and hours (H, two decimals) for Master Data services, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA) or per hour, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every goods line; service lines are never reserved or shipped and are marked done in Sales instead. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
 paths:
@@ -436,6 +436,27 @@ paths:
         '413': { description: 'Command body over 32 KiB' }
         '415': { description: Unsupported command media type }
         '422': { description: 'The order is already cancelled or something has shipped' }
+        '503': { description: Storage unavailable }
+  /v1/sales/orders/{id}/service-lines/{line_id}/done:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
+      - { in: path, name: line_id, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
+    post:
+      operationId: markSalesOrderServiceDone
+      description: >-
+        Requires sales.order.service-done. Marks a service line (a Master Data service sold in
+        hours) of a confirmed order done, with who and when, without a body. Service lines are
+        never reserved or shipped and get no delivery note. The order revision and the order
+        events are unchanged. Marking a done line again returns the order as it is.
+      responses:
+        '200': { $ref: '#/components/responses/Order' }
+        '400': { description: 'Invalid scope or ID' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing exact permission in this scope }
+        '404': { description: No matching order or line in this organization }
+        '422': { description: 'The order is a draft or cancelled, or the line is goods, not a service' }
         '503': { description: Storage unavailable }
   /v1/sales/orders/{id}/pdf:
     parameters:
@@ -1021,20 +1042,27 @@ components:
           const: ship-complete
           description: Explicit term accepted only for the authorized synthetic execution preview line. Omission does not authorize dispatch; confirmation freezes the term.
     LineQuantity:
-      description: Sales rule for one line, whole EA from 1 through 1000.
+      description: >-
+        Sales rule for one line: whole EA from 1 through 1000 for goods, or hours (H) above 0
+        through 1000 with at most two decimals for a Master Data service, e.g. 2.5 H. The unit
+        follows the price basis of the article.
       $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
-      properties:
-        value: { pattern: '^(?:[1-9][0-9]{0,2}|1000)(?![\s\S])' }
-        unit: { const: EA }
+      oneOf:
+        - properties:
+            value: { pattern: '^(?:[1-9][0-9]{0,2}|1000)(?![\s\S])' }
+            unit: { const: EA }
+        - properties:
+            value: { pattern: '^(?:1000|[1-9][0-9]{0,2}(?:\.[0-9]{1,2})?|0\.(?:[1-9][0-9]?|0[1-9]))(?![\s\S])' }
+            unit: { const: H }
     UnitPrice:
-      description: Catalog price in EUR per `per`, frozen when the line is priced. `per` is the price basis, a whole number of EA (e.g. EUR 23.78 per 100 EA); prices stored before price bases have `per` 1 EA.
+      description: Catalog price in EUR per `per`, frozen when the line is priced. `per` is the price basis, a whole number of EA (e.g. EUR 23.78 per 100 EA) or hours for a service (e.g. EUR 95 per 1 H); prices stored before price bases have `per` 1 EA.
       $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice'
       properties:
         currency: { const: EUR }
         per:
           properties:
             value: { pattern: '^[1-9][0-9]{0,17}(?![\s\S])' }
-            unit: { const: EA }
+            unit: { enum: [EA, H] }
     Money:
       description: EUR amount with exactly two fractional digits.
       $ref: '../schemas/business-values-v1.json#/$defs/Money'
@@ -1163,15 +1191,28 @@ components:
         Shipped and open quantities of a confirmed or cancelled order, from the shipments
         Inventory reported; drafts have none. not_shipped until something ships, shipped once
         nothing is open on any line, partly_shipped in between. An order with a shipment takes
-        no further change or cancellation.
+        no further change or cancellation. `lines` are the goods lines; service lines are listed
+        in `services` as open until someone marks them done, and do not count for the status.
       type: object
       additionalProperties: false
       required: [status, lines, shipments]
       properties:
         status: { enum: [not_shipped, partly_shipped, shipped] }
+        services:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [line_id, ordered, status]
+            properties:
+              line_id: { $ref: '#/components/schemas/DirectoryUuid' }
+              ordered: { $ref: '#/components/schemas/LineQuantity' }
+              status: { enum: [open, done] }
+              done_at: { type: string, format: date-time }
+              done_by: { type: string, format: uuid }
         lines:
           type: array
-          minItems: 1
           maxItems: 50
           items:
             type: object

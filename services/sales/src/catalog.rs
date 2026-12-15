@@ -113,6 +113,9 @@ struct Article {
 
 #[derive(Deserialize)]
 struct Commercial {
+    /// `service` (sold per hour, never stocked) or a kind of goods.
+    #[serde(default)]
+    kind: Option<String>,
     #[serde(default)]
     sales_price: Option<UnitPrice>,
 }
@@ -129,10 +132,13 @@ fn sellable_article(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    Ok(article
-        .commercial
-        .and_then(|commercial| commercial.sales_price)
-        .and_then(|price| Product::article(article.sku, article.name, price)))
+    let Some(commercial) = article.commercial else {
+        return Ok(None);
+    };
+    let service = commercial.kind.as_deref() == Some("service");
+    Ok(commercial
+        .sales_price
+        .and_then(|price| Product::article(article.sku, article.name, price, service)))
 }
 
 async fn sellable(
@@ -271,11 +277,20 @@ mod tests {
                 Product::article(
                     "MCH-1001".into(),
                     "Synthetic conveyor line".into(),
-                    price.unwrap()
+                    price.unwrap(),
+                    false
                 )
                 .unwrap()
             ))
         );
+        // A service sells per hour; an hourly price on goods, or a service per EA, does not.
+        let mut service = article.clone();
+        service["commercial"]["kind"] = "service".into();
+        assert_eq!(decode(&service, "MCH-1001"), Ok(None));
+        service["commercial"]["sales_price"]["per"]["unit"] = "H".into();
+        assert!(decode(&service, "MCH-1001").unwrap().is_some());
+        service["commercial"]["kind"] = "machine".into();
+        assert_eq!(decode(&service, "MCH-1001"), Ok(None));
         let mut fractional = article.clone();
         fractional["commercial"]["sales_price"]["per"]["value"] = "0.5".into();
         assert_eq!(decode(&fractional, "MCH-1001"), Ok(None));

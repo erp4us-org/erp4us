@@ -90,12 +90,12 @@
         },
         "lines": {
           "type": "array",
-          "minItems": 1,
+          "minItems": 0,
           "maxItems": 50,
           "items": {
             "$ref": "#/$defs/orderLine"
           },
-          "description": "Every line of the order at this revision; line IDs are unique."
+          "description": "Every line of the order at this revision; line IDs are unique. Only goods lines: service lines (sold in hours) are never reserved or shipped, so an order of services only has none."
         }
       }
     }
