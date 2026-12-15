@@ -168,6 +168,18 @@ def main():
     status, check = upload(xlsx(articles[:3]), XLSX)
     assert statuses(check["check"]) == {2: "unchanged", 3: "changed"}, check
     assert check["check"]["rows"][1]["changes"] == ["name"]
+    # An export with gaps changes nothing; only "-" clears a price or the supplier.
+    gaps = [["SKU", "Name", "Purchase price", "Supplier code"], [part, "Synthetic linear guide", "", ""]]
+    status, check = upload(xlsx(gaps), XLSX)
+    assert statuses(check["check"]) == {2: "unchanged"}, check
+    gaps[1][2:] = ["-", "-"]
+    status, check = upload(xlsx(gaps), XLSX)
+    assert check["check"]["rows"][0]["changes"] == ["purchase_price: cleared", "preferred_supplier: cleared"], check
+    status, _, applied = apply(check["id"])
+    assert statuses(applied["result"]) == {2: "updated"}, applied
+    commercial = request(f"/v1/articles:find-by-sku?sku={part}")[2]["commercial"]
+    assert commercial["kind"] == "bought_in_part" and commercial["sales_price"]["amount"] == "18.9", commercial
+    assert commercial.get("purchase_price") is None and commercial.get("preferred_supplier") is None, commercial
     print("Master Data import checks passed")
 
 

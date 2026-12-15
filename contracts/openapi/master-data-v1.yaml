@@ -2228,11 +2228,13 @@ paths:
         Roles are only added, never removed.
 
 
-        Articles: `sku`, `name` and, to set the commercial facts, `kind` (machine, spare_part,
-        bought_in_part) with `currency`, `sales_price`, `purchase_price`, `price_per` (default 1)
-        per `unit` (default EA), and `supplier_code` with `lead_time_days` together. With a kind the
-        row replaces all commercial facts, so empty price or supplier cells clear them. Decimals
-        may use a decimal comma.
+        Articles: `sku`, `name` and the commercial facts: `kind` (machine, spare_part,
+        bought_in_part), `sales_price` and `purchase_price` with `currency`, `price_per` (default 1)
+        and `unit` (default EA), and `supplier_code` with `lead_time_days` together. A missing
+        column or an empty cell keeps the stored value, so re-importing an export with gaps
+        changes nothing; `-` in a price cell or in `supplier_code` clears that value, and the dry
+        run names it as `<field>: cleared`. An Article without commercial facts needs a `kind`
+        before prices or a supplier. Decimals may use a decimal comma.
 
 
         Partners are matched by code and Articles by SKU (both upper-cased), so the same file
