@@ -22,6 +22,8 @@ use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const TRANSACTION_ATTEMPTS: usize = 3;
+const RELEASE_ATTEMPTS: u32 = 6;
+const RELEASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);
 
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -377,9 +379,14 @@ impl Store {
                 .try_release(scope, upload, document, version, audit)
                 .await
             {
+                // Concurrent finalizations of one upload conflict until the first commits;
+                // back off so a retry sees the committed release and replays it.
                 Err(error)
-                    if attempt < TRANSACTION_ATTEMPTS
-                        && error.contains_label("TransientTransactionError") => {}
+                    if attempt < RELEASE_ATTEMPTS
+                        && error.contains_label("TransientTransactionError") =>
+                {
+                    tokio::time::sleep(RELEASE_BACKOFF * attempt).await;
+                }
                 other => return other,
             }
         }
