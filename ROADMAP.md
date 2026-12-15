@@ -10,17 +10,31 @@ mostly by talking to the assistant:
 
 | Step | What the user can do | State | Issues |
 |---|---|---|---|
-| 0. Clean foundation | Exact quantity and money types, one error format, no demo code in services | in progress | [#630](https://github.com/erp4us-org/erp4us/issues/630) [#631](https://github.com/erp4us-org/erp4us/issues/631) [#632](https://github.com/erp4us-org/erp4us/issues/632) [#633](https://github.com/erp4us-org/erp4us/issues/633) [#634](https://github.com/erp4us-org/erp4us/issues/634) [#635](https://github.com/erp4us-org/erp4us/issues/635) |
-| 1. Master data | Customers, suppliers, articles with unit and price | partly there | [#636](https://github.com/erp4us-org/erp4us/issues/636) |
-| 2. Quotation | Quotation with several lines, prices and currency; send, accept, decline | single line only | [#637](https://github.com/erp4us-org/erp4us/issues/637) |
-| 3. Order | Convert the quotation into an order and confirm it | single line only | [#638](https://github.com/erp4us-org/erp4us/issues/638) |
-| 4. Purchase | See what is missing for an order, create purchase orders to suppliers | partly there | [#639](https://github.com/erp4us-org/erp4us/issues/639) |
-| 5. Goods receipt | Book incoming goods into the warehouse and allocate them to orders | partly there | [#640](https://github.com/erp4us-org/erp4us/issues/640) |
-| 6. Shipment | Ship complete or partial orders with a delivery note | partly there | [#641](https://github.com/erp4us-org/erp4us/issues/641) |
-| 7. Assistant | Ask about any step and let it prepare the next action ("What blocks order 42?", "Order the missing parts") | first search and questions | [#642](https://github.com/erp4us-org/erp4us/issues/642) [#643](https://github.com/erp4us-org/erp4us/issues/643), [UI](https://github.com/erp4us-org/erp4us-ui/milestones) |
-| 8. Install | Self-host the whole stack with a few commands | not yet | [Platform #256](https://github.com/erp4us-org/erp4us-platform/issues/256) |
+| 0. Clean foundation | Exact quantity and money types, one error format, no demo code in services | in progress | [#633](https://github.com/erp4us-org/erp4us/issues/633) [#634](https://github.com/erp4us-org/erp4us/issues/634) |
+| 1. Master data | Customers, suppliers, articles with unit and price, sold from Master Data | done | [#636](https://github.com/erp4us-org/erp4us/issues/636) [#671](https://github.com/erp4us-org/erp4us/issues/671) |
+| 2. Quotation | Quotation with several lines, price basis per N units | done | [#637](https://github.com/erp4us-org/erp4us/issues/637) [#673](https://github.com/erp4us-org/erp4us/issues/673) |
+| 3. Order | Convert the quotation into an order and confirm it | done | [#638](https://github.com/erp4us-org/erp4us/issues/638) |
+| 4. Purchase | See what is missing for an order, create purchase orders to suppliers | done | [#639](https://github.com/erp4us-org/erp4us/issues/639) |
+| 5. Goods receipt | Book incoming goods and allocate them to waiting orders | done | [#640](https://github.com/erp4us-org/erp4us/issues/640) |
+| 6. Shipment | Ship complete or partial orders with a delivery note | done | [#641](https://github.com/erp4us-org/erp4us/issues/641) |
+| 7. Assistant | Ask about any step and let it prepare the next action; answers from documents | done, documents in progress | [#642](https://github.com/erp4us-org/erp4us/issues/642) [#643](https://github.com/erp4us-org/erp4us/issues/643) [#675](https://github.com/erp4us-org/erp4us/issues/675) |
+| 8. Install | Self-host the whole stack with a few commands | done, updates open | [Platform #262](https://github.com/erp4us-org/erp4us-platform/issues/262) |
 
-"Partly there" means the step works for the synthetic demo scenario but not yet as a general feature.
+Most screens are still missing in the [Workspace UI](https://github.com/erp4us-org/erp4us-ui/issues).
+
+### To make Goal 1 usable by a real business
+
+| What | Issues |
+|---|---|
+| Start: import master data, set opening stock | [#682](https://github.com/erp4us-org/erp4us/issues/682) [#683](https://github.com/erp4us-org/erp4us/issues/683) |
+| Sell services (installation hours) and propose delivery dates | [#684](https://github.com/erp4us-org/erp4us/issues/684) [#685](https://github.com/erp4us-org/erp4us/issues/685) |
+| Restock without a sales order, supplier article numbers | [#681](https://github.com/erp4us-org/erp4us/issues/681) [#686](https://github.com/erp4us-org/erp4us/issues/686) |
+| Cancel the rest of a partly shipped order, serial numbers at shipment | [#680](https://github.com/erp4us-org/erp4us/issues/680) [#687](https://github.com/erp4us-org/erp4us/issues/687) |
+| Supplier order confirmations by mail, inbound mail proposals | [#689](https://github.com/erp4us-org/erp4us/issues/689) [#652](https://github.com/erp4us-org/erp4us/issues/652) |
+| Commercial rounding as decided in ADR 0009 | [#688](https://github.com/erp4us-org/erp4us/issues/688) |
+| Every action also works without a language model | [#690](https://github.com/erp4us-org/erp4us/issues/690) |
+| Several companies in one installation | [#677](https://github.com/erp4us-org/erp4us/issues/677) |
+
 The reference scenario for the whole goal is the end-to-end test
 [tests/integration/machine_builder.py](tests/integration/machine_builder.py).
 All work for this goal is in the milestone **Goal 1: Quotation to shipment** of each repository.
@@ -59,8 +73,21 @@ or `area:X0N` label. ● = part of Goal 1.
 
 ## Next goals
 
-After Goal 1 works end to end, the next goal adds own production (stage 06, for example a small
-sawmill or workshop), followed by invoicing and accounting (stage 11).
+Each goal is again a vertical cut a real business can use end to end, kept small and assistant-first.
+
+1. **Goal 2: Invoicing and incoming payments** (stages 11, 07): invoice from shipment and service lines,
+   gapless numbers, cancellation as its own document, VAT per rate, open items, payments and bank
+   statement import, supplier invoices checked against purchase order and receipt, export to the tax
+   advisor. No own general ledger. German firms must be able to receive e-invoices since 2025.
+2. **Goal 3: Own production** (stages 06, 08): one BOM with revisions, production order from sales order
+   or stock, material issue, good quantity and scrap; measured quantities for a small sawmill.
+3. **Goal 4: Service and maintenance of delivered machines** (stages 10, 13): installed base by serial
+   number, service orders with hours and spare parts, maintenance reminders, billed through Goal 2.
+4. **Goal 5: Actual costs per order** (stage 09): planned against actual cost and margin per order.
+
+Later, when a customer needs it: quality and complaints (stage 12), Machinery Regulation hints in the
+assistant (stage 15, possibly earlier as a small slice because the regulation applies from 2027-01-20),
+and integrations, data export and localisation (stage 14).
 
 ## How we decide
 
