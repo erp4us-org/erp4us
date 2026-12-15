@@ -5,7 +5,7 @@
 use super::{
     Answer, Grounding, Step, Usage,
     actions::{Candidate, Prepared},
-    cite, perform,
+    cite, delivery, perform,
     tools::{Context, Invocation, Outcome, Tool, order_number},
 };
 use crate::workspace::{
@@ -64,10 +64,14 @@ enum Question {
     OrderMissing(String),
     LatePurchaseOrders,
     ArticleStock(Article),
+    /// When this many pieces of an article could be delivered.
+    DeliveryDate(u32, Article),
+    /// When the goods of a quotation could be delivered.
+    QuotationDeliveryDate(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Article {
+pub(super) enum Article {
     Sku(String),
     Name(String),
 }
@@ -86,12 +90,15 @@ impl Recognized {
             Question::OrderMissing(_) => Tool::SalesOrderByNumber,
             Question::LatePurchaseOrders => Tool::LatePurchaseOrders,
             Question::ArticleStock(_) => Tool::ArticleStock,
+            Question::DeliveryDate(..) | Question::QuotationDeliveryDate(_) => Tool::DeliveryDate,
         }
     }
 
     /// Whether the operator configured the owner this question needs.
     pub(in crate::workspace) fn served(&self, owners: &Owners) -> bool {
         owners.serves(self.primary().owner())
+            && (!matches!(self.question, Question::QuotationDeliveryDate(_))
+                || owners.serves(Tool::QuotationByNumber.owner()))
     }
 }
 
@@ -225,6 +232,15 @@ pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
             question: Question::LatePurchaseOrders,
             language: *language,
         });
+    }
+    if let Some((question, language)) = delivery::question(&original, &lower) {
+        let question = match question {
+            delivery::Asked::Article(quantity, rest) => {
+                Question::DeliveryDate(quantity, article(rest)?)
+            }
+            delivery::Asked::Quotation(number) => Question::QuotationDeliveryDate(number),
+        };
+        return Some(Recognized { question, language });
     }
     if let Some((rest, language)) = after(&original, &lower, ORDER_MISSING) {
         let number = strip_prefix(rest, "nr. ").unwrap_or(rest);
@@ -370,7 +386,7 @@ impl Run<'_> {
     }
 
     /// The first read of an answer: without it there is nothing to say.
-    async fn primary(
+    pub(super) async fn primary(
         &mut self,
         tool: Tool,
         arguments: Value,
@@ -427,6 +443,12 @@ pub(in crate::workspace) async fn answer(
         Question::OrderMissing(number) => order_missing(&mut run, &number).await?,
         Question::LatePurchaseOrders => late_purchase_orders(&mut run).await?,
         Question::ArticleStock(article) => article_stock(&mut run, article).await?,
+        Question::DeliveryDate(quantity, article) => {
+            delivery::for_article(&mut run, quantity, article).await?;
+        }
+        Question::QuotationDeliveryDate(number) => {
+            delivery::for_quotation(&mut run, &number).await?;
+        }
     }
     Ok(run.finish())
 }

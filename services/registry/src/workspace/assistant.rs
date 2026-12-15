@@ -7,6 +7,7 @@
 //! The model never grants authorization, never writes, never sees credentials or
 //! scope, and never reaches a database.
 mod actions;
+mod delivery;
 mod process;
 mod tools;
 

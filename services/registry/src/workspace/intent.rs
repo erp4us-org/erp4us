@@ -58,7 +58,19 @@ pub(super) enum Catalog {
     StockImport,
     /// Prepare cancelling the open rest of a partly shipped Sales order.
     OrderRemainderCancellation,
+    /// When goods could be delivered, from stock, open purchase orders and lead times.
+    DeliveryDate,
+    /// Prepare setting the delivery date of a Sales order to the proposed date.
+    OrderDeliveryDate,
 }
+
+/// What Procurement needs to propose a delivery date: the grants of the purchase proposal.
+const DELIVERY_DATE_READS: &[&str] = &[
+    "procurement.purchase-order.read",
+    "inventory.reservation.read",
+    "master-data.article.read",
+    "master-data.partner.read",
+];
 
 impl Catalog {
     pub(super) const fn permissions(self) -> &'static [&'static str] {
@@ -120,6 +132,15 @@ impl Catalog {
             ],
             Self::StockImport => &["inventory.stock-correction.write"],
             Self::OrderRemainderCancellation => &["sales.order.cancel", "sales.order.read"],
+            Self::DeliveryDate => DELIVERY_DATE_READS,
+            Self::OrderDeliveryDate => &[
+                "sales.order.change",
+                "sales.order.read",
+                "procurement.purchase-order.read",
+                "inventory.reservation.read",
+                "master-data.article.read",
+                "master-data.partner.read",
+            ],
         }
     }
 
@@ -148,7 +169,9 @@ impl Catalog {
             | Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
-            | Self::OrderRemainderCancellation => None,
+            | Self::OrderRemainderCancellation
+            | Self::DeliveryDate
+            | Self::OrderDeliveryDate => None,
         }
     }
 }

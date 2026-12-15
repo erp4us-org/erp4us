@@ -385,6 +385,32 @@ impl Owners {
         }
     }
 
+    /// One authorized read whose question is a JSON body (a `POST` that writes nothing at the
+    /// owner), with the same outcomes as [`Self::get`].
+    pub(super) async fn ask(
+        &self,
+        owner: Owner,
+        path: &str,
+        body: &Value,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<Option<Value>, StatusCode> {
+        let target = self.address(owner).ok_or(UNAVAILABLE)?;
+        let body = serde_json::to_vec(body).map_err(|_| UNAVAILABLE)?;
+        let request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        match observe(target, request, body.into(), scope, bearer).await {
+            Ok(data) => Ok(Some(data)),
+            Err(StatusCode::NOT_FOUND) => Ok(None),
+            Err(
+                status @ (StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::CONFLICT
+                | StatusCode::UNPROCESSABLE_ENTITY),
+            ) => Err(status),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
     /// An authorized read of an owner list that is a bare JSON array, as `{"items": [...]}`.
     pub(super) async fn get_items(
         &self,
