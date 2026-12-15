@@ -420,7 +420,7 @@ impl Store {
                 index(doc! {"tenantId": 1, "organizationId": 1, "state": 1, "confirmedDate": 1}),
                 index(doc! {"tenantId": 1, "organizationId": 1, "issued.number": 1}),
                 IndexModel::builder()
-                    .keys(doc! {"tenantId": 1, "events.pending": 1, "_id": 1})
+                    .keys(doc! {"events.pending": 1, "_id": 1})
                     .options(
                         mongodb::options::IndexOptions::builder()
                             .partial_filter_expression(doc! {"events.pending": true})
@@ -1026,10 +1026,10 @@ impl Store {
     }
 
     /// The order with the oldest unpublished event in the tenant.
-    pub(crate) async fn next_event(&self, tenant: Uuid) -> Result<Option<Pending>, Failure> {
+    pub(crate) async fn next_event(&self) -> Result<Option<Pending>, Failure> {
         self.orders
             .clone_with_type::<Pending>()
-            .find_one(doc! {"tenantId": tenant.to_string(), "events.pending": true})
+            .find_one(doc! {"events.pending": true})
             .projection(doc! {"_id": 1, "tenantId": 1, "organizationId": 1, "events": 1})
             .sort(doc! {"_id": 1})
             .max_time(DB_TIMEOUT)

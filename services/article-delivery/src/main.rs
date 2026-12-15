@@ -12,13 +12,12 @@ use std::{
     env, io,
     time::{Duration, Instant},
 };
-use uuid::{Uuid, uuid};
+use uuid::Uuid;
 
 mod settings;
 
 const LEGACY_SUBJECT: &str = "business.master-data.article.registered.v1";
 const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-const LOCAL_TENANT: Uuid = uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5");
 const CONSUMER: &str = "article-receipts";
 const PAUSE: Duration = Duration::from_secs(1);
 const RECEIPT_RETRY_DELAYS: [Duration; 3] = [
@@ -237,23 +236,13 @@ async fn run(role: &str, sequence: Option<u64>) -> Result<()> {
         return replay(&js, &mongo.database("article_receipts"), sequence).await;
     }
     if role == "relay" {
-        let tenant = match env::var("ARTICLE_RELAY_TENANT") {
-            Ok(value) => Some(
-                Uuid::parse_str(&value)
-                    .ok()
-                    .filter(|uuid| !uuid.is_nil())
-                    .ok_or_else(|| io::Error::other("Invalid ARTICLE_RELAY_TENANT"))?,
-            ),
-            Err(env::VarError::NotPresent) => None,
-            Err(error) => return Err(error.into()),
-        };
         let fallback =
             env::var("HEARTBEAT_SECONDS").map_or(Ok(15), |value| settings::period(&value))?;
         let db = mongo.database("master_data");
         let settings = settings::Settings::new(&db, fallback);
         let (period, updates) = tokio::sync::watch::channel(None);
         tokio::select! {
-            result = relay(&js, db.collection("outbox"), tenant, diagnostic_codes) => result,
+            result = relay(&js, db.collection("outbox"), diagnostic_codes) => result,
             result = settings.serve(&nats) => result,
             _ = settings.refresh(&js, period) => Ok(()),
             _ = heartbeat(&nats, updates) => Ok(()),
@@ -449,24 +438,22 @@ async fn provision(js: &JetStream) -> Result<()> {
             return Err(ReplayDenied("Stream settings differ from the declared policy").into());
         }
     }
-    let subject = Payload::ROUTE.subject(1, Scope::Tenant(LOCAL_TENANT), 1)?;
+    // Every tenant's registrations; an existing single-tenant durable is widened in place.
+    let subject = Payload::ROUTE.all_scopes(1, 1)?;
     let durable = js
         .get_stream(STREAM)
         .await?
-        .get_or_create_consumer(
-            CONSUMER,
-            consumer::pull::Config {
-                durable_name: Some(CONSUMER.into()),
-                filter_subject: subject,
-                ack_policy: consumer::AckPolicy::Explicit,
-                ack_wait: Duration::from_secs(15),
-                max_ack_pending: 1,
-                ..Default::default()
-            },
-        )
+        .create_consumer(consumer::pull::Config {
+            durable_name: Some(CONSUMER.into()),
+            filter_subject: subject.clone(),
+            ack_policy: consumer::AckPolicy::Explicit,
+            ack_wait: Duration::from_secs(15),
+            max_ack_pending: 1,
+            ..Default::default()
+        })
         .await?;
     let actual = &durable.cached_info().config;
-    if actual.filter_subject != Payload::ROUTE.subject(1, Scope::Tenant(LOCAL_TENANT), 1)?
+    if actual.filter_subject != subject
         || !actual.filter_subjects.is_empty()
         || actual.ack_policy != consumer::AckPolicy::Explicit
         || actual.max_ack_pending != 1
@@ -479,14 +466,10 @@ async fn provision(js: &JetStream) -> Result<()> {
     Ok(())
 }
 
-async fn relay(
-    js: &JetStream,
-    outbox: Collection<Document>,
-    tenant: Option<Uuid>,
-    diagnostic_codes: bool,
-) -> Result<()> {
+/// Publishes the outbox of every tenant; each event goes to its own tenant's subject.
+async fn relay(js: &JetStream, outbox: Collection<Document>, diagnostic_codes: bool) -> Result<()> {
     loop {
-        match publish_next(js, &outbox, tenant).await {
+        match publish_next(js, &outbox).await {
             Ok(true) => continue,
             Ok(false) => {}
             Err(_) if diagnostic_codes => eprintln!("erp4us-diagnostic-v1 relay_delivery_delayed"),
@@ -496,16 +479,8 @@ async fn relay(
     }
 }
 
-async fn publish_next(
-    js: &JetStream,
-    outbox: &Collection<Document>,
-    tenant: Option<Uuid>,
-) -> Result<bool> {
-    let mut filter =
-        doc! {"publishedAt": {"$exists": false}, "deliveryRejectedAt": {"$exists": false}};
-    if let Some(tenant) = tenant {
-        filter.insert("tenantId", tenant.to_string());
-    }
+async fn publish_next(js: &JetStream, outbox: &Collection<Document>) -> Result<bool> {
+    let filter = doc! {"publishedAt": {"$exists": false}, "deliveryRejectedAt": {"$exists": false}};
     let Some(mut envelope) = outbox
         .find_one(filter)
         .sort(doc! {"timestamp": 1, "_id": 1})
@@ -563,9 +538,14 @@ async fn consume(js: &JetStream, db: mongodb::Database) -> Result<()> {
         let entry = match event {
             Ok(event) => {
                 if info.delivered <= MAX_RECEIPT_DELIVERIES
+                    // Idempotent per tenant: the same message ID of another tenant collides on
+                    // `_id`, is not recorded and ends in quarantine.
                     && persist(
                         &receipts,
-                        event.envelope.message_id.to_string(),
+                        doc! {
+                            "_id": event.envelope.message_id.to_string(),
+                            "tenantId": event.tenant.to_string(),
+                        },
                         event.receipt(),
                     )
                     .await
@@ -594,9 +574,13 @@ async fn consume(js: &JetStream, db: mongodb::Database) -> Result<()> {
             }
             _ => doc! {"reason": "invalid ArticleRegistered envelope"},
         };
-        if persist(&quarantine, quarantine_key(info.stream_sequence), entry)
-            .await
-            .is_ok()
+        if persist(
+            &quarantine,
+            doc! {"_id": quarantine_key(info.stream_sequence)},
+            entry,
+        )
+        .await
+        .is_ok()
         {
             message.ack_with(AckKind::Term).await?;
         } else {
@@ -619,9 +603,9 @@ fn receipt_retry_delay(delivered: i64) -> Option<Duration> {
     RECEIPT_RETRY_DELAYS.get(index).copied()
 }
 
-async fn persist(collection: &Collection<Document>, key: String, data: Document) -> Result<()> {
+async fn persist(collection: &Collection<Document>, key: Document, data: Document) -> Result<()> {
     collection
-        .update_one(doc! {"_id": key}, doc! {"$setOnInsert": data})
+        .update_one(key, doc! {"$setOnInsert": data})
         .upsert(true)
         .await?;
     Ok(())

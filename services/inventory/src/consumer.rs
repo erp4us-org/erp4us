@@ -1,9 +1,9 @@
-use crate::preview::{self, Rule, Warehouse};
+use crate::preview::{self, Rule, Warehouse, Warehouses};
 use crate::sales_order;
 use crate::values::{CountUnit, counted, whole_count};
 use erp4us_messaging::{
     AckKind, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, HeaderMap, Kind,
-    Layer, Route, Scope, Subject, consumer, stream,
+    Layer, Route, Subject, consumer, stream,
 };
 use erp4us_values::Quantity;
 use futures_util::StreamExt;
@@ -441,15 +441,47 @@ fn allowed(warehouse: Warehouse, header: &Header<'_>, fact: &OrderFact) -> bool 
             .is_some_and(|actor| Uuid::parse_str(actor).is_ok_and(|id| !id.is_nil()))
 }
 
-/// Every Sales order subject this consumer reads for the warehouse tenant.
-fn filter_subjects(warehouse: Warehouse) -> Result<Vec<String>, Error> {
-    let scope = Scope::Tenant(warehouse.tenant);
+/// Every Sales order subject this consumer reads, of every tenant.
+fn filter_subjects() -> Result<Vec<String>, Error> {
     Ok(vec![
-        ConfirmedOrder::ROUTE.subject(1, scope, 1)?,
-        OrderConfirmed::ROUTE.subject(1, scope, 2)?,
-        OrderChanged::ROUTE.subject(1, scope, 1)?,
-        OrderCancelled::ROUTE.subject(1, scope, 1)?,
+        ConfirmedOrder::ROUTE.all_scopes(1, 1)?,
+        OrderConfirmed::ROUTE.all_scopes(1, 2)?,
+        OrderChanged::ROUTE.all_scopes(1, 1)?,
+        OrderCancelled::ROUTE.all_scopes(1, 1)?,
     ])
+}
+
+/// The fact and the warehouse of its company, if the event is a permitted Sales fact. The
+/// company is the subject's tenant (equal to the envelope's, checked by decoding) and the
+/// envelope's organization.
+async fn resolve(
+    db: &mongodb::Database,
+    warehouses: Warehouses,
+    event: &SalesEvent,
+) -> mongodb::error::Result<Option<(Warehouse, OrderFact)>> {
+    let header = event.header();
+    let (Some(tenant), Some(organization)) = (header.tenant_id, header.organization_id) else {
+        return Ok(None);
+    };
+    let Some(warehouse) = warehouses.of(db, tenant, organization).await? else {
+        return Ok(None);
+    };
+    Ok(permitted(warehouse, event).map(|fact| (warehouse, fact)))
+}
+
+/// What became of one delivery.
+pub(super) enum Step {
+    Done,
+    Retry,
+    Quarantine(&'static str),
+}
+
+/// The redelivery delay of a failed attempt, until the retries are used up.
+pub(super) fn retry_delay(delivered: i64) -> Option<Duration> {
+    usize::try_from(delivered.saturating_sub(1))
+        .ok()
+        .and_then(|index| RETRY.get(index))
+        .map(|seconds| Duration::from_secs(*seconds))
 }
 
 async fn connect(user: &str) -> io::Result<Connection> {
@@ -490,10 +522,10 @@ fn matches_policy(actual: &consumer::Config, filters: &[String]) -> bool {
         && actual.max_deliver == -1
 }
 
-/// Creates the durable, or widens an existing one from the v1 confirmation subject to every
-/// Sales order subject. The durable name and its position stay.
-pub(super) async fn provision(warehouse: Warehouse) -> io::Result<()> {
-    let filters = filter_subjects(warehouse).map_err(unavailable)?;
+/// Creates the durable, or widens an existing one to every Sales order subject of every
+/// tenant. The durable name and its position stay.
+pub(super) async fn provision() -> io::Result<()> {
+    let filters = filter_subjects().map_err(unavailable)?;
     let broker = connect("provisioner").await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
     let stream = jetstream
@@ -511,10 +543,11 @@ pub(super) async fn provision(warehouse: Warehouse) -> io::Result<()> {
         ));
     }
     // Purchase orders raised for Sales orders: the goods the warehouse expects.
-    crate::order_receipt::events::provision(warehouse).await
+    crate::order_receipt::events::provision().await
 }
 
-pub(super) async fn consume(warehouse: Warehouse) -> io::Result<()> {
+/// Applies the Sales order events of every company Inventory serves, each in its own warehouse.
+pub(super) async fn consume(warehouses: Warehouses) -> io::Result<()> {
     let db = preview::open().await?;
     let broker = connect("inventory_sales").await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
@@ -534,39 +567,42 @@ pub(super) async fn consume(warehouse: Warehouse) -> io::Result<()> {
     while let Some(message) = messages.next().await {
         let message = message.map_err(unavailable)?;
         let info = message.info().map_err(unavailable)?;
-        let fact = message
-            .headers
-            .as_ref()
-            .and_then(|headers| {
-                SalesEvent::decode(message.subject.as_str(), headers, &message.payload)
-            })
-            .and_then(|event| permitted(warehouse, &event));
-        let reason = match fact {
-            Some(fact) => match sales_order::apply(&db, warehouse, &fact).await {
-                Ok(_) => {
-                    message.double_ack().await.map_err(unavailable)?;
-                    continue;
-                }
+        let event = message.headers.as_ref().and_then(|headers| {
+            SalesEvent::decode(message.subject.as_str(), headers, &message.payload)
+        });
+        let resolved = match &event {
+            Some(event) => resolve(&db, warehouses, event).await,
+            None => Ok(None),
+        };
+        let step = match resolved {
+            Ok(Some((warehouse, fact))) => match sales_order::apply(&db, warehouse, &fact).await {
+                Ok(_) => Step::Done,
                 Err(error) => match error.get_custom::<Rule>() {
                     Some(Rule::ConflictingLine | Rule::ConflictingMessage) => {
-                        "conflicting-confirmation"
+                        Step::Quarantine("conflicting-confirmation")
                     }
-                    _ => {
-                        let delay = usize::try_from(info.delivered.saturating_sub(1))
-                            .ok()
-                            .and_then(|index| RETRY.get(index));
-                        if let Some(delay) = delay {
-                            message
-                                .ack_with(AckKind::Nak(Some(Duration::from_secs(*delay))))
-                                .await
-                                .map_err(unavailable)?;
-                            continue;
-                        }
-                        "inventory-retry-exhausted"
-                    }
+                    _ => Step::Retry,
                 },
             },
-            None => "invalid-or-forbidden-envelope",
+            Ok(None) => Step::Quarantine("invalid-or-forbidden-envelope"),
+            Err(_) => Step::Retry,
+        };
+        let reason = match step {
+            Step::Done => {
+                message.double_ack().await.map_err(unavailable)?;
+                continue;
+            }
+            Step::Retry => match retry_delay(info.delivered) {
+                Some(delay) => {
+                    message
+                        .ack_with(AckKind::Nak(Some(delay)))
+                        .await
+                        .map_err(unavailable)?;
+                    continue;
+                }
+                None => "inventory-retry-exhausted",
+            },
+            Step::Quarantine(reason) => reason,
         };
         let key = format!("{STREAM}:{}", info.stream_sequence);
         let quarantine = db.collection::<mongodb::bson::Document>("sales_quarantine");
@@ -662,7 +698,12 @@ mod tests {
             organization: confirmed.organization_id.unwrap(),
             id: Uuid::nil(),
         };
-        let filters = filter_subjects(warehouse).unwrap();
+        let tenant = confirmed.tenant_id.unwrap().to_string();
+        let filters: Vec<String> = filter_subjects()
+            .unwrap()
+            .into_iter()
+            .map(|filter| filter.replace('*', &tenant))
+            .collect();
         assert!(subjects.iter().all(|subject| filters.contains(subject)));
         assert_eq!(filters.len(), 4);
         let facts: Vec<OrderFact> = [

@@ -50,7 +50,7 @@ checks call Master Data (`master-data:8080`) with the caller's bearer, so the ca
 | Variable | Used by | Meaning |
 |---|---|---|
 | `PROCUREMENT_MONGO_URI` | all | MongoDB (replica set, own `procurement` database) |
-| `PROCUREMENT_TENANT_ID`, `PROCUREMENT_ORGANIZATION_ID` | workers, stdin adapter | Scope the worker serves |
+| `PROCUREMENT_TENANT_ID`, `PROCUREMENT_ORGANIZATION_ID` | `provision-consumer`, `consume` (material plans), stdin adapter | Scope of the material plan worker; the purchase order relay and the receipt worker serve every tenant |
 | `ERP4US_IDENTITY_POLICY`, `ERP4US_ISSUER_JWKS` | serve | Grants and token verification keys |
 | `PROCUREMENT_COUNT_UNIT` | all | Unit of whole-piece lines (default `EA`); must match Sales and Inventory |
 | `ERP4US_BIND` / `ERP4US_PROCUREMENT_PORT` | serve | Listen address (default `127.0.0.1:8094`) |

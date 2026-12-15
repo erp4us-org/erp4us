@@ -117,7 +117,7 @@ pub(crate) async fn indexes(db: &Database) -> Result<()> {
     shipments(db)
         .create_indexes([
             IndexModel::builder()
-                .keys(doc! {"_id.tenantId": 1, "pending": 1, "shippedAt": 1})
+                .keys(doc! {"pending": 1, "shippedAt": 1})
                 .options(
                     IndexOptions::builder()
                         .partial_filter_expression(doc! {"pending": true})
@@ -514,10 +514,10 @@ async fn of_order(
         .await
 }
 
-/// The oldest shipment with an unpublished event in the tenant.
-async fn next_event(db: &Database, tenant: Uuid) -> Result<Option<Shipment>> {
+/// The oldest shipment with an unpublished event, of any tenant.
+async fn next_event(db: &Database) -> Result<Option<Shipment>> {
     shipments(db)
-        .find_one(doc! {"_id.tenantId": tenant.to_string(), "pending": true})
+        .find_one(doc! {"pending": true})
         .sort(doc! {"shippedAt": 1})
         .await
 }

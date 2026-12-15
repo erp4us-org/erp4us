@@ -10,7 +10,7 @@ use super::{
     Pieces,
     store::{self, Failure, Line, Received},
 };
-use crate::{Scope, configured_scope, drafts, required, terms_store::WriteGuard};
+use crate::{Scope, drafts, required, terms_store::WriteGuard};
 use erp4us_messaging::{
     Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer,
     Outcome, Quarantine, Route, Scope as Subject, Version, Worker, consumer,
@@ -322,7 +322,8 @@ async fn open_store() -> io::Result<(drafts::Store, store::Store)> {
     Ok((drafts, orders))
 }
 
-/// Publishes the order purchase outbox of the configured tenant.
+/// Publishes the order purchase outbox of every tenant; each event goes to its own tenant's
+/// subject.
 pub(crate) async fn relay() -> io::Result<()> {
     #[derive(Debug)]
     enum Stage {
@@ -333,7 +334,6 @@ pub(crate) async fn relay() -> io::Result<()> {
         Mark,
     }
 
-    let scope = configured_scope().map_err(io::Error::other)?;
     let (_drafts, orders) = open_store().await?;
     let broker = connect("procurement_relay", "_INBOX.procurement-relay", true).await?;
     let jetstream = broker.jetstream(PUBLISH_TIMEOUT);
@@ -341,11 +341,7 @@ pub(crate) async fn relay() -> io::Result<()> {
     let mut backoff = idle;
     loop {
         let result: Result<bool, Stage> = async {
-            let Some(pending) = orders
-                .next_event(scope.tenant_id)
-                .await
-                .map_err(|_| Stage::Read)?
-            else {
+            let Some(pending) = orders.next_event().await.map_err(|_| Stage::Read)? else {
                 return Ok(false);
             };
             let event = outgoing(&pending).map_err(|_| Stage::Invalid)?;
@@ -415,8 +411,9 @@ contract!(
     }
 );
 
-fn receipt_subject(scope: Scope) -> Result<String, Error> {
-    PurchaseReceiptRecorded::ROUTE.subject(1, Subject::Tenant(scope.tenant_id), 1)
+/// Inventory's receipts of every tenant.
+fn receipt_filter() -> Result<String, Error> {
+    PurchaseReceiptRecorded::ROUTE.all_scopes(1, 1)
 }
 
 fn durable_config(filter: String) -> consumer::pull::Config {
@@ -432,9 +429,10 @@ fn durable_config(filter: String) -> consumer::pull::Config {
     }
 }
 
-/// Creates the durable that reads Inventory's receipts of the configured tenant.
-pub(crate) async fn provision(scope: Scope) -> io::Result<()> {
-    let filter = receipt_subject(scope).map_err(|_| io::Error::other("Invalid receipt subject"))?;
+/// Creates the durable that reads Inventory's receipts of every tenant. An existing
+/// single-tenant durable is widened in place and keeps its position.
+pub(crate) async fn provision() -> io::Result<()> {
+    let filter = receipt_filter().map_err(|_| io::Error::other("Invalid receipt subject"))?;
     let broker = connect("provisioner", "_INBOX.procurement-receipts", false).await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
     let stream = jetstream
@@ -443,7 +441,7 @@ pub(crate) async fn provision(scope: Scope) -> io::Result<()> {
         .await
         .map_err(|_| io::Error::other("Procurement broker operation unavailable"))?;
     let durable: consumer::PullConsumer = stream
-        .get_or_create_consumer(DURABLE, durable_config(filter.clone()))
+        .create_consumer(durable_config(filter.clone()))
         .await
         .map_err(|_| io::Error::other("Procurement broker operation unavailable"))?;
     let actual = &durable.cached_info().config;
@@ -461,19 +459,20 @@ pub(crate) async fn provision(scope: Scope) -> io::Result<()> {
 
 const INVALID: &str = "invalid-or-forbidden-envelope";
 
-/// The receipt, if the decoded event is an Inventory fact for this scope.
-fn permitted(
-    scope: Scope,
-    event: Envelope<PurchaseReceiptRecorded>,
-) -> Option<PurchaseReceiptRecorded> {
+/// The receipt and its scope, if the decoded event is an Inventory fact. The scope is the
+/// subject's tenant (equal to the envelope's, checked by decoding) and the envelope's
+/// organization; the purchase order is then looked up in that scope only.
+fn permitted(event: Envelope<PurchaseReceiptRecorded>) -> Option<(Scope, PurchaseReceiptRecorded)> {
+    let scope = Scope {
+        tenant_id: event.tenant_id?,
+        organization_id: event.organization_id?,
+    };
     (event.source_service == INVENTORY
-        && event.tenant_id == Some(scope.tenant_id)
-        && event.organization_id == Some(scope.organization_id)
         && event
             .actor
             .as_ref()
             .is_some_and(|actor| Uuid::parse_str(&actor.id).is_ok_and(|id| !id.is_nil())))
-    .then_some(event.payload)
+    .then_some((scope, event.payload))
 }
 
 /// What to do with one receipt once it was applied or refused.
@@ -491,9 +490,8 @@ fn worker() -> Worker<'static> {
     Worker::new(STREAM, DURABLE, &BACKOFF).invalid_reason(INVALID)
 }
 
-/// Records Inventory's receipts on the purchase orders of the configured scope.
+/// Records Inventory's receipts on the purchase orders of the receipt's own scope.
 pub(crate) async fn consume_receipts() -> io::Result<()> {
-    let scope = configured_scope().map_err(io::Error::other)?;
     let (drafts, orders) = open_store().await?;
     let guard = WriteGuard::open(drafts.database()).await?;
     let broker = connect(
@@ -507,7 +505,7 @@ pub(crate) async fn consume_receipts() -> io::Result<()> {
         .run::<PurchaseReceiptRecorded>(
             &jetstream,
             async |received| {
-                let Some(receipt) = permitted(scope, received.envelope) else {
+                let Some((scope, receipt)) = permitted(received.envelope) else {
                     return Outcome::Quarantine(INVALID);
                 };
                 outcome(
@@ -695,5 +693,31 @@ mod tests {
         assert!(receipt(2, 5).validate().is_ok());
         assert!(receipt(3, 2).validate().is_err());
         assert!(receipt(0, 2).validate().is_err());
+    }
+
+    #[test]
+    fn a_receipt_is_read_in_the_scope_of_its_envelope() {
+        let example = include_str!(
+            "../../../../contracts/examples/nats/inventory-purchase-receipt-recorded-v1.json"
+        );
+        let event: Envelope<PurchaseReceiptRecorded> = serde_json::from_str(example).unwrap();
+        let tenant = event.tenant_id.unwrap();
+        let organization = event.organization_id;
+        let payload = event.payload.clone();
+        assert_eq!(
+            receipt_filter().unwrap().replace('*', &tenant.to_string()),
+            event.message_type
+        );
+        let (scope, receipt) = permitted(event).unwrap();
+        assert_eq!(scope.tenant_id, tenant);
+        assert_eq!(Some(scope.organization_id), organization);
+        assert_eq!(receipt, payload);
+        let mut other: Envelope<PurchaseReceiptRecorded> = serde_json::from_str(example).unwrap();
+        other.source_service = "erp4us.sales".into();
+        assert!(permitted(other).is_none());
+        let mut unscoped: Envelope<PurchaseReceiptRecorded> =
+            serde_json::from_str(example).unwrap();
+        unscoped.organization_id = None;
+        assert!(permitted(unscoped).is_none());
     }
 }

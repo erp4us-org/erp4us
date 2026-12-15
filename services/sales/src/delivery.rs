@@ -350,6 +350,7 @@ pub(crate) fn envelope<T: Contract>(
     Ok(event)
 }
 
+/// Publishes the outbox of every tenant; each event goes to its own tenant's subject.
 pub(crate) async fn relay(orders: Store) -> io::Result<()> {
     #[derive(Debug)]
     enum Stage {
@@ -360,10 +361,6 @@ pub(crate) async fn relay(orders: Store) -> io::Result<()> {
         Mark,
     }
 
-    let tenant = Uuid::parse_str(&required("SALES_RELAY_TENANT")?)
-        .ok()
-        .filter(|id| !id.is_nil())
-        .ok_or_else(|| io::Error::other("Invalid Sales relay tenant"))?;
     let broker = Connection::connect(
         &required("NATS_URL")?,
         ConnectOptions::with_user_and_password("sales_relay".into(), required("NATS_PASSWORD")?)
@@ -380,7 +377,7 @@ pub(crate) async fn relay(orders: Store) -> io::Result<()> {
         let result: Result<bool, Stage> = async {
             let mut sent = false;
             // Confirmations first: a change event waits for its order's confirmation.
-            if let Some(pending) = orders.next_event(tenant).await.map_err(|_| Stage::Read)? {
+            if let Some(pending) = orders.next_event().await.map_err(|_| Stage::Read)? {
                 let envelope = pending.envelope().map_err(|_| Stage::Invalid)?;
                 timeout(PUBLISH_TIMEOUT, envelope.publish(&jetstream))
                     .await
@@ -389,11 +386,7 @@ pub(crate) async fn relay(orders: Store) -> io::Result<()> {
                 orders.mark_sent(&pending).await.map_err(|_| Stage::Mark)?;
                 sent = true;
             }
-            if let Some(pending) = orders
-                .next_change_event(tenant)
-                .await
-                .map_err(|_| Stage::Read)?
-            {
+            if let Some(pending) = orders.next_change_event().await.map_err(|_| Stage::Read)? {
                 let envelope = pending.envelope().map_err(|_| Stage::Invalid)?;
                 timeout(PUBLISH_TIMEOUT, envelope.publish(&jetstream))
                     .await
@@ -405,10 +398,7 @@ pub(crate) async fn relay(orders: Store) -> io::Result<()> {
                     .map_err(|_| Stage::Mark)?;
                 sent = true;
             }
-            if let Some(pending) = partial::pending(&orders, tenant)
-                .await
-                .map_err(|_| Stage::Read)?
-            {
+            if let Some(pending) = partial::pending(&orders).await.map_err(|_| Stage::Read)? {
                 timeout(PUBLISH_TIMEOUT, jetstream.publish(&pending.envelope))
                     .await
                     .map_err(|_| Stage::Timeout)?

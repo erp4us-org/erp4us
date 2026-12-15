@@ -207,7 +207,7 @@ pub(super) async fn index(db: &Database) -> MongoResult<()> {
     orders
         .create_index(
             IndexModel::builder()
-                .keys(doc! {"tenant": 1, "confirmation.events.pending": 1})
+                .keys(doc! {"confirmation.events.pending": 1})
                 .options(
                     IndexOptions::builder()
                         .partial_filter_expression(doc! {"confirmation.events.pending": true})
@@ -505,11 +505,9 @@ pub(crate) struct Pending {
     pub(crate) envelope: Envelope<ConfirmedOrder>,
 }
 
-pub(crate) async fn pending(store: &Store, tenant: Uuid) -> MongoResult<Option<Pending>> {
+pub(crate) async fn pending(store: &Store) -> MongoResult<Option<Pending>> {
     let order = collection(store.database())
-        .find_one(doc! {
-            "tenant": tenant.to_string(), "confirmation.events.pending": true,
-        })
+        .find_one(doc! {"confirmation.events.pending": true})
         .await?;
     order
         .map(|order| {
@@ -519,7 +517,7 @@ pub(crate) async fn pending(store: &Store, tenant: Uuid) -> MongoResult<Option<P
                 .and_then(|saved| saved.events.iter().find(|fact| fact.pending))
                 .ok_or_else(|| Error::custom("Missing pending partial order event"))?;
             let envelope = order.event(fact)?;
-            if envelope.tenant_id != Some(tenant) {
+            if envelope.tenant_id.map(|id| id.to_string()).as_ref() != Some(&order.tenant) {
                 return Err(Error::custom("Partial order outbox scope"));
             }
             Ok(Pending {

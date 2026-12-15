@@ -59,7 +59,7 @@ what is still to ship; Sales order changes to a shipped line are blocked.
 | Variable | Meaning |
 |---|---|
 | `INVENTORY_MONGO_URI` | MongoDB (replica set, own `inventory` database) |
-| `INVENTORY_TENANT_ID`, `INVENTORY_ORGANIZATION_ID`, `INVENTORY_WAREHOUSE_ID` | Scope for workers, seed and stock-threshold |
+| `INVENTORY_TENANT_ID`, `INVENTORY_ORGANIZATION_ID`, `INVENTORY_WAREHOUSE_ID` | The default company and its warehouse (seed, stock-threshold, plan relay). The Sales order and purchase order workers serve every company: this one in its configured warehouse, any other in its one active warehouse from `/v1/inventory/warehouses`; the receipt relay publishes every tenant |
 | `ERP4US_IDENTITY_POLICY`, `ERP4US_ISSUER_JWKS` | Grants and token verification keys |
 | `ERP4US_BIND` | Listen address (default `127.0.0.1:8093`) |
 | `NATS_URL`, `NATS_PASSWORD` | Broker connection (workers and relays only) |

@@ -51,9 +51,10 @@ def acked(sequence):
 
 
 def check_broker_permissions():
-    foreign = SUBJECT.replace(TENANT, OTHER_TENANT)
+    # The plan relay may publish plans of every tenant, but no other event type.
+    other_type = SUBJECT.replace(TENANT, OTHER_TENANT).replace("material-plan.netted", "purchase-receipt.recorded")
     for user, password, denied_publish in (
-        ("inventory_plan_relay", "DEV_NATS_INVENTORY_PLAN_PASSWORD", foreign),
+        ("inventory_plan_relay", "DEV_NATS_INVENTORY_PLAN_PASSWORD", other_type),
         ("procurement_inventory", "DEV_NATS_PROCUREMENT_PASSWORD", SUBJECT),
     ):
         denied_admin = "$JS.API.STREAM.NAMES"

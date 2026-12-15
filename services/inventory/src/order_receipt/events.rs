@@ -2,8 +2,8 @@
 //! consumer of the one and the relay of the other.
 use super::{Applied, ConflictingMessage, MAX_LINES, MAX_PIECES, PurchaseFact};
 use crate::{
-    consumer::valid_date,
-    preview::{self, Warehouse},
+    consumer::{Step, retry_delay, valid_date},
+    preview::{self, Warehouses},
     values::counted,
 };
 use erp4us_messaging::{
@@ -24,7 +24,6 @@ const DURABLE: &str = "inventory-purchase-orders-v1";
 const PROCUREMENT: &str = "erp4us.procurement";
 const SOURCE: &str = "erp4us.inventory";
 const ACK_WAIT: Duration = Duration::from_secs(30);
-const RETRY: [u64; 4] = [1, 2, 4, 8];
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn valid_item(sku: &str, revision: Option<&str>) -> bool {
@@ -237,22 +236,19 @@ pub(super) fn recorded(
     Ok(event)
 }
 
-/// A purchase order event as Inventory applies it, if it is a valid Procurement fact for the
-/// warehouse's tenant and organization.
-fn permitted(
-    warehouse: Warehouse,
-    subject: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Option<(Uuid, PurchaseFact)> {
-    fn header<T: Contract>(warehouse: Warehouse, event: &Envelope<T>) -> bool {
-        event.source_service == PROCUREMENT
-            && event.tenant_id == Some(warehouse.tenant)
-            && event.organization_id == Some(warehouse.organization)
+/// The company (tenant, organization) of a purchase order event and the event as Inventory
+/// applies it, if it is a valid Procurement fact. The tenant is the subject's (equal to the
+/// envelope's, checked by decoding); the organization is the envelope's.
+type Scoped = ((Uuid, Uuid), Uuid, PurchaseFact);
+
+fn permitted(subject: &str, headers: &HeaderMap, body: &[u8]) -> Option<Scoped> {
+    fn header<T: Contract>(event: &Envelope<T>) -> Option<(Uuid, Uuid)> {
+        let valid = event.source_service == PROCUREMENT
             && event
                 .actor
                 .as_ref()
-                .is_some_and(|actor| Uuid::parse_str(&actor.id).is_ok_and(|id| !id.is_nil()))
+                .is_some_and(|actor| Uuid::parse_str(&actor.id).is_ok_and(|id| !id.is_nil()));
+        valid.then_some((event.tenant_id?, event.organization_id?))
     }
     let parsed: erp4us_messaging::Subject = subject.parse().ok()?;
     if parsed.domain != "procurement" || parsed.resource != "purchase-order" {
@@ -262,9 +258,7 @@ fn permitted(
         ("issued", 1) => {
             let event: Envelope<PurchaseOrderIssued> =
                 Envelope::decode(subject, headers, body).ok()?;
-            if !header(warehouse, &event) {
-                return None;
-            }
+            let scope = header(&event)?;
             let order = event.payload;
             let lines = order
                 .lines
@@ -279,6 +273,7 @@ fn permitted(
                 })
                 .collect::<Option<_>>()?;
             Some((
+                scope,
                 event.message_id,
                 PurchaseFact::Issued {
                     purchase_order_id: order.purchase_order_id,
@@ -293,11 +288,10 @@ fn permitted(
         ("cancelled", 1) => {
             let event: Envelope<PurchaseOrderCancelled> =
                 Envelope::decode(subject, headers, body).ok()?;
-            if !header(warehouse, &event) {
-                return None;
-            }
+            let scope = header(&event)?;
             let order = event.payload;
             Some((
+                scope,
                 event.message_id,
                 PurchaseFact::Cancelled {
                     purchase_order_id: order.purchase_order_id,
@@ -311,11 +305,11 @@ fn permitted(
     }
 }
 
-fn filter_subjects(warehouse: Warehouse) -> Result<Vec<String>, Error> {
-    let scope = Scope::Tenant(warehouse.tenant);
+/// Both purchase order subjects, of every tenant.
+fn filter_subjects() -> Result<Vec<String>, Error> {
     Ok(vec![
-        PurchaseOrderIssued::ROUTE.subject(1, scope, 1)?,
-        PurchaseOrderCancelled::ROUTE.subject(1, scope, 1)?,
+        PurchaseOrderIssued::ROUTE.all_scopes(1, 1)?,
+        PurchaseOrderCancelled::ROUTE.all_scopes(1, 1)?,
     ])
 }
 
@@ -349,9 +343,10 @@ fn durable_config(filters: Vec<String>) -> consumer::pull::Config {
     }
 }
 
-/// Creates the durable that reads the warehouse tenant's purchase order events.
-pub(crate) async fn provision(warehouse: Warehouse) -> io::Result<()> {
-    let filters = filter_subjects(warehouse).map_err(unavailable)?;
+/// Creates the durable that reads the purchase order events of every tenant. An existing
+/// single-tenant durable is widened in place and keeps its position.
+pub(crate) async fn provision() -> io::Result<()> {
+    let filters = filter_subjects().map_err(unavailable)?;
     let broker = connect("provisioner", "_INBOX.inventory-purchases", false).await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
     let stream = jetstream
@@ -376,8 +371,9 @@ pub(crate) async fn provision(warehouse: Warehouse) -> io::Result<()> {
     Ok(())
 }
 
-/// Applies purchase order events of the warehouse's scope: the goods to expect.
-pub(crate) async fn consume(warehouse: Warehouse) -> io::Result<()> {
+/// Applies the purchase order events of every company Inventory serves: the goods to expect in
+/// the company's warehouse.
+pub(crate) async fn consume(warehouses: Warehouses) -> io::Result<()> {
     let db = preview::open().await?;
     super::indexes(&db).await.map_err(unavailable)?;
     let broker = connect("inventory_sales", "_INBOX.inventory-purchases", false).await?;
@@ -398,40 +394,44 @@ pub(crate) async fn consume(warehouse: Warehouse) -> io::Result<()> {
     while let Some(message) = messages.next().await {
         let message = message.map_err(unavailable)?;
         let info = message.info().map_err(unavailable)?;
-        let fact = message.headers.as_ref().and_then(|headers| {
-            permitted(
-                warehouse,
-                message.subject.as_str(),
-                headers,
-                &message.payload,
-            )
-        });
-        let reason = match fact {
-            None => "invalid-or-forbidden-envelope",
-            Some((message_id, fact)) => {
-                match super::apply(&db, warehouse, message_id, &fact).await {
-                    Ok(Applied::Applied | Applied::Ignored) => {
-                        message.double_ack().await.map_err(unavailable)?;
-                        continue;
-                    }
-                    Err(error) if error.get_custom::<ConflictingMessage>().is_some() => {
-                        "conflicting-message"
-                    }
-                    Err(_) => {
-                        let delay = usize::try_from(info.delivered.saturating_sub(1))
-                            .ok()
-                            .and_then(|index| RETRY.get(index));
-                        if let Some(delay) = delay {
-                            message
-                                .ack_with(AckKind::Nak(Some(Duration::from_secs(*delay))))
-                                .await
-                                .map_err(unavailable)?;
-                            continue;
+        let fact = message
+            .headers
+            .as_ref()
+            .and_then(|headers| permitted(message.subject.as_str(), headers, &message.payload));
+        let step = match fact {
+            None => Step::Quarantine("invalid-or-forbidden-envelope"),
+            Some(((tenant, organization), message_id, fact)) => {
+                match warehouses.of(&db, tenant, organization).await {
+                    Ok(None) => Step::Quarantine("invalid-or-forbidden-envelope"),
+                    Err(_) => Step::Retry,
+                    Ok(Some(warehouse)) => {
+                        match super::apply(&db, warehouse, message_id, &fact).await {
+                            Ok(Applied::Applied | Applied::Ignored) => Step::Done,
+                            Err(error) if error.get_custom::<ConflictingMessage>().is_some() => {
+                                Step::Quarantine("conflicting-message")
+                            }
+                            Err(_) => Step::Retry,
                         }
-                        "inventory-retry-exhausted"
                     }
                 }
             }
+        };
+        let reason = match step {
+            Step::Done => {
+                message.double_ack().await.map_err(unavailable)?;
+                continue;
+            }
+            Step::Retry => match retry_delay(info.delivered) {
+                Some(delay) => {
+                    message
+                        .ack_with(AckKind::Nak(Some(delay)))
+                        .await
+                        .map_err(unavailable)?;
+                    continue;
+                }
+                None => "inventory-retry-exhausted",
+            },
+            Step::Quarantine(reason) => reason,
         };
         let key = format!("{STREAM}:{}", info.stream_sequence);
         let quarantine = db.collection::<Document>("purchase_order_quarantine");
@@ -459,8 +459,9 @@ pub(crate) async fn consume(warehouse: Warehouse) -> io::Result<()> {
     Err(io::Error::other("Inventory purchase order consumer ended"))
 }
 
-/// Publishes the receipt and shipment events of the warehouse tenant.
-pub(crate) async fn relay(warehouse: Warehouse) -> io::Result<()> {
+/// Publishes the receipt and shipment events of every tenant; each goes to its own tenant's
+/// subject.
+pub(crate) async fn relay() -> io::Result<()> {
     let db = preview::open().await?;
     super::indexes(&db).await.map_err(unavailable)?;
     crate::shipment::indexes(&db).await.map_err(unavailable)?;
@@ -470,17 +471,9 @@ pub(crate) async fn relay(warehouse: Warehouse) -> io::Result<()> {
     let mut backoff = idle;
     loop {
         let result: Result<bool, &'static str> = async {
-            let shipped = crate::shipment::events::relay_next(
-                &db,
-                &jetstream,
-                warehouse.tenant,
-                PUBLISH_TIMEOUT,
-            )
-            .await?;
-            let Some(order) = super::next_event(&db, warehouse.tenant)
-                .await
-                .map_err(|_| "read")?
-            else {
+            let shipped =
+                crate::shipment::events::relay_next(&db, &jetstream, PUBLISH_TIMEOUT).await?;
+            let Some(order) = super::next_event(&db).await.map_err(|_| "read")? else {
                 return Ok(shipped);
             };
             let pending = order
@@ -529,6 +522,7 @@ pub(crate) async fn relay(warehouse: Warehouse) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preview::Warehouse;
 
     const WAREHOUSE: Warehouse = Warehouse {
         tenant: Uuid::from_u128(1),
@@ -570,13 +564,13 @@ mod tests {
     }
 
     #[test]
-    fn reads_both_purchase_order_subjects_of_the_warehouse_tenant() {
-        let filters = filter_subjects(WAREHOUSE).unwrap();
+    fn reads_both_purchase_order_subjects_of_every_tenant() {
+        let filters = filter_subjects().unwrap();
         assert_eq!(
             filters,
             [
-                "v1.business.00000000-0000-0000-0000-000000000001.procurement.event.purchase-order.issued.v1",
-                "v1.business.00000000-0000-0000-0000-000000000001.procurement.event.purchase-order.cancelled.v1",
+                "v1.business.*.procurement.event.purchase-order.issued.v1",
+                "v1.business.*.procurement.event.purchase-order.cancelled.v1",
             ]
         );
     }

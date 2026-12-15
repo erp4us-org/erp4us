@@ -20,7 +20,7 @@ use axum::{
 use erp4us_identity::Scope;
 use erp4us_messaging::{
     AckKind, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, Kind, Layer, Route,
-    Scope as SubjectScope, consumer, stream,
+    consumer, stream,
 };
 use erp4us_values::Quantity;
 use futures_util::StreamExt;
@@ -126,23 +126,9 @@ impl Contract for ShipmentRecorded {
     }
 }
 
-fn subject(scope: Scope) -> Result<String, Error> {
-    ShipmentRecorded::ROUTE.subject(1, SubjectScope::Tenant(scope.tenant), 1)
-}
-
-/// The tenant and organization whose shipments this consumer records.
-fn configured_scope() -> io::Result<Scope> {
-    let id = |key| {
-        Uuid::parse_str(&required(key)?)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .ok_or_else(|| io::Error::other("Invalid Sales shipment scope"))
-    };
-    Ok(Scope {
-        tenant: id("SALES_TENANT_ID")?,
-        organization: id("SALES_ORGANIZATION_ID")?,
-        actor: Uuid::nil(),
-    })
+/// Inventory's shipments of every tenant.
+fn filter() -> Result<String, Error> {
+    ShipmentRecorded::ROUTE.all_scopes(1, 1)
 }
 
 fn unavailable<E>(_: E) -> io::Error {
@@ -173,10 +159,10 @@ fn durable_config(filter: String) -> consumer::pull::Config {
     }
 }
 
-/// Creates the durable that reads Inventory's shipments of the configured tenant.
+/// Creates the durable that reads Inventory's shipments of every tenant. An existing
+/// single-tenant durable is widened in place and keeps its position.
 pub(crate) async fn provision() -> io::Result<()> {
-    let scope = configured_scope()?;
-    let filter = subject(scope).map_err(unavailable)?;
+    let filter = filter().map_err(unavailable)?;
     let broker = connect("provisioner").await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
     let stream = jetstream
@@ -185,7 +171,7 @@ pub(crate) async fn provision() -> io::Result<()> {
         .await
         .map_err(unavailable)?;
     let durable: consumer::PullConsumer = stream
-        .get_or_create_consumer(DURABLE, durable_config(filter.clone()))
+        .create_consumer(durable_config(filter.clone()))
         .await
         .map_err(unavailable)?;
     let actual = &durable.cached_info().config;
@@ -201,22 +187,26 @@ pub(crate) async fn provision() -> io::Result<()> {
     Ok(())
 }
 
-/// The shipment, if it is a valid Inventory fact for this scope.
+/// The shipment and its scope, if it is a valid Inventory fact. The scope is the subject's
+/// tenant (equal to the envelope's, checked by decoding) and the envelope's organization; the
+/// order is then looked up in that scope only.
 fn permitted(
-    scope: Scope,
     subject: &str,
     headers: &erp4us_messaging::HeaderMap,
     body: &[u8],
-) -> Option<ShipmentRecorded> {
+) -> Option<(Scope, ShipmentRecorded)> {
     let event: Envelope<ShipmentRecorded> = Envelope::decode(subject, headers, body).ok()?;
-    (event.source_service == INVENTORY
-        && event.tenant_id == Some(scope.tenant)
-        && event.organization_id == Some(scope.organization)
-        && event
-            .actor
-            .as_ref()
-            .is_some_and(|actor| Uuid::parse_str(&actor.id).is_ok_and(|id| !id.is_nil())))
-    .then_some(event.payload)
+    let actor = event
+        .actor
+        .as_ref()
+        .and_then(|actor| Uuid::parse_str(&actor.id).ok())
+        .filter(|id| !id.is_nil())?;
+    let scope = Scope {
+        tenant: event.tenant_id?,
+        organization: event.organization_id?,
+        actor,
+    };
+    (event.source_service == INVENTORY).then_some((scope, event.payload))
 }
 
 /// What to do with one delivery.
@@ -241,9 +231,8 @@ fn action(delivered: i64, result: Result<Shipped, mongodb::error::Error>) -> Act
     }
 }
 
-/// Records Inventory's shipments on the orders of the configured scope.
+/// Records Inventory's shipments on the orders of the shipment's own scope.
 pub(crate) async fn consume(orders: Store) -> io::Result<()> {
-    let scope = configured_scope()?;
     let broker = connect("sales_inventory").await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
     let stream: stream::Stream<()> = jetstream
@@ -265,12 +254,13 @@ pub(crate) async fn consume(orders: Store) -> io::Result<()> {
     while let Some(message) = messages.next().await {
         let message = message.map_err(unavailable)?;
         let info = message.info().map_err(unavailable)?;
-        let shipment = message.headers.as_ref().and_then(|headers| {
-            permitted(scope, message.subject.as_str(), headers, &message.payload)
-        });
+        let shipment = message
+            .headers
+            .as_ref()
+            .and_then(|headers| permitted(message.subject.as_str(), headers, &message.payload));
         let action = match shipment {
             None => Action::Quarantine("invalid-or-forbidden-envelope"),
-            Some(event) => action(
+            Some((scope, event)) => action(
                 info.delivered,
                 orders
                     .record_shipment(scope, event.sales_order_id, &event.shipment())
@@ -371,12 +361,47 @@ mod tests {
         let shipment = event.payload.shipment();
         assert_eq!(shipment.delivery_note_number, "DN-00000002");
         assert_eq!(shipment.lines[0].shipped_total.to_string(), "2 EA");
-        let scope = Scope {
-            tenant: event.tenant_id.unwrap(),
-            organization: event.organization_id.unwrap(),
-            actor: Uuid::nil(),
-        };
-        assert_eq!(subject(scope).unwrap(), event.message_type);
+        let tenant = event.tenant_id.unwrap().to_string();
+        assert_eq!(filter().unwrap().replace('*', &tenant), event.message_type);
+    }
+
+    #[test]
+    fn the_scope_comes_from_the_subject_and_envelope() {
+        let event = example();
+        let body = serde_json::to_vec(&event).unwrap();
+        let mut headers = erp4us_messaging::HeaderMap::new();
+        for (key, value) in [
+            (
+                "Erp4us-Protocol-Version",
+                event.protocol_version.to_string(),
+            ),
+            ("Erp4us-Schema-Version", event.schema_version.to_string()),
+            ("Erp4us-Service-Version", event.service_version.to_string()),
+            ("Erp4us-Message-Id", event.message_id.to_string()),
+            ("Erp4us-Correlation-Id", event.correlation_id.to_string()),
+            ("Erp4us-Source", event.source_service.clone()),
+            ("Erp4us-Tenant-Id", event.tenant_id.unwrap().to_string()),
+            (
+                "Erp4us-Organization-Id",
+                event.organization_id.unwrap().to_string(),
+            ),
+            ("Content-Type", "application/json".into()),
+            ("Nats-Msg-Id", event.message_id.to_string()),
+        ] {
+            headers.insert(key, value.as_str());
+        }
+        if let Some(causation) = event.causation_id {
+            headers.insert("Erp4us-Causation-Id", causation.to_string().as_str());
+        }
+        let (scope, _) = permitted(&event.message_type, &headers, &body).unwrap();
+        assert_eq!(scope.tenant, event.tenant_id.unwrap());
+        assert_eq!(scope.organization, event.organization_id.unwrap());
+        // Another tenant's subject does not match the envelope.
+        let foreign = event.message_type.replace(
+            &event.tenant_id.unwrap().to_string(),
+            &Uuid::from_u128(7).to_string(),
+        );
+        assert!(permitted(&foreign, &headers, &body).is_none());
     }
 
     #[test]

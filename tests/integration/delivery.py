@@ -21,7 +21,8 @@ def broker_probe(compose, user, password, commands, seconds=1):
 
 
 def check_broker_permissions(compose, tenant):
-    other = f"v1.business.{uuid4()}.master-data.event.article.registered.v1"
+    # The relay may publish Article registrations of every tenant, but no other event type.
+    other = f"v1.business.{uuid4()}.sales.event.order.confirmed.v1"
     config = f"v1.config.{tenant}.master-data.query.settings.get.v1"
     heartbeat = "v1.diagnostics.system.article-delivery.event.service.heartbeat.v1"
 
@@ -37,7 +38,7 @@ def check_broker_permissions(compose, tenant):
     assert any(line.startswith(f"HMSG {heartbeat} ") for line in output.splitlines())
     assert "Erp4us-Protocol-Version: 1.0.0" in output
     assert '"nats":"connected"' in output
-    print("NATS tenant, layer, inbox and administration permissions; Core heartbeat checks passed")
+    print("NATS event type, layer, inbox and administration permissions; Core heartbeat checks passed")
 
 
 def check_legacy_cutover_guard(compose):

@@ -1,0 +1,291 @@
+"""Two companies in one installation: the machine builder's slim flow (quotation → order →
+purchase → goods receipt → shipment) runs for two tenants side by side through the same owners,
+relays, broker and workers. Each step runs for both tenants before the next one starts, so the
+events of both are in flight together.
+
+The second tenant deliberately uses the same organization ID: the tenant alone must keep the data
+apart. Each company's people only hold grants in their own tenant. The test proves that every event
+travels on its own tenant's subject, that each company's records are found only in its own scope
+and that stock is booked only in the company's own warehouse."""
+import base64
+from datetime import date, datetime, timedelta, timezone
+import json
+import os
+import subprocess
+import sys
+from urllib.parse import urlencode
+from uuid import uuid4
+
+from delivery import eventually
+from identity_fixture import ORGANIZATION, SECOND_TENANT, TENANT, second_tenant, token
+from machine_builder import MACHINE, SEED, command, each, pick, seed_master_data
+from order_purchasing import INVENTORY, PROCUREMENT, call
+from sales_confirmation import js_query
+from sales_drafts import ORDERS, ORIGIN as SALES
+from smoke import base as MASTER_DATA, wait_until_ready
+
+COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.inventory.yaml"]
+STEWARD, SELLER, BUYER = "synthetic-mb-steward", "synthetic-mb-sales", "synthetic-order-buyer"
+RECEIVER, SHIPPER = "synthetic-goods-receiver", "synthetic-shipper"
+ORDERED = 2
+
+
+class Company:
+    def __init__(self, name, tenant, person, seeder):
+        self.name, self.tenant, self.person, self.seeder = name, tenant, person, seeder
+        self.scope = (tenant, ORGANIZATION)
+
+    def call(self, origin, path, body=None, role=BUYER):
+        return call(path, body, origin=origin, subject=self.person(role), scope=self.scope)
+
+    def get(self, origin, path, role, expected=200):
+        status, _, body = self.call(origin, path, role=role)
+        assert status == expected, (self.name, path, status, body)
+        return body
+
+
+FIRST = Company("first", TENANT, lambda subject: subject, "synthetic-seed-machine-builder")
+SECOND = Company("second", SECOND_TENANT, second_tenant, "synthetic-seed-second-builder")
+COMPANIES = (FIRST, SECOND)
+
+
+def seed(company):
+    """The machine-builder data set in the company's tenant (idempotent); its partners and articles."""
+    result = subprocess.run(
+        [sys.executable, str(SEED), "--base-url", MASTER_DATA, "--tenant", company.tenant,
+         "--organization", ORGANIZATION, "--profile", "machine-builder", "--json"],
+        env={**os.environ, "ERP4US_SEED_TOKEN": token(subject=company.seeder)},
+        capture_output=True, text=True, timeout=600, check=False)
+    assert result.returncode == 0, (company.name, result.stderr)
+    data = seed_master_data.generate("machine-builder")
+    return ({partner["code"]: partner for partner in data["partners"]},
+            {article["sku"]: article for article in data["articles"]})
+
+
+def partner(company, code):
+    after = None
+    while True:
+        query = {"limit": 50, **({"after": after} if after else {})}
+        page = company.get(MASTER_DATA, f"/v1/partners?{urlencode(query)}", STEWARD)
+        for row in page["items"]:
+            if row["code"] == code:
+                return row
+        after = page["next_after"]
+        assert after, (company.name, code)
+
+
+def prepare(company):
+    partners, articles = seed(company)
+    company.customer = partner(company, pick(partners, "customer"))
+    company.supplier = partner(company, pick(partners, "supplier", "structural"))
+    article = company.get(MASTER_DATA, f"/v1/articles:find-by-sku?sku={MACHINE}", STEWARD)
+    facts = {key: articles[MACHINE][key] for key in ("kind", "sales_price", "purchase_price")}
+    status, _, article = company.call(MASTER_DATA, f"/v1/articles/{article['id']}/set-commercial", {
+        "expected_revision": article["revision"], **facts,
+        "preferred_supplier": {"partner_id": company.supplier["id"], "lead_time_days": 14}}, role=STEWARD)
+    assert status == 200, (company.name, status, article)
+
+
+def second_warehouse():
+    """The second company's one warehouse. The first company keeps its configured default."""
+    subprocess.run([*COMPOSE, "exec", "-T", "inventory", "/usr/local/bin/inventory", "provision-warehouse"],
+                   check=True, timeout=60)
+    admin = "synthetic-warehouse-admin"
+    status, _, body = SECOND.call(INVENTORY, "/v1/inventory/warehouses",
+                                  {"code": "MAIN", "name": "Second company warehouse"}, role=admin)
+    if status == 201:
+        return body["id"]
+    assert status == 409, (status, body)
+    page = SECOND.get(INVENTORY, "/v1/inventory/warehouses?limit=50", admin)
+    [row] = [row for row in page["rows"] if row["code"] == "MAIN"]
+    return row["id"]
+
+
+def order(company):
+    """Quotation for the machine, issued, accepted and converted into a confirmed order."""
+    quote_id = str(uuid4())
+    offer = {"customer_id": company.customer["id"], "lines": [{"sku": MACHINE, "quantity": each(ORDERED)}]}
+    status, _, quote = company.call(SALES, "/v1/sales/quotations", {"id": quote_id, "offer": offer}, role=SELLER)
+    assert status == 201, (company.name, status, quote)
+    path = f"/v1/sales/quotations/{quote_id}"
+    valid_until = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
+    for step, body in (("issue", {"expected_revision": 1, "valid_until": valid_until}),
+                       ("accept", {"expected_revision": 2})):
+        status, _, quote = company.call(SALES, f"{path}/{step}", body, role=SELLER)
+        assert status == 200, (company.name, step, status, quote)
+    due = (date.today() + timedelta(days=21)).isoformat()
+    status, _, created = company.call(SALES, f"{path}/conversion", command(
+        expected_revision=3, order_id=str(uuid4()), delivery_date=due), role=SELLER)
+    assert status == 201, (company.name, status, created)
+    status, headers, confirmed = company.call(SALES, f"{ORDERS}/{created['id']}/confirmation",
+                                              command(expected_revision=1), role=SELLER)
+    assert status == 200 and confirmed["status"] == "confirmed", (company.name, confirmed)
+    company.number = headers["Sales-Order-Number"]
+    company.order, [company.line] = confirmed["id"], [line["id"] for line in confirmed["lines"]]
+
+
+def missing(company):
+    status, _, body = company.call(PROCUREMENT, f"/v1/procurement/sales-orders/{company.order}/availability")
+    parts = {part["sku"]: part for part in body["parts"]} if status == 200 else {}
+    return parts.get(MACHINE)
+
+
+def purchase(company):
+    part = eventually(lambda: missing(company), f"{company.name} order reserved in Inventory")
+    company.missing = int(part["missing"]["value"])
+    assert 0 < company.missing <= ORDERED and part["reserved"] == each(ORDERED - company.missing), part
+    drafts = f"/v1/procurement/sales-orders/{company.order}/purchase-orders"
+    status, _, created = company.call(PROCUREMENT, drafts, command())
+    assert status == 201 and created["unresolved"] == [], (company.name, status, created)
+    [draft] = created["purchase_orders"]
+    assert draft["supplier"]["id"] == company.supplier["id"], draft
+    assert [(line["sku"], line["quantity"]) for line in draft["lines"]] == [(MACHINE, each(company.missing))]
+    status, _, issued = company.call(PROCUREMENT, f"/v1/procurement/order-purchase-orders/"
+                                     f"{draft['purchase_order_id']}/issue", command(expected_revision=1))
+    assert status == 200 and issued["state"] == "issued", (company.name, issued)
+    company.purchase_order, [company.purchase_line] = draft["purchase_order_id"], draft["lines"]
+
+
+def expected_in_inventory(company):
+    status, _, body = company.call(INVENTORY, f"/v1/inventory/purchase-orders/{company.purchase_order}/receipts",
+                                   role=RECEIVER)
+    assert status in (200, 404), (company.name, status, body)
+    return status == 200
+
+
+def receive(company):
+    eventually(lambda: expected_in_inventory(company), f"{company.name} issued purchase order in Inventory")
+    line = company.purchase_line
+    status, _, receipt = company.call(
+        INVENTORY, f"/v1/inventory/purchase-orders/{company.purchase_order}/receipts",
+        command(lines=[{"line_id": line["line_id"], "quantity": each(company.missing)}]), role=RECEIVER)
+    assert status == 201, (company.name, status, receipt)
+    assert [(row["sales_order_id"], row["quantity"]) for row in receipt["allocations"]] == [
+        (company.order, each(company.missing))], receipt
+
+
+def purchase_state(company):
+    body = company.get(PROCUREMENT, f"/v1/procurement/order-purchase-orders/{company.purchase_order}", BUYER)
+    return body["state"] == "received"
+
+
+def ship(company):
+    eventually(lambda: purchase_state(company), f"{company.name} receipt in Procurement")
+    path = f"/v1/inventory/sales-orders/{company.order}/shipments"
+    lines = {line["line_id"]: line for line in company.get(INVENTORY, path, SHIPPER)["lines"]}
+    assert lines[company.line]["ready"] == each(ORDERED), (company.name, lines)
+    company.shipment = str(uuid4())
+    status, _, shipped = company.call(INVENTORY, path, {
+        "command_id": company.shipment, "lines": [{"line_id": company.line, "quantity": each(ORDERED)}]},
+        role=SHIPPER)
+    assert status == 201 and shipped["delivery_note_number"].startswith("DN-"), (company.name, status, shipped)
+
+
+def shipped(company):
+    body = company.get(SALES, f"{ORDERS}/{company.order}", SELLER)
+    fulfillment = body.get("fulfillment") or {}
+    return fulfillment.get("status") == "shipped" and [
+        row["shipment_id"] for row in fulfillment["shipments"]] == [company.shipment]
+
+
+def last_event(company, domain, event):
+    """The newest event of this type on the company's tenant subject, as stored by JetStream."""
+    subject = f"v1.business.{company.tenant}.{domain}.event.{event}"
+    message = js_query("MSG.GET", {"last_by_subj": subject})["message"]
+    assert message["subject"] == subject, message
+    return json.loads(base64.b64decode(message["data"]))
+
+
+def check_events(company):
+    """Every fact of the company's flow went out on its own tenant's subject."""
+    for domain, event, identity in (
+        ("sales", "order.confirmed.v2", lambda payload: payload["orderId"] == company.order),
+        ("procurement", "purchase-order.issued.v1",
+         lambda payload: payload["purchaseOrderId"] == company.purchase_order),
+        ("inventory", "purchase-receipt.recorded.v1",
+         lambda payload: payload["purchaseOrderId"] == company.purchase_order),
+        ("inventory", "shipment.recorded.v1", lambda payload: payload["shipmentId"] == company.shipment),
+    ):
+        envelope = last_event(company, domain, event)
+        assert (envelope["tenantId"], envelope["organizationId"]) == company.scope, (company.name, event)
+        assert identity(envelope["payload"]), (company.name, event, envelope["payload"])
+
+
+def check_isolation(company, other):
+    """The other company's people find none of this company's records: another tenant's ID gets
+    the same answer as an ID that does not exist. Stock stays apart."""
+    unknown = str(uuid4())
+    for origin, path, role in (
+        (SALES, f"{ORDERS}/{{order}}", SELLER),
+        (SALES, f"{ORDERS}/{{order}}/shipments/{{shipment}}/delivery-note", SHIPPER),
+        (PROCUREMENT, "/v1/procurement/order-purchase-orders/{purchase_order}", BUYER),
+        (INVENTORY, "/v1/inventory/purchase-orders/{purchase_order}/receipts", RECEIVER),
+        (INVENTORY, "/v1/inventory/reservations/{order}/{line}", RECEIVER),
+        (PROCUREMENT, "/v1/procurement/sales-orders/{order}/availability", BUYER),
+        (INVENTORY, "/v1/inventory/sales-orders/{order}/shipments", SHIPPER),
+    ):
+        ids = {"order": company.order, "line": company.line, "shipment": company.shipment,
+               "purchase_order": company.purchase_order}
+        foreign = other.call(origin, path.format(**ids), role=role)
+        missing = other.call(origin, path.format(**{key: unknown for key in ids}), role=role)
+        assert foreign[0] == missing[0] and foreign[0] in (404, 422), (
+            other.name, "sees", company.name, path, foreign[0], missing[0])
+        answer = json.dumps(foreign[2], sort_keys=True)
+        for value in ids.values():
+            answer = answer.replace(value, unknown)
+        assert answer == json.dumps(missing[2], sort_keys=True), (path, foreign[2], missing[2])
+    for viewer in COMPANIES:
+        stock = viewer.get(INVENTORY, f"/v1/inventory/article-stock?sku={MACHINE}", SHIPPER)
+        warehouses = {row["warehouse_id"] for row in stock["warehouses"]}
+        waiting = {entry["sales_order_id"] for row in stock["warehouses"] for entry in row["orders"]}
+        assert other.order not in waiting or viewer is other, (viewer.name, waiting)
+        if viewer is SECOND:
+            assert warehouses == {SECOND.warehouse}, warehouses
+        else:
+            assert SECOND.warehouse not in warehouses, warehouses
+    reservation = company.get(INVENTORY, f"/v1/inventory/reservations/{company.order}/{company.line}", RECEIVER)
+    if company is SECOND:
+        assert reservation["warehouse_id"] == SECOND.warehouse, reservation
+    else:
+        assert reservation["warehouse_id"] != SECOND.warehouse, reservation
+
+
+def directory(company, number):
+    """The company's orders with this number, through the order search."""
+    page = company.get(SALES, f"/v1/sales/order-directory?order_number={number}", SELLER)
+    return [item["order"]["id"] for item in page["items"]]
+
+
+def check_numbers():
+    """Each tenant numbers its own orders from SO-00000001; a number never resolves across tenants."""
+    assert SECOND.number == "SO-00000001", SECOND.number
+    assert directory(SECOND, "SO-00000001") == [SECOND.order]
+    first = directory(FIRST, "SO-00000001")
+    assert len(first) == 1 and SECOND.order not in first, first
+    assert directory(FIRST, FIRST.number) == [FIRST.order]
+    if FIRST.number != SECOND.number:
+        assert directory(SECOND, FIRST.number) == [], FIRST.number
+
+
+def main():
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+        raise RuntimeError("Run the two-tenant scenario against a fresh, explicitly named test stack")
+    for origin in (MASTER_DATA, SALES, PROCUREMENT, INVENTORY):
+        wait_until_ready(origin)
+    SECOND.warehouse = second_warehouse()
+    for step in (prepare, order, purchase, receive, ship):
+        for company in COMPANIES:
+            step(company)
+    for company in COMPANIES:
+        eventually(lambda: shipped(company), f"{company.name} shipment in Sales")
+    assert FIRST.order != SECOND.order and FIRST.purchase_order != SECOND.purchase_order
+    for company, other in ((FIRST, SECOND), (SECOND, FIRST)):
+        check_events(company)
+        check_isolation(company, other)
+    check_numbers()
+    print("Two tenants side by side: quotation → order → purchase → receipt → shipment, "
+          "events on their own tenant subjects, numbers per tenant, no data across tenants")
+
+
+if __name__ == "__main__":
+    main()

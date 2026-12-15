@@ -61,7 +61,6 @@ services:
     <<: *inventory
     command: ["provision-consumer"]
     environment:
-      <<: *warehouse
       NATS_URL: nats://nats:4222
       NATS_PASSWORD: ${DEV_NATS_ADMIN_PASSWORD:?Run sh scripts/init-dev.sh first}
     depends_on:
@@ -111,7 +110,7 @@ services:
     command: ["relay-purchase-receipts"]
     restart: on-failure
     environment:
-      <<: [*warehouse, *inventory-env]
+      <<: *inventory-env
       NATS_URL: nats://nats:4222
       NATS_PASSWORD: ${DEV_NATS_INVENTORY_RELAY_PASSWORD:?Generate a local Inventory relay password}
     depends_on:

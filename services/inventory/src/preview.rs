@@ -129,6 +129,64 @@ pub(super) fn automation_production_enabled(
     }
 }
 
+/// The warehouse Inventory's event workers book a company's stock in: one per company. A
+/// one-company install configures it (`INVENTORY_TENANT_ID`, `INVENTORY_ORGANIZATION_ID`,
+/// `INVENTORY_WAREHOUSE_ID`); every other company uses its one active warehouse in the
+/// Inventory warehouse directory. A company without one is not served.
+#[derive(Clone, Copy)]
+pub(super) struct Warehouses {
+    default: Option<Warehouse>,
+    directory: bool,
+}
+
+impl Warehouses {
+    /// The configured default warehouse, if any, and the warehouse directory.
+    pub(super) fn load() -> io::Result<Self> {
+        let default = match env::var("INVENTORY_WAREHOUSE_ID") {
+            Err(env::VarError::NotPresent) => None,
+            _ => Some(Warehouse::load_legacy()?),
+        };
+        Ok(Self {
+            default,
+            directory: true,
+        })
+    }
+
+    /// Exactly this warehouse: the opt-in proof modes serve one company.
+    pub(super) fn only(warehouse: Warehouse) -> Self {
+        Self {
+            default: Some(warehouse),
+            directory: false,
+        }
+    }
+
+    /// The warehouse of this company, if Inventory serves it.
+    pub(super) async fn of(
+        &self,
+        db: &Database,
+        tenant: Uuid,
+        organization: Uuid,
+    ) -> mongodb::error::Result<Option<Warehouse>> {
+        if let Some(default) = self
+            .default
+            .filter(|default| (default.tenant, default.organization) == (tenant, organization))
+        {
+            return Ok(Some(default));
+        }
+        // The Automation proof scope stays behind its explicit opt-in.
+        if !self.directory || organization == AUTOMATION_WAREHOUSE.organization {
+            return Ok(None);
+        }
+        Ok(crate::warehouse::single_active(db, tenant, organization)
+            .await?
+            .map(|id| Warehouse {
+                tenant,
+                organization,
+                id,
+            }))
+    }
+}
+
 pub(super) fn scoped(tenant: Uuid, organization: Uuid) -> Document {
     doc! { "tenantId": tenant.to_string(), "organizationId": organization.to_string() }
 }

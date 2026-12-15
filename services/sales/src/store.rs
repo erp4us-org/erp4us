@@ -528,10 +528,11 @@ impl Store {
                     .build(),
             )
             .await?;
+        // The relay reads the outbox of every tenant.
         orders
             .create_index(
                 IndexModel::builder()
-                    .keys(doc! { "tenant_id": 1, "confirmation.pending": 1, "_id": 1 })
+                    .keys(doc! { "confirmation.pending": 1, "_id": 1 })
                     .options(
                         IndexOptions::builder()
                             .partial_filter_expression(doc! {"confirmation.pending": true})
@@ -543,7 +544,7 @@ impl Store {
         orders
             .create_index(
                 IndexModel::builder()
-                    .keys(doc! { "tenant_id": 1, "events.pending": 1, "_id": 1 })
+                    .keys(doc! { "events.pending": 1, "_id": 1 })
                     .options(
                         IndexOptions::builder()
                             .partial_filter_expression(doc! {"events.pending": true})
@@ -743,12 +744,10 @@ impl Store {
         Ok(Confirm::Saved(Box::new(saved.directory_entry())))
     }
 
-    pub(crate) async fn next_event(&self, tenant: Uuid) -> Result<Option<PendingEvent>, Error> {
+    pub(crate) async fn next_event(&self) -> Result<Option<PendingEvent>, Error> {
         self.orders
             .clone_with_type()
-            .find_one(doc! {
-                "tenant_id": tenant.to_string(), "confirmation.pending": true
-            })
+            .find_one(doc! {"confirmation.pending": true})
             .projection(
                 doc! { "draft.id": 1, "tenant_id": 1, "organization_id": 1, "confirmation": 1 },
             )
@@ -934,14 +933,10 @@ impl Store {
 
     /// The oldest order with a pending change or cancellation event whose confirmation event
     /// is already published.
-    pub(crate) async fn next_change_event(
-        &self,
-        tenant: Uuid,
-    ) -> Result<Option<PendingChange>, Error> {
+    pub(crate) async fn next_change_event(&self) -> Result<Option<PendingChange>, Error> {
         self.orders
             .clone_with_type()
             .find_one(doc! {
-                "tenant_id": tenant.to_string(),
                 "events.pending": true,
                 "confirmation.pending": { "$ne": true },
             })
