@@ -1,6 +1,6 @@
-//! Diagnostics client for the authenticated Linux Platform restart socket.
+//! Diagnostics client for the authenticated socket of the installation's host agent.
 
-use super::{Host, Preview, Reason, Snapshot, Target};
+use super::{Host, Preview, Reason, ReleaseList, Snapshot, Target};
 use futures_util::{FutureExt, future::BoxFuture};
 use uuid::Uuid;
 
@@ -28,7 +28,7 @@ impl LocalHost {
         deadline: std::time::Duration,
     ) -> Self {
         Self {
-            socket: Some(linux::Socket::new(path, uid, deadline)),
+            socket: Some(linux::Socket::new(path, uid, deadline, deadline)),
         }
     }
 }
@@ -45,11 +45,22 @@ impl Host for LocalHost {
         .boxed()
     }
 
-    fn compare_and_restart(
+    fn releases(&self) -> BoxFuture<'_, Result<ReleaseList, Reason>> {
+        async move {
+            #[cfg(target_os = "linux")]
+            if let Some(socket) = &self.socket {
+                return socket.releases().await;
+            }
+            Err(Reason::HostUnavailable)
+        }
+        .boxed()
+    }
+
+    fn compare_and_run(
         &self,
         _actor: Uuid,
         _preview: Preview,
-    ) -> BoxFuture<'_, Result<(), Reason>> {
+    ) -> BoxFuture<'_, Result<Reason, Reason>> {
         async move {
             #[cfg(target_os = "linux")]
             if let Some(socket) = &self.socket {
@@ -63,7 +74,7 @@ impl Host for LocalHost {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Preview, Reason, Snapshot, Target};
+    use super::{Preview, Reason, ReleaseList, Snapshot, Target};
     use crate::restart::Progress;
     use serde::{Deserialize, Serialize};
     use std::{path::PathBuf, time::Duration};
@@ -75,13 +86,18 @@ mod linux {
     };
     use uuid::Uuid;
 
-    const MAX_MESSAGE: u64 = 1024;
+    /// A dispatch carries the preview with both image references.
+    const MAX_MESSAGE: u64 = 4096;
+    const MAX_REPLY: u64 = 64 * 1024;
     const DEADLINE: Duration = Duration::from_secs(45);
+    /// Pulling an image and waiting for health takes longer than a restart.
+    const UPDATE_DEADLINE: Duration = Duration::from_secs(900);
 
     pub(super) struct Socket {
         path: PathBuf,
         uid: u32,
         deadline: Duration,
+        update_deadline: Duration,
         in_flight: Semaphore,
     }
 
@@ -89,6 +105,7 @@ mod linux {
     #[serde(tag = "operation", rename_all = "snake_case")]
     enum Request {
         Snapshot { target: Target },
+        Releases,
         Execute { dispatch: Dispatch },
     }
 
@@ -96,6 +113,7 @@ mod linux {
     struct Dispatch {
         actor_id: Uuid,
         preview: Preview,
+        /// Named as in the first restart agent, which still reads it.
         confirm_restart: bool,
     }
 
@@ -103,15 +121,22 @@ mod linux {
     #[serde(untagged)]
     enum Reply {
         Snapshot(Snapshot),
+        Releases(ReleaseList),
         Progress(Progress),
     }
 
     impl Socket {
-        pub(super) fn new(path: PathBuf, uid: u32, deadline: Duration) -> Self {
+        pub(super) fn new(
+            path: PathBuf,
+            uid: u32,
+            deadline: Duration,
+            update_deadline: Duration,
+        ) -> Self {
             Self {
                 path,
                 uid,
                 deadline,
+                update_deadline,
                 in_flight: Semaphore::new(1),
             }
         }
@@ -119,21 +144,35 @@ mod linux {
         pub(super) fn configured(path: Option<PathBuf>, uid: Option<&str>) -> Option<Self> {
             let path = path.filter(|path| path.is_absolute())?;
             let uid = uid?.parse().ok()?;
-            Some(Self::new(path, uid, DEADLINE))
+            Some(Self::new(path, uid, DEADLINE, UPDATE_DEADLINE))
         }
 
         pub(super) async fn snapshot(&self, target: Target) -> Result<Snapshot, Reason> {
             match self.exchange(Request::Snapshot { target }).await? {
                 Reply::Snapshot(snapshot) if !snapshot.revision.is_nil() => Ok(snapshot),
                 Reply::Progress(progress) => match progress.reason {
-                    Reason::TargetDenied | Reason::RecoveryRequired => Err(progress.reason),
+                    Reason::TargetDenied | Reason::RecoveryRequired | Reason::NoChange => {
+                        Err(progress.reason)
+                    }
                     _ => Err(Reason::HostUnavailable),
                 },
                 _ => Err(Reason::HostUnavailable),
             }
         }
 
-        pub(super) async fn execute(&self, actor_id: Uuid, preview: Preview) -> Result<(), Reason> {
+        pub(super) async fn releases(&self) -> Result<ReleaseList, Reason> {
+            match self.exchange(Request::Releases).await? {
+                Reply::Releases(releases) => Ok(releases),
+                _ => Err(Reason::HostUnavailable),
+            }
+        }
+
+        pub(super) async fn execute(
+            &self,
+            actor_id: Uuid,
+            preview: Preview,
+        ) -> Result<Reason, Reason> {
+            let operation = preview.target.operation;
             let request = Request::Execute {
                 dispatch: Dispatch {
                     actor_id,
@@ -142,9 +181,11 @@ mod linux {
                 },
             };
             match self.exchange(request).await? {
-                Reply::Progress(progress) if progress.reason == Reason::RestartVerified => Ok(()),
+                Reply::Progress(progress) if progress.reason.succeeded(operation) => {
+                    Ok(progress.reason)
+                }
                 Reply::Progress(progress) => Err(progress.reason),
-                Reply::Snapshot(_) => Err(Reason::RecoveryRequired),
+                _ => Err(Reason::RecoveryRequired),
             }
         }
 
@@ -158,7 +199,15 @@ mod linux {
             if bytes.len() as u64 > MAX_MESSAGE {
                 return Err(Reason::HostUnavailable);
             }
-            let deadline = Instant::now() + self.deadline;
+            let deadline = Instant::now()
+                + match &request {
+                    Request::Execute { dispatch }
+                        if !dispatch.preview.target.operation.is_restart() =>
+                    {
+                        self.update_deadline
+                    }
+                    _ => self.deadline,
+                };
             let mut stream = timeout_at(deadline, UnixStream::connect(&self.path))
                 .await
                 .ok()
@@ -170,20 +219,20 @@ mod linux {
 
             // From the first write onward a lost reply does not rule out dispatch.
             let invalid_reply = match request {
-                Request::Snapshot { .. } => Reason::HostUnavailable,
+                Request::Snapshot { .. } | Request::Releases => Reason::HostUnavailable,
                 Request::Execute { .. } => Reason::RecoveryRequired,
             };
             let bytes = timeout_at(deadline, async {
                 stream.write_all(&bytes).await?;
                 stream.shutdown().await?;
                 let mut reply = Vec::new();
-                stream.take(MAX_MESSAGE + 1).read_to_end(&mut reply).await?;
+                stream.take(MAX_REPLY + 1).read_to_end(&mut reply).await?;
                 Ok::<_, std::io::Error>(reply)
             })
             .await
             .ok()
             .and_then(Result::ok)
-            .filter(|reply| reply.len() as u64 <= MAX_MESSAGE)
+            .filter(|reply| reply.len() as u64 <= MAX_REPLY)
             .ok_or(invalid_reply)?;
             let reply = serde_json::from_slice(&bytes).map_err(|_| invalid_reply)?;
             if let Reply::Progress(progress) = &reply

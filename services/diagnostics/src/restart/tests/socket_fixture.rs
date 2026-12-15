@@ -47,7 +47,7 @@ impl Fixture {
             let (mut socket, _) = self.listener.accept().await.unwrap();
             let mut request = Vec::new();
             socket.read_to_end(&mut request).await.unwrap();
-            assert!(request.len() <= 1024);
+            assert!(request.len() <= 4096);
             (socket, serde_json::from_slice(&request).unwrap())
         })
         .await
@@ -209,7 +209,7 @@ async fn refusals_and_invalid_or_lost_dispatch_replies_are_terminal() {
     let owner = Boundary::new(Some(TARGET.deployment_id), fixture.host(IO_LIMIT));
     let oversized = format!(
         r#"{{"state":"restarted","reason":"restart_verified"}}{}"#,
-        " ".repeat(1024)
+        " ".repeat(64 * 1024)
     );
     for (reply, expected) in [
         (
@@ -260,7 +260,7 @@ async fn refusals_and_invalid_or_lost_dispatch_replies_are_terminal() {
             );
             // The client may close early when the size bound is exceeded.
             let result = socket.write_all(reply.as_bytes()).await;
-            if reply.len() <= 1024 {
+            if reply.len() <= 64 * 1024 {
                 result.unwrap();
             }
         });
@@ -303,4 +303,45 @@ async fn abandoned_confirmation_keeps_its_bounded_dispatch_and_replay() {
         Reason::RecoveryRequired
     );
     fixture.assert_no_request();
+}
+
+#[tokio::test]
+async fn releases_come_from_the_agent_and_malformed_references_are_refused() {
+    let fixture = Fixture::new();
+    let owner = Boundary::new(Some(TARGET.deployment_id), fixture.host(IO_LIMIT));
+    let row = |installed: &str| {
+        json!({"services": [{"service_id": "sales", "installed": installed,
+                             "available": NEW, "previous": null}]})
+    };
+    for (reply, expected) in [
+        (row(OLD), Ok(true)),
+        (row(NEW), Ok(false)),
+        (row("ghcr.io/x y"), Err(Reason::HostUnavailable)),
+        (row(""), Err(Reason::HostUnavailable)),
+        (
+            json!({"services": [], "history": [{"at_unix_ms": 1, "actor_id": ACTOR,
+                   "service_id": "sales", "operation": "update",
+                   "change": {"from": OLD, "to": "bad ref"}, "outcome": "update_verified"}]}),
+            Err(Reason::HostUnavailable),
+        ),
+        (
+            json!({"services": [{"service_id": "keycloak", "installed": OLD,
+                                 "available": null, "previous": null}]}),
+            Err(Reason::HostUnavailable),
+        ),
+    ] {
+        let (result, ()) = tokio::join!(owner.releases(), async {
+            let (mut socket, request) = fixture.read().await;
+            assert_eq!(request, json!({"operation": "releases"}));
+            socket
+                .write_all(reply.to_string().as_bytes())
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            result.map(|(rows, _)| rows[0].update_available),
+            expected,
+            "reply: {reply}"
+        );
+    }
 }
