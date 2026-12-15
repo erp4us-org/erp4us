@@ -56,6 +56,8 @@ pub(super) enum Tool {
     StockCorrectionPreview,
     StockImportGet,
     SalesOrderById,
+    DeliveryDate,
+    OrderDeliveryDate,
 }
 
 /// User-selected canonical identifiers the model can neither read nor choose.
@@ -73,7 +75,7 @@ pub(in crate::workspace) struct ShortageSelection {
 }
 
 impl Tool {
-    pub(super) const ALL: [Self; 23] = [
+    pub(super) const ALL: [Self; 25] = [
         Self::ArticleSearch,
         Self::ArticleBySku,
         Self::ArticleGet,
@@ -97,6 +99,8 @@ impl Tool {
         Self::StockCorrectionPreview,
         Self::StockImportGet,
         Self::SalesOrderById,
+        Self::DeliveryDate,
+        Self::OrderDeliveryDate,
     ];
 
     pub(super) const fn name(self) -> &'static str {
@@ -124,6 +128,8 @@ impl Tool {
             Self::StockCorrectionPreview => "stock_correction_preview",
             Self::StockImportGet => "stock_import_get",
             Self::SalesOrderById => "sales_order_by_id",
+            Self::DeliveryDate => "delivery_date",
+            Self::OrderDeliveryDate => "order_delivery_date",
         }
     }
 
@@ -141,6 +147,8 @@ impl Tool {
                 | Self::StockCorrectionPreview
                 | Self::StockImportGet
                 | Self::SalesOrderById
+                | Self::DeliveryDate
+                | Self::OrderDeliveryDate
         )
     }
 
@@ -164,6 +172,7 @@ impl Tool {
             Self::StockCorrectionPreview => Catalog::StockCorrection,
             Self::StockImportGet => Catalog::StockImport,
             Self::SalesOrderById => Catalog::SalesOrder,
+            Self::DeliveryDate | Self::OrderDeliveryDate => Catalog::DeliveryDate,
         }
     }
 
@@ -190,7 +199,9 @@ impl Tool {
             | Self::OrderPurchaseOrders
             | Self::LatePurchaseOrders
             | Self::PurchaseProposal
-            | Self::PurchaseOrderByNumber => Owner::Procurement,
+            | Self::PurchaseOrderByNumber
+            | Self::DeliveryDate
+            | Self::OrderDeliveryDate => Owner::Procurement,
             Self::SalesProducts => Owner::Manufacturing,
             Self::SearchDocuments => Owner::Documents,
         }
@@ -246,7 +257,9 @@ impl Tool {
             | Self::ImportGet
             | Self::StockCorrectionPreview
             | Self::StockImportGet
-            | Self::SalesOrderById => "",
+            | Self::SalesOrderById
+            | Self::DeliveryDate
+            | Self::OrderDeliveryDate => "",
         }
     }
 
@@ -428,7 +441,9 @@ pub(super) fn validate(
         | Tool::ImportGet
         | Tool::StockCorrectionPreview
         | Tool::StockImportGet
-        | Tool::SalesOrderById => return Err(InvalidArguments),
+        | Tool::SalesOrderById
+        | Tool::DeliveryDate
+        | Tool::OrderDeliveryDate => return Err(InvalidArguments),
     };
     Ok(Invocation { tool, arguments })
 }
@@ -650,6 +665,21 @@ pub(super) fn sources(invocation: &Invocation, executed: &Executed) -> Vec<Citat
             .collect(),
         Tool::OrderPurchaseOrders | Tool::LatePurchaseOrders => {
             list(data, "items").filter_map(purchase_order).collect()
+        }
+        Tool::DeliveryDate | Tool::OrderDeliveryDate => {
+            let order = canonical(&data["sales_order_id"]);
+            vec![Citation {
+                service: Owner::Procurement.service(),
+                resource: "delivery_date_proposal",
+                id: order.map(|id| id.to_string()).unwrap_or_default(),
+                label: None,
+                api: evidence(),
+                ui: order.map(|id| format!("/sales/orders/{id}")),
+                version: None,
+                page: None,
+                support: None,
+                basis: Basis::CurrentFact,
+            }]
         }
         Tool::QuotationByNumber => list(data, "items")
             .filter_map(|quotation| {
@@ -1004,6 +1034,43 @@ pub(super) async fn execute(
                 list(data, "items").next().is_some()
             })
             .await;
+        }
+        Tool::OrderDeliveryDate => {
+            let evidence = format!(
+                "/v1/procurement/sales-orders/{}/delivery-date-proposal",
+                argument("order_id")
+            );
+            return read(owners, Owner::Procurement, evidence, scope, bearer, |_| {
+                true
+            })
+            .await;
+        }
+        Tool::DeliveryDate => {
+            // The question is the body: the goods lines to date. Procurement writes nothing.
+            let evidence = "/v1/procurement/delivery-date-proposal".to_owned();
+            let (outcome, data) = match owners
+                .ask(
+                    Owner::Procurement,
+                    &evidence,
+                    &invocation.arguments,
+                    scope,
+                    bearer,
+                )
+                .await
+            {
+                Ok(Some(data)) => (Outcome::Found, data),
+                Ok(None) => (Outcome::NoMatch, Value::Null),
+                Err(StatusCode::FORBIDDEN) => (Outcome::Forbidden, Value::Null),
+                Err(StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY) => {
+                    (Outcome::Rejected, Value::Null)
+                }
+                Err(status) => return Err(status),
+            };
+            return Ok(Executed {
+                evidence,
+                outcome,
+                data,
+            });
         }
         Tool::OrderShipments => {
             let evidence = format!(
