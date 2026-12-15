@@ -471,7 +471,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
     post:
       operationId: sendMail
-      description: Requires documents.mail.send and read authorization for every attached document. Sends a plain-text mail from the company's SMTP account and stores the sent `.eml`. Idempotent per command_id; a repeated command returns the stored mail with 200 and sends again only after a failed attempt. A different mail under the same command_id returns 409. A send interrupted for more than five minutes is shown as failed, because it may have been delivered; a person decides about the retry.
+      description: Requires documents.mail.send and read authorization for every attached document; a printable record is read from its owner with the caller's credentials. Sends a plain-text mail from the company's SMTP account and stores the sent `.eml`. Idempotent per command_id; a repeated command returns the stored mail with 200 and sends again only after a failed attempt. A different mail under the same command_id returns 409. A send interrupted for more than five minutes is shown as failed, because it may have been delivered; a person decides about the retry.
       requestBody:
         required: true
         content:
@@ -621,12 +621,21 @@ components:
           type: array
           maxItems: 5
           items:
-            type: object
-            required: [document_id, version]
-            additionalProperties: false
-            properties:
-              document_id: { type: string, format: uuid }
-              version: { type: integer, minimum: 1 }
+            oneOf:
+              - type: object
+                description: A stored document version
+                required: [document_id, version]
+                additionalProperties: false
+                properties:
+                  document_id: { type: string, format: uuid }
+                  version: { type: integer, minimum: 1 }
+              - type: object
+                description: 'The printable PDF of a record, read from its configured owner at `{path}/pdf` with the caller''s credentials, for example an issued quotation'
+                required: [kind, id]
+                additionalProperties: false
+                properties:
+                  kind: { $ref: '#/components/schemas/EntityKind' }
+                  id: { type: string, format: uuid }
         about: { oneOf: [{ $ref: '#/components/schemas/Reference' }, { type: 'null' }] }
     Problem:
       $ref: '../schemas/problem-v1.json'

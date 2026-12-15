@@ -24,7 +24,7 @@ const APPLIED_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f2";
 const STOCK_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f4";
 const SHIPPED_ORDER_ID: &str = "00000000-0000-4000-8000-0000000000c5";
 const SECOND_LINE_ID: &str = "00000000-0000-4000-8000-0000000000c6";
-const WRITERS: [&str; 20] = [
+const WRITERS: [&str; 21] = [
     "sales.quotation.draft.write",
     "sales.quotation.read",
     "sales.quotation.convert",
@@ -45,8 +45,9 @@ const WRITERS: [&str; 20] = [
     "inventory.stock-correction.write",
     "sales.order.cancel",
     "sales.order.change",
+    "documents.mail.send",
 ];
-const WRITES: [&str; 12] = [
+const WRITES: [&str; 13] = [
     "/v1/sales/quotations",
     "/v1/sales/quotations/00000000-0000-4000-8000-0000000000e1/conversion",
     "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/purchase-orders",
@@ -59,6 +60,7 @@ const WRITES: [&str; 12] = [
     "/v1/sales/orders/00000000-0000-4000-8000-0000000000c1/change",
     "/v1/procurement/reorder-purchase-orders",
     "/v1/procurement/order-purchase-orders",
+    "/v1/documents/mail/outbound",
 ];
 
 fn each(value: u32) -> Value {
@@ -112,7 +114,8 @@ fn read(seen: &super::support::Seen) -> (u16, Value) {
         ),
         "/v1/partners/00000000-0000-4000-8000-0000000000b1" => (
             200,
-            json!({"id": CUSTOMER_ID, "code": "CUST-SYN", "name": "Synthetic Works"}),
+            json!({"id": CUSTOMER_ID, "code": "CUST-SYN", "name": "Synthetic Works",
+                   "profile": {"contact": "Erika Muster <einkauf@works.example>", "language": "de"}}),
         ),
         "/v1/articles/00000000-0000-4000-8000-0000000000a1" => (
             200,
@@ -300,7 +303,7 @@ async fn owners(refuse: Arc<AtomicBool>) -> Mock {
 fn config(owner: &Mock, model: Option<Value>) -> Value {
     let mut config = json!({
         "master_data": owner.addr, "inventory": owner.addr, "procurement": owner.addr,
-        "sales": owner.addr, "manufacturing": owner.addr
+        "sales": owner.addr, "manufacturing": owner.addr, "documents": owner.addr
     });
     if let Some(model) = model {
         config["model"] = model;
@@ -966,4 +969,57 @@ async fn stock_is_reordered_and_bought_only_after_confirmation() {
     let confirmation = proposal["confirm"].as_str().unwrap();
     assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 201);
     assert_eq!(writes(&owner).len(), 2);
+}
+
+#[tokio::test]
+async fn a_quotation_is_mailed_to_the_customer_only_after_confirmation() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let (status, body) = gateway
+        .ask("Send quotation SQ-00000012 to the customer")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["answer"],
+        "Send quotation SQ-00000012 to Synthetic Works (CUST-SYN) at einkauf@works.example: \
+         subject \"Angebot SQ-00000012\", with the quotation PDF attached. The mail goes out \
+         from the company mailbox and is stored with the quotation."
+    );
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "quotation_mail", "{body}");
+    assert_eq!(proposal["request"]["path"], "/v1/documents/mail/outbound");
+    let request = &proposal["request"]["body"];
+    assert_eq!(request["to"], json!(["einkauf@works.example"]));
+    assert_eq!(request["subject"], "Angebot SQ-00000012");
+    let quotation = json!({"kind": "sales-quotation", "id": QUOTATION_ID});
+    assert_eq!(request["attachments"], json!([quotation]));
+    assert_eq!(request["about"], quotation);
+    assert!(writes(&owner).is_empty());
+
+    let id = proposal["id"].as_str().unwrap();
+    let confirmation = format!("/v1/workspace/proposals/{id}/confirmation");
+    let (status, result) = call(&gateway, "POST", &confirmation, TENANT).await;
+    assert_eq!(status, 201, "{result}");
+    assert_eq!(result["result"]["service"], "documents");
+    let sent = writes(&owner);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].headers["authorization"], BEARER);
+    assert_eq!(
+        serde_json::from_str::<Value>(&sent[0].body).unwrap(),
+        *request
+    );
+
+    // Without the mail grant the missing permission is named and nothing is prepared.
+    let reader = Gateway::start_with_config(
+        &["sales.quotation.read", "master-data.partner.read"],
+        config(&owner, None),
+        None,
+    )
+    .await;
+    let (_, body) = reader.ask("Angebot 12 an den Kunden senden").await;
+    assert!(body["proposal"].is_null(), "{body}");
+    assert_eq!(
+        body["answer"],
+        "Sie dürfen keine Angebote per E-Mail senden; es fehlt documents.mail.send."
+    );
 }

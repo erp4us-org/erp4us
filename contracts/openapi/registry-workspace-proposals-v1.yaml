@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Workspace assistant proposals
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Commands the assistant prepared in answer to a workspace goal (mode assistant_v1): a draft
     Sales quotation, a Sales order from an accepted quotation, draft purchase orders for the
@@ -109,7 +109,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         command:
-          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import, order_remainder_cancellation, order_delivery_date, reorder_purchase_orders, stock_purchase_order]
+          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import, order_remainder_cancellation, order_delivery_date, reorder_purchase_orders, stock_purchase_order, quotation_mail]
         status: { enum: [pending, expired, confirming, confirmed, rejected, cancelled] }
         summary: { type: string, description: 'What confirming does, in the language of the question.' }
         details:
@@ -121,7 +121,7 @@ components:
           required: [service, method, path, body]
           description: The exact owner request a confirmation sends; the body carries a fresh command or record ID.
           properties:
-            service: { enum: [sales, procurement, inventory, master-data] }
+            service: { enum: [sales, procurement, inventory, master-data, documents] }
             method: { const: POST }
             path: { type: string }
             body: { type: object }
