@@ -24,7 +24,7 @@ const APPLIED_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f2";
 const STOCK_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f4";
 const SHIPPED_ORDER_ID: &str = "00000000-0000-4000-8000-0000000000c5";
 const SECOND_LINE_ID: &str = "00000000-0000-4000-8000-0000000000c6";
-const WRITERS: [&str; 19] = [
+const WRITERS: [&str; 20] = [
     "sales.quotation.draft.write",
     "sales.quotation.read",
     "sales.quotation.convert",
@@ -44,8 +44,9 @@ const WRITERS: [&str; 19] = [
     "master-data.import.apply",
     "inventory.stock-correction.write",
     "sales.order.cancel",
+    "sales.order.change",
 ];
-const WRITES: [&str; 9] = [
+const WRITES: [&str; 10] = [
     "/v1/sales/quotations",
     "/v1/sales/quotations/00000000-0000-4000-8000-0000000000e1/conversion",
     "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/purchase-orders",
@@ -55,6 +56,7 @@ const WRITES: [&str; 9] = [
     "/v1/inventory/stock-corrections",
     "/v1/inventory/stock-imports/00000000-0000-4000-8000-0000000000f4/apply",
     "/v1/sales/orders/00000000-0000-4000-8000-0000000000c5/remainder-cancellation",
+    "/v1/sales/orders/00000000-0000-4000-8000-0000000000c1/change",
 ];
 
 fn each(value: u32) -> Value {
@@ -211,6 +213,39 @@ fn read(seen: &super::support::Seen) -> (u16, Value) {
                     "withdrawals": [{"sales_order_id": ORDER_ID, "quantity": each(1)}],
                     "rows": [{"row": 3, "key": "NM-9999", "status": "error",
                               "errors": ["sku: no stock pool for this revision"]}]}}),
+        ),
+        "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/delivery-date-proposal" => {
+            (
+                200,
+                json!({"sales_order_id": ORDER_ID, "sales_revision": 2, "blocked": false,
+                "today": "2026-12-15", "delivery_date": "2027-01-05", "lines": [
+                    {"line_id": LINE_ID, "sku": "NM-1000", "product_revision": "A",
+                     "name": "Machine NM", "quantity": each(2), "delivery_date": "2027-01-05",
+                     "unknown": null, "sources": [
+                        {"source": "reserved", "quantity": each(1), "date": "2026-12-15"},
+                        {"source": "new_purchase", "quantity": each(1), "date": "2027-01-05",
+                         "supplier": {"id": SUPPLIER_ID, "code": "SUP-WORKS",
+                                      "name": "Synthetic Supply"},
+                         "lead_time_days": 21}]}]}),
+            )
+        }
+        "/v1/procurement/delivery-date-proposal" if body["lines"][0]["sku"] == "NM-1000" => (
+            200,
+            json!({"today": "2026-12-15", "delivery_date": "2026-12-28", "lines": [
+                {"sku": "NM-1000", "product_revision": null, "name": "Machine NM",
+                 "quantity": body["lines"][0]["quantity"], "delivery_date": "2026-12-28",
+                 "unknown": null, "sources": [
+                    {"source": "stock", "quantity": each(1), "date": "2026-12-15"},
+                    {"source": "purchase_order", "quantity": each(1), "date": "2026-12-28",
+                     "date_basis": "confirmed", "purchase_order_id": PURCHASE_ORDER_ID,
+                     "purchase_order_number": "PO-00000007"}]}]}),
+        ),
+        "/v1/procurement/delivery-date-proposal" => (
+            200,
+            json!({"today": "2026-12-15", "delivery_date": null, "lines": [
+                {"sku": body["lines"][0]["sku"], "product_revision": null, "name": "Spare",
+                 "quantity": body["lines"][0]["quantity"], "delivery_date": null,
+                 "unknown": "no_lead_time", "sources": []}]}),
         ),
         _ => (404, json!({})),
     }
@@ -751,5 +786,93 @@ async fn the_open_rest_of_an_order_is_cancelled_only_after_confirmation() {
             .contains("sales.order.cancel"),
         "{body}"
     );
+    assert_eq!(writes(&owner).len(), 1);
+}
+
+#[tokio::test]
+async fn a_proposed_delivery_date_is_set_on_the_order_only_after_confirmation() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let goal = |text: &str| json!({"text": text, "mode": "assistant_v1", "allow_model": false});
+    let (status, body) = gateway
+        .send(TENANT, &goal("When can we deliver order 42?"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["source"], "deterministic");
+    assert_eq!(
+        body["answer"],
+        "2 EA NM-1000 A Machine NM: 2027-01-05 (1 EA reserved, 1 EA bought new from Synthetic \
+         Supply (21 days lead time, 2027-01-05)). Earliest delivery date: 2027-01-05. Asking \
+         reserved and ordered nothing. Set the delivery date of order SO-00000042 to \
+         2027-01-05 (now: none). Sales applies it only if the order is still at revision 2 \
+         when you confirm."
+    );
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "order_delivery_date");
+    assert_eq!(proposal["permission"], "sales.order.change");
+    assert_eq!(proposal["request"]["service"], "sales");
+    assert_eq!(proposal["request"]["path"], WRITES[9]);
+    let request = &proposal["request"]["body"];
+    assert_eq!(request["expected_revision"], 2);
+    assert_eq!(request["delivery_date"], "2027-01-05");
+    assert!(request.get("lines").is_none(), "{request}");
+    assert!(writes(&owner).is_empty());
+    let confirmation = proposal["confirm"].as_str().unwrap();
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 201);
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 200);
+    assert_eq!(writes(&owner).len(), 1);
+
+    // A question about pieces of an article is answered without a model and proposes nothing.
+    let (status, body) = gateway
+        .send(TENANT, &goal("Wann können wir 2x NM-1000 liefern?"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["source"], "deterministic");
+    assert!(body.get("proposal").is_none(), "{body}");
+    assert_eq!(
+        body["answer"],
+        "2 EA NM-1000 Machine NM: 2026-12-28 (1 EA aus dem Lager, 1 EA aus PO-00000007 \
+         (bestätigt 2026-12-28)). Frühester Liefertermin: 2026-12-28. Die Frage hat nichts \
+         reserviert oder bestellt."
+    );
+    let asked = owner
+        .requests()
+        .into_iter()
+        .find(|seen| seen.path == "/v1/procurement/delivery-date-proposal")
+        .unwrap();
+    let asked: Value = serde_json::from_str(&asked.body).unwrap();
+    assert_eq!(
+        asked,
+        json!({"lines": [{"sku": "NM-1000", "quantity": {"value": "2", "unit": "EA"}}]})
+    );
+    // Without a lead time the date is unknown, never guessed.
+    let (_, body) = gateway
+        .send(TENANT, &goal("When can we deliver 3 pieces of NM-2000"))
+        .await;
+    assert!(
+        body["answer"]
+            .as_str()
+            .unwrap()
+            .contains("no date, the article has no preferred supplier with a lead time"),
+        "{body}"
+    );
+    assert_eq!(writes(&owner).len(), 1);
+
+    // Who may read but not change orders gets the date and the missing permission.
+    let readers: Vec<&str> = WRITERS
+        .into_iter()
+        .filter(|permission| *permission != "sales.order.change")
+        .collect();
+    let gateway = Gateway::start_with_config(&readers, config(&owner, None), None).await;
+    let (_, body) = gateway
+        .send(TENANT, &goal("Wann können wir Auftrag 42 liefern"))
+        .await;
+    assert!(body.get("proposal").is_none(), "{body}");
+    let answer = body["answer"].as_str().unwrap();
+    assert!(
+        answer.contains("Frühester Liefertermin: 2027-01-05"),
+        "{body}"
+    );
+    assert!(answer.contains("sales.order.change"), "{body}");
     assert_eq!(writes(&owner).len(), 1);
 }

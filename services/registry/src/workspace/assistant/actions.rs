@@ -4,6 +4,7 @@
 //! tools as an answer. The result is the exact owner request a confirmation will send and a
 //! summary of what it does; nothing is written to an owner here.
 use super::{
+    delivery,
     process::{Language, Run, chosen, part, quantity, text},
     tools::{InvalidArguments, Outcome, SeenIds, Tool, known_id, order_number},
 };
@@ -38,6 +39,8 @@ pub(in crate::workspace) enum Kind {
     StockImport,
     /// Cancel what is still open of a partly shipped Sales order.
     OrderRemainderCancellation,
+    /// Set the delivery date of a Sales order to the date proposed from material.
+    OrderDeliveryDate,
 }
 
 impl Kind {
@@ -61,6 +64,7 @@ impl Kind {
             Self::StockCorrection => Catalog::StockCorrection,
             Self::StockImport => Catalog::StockImport,
             Self::OrderRemainderCancellation => Catalog::OrderRemainderCancellation,
+            Self::OrderDeliveryDate => Catalog::OrderDeliveryDate,
         }
     }
 
@@ -69,7 +73,8 @@ impl Kind {
         match self {
             Self::SalesQuotation
             | Self::SalesOrderFromQuotation
-            | Self::OrderRemainderCancellation => Owner::Sales,
+            | Self::OrderRemainderCancellation
+            | Self::OrderDeliveryDate => Owner::Sales,
             Self::PurchaseOrderDrafts => Owner::Procurement,
             Self::GoodsReceipt | Self::Shipment | Self::StockCorrection | Self::StockImport => {
                 Owner::Inventory
@@ -95,6 +100,7 @@ impl Kind {
             Self::StockCorrection => &[Owner::MasterData, Owner::Inventory],
             Self::StockImport => &[Owner::Inventory],
             Self::OrderRemainderCancellation => &[Owner::Sales],
+            Self::OrderDeliveryDate => &[Owner::Sales, Owner::Procurement],
         };
         needed.iter().all(|owner| owners.serves(*owner))
     }
@@ -109,7 +115,8 @@ impl Kind {
             Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
-            | Self::OrderRemainderCancellation => "",
+            | Self::OrderRemainderCancellation
+            | Self::OrderDeliveryDate => "",
         }
     }
 
@@ -133,7 +140,8 @@ impl Kind {
             Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
-            | Self::OrderRemainderCancellation => "",
+            | Self::OrderRemainderCancellation
+            | Self::OrderDeliveryDate => "",
         }
     }
 
@@ -153,6 +161,10 @@ impl Kind {
             Self::OrderRemainderCancellation => (
                 "cancel the open rest of orders",
                 "offene Restmengen von Aufträgen stornieren",
+            ),
+            Self::OrderDeliveryDate => (
+                "change the delivery date of orders",
+                "Liefertermine von Aufträgen ändern",
             ),
         }
     }
@@ -220,6 +232,8 @@ pub(super) enum Command {
         number: String,
         reason: String,
     },
+    /// When an order can be delivered, and setting its delivery date to that day.
+    DeliveryDate(String),
 }
 
 impl Command {
@@ -234,6 +248,7 @@ impl Command {
             Self::StockCorrection { .. } => Kind::StockCorrection,
             Self::StockImport(_) => Kind::StockImport,
             Self::Remainder { .. } => Kind::OrderRemainderCancellation,
+            Self::DeliveryDate(_) => Kind::OrderDeliveryDate,
         }
     }
 }
@@ -268,7 +283,7 @@ fn number(text: &str, prefix: &str) -> Option<String> {
     canonical.then_some(number)
 }
 
-fn quotation_number(text: &str) -> Option<String> {
+pub(super) fn quotation_number(text: &str) -> Option<String> {
     number(text, "SQ-")
 }
 
@@ -276,7 +291,7 @@ fn purchase_order_number(text: &str) -> Option<String> {
     number(text, "PO-")
 }
 
-type Shape = (&'static str, &'static str, Language);
+pub(super) type Shape = (&'static str, &'static str, Language);
 
 const CONVERSION: &[Shape] = &[
     ("convert quotation ", " into an order", Language::English),
@@ -692,6 +707,10 @@ pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
             return Some(Recognized { command, language });
         }
     }
+    if let Some((token, language)) = shaped(&lower, delivery::ORDER) {
+        let command = Command::DeliveryDate(order_number(token)?);
+        return Some(Recognized { command, language });
+    }
     if let Some((token, language)) = shaped(&lower, REMAINDER) {
         let number = order_number(token)?;
         let reason = original.chars().take(MAX_REMAINDER_REASON_CHARS).collect();
@@ -773,7 +792,8 @@ pub(super) fn validate(
         Kind::MasterDataImport
         | Kind::StockCorrection
         | Kind::StockImport
-        | Kind::OrderRemainderCancellation => {
+        | Kind::OrderRemainderCancellation
+        | Kind::OrderDeliveryDate => {
             return Err(InvalidArguments);
         }
     })
@@ -793,6 +813,14 @@ pub(in crate::workspace) async fn prepare_recognized(
 /// explained in the answer instead.
 pub(super) async fn prepare(command: Command, run: &mut Run<'_>) -> Result<(), StatusCode> {
     let kind = command.kind();
+    // Who may read the date but not change the order still gets the date, without a proposal.
+    if let Command::DeliveryDate(number) = &command
+        && !run.granted.contains(&kind.catalog())
+        && run.granted.contains(&Catalog::DeliveryDate)
+        && run.granted.contains(&Catalog::SalesOrder)
+    {
+        return delivery::prepare_order(run, number, false).await;
+    }
     if !run.granted.contains(&kind.catalog()) {
         let missing: Vec<&'static str> = kind
             .catalog()
@@ -824,6 +852,7 @@ pub(super) async fn prepare(command: Command, run: &mut Run<'_>) -> Result<(), S
         } => prepare_stock_correction(run, item, counted, reason).await,
         Command::StockImport(id) => prepare_stock_import(run, id).await,
         Command::Remainder { number, reason } => prepare_remainder(run, &number, reason).await,
+        Command::DeliveryDate(number) => delivery::prepare_order(run, &number, true).await,
     }
 }
 
@@ -1193,7 +1222,10 @@ async fn prepare_conversion(run: &mut Run<'_>, number: &str) -> Result<(), Statu
 
 /// The confirmed Sales order with this number, or `None` after explaining why not.
 /// The Sales order with this number as the order directory shows it, if the caller may see it.
-async fn order_entry(run: &mut Run<'_>, number: &str) -> Result<Option<Value>, StatusCode> {
+pub(super) async fn order_entry(
+    run: &mut Run<'_>,
+    number: &str,
+) -> Result<Option<Value>, StatusCode> {
     let (outcome, mut directory) = run
         .read(Tool::SalesOrderByNumber, json!({"order_number": number}))
         .await?;
