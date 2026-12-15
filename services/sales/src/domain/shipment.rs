@@ -66,7 +66,7 @@ pub(crate) struct Fulfillment {
 }
 
 /// The highest running total the shipments report for a line, if any shipped.
-fn shipped(shipments: &[Shipment], line_id: Uuid) -> Option<Decimal> {
+pub(crate) fn shipped(shipments: &[Shipment], line_id: Uuid) -> Option<Decimal> {
     shipments
         .iter()
         .flat_map(|shipment| &shipment.lines)

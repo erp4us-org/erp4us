@@ -9,7 +9,7 @@ mod letterhead;
 mod offer;
 mod shipment;
 
-pub(crate) use change::{CancelOrder, ChangeOrder, Rejected, price_new_lines};
+pub(crate) use change::{CancelOrder, ChangeOrder, ReduceOrder, Rejected, price_new_lines};
 pub(crate) use document::{Heading, render as render_document, render_delivery_note};
 pub(crate) use letterhead::Letterhead;
 
@@ -423,6 +423,9 @@ pub(crate) struct Draft {
     updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cancellation: Option<Cancellation>,
+    /// Open quantities the customer no longer wants, cancelled after shipping started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reductions: Vec<change::Reduction>,
 }
 
 /// The order as the API returns it.
@@ -612,6 +615,7 @@ impl Draft {
             source_quotation: None,
             updated_at: None,
             cancellation: None,
+            reductions: Vec::new(),
         }
     }
 

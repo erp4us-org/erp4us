@@ -1,10 +1,11 @@
 //! Changing or cancelling an order before anything ships. A change names the complete new
 //! line set: kept lines by ID with a new quantity (price and discount stay), new lines by
 //! article like a quotation line. Lines not named are removed. The document discount stays and
-//! the totals are computed again.
+//! the totals are computed again. Once something shipped, only the open rest can be cancelled:
+//! a line shrinks down to what shipped, never below.
 use super::{
-    Cancellation, Draft, Line, LineInput, MAX_LINES, Status, offer::OfferError, parse_date,
-    valid_delivery_date, valid_line_quantity,
+    Cancellation, Draft, Line, LineInput, MAX_LINES, Shipment, Status, offer::OfferError,
+    parse_date, shipment::shipped, valid_delivery_date, valid_line_quantity,
 };
 use erp4us_values::{Decimal, Quantity, UnitPrice};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,45 @@ pub(crate) struct CancelOrder {
     pub command_id: Uuid,
     pub expected_revision: u32,
     pub reason: String,
+}
+
+/// Cancels the open rest of a confirmed order: the named lines shrink to `quantity`, or every
+/// line to what shipped when no line is named.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReduceOrder {
+    pub command_id: Uuid,
+    pub expected_revision: u32,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<ReducedLine>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReducedLine {
+    pub id: Uuid,
+    /// The line's new ordered quantity: at least what shipped, less than before.
+    pub quantity: Quantity,
+}
+
+/// One cancelled open rest, as the order keeps it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct Reduction {
+    pub reason: String,
+    pub reduced_at: String,
+    pub reduced_by: String,
+    pub revision: u32,
+    pub lines: Vec<ReducedQuantity>,
+}
+
+/// A line's ordered quantity before and after; `to` 0 removes a line nothing shipped of.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct ReducedQuantity {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub line_id: Uuid,
+    pub from: Quantity,
+    pub to: Quantity,
 }
 
 /// Why the order cannot take a change.
@@ -140,7 +180,101 @@ impl CancelOrder {
     }
 }
 
+fn valid_reason(reason: &str) -> bool {
+    let trimmed = reason.trim();
+    trimmed == reason
+        && (1..=MAX_REASON).contains(&trimmed.chars().count())
+        && !trimmed.chars().any(char::is_control)
+}
+
+impl ReduceOrder {
+    pub(crate) fn well_formed(&self) -> bool {
+        !self.command_id.is_nil()
+            && self.expected_revision > 0
+            && valid_reason(&self.reason)
+            && self.lines.as_ref().is_none_or(|lines| {
+                (1..=MAX_LINES).contains(&lines.len())
+                    && lines.iter().enumerate().all(|(index, line)| {
+                        !line.id.is_nil() && lines[..index].iter().all(|other| other.id != line.id)
+                    })
+            })
+    }
+}
+
 impl Draft {
+    /// The confirmed order after cancelling the open rest named by `reduce`, given what
+    /// `shipments` shipped of each line. Lines nothing shipped of and reduced to zero are
+    /// removed; an order left without lines is a cancellation instead (rejected).
+    pub(crate) fn reduced(
+        &self,
+        reduce: &ReduceOrder,
+        shipments: &[Shipment],
+        actor: String,
+        at: String,
+    ) -> Result<Self, Rejected> {
+        if self.status != Status::Confirmed {
+            return Err(Rejected::State);
+        }
+        let zero = Decimal::new(0, 0).map_err(|_| Rejected::Invalid)?;
+        let wanted = |line: &Line| -> Result<Option<Quantity>, Rejected> {
+            let done = shipped(shipments, line.id).unwrap_or(zero);
+            let target = match &reduce.lines {
+                None => Quantity::new(done, line.quantity().unit.clone()),
+                Some(lines) => match lines.iter().find(|wanted| wanted.id == line.id) {
+                    None => return Ok(None),
+                    Some(wanted) => wanted.quantity.clone(),
+                },
+            };
+            if target.unit != line.quantity().unit
+                || target.value < done
+                || target.value.is_negative()
+                || target.value > line.quantity().value
+            {
+                return Err(Rejected::Invalid);
+            }
+            Ok((target.value < line.quantity().value).then_some(target))
+        };
+        if let Some(lines) = &reduce.lines
+            && lines
+                .iter()
+                .any(|wanted| self.offer.lines().iter().all(|line| line.id != wanted.id))
+        {
+            return Err(Rejected::Invalid);
+        }
+        let mut kept = Vec::with_capacity(self.offer.lines().len());
+        let mut reduced = Vec::new();
+        for line in self.offer.lines() {
+            match wanted(line)? {
+                None => kept.push(line.clone()),
+                Some(target) => {
+                    reduced.push(ReducedQuantity {
+                        line_id: line.id,
+                        from: line.quantity().clone(),
+                        to: target.clone(),
+                    });
+                    if !target.value.is_zero() {
+                        kept.push(line.with_quantity(target).map_err(|_| Rejected::Invalid)?);
+                    }
+                }
+            }
+        }
+        if reduced.is_empty() || kept.is_empty() {
+            return Err(Rejected::Invalid);
+        }
+        let mut order = self.clone();
+        order.offer = self.offer.with_lines(kept).map_err(|_| Rejected::Invalid)?;
+        order.revision = self.revision.checked_add(1).ok_or(Rejected::Invalid)?;
+        order.updated_at = Some(at.clone());
+        order.reductions.push(Reduction {
+            reason: reduce.reason.clone(),
+            reduced_at: at,
+            reduced_by: actor,
+            revision: order.revision,
+            lines: reduced,
+        });
+        Ok(order)
+    }
+
     /// The order after `change`. `priced` holds the change's new lines, priced, in order.
     pub(crate) fn changed(
         &self,
@@ -282,6 +416,107 @@ mod tests {
     }
 
     const TODAY: &str = "2026-12-14";
+
+    fn reduce(value: serde_json::Value) -> ReduceOrder {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn the_open_rest_shrinks_to_what_shipped_and_never_below() {
+        let order = order().confirmed("2026-12-14T10:00:00Z".into(), Uuid::from_u128(4));
+        let (machines, parts) = (order.offer.lines()[0].id, order.offer.lines()[1].id);
+        // One of two machines shipped; nothing of the three parts.
+        let shipments = [crate::domain::shipment::tests::shipment(
+            1,
+            "DN-00000001",
+            &[(machines, "1", "1")],
+        )];
+        let rest = reduce(
+            json!({"command_id": Uuid::from_u128(5), "expected_revision": 2,
+                                 "reason": "The customer no longer wants the rest"}),
+        );
+        assert!(rest.well_formed());
+        let reduced = order
+            .reduced(
+                &rest,
+                &shipments,
+                "actor".into(),
+                "2026-12-16T09:00:00Z".into(),
+            )
+            .unwrap();
+        assert_eq!(reduced.revision(), 3);
+        // The parts line shipped nothing and goes; the machine line keeps what shipped.
+        let lines = reduced.offer.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].id, machines);
+        assert_eq!(lines[0].quantity().to_string(), "1 EA");
+        let view = serde_json::to_value(reduced.clone().into_view()).unwrap();
+        assert_eq!(view["subtotal"]["amount"], "2490.00");
+        assert_eq!(
+            view["reductions"][0]["reason"],
+            "The customer no longer wants the rest"
+        );
+        assert_eq!(
+            view["reductions"][0]["lines"],
+            json!([
+                {"line_id": machines, "from": {"value": "2", "unit": "EA"}, "to": {"value": "1", "unit": "EA"}},
+                {"line_id": parts, "from": {"value": "3", "unit": "EA"}, "to": {"value": "0", "unit": "EA"}},
+            ])
+        );
+        assert_eq!(reduced.fact().lines.len(), 1);
+        // Nothing open any more: nothing to cancel.
+        assert_eq!(
+            reduced
+                .reduced(&rest, &shipments, "actor".into(), "later".into())
+                .err(),
+            Some(Rejected::Invalid)
+        );
+
+        // One named line, down to a quantity; not below what shipped, not above the order.
+        let named = |quantity: &str| {
+            reduce(
+                json!({"command_id": Uuid::from_u128(6), "expected_revision": 2,
+                          "reason": "Fewer machines",
+                          "lines": [{"id": machines, "quantity": {"value": quantity, "unit": "EA"}}]}),
+            )
+        };
+        let one = order
+            .reduced(&named("1"), &shipments, "actor".into(), "t".into())
+            .unwrap();
+        assert_eq!(one.offer.lines().len(), 2);
+        for wrong in ["0", "3"] {
+            assert_eq!(
+                order
+                    .reduced(&named(wrong), &shipments, "actor".into(), "t".into())
+                    .err(),
+                Some(Rejected::Invalid),
+                "{wrong}"
+            );
+        }
+        // Nothing shipped at all: cancelling every line is a cancellation, not this command.
+        assert_eq!(
+            order.reduced(&rest, &[], "actor".into(), "t".into()).err(),
+            Some(Rejected::Invalid)
+        );
+        // Drafts are changed instead.
+        assert_eq!(order_draft_reduced(&rest), Some(Rejected::State));
+        for invalid in [
+            json!({"command_id": Uuid::from_u128(5), "expected_revision": 2, "reason": " "}),
+            json!({"command_id": Uuid::from_u128(5), "expected_revision": 2, "reason": "x",
+                   "lines": []}),
+            json!({"command_id": Uuid::from_u128(5), "expected_revision": 2, "reason": "x",
+                   "lines": [{"id": machines, "quantity": {"value": "1", "unit": "EA"}},
+                             {"id": machines, "quantity": {"value": "1", "unit": "EA"}}]}),
+        ] {
+            assert!(!reduce(invalid.clone()).well_formed(), "{invalid}");
+        }
+    }
+
+    fn order_draft_reduced(command: &ReduceOrder) -> Option<Rejected> {
+        order()
+            .reduced(command, &[], "actor".into(), "t".into())
+            .err()
+    }
 
     #[test]
     fn changes_quantities_removes_and_adds_lines_and_totals_again() {

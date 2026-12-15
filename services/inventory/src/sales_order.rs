@@ -1,9 +1,11 @@
 //! Applies Sales order events to reservations. Each event carries the order at one revision
 //! with all its lines, so Inventory brings the order's reservation rows to that state: new
 //! lines are allocated, changed quantities are re-reserved and removed or cancelled lines are
-//! released. Older and repeated revisions are ignored. A line that warehouse work already
-//! holds (an admission, material plan, receipt or fulfillment) is not changed here: the order
-//! is marked blocked at that revision and nothing is applied.
+//! released. Pieces a change or cancellation releases go to waiting order lines first, by the
+//! same rule as a goods receipt. A partly shipped line may shrink down to what shipped (the
+//! customer no longer wants the rest). Older and repeated revisions are ignored. A line that
+//! warehouse work already holds (an admission, material plan, receipt or fulfillment), or a
+//! change below what shipped, is not applied: the order is marked blocked at that revision.
 use crate::{
     allocate,
     consumer::{FactLine, Intent, OrderFact},
@@ -85,13 +87,17 @@ pub(crate) fn plain_or_shipped(row: &Document) -> bool {
         .all(|key| key == "shipped" || PLAIN_LINE.contains(&key.as_str()))
 }
 
+/// What the line shipped so far.
+fn shipped(row: &Document) -> Option<i32> {
+    match row.get("shipped") {
+        None => Some(0),
+        Some(_) => row.get_i32("shipped").ok(),
+    }
+}
+
 /// What the line ordered: what is still to ship plus what shipped.
 fn ordered(row: &Document) -> Option<i32> {
-    let shipped = match row.get("shipped") {
-        None => 0,
-        Some(_) => row.get_i32("shipped").ok()?,
-    };
-    row.get_i32("requested").ok()?.checked_add(shipped)
+    row.get_i32("requested").ok()?.checked_add(shipped(row)?)
 }
 
 fn admitted(row: &Document) -> bool {
@@ -146,13 +152,19 @@ fn plan(
         if ordered(row) == Some(line.requested) {
             continue;
         }
-        if !plain(row) {
+        // What is still to ship; never less than nothing. A shipped line only shrinks.
+        let shipped = shipped(row).ok_or_else(|| Error::custom("invalid shipped amount"))?;
+        if !plain(row) && !(plain_or_shipped(row) && ordered(row) > Some(line.requested)) {
             return Ok(Err("line-in-progress"));
         }
-        steps.push(Step::Adjust {
-            row: at,
-            requested: line.requested,
-        });
+        let Some(requested) = line
+            .requested
+            .checked_sub(shipped)
+            .filter(|left| *left >= 0)
+        else {
+            return Ok(Err("below-shipped"));
+        };
+        steps.push(Step::Adjust { row: at, requested });
     }
     Ok(Ok(steps))
 }
@@ -287,8 +299,17 @@ async fn apply_once(
                 {
                     return Err(Error::custom(Rule::ConflictingLine));
                 }
+                let mut released: Vec<Document> = Vec::new();
                 for step in steps {
-                    run(session, db, warehouse, fact, &rows, step).await?;
+                    if let Some(stock) = run(session, db, warehouse, fact, &rows, step).await?
+                        && !released.contains(&stock)
+                    {
+                        released.push(stock);
+                    }
+                }
+                // Released pieces go to waiting order lines first, as received goods do.
+                for stock in &released {
+                    serve_waiting(session, db, warehouse, stock).await?;
                 }
                 let state = if fact.intent == Intent::Cancelled {
                     "cancelled"
@@ -341,7 +362,7 @@ async fn run(
     fact: &OrderFact,
     rows: &[Document],
     step: Step,
-) -> Result<()> {
+) -> Result<Option<Document>> {
     let revision = i64::from(fact.revision);
     match step {
         Step::Allocate(index) => {
@@ -364,6 +385,7 @@ async fn run(
         }
         Step::Adjust { row, requested } => {
             let row = &rows[row];
+            let before = row.get_i32("reserved").map_err(Error::custom)?;
             let reserved = rebalance(session, db, warehouse, row, requested).await?;
             guarded(
                 session,
@@ -376,6 +398,9 @@ async fn run(
                 }},
             )
             .await?;
+            if reserved < before {
+                return Ok(Some(stock_of(row)?));
+            }
         }
         Step::Release(row) => {
             let row = &rows[row];
@@ -394,8 +419,39 @@ async fn run(
                 }}},
             )
             .await?;
+            if released > 0 {
+                return Ok(Some(stock_of(row)?));
+            }
         }
     }
+    Ok(None)
+}
+
+fn stock_of(row: &Document) -> Result<Document> {
+    row.get_document("stock").cloned().map_err(Error::custom)
+}
+
+/// Hands the free stock of a pool to its waiting order lines.
+async fn serve_waiting(
+    session: &mut ClientSession,
+    db: &Database,
+    warehouse: Warehouse,
+    stock: &Document,
+) -> Result<()> {
+    let balance = db
+        .collection::<Document>("balances")
+        .find_one(doc! {"_id": stock})
+        .session(&mut *session)
+        .await?
+        .ok_or_else(|| Error::custom("missing stock balance"))?;
+    crate::order_receipt::serve(
+        session,
+        db,
+        (warehouse.tenant, warehouse.organization),
+        &balance,
+        0,
+    )
+    .await?;
     Ok(())
 }
 
@@ -624,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn a_partly_shipped_line_keeps_what_it_ordered_and_changes_no_more() {
+    fn a_partly_shipped_line_only_shrinks_down_to_what_shipped() {
         let mut shipped = row(11, 1);
         shipped.insert("shipped", 2);
         assert!(!plain(&shipped) && plain_or_shipped(&shipped));
@@ -648,6 +704,20 @@ mod tests {
                 Err("line-in-progress")
             );
         }
+        // The customer no longer wants the rest: the line shrinks to what shipped, never below.
+        let rest = fact(Intent::Changed, vec![line(10, 2), line(11, 2)]);
+        assert_eq!(
+            plan(WAREHOUSE, &rest, &rows).unwrap(),
+            Ok(vec![Step::Adjust {
+                row: 1,
+                requested: 0
+            }])
+        );
+        let below = fact(Intent::Changed, vec![line(10, 2), line(11, 1)]);
+        assert_eq!(
+            plan(WAREHOUSE, &below, &rows).unwrap(),
+            Err("below-shipped")
+        );
         let mut held = row(12, 1);
         held.insert("materialPlanId", "x");
         assert!(!plain_or_shipped(&held));

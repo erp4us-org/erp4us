@@ -148,6 +148,32 @@ def main():
     cancel = {"command_id": str(uuid4()), "expected_revision": partly["revision"], "reason": "Too late"}
     assert request(f"{ORDERS}/{order['id']}/cancellation", json.dumps(cancel).encode(), origin=SALES)[0] == 422
 
+    # The customer no longer wants one of the two open machines: the open rest shrinks, never below
+    # what shipped, and Inventory stops waiting for the cancelled machine.
+    remainder = f"{ORDERS}/{order['id']}/remainder-cancellation"
+    below = {"command_id": str(uuid4()), "expected_revision": partly["revision"], "reason": "Fewer machines",
+             "lines": [{"id": line_id, "quantity": each(0)}]}
+    assert request(remainder, json.dumps(below).encode(), origin=SALES)[0] == 422
+    reduce = {"command_id": str(uuid4()), "expected_revision": partly["revision"], "reason": "Fewer machines",
+              "lines": [{"id": line_id, "quantity": each(2)}]}
+    status, _, reduced = request(remainder, json.dumps(reduce).encode(), origin=SALES)
+    assert status == 200 and reduced["revision"] == partly["revision"] + 1, (status, reduced)
+    assert reduced["lines"][0]["quantity"] == each(2), reduced
+    assert [(row["line_id"], row["from"], row["to"]) for row in reduced["reductions"][0]["lines"]] == [
+        (line_id, each(3), each(2))], reduced
+    status, _, replay = request(remainder, json.dumps(reduce).encode(), origin=SALES)
+    assert status == 200 and replay["revision"] == reduced["revision"], (status, replay)
+    status, _, denied = request(remainder, json.dumps({**reduce, "command_id": str(uuid4())}).encode(),
+                                origin=SALES, bearer=token(subject=SHIPPER))
+    assert status == 403 and is_problem(denied, 403), (status, denied)
+
+    def reduced_in_inventory():
+        _, line = shippable(order["id"])
+        return line if line["ordered"] == each(2) else None
+
+    line = eventually(reduced_in_inventory, "reduced order in Inventory")
+    assert (line["shipped"], line["ready"], line["outstanding"]) == (each(1), each(1), each(0)), line
+
     status, headers, pdf = delivery_note(order["id"], first_id)
     assert status == 200 and headers["Content-Type"] == "application/pdf", status
     assert headers["Content-Disposition"] == f'inline; filename="{first["delivery_note_number"]}.pdf"'
@@ -157,16 +183,17 @@ def main():
     assert delivery_note(order["id"], str(uuid4()))[0] == 404
     assert delivery_note(order["id"], first_id, subject="synthetic-goods-receiver")[0] == 403
 
-    # The last machine arrives; the rest ships and completes the order.
+    # The last machine arrives; the one still wanted ships and completes the order.
     rest = {"command_id": str(uuid4()), "lines": [{"line_id": po_line["line_id"], "quantity": each(1)}]}
     assert call(receipts, rest, origin=INVENTORY, subject="synthetic-goods-receiver")[0] == 201
     second_id = str(uuid4())
-    status, _, second = ship(order["id"], [(line_id, 2)], second_id)
+    assert ship(order["id"], [(line_id, 2)])[0] == 422
+    status, _, second = ship(order["id"], [(line_id, 1)], second_id)
     assert status == 201, (status, second)
     assert second["delivery_note_number"] > first["delivery_note_number"]
-    assert second["lines"][0]["shipped_total"] == each(3)
+    assert second["lines"][0]["shipped_total"] == each(2)
     body, line = shippable(order["id"])
-    assert (line["shipped"], line["ready"], line["outstanding"]) == (each(3), each(0), each(0)), line
+    assert (line["shipped"], line["ready"], line["outstanding"]) == (each(2), each(0), each(0)), line
     assert [row["shipment_id"] for row in body["shipments"]] == [first_id, second_id]
     assert ship(order["id"], [(line_id, 1)])[0] == 422
     shipped = eventually(lambda: sales_order(order["id"], "shipped", 2), "complete shipment in Sales")
