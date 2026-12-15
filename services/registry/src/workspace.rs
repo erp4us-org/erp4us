@@ -98,6 +98,8 @@ struct Goal {
     shortage_context: Option<ShortageContext>,
     /// Assistant only: the uploaded spreadsheet import (Master Data) the person wants applied.
     import_id: Option<String>,
+    /// Assistant only: the uploaded stock spreadsheet (Inventory) the person wants booked.
+    stock_import_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +211,7 @@ impl Goal {
             || self.effort.is_some()
             || self.shortage_context.is_some()
             || self.import_id.is_some()
+            || self.stock_import_id.is_some()
     }
 }
 
@@ -243,6 +246,8 @@ impl Grants {
             Catalog::Shipment,
             Catalog::Documents,
             Catalog::MasterDataImport,
+            Catalog::StockCorrection,
+            Catalog::StockImport,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
@@ -350,12 +355,19 @@ async fn evaluate(
     let warehouse = goal.warehouse()?;
     // A file the person uploaded is checked by Master Data; the assistant prepares applying
     // it, without a model, and nothing is written until the person confirms.
-    if let Some(import) = goal.import_id.as_deref() {
-        let import = canonical_id(import)?;
+    let selected_import = match (goal.import_id.as_deref(), goal.stock_import_id.as_deref()) {
+        (Some(_), Some(_)) => return Err(StatusCode::BAD_REQUEST),
+        (Some(import), None) => Some(assistant::import_command(canonical_id(import)?, question)),
+        (None, Some(import)) => Some(assistant::stock_import_command(
+            canonical_id(import)?,
+            question,
+        )),
+        (None, None) => None,
+    };
+    if let Some(command) = selected_import {
         if goal.shortage_context.is_some() || warehouse.is_some() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let command = assistant::import_command(import, question);
         if !command.served(&workspace.owners) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }

@@ -53,6 +53,9 @@ pub(super) enum Tool {
     PurchaseOrderReceipts,
     OrderShipments,
     ImportGet,
+    StockCorrectionPreview,
+    StockImportGet,
+    SalesOrderById,
 }
 
 /// User-selected canonical identifiers the model can neither read nor choose.
@@ -70,7 +73,7 @@ pub(in crate::workspace) struct ShortageSelection {
 }
 
 impl Tool {
-    pub(super) const ALL: [Self; 20] = [
+    pub(super) const ALL: [Self; 23] = [
         Self::ArticleSearch,
         Self::ArticleBySku,
         Self::ArticleGet,
@@ -91,6 +94,9 @@ impl Tool {
         Self::PurchaseOrderReceipts,
         Self::OrderShipments,
         Self::ImportGet,
+        Self::StockCorrectionPreview,
+        Self::StockImportGet,
+        Self::SalesOrderById,
     ];
 
     pub(super) const fn name(self) -> &'static str {
@@ -115,6 +121,9 @@ impl Tool {
             Self::PurchaseOrderReceipts => "purchase_order_receipts",
             Self::OrderShipments => "order_shipments",
             Self::ImportGet => "import_get",
+            Self::StockCorrectionPreview => "stock_correction_preview",
+            Self::StockImportGet => "stock_import_get",
+            Self::SalesOrderById => "sales_order_by_id",
         }
     }
 
@@ -129,6 +138,9 @@ impl Tool {
                 | Self::PurchaseOrderReceipts
                 | Self::OrderShipments
                 | Self::ImportGet
+                | Self::StockCorrectionPreview
+                | Self::StockImportGet
+                | Self::SalesOrderById
         )
     }
 
@@ -149,6 +161,9 @@ impl Tool {
             Self::PurchaseOrderByNumber | Self::PurchaseOrderReceipts => Catalog::GoodsReceipt,
             Self::OrderShipments => Catalog::Shipment,
             Self::ImportGet => Catalog::MasterDataImport,
+            Self::StockCorrectionPreview => Catalog::StockCorrection,
+            Self::StockImportGet => Catalog::StockImport,
+            Self::SalesOrderById => Catalog::SalesOrder,
         }
     }
 
@@ -165,8 +180,12 @@ impl Tool {
             | Self::MaterialShortages
             | Self::ArticleStock
             | Self::PurchaseOrderReceipts
-            | Self::OrderShipments => Owner::Inventory,
-            Self::SalesOrderByNumber | Self::QuotationByNumber => Owner::Sales,
+            | Self::OrderShipments
+            | Self::StockCorrectionPreview
+            | Self::StockImportGet => Owner::Inventory,
+            Self::SalesOrderByNumber | Self::QuotationByNumber | Self::SalesOrderById => {
+                Owner::Sales
+            }
             Self::OrderAvailability
             | Self::OrderPurchaseOrders
             | Self::LatePurchaseOrders
@@ -224,7 +243,10 @@ impl Tool {
             | Self::PurchaseOrderByNumber
             | Self::PurchaseOrderReceipts
             | Self::OrderShipments
-            | Self::ImportGet => "",
+            | Self::ImportGet
+            | Self::StockCorrectionPreview
+            | Self::StockImportGet
+            | Self::SalesOrderById => "",
         }
     }
 
@@ -403,7 +425,10 @@ pub(super) fn validate(
         | Tool::PurchaseOrderByNumber
         | Tool::PurchaseOrderReceipts
         | Tool::OrderShipments
-        | Tool::ImportGet => return Err(InvalidArguments),
+        | Tool::ImportGet
+        | Tool::StockCorrectionPreview
+        | Tool::StockImportGet
+        | Tool::SalesOrderById => return Err(InvalidArguments),
     };
     Ok(Invocation { tool, arguments })
 }
@@ -586,7 +611,7 @@ pub(super) fn sources(invocation: &Invocation, executed: &Executed) -> Vec<Citat
             support: None,
             basis: Basis::CurrentFact,
         }],
-        Tool::SalesOrderByNumber => list(data, "items")
+        Tool::SalesOrderByNumber | Tool::SalesOrderById => list(data, "items")
             .filter_map(|entry| {
                 let id = canonical(&entry["order"]["id"])?;
                 let partial = entry["kind"].as_str() == Some("partial-delivery");
@@ -699,6 +724,36 @@ pub(super) fn sources(invocation: &Invocation, executed: &Executed) -> Vec<Citat
                 id: id.to_string(),
                 label: None,
                 api: format!("/v1/imports/{id}"),
+                ui: None,
+                version: None,
+                page: None,
+                support: None,
+                basis: Basis::CurrentFact,
+            })
+            .into_iter()
+            .collect(),
+        Tool::StockImportGet => canonical(&data["id"])
+            .map(|id| Citation {
+                service: Owner::Inventory.service(),
+                resource: "stock_import",
+                id: id.to_string(),
+                label: None,
+                api: evidence(),
+                ui: None,
+                version: None,
+                page: None,
+                support: None,
+                basis: Basis::CurrentFact,
+            })
+            .into_iter()
+            .collect(),
+        Tool::StockCorrectionPreview => label(&data["sku"])
+            .map(|sku| Citation {
+                service: Owner::Inventory.service(),
+                resource: "article_stock",
+                id: sku.clone(),
+                label: Some(sku),
+                api: evidence(),
                 ui: None,
                 version: None,
                 page: None,
@@ -918,6 +973,37 @@ pub(super) async fn execute(
             // Only the error rows: the counts cover the whole file and keep the read small.
             let evidence = format!("/v1/imports/{}?only=errors", argument("import_id"));
             return read(owners, Owner::MasterData, evidence, scope, bearer, |_| true).await;
+        }
+        Tool::StockCorrectionPreview => {
+            let query = {
+                let mut query = form_urlencoded::Serializer::new(String::new());
+                query.append_pair("sku", argument("sku"));
+                if let Some(revision) = invocation.arguments["product_revision"].as_str() {
+                    query.append_pair("product_revision", revision);
+                }
+                let counted = invocation.arguments["counted"].as_u64().unwrap_or_default();
+                query.append_pair("counted", &counted.to_string());
+                query.finish()
+            };
+            let evidence = format!("/v1/inventory/stock-corrections/preview?{query}");
+            return read(owners, Owner::Inventory, evidence, scope, bearer, |_| true).await;
+        }
+        Tool::StockImportGet => {
+            let evidence = format!(
+                "/v1/inventory/stock-imports/{}?only=errors",
+                argument("import_id")
+            );
+            return read(owners, Owner::Inventory, evidence, scope, bearer, |_| true).await;
+        }
+        Tool::SalesOrderById => {
+            let evidence = format!(
+                "/v1/sales/order-directory/combined?order_id={}&limit=1",
+                argument("order_id")
+            );
+            return read(owners, Owner::Sales, evidence, scope, bearer, |data| {
+                list(data, "items").next().is_some()
+            })
+            .await;
         }
         Tool::OrderShipments => {
             let evidence = format!(

@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 pub(in crate::workspace) use actions::{
     Kind, Prepared, import as import_command, recognize as recognize_command,
+    stock_import as stock_import_command,
 };
 pub(in crate::workspace) use process::{answer as answer_exactly, recognize};
 pub(in crate::workspace) use tools::ShortageSelection;

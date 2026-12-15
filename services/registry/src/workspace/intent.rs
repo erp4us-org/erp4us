@@ -52,6 +52,10 @@ pub(super) enum Catalog {
     Documents,
     /// Prepare applying a checked spreadsheet import of partners or Articles.
     MasterDataImport,
+    /// Prepare a stock correction or opening stock of one article from a count.
+    StockCorrection,
+    /// Prepare applying a checked spreadsheet of opening or counted stock.
+    StockImport,
 }
 
 impl Catalog {
@@ -107,6 +111,12 @@ impl Catalog {
             // Passages are document content: the grants for reading a document version.
             Self::Documents => &["documents.document.read", "documents.version.read"],
             Self::MasterDataImport => &["master-data.import.apply", "master-data.import.check"],
+            Self::StockCorrection => &[
+                "inventory.stock-correction.write",
+                "inventory.reservation.read",
+                "master-data.article.read",
+            ],
+            Self::StockImport => &["inventory.stock-correction.write"],
         }
     }
 
@@ -132,7 +142,9 @@ impl Catalog {
             | Self::GoodsReceipt
             | Self::Shipment
             | Self::Documents
-            | Self::MasterDataImport => None,
+            | Self::MasterDataImport
+            | Self::StockCorrection
+            | Self::StockImport => None,
         }
     }
 }
