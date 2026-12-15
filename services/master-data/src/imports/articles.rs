@@ -106,6 +106,7 @@ fn kind(text: &str) -> Option<Kind> {
         "machine" => Some(Kind::Machine),
         "spare_part" => Some(Kind::SparePart),
         "bought_in_part" => Some(Kind::BoughtInPart),
+        "service" => Some(Kind::Service),
         _ => None,
     }
 }
@@ -126,7 +127,7 @@ fn wanted(row: &Row, suppliers: &BTreeMap<String, Uuid>) -> Result<Wanted, Vec<S
         Some(text) => {
             let kind = kind(text);
             if kind.is_none() {
-                errors.push("kind: machine, spare_part or bought_in_part".to_owned());
+                errors.push("kind: machine, spare_part, bought_in_part or service".to_owned());
             }
             kind
         }
@@ -481,6 +482,28 @@ mod tests {
         assert_eq!(
             facts_of(&[("sku", "MCH-1"), ("name", "Press")], None),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_service_row_is_priced_per_hour() {
+        let hourly = [
+            ("sku", "SRV-INST"),
+            ("name", "Installation"),
+            ("kind", "Service"),
+            ("currency", "EUR"),
+            ("sales_price", "95"),
+            ("unit", "h"),
+        ];
+        let facts = facts_of(&hourly, None).unwrap().unwrap();
+        assert_eq!(facts.kind, Kind::Service);
+        assert_eq!(
+            serde_json::to_value(facts.sales_price.unwrap()).unwrap(),
+            serde_json::json!({"amount": "95", "currency": "EUR", "per": {"value": "1", "unit": "H"}})
+        );
+        assert_eq!(
+            facts_of(&hourly[..5], None),
+            Err("A service is priced per hour (unit H)".to_owned())
         );
     }
 

@@ -1287,8 +1287,9 @@ paths:
     post:
       operationId: setArticleCommercial
       description: >
-        Requires master-data.article-commercial.write. Replaces the Article kind (machine, spare_part
-        or bought_in_part), its sales and purchase unit prices and its preferred supplier with lead time
+        Requires master-data.article-commercial.write. Replaces the Article kind (machine, spare_part,
+        bought_in_part, or service: work the company does itself, priced per hour (unit H), never
+        stocked or bought, so it has no preferred supplier), its sales and purchase unit prices and its preferred supplier with lead time
         in whole days if expected_revision matches, and increments the Article revision. Omitted prices
         or supplier are cleared. Prices are exact, non-negative and per a positive quantity basis; amounts
         are canonical decimal strings. The preferred supplier must be a partner with the supplier role in
@@ -2229,7 +2230,7 @@ paths:
 
 
         Articles: `sku`, `name` and the commercial facts: `kind` (machine, spare_part,
-        bought_in_part), `sales_price` and `purchase_price` with `currency`, `price_per` (default 1)
+        bought_in_part, service with `unit` H), `sales_price` and `purchase_price` with `currency`, `price_per` (default 1)
         and `unit` (default EA), and `supplier_code` with `lead_time_days` together. A missing
         column or an empty cell keeps the stored value, so re-importing an export with gaps
         changes nothing; `-` in a price cell or in `supplier_code` clears that value, and the dry

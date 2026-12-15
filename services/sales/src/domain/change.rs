@@ -4,8 +4,11 @@
 //! the totals are computed again. Once something shipped, only the open rest can be cancelled:
 //! a line shrinks down to what shipped, never below.
 use super::{
-    Cancellation, Draft, Line, LineInput, MAX_LINES, Shipment, Status, offer::OfferError,
-    parse_date, shipment::shipped, valid_delivery_date, valid_line_quantity,
+    Cancellation, Draft, Line, LineInput, MAX_LINES, Shipment, Status,
+    offer::OfferError,
+    parse_date,
+    shipment::{ServiceDone, shipped},
+    valid_delivery_date, valid_line_quantity,
 };
 use erp4us_values::{Decimal, Quantity, UnitPrice};
 use serde::{Deserialize, Serialize};
@@ -209,6 +212,7 @@ impl Draft {
         &self,
         reduce: &ReduceOrder,
         shipments: &[Shipment],
+        services_done: &[ServiceDone],
         actor: String,
         at: String,
     ) -> Result<Self, Rejected> {
@@ -216,8 +220,17 @@ impl Draft {
             return Err(Rejected::State);
         }
         let zero = Decimal::new(0, 0).map_err(|_| Rejected::Invalid)?;
+        // What the customer already got: shipped goods, or a whole service line marked done.
         let wanted = |line: &Line| -> Result<Option<Quantity>, Rejected> {
-            let done = shipped(shipments, line.id).unwrap_or(zero);
+            let done = if line.is_service() {
+                if services_done.iter().any(|done| done.line_id == line.id) {
+                    line.quantity().value
+                } else {
+                    zero
+                }
+            } else {
+                shipped(shipments, line.id).unwrap_or(zero)
+            };
             let target = match &reduce.lines {
                 None => Quantity::new(done, line.quantity().unit.clone()),
                 Some(lines) => match lines.iter().find(|wanted| wanted.id == line.id) {
@@ -440,6 +453,7 @@ mod tests {
             .reduced(
                 &rest,
                 &shipments,
+                &[],
                 "actor".into(),
                 "2026-12-16T09:00:00Z".into(),
             )
@@ -467,7 +481,7 @@ mod tests {
         // Nothing open any more: nothing to cancel.
         assert_eq!(
             reduced
-                .reduced(&rest, &shipments, "actor".into(), "later".into())
+                .reduced(&rest, &shipments, &[], "actor".into(), "later".into())
                 .err(),
             Some(Rejected::Invalid)
         );
@@ -481,13 +495,13 @@ mod tests {
             )
         };
         let one = order
-            .reduced(&named("1"), &shipments, "actor".into(), "t".into())
+            .reduced(&named("1"), &shipments, &[], "actor".into(), "t".into())
             .unwrap();
         assert_eq!(one.offer.lines().len(), 2);
         for wrong in ["0", "3"] {
             assert_eq!(
                 order
-                    .reduced(&named(wrong), &shipments, "actor".into(), "t".into())
+                    .reduced(&named(wrong), &shipments, &[], "actor".into(), "t".into())
                     .err(),
                 Some(Rejected::Invalid),
                 "{wrong}"
@@ -495,7 +509,9 @@ mod tests {
         }
         // Nothing shipped at all: cancelling every line is a cancellation, not this command.
         assert_eq!(
-            order.reduced(&rest, &[], "actor".into(), "t".into()).err(),
+            order
+                .reduced(&rest, &[], &[], "actor".into(), "t".into())
+                .err(),
             Some(Rejected::Invalid)
         );
         // Drafts are changed instead.
@@ -512,9 +528,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_service_line_marked_done_stays_and_an_open_one_goes_with_the_rest() {
+        let order = order().confirmed("2026-12-14T10:00:00Z".into(), Uuid::from_u128(4));
+        let hourly: UnitPrice = serde_json::from_value(
+            json!({"amount": "95", "currency": "EUR", "per": {"value": "1", "unit": "H"}}),
+        )
+        .unwrap();
+        let service =
+            Product::article("SRV-1000".into(), "Commissioning".into(), hourly, true).unwrap();
+        let hours = |value: &str| {
+            Line::priced(service.clone(), Quantity::parse(value, "H").unwrap()).unwrap()
+        };
+        let mut lines = order.offer.lines().to_vec();
+        lines.push(hours("2.5"));
+        lines.push(hours("4"));
+        let mut order = order;
+        order.offer = order.offer.with_lines(lines).unwrap();
+        let ids: Vec<Uuid> = order.offer.lines().iter().map(|line| line.id).collect();
+        let shipments = [crate::domain::shipment::tests::shipment(
+            1,
+            "DN-00000001",
+            &[(ids[0], "1", "1")],
+        )];
+        let done = [ServiceDone {
+            line_id: ids[2],
+            done_at: "2026-12-15T12:00:00Z".into(),
+            done_by: Uuid::from_u128(7),
+        }];
+        let rest = reduce(
+            json!({"command_id": Uuid::from_u128(5), "expected_revision": 2,
+                                 "reason": "The customer no longer wants the rest"}),
+        );
+        let reduced = order
+            .reduced(&rest, &shipments, &done, "actor".into(), "t".into())
+            .unwrap();
+        let kept: Vec<(Uuid, String)> = reduced
+            .offer
+            .lines()
+            .iter()
+            .map(|line| (line.id, line.quantity().to_string()))
+            .collect();
+        assert_eq!(kept, [(ids[0], "1 EA".into()), (ids[2], "2.5 H".into())]);
+        // A service marked done cannot be reduced below its hours.
+        let named = reduce(
+            json!({"command_id": Uuid::from_u128(6), "expected_revision": 2,
+                                  "reason": "Fewer hours",
+                                  "lines": [{"id": ids[2], "quantity": {"value": "1", "unit": "H"}}]}),
+        );
+        assert_eq!(
+            order
+                .reduced(&named, &shipments, &done, "actor".into(), "t".into())
+                .err(),
+            Some(Rejected::Invalid)
+        );
+    }
+
     fn order_draft_reduced(command: &ReduceOrder) -> Option<Rejected> {
         order()
-            .reduced(command, &[], "actor".into(), "t".into())
+            .reduced(command, &[], &[], "actor".into(), "t".into())
             .err()
     }
 

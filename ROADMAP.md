@@ -29,7 +29,7 @@ All Goal 1 screens exist in the [Workspace UI](https://github.com/erp4us-org/erp
 |---|---|
 | Own letterhead and logo on quotation, order confirmation, purchase order and delivery note | [#692](https://github.com/erp4us-org/erp4us/issues/692) (done; PO PDF [#695](https://github.com/erp4us-org/erp4us/issues/695), assistant [#696](https://github.com/erp4us-org/erp4us/issues/696) open) |
 | Start: import master data (done), set opening stock (done) | [#682](https://github.com/erp4us-org/erp4us/issues/682) [#683](https://github.com/erp4us-org/erp4us/issues/683) |
-| Sell services (installation hours) and propose delivery dates | [#684](https://github.com/erp4us-org/erp4us/issues/684) [#685](https://github.com/erp4us-org/erp4us/issues/685) |
+| Sell services (installation hours, done) and propose delivery dates | [#684](https://github.com/erp4us-org/erp4us/issues/684) [#685](https://github.com/erp4us-org/erp4us/issues/685) |
 | Restock without a sales order, supplier article numbers | [#681](https://github.com/erp4us-org/erp4us/issues/681) [#686](https://github.com/erp4us-org/erp4us/issues/686) |
 | Cancel the rest of a partly shipped order (API done, assistant in progress), serial numbers at shipment | [#680](https://github.com/erp4us-org/erp4us/issues/680) [#687](https://github.com/erp4us-org/erp4us/issues/687) |
 | Supplier order confirmations by mail, inbound mail proposals | [#689](https://github.com/erp4us-org/erp4us/issues/689) [#652](https://github.com/erp4us-org/erp4us/issues/652) |
