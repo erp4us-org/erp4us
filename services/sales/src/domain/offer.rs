@@ -91,11 +91,11 @@ pub(super) fn valid_percent(percent: Option<&Decimal>) -> bool {
     })
 }
 
-/// Sales prices are EUR per one EA and never negative.
+/// Sales prices are EUR per a positive whole number of EA (the price basis, e.g. per 100 EA)
+/// and never negative.
 pub(super) fn valid_price(price: &UnitPrice) -> bool {
     !price.amount.is_negative()
         && sales_values().is_ok_and(|values| values.check_price(price).is_ok())
-        && each("1").is_ok_and(|one| price.per == one)
 }
 
 impl OfferInput {
@@ -471,9 +471,6 @@ mod tests {
         let article = |sku: &str, amount| {
             Product::article(sku.into(), format!("Synthetic {sku}"), price(amount, "1")).unwrap()
         };
-        // Sales sells per one EA; an article priced per another basis is not sellable yet.
-        assert!(Product::article("PRT-3001".into(), "Bolts".into(), price("4.5", "100")).is_none());
-
         let offer = input(json!({
             "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
             "lines": [
@@ -504,6 +501,66 @@ mod tests {
             "lines": [{"sku": "NM-1000", "quantity": {"value": "1", "unit": "EA"}}],
         }));
         assert!(Offer::new(&bare, customer(), &[product("NM-1000", "2490.00")]).is_err());
+    }
+
+    #[test]
+    fn prices_articles_sold_per_a_basis_of_several_each() {
+        let price = |amount: &str, per: &str| -> UnitPrice {
+            serde_json::from_value(json!({"amount": amount, "currency": "EUR",
+                                          "per": {"value": per, "unit": "EA"}}))
+            .unwrap()
+        };
+        // The seeded machine-builder part PRT-3028 sells at EUR 23.78 per 100 EA.
+        let screws = Product::article(
+            "PRT-3028".into(),
+            "Socket head screw M5 x30 12.9".into(),
+            price("23.78", "100"),
+        )
+        .unwrap();
+        let washers =
+            Product::article("PRT-3101".into(), "Washer".into(), price("4.5", "100")).unwrap();
+        for (amount, per) in [("1", "1.5"), ("-1", "100")] {
+            assert!(Product::article("PRT-3102".into(), "X".into(), price(amount, per)).is_none());
+        }
+        let offer = input(json!({
+            "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+            "lines": [
+                {"sku": "PRT-3028", "quantity": {"value": "250", "unit": "EA"}},
+                {"sku": "PRT-3028", "quantity": {"value": "250", "unit": "EA"}, "discount_percent": "10"},
+                {"sku": "PRT-3028", "quantity": {"value": "3", "unit": "EA"}},
+                {"sku": "PRT-3101", "quantity": {"value": "5", "unit": "EA"}},
+                {"sku": "PRT-3101", "quantity": {"value": "15", "unit": "EA"}},
+                {"sku": "PRT-3101", "quantity": {"value": "40", "unit": "EA"},
+                 "unit_price": {"amount": "2", "currency": "EUR", "per": {"value": "50", "unit": "EA"}}},
+            ],
+        }));
+        assert!(offer.is_valid());
+        let view =
+            serde_json::to_value(Offer::new(&offer, customer(), &[screws, washers]).unwrap())
+                .unwrap();
+        let nets: Vec<_> = view["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["net"]["amount"].as_str().unwrap().to_owned())
+            .collect();
+        // 250 × 23.78 / 100 = 59.45; × 0.9 = 53.505 → 53.50 and 3 × 23.78 / 100 = 0.7134 → 0.71;
+        // 5 × 4.5 / 100 = 0.225 → 0.22 and 15 × 4.5 / 100 = 0.675 → 0.68 (half-even);
+        // 40 × 2 / 50 = 1.60.
+        assert_eq!(nets, ["59.45", "53.50", "0.71", "0.22", "0.68", "1.60"]);
+        assert_eq!(view["subtotal"]["amount"], "116.16");
+        // The line keeps the price with its basis; the quantity stays in EA.
+        assert_eq!(
+            view["lines"][0]["unit_price"],
+            json!({"amount": "23.78", "currency": "EUR", "per": {"value": "100", "unit": "EA"}})
+        );
+        assert_eq!(
+            view["lines"][0]["quantity"],
+            json!({"value": "250", "unit": "EA"})
+        );
+        assert_eq!(view["lines"][5]["unit_price"]["per"]["value"], "50");
+        let stored: Offer = serde_json::from_value(view.clone()).unwrap();
+        assert_eq!(serde_json::to_value(stored).unwrap(), view);
     }
 
     #[test]
@@ -554,7 +611,7 @@ mod tests {
         for price in [
             json!({"amount": "-1", "currency": "EUR", "per": {"value": "1", "unit": "EA"}}),
             json!({"amount": "1", "currency": "USD", "per": {"value": "1", "unit": "EA"}}),
-            json!({"amount": "1", "currency": "EUR", "per": {"value": "10", "unit": "EA"}}),
+            json!({"amount": "1", "currency": "EUR", "per": {"value": "1.5", "unit": "EA"}}),
             json!({"amount": "1", "currency": "EUR", "per": {"value": "1", "unit": "KG"}}),
         ] {
             let mut priced = line.clone();

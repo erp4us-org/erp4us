@@ -4,8 +4,9 @@ running Master Data, Sales, Procurement and Inventory owners, each step as the p
 it is.
 
 The partners and articles come from the synthetic machine-builder data set (tools/seed): the
-customer buys a seeded machine and spare parts at their Master Data sales prices. No article has a
-Manufacturing product revision; Inventory keeps their stock without one."""
+customer buys a seeded machine, spare parts and screws at their Master Data sales prices; the screws
+are priced per 100 EA. No article has a Manufacturing product revision; Inventory keeps their stock
+without one."""
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 import json
@@ -13,7 +14,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from urllib.error import HTTPError
 from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from delivery import eventually
@@ -30,7 +33,7 @@ import seed_master_data  # noqa: E402
 MASTER_DATA = base
 STEWARD, SELLER, BUYER = "synthetic-mb-steward", "synthetic-mb-sales", "synthetic-order-buyer"
 RECEIVER, SHIPPER = "synthetic-goods-receiver", "synthetic-shipper"
-MACHINE, SPARE = "MCH-1001", "SPR-2001"
+MACHINE, SPARE, SCREWS = "MCH-1001", "SPR-2001", "PRT-3028"
 
 
 def each(value):
@@ -55,6 +58,21 @@ def master(path, body=None, subject=STEWARD):
 
 def sales(path, body=None, subject=SELLER):
     return call(path, body, origin=SALES, subject=subject)
+
+
+def document(path, subject=SELLER):
+    """A Sales PDF: the price basis of the screws prints under their unit price."""
+    req = Request(SALES + path + "/pdf", headers={
+        "Authorization": f"Bearer {token(subject=subject)}", "X-Erp4us-Tenant": TENANT,
+        "X-Erp4us-Organization": ORGANIZATION})
+    try:
+        response = urlopen(req, timeout=7)
+    except HTTPError as error:
+        response = error
+    with response:
+        status, pdf = response.status, response.read()
+    assert status == 200 and pdf.startswith(b"%PDF-"), (path, status)
+    return pdf
 
 
 def inventory(path, body=None, subject=RECEIVER):
@@ -167,33 +185,39 @@ def main():
         wait_until_ready(origin)
 
     # 1. Master data: the machine-builder data set, a customer and the two suppliers it buys from.
-    # The machine and the spare part keep their seeded prices; the buyer orders them from these two.
+    # The articles keep their seeded prices; the buyer orders them from these two. The screws are
+    # priced per 100 EA.
     partners, articles = load_data_set()
     customer = partner(pick(partners, "customer"))
     frames = partner(pick(partners, "supplier", "structural"))
     drives = partner(pick(partners, "supplier", "drive"))
-    machine, spare = articles[MACHINE], articles[SPARE]
-    for article, supplier, days in ((machine, frames, 21), (spare, drives, 7)):
-        assert article["sales_price"]["per"] == each(1), article
+    machine, spare, screws = articles[MACHINE], articles[SPARE], articles[SCREWS]
+    assert [article["sales_price"]["per"] for article in (machine, spare, screws)] == [
+        each(1), each(1), each(100)] and screws["purchase_price"]["per"] == each(100), screws
+    for article, supplier, days in ((machine, frames, 21), (spare, drives, 7), (screws, drives, 7)):
         set_commercial(article["sku"], kind=article["kind"], sales_price=article["sales_price"],
                        purchase_price=article["purchase_price"],
                        preferred_supplier={"partner_id": supplier["id"], "lead_time_days": days})
 
-    # 2. Quotation with a machine and spare parts at their Master Data sales prices; the customer
-    # accepts, it becomes an order.
+    # 2. Quotation with a machine, spare parts and screws at their Master Data sales prices; the
+    # customer accepts, it becomes an order.
     quote_id = str(uuid4())
     offer = {"customer_id": customer["id"], "lines": [
         {"sku": MACHINE, "quantity": each(2)},
         {"sku": SPARE, "quantity": each(8), "discount_percent": "10"},
+        {"sku": SCREWS, "quantity": each(250)},
     ]}
     status, _, quote = sales("/v1/sales/quotations", {"id": quote_id, "offer": offer})
     assert status == 201, (status, quote)
     nets = [cents(2 * Decimal(machine["sales_price"]["amount"])),
-            cents(8 * Decimal(spare["sales_price"]["amount"]) * Decimal("0.9"))]
+            cents(8 * Decimal(spare["sales_price"]["amount"]) * Decimal("0.9")),
+            cents(250 * Decimal(screws["sales_price"]["amount"]) / 100)]
     lines = quote["offer"]["lines"]
     assert [line["net"] for line in lines] == [eur(net) for net in nets], lines
-    assert [(line["name"], Decimal(line["unit_price"]["amount"])) for line in lines] == [
-        (article["name"], Decimal(article["sales_price"]["amount"])) for article in (machine, spare)], lines
+    assert [(line["name"], Decimal(line["unit_price"]["amount"]), line["unit_price"]["per"]) for line in lines] == [
+        (article["name"], Decimal(article["sales_price"]["amount"]), article["sales_price"]["per"])
+        for article in (machine, spare, screws)], lines
+    assert lines[2]["quantity"] == each(250), lines
     assert not any("product_revision" in line for line in lines), lines
     total = cents(sum(Decimal(net) for net in nets))
     assert quote["offer"]["total"] == eur(total) and quote["offer"]["customer"]["code"] == customer["code"]
@@ -212,17 +236,25 @@ def main():
     assert status == 200 and order["status"] == "confirmed", order
     order_number = headers["Sales-Order-Number"]
     assert order_number.startswith("SO-")
-    machine_line, spare_line = (line["id"] for line in order["lines"])
+    assert [line["unit_price"]["per"] for line in order["lines"]] == [each(1), each(1), each(100)], order
+    assert [line["net"] for line in order["lines"]] == [eur(net) for net in nets], order
+    machine_line, spare_line, screw_line = (line["id"] for line in order["lines"])
+    for pdf in (document(path), document(f"{ORDERS}/{order['id']}")):
+        assert b"(per 100 EA)" in pdf and f"({nets[2]} EUR)".encode() in pdf
 
-    # 3. What is missing: no machine in stock, a few spare parts at most.
+    # 3. What is missing: no machine in stock, a few spare parts and screws at most. The screws
+    # are counted in EA, not in their price basis.
     def reserved():
         status, _, body = call(f"/v1/procurement/sales-orders/{order['id']}/availability")
         found = {part["sku"]: part for part in body["parts"]} if status == 200 else {}
-        return found if {MACHINE, SPARE} <= set(found) else None
+        return found if {MACHINE, SPARE, SCREWS} <= set(found) else None
     missing = eventually(reserved, "order reserved in Inventory")
     assert missing[MACHINE]["reserved"] == each(0) and missing[MACHINE]["missing"] == each(2), missing
     spare_missing = int(missing[SPARE]["missing"]["value"])
     assert 0 < spare_missing <= 8 and int(missing[SPARE]["reserved"]["value"]) == 8 - spare_missing, missing
+    screws_missing = int(missing[SCREWS]["missing"]["value"])
+    assert 0 < screws_missing <= 250, missing
+    assert int(missing[SCREWS]["reserved"]["value"]) == 250 - screws_missing, missing
 
     # 4. One purchase order per preferred supplier, created and issued by the buyer.
     drafts = f"/v1/procurement/sales-orders/{order['id']}/purchase-orders"
@@ -233,53 +265,64 @@ def main():
     assert set(by_supplier) == {frames["id"], drives["id"]}, created
     machine_po, spare_po = by_supplier[frames["id"]], by_supplier[drives["id"]]
     assert [(line["sku"], line["quantity"]) for line in machine_po["lines"]] == [(MACHINE, each(2))]
-    assert [(line["sku"], line["quantity"]) for line in spare_po["lines"]] == [(SPARE, each(spare_missing))]
+    assert sorted((line["sku"], line["quantity"]) for line in spare_po["lines"]) == [
+        (SCREWS, each(screws_missing)), (SPARE, each(spare_missing))], spare_po
     assert machine_po["total"] == eur(cents(2 * Decimal(machine["purchase_price"]["amount"]))), machine_po
+    spare_nets = (spare_missing * Decimal(spare["purchase_price"]["amount"]),
+                  screws_missing * Decimal(screws["purchase_price"]["amount"]) / 100)
+    assert spare_po["total"] == eur(cents(sum(Decimal(cents(net)) for net in spare_nets))), spare_po
     for draft in (machine_po, spare_po):
         status, _, po = call(f"/v1/procurement/order-purchase-orders/{draft['purchase_order_id']}/issue",
                              command(expected_revision=1))
         assert status == 200 and po["state"] == "issued" and po["purchase_order_number"].startswith("PO-"), po
     ordered = parts(order["id"])
     assert ordered[MACHINE]["ordered"] == each(2) and ordered[SPARE]["missing"] == each(0), ordered
+    assert ordered[SCREWS]["missing"] == each(0), ordered
 
-    # 5. Goods receipt: one machine first, then all spare parts; both go to this order.
-    def receive(draft, quantity):
+    # 5. Goods receipt: one machine first, then all spare parts and screws; all go to this order.
+    def receive(draft, quantities):
         eventually(lambda: in_inventory(draft["purchase_order_id"]), "issued purchase order in Inventory")
-        [line] = draft["lines"]
+        assert {line["sku"] for line in draft["lines"]} == set(quantities), draft
+        received = [{"line_id": line["line_id"], "quantity": each(quantities[line["sku"]])}
+                    for line in draft["lines"]]
         status, _, receipt = inventory(f"/v1/inventory/purchase-orders/{draft['purchase_order_id']}/receipts",
-                                       command(lines=[{"line_id": line["line_id"], "quantity": each(quantity)}]))
+                                       command(lines=received))
         assert status == 201, (status, receipt)
-        assert [(row["sales_order_id"], row["quantity"]) for row in receipt["allocations"]] == [
-            (order["id"], each(quantity))], receipt
+        assert sorted((row["sku"], row["sales_order_id"], row["quantity"]) for row in receipt["allocations"]) == [
+            (sku, order["id"], each(quantity)) for sku, quantity in sorted(quantities.items())], receipt
         return receipt
 
     assert ship(order["id"], [(machine_line, 1)], subject=RECEIVER)[0] == 403
-    receive(machine_po, 1)
+    receive(machine_po, {MACHINE: 1})
     eventually(lambda: purchase_order(machine_po["purchase_order_id"], "partly_received"), "partial receipt")
-    receive(spare_po, spare_missing)
+    receive(spare_po, {SPARE: spare_missing, SCREWS: screws_missing})
     eventually(lambda: purchase_order(spare_po["purchase_order_id"], "received"), "spare parts received")
     _, lines = shippable(order["id"])
     assert (lines[machine_line]["ready"], lines[machine_line]["outstanding"]) == (each(1), each(1)), lines
     assert (lines[spare_line]["ready"], lines[spare_line]["outstanding"]) == (each(8), each(0)), lines
+    assert (lines[screw_line]["ready"], lines[screw_line]["outstanding"]) == (each(250), each(0)), lines
 
     # 6. Partial shipment of what is there, with a delivery note.
     machines, spares = warehouse(MACHINE, order["id"]), warehouse(SPARE, order["id"])
+    screw_stock = warehouse(SCREWS, order["id"])
     status, headers, problem = ship(order["id"], [(machine_line, 2)])
     assert status == 422 and is_problem(problem, 422), problem
     first_id = str(uuid4())
-    status, _, first = ship(order["id"], [(machine_line, 1), (spare_line, 8)], shipment_id=first_id)
+    status, _, first = ship(order["id"], [(machine_line, 1), (spare_line, 8), (screw_line, 250)],
+                            shipment_id=first_id)
     assert status == 201 and first["delivery_note_number"].startswith("DN-"), (status, first)
     machines, spares = booked_out(MACHINE, machines, 1), booked_out(SPARE, spares, 8)
+    booked_out(SCREWS, screw_stock, 250)
     partly = eventually(lambda: sales_order(order["id"], "partly_shipped", 1), "partial shipment in Sales")
     assert {line["line_id"]: line["open"] for line in partly["fulfillment"]["lines"]} == {
-        machine_line: each(1), spare_line: each(0)}
+        machine_line: each(1), spare_line: each(0), screw_line: each(0)}
     status, headers, pdf = delivery_note(order["id"], first_id)
     assert status == 200 and headers["Content-Type"] == "application/pdf" and pdf.startswith(b"%PDF-"), status
     assert f'({first["delivery_note_number"]})'.encode() in pdf
     assert b"(Partial delivery: the open quantities follow in a later delivery.)" in pdf
 
     # The last machine arrives and ships; the order is complete.
-    receive(machine_po, 1)
+    receive(machine_po, {MACHINE: 1})
     machines = warehouse(MACHINE, order["id"])
     second_id = str(uuid4())
     status, _, second = ship(order["id"], [(machine_line, 1)], shipment_id=second_id)

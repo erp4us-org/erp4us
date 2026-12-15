@@ -291,8 +291,9 @@ impl Product {
         })
     }
 
-    /// A Master Data article with its sales price. `None` when the price breaks the Sales price
-    /// rule (EUR per one EA, not negative).
+    /// A Master Data article with its sales price, which may be per more than one EA (e.g. EUR
+    /// 4.50 per 100 EA). `None` when the price breaks the Sales price rule (EUR per a positive
+    /// whole number of EA, not negative).
     pub(crate) fn article(sku: String, name: String, price: UnitPrice) -> Option<Self> {
         offer::valid_price(&price).then_some(Self {
             sku,
@@ -773,6 +774,39 @@ mod tests {
             line.confirmation_payload(Uuid::new_v4()).unwrap().pieces,
             "3"
         );
+    }
+
+    #[test]
+    fn an_order_keeps_the_price_basis_and_publishes_the_quantity_in_each() {
+        let price: UnitPrice = serde_json::from_value(
+            json!({"amount": "23.78", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}),
+        )
+        .unwrap();
+        let screws = Product::article("PRT-3028".into(), "Synthetic screw".into(), price).unwrap();
+        let line = Line::priced(screws, each("250").unwrap()).unwrap();
+        let customer = serde_json::from_value(bson::from_document(customer()).unwrap()).unwrap();
+        let source = QuotationSource {
+            id: Uuid::from_u128(1),
+            quotation_number: "SQ-00000042".into(),
+            accepted_revision: 2,
+        };
+        let order = Draft::from_quotation(
+            Uuid::from_u128(2),
+            &Offer::single(customer, line).unwrap(),
+            "2026-12-14T09:30:00Z".into(),
+            source,
+            None,
+        )
+        .confirmed("2026-12-14T10:00:00Z".into(), Uuid::from_u128(3));
+        let view = serde_json::to_value(order.clone().into_view()).unwrap();
+        assert_eq!(
+            view["lines"][0]["unit_price"]["per"],
+            json!({"value": "100", "unit": "EA"})
+        );
+        assert_eq!(view["lines"][0]["net"]["amount"], "59.45");
+        // Order events carry quantities, not prices: 250 EA, not 2.5 price units.
+        let fact = order.fact();
+        assert_eq!(fact.lines[0].quantity, each("250").unwrap());
     }
 
     #[test]

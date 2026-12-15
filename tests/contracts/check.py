@@ -830,8 +830,12 @@ def check_sales_values(sales):
     for field, value in (("unit_price", "2490.50"), ("net", "7471.50"),
                          ("net", {"amount": "7471.5", "currency": "EUR"}),
                          ("net", {"amount": "7471.50", "currency": "USD"}),
-                         ("unit_price", {**line["unit_price"], "per": {"value": "10", "unit": "EA"}})):
+                         ("unit_price", {**line["unit_price"], "per": {"value": "0.5", "unit": "EA"}}),
+                         ("unit_price", {**line["unit_price"], "per": {"value": "010", "unit": "EA"}}),
+                         ("unit_price", {**line["unit_price"], "per": {"value": "100", "unit": "KG"}})):
         assert not order.is_valid({**example["order"], "line": {**line, field: value}})
+    per_hundred = {**line, "unit_price": {**line["unit_price"], "per": {"value": "100", "unit": "EA"}}}
+    order.validate({**example["order"], "line": per_hundred, "lines": [per_hundred]})
     assert not order.is_valid({**example["order"], "total": "7471.50"})
     check_sales_order_changes(sales)
     check_sales_quotations(sales)
@@ -926,8 +930,11 @@ def check_sales_quotations(sales):
         lines = [{**line, "discount_percent": percent}]
         assert not create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": lines}})
     price = {"amount": "1", "currency": "EUR", "per": {"value": "1", "unit": "EA"}}
+    create.validate({**example["create_quotation"], "offer": {**offer, "lines": [
+        {**line, "unit_price": {**price, "per": {"value": "100", "unit": "EA"}}}]}})
     for invalid in ({**price, "amount": "-1"}, {**price, "currency": "USD"},
-                    {**price, "per": {"value": "10", "unit": "EA"}}, "1.00"):
+                    {**price, "per": {"value": "1.5", "unit": "EA"}},
+                    {**price, "per": {"value": "0", "unit": "EA"}}, "1.00"):
         lines = [{**line, "unit_price": invalid}]
         assert not create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": lines}})
     viewed = example["quotation"]

@@ -262,6 +262,23 @@ mod tests {
         let mut bare = article.clone();
         bare.as_object_mut().unwrap().remove("commercial");
         assert_eq!(decode(&bare, "MCH-1001"), Ok(None));
+        let mut per_hundred = article.clone();
+        per_hundred["commercial"]["sales_price"]["per"]["value"] = "100".into();
+        let price = serde_json::from_value(per_hundred["commercial"]["sales_price"].clone());
+        assert_eq!(
+            decode(&per_hundred, "MCH-1001"),
+            Ok(Some(
+                Product::article(
+                    "MCH-1001".into(),
+                    "Synthetic conveyor line".into(),
+                    price.unwrap()
+                )
+                .unwrap()
+            ))
+        );
+        let mut fractional = article.clone();
+        fractional["commercial"]["sales_price"]["per"]["value"] = "0.5".into();
+        assert_eq!(decode(&fractional, "MCH-1001"), Ok(None));
         let mut dollars = article.clone();
         dollars["commercial"]["sales_price"]["currency"] = "USD".into();
         assert_eq!(decode(&dollars, "MCH-1001"), Ok(None));

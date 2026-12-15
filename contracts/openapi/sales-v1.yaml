@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: erp4us Sales
   version: 4.2.0
-  description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities, EUR unit prices per 1 EA, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every line. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
+  description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA), line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every line. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
 paths:
@@ -815,7 +815,7 @@ components:
       type: string
       pattern: '^(?:100|[1-9]?[0-9](?:\.[0-9]?[1-9])?)(?![\s\S])'
     QuotationUnitPrice:
-      description: Price per one EA in EUR, not negative, up to six fractional digits.
+      description: Price in EUR per `per` (a whole number of EA, e.g. per 1 or per 100 EA), not negative, up to six fractional digits.
       allOf:
         - $ref: '#/components/schemas/UnitPrice'
         - properties:
@@ -829,8 +829,8 @@ components:
         product_revision:
           description: >-
             The Manufacturing product revision of the article. Omitted, the line names a Master
-            Data article and uses its Master Data sales price (EUR per one EA); an article without
-            one is not sellable.
+            Data article and uses its Master Data sales price (EUR per a whole number of EA, e.g.
+            per 100 EA); an article without one is not sellable.
           type: string
           pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])'
         quantity: { $ref: '#/components/schemas/LineQuantity' }
@@ -1026,13 +1026,13 @@ components:
         value: { pattern: '^(?:[1-9][0-9]{0,2}|1000)(?![\s\S])' }
         unit: { const: EA }
     UnitPrice:
-      description: Catalog price in EUR per one EA, frozen when the line is priced.
+      description: Catalog price in EUR per `per`, frozen when the line is priced. `per` is the price basis, a whole number of EA (e.g. EUR 23.78 per 100 EA); prices stored before price bases have `per` 1 EA.
       $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice'
       properties:
         currency: { const: EUR }
         per:
           properties:
-            value: { const: '1' }
+            value: { pattern: '^[1-9][0-9]{0,17}(?![\s\S])' }
             unit: { const: EA }
     Money:
       description: EUR amount with exactly two fractional digits.
