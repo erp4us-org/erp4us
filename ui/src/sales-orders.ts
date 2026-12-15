@@ -55,7 +55,7 @@ interface Money {
 interface Order {
   id: string;
   customer: Customer;
-  status: 'draft' | 'confirmed';
+  status: 'draft' | 'confirmed' | 'cancelled';
   revision: number;
   currency: string;
   total: Money;
@@ -258,7 +258,9 @@ async function fetchJson<T>(
                       t()(
                         order.status === 'confirmed'
                           ? 'salesStatusConfirmed'
-                          : 'salesStatusDraft'
+                          : order.status === 'cancelled'
+                            ? 'salesStatusCancelled'
+                            : 'salesStatusDraft'
                       )
                     }}
                   </td>
@@ -520,7 +522,16 @@ export class SalesOrders {
       const path =
         '/v1/sales/orders' +
         (cursor ? `?after=${encodeURIComponent(cursor)}` : '');
-      const page = await fetchJson<Page<Order>>(path, access.headers, signal);
+      const loaded = await fetchJson<Page<Partial<Order>>>(
+        path,
+        access.headers,
+        signal,
+      );
+      // This page shows single-line orders only; orders with several lines carry no `line`.
+      const page: Page<Order> = {
+        ...loaded,
+        items: loaded.items.filter((order): order is Order => !!order.line),
+      };
       if (!signal.aborted) {
         this.orders.set(page);
         this.executionSelection.set(null);
