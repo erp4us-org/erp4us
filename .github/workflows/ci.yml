@@ -136,6 +136,8 @@ jobs:
         run: python3 tests/integration/documents.py
       - name: Exercise cross-owner business document references
         run: python3 tests/integration/documents_business.py
+      - name: Receive and send company mail against a GreenMail test server
+        run: python3 tests/integration/documents_mail.py
       - name: Answer from documents by keywords and embeddings, citing the page
         run: '"$RUNNER_TEMP/observer-venv/bin/python" tests/integration/document_search.py'
       - name: Exercise the workspace broker test against real NATS

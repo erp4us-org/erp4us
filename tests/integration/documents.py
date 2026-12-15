@@ -49,6 +49,9 @@ try:  # Optional locally and in the contract job: checks live responses against 
 except ImportError:
     API = None
 SHAPES = (
+    ("GET", r"/v1/documents/mailbox", "Mailbox"), ("POST", r"/v1/documents/mailbox/test", "MailboxTest"),
+    ("GET", r"/v1/documents/mail", "MailPage"), ("GET", r"/v1/documents/mail/[^/]+", "Mail"),
+    ("POST", r"/v1/documents/mail/outbound", "Mail"),
     ("POST", r"/v1/documents/uploads", "Upload"), ("GET", r"/v1/documents/uploads/[^/]+", "Upload"),
     ("PUT", r"/v1/documents/uploads/[^/]+/content", "Upload"),
     ("GET", r"/v1/documents/[^/]+", "Document"), ("PATCH", r"/v1/documents/[^/]+", "Document"),
@@ -129,7 +132,8 @@ def articles_outside_scope(mongo, uri, articles):
 
 
 @contextmanager
-def documents(uri, directory, s3, owners, *, log, upload_ttl=300, sweep=1, secret=None, storage_endpoint=None, port=None):
+def documents(uri, directory, s3, owners, *, log, upload_ttl=300, sweep=1, secret=None, storage_endpoint=None, port=None,
+              extra_env=None):
     if port is None:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -148,7 +152,7 @@ def documents(uri, directory, s3, owners, *, log, upload_ttl=300, sweep=1, secre
         "DOCUMENTS_STORAGE_SECRET_ACCESS_KEY_FILE": str(secret_file),
         "DOCUMENTS_ENTITY_OWNERS": str(owners_file), "DOCUMENTS_MAX_BYTES": str(MAX_BYTES),
         "DOCUMENTS_UPLOAD_TTL_SECONDS": str(upload_ttl), "DOCUMENTS_GRANT_TTL_SECONDS": str(GRANT_TTL),
-        "DOCUMENTS_SWEEP_SECONDS": str(sweep),
+        "DOCUMENTS_SWEEP_SECONDS": str(sweep), **(extra_env or {}),
     }
     output = Path(directory) / log
     with output.open("wb") as sink, subprocess.Popen([str(BINARY)], env=env, stdout=sink, stderr=sink) as proc:

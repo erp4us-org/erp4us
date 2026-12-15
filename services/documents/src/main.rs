@@ -3,6 +3,8 @@ mod content;
 mod documents;
 mod downloads;
 mod http;
+mod mail;
+mod mail_api;
 mod mail_evidence;
 mod model;
 mod owners;
@@ -65,15 +67,22 @@ async fn serve() -> io::Result<()> {
     };
     let sweep = Duration::from_secs(number("DOCUMENTS_SWEEP_SECONDS", 30, 1, 3600)?);
     let index = Duration::from_secs(number("DOCUMENTS_INDEX_SECONDS", 5, 1, 3600)?);
+    let mailboxes = mail::Mailboxes::from_env()?;
+    let poll = Duration::from_secs(number("DOCUMENTS_MAIL_POLL_SECONDS", 60, 1, 3600)?);
+    let store = store::Store::open(&uri)
+        .await
+        .map_err(|_| io::Error::other("Cannot initialize the Documents MongoDB database"))?;
+    let mail = mail_api::Mail::open(&store.database, mailboxes)
+        .await
+        .map_err(|_| io::Error::other("Cannot initialize the Documents mail store"))?;
     let app = http::App {
-        store: store::Store::open(&uri)
-            .await
-            .map_err(|_| io::Error::other("Cannot initialize the Documents MongoDB database"))?,
+        store,
         storage: Arc::new(storage::Storage::from_env(max_bytes)?),
         owners: Arc::new(owners::Owners::from_env()?),
         auth,
         config,
         embedder: search::Embedder::from_env()?.map(Arc::new),
+        mail,
     };
     let address = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8100".into());
     let address: SocketAddr = address
@@ -85,6 +94,7 @@ async fn serve() -> io::Result<()> {
     let client = app.store.client().clone();
     let sweeper = tokio::spawn(cleanup::sweep_forever(app.clone(), sweep));
     let indexer = tokio::spawn(search::run_forever(app.clone(), index));
+    let poller = tokio::spawn(mail_api::poll_forever(app.clone(), poll));
     let result = axum::serve(
         listener,
         http::router(app).layer(axum::middleware::map_response(
@@ -95,6 +105,8 @@ async fn serve() -> io::Result<()> {
     .await;
     sweeper.abort();
     indexer.abort();
+    poller.abort();
+    let _ = poller.await;
     let _ = sweeper.await;
     let _ = indexer.await;
     if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {

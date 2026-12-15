@@ -32,6 +32,8 @@ pub(crate) struct App {
     pub(crate) config: Config,
     /// The optional embedding model for search; keyword search works without it.
     pub(crate) embedder: Option<Arc<crate::search::Embedder>>,
+    /// Company mailboxes and stored mail; without a mail file mail is off.
+    pub(crate) mail: crate::mail_api::Mail,
 }
 
 pub(crate) fn problem(status: StatusCode, detail: &'static str) -> Response {
@@ -211,6 +213,26 @@ pub(crate) fn router(app: App) -> Router {
         .route(
             "/v1/documents/downloads/{id}",
             post(dl::redeem).route_layer(guard("documents.version.read")),
+        )
+        .route(
+            "/v1/documents/mailbox",
+            get(crate::mail_api::status).route_layer(guard("documents.mail.read")),
+        )
+        .route(
+            "/v1/documents/mailbox/test",
+            post(crate::mail_api::test).route_layer(guard("documents.mailbox.manage")),
+        )
+        .route(
+            "/v1/documents/mail",
+            get(crate::mail_api::list).route_layer(guard("documents.mail.read")),
+        )
+        .route(
+            "/v1/documents/mail/outbound",
+            post(crate::mail_api::send).route_layer(guard("documents.mail.send")),
+        )
+        .route(
+            "/v1/documents/mail/{id}",
+            get(crate::mail_api::get).route_layer(guard("documents.mail.read")),
         )
         .route(
             "/v1/documents/search",
