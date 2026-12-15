@@ -8,6 +8,7 @@
 //! scope, and never reaches a database.
 mod actions;
 mod delivery;
+mod mail;
 mod process;
 mod stock;
 mod tools;

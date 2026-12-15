@@ -7,7 +7,7 @@
 use crate::model::Entity;
 use axum::http::{HeaderMap, StatusCode, header};
 use erp4us_identity::Scope;
-use http_body_util::Empty;
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
@@ -15,6 +15,8 @@ use std::{collections::BTreeMap, io, time::Duration};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 
 const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
+/// Rendering a PDF takes longer than a status read.
+const PRINT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -172,6 +174,97 @@ impl Owners {
             }
         }
         verdict
+    }
+}
+
+/// A printable PDF of a record, from the owner's `{path}/pdf`, read with the caller's own
+/// credentials. Only `200 application/pdf` within the size limit counts.
+pub(crate) enum Printable {
+    Pdf { file_name: String, bytes: Vec<u8> },
+    Refused(Verdict),
+}
+
+impl Owners {
+    pub(crate) async fn printable(
+        &self,
+        headers: &HeaderMap,
+        scope: Scope,
+        entity: &Entity,
+        max_bytes: usize,
+    ) -> Printable {
+        let Some(owner) = self.by_kind.get(&entity.kind) else {
+            return Printable::Refused(Verdict::Hidden);
+        };
+        let Some(bearer) = headers.get(header::AUTHORIZATION) else {
+            return Printable::Refused(Verdict::Hidden);
+        };
+        let path = format!("{}/pdf", owner.path.replace("{id}", &entity.id.to_string()));
+        let Ok(request) = Request::get(path)
+            .header(header::HOST, &owner.host)
+            .header(header::CONNECTION, "close")
+            .header(header::AUTHORIZATION, bearer)
+            .header("X-Erp4us-Tenant", scope.tenant.to_string())
+            .header("X-Erp4us-Organization", scope.organization.to_string())
+            .body(Empty::<Bytes>::new())
+        else {
+            return Printable::Refused(Verdict::Unavailable);
+        };
+        let (host, port) = (owner.host.clone(), owner.port);
+        let fetched = timeout(PRINT_TIMEOUT, async move {
+            let socket = TcpStream::connect((host.as_str(), port)).await.ok()?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(socket))
+                    .await
+                    .ok()?;
+            let mut task = JoinSet::new();
+            task.spawn(connection);
+            let response = sender.send_request(request).await.ok()?;
+            let status = response.status();
+            if status != StatusCode::OK {
+                return Some((status, None));
+            }
+            let is_pdf = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|value| value.as_bytes() == b"application/pdf");
+            let name = response
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split_once("filename=\""))
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .map(|(name, _)| name.to_owned());
+            let body = Limited::new(response.into_body(), max_bytes)
+                .collect()
+                .await
+                .ok()?
+                .to_bytes();
+            Some((status, is_pdf.then(|| (name, body.to_vec()))))
+        })
+        .await
+        .ok()
+        .flatten();
+        match fetched {
+            Some((StatusCode::OK, Some((name, bytes)))) if bytes.starts_with(b"%PDF-") => {
+                let file_name = name
+                    .filter(|name| {
+                        (1..=100).contains(&name.len())
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    })
+                    .unwrap_or_else(|| format!("{}.pdf", entity.kind));
+                Printable::Pdf { file_name, bytes }
+            }
+            Some((
+                StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::CONFLICT,
+                _,
+            )) => Printable::Refused(Verdict::Hidden),
+            _ => Printable::Refused(Verdict::Unavailable),
+        }
     }
 }
 

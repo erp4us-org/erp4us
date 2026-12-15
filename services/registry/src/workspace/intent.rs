@@ -66,6 +66,8 @@ pub(super) enum Catalog {
     Reorder,
     /// Prepare purchase orders for stock: the reorder proposal or stated lines.
     StockPurchase,
+    /// Prepare sending an issued quotation to the customer from the company mailbox.
+    QuotationMail,
 }
 
 /// What Procurement needs to propose a delivery date: the grants of the purchase proposal.
@@ -144,6 +146,11 @@ impl Catalog {
                 "master-data.article.read",
                 "master-data.partner.read",
             ],
+            Self::QuotationMail => &[
+                "documents.mail.send",
+                "sales.quotation.read",
+                "master-data.partner.read",
+            ],
             Self::OrderDeliveryDate => &[
                 "sales.order.change",
                 "sales.order.read",
@@ -184,7 +191,8 @@ impl Catalog {
             | Self::DeliveryDate
             | Self::OrderDeliveryDate
             | Self::Reorder
-            | Self::StockPurchase => None,
+            | Self::StockPurchase
+            | Self::QuotationMail => None,
         }
     }
 }
