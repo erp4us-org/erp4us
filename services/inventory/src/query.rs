@@ -209,6 +209,7 @@ pub(super) async fn serve(
     };
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+        .merge(erp4us_service_runtime::version::router("inventory"))
         .route(
             "/health/ready",
             get(move || async move {

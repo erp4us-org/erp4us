@@ -38,6 +38,8 @@ python3 tests/contracts/check.py   # after changing contracts/
 
 ## Pull requests
 
-Small and focused. Say what changed and how you checked it. Do not add process documents,
-evidence files, run logs or per-issue docs to the repository — put that in the PR description.
+Small and focused. Say what changed and how you checked it. User-visible changes get one line
+`Changelog: <one plain sentence>` in the PR body; the platform's release notes collect these lines.
+Do not add process documents, evidence files, run logs or per-issue docs to the repository — put
+that in the PR description.
 Keep READMEs short; code and tests are the documentation of behavior.

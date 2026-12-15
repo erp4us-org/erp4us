@@ -284,6 +284,7 @@ pub(crate) fn router(app: App) -> Router {
             get(d::audit_history).route_layer(guard("documents.audit.read")),
         )
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+        .merge(erp4us_service_runtime::version::router("documents"))
         .route("/health/ready", get(ready))
         .layer(DefaultBodyLimit::max(JSON_LIMIT))
         .with_state(app)

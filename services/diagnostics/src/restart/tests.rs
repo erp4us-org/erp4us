@@ -109,8 +109,22 @@ impl Host for TestHost {
                     installed: runtime.installed.into(),
                     available: runtime.available.map(Into::into),
                     previous: runtime.previous.map(Into::into),
+                    differs_from_release: runtime.previous.is_some(),
                 }],
                 history: runtime.history.clone(),
+                release: Some("2026.12.15.2".into()),
+                available_release: Some("2026.12.16.1".into()),
+                whats_new: vec![ReleaseNotes {
+                    release: "2026.12.16.1".into(),
+                    changes: vec![ChangeNote {
+                        group: "sales".into(),
+                        text: "Orders show the open rest after a partial delivery.".into(),
+                    }],
+                }],
+                components: vec![Component {
+                    id: "nats".into(),
+                    version: "2.12.15".into(),
+                }],
             })
         }
         .boxed()
@@ -502,12 +516,12 @@ mod socket_fixture;
 async fn one_service_is_updated_rolled_back_and_a_failed_update_returns_to_its_image() {
     let host = TestHost::new();
     let boundary = host.boundary();
-    let (releases, history) = boundary.releases().await.unwrap();
-    assert!(history.is_empty());
+    let (releases, list) = boundary.releases().await.unwrap();
+    assert!(list.history.is_empty());
     assert_eq!(
         json!(releases),
         json!([{"service_id": "manufacturing", "installed": OLD, "available": NEW,
-                "previous": null, "update_available": true}])
+                "previous": null, "differs_from_release": false, "update_available": true}])
     );
     assert_eq!(
         boundary.preview(ACTOR, ROLLBACK).await.unwrap_err(),
@@ -531,7 +545,7 @@ async fn one_service_is_updated_rolled_back_and_a_failed_update_returns_to_its_i
         boundary.execute(ACTOR, request).await,
         Reason::UpdateVerified
     );
-    let (releases, history) = boundary.releases().await.unwrap();
+    let (releases, ReleaseList { history, .. }) = boundary.releases().await.unwrap();
     let releases = json!(releases);
     assert_eq!(
         json!(history),
@@ -630,6 +644,14 @@ async fn releases_need_the_service_read_permission_and_a_host() {
     assert_eq!(body["services"][0]["update_available"], true);
     assert_eq!(body["deployment_id"], json!(TARGET.deployment_id));
     assert_eq!(body["history"], json!([]));
+    assert_eq!(body["release"], "2026.12.15.2");
+    assert_eq!(body["available_release"], "2026.12.16.1");
+    assert_eq!(body["whats_new"][0]["changes"][0]["group"], "sales");
+    assert_eq!(
+        body["components"],
+        json!([{"id": "nats", "version": "2.12.15"}])
+    );
+    assert_eq!(body["builds"][0]["service"], "diagnostics");
     let restarter = router(auth(&[PERMISSION], &[]), TestHost::new().boundary());
     assert_eq!(get_json(restarter, RELEASES).await.0, StatusCode::FORBIDDEN);
     let without_host = disabled_router(
@@ -669,4 +691,37 @@ async fn get_json(router: Router, path: &str) -> (StatusCode, Value) {
         serde_json::from_slice(&bytes).unwrap()
     };
     (status, body)
+}
+
+#[test]
+fn release_names_and_notes_from_the_host_are_bounded() {
+    assert!(release_name("2026.12.15.2"));
+    for bad in [
+        "2026.12.15",
+        "v2026.12.15.2",
+        "2026.12.15.2.1",
+        "2026.1x.15.2",
+        "",
+    ] {
+        assert!(!release_name(bad), "{bad}");
+    }
+    let notes = |group: &str, text: &str| ReleaseList {
+        whats_new: vec![ReleaseNotes {
+            release: "2026.12.15.2".into(),
+            changes: vec![ChangeNote {
+                group: group.into(),
+                text: text.into(),
+            }],
+        }],
+        ..ReleaseList::default()
+    };
+    assert!(notes("ui", "Lists remember the sort order.").valid());
+    assert!(!notes("UI", "Lists remember the sort order.").valid());
+    assert!(!notes("ui", "line\nbreak").valid());
+    assert!(!notes("ui", &"x".repeat(301)).valid());
+    let unnamed = ReleaseList {
+        release: Some("latest".into()),
+        ..ReleaseList::default()
+    };
+    assert!(!unnamed.valid());
 }

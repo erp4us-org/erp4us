@@ -295,6 +295,7 @@ async fn main() -> io::Result<()> {
         listener,
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+            .merge(erp4us_service_runtime::version::router("registry"))
             .route("/v1/registry/observer", get(discover))
             .route(
                 "/v1/registry/observer/registration",

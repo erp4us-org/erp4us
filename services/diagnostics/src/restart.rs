@@ -35,6 +35,9 @@ const VALIDITY_MS: u64 = 60_000;
 const VALIDITY: Duration = Duration::from_millis(VALIDITY_MS);
 const RETENTION: Duration = Duration::from_secs(300);
 const MAX_PLANS: usize = 128;
+const MAX_NOTES: usize = 20;
+const MAX_CHANGES: usize = 100;
+const MAX_TEXT: usize = 300;
 
 /// The services the host agent may restart or update one at a time. Diagnostics itself,
 /// Keycloak and the one-shot jobs are updated with the whole installation (`erpctl update`).
@@ -131,15 +134,100 @@ struct Release {
     installed: String,
     available: Option<String>,
     previous: Option<String>,
+    /// Updated or rolled back on its own, so it no longer runs the image its release names.
+    #[serde(default)]
+    differs_from_release: bool,
+}
+
+/// What a release changed: the `Changelog:` lines of its pull requests, by service or `ui`.
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ReleaseNotes {
+    release: String,
+    changes: Vec<ChangeNote>,
+}
+
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ChangeNote {
+    group: String,
+    text: String,
+}
+
+/// A third-party part of the stack, such as Keycloak, MongoDB or NATS, and its version.
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Component {
+    id: String,
+    version: String,
+}
+
+/// `YYYY.MM.DD.N`, the name platform CI gives each new images.lock.
+fn release_name(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() == 4
+        && parts.iter().zip([4, 2, 2, 4]).all(|(part, max)| {
+            !part.is_empty() && part.len() <= max && part.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn short_text(value: &str, max: usize) -> bool {
+    !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
 }
 
 /// The release list and the agent's latest operations, newest first.
-#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ReleaseList {
     services: Vec<Release>,
     #[serde(default)]
     history: Vec<Record>,
+    /// The release the installation runs; unknown for a development build.
+    #[serde(default)]
+    release: Option<String>,
+    /// A newer release on the platform's main branch, when the host could check.
+    #[serde(default)]
+    available_release: Option<String>,
+    /// Notes of the installed release and of every newer one, newest first.
+    #[serde(default)]
+    whats_new: Vec<ReleaseNotes>,
+    #[serde(default)]
+    components: Vec<Component>,
+}
+
+impl ReleaseList {
+    fn valid(&self) -> bool {
+        self.services.len() <= MAX_RELEASES
+            && self.services.iter().all(|release| {
+                reference(&release.installed)
+                    && release.available.as_deref().is_none_or(reference)
+                    && release.previous.as_deref().is_none_or(reference)
+            })
+            && self.history.len() <= MAX_HISTORY
+            && self.history.iter().all(|record| {
+                record
+                    .change
+                    .as_ref()
+                    .is_none_or(|change| reference(&change.from) && reference(&change.to))
+            })
+            && self.release.as_deref().is_none_or(release_name)
+            && self.available_release.as_deref().is_none_or(release_name)
+            && self.whats_new.len() <= MAX_NOTES
+            && self.whats_new.iter().all(|notes| {
+                release_name(&notes.release)
+                    && notes.changes.len() <= MAX_CHANGES
+                    && notes.changes.iter().all(|change| {
+                        super::catalog::valid_id(&change.group)
+                            && short_text(&change.text, MAX_TEXT)
+                    })
+            })
+            && self.components.len() <= 8
+            && self.components.iter().all(|component| {
+                super::catalog::valid_id(&component.id)
+                    && short_text(&component.version, 64)
+                    && !component.version.contains(char::is_whitespace)
+            })
+    }
 }
 
 /// One restart, update or rollback the host agent ran, for the admin panel.
@@ -298,6 +386,7 @@ struct Plan {
 struct Boundary {
     deployment: Option<Uuid>,
     host: Arc<dyn Host>,
+    versions: super::versions::Targets,
     plans: Mutex<HashMap<Uuid, Plan>>,
 }
 
@@ -306,6 +395,7 @@ impl Boundary {
         Self {
             deployment,
             host: Arc::new(host),
+            versions: super::versions::Targets::default(),
             plans: Mutex::default(),
         }
     }
@@ -366,31 +456,15 @@ impl Boundary {
         }
     }
 
-    async fn releases(&self) -> Result<(Vec<ReleaseRow>, Vec<Record>), Reason> {
+    async fn releases(&self) -> Result<(Vec<ReleaseRow>, ReleaseList), Reason> {
         if self.deployment.is_none() {
             return Err(Reason::HostUnavailable);
         }
-        let ReleaseList {
-            services: releases,
-            history,
-        } = self.host.releases().await?;
-        let valid = releases.len() <= MAX_RELEASES
-            && releases.iter().all(|release| {
-                reference(&release.installed)
-                    && release.available.as_deref().is_none_or(reference)
-                    && release.previous.as_deref().is_none_or(reference)
-            })
-            && history.len() <= MAX_HISTORY
-            && history.iter().all(|record| {
-                record
-                    .change
-                    .as_ref()
-                    .is_none_or(|change| reference(&change.from) && reference(&change.to))
-            });
-        if !valid {
+        let mut list = self.host.releases().await?;
+        if !list.valid() {
             return Err(Reason::HostUnavailable);
         }
-        let rows = releases
+        let rows = std::mem::take(&mut list.services)
             .into_iter()
             .map(|release| ReleaseRow {
                 update_available: release
@@ -400,7 +474,7 @@ impl Boundary {
                 release,
             })
             .collect();
-        Ok((rows, history))
+        Ok((rows, list))
     }
 
     fn confirm(&self, actor: Uuid, request: Confirmation) -> Result<Outcome, Reason> {
@@ -454,7 +528,11 @@ pub(super) fn routes(auth: Auth) -> Router {
         .ok()
         .and_then(|id| id.parse::<Uuid>().ok())
         .filter(|id| !id.is_nil());
-    router(auth, Boundary::new(deployment, host::LocalHost::from_env()))
+    let boundary = Boundary {
+        versions: super::versions::Targets::from_env(),
+        ..Boundary::new(deployment, host::LocalHost::from_env())
+    };
+    router(auth, boundary)
 }
 
 /// Which routes a request came through: restarts and updates need their own permission
@@ -589,14 +667,26 @@ struct Releases {
     services: Vec<ReleaseRow>,
     /// The host agent's latest restarts, updates and rollbacks, newest first.
     history: Vec<Record>,
+    release: Option<String>,
+    available_release: Option<String>,
+    whats_new: Vec<ReleaseNotes>,
+    components: Vec<Component>,
+    /// What every reachable service reports on `GET /v1/version`, Diagnostics first.
+    builds: Vec<erp4us_service_runtime::version::Version>,
 }
 
 async fn releases(State(boundary): State<Arc<Boundary>>) -> Response {
-    match (boundary.deployment, boundary.releases().await) {
-        (Some(deployment_id), Ok((services, history))) => Json(Releases {
+    let (result, builds) = tokio::join!(boundary.releases(), boundary.versions.builds());
+    match (boundary.deployment, result) {
+        (Some(deployment_id), Ok((services, list))) => Json(Releases {
             deployment_id,
             services,
-            history,
+            history: list.history,
+            release: list.release,
+            available_release: list.available_release,
+            whats_new: list.whats_new,
+            components: list.components,
+            builds,
         })
         .into_response(),
         (None, _) => Reason::HostUnavailable.into_response(),

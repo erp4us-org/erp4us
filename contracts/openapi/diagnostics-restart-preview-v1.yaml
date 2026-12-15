@@ -25,7 +25,10 @@ paths:
         update, for the services the installation runs, and the agent's latest operations. available is the image that the
         platform's images.lock names; update_available is true when it differs from the
         installed one. previous is the image before the last update or rollback, if any.
-        Join rows by service_id with GET /v1/admin/services.
+        Join rows by service_id with GET /v1/admin/services. release is the installed
+        release (YYYY.MM.DD.N); available_release is a newer one on the platform's main
+        branch, present only when the host could check. builds is what every reachable
+        service answers on GET /v1/version.
       responses:
         '200':
           description: One row per updatable service.
@@ -212,11 +215,61 @@ components:
         target: { $ref: '#/components/schemas/Target' }
         confirm_restart: { type: boolean }
         confirm_update: { type: boolean }
+    ReleaseName: { type: string, pattern: '^\d{4}\.\d{1,2}\.\d{1,2}\.\d{1,4}$' }
+    NullableRelease:
+      oneOf:
+        - { $ref: '#/components/schemas/ReleaseName' }
+        - { type: 'null' }
     Releases:
       type: object
       additionalProperties: false
-      required: [deployment_id, services, history]
+      required: [deployment_id, services, history, release, available_release, whats_new,
+                 components, builds]
       properties:
+        release: { $ref: '#/components/schemas/NullableRelease' }
+        available_release: { $ref: '#/components/schemas/NullableRelease' }
+        whats_new:
+          description: Changelog lines of the installed release and every newer one, newest first.
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [release, changes]
+            properties:
+              release: { $ref: '#/components/schemas/ReleaseName' }
+              changes:
+                type: array
+                maxItems: 100
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [group, text]
+                  properties:
+                    group: { description: A service ID or ui., type: string, maxLength: 63 }
+                    text: { type: string, maxLength: 300 }
+        components:
+          description: Third-party parts of the stack, such as keycloak, mongodb and nats.
+          type: array
+          maxItems: 8
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, version]
+            properties:
+              id: { type: string, maxLength: 63 }
+              version: { type: string, maxLength: 64 }
+        builds:
+          type: array
+          maxItems: 33
+          items:
+            type: object
+            additionalProperties: false
+            required: [service, commit, built_at]
+            properties:
+              service: { type: string, maxLength: 63 }
+              commit: { type: ['string', 'null'], pattern: '^[0-9a-f]{40}$' }
+              built_at: { type: ['string', 'null'], pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$' }
         history:
           description: >
             The host agent's latest restarts, updates and rollbacks, newest first, with the
@@ -244,7 +297,8 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [service_id, installed, available, previous, update_available]
+            required: [service_id, installed, available, previous, update_available,
+                       differs_from_release]
             properties:
               service_id: { $ref: '#/components/schemas/ServiceId' }
               installed: { $ref: '#/components/schemas/ImageReference' }
@@ -257,6 +311,9 @@ components:
                   - { $ref: '#/components/schemas/ImageReference' }
                   - { type: 'null' }
               update_available: { type: boolean }
+              differs_from_release:
+                description: Updated or rolled back on its own; no longer the release's image.
+                type: boolean
     Progress:
       type: object
       additionalProperties: false

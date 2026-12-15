@@ -322,6 +322,7 @@ async fn serve() -> io::Result<()> {
     };
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+        .merge(erp4us_service_runtime::version::router("sales"))
         .route(
             "/health/ready",
             get(move || async move {

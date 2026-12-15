@@ -28,5 +28,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log
 COPY --from=build /src/target/release/registry /usr/local/bin/registry
+# GET /v1/version reports the build; publish passes both (erp4us-platform#307).
+ARG ERP4US_BUILD_COMMIT=
+ARG ERP4US_BUILD_DATE=
+ENV ERP4US_BUILD_COMMIT=$ERP4US_BUILD_COMMIT ERP4US_BUILD_DATE=$ERP4US_BUILD_DATE
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/registry"]
