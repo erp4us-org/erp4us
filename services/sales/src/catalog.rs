@@ -1,4 +1,9 @@
-//! Resolve sales references through the owners' published, scoped HTTP APIs.
+//! Resolve sales references through the owners' published, scoped HTTP APIs: customers and
+//! articles from Master Data, product revisions from Manufacturing.
+//!
+//! A line that names a product revision is priced from the Manufacturing catalog. A line without
+//! one names a Master Data article and is priced from its Master Data sales price, so a company
+//! that buys everything it sells needs no Manufacturing products.
 use crate::domain::{CreateDraft, Customer, Product};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use erp4us_identity::Scope;
@@ -7,52 +12,61 @@ use erp4us_owner_http::{
     hyper_transport::{JsonResponseError, Peer, check_no_store_json_response},
 };
 use erp4us_partner_catalog::{Partner, partner_path};
-use serde::de::DeserializeOwned;
+use erp4us_values::UnitPrice;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
 use std::time::Duration;
+use uuid::Uuid;
 
 const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const PARALLEL_LOOKUPS: usize = 8;
+const MASTER_DATA: (&str, &str) = ("master-data:8080", "master-data");
+const MANUFACTURING: (&str, &str) = ("manufacturing:8090", "manufacturing");
+
+/// An article a line names: its SKU and, for a Manufacturing product, the product revision.
+pub(crate) type Wanted<'a> = (&'a str, Option<&'a str>);
 
 pub(crate) async fn resolve(
     headers: &HeaderMap,
     scope: Scope,
     draft: &CreateDraft,
 ) -> Result<(Customer, Product), StatusCode> {
-    let (customer, products) = snapshots(headers, scope, draft.customer_id).await?;
+    let wanted = [(draft.sku.as_str(), Some(draft.product_revision.as_str()))];
+    let (customer, products) = snapshots(headers, scope, draft.customer_id, &wanted).await?;
     let product = products
         .into_iter()
-        .find(|product| product.sku == draft.sku && product.revision == draft.product_revision)
+        .find(|product| product.is(&draft.sku, Some(&draft.product_revision)))
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     Ok((customer, product))
 }
 
+fn owner_scope(scope: Scope) -> OwnerScope {
+    OwnerScope {
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Result<&HeaderValue, StatusCode> {
+    headers
+        .get(header::AUTHORIZATION)
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+/// The customer and the sellable articles among `wanted`, with their current sales prices.
 pub(crate) async fn snapshots(
     headers: &HeaderMap,
     scope: Scope,
-    customer_id: uuid::Uuid,
+    customer_id: Uuid,
+    wanted: &[Wanted<'_>],
 ) -> Result<(Customer, Vec<Product>), StatusCode> {
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let scope = OwnerScope {
-        tenant_id: scope.tenant,
-        organization_id: scope.organization,
-    };
+    let bearer = bearer(headers)?;
+    let scope = owner_scope(scope);
     let (partner, products) = tokio::try_join!(
-        get::<Partner>(
-            "master-data:8080",
-            "master-data",
-            partner_path(customer_id),
-            bearer,
-            scope,
-        ),
-        get::<Vec<Product>>(
-            "manufacturing:8090",
-            "manufacturing",
-            "/v1/manufacturing/products".into(),
-            bearer,
-            scope,
-        )
+        get::<Partner>(MASTER_DATA, partner_path(customer_id), None, bearer, scope),
+        sellable(bearer, scope, wanted),
     )?;
     if partner.tenant_id != scope.tenant_id
         || partner.organization_id != scope.organization_id
@@ -65,31 +79,126 @@ pub(crate) async fn snapshots(
     Ok((customer, products))
 }
 
-/// The catalog products with their current sales prices.
+/// The sellable articles among `wanted`, with their current sales prices.
 pub(crate) async fn products(
     headers: &HeaderMap,
     scope: Scope,
+    wanted: &[Wanted<'_>],
 ) -> Result<Vec<Product>, StatusCode> {
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    get::<Vec<Product>>(
-        "manufacturing:8090",
-        "manufacturing",
-        "/v1/manufacturing/products".into(),
-        bearer,
-        OwnerScope {
-            tenant_id: scope.tenant,
-            organization_id: scope.organization,
-        },
-    )
-    .await
+    sellable(bearer(headers)?, owner_scope(scope), wanted).await
+}
+
+/// The Manufacturing catalog as it publishes product revisions.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogProduct {
+    sku: String,
+    revision: String,
+    name: String,
+    price_eur: String,
+}
+
+/// The parts of a Master Data Article Sales reads.
+#[derive(Deserialize)]
+struct Article {
+    #[serde(with = "uuid::serde::hyphenated")]
+    tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    organization_id: Uuid,
+    sku: String,
+    name: String,
+    #[serde(default)]
+    commercial: Option<Commercial>,
+}
+
+#[derive(Deserialize)]
+struct Commercial {
+    #[serde(default)]
+    sales_price: Option<UnitPrice>,
+}
+
+/// An article is sellable when Master Data keeps a sales price for it that Sales can use.
+fn sellable_article(
+    article: Article,
+    scope: OwnerScope,
+    sku: &str,
+) -> Result<Option<Product>, StatusCode> {
+    if (article.tenant_id, article.organization_id) != (scope.tenant_id, scope.organization_id)
+        || article.sku != sku
+        || article.name.trim().is_empty()
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(article
+        .commercial
+        .and_then(|commercial| commercial.sales_price)
+        .and_then(|price| Product::article(article.sku, article.name, price)))
+}
+
+async fn sellable(
+    bearer: &HeaderValue,
+    scope: OwnerScope,
+    wanted: &[Wanted<'_>],
+) -> Result<Vec<Product>, StatusCode> {
+    let mut articles: Vec<String> = wanted
+        .iter()
+        .filter(|(_, revision)| revision.is_none())
+        .map(|(sku, _)| (*sku).to_owned())
+        .collect();
+    articles.sort_unstable();
+    articles.dedup();
+    let catalog = async {
+        if wanted.iter().all(|(_, revision)| revision.is_none()) {
+            return Ok(Vec::new());
+        }
+        let products = get::<Vec<CatalogProduct>>(
+            MANUFACTURING,
+            "/v1/manufacturing/products".into(),
+            None,
+            bearer,
+            scope,
+        )
+        .await?;
+        Ok(products
+            .into_iter()
+            .filter_map(|product| {
+                Product::revision_of(
+                    product.sku,
+                    product.revision,
+                    product.name,
+                    &product.price_eur,
+                )
+            })
+            .collect::<Vec<_>>())
+    };
+    let master_data = stream::iter(articles)
+        .map(|sku| async move {
+            let found = get::<Article>(
+                MASTER_DATA,
+                "/v1/articles:find-by-sku".into(),
+                Some(json!({"sku": &sku})),
+                bearer,
+                scope,
+            )
+            .await;
+            match found {
+                Ok(article) => sellable_article(article, scope, &sku),
+                // No Article with this SKU: the line names an unknown article.
+                Err(StatusCode::UNPROCESSABLE_ENTITY) => Ok(None),
+                Err(status) => Err(status),
+            }
+        })
+        .buffer_unordered(PARALLEL_LOOKUPS)
+        .try_collect::<Vec<_>>();
+    let (mut products, articles) = tokio::try_join!(catalog, master_data)?;
+    products.extend(articles.into_iter().flatten());
+    Ok(products)
 }
 
 async fn get<T: DeserializeOwned>(
-    address: &str,
-    host: &str,
+    (address, host): (&str, &str),
     path: String,
+    query: Option<serde_json::Value>,
     bearer: &HeaderValue,
     scope: OwnerScope,
 ) -> Result<T, StatusCode> {
@@ -98,7 +207,7 @@ async fn get<T: DeserializeOwned>(
     let request = Request {
         method: Method::Get,
         path,
-        query: None,
+        query,
         body: None,
     };
     let result = peer
@@ -119,6 +228,55 @@ mod tests {
     use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
     use tokio::{net::TcpListener, task::JoinSet};
     use uuid::Uuid;
+
+    #[test]
+    fn master_data_articles_with_a_sales_price_are_sellable() {
+        let scope = OwnerScope {
+            tenant_id: Uuid::from_u128(1),
+            organization_id: Uuid::from_u128(2),
+        };
+        let article = serde_json::json!({
+            "id": Uuid::from_u128(3), "tenant_id": scope.tenant_id,
+            "organization_id": scope.organization_id, "sku": "MCH-1001",
+            "name": "Synthetic conveyor line", "revision": 2, "commercial": {
+                "kind": "machine", "updated_at": "2026-12-01T10:00:00Z",
+                "updated_by": Uuid::from_u128(4),
+                "sales_price": {"amount": "20100", "currency": "EUR",
+                                "per": {"value": "1", "unit": "EA"}},
+                "purchase_price": {"amount": "15000", "currency": "EUR",
+                                   "per": {"value": "1", "unit": "EA"}},
+            },
+        });
+        let decode = |value: &serde_json::Value, sku: &str| {
+            sellable_article(serde_json::from_value(value.clone()).unwrap(), scope, sku)
+        };
+        let product = decode(&article, "MCH-1001").unwrap().unwrap();
+        assert!(product.is("MCH-1001", None) && !product.is("MCH-1001", Some("A")));
+
+        let mut unpriced = article.clone();
+        unpriced["commercial"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sales_price");
+        assert_eq!(decode(&unpriced, "MCH-1001"), Ok(None));
+        let mut bare = article.clone();
+        bare.as_object_mut().unwrap().remove("commercial");
+        assert_eq!(decode(&bare, "MCH-1001"), Ok(None));
+        let mut dollars = article.clone();
+        dollars["commercial"]["sales_price"]["currency"] = "USD".into();
+        assert_eq!(decode(&dollars, "MCH-1001"), Ok(None));
+
+        let mut foreign = article.clone();
+        foreign["organization_id"] = serde_json::json!(Uuid::from_u128(5));
+        assert_eq!(
+            decode(&foreign, "MCH-1001"),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(
+            decode(&article, "MCH-1002"),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
 
     #[tokio::test]
     async fn catalog_get_preserves_scope_status_mapping_and_response_bounds() {
@@ -193,7 +351,7 @@ mod tests {
             let mut tasks = JoinSet::new();
             tasks.spawn(async move { axum::serve(listener, app).await.unwrap() });
             assert_eq!(
-                get(&address, &address, path.into(), &bearer, scope).await,
+                get((&address, &address), path.into(), None, &bearer, scope).await,
                 expected,
                 "{case}"
             );

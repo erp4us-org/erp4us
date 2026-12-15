@@ -16,7 +16,6 @@ use uuid::Uuid;
 pub(super) enum Rule {
     ConflictingLine,
     ConflictingMessage,
-    UnconfiguredStock,
 }
 
 pub(super) fn required(key: &'static str) -> io::Result<String> {
@@ -245,9 +244,9 @@ async fn seed_catalog(
     Ok(())
 }
 
-pub(super) fn accepts_product(warehouse: Warehouse, sku: &str, revision: &str) -> bool {
+pub(super) fn accepts_product(warehouse: Warehouse, sku: &str, revision: Option<&str>) -> bool {
     warehouse != AUTOMATION_WAREHOUSE
-        || (sku == AUTOMATION_PRODUCT && revision == AUTOMATION_REVISION)
+        || (sku == AUTOMATION_PRODUCT && revision == Some(AUTOMATION_REVISION))
 }
 
 pub(super) async fn seed_balance(

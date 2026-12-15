@@ -366,7 +366,10 @@ fn row(pages: &mut Pages, position: usize, line: &Line) {
     let name = fit(line.name(), REGULAR, 9.0, QUANTITY - ARTICLE - 60.0);
     pages.text(REGULAR, 9.0, ARTICLE, y, &name);
     pages.grey(true);
-    let reference = format!("{} rev. {}", line.sku(), line.product_revision());
+    let reference = match line.product_revision() {
+        Some(revision) => format!("{} rev. {revision}", line.sku()),
+        None => line.sku().to_owned(),
+    };
     pages.left(REGULAR, 7.5, ARTICLE, y - 10.0, &reference);
     pages.grey(false);
     pages.right(REGULAR, 9.0, QUANTITY, y, &line.quantity().to_string());
@@ -587,12 +590,13 @@ mod tests {
             "discount_percent": "2",
         }))
         .unwrap();
-        let product = Product {
-            sku: "NM-1000".into(),
-            revision: "A".into(),
-            name: "Synthetic linear module with a rather long name (Ø 40 mm)".into(),
-            price_eur: "2490.00".into(),
-        };
+        let product = Product::revision_of(
+            "NM-1000".into(),
+            "A".into(),
+            "Synthetic linear module with a rather long name (Ø 40 mm)".into(),
+            "2490.00",
+        )
+        .unwrap();
         Offer::new(&input, customer, &[product]).unwrap()
     }
 

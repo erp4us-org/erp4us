@@ -205,7 +205,7 @@ async fn run_scenario(db: &Database, scope: (Uuid, Uuid), sale: OrderFact, finis
     };
     assert_eq!(line.requested, PIECES);
     assert_eq!(line.sku, MODULE);
-    assert_eq!(line.product_revision, "A");
+    assert_eq!(line.product_revision.as_deref(), Some("A"));
     let warehouse = Warehouse {
         tenant: scope.0,
         organization: scope.1,

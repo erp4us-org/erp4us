@@ -890,6 +890,9 @@ def check_sales_order_changes(sales):
                     {"lines": [{**payload["lines"][0], "quantity": {"value": "1", "unit": "KG"}}]},
                     {"lines": [{**payload["lines"][0], "pieces": "1"}]}):
             assert not wire.is_valid({**event, "payload": {**payload, **bad}}), (name, bad)
+        # A Master Data article sold without a Manufacturing product revision has none.
+        article = {key: value for key, value in payload["lines"][0].items() if key != "productRevision"}
+        assert wire.is_valid({**event, "payload": {**payload, "lines": [article]}}), name
         events[name] = event
     assert events["confirmed-v2"]["messageId"] == confirmed["confirmation_event_id"]
     assert events["confirmed-v2"]["payload"]["deliveryDate"] == confirmed["delivery_date"]
@@ -911,6 +914,8 @@ def check_sales_quotations(sales):
     for lines in ([], [line] * 51):
         assert not create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": lines}})
     assert create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": [line] * 50}})
+    article = {key: line[key] for key in ("sku", "quantity")}
+    assert create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": [article]}})
     single = {key: line[key] for key in ("sku", "product_revision", "quantity")}
     assert not create.is_valid({**example["create_quotation"],
                                 "offer": {"customer_id": offer["customer_id"], **single}})

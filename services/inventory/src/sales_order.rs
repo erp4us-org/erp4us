@@ -139,7 +139,7 @@ fn plan(
                 _ => return Ok(Err("line-admitted")),
             }
         }
-        let stock = warehouse.stock_key(&line.sku, Some(&line.product_revision));
+        let stock = warehouse.stock_key(&line.sku, line.product_revision.as_deref());
         if row.contains_key("cancellation") || row.get_document("stock") != Ok(&stock) {
             return Ok(Err("line-conflict"));
         }
@@ -165,7 +165,7 @@ fn intent(warehouse: Warehouse, fact: &OrderFact) -> Document {
         .map(|line| {
             Bson::Document(doc! {
                 "line": line_key(&scope, fact.order_id, line.line_id),
-                "stock": warehouse.stock_key(&line.sku, Some(&line.product_revision)),
+                "stock": warehouse.stock_key(&line.sku, line.product_revision.as_deref()),
                 "requested": line.requested,
             })
         })
@@ -184,7 +184,7 @@ fn line_intent(warehouse: Warehouse, fact: &OrderFact) -> Option<Document> {
     let scope = scoped(warehouse.tenant, warehouse.organization);
     Some(doc! {
         "line": line_key(&scope, fact.order_id, line.line_id),
-        "stock": warehouse.stock_key(&line.sku, Some(&line.product_revision)),
+        "stock": warehouse.stock_key(&line.sku, line.product_revision.as_deref()),
         "requested": line.requested,
     })
 }
@@ -348,16 +348,8 @@ async fn run(
             let line = &fact.lines[index];
             let scope = scoped(warehouse.tenant, warehouse.organization);
             let key = line_key(&scope, fact.order_id, line.line_id);
-            let stock = warehouse.stock_key(&line.sku, Some(&line.product_revision));
-            if db
-                .collection::<Document>("balances")
-                .find_one(doc! {"_id": &stock})
-                .session(&mut *session)
-                .await?
-                .is_none()
-            {
-                return Err(Error::custom(Rule::UnconfiguredStock));
-            }
+            let stock = warehouse.stock_key(&line.sku, line.product_revision.as_deref());
+            open_stock(session, db, &stock).await?;
             allocate(session, db, &stock, &key, line.requested).await?;
             reservations(db)
                 .update_one(
@@ -404,6 +396,30 @@ async fn run(
             .await?;
         }
     }
+    Ok(())
+}
+
+/// Opens an empty stock pool for an article Inventory has not kept yet. Sales names only
+/// articles it sells (a Manufacturing product revision or a Master Data article with a sales
+/// price), so the first order for an article opens its stock, as its first receipt does.
+async fn open_stock(session: &mut ClientSession, db: &Database, stock: &Document) -> Result<()> {
+    let balances = db.collection::<Document>("balances");
+    if balances
+        .find_one(doc! {"_id": stock})
+        .session(&mut *session)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    stock_admission::legacy(db, stock, session).await?;
+    balances
+        .insert_one(doc! {
+            "_id": stock, "available": 0, "expected": 0, "onHand": 0, "schemaVersion": 1,
+        })
+        .session(session)
+        .await
+        .map_err(stock_admission::retry_first_write)?;
     Ok(())
 }
 
@@ -490,7 +506,7 @@ mod tests {
         FactLine {
             line_id: Uuid::from_u128(id),
             sku: "NM-2000".into(),
-            product_revision: "A".into(),
+            product_revision: Some("A".into()),
             requested,
         }
     }

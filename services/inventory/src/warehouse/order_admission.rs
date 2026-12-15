@@ -149,7 +149,7 @@ pub(crate) fn matches_confirmation(
     Ok(admission(row)?.map(|result| {
         confirmation.is_none_or(|event| result.confirmation_event_id == event)
             && result.sku == line.sku
-            && result.product_revision == line.product_revision
+            && line.product_revision.as_ref() == Some(&result.product_revision)
             && result.requested == line.requested.to_string()
     }))
 }

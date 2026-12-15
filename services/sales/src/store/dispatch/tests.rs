@@ -79,9 +79,12 @@ fn atlas_draft(
         }
     }))
     .unwrap();
-    let product = serde_json::from_value(json!({
-        "sku": "NM-1000", "revision": "A", "name": "Module", "price_eur": "2490.00"
-    }))
+    let product = crate::domain::Product::revision_of(
+        "NM-1000".into(),
+        "A".into(),
+        "Module".into(),
+        "2490.00",
+    )
     .unwrap();
     let draft = Draft::new(&input, customer, product, "2026-11-27T09:00:00Z".into()).unwrap();
     SavedOrder::new(creator, input, draft)
@@ -207,7 +210,10 @@ fn pins_the_full_confirmed_line_for_the_verified_dispatcher() {
     assert_ne!(order.created_by, accepted.request.actor.to_string());
     assert_eq!(accepted.request.pieces.to_string(), "10");
     assert_eq!(accepted.sku, confirmed.sku());
-    assert_eq!(accepted.product_revision, confirmed.product_revision());
+    assert_eq!(
+        Some(accepted.product_revision.as_str()),
+        confirmed.product_revision()
+    );
     assert_eq!(accepted.unit, Unit::Each);
     assert_eq!(
         accepted.confirmation_event_id,

@@ -6,8 +6,8 @@
 //! currency's minor digits. The document discount amount is `subtotal × discount / 100`, rounded
 //! once, half-even; `total = subtotal − discount`.
 use super::{
-    Customer, EACH, LegacyEur, LegacyLine, Line, Product, each, price_per_each, sales_values,
-    stored, valid_line_quantity, valid_product_revision, valid_sku,
+    Customer, EACH, LegacyEur, LegacyLine, Line, Product, each, sales_values, stored,
+    valid_line_quantity, valid_product_revision, valid_sku,
 };
 use erp4us_values::{
     Currency, Decimal, Money, Quantity, Rounding, UnitPrice, ValueError, line_net,
@@ -35,7 +35,10 @@ pub(crate) struct OfferInput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct LineInput {
     pub sku: String,
-    pub product_revision: String,
+    /// The Manufacturing product revision. Omitted for a Master Data article, which is priced
+    /// from its Master Data sales price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_revision: Option<String>,
     pub quantity: Quantity,
     /// Overrides the catalog sales price for this line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,7 +73,7 @@ impl TryFrom<LegacyOfferInput> for OfferInput {
             customer_id: old.customer_id,
             lines: vec![LineInput {
                 sku: old.sku,
-                product_revision: old.product_revision,
+                product_revision: Some(old.product_revision),
                 quantity,
                 unit_price: None,
                 discount_percent: None,
@@ -89,7 +92,7 @@ pub(super) fn valid_percent(percent: Option<&Decimal>) -> bool {
 }
 
 /// Sales prices are EUR per one EA and never negative.
-fn valid_price(price: &UnitPrice) -> bool {
+pub(super) fn valid_price(price: &UnitPrice) -> bool {
     !price.amount.is_negative()
         && sales_values().is_ok_and(|values| values.check_price(price).is_ok())
         && each("1").is_ok_and(|one| price.per == one)
@@ -107,7 +110,10 @@ impl OfferInput {
 impl LineInput {
     pub(super) fn is_valid(&self) -> bool {
         valid_sku(&self.sku)
-            && valid_product_revision(&self.product_revision)
+            && self
+                .product_revision
+                .as_deref()
+                .is_none_or(valid_product_revision)
             && valid_line_quantity(&self.quantity)
             && self.unit_price.as_ref().is_none_or(valid_price)
             && valid_percent(self.discount_percent.as_ref())
@@ -116,11 +122,8 @@ impl LineInput {
     pub(super) fn price(&self, products: &[Product]) -> Option<(String, UnitPrice)> {
         let product = products
             .iter()
-            .find(|product| product.sku == self.sku && product.revision == self.product_revision)?;
-        let price = match &self.unit_price {
-            Some(price) => price.clone(),
-            None => price_per_each(&product.price_eur)?,
-        };
+            .find(|product| product.is(&self.sku, self.product_revision.as_deref()))?;
+        let price = self.unit_price.as_ref().unwrap_or(&product.price).clone();
         Some((product.name.clone(), price))
     }
 }
@@ -386,12 +389,7 @@ mod tests {
     use serde_json::json;
 
     fn product(sku: &str, price: &str) -> Product {
-        Product {
-            sku: sku.into(),
-            revision: "A".into(),
-            name: format!("Synthetic {sku}"),
-            price_eur: price.into(),
-        }
+        Product::revision_of(sku.into(), "A".into(), format!("Synthetic {sku}"), price).unwrap()
     }
 
     fn customer() -> Customer {
@@ -464,6 +462,51 @@ mod tests {
     }
 
     #[test]
+    fn prices_master_data_articles_from_their_sales_price() {
+        let price = |amount: &str, per: &str| -> UnitPrice {
+            serde_json::from_value(json!({"amount": amount, "currency": "EUR",
+                                          "per": {"value": per, "unit": "EA"}}))
+            .unwrap()
+        };
+        let article = |sku: &str, amount| {
+            Product::article(sku.into(), format!("Synthetic {sku}"), price(amount, "1")).unwrap()
+        };
+        // Sales sells per one EA; an article priced per another basis is not sellable yet.
+        assert!(Product::article("PRT-3001".into(), "Bolts".into(), price("4.5", "100")).is_none());
+
+        let offer = input(json!({
+            "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+            "lines": [
+                {"sku": "MCH-1001", "quantity": {"value": "2", "unit": "EA"}},
+                {"sku": "SPR-2001", "quantity": {"value": "8", "unit": "EA"}, "discount_percent": "10"},
+            ],
+        }));
+        assert!(offer.is_valid());
+        let products = [article("MCH-1001", "20100"), article("SPR-2001", "183.32")];
+        let view =
+            serde_json::to_value(Offer::new(&offer, customer(), &products).unwrap()).unwrap();
+        assert_eq!(view["lines"][0]["net"]["amount"], "40200.00");
+        // 8 × 183.32 × 0.9 = 1319.904 → 1319.90.
+        assert_eq!(view["lines"][1]["net"]["amount"], "1319.90");
+        assert_eq!(view["lines"][0]["name"], "Synthetic MCH-1001");
+        assert!(view["lines"][0].get("product_revision").is_none());
+        let stored: Offer = serde_json::from_value(view.clone()).unwrap();
+        assert_eq!(serde_json::to_value(stored).unwrap(), view);
+
+        // A product revision names the Manufacturing product only, and no revision the article.
+        let revision = input(json!({
+            "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+            "lines": [{"sku": "MCH-1001", "product_revision": "A", "quantity": {"value": "1", "unit": "EA"}}],
+        }));
+        assert!(Offer::new(&revision, customer(), &products).is_err());
+        let bare = input(json!({
+            "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+            "lines": [{"sku": "NM-1000", "quantity": {"value": "1", "unit": "EA"}}],
+        }));
+        assert!(Offer::new(&bare, customer(), &[product("NM-1000", "2490.00")]).is_err());
+    }
+
+    #[test]
     fn percent_rounding_is_half_even_once() {
         let percent = |text: &str| text.parse::<Decimal>().unwrap();
         let eur = |minor| Money::from_minor(minor, Currency::EUR).unwrap();
@@ -472,7 +515,7 @@ mod tests {
         assert_eq!(percent_of(&eur(250), &percent("1")), Ok(eur(2)));
         assert_eq!(percent_of(&eur(12345), &percent("100")), Ok(eur(12345)));
         assert_eq!(percent_of(&eur(12345), &percent("0")), Ok(eur(0)));
-        let price = price_per_each("0.05").unwrap();
+        let price = super::super::price_per_each("0.05").unwrap();
         let line = |quantity: &str, discount: &str| {
             line_net(
                 &each(quantity).unwrap(),
@@ -542,18 +585,20 @@ mod tests {
         let offer = input(example["create_quotation"]["offer"].clone());
         assert!(offer.is_valid());
         let products = [
-            Product {
-                sku: "NM-1000".into(),
-                revision: "A".into(),
-                name: "Synthetic module".into(),
-                price_eur: "2490.50".into(),
-            },
-            Product {
-                sku: "NM-2000".into(),
-                revision: "A".into(),
-                name: "Synthetic frame kit".into(),
-                price_eur: "890.00".into(),
-            },
+            Product::revision_of(
+                "NM-1000".into(),
+                "A".into(),
+                "Synthetic module".into(),
+                "2490.50",
+            )
+            .unwrap(),
+            Product::revision_of(
+                "NM-2000".into(),
+                "A".into(),
+                "Synthetic frame kit".into(),
+                "890.00",
+            )
+            .unwrap(),
         ];
         let expected = &example["quotation"]["offer"];
         let customer: Customer = serde_json::from_value(expected["customer"].clone()).unwrap();

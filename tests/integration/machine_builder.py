@@ -3,11 +3,11 @@ walks quotation → order → purchase → goods receipt → shipment through th
 running Master Data, Sales, Procurement and Inventory owners, each step as the person whose job
 it is.
 
-The partners come from the synthetic machine-builder data set (tools/seed). Sales still quotes
-from the Manufacturing catalog and Inventory stocks only its seeded articles, so the machine and
-its spare part are the catalog's two sellable articles; their prices and preferred suppliers are
-kept in Master Data like every other article of the data set."""
+The partners and articles come from the synthetic machine-builder data set (tools/seed): the
+customer buys a seeded machine and spare parts at their Master Data sales prices. No article has a
+Manufacturing product revision; Inventory keeps their stock without one."""
 from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_EVEN, Decimal
 import json
 import os
 from pathlib import Path
@@ -30,7 +30,7 @@ import seed_master_data  # noqa: E402
 MASTER_DATA = base
 STEWARD, SELLER, BUYER = "synthetic-mb-steward", "synthetic-mb-sales", "synthetic-order-buyer"
 RECEIVER, SHIPPER = "synthetic-goods-receiver", "synthetic-shipper"
-MACHINE, SPARE = "NM-1000", "NM-2000"
+MACHINE, SPARE = "MCH-1001", "SPR-2001"
 
 
 def each(value):
@@ -41,8 +41,8 @@ def eur(amount):
     return {"amount": amount, "currency": "EUR"}
 
 
-def price(amount):
-    return {**eur(amount), "per": each(1)}
+def cents(value):
+    return f"{Decimal(value).quantize(Decimal('0.01'), rounding=ROUND_HALF_EVEN)}"
 
 
 def command(**fields):
@@ -62,7 +62,7 @@ def inventory(path, body=None, subject=RECEIVER):
 
 
 def load_data_set():
-    """Seed the machine-builder profile (idempotent) and return its partners by code."""
+    """Seed the machine-builder profile (idempotent); return its partners and articles by code."""
     result = subprocess.run(
         [sys.executable, str(SEED), "--base-url", MASTER_DATA, "--tenant", TENANT,
          "--organization", ORGANIZATION, "--profile", "machine-builder", "--json"],
@@ -72,7 +72,8 @@ def load_data_set():
     data = seed_master_data.generate("machine-builder")
     summary = json.loads(result.stdout)
     assert summary["machine"] and summary["spare_part"] and summary["suppliers"], summary
-    return {partner["code"]: partner for partner in data["partners"]}
+    return ({partner["code"]: partner for partner in data["partners"]},
+            {article["sku"]: article for article in data["articles"]})
 
 
 def partner(code):
@@ -121,7 +122,7 @@ def ship(order_id, lines, subject=SHIPPER, shipment_id=None):
 
 
 def warehouse(sku, order_id):
-    status, _, article = inventory(f"/v1/inventory/article-stock?sku={sku}&product_revision=A", subject=SHIPPER)
+    status, _, article = inventory(f"/v1/inventory/article-stock?sku={sku}", subject=SHIPPER)
     assert status == 200, (status, article)
     [row] = [row for row in article["warehouses"]
              if any(waiting["sales_order_id"] == order_id for waiting in row["orders"])]
@@ -129,7 +130,7 @@ def warehouse(sku, order_id):
 
 
 def booked_out(sku, before, shipped):
-    status, _, article = inventory(f"/v1/inventory/article-stock?sku={sku}&product_revision=A", subject=SHIPPER)
+    status, _, article = inventory(f"/v1/inventory/article-stock?sku={sku}", subject=SHIPPER)
     assert status == 200, (status, article)
     [after] = [row for row in article["warehouses"] if row["warehouse_id"] == before["warehouse_id"]]
     assert int(after["reserved"]["value"]) == int(before["reserved"]["value"]) - shipped, (sku, before, after)
@@ -166,25 +167,36 @@ def main():
         wait_until_ready(origin)
 
     # 1. Master data: the machine-builder data set, a customer and the two suppliers it buys from.
-    partners = load_data_set()
+    # The machine and the spare part keep their seeded prices; the buyer orders them from these two.
+    partners, articles = load_data_set()
     customer = partner(pick(partners, "customer"))
     frames = partner(pick(partners, "supplier", "structural"))
     drives = partner(pick(partners, "supplier", "drive"))
-    set_commercial(MACHINE, kind="machine", sales_price=price("2490"), purchase_price=price("1850"),
-                   preferred_supplier={"partner_id": frames["id"], "lead_time_days": 21})
-    set_commercial(SPARE, kind="spare_part", sales_price=price("890"), purchase_price=price("420"),
-                   preferred_supplier={"partner_id": drives["id"], "lead_time_days": 7})
+    machine, spare = articles[MACHINE], articles[SPARE]
+    for article, supplier, days in ((machine, frames, 21), (spare, drives, 7)):
+        assert article["sales_price"]["per"] == each(1), article
+        set_commercial(article["sku"], kind=article["kind"], sales_price=article["sales_price"],
+                       purchase_price=article["purchase_price"],
+                       preferred_supplier={"partner_id": supplier["id"], "lead_time_days": days})
 
-    # 2. Quotation with a machine and spare parts; the customer accepts, it becomes an order.
+    # 2. Quotation with a machine and spare parts at their Master Data sales prices; the customer
+    # accepts, it becomes an order.
     quote_id = str(uuid4())
     offer = {"customer_id": customer["id"], "lines": [
-        {"sku": MACHINE, "product_revision": "A", "quantity": each(2)},
-        {"sku": SPARE, "product_revision": "A", "quantity": each(8), "discount_percent": "10"},
+        {"sku": MACHINE, "quantity": each(2)},
+        {"sku": SPARE, "quantity": each(8), "discount_percent": "10"},
     ]}
     status, _, quote = sales("/v1/sales/quotations", {"id": quote_id, "offer": offer})
     assert status == 201, (status, quote)
-    assert [line["net"] for line in quote["offer"]["lines"]] == [eur("4980.00"), eur("6408.00")]
-    assert quote["offer"]["total"] == eur("11388.00") and quote["offer"]["customer"]["code"] == customer["code"]
+    nets = [cents(2 * Decimal(machine["sales_price"]["amount"])),
+            cents(8 * Decimal(spare["sales_price"]["amount"]) * Decimal("0.9"))]
+    lines = quote["offer"]["lines"]
+    assert [line["net"] for line in lines] == [eur(net) for net in nets], lines
+    assert [(line["name"], Decimal(line["unit_price"]["amount"])) for line in lines] == [
+        (article["name"], Decimal(article["sales_price"]["amount"])) for article in (machine, spare)], lines
+    assert not any("product_revision" in line for line in lines), lines
+    total = cents(sum(Decimal(net) for net in nets))
+    assert quote["offer"]["total"] == eur(total) and quote["offer"]["customer"]["code"] == customer["code"]
     path = f"/v1/sales/quotations/{quote_id}"
     valid_until = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
     status, _, issued = sales(path + "/issue", {"expected_revision": 1, "valid_until": valid_until})
@@ -222,7 +234,7 @@ def main():
     machine_po, spare_po = by_supplier[frames["id"]], by_supplier[drives["id"]]
     assert [(line["sku"], line["quantity"]) for line in machine_po["lines"]] == [(MACHINE, each(2))]
     assert [(line["sku"], line["quantity"]) for line in spare_po["lines"]] == [(SPARE, each(spare_missing))]
-    assert machine_po["total"] == eur("3700.00"), machine_po
+    assert machine_po["total"] == eur(cents(2 * Decimal(machine["purchase_price"]["amount"]))), machine_po
     for draft in (machine_po, spare_po):
         status, _, po = call(f"/v1/procurement/order-purchase-orders/{draft['purchase_order_id']}/issue",
                              command(expected_revision=1))

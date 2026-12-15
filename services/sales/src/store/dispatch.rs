@@ -197,7 +197,7 @@ impl Request {
             .find(|confirmed| confirmed.line_id == line.id)
             .ok_or(Reject::Unavailable)?;
         if confirmed.sku != line.sku()
-            || confirmed.product_revision != line.product_revision()
+            || confirmed.product_revision.as_deref() != line.product_revision()
             || &confirmed.quantity != line.quantity()
         {
             return Err(Reject::Unavailable);
@@ -220,7 +220,8 @@ impl Request {
             request: self,
             confirmation_event_id: confirmation.message_id,
             sku: confirmed.sku,
-            product_revision: confirmed.product_revision,
+            // Ship-complete terms exist only on single-line orders of a product revision.
+            product_revision: confirmed.product_revision.ok_or(Reject::Unavailable)?,
             unit: Unit::Each,
         }))
     }

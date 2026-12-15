@@ -14,7 +14,6 @@
       "required": [
         "lineId",
         "sku",
-        "productRevision",
         "quantity"
       ],
       "properties": {
@@ -30,6 +29,7 @@
           }
         },
         "productRevision": {
+          "description": "The Manufacturing product revision. Absent for a Master Data article sold without one; Inventory keeps its stock without a product revision.",
           "type": "string",
           "minLength": 1,
           "maxLength": 32,
