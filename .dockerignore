@@ -19,6 +19,9 @@
 !crates/erpctl/src/**
 !services/master-data/Cargo.toml
 !services/master-data/src/**
+# The synthetic seed ships in the Master Data image for `erpctl demo-data`.
+!tools/seed/seed_master_data.py
+!tools/seed/master_data_words.json
 !services/master-data/client/partner/Cargo.toml
 !services/master-data/client/partner/src/**
 !services/master-data/client/article/Cargo.toml
