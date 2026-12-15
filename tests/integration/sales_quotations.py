@@ -171,6 +171,24 @@ def verify_terminal_offers(offer, accepted_number):
     assert [item["id"] for item in all_quotes] == sorted(item["id"] for item in all_quotes)
     assert sales(QUOTES + "?limit=51")[0] == 400
 
+    # Issued quotations by number, exactly or by its beginning, paged like the plain list.
+    numbers = sorted({accepted_number, issued_decline["quotation_number"],
+                      issued_expiry["quotation_number"]})
+    exact = sales(f"{QUOTES}?number={numbers[0]}")[2]["items"]
+    assert [item["quotation_number"] for item in exact] == numbers[:1]
+    assert sales(f"{QUOTES}?quotation_number={numbers[0]}")[2]["items"] == exact
+    prefixed = sales(f"{QUOTES}?number_prefix=sq-0")[2]["items"]
+    assert {item["quotation_number"] for item in prefixed} >= set(numbers)
+    assert all(item["quotation_number"].startswith("SQ-0") for item in prefixed)
+    assert [item["id"] for item in prefixed] == sorted(item["id"] for item in prefixed)
+    head = sales(f"{QUOTES}?number_prefix=SQ-&limit=1")[2]
+    rest = sales(f"{QUOTES}?number_prefix=SQ-&limit=50&after={head['next_after']}")[2]["items"]
+    assert len(head["items"]) == 1 and head["items"] + rest == sales(f"{QUOTES}?number_prefix=SQ&limit=50")[2]["items"]
+    assert sales(f"{QUOTES}?number_prefix={numbers[-1]}9")[2]["items"] == []
+    for wrong in ("number_prefix=SO-1", "number_prefix=SQ-.*", "number_prefix=",
+                  f"number={numbers[0]}&number_prefix=SQ", "number=SQ-12"):
+        assert sales(f"{QUOTES}?{wrong}")[0] == 400, wrong
+
 
 def convert_and_verify(path, offer, issued, command):
     def convert(payload, **options):

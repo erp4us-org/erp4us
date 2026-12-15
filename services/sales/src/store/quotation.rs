@@ -20,6 +20,14 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+/// Which issued quotations a list selects by number.
+pub(crate) enum NumberFilter {
+    /// The one quotation with this canonical number.
+    Exact(String),
+    /// Quotations whose canonical number starts with this (validated: `S`, `Q`, `-`, digits).
+    Prefix(String),
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct SavedQuotation {
     schema_version: u32,
@@ -253,11 +261,21 @@ impl Store {
         scope: Scope,
         after: Option<Uuid>,
         limit: usize,
-        number: Option<&str>,
+        number: Option<NumberFilter>,
     ) -> Result<(Vec<Quotation>, Option<Uuid>), Error> {
         let mut filter = scoped(scope);
-        if let Some(number) = number {
-            filter.insert("issuance.quotation_number", number);
+        match number {
+            Some(NumberFilter::Exact(number)) => {
+                filter.insert("issuance.quotation_number", number);
+            }
+            // Only `S`, `Q`, `-` and digits: nothing a regular expression reads specially.
+            Some(NumberFilter::Prefix(prefix)) => {
+                filter.insert(
+                    "issuance.quotation_number",
+                    doc! { "$regex": format!("^{prefix}") },
+                );
+            }
+            None => {}
         }
         if let Some(after) = after {
             filter.insert("id", doc! { "$gt": after.to_string() });
