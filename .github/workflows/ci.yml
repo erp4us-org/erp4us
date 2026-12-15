@@ -361,6 +361,7 @@ jobs:
       - run: python3 tests/integration/article_unit_roles.py
       - run: python3 tests/integration/partners.py
       - run: python3 tests/integration/article_commercial.py
+      - run: python3 tests/integration/master_data_import.py
       - run: docker compose -f compose.yaml -f compose.delivery.yaml up --no-build -d
       - run: python3 tests/integration/delivery.py
       - run: python3 tests/integration/config.py

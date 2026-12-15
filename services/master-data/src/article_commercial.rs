@@ -164,7 +164,7 @@ async fn set(
     })
 }
 
-async fn apply(
+pub(crate) async fn apply(
     store: &Store,
     scope: Scope,
     id: Uuid,

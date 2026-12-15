@@ -20,10 +20,11 @@ use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+pub(crate) mod import;
 mod search;
 pub(crate) use search::search;
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Role {
     Customer,
@@ -49,7 +50,7 @@ pub(crate) struct RegisterPartner {
     pub(crate) profile: Option<Profile>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Profile {
     pub(crate) contact: String,
@@ -60,7 +61,7 @@ pub(crate) struct Profile {
     pub(crate) language: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Address {
     pub(crate) street: String,

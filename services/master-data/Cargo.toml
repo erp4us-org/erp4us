@@ -10,6 +10,9 @@ license.workspace = true
 erp4us-article-code.workspace = true
 axum = "=0.8.9"
 base64 = "=0.22.1"
+calamine = { version = "=0.40.0", default-features = false }
+csv = "=1.4.0"
+encoding_rs = "=0.8.44"
 erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
 erp4us-s3.workspace = true
@@ -33,6 +36,7 @@ tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 unicode-normalization = "=0.1.26"
 url = "=2.5.9"
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

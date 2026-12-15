@@ -28,6 +28,10 @@ Contracts: `contracts/openapi/master-data-v1.yaml` and `master-data-identity-dir
 - Company profile (the letterhead of every business document): `GET`/`PUT /v1/company-profile`
   with the expected revision, `GET /v1/company-profile/logo?revision=`; the logo is a Documents
   PNG or JPEG version, read once with the caller's credentials and stored normalized
+- Import (customers and suppliers, or Articles, from one CSV or XLSX file in a fixed column
+  template): `POST /v1/imports` checks the file and stores its dry run (new, changed, unchanged or
+  error per row), `GET /v1/imports/{id}`, `POST /v1/imports/{id}/apply` writes the good rows;
+  partners match by code, Articles by SKU, so a second import creates nothing
 - Partners: `GET /v1/partners?role=&query=&sort=`, `POST /v1/partners:search`,
   `POST /v1/partners:register`, `/v1/partners/{id}` with `update-details`, `set-addresses`,
   `assign-role`

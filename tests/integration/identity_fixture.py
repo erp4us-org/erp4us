@@ -143,6 +143,7 @@ def initialize():
                     "master-data.article.rename", "master-data.article-commercial.write", *CATALOG_PERMISSIONS,
                     "master-data.partner.addresses.write", "master-data.partner.roles.assign",
                     "master-data.partner.details.write", "master-data.company-profile.write",
+                    "master-data.import.check", "master-data.import.apply",
                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
                     *quote_permissions,
                     "sales.order.confirm", "sales.order.change", "sales.order.cancel",

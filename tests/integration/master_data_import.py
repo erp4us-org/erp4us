@@ -1,0 +1,175 @@
+"""Import partners (CSV) and Articles (XLSX) through the running Master Data owner: dry run first,
+nothing written before apply, bad rows reported by row number, a second import creates nothing."""
+from io import BytesIO
+import json
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from uuid import uuid4
+from xml.sax.saxutils import escape
+import zipfile
+
+from identity_fixture import ORGANIZATION, OTHER_ORGANIZATION, TENANT, token
+from smoke import base, request, wait_until_ready
+
+CSV = "text/csv"
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def upload(body, media_type, *, bearer=None, scope=(TENANT, ORGANIZATION), path="/v1/imports"):
+    headers = {"Accept": "application/json", "Content-Type": media_type,
+               "X-Erp4us-Tenant": scope[0], "X-Erp4us-Organization": scope[1]}
+    if bearer is not False:
+        headers["Authorization"] = f"Bearer {bearer or token()}"
+    try:
+        response = urlopen(Request(base + path, data=body, headers=headers, method="POST"), timeout=30)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        return response.status, json.loads(raw) if raw else None
+
+
+def apply(import_id):
+    return request(f"/v1/imports/{import_id}/apply", b"{}", timeout=60)
+
+
+def statuses(report):
+    return {row["row"]: row["status"] for row in report["rows"]}
+
+
+def xlsx(rows):
+    """A minimal workbook with one sheet; numbers stay numbers, text is an inline string."""
+    def cell(value):
+        if isinstance(value, (int, float)):
+            return f"<c><v>{value}</v></c>"
+        return f'<c t="inlineStr"><is><t>{escape(value)}</t></is></c>'
+    sheet = "".join(f'<row r="{index}">{"".join(cell(v) for v in row)}</row>'
+                    for index, row in enumerate(rows, start=1))
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    relations = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package = "http://schemas.openxmlformats.org/package/2006/relationships"
+    parts = {
+        "[Content_Types].xml": (
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '</Types>'),
+        "_rels/.rels": (
+            f'<Relationships xmlns="{package}"><Relationship Id="rId1" Target="xl/workbook.xml" '
+            f'Type="{relations}/officeDocument"/></Relationships>'),
+        "xl/workbook.xml": (
+            f'<workbook xmlns="{main}" xmlns:r="{relations}"><sheets>'
+            '<sheet name="Articles" sheetId="1" r:id="rId1"/></sheets></workbook>'),
+        "xl/_rels/workbook.xml.rels": (
+            f'<Relationships xmlns="{package}"><Relationship Id="rId1" Target="worksheets/sheet1.xml" '
+            f'Type="{relations}/worksheet"/></Relationships>'),
+        "xl/worksheets/sheet1.xml": f'<worksheet xmlns="{main}"><sheetData>{sheet}</sheetData></worksheet>',
+    }
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, text in parts.items():
+            archive.writestr(name, text)
+    return buffer.getvalue()
+
+
+def partner(code):
+    status, _, page = request(f"/v1/partners?{urlencode({'query': code})}")
+    assert status == 200, page
+    return [item for item in page["items"] if item["code"] == code]
+
+
+def main():
+    wait_until_ready()
+    run = uuid4().hex[:8].upper()
+    customer, supplier = f"K-{run}", f"L-{run}"
+    partners = (
+        "code;name;roles;contact;street;postal_code;city;country;payment_days;currency;language;notes\n"
+        f"{customer};Synthetische Werke GmbH;customer;Einkauf <einkauf@example.com>;Musterweg 1;70173;"
+        "Stuttgart;DE;30;EUR;de;first customer\n"
+        f"{supplier.lower()};Beispiel Antriebe KG;supplier;;;;;;;;;\n"
+        f"K-BAD-{run};Synthetic Vendor;vendor;;;;Ulm;;;;;\n"
+        f"{customer};Synthetic duplicate;customer;;;;;;;;;\n"
+    ).encode()
+
+    # Deny by default; only CSV and XLSX are read.
+    assert upload(partners, CSV, bearer=False)[0] == 401
+    assert upload(partners, CSV, bearer=token(subject="synthetic-reader"))[0] == 403
+    assert upload(partners, "application/json")[0] == 415
+    assert upload(b"name\nSynthetic\n", CSV)[0] == 422
+
+    status, check = upload(partners, CSV)
+    assert status == 201, check
+    assert check["kind"] == "partners" and check["status"] == "checked" and check["result"] is None
+    assert check["ignored_columns"] == ["notes"]
+    assert statuses(check["check"]) == {2: "new", 3: "new", 4: "error", 5: "error"}, check
+    assert check["check"]["counts"]["new"] == 2 and check["check"]["counts"]["error"] == 2
+    bad = {row["row"]: row for row in check["check"]["rows"]}
+    assert len(bad[4]["errors"]) == 2 and bad[5]["errors"] == [f"Repeats {customer} of row 2"], bad
+    # The dry run writes nothing.
+    assert partner(customer) == [] and partner(supplier) == []
+    assert request(f"/v1/imports/{check['id']}")[2] == check
+    errors = request(f"/v1/imports/{check['id']}?only=errors")[2]["check"]
+    assert [row["row"] for row in errors["rows"]] == [4, 5] and errors["counts"] == check["check"]["counts"]
+    assert request(f"/v1/imports/{check['id']}", scope=(TENANT, OTHER_ORGANIZATION))[0] == 403
+
+    status, _, applied = apply(check["id"])
+    assert status == 200, applied
+    assert applied["status"] == "applied"
+    assert statuses(applied["result"]) == {2: "created", 3: "created", 4: "error", 5: "error"}, applied
+    [created] = partner(customer)
+    assert created["roles"] == ["customer"] and created["profile"]["payment_days"] == 30
+    assert created["addresses"]["delivery"]["city"] == "Stuttgart"
+    assert partner(supplier)[0]["roles"] == ["supplier"]
+    # A repeated apply answers the recorded result and writes nothing again.
+    assert apply(check["id"])[2]["result"] == applied["result"]
+
+    # The same file again: nothing new; a changed file names what changes.
+    status, again = upload(partners, CSV)
+    assert statuses(again["check"]) == {2: "unchanged", 3: "unchanged", 4: "error", 5: "error"}, again
+    changed = partners.replace(b"Stuttgart;DE;30", b"Stuttgart;DE;45").replace(
+        b"supplier;;;", b"supplier customer;;;")
+    status, changes = upload(changed, CSV)
+    rows = {row["row"]: row for row in changes["check"]["rows"]}
+    assert rows[2]["status"] == "changed" and rows[2]["changes"] == ["payment_days"], rows
+    assert rows[3]["changes"] == ["roles"], rows
+    status, _, applied = apply(changes["id"])
+    assert statuses(applied["result"])[2] == "updated", applied
+    assert partner(customer)[0]["profile"]["payment_days"] == 45
+    assert partner(supplier)[0]["roles"] == ["supplier", "customer"]
+    assert len(partner(customer)) == 1
+
+    # Articles from a workbook, with the supplier imported above; SKUs outside the seed ranges.
+    machine, part = f"IMPM-{run}", f"IMPP-{run}"
+    header = ["SKU", "Name", "Kind", "Currency", "Sales price", "Purchase price", "Price per",
+              "Supplier code", "Lead time days"]
+    articles = [
+        header,
+        [machine, "Synthetic press 40 t", "machine", "EUR", 48500, 39000, "", "", ""],
+        [part, "Synthetic linear guide", "bought_in_part", "EUR", "18,90", 725, 100, supplier, 14],
+        [f"IMPX-{run}", "Synthetic belt", "bought_in_part", "EUR", 4.5, 2, "", "L-UNKNOWN", 3],
+    ]
+    status, check = upload(xlsx(articles), XLSX)
+    assert status == 201, check
+    assert check["kind"] == "articles"
+    assert statuses(check["check"]) == {2: "new", 3: "new", 4: "error"}, check
+    assert request(f"/v1/articles:find-by-sku?sku={part}")[0] == 404
+    status, _, applied = apply(check["id"])
+    assert statuses(applied["result"]) == {2: "created", 3: "created", 4: "error"}, applied
+    status, _, guide = request(f"/v1/articles:find-by-sku?sku={part}")
+    assert status == 200, guide
+    commercial = guide["commercial"]
+    assert commercial["kind"] == "bought_in_part"
+    assert commercial["sales_price"] == {"amount": "18.9", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}
+    assert commercial["preferred_supplier"] == {"partner_id": partner(supplier)[0]["id"], "lead_time_days": 14}
+    articles[2][1] = "Synthetic linear guide 20 mm"
+    status, check = upload(xlsx(articles[:3]), XLSX)
+    assert statuses(check["check"]) == {2: "unchanged", 3: "changed"}, check
+    assert check["check"]["rows"][1]["changes"] == ["name"]
+    print("Master Data import checks passed")
+
+
+if __name__ == "__main__":
+    main()
