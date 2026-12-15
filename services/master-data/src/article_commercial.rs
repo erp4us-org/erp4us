@@ -1,6 +1,8 @@
 //! Commercial facts of an Article: what kind of article it is, its sales and
 //! purchase price, for bought items the preferred supplier with its lead time, and an
-//! optional minimum stock that Procurement proposes to reorder below.
+//! optional minimum stock that Procurement proposes to reorder below. The preferred supplier
+//! may carry the supplier's own article number; it is a plain text, so the same number at two
+//! suppliers never collides.
 //!
 //! The facts live inside the Article document, so one revision-checked write changes
 //! them together with the Article revision. Articles without them read as before.
@@ -33,6 +35,7 @@ const MAX_LEAD_TIME_DAYS: u16 = 365;
 /// Minimum stock is counted in whole pieces, like stock in the warehouse.
 const COUNT_UNIT: &str = "EA";
 const MAX_MINIMUM_STOCK: i64 = 1_000_000;
+const MAX_SUPPLIER_ARTICLE_NUMBER: usize = 64;
 
 pub(crate) fn routes(auth: &Auth) -> Router<Store> {
     Router::new().route(
@@ -65,6 +68,17 @@ pub(crate) struct PreferredSupplier {
     pub(crate) partner_id: Uuid,
     /// Whole calendar days from ordering until the goods arrive.
     pub(crate) lead_time_days: u16,
+    /// The supplier's own number for this article, printed on purchase orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supplier_article_number: Option<String>,
+}
+
+/// A supplier article number: 1 to 64 characters, no surrounding spaces, no control characters.
+pub(crate) fn valid_supplier_article_number(number: &str) -> bool {
+    !number.is_empty()
+        && number.chars().count() <= MAX_SUPPLIER_ARTICLE_NUMBER
+        && number.trim() == number
+        && !number.chars().any(char::is_control)
 }
 
 /// The facts a person sets. Prices use the shared exact value types.
@@ -146,6 +160,15 @@ impl Facts {
             }
             if supplier.lead_time_days > MAX_LEAD_TIME_DAYS {
                 return Err("Lead time must be between 0 and 365 days");
+            }
+            if supplier
+                .supplier_article_number
+                .as_deref()
+                .is_some_and(|number| !valid_supplier_article_number(number))
+            {
+                return Err(
+                    "Supplier article number must be 1 to 64 characters without surrounding spaces",
+                );
             }
         }
         Ok(())
@@ -362,6 +385,30 @@ mod tests {
         ] {
             assert!(facts(invalid).validate().is_err());
         }
+    }
+
+    #[test]
+    fn a_supplier_article_number_is_optional_plain_text() {
+        let with = |number: &str| {
+            facts(json!({"kind": "bought_in_part", "preferred_supplier": {
+                "partner_id": Uuid::from_u128(7).to_string(), "lead_time_days": 3,
+                "supplier_article_number": number}}))
+        };
+        for valid in ["4711-B", "Ä 12/3", &"x".repeat(64)] {
+            assert_eq!(with(valid).validate(), Ok(()), "{valid}");
+        }
+        for invalid in ["", " 4711", "4711 ", "47\n11", &"x".repeat(65)] {
+            assert!(with(invalid).validate().is_err(), "{invalid:?}");
+        }
+        let plain = facts(json!({"kind": "bought_in_part", "preferred_supplier": {
+            "partner_id": Uuid::from_u128(7).to_string(), "lead_time_days": 3}}));
+        let stored = mongodb::bson::to_document(&plain).unwrap();
+        assert!(
+            !stored
+                .get_document("preferred_supplier")
+                .unwrap()
+                .contains_key("supplier_article_number")
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Article commercial facts v1",
-  "description": "What kind of Article it is, its sales and purchase price, the preferred supplier with lead time, and an optional minimum stock. Prices are exact unit prices per a positive quantity basis.",
+  "description": "What kind of Article it is, its sales and purchase price, the preferred supplier with lead time and optional supplier article number, and an optional minimum stock. Prices are exact unit prices per a positive quantity basis.",
   "type": "object",
   "required": ["kind"],
   "properties": {
@@ -14,7 +14,8 @@
       "additionalProperties": false,
       "properties": {
         "partner_id": { "description": "A business partner with the supplier role in the same company.", "type": "string", "format": "uuid" },
-        "lead_time_days": { "description": "Whole calendar days from ordering until the goods arrive.", "type": "integer", "minimum": 0, "maximum": 365 }
+        "lead_time_days": { "description": "Whole calendar days from ordering until the goods arrive.", "type": "integer", "minimum": 0, "maximum": 365 },
+        "supplier_article_number": { "description": "The supplier's own number for this article, copied onto purchase lines. Plain text; the same number at two suppliers does not collide.", "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^\\S(.*\\S)?$" }
       }
     },
     "minimum_stock": { "$ref": "#/$defs/MinimumStock" },

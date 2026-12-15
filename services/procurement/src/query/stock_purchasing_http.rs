@@ -125,7 +125,7 @@ async fn current_reorder(
     }
     let partners: Vec<Uuid> = below
         .iter()
-        .filter_map(|sku| facts.get(sku)?.as_ref()?.preferred_supplier)
+        .filter_map(|sku| facts.get(sku)?.as_ref()?.preferred_supplier.as_ref())
         .map(|supplier| supplier.partner_id)
         .collect();
     let suppliers = owners::suppliers(bearer, scope, partners.into_iter()).await?;

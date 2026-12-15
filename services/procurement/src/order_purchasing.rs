@@ -239,11 +239,14 @@ pub(super) struct ArticleFacts {
     pub minimum_stock: Option<Pieces>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub(super) struct PreferredSupplier {
     #[serde(with = "canonical_id")]
     pub partner_id: Uuid,
     pub lead_time_days: u16,
+    /// The supplier's own number for the article (#686).
+    #[serde(default)]
+    pub supplier_article_number: Option<String>,
 }
 
 /// Why a missing part is not on a proposed purchase order.
@@ -276,6 +279,9 @@ pub(super) struct ProposedLine {
     pub unit_price: UnitPrice,
     pub net: Money,
     pub lead_time_days: u16,
+    /// The supplier's article number, kept as it was when the line was proposed (#686).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier_article_number: Option<String>,
 }
 
 #[cfg(test)]
@@ -364,7 +370,7 @@ pub(super) fn group<'a>(
             skip(Unresolved::UnknownArticle);
             continue;
         };
-        let Some(preferred) = article.preferred_supplier else {
+        let Some(preferred) = &article.preferred_supplier else {
             skip(Unresolved::NoPreferredSupplier);
             continue;
         };
@@ -391,6 +397,7 @@ pub(super) fn group<'a>(
                 unit_price: price,
                 net,
                 lead_time_days: preferred.lead_time_days,
+                supplier_article_number: preferred.supplier_article_number.clone(),
             });
     }
     let mut purchase_orders = Vec::with_capacity(groups.len());
@@ -549,7 +556,7 @@ pub(super) fn stated(
 ) -> Result<ProposedOrder, Refused> {
     let mut lines = Vec::with_capacity(wanted.len());
     for line in wanted {
-        let (part, name, quantity, price, lead) = match line {
+        let (part, name, quantity, price, (lead, number)) = match line {
             Wanted::Article {
                 part,
                 quantity,
@@ -563,10 +570,17 @@ pub(super) fn stated(
                     .clone()
                     .or_else(|| article.purchase_price.clone())
                     .ok_or_else(|| Refused::NoPurchasePrice(part.sku.clone()))?;
+                // Lead time and article number belong to the preferred supplier only.
                 let lead = article
                     .preferred_supplier
+                    .as_ref()
                     .filter(|preferred| preferred.partner_id == supplier.id)
-                    .map_or(0, |preferred| preferred.lead_time_days);
+                    .map_or((0, None), |preferred| {
+                        (
+                            preferred.lead_time_days,
+                            preferred.supplier_article_number.clone(),
+                        )
+                    });
                 (
                     Some(part.clone()),
                     article.name.clone(),
@@ -579,7 +593,7 @@ pub(super) fn stated(
                 text,
                 quantity,
                 unit_price,
-            } => (None, text.clone(), *quantity, unit_price.clone(), 0),
+            } => (None, text.clone(), *quantity, unit_price.clone(), (0, None)),
         };
         let net = quantity
             .quantity()
@@ -593,6 +607,7 @@ pub(super) fn stated(
             unit_price: price,
             net,
             lead_time_days: lead,
+            supplier_article_number: number,
         });
     }
     let currency = lines
@@ -672,6 +687,7 @@ pub(super) mod tests {
             preferred_supplier: supplier.map(|(n, days)| PreferredSupplier {
                 partner_id: Uuid::from_u128(n),
                 lead_time_days: days,
+                supplier_article_number: None,
             }),
             minimum_stock: None,
         })
@@ -866,6 +882,48 @@ pub(super) mod tests {
         let json = serde_json::to_value(&proposal.articles[0]).unwrap();
         assert_eq!(json["reorder"], json!({"value": "15", "unit": "EA"}));
         assert_eq!(json["product_revision"], json!(null));
+    }
+
+    #[test]
+    fn purchase_lines_keep_the_preferred_supplier_article_number() {
+        let mut belt = facts(Some(price("12.5", "1")), Some((1, 10)));
+        if let Some(preferred) = belt
+            .as_mut()
+            .and_then(|facts| facts.preferred_supplier.as_mut())
+        {
+            preferred.supplier_article_number = Some("SUP-4711".into());
+        }
+        let known = HashMap::from([("MB-BELT".to_owned(), belt)]);
+        let suppliers = HashMap::from([(Uuid::from_u128(1), supplier(1, "SUP-A"))]);
+        let today = Date::constant(2026, 12, 15);
+        let (orders, _) = group(
+            [(&part("MB-BELT"), Pieces(2))].into_iter(),
+            &known,
+            &suppliers,
+            today,
+        )
+        .unwrap();
+        assert_eq!(
+            orders[0].lines[0].supplier_article_number.as_deref(),
+            Some("SUP-4711")
+        );
+        let wanted = [Wanted::Article {
+            part: part("MB-BELT"),
+            quantity: Pieces(5),
+            unit_price: None,
+        }];
+        let line = &stated(supplier(1, "SUP-A"), &wanted, &known, today)
+            .unwrap()
+            .lines[0];
+        assert_eq!(line.supplier_article_number.as_deref(), Some("SUP-4711"));
+        let json = serde_json::to_value(line).unwrap();
+        assert_eq!(json["supplier_article_number"], "SUP-4711");
+        assert_eq!(&serde_json::from_value::<ProposedLine>(json).unwrap(), line);
+        // Another supplier's number is not known.
+        let other = stated(supplier(3, "SUP-C"), &wanted, &known, today).unwrap();
+        assert_eq!(other.lines[0].supplier_article_number, None);
+        let json = serde_json::to_value(&other.lines[0]).unwrap();
+        assert!(json.get("supplier_article_number").is_none());
     }
 
     #[test]

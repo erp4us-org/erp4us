@@ -301,7 +301,7 @@ async fn propose(
         facts
             .values()
             .flatten()
-            .filter_map(|facts| facts.preferred_supplier)
+            .filter_map(|facts| facts.preferred_supplier.as_ref())
             .map(|supplier| supplier.partner_id),
     )
     .await?;
@@ -340,7 +340,7 @@ async fn propose(
         let article = facts.get(&line.part.sku).and_then(Option::as_ref);
         let purchase = match article {
             None => Err(Undated::UnknownArticle),
-            Some(article) => match article.preferred_supplier {
+            Some(article) => match &article.preferred_supplier {
                 None => Err(Undated::NoLeadTime),
                 Some(preferred) => suppliers
                     .get(&preferred.partner_id)

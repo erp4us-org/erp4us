@@ -87,7 +87,8 @@
               "amount": "187.50",
               "currency": "EUR"
             },
-            "lead_time_days": 10
+            "lead_time_days": 10,
+            "supplier_article_number": "SP-4711"
           }
         ]
       }
@@ -245,6 +246,7 @@
           "currency": "EUR"
         },
         "lead_time_days": 10,
+        "supplier_article_number": "SP-4711",
         "line_id": "1a7c9e3d-6b8f-4a0c-8d4e-5f7b9d1e3a65",
         "received": {
           "value": "0",

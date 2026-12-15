@@ -1394,6 +1394,9 @@ def check_stock_purchasing(procurement):
     lines = example["stated_order"]["lines"]
     assert not order.is_valid({**example["stated_order"], "lines": [{**lines[1], "product_revision": None}]})
     assert example["stated_order"]["sales_order_id"] is None
+    # The supplier article number is a snapshot on article lines (#686); never empty.
+    assert lines[0]["supplier_article_number"] == "SP-4711" and "supplier_article_number" not in lines[1]
+    assert not order.is_valid({**example["stated_order"], "lines": [{**lines[0], "supplier_article_number": ""}]})
 
 
 def check_delivery_dates(procurement):
@@ -2484,6 +2487,9 @@ for invalid in (
     {"preferred_supplier": {"partner_id": str(uuid4())}},
     {"preferred_supplier": {"partner_id": str(uuid4()), "lead_time_days": 366}},
     {"preferred_supplier": {"partner_id": str(uuid4()), "lead_time_days": 1.5}},
+    {"preferred_supplier": {"partner_id": str(uuid4()), "lead_time_days": 1, "supplier_article_number": ""}},
+    {"preferred_supplier": {"partner_id": str(uuid4()), "lead_time_days": 1, "supplier_article_number": " LG-1"}},
+    {"preferred_supplier": {"partner_id": str(uuid4()), "lead_time_days": 1, "supplier_article_number": "L" * 65}},
     {"minimum_stock": {"value": "0", "unit": "EA"}}, {"minimum_stock": {"value": "2.5", "unit": "EA"}},
     {"minimum_stock": {"value": "5", "unit": "H"}}, {"minimum_stock": 5},
 ):
