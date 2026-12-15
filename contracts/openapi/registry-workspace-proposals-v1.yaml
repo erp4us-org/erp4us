@@ -9,7 +9,8 @@ info:
     that Master Data checked (goal field import_id, the uploaded import the person selected; no
     model is involved), a stock correction for a counted article quantity, recognized from the
     person's words without a model, and booking a stock spreadsheet Inventory checked (goal
-    field stock_import_id). A goal answer carries the stored
+    field stock_import_id), and cancelling the open rest of a partly shipped Sales order,
+    also recognized without a model. A goal answer carries the stored
     proposal in its proposal field; nothing is written to an owner before it is confirmed. A
     proposal is bound to the verified tenant, organization and actor that asked; any other
     caller gets 404. Confirming sends the stored owner request with the confirming person's own
@@ -106,7 +107,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         command:
-          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import]
+          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import, order_remainder_cancellation]
         status: { enum: [pending, expired, confirming, confirmed, rejected, cancelled] }
         summary: { type: string, description: 'What confirming does, in the language of the question.' }
         details:
