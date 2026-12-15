@@ -2,7 +2,7 @@ use crate::{
     delivery::{self, OrderCancelled, OrderChanged, OrderConfirmed, Outgoing},
     domain::{
         CancelOrder, ChangeOrder, CreateDraft, Draft, LegacyCreateDraft, Line, OrderView,
-        ReduceOrder, Rejected, Shipment, ShipmentTerms, Status, stored,
+        ReduceOrder, Rejected, ServiceDone, Shipment, ShipmentTerms, Status, stored,
     },
 };
 use erp4us_identity::Scope;
@@ -62,6 +62,9 @@ pub(crate) struct SavedOrder {
     /// change any more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shipments: Vec<Shipment>,
+    /// Service lines someone marked done, in the order it happened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services_done: Vec<ServiceDone>,
 }
 
 fn stored_input<'de, D: Deserializer<'de>>(value: D) -> Result<Option<CreateDraft>, D::Error> {
@@ -265,6 +268,7 @@ impl SavedOrder {
             commands: Vec::new(),
             events: Vec::new(),
             shipments: Vec::new(),
+            services_done: Vec::new(),
         }
     }
 
@@ -391,8 +395,18 @@ impl SavedOrder {
         self.current()
             .with_shipment_terms(self.terms())
             .into_view()
-            .with_shipments(&self.shipments)
+            .with_shipments(&self.shipments, &self.services_done)
     }
+}
+
+/// What marking a service line done did.
+pub(crate) enum MarkedDone {
+    /// The order with the line done, now or before.
+    Saved(Box<OrderView>),
+    /// No such order or line in the caller's scope.
+    Missing,
+    /// The order is not confirmed, or the line is goods, not a service.
+    Rejected,
 }
 
 /// What recording a shipment from Inventory did.
@@ -459,7 +473,7 @@ impl OrderMutation<'_> {
     fn apply(
         &self,
         order: &Draft,
-        shipments: &[Shipment],
+        (shipments, services_done): (&[Shipment], &[ServiceDone]),
         scope: Scope,
         at: OffsetDateTime,
     ) -> Result<Draft, Rejected> {
@@ -469,9 +483,13 @@ impl OrderMutation<'_> {
         match self {
             Self::Change { input, priced } => order.changed(input, priced, at.date(), timestamp),
             Self::Cancel(input) => order.cancel(input, scope.actor.to_string(), timestamp),
-            Self::Reduce(input) => {
-                order.reduced(input, shipments, scope.actor.to_string(), timestamp)
-            }
+            Self::Reduce(input) => order.reduced(
+                input,
+                shipments,
+                services_done,
+                scope.actor.to_string(),
+                timestamp,
+            ),
         }
     }
 
@@ -876,7 +894,12 @@ impl Store {
             return Ok(Mutation::Rejected);
         }
         let now = OffsetDateTime::now_utc();
-        let Ok(after) = command.apply(&before, &order.shipments, scope, now) else {
+        let Ok(after) = command.apply(
+            &before,
+            (&order.shipments, &order.services_done),
+            scope,
+            now,
+        ) else {
             return Ok(Mutation::Rejected);
         };
         let record = OrderCommand {
@@ -950,6 +973,71 @@ impl Store {
             ));
         }
         Ok(Shipped::Recorded)
+    }
+
+    /// Marks a service line of a confirmed order done, once: marking it again returns the
+    /// order as it is. Neither the order revision nor Inventory is involved.
+    pub(crate) async fn mark_service_done(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        line_id: Uuid,
+    ) -> Result<MarkedDone, Error> {
+        let filter = order_filter(scope, id);
+        let Some(order) = self.orders.find_one(filter.clone()).await? else {
+            return Ok(MarkedDone::Missing);
+        };
+        let current = order.current();
+        let Some(line) = current
+            .offer()
+            .lines()
+            .iter()
+            .find(|line| line.id == line_id)
+        else {
+            return Ok(MarkedDone::Missing);
+        };
+        if current.status() != Status::Confirmed || !line.is_service() {
+            return Ok(MarkedDone::Rejected);
+        }
+        if order
+            .services_done
+            .iter()
+            .any(|done| done.line_id == line_id)
+        {
+            return Ok(MarkedDone::Saved(Box::new(order.view())));
+        }
+        let done = ServiceDone {
+            line_id,
+            done_at: after_timestamp(OffsetDateTime::now_utc())?,
+            done_by: scope.actor,
+        };
+        let mut guarded = filter.clone();
+        guarded.insert("draft.status", doc! {"$ne": "cancelled"});
+        guarded.insert("services_done.line_id", doc! {"$ne": line_id.to_string()});
+        let saved = self
+            .orders
+            .find_one_and_update(
+                guarded,
+                doc! {"$push": {"services_done": bson::to_document(&done).map_err(Error::custom)?}},
+            )
+            .return_document(ReturnDocument::After)
+            .await?;
+        if let Some(saved) = saved {
+            return Ok(MarkedDone::Saved(Box::new(saved.view())));
+        }
+        // Someone marked it at the same time, or the order was cancelled meanwhile.
+        match self.orders.find_one(filter).await? {
+            Some(order)
+                if order
+                    .services_done
+                    .iter()
+                    .any(|done| done.line_id == line_id) =>
+            {
+                Ok(MarkedDone::Saved(Box::new(order.view())))
+            }
+            Some(_) => Ok(MarkedDone::Rejected),
+            None => Ok(MarkedDone::Missing),
+        }
     }
 
     /// Whether a dispatch was requested for any line of the order.

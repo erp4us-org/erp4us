@@ -91,10 +91,11 @@ pub(super) fn valid_percent(percent: Option<&Decimal>) -> bool {
     })
 }
 
-/// Sales prices are EUR per a positive whole number of EA (the price basis, e.g. per 100 EA)
-/// and never negative.
+/// Sales prices are EUR per a positive whole number of EA or H (the price basis, e.g. per
+/// 100 EA) and never negative.
 pub(super) fn valid_price(price: &UnitPrice) -> bool {
     !price.amount.is_negative()
+        && price.per.value.scale() == 0
         && sales_values().is_ok_and(|values| values.check_price(price).is_ok())
 }
 
@@ -469,7 +470,13 @@ mod tests {
             .unwrap()
         };
         let article = |sku: &str, amount| {
-            Product::article(sku.into(), format!("Synthetic {sku}"), price(amount, "1")).unwrap()
+            Product::article(
+                sku.into(),
+                format!("Synthetic {sku}"),
+                price(amount, "1"),
+                false,
+            )
+            .unwrap()
         };
         let offer = input(json!({
             "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
@@ -515,12 +522,21 @@ mod tests {
             "PRT-3028".into(),
             "Socket head screw M5 x30 12.9".into(),
             price("23.78", "100"),
+            false,
         )
         .unwrap();
-        let washers =
-            Product::article("PRT-3101".into(), "Washer".into(), price("4.5", "100")).unwrap();
+        let washers = Product::article(
+            "PRT-3101".into(),
+            "Washer".into(),
+            price("4.5", "100"),
+            false,
+        )
+        .unwrap();
         for (amount, per) in [("1", "1.5"), ("-1", "100")] {
-            assert!(Product::article("PRT-3102".into(), "X".into(), price(amount, per)).is_none());
+            assert!(
+                Product::article("PRT-3102".into(), "X".into(), price(amount, per), false)
+                    .is_none()
+            );
         }
         let offer = input(json!({
             "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",

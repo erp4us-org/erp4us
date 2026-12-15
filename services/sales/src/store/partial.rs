@@ -5,7 +5,7 @@ use crate::{
     CONFIRM, CREATE, READ, Sales, catalog, command_rejection,
     delivery::{self, ConfirmedOrder},
     domain::{
-        Customer, LegacyEur, LegacyLine, Line, stored, stored_all, valid_line_quantity,
+        Customer, LegacyEur, LegacyLine, Line, stored, stored_all, valid_pieces,
         valid_product_revision, valid_sku,
     },
     scope, storage,
@@ -257,7 +257,7 @@ async fn create(
     if !input.lines.iter().all(|line| {
         valid_sku(&line.sku)
             && valid_product_revision(&line.product_revision)
-            && valid_line_quantity(&line.quantity)
+            && valid_pieces(&line.quantity)
     }) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }

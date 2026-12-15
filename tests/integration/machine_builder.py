@@ -6,7 +6,8 @@ it is.
 The partners and articles come from the synthetic machine-builder data set (tools/seed): the
 customer buys a seeded machine, spare parts and screws at their Master Data sales prices; the screws
 are priced per 100 EA. No article has a Manufacturing product revision; Inventory keeps their stock
-without one."""
+without one. Commissioning is a service sold in hours: never reserved, bought or shipped, it is
+marked done on the order."""
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 import json
@@ -33,7 +34,11 @@ import seed_master_data  # noqa: E402
 MASTER_DATA = base
 STEWARD, SELLER, BUYER = "synthetic-mb-steward", "synthetic-mb-sales", "synthetic-order-buyer"
 RECEIVER, SHIPPER = "synthetic-goods-receiver", "synthetic-shipper"
-MACHINE, SPARE, SCREWS = "MCH-1001", "SPR-2001", "PRT-3028"
+MACHINE, SPARE, SCREWS, SERVICE = "MCH-1001", "SPR-2001", "PRT-3028", "SRV-5002"
+
+
+def hours(value):
+    return {"value": str(value), "unit": "H"}
 
 
 def each(value):
@@ -192,6 +197,8 @@ def main():
     frames = partner(pick(partners, "supplier", "structural"))
     drives = partner(pick(partners, "supplier", "drive"))
     machine, spare, screws = articles[MACHINE], articles[SPARE], articles[SCREWS]
+    service = articles[SERVICE]
+    assert service["kind"] == "service" and service["sales_price"]["per"] == hours(1), service
     assert [article["sales_price"]["per"] for article in (machine, spare, screws)] == [
         each(1), each(1), each(100)] and screws["purchase_price"]["per"] == each(100), screws
     for article, supplier, days in ((machine, frames, 21), (spare, drives, 7), (screws, drives, 7)):
@@ -199,24 +206,31 @@ def main():
                        purchase_price=article["purchase_price"],
                        preferred_supplier={"partner_id": supplier["id"], "lead_time_days": days})
 
-    # 2. Quotation with a machine, spare parts and screws at their Master Data sales prices; the
-    # customer accepts, it becomes an order.
+    # 2. Quotation with a machine, spare parts, screws and 2.5 hours of commissioning at their
+    # Master Data sales prices; the customer accepts, it becomes an order.
     quote_id = str(uuid4())
     offer = {"customer_id": customer["id"], "lines": [
         {"sku": MACHINE, "quantity": each(2)},
         {"sku": SPARE, "quantity": each(8), "discount_percent": "10"},
         {"sku": SCREWS, "quantity": each(250)},
+        {"sku": SERVICE, "quantity": hours("2.5")},
     ]}
+    # A service is sold in hours, goods in whole pieces.
+    for wrong in ({"sku": SERVICE, "quantity": each(2)}, {"sku": SPARE, "quantity": hours(2)}):
+        status, _, problem = sales("/v1/sales/quotations", {"id": str(uuid4()), "offer": {
+            "customer_id": customer["id"], "lines": [wrong]}})
+        assert status == 422 and is_problem(problem, 422), (wrong, status, problem)
     status, _, quote = sales("/v1/sales/quotations", {"id": quote_id, "offer": offer})
     assert status == 201, (status, quote)
     nets = [cents(2 * Decimal(machine["sales_price"]["amount"])),
             cents(8 * Decimal(spare["sales_price"]["amount"]) * Decimal("0.9")),
-            cents(250 * Decimal(screws["sales_price"]["amount"]) / 100)]
+            cents(250 * Decimal(screws["sales_price"]["amount"]) / 100),
+            cents(Decimal("2.5") * Decimal(service["sales_price"]["amount"]))]
     lines = quote["offer"]["lines"]
     assert [line["net"] for line in lines] == [eur(net) for net in nets], lines
     assert [(line["name"], Decimal(line["unit_price"]["amount"]), line["unit_price"]["per"]) for line in lines] == [
         (article["name"], Decimal(article["sales_price"]["amount"]), article["sales_price"]["per"])
-        for article in (machine, spare, screws)], lines
+        for article in (machine, spare, screws, service)], lines
     assert lines[2]["quantity"] == each(250), lines
     assert not any("product_revision" in line for line in lines), lines
     total = cents(sum(Decimal(net) for net in nets))
@@ -236,9 +250,9 @@ def main():
     assert status == 200 and order["status"] == "confirmed", order
     order_number = headers["Sales-Order-Number"]
     assert order_number.startswith("SO-")
-    assert [line["unit_price"]["per"] for line in order["lines"]] == [each(1), each(1), each(100)], order
+    assert [line["unit_price"]["per"] for line in order["lines"]] == [each(1), each(1), each(100), hours(1)], order
     assert [line["net"] for line in order["lines"]] == [eur(net) for net in nets], order
-    machine_line, spare_line, screw_line = (line["id"] for line in order["lines"])
+    machine_line, spare_line, screw_line, service_line = (line["id"] for line in order["lines"])
     for pdf in (document(path), document(f"{ORDERS}/{order['id']}")):
         assert b"(per 100 EA)" in pdf and f"({nets[2]} EUR)".encode() in pdf
 
@@ -249,6 +263,7 @@ def main():
         found = {part["sku"]: part for part in body["parts"]} if status == 200 else {}
         return found if {MACHINE, SPARE, SCREWS} <= set(found) else None
     missing = eventually(reserved, "order reserved in Inventory")
+    assert SERVICE not in missing, missing
     assert missing[MACHINE]["reserved"] == each(0) and missing[MACHINE]["missing"] == each(2), missing
     spare_missing = int(missing[SPARE]["missing"]["value"])
     assert 0 < spare_missing <= 8 and int(missing[SPARE]["reserved"]["value"]) == 8 - spare_missing, missing
@@ -298,6 +313,7 @@ def main():
     receive(spare_po, {SPARE: spare_missing, SCREWS: screws_missing})
     eventually(lambda: purchase_order(spare_po["purchase_order_id"], "received"), "spare parts received")
     _, lines = shippable(order["id"])
+    assert service_line not in lines, lines
     assert (lines[machine_line]["ready"], lines[machine_line]["outstanding"]) == (each(1), each(1)), lines
     assert (lines[spare_line]["ready"], lines[spare_line]["outstanding"]) == (each(8), each(0)), lines
     assert (lines[screw_line]["ready"], lines[screw_line]["outstanding"]) == (each(250), each(0)), lines
@@ -332,6 +348,19 @@ def main():
     # 7. Final states: order shipped, purchase orders received, nothing left to ship or buy.
     shipped = eventually(lambda: sales_order(order["id"], "shipped", 2), "complete shipment in Sales")
     assert all(line["open"] == each(0) for line in shipped["fulfillment"]["lines"]), shipped
+    assert shipped["fulfillment"]["services"] == [
+        {"line_id": service_line, "ordered": hours("2.5"), "status": "open"}], shipped
+
+    # Commissioning on site is done: the seller marks the service line done, once.
+    done_path = f"{ORDERS}/{order['id']}/service-lines/{service_line}/done"
+    assert sales(done_path, {}, subject=SHIPPER)[0] == 403
+    assert sales(f"{ORDERS}/{order['id']}/service-lines/{machine_line}/done", {})[0] == 422
+    status, _, done = sales(done_path, {})
+    assert status == 200, (status, done)
+    service_state = done["fulfillment"]["services"][0]
+    assert service_state["status"] == "done" and service_state["done_by"], done
+    assert sales(done_path, {})[2]["fulfillment"]["services"] == [service_state]
+    assert done["revision"] == shipped["revision"], done
     status, _, pdf = delivery_note(order["id"], second_id)
     assert status == 200 and b"(This delivery completes your order.)" in pdf
     for draft in (machine_po, spare_po):
