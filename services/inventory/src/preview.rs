@@ -152,6 +152,15 @@ impl Warehouses {
         })
     }
 
+    /// As [`Self::load`] for the HTTP API, which also serves a company through the warehouse
+    /// directory when the one-company setting is missing or invalid.
+    pub(super) fn serving() -> Self {
+        Self::load().unwrap_or(Self {
+            default: None,
+            directory: true,
+        })
+    }
+
     /// Exactly this warehouse: the opt-in proof modes serve one company.
     pub(super) fn only(warehouse: Warehouse) -> Self {
         Self {

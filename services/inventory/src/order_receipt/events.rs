@@ -465,6 +465,9 @@ pub(crate) async fn relay() -> io::Result<()> {
     let db = preview::open().await?;
     super::indexes(&db).await.map_err(unavailable)?;
     crate::shipment::indexes(&db).await.map_err(unavailable)?;
+    crate::stock_correction::indexes(&db)
+        .await
+        .map_err(unavailable)?;
     let broker = connect("inventory_relay", "_INBOX.inventory-relay", true).await?;
     let jetstream = broker.jetstream(PUBLISH_TIMEOUT);
     let idle = Duration::from_millis(300);
