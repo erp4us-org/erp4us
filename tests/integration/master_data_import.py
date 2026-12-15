@@ -141,15 +141,15 @@ def main():
     assert partner(supplier)[0]["roles"] == ["supplier", "customer"]
     assert len(partner(customer)) == 1
 
-    # Articles from a workbook, with the supplier imported above.
-    machine, part = f"MCH-{run}", f"PRT-{run}"
+    # Articles from a workbook, with the supplier imported above; SKUs outside the seed ranges.
+    machine, part = f"IMPM-{run}", f"IMPP-{run}"
     header = ["SKU", "Name", "Kind", "Currency", "Sales price", "Purchase price", "Price per",
               "Supplier code", "Lead time days"]
     articles = [
         header,
         [machine, "Synthetic press 40 t", "machine", "EUR", 48500, 39000, "", "", ""],
         [part, "Synthetic linear guide", "bought_in_part", "EUR", "18,90", 725, 100, supplier, 14],
-        [f"PRT-X{run}", "Synthetic belt", "bought_in_part", "EUR", 4.5, 2, "", "L-UNKNOWN", 3],
+        [f"IMPX-{run}", "Synthetic belt", "bought_in_part", "EUR", 4.5, 2, "", "L-UNKNOWN", 3],
     ]
     status, check = upload(xlsx(articles), XLSX)
     assert status == 201, check
