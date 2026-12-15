@@ -8,12 +8,16 @@
 use crate::{
     content::{self, EML},
     downloads::verified_bytes,
-    http::{App, Fail, Reply, conflict, db_error, fail, invalid, json, not_found, parse_json},
+    http::{
+        App, Fail, Reply, conflict, db_error, fail, invalid, json, not_found, parse_json,
+        unavailable,
+    },
     mail::{self, Inbox, MailError, Mailbox, Mailboxes, Part},
     model::{Entity, rfc3339},
+    owners::Printable,
     storage::StorageError,
     store::is_duplicate,
-    uploads::readable,
+    uploads::{owner_result, readable},
 };
 use axum::{
     Extension,
@@ -708,11 +712,12 @@ pub(crate) async fn get(
 
 // --- outbound ----------------------------------------------------------------
 
+/// A stored document version, or the printable PDF of a record its owner renders.
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct AttachmentRef {
-    document_id: Uuid,
-    version: i64,
+#[serde(untagged, deny_unknown_fields)]
+enum AttachmentRef {
+    Version { document_id: Uuid, version: i64 },
+    Printable { kind: String, id: Uuid },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -813,22 +818,7 @@ pub(crate) async fn send(
 
     let mut parts = Vec::new();
     for reference in &request.attachments {
-        let document_id = reference.document_id.to_string();
-        let document = app
-            .store
-            .document(scope, &document_id)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(not_found)?;
-        readable(&app, &headers, scope, &document).await?;
-        let version = app
-            .store
-            .version(scope, &document_id, reference.version)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(not_found)?;
-        let bytes = verified_bytes(&app, &version).await?;
-        parts.push((version, bytes));
+        parts.push(attachment(&app, &headers, scope, reference).await?);
     }
     if parts.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() > app.config.max_bytes {
         return Err(fail(
@@ -845,9 +835,9 @@ pub(crate) async fn send(
     let recipients: Vec<String> = to.iter().map(ToString::to_string).collect();
     let attachments: Vec<Part<'_>> = parts
         .iter()
-        .map(|(version, bytes)| Part {
-            file_name: &version.file_name,
-            media_type: &version.media_type,
+        .map(|(attachment, bytes)| Part {
+            file_name: &attachment.file_name,
+            media_type: &attachment.media_type,
             bytes,
         })
         .collect();
@@ -884,14 +874,8 @@ pub(crate) async fn send(
         addresses,
         subject: request.subject.trim().to_owned(),
         attachments: parts
-            .iter()
-            .map(|(version, _)| Attachment {
-                file_name: version.file_name.clone(),
-                media_type: version.media_type.clone(),
-                size_bytes: version.size_bytes,
-                document_id: Some(version.document_id.clone()),
-                version: Some(version.version),
-            })
+            .into_iter()
+            .map(|(attachment, _)| attachment)
             .collect(),
         about_key: request.about.as_ref().map(Entity::key),
         about: request.about,
@@ -919,6 +903,76 @@ pub(crate) async fn send(
     }
     let record = deliver(&app, &mailbox, record, to, &bytes).await?;
     Ok(json(StatusCode::CREATED, &MailView::from(&record)))
+}
+
+async fn attachment(
+    app: &App,
+    headers: &HeaderMap,
+    scope: Scope,
+    reference: &AttachmentRef,
+) -> Reply<(Attachment, Vec<u8>)> {
+    match reference {
+        AttachmentRef::Version {
+            document_id,
+            version,
+        } => {
+            let document_id = document_id.to_string();
+            let document = app
+                .store
+                .document(scope, &document_id)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(not_found)?;
+            readable(app, headers, scope, &document).await?;
+            let version = app
+                .store
+                .version(scope, &document_id, *version)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(not_found)?;
+            let bytes = verified_bytes(app, &version).await?;
+            Ok((
+                Attachment {
+                    file_name: version.file_name,
+                    media_type: version.media_type,
+                    size_bytes: version.size_bytes,
+                    document_id: Some(version.document_id),
+                    version: Some(version.version),
+                },
+                bytes,
+            ))
+        }
+        AttachmentRef::Printable { kind, id } => {
+            let entity = Entity {
+                kind: kind.clone(),
+                id: *id,
+            };
+            entity.validate().map_err(invalid)?;
+            if !app.owners.knows(kind) {
+                return Err(invalid("No owner is configured for this record kind"));
+            }
+            match app
+                .owners
+                .printable(headers, scope, &entity, app.config.max_bytes)
+                .await
+            {
+                Printable::Pdf { file_name, bytes } => Ok((
+                    Attachment {
+                        file_name,
+                        media_type: content::PDF.into(),
+                        size_bytes: bytes.len() as i64,
+                        document_id: None,
+                        version: None,
+                    },
+                    bytes,
+                )),
+                Printable::Refused(verdict) => {
+                    owner_result(verdict)?;
+                    Err(unavailable())
+                }
+            }
+        }
+    }
 }
 
 async fn by_command(app: &App, scope: Scope, command_id: &str) -> Reply<Option<MailRecord>> {

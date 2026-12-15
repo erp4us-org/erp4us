@@ -9,6 +9,8 @@ the repository root:
 """
 
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 from email.message import EmailMessage
 from email import message_from_bytes, policy
 import imaplib
@@ -59,6 +61,38 @@ def greenmail():
         yield ports
     finally:
         subprocess.run(["docker", "stop", "-t", "1", container], capture_output=True, timeout=60)
+
+
+QUOTATION = str(uuid4())
+QUOTATION_PDF = doc.pdf("SQ-00000012")
+
+
+@contextmanager
+def quotation_owner():
+    """A stand-in for Sales' printable quotation: `{path}/pdf` of one issued quotation."""
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == f"/v1/sales/quotations/{QUOTATION}/pdf" and self.headers.get("Authorization"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", 'inline; filename="SQ-00000012.pdf"')
+                self.send_header("Content-Length", str(len(QUOTATION_PDF)))
+                self.end_headers()
+                self.wfile.write(QUOTATION_PDF)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield {"host": "127.0.0.1", "port": server.server_address[1], "path": "/v1/sales/quotations/{id}"}
+    finally:
+        server.shutdown()
 
 
 def deliver(ports, subject, message_id, body):
@@ -199,6 +233,23 @@ def exercise_outbound(call, md, ports):
     attachment = next(message_from_bytes(raw, policy=policy.default).iter_attachments())
     assert attachment.get_filename() == "Angebot SQ-1001.pdf" and attachment.get_payload(decode=True) == data
 
+    # The printable quotation from its owner, as the assistant's "send quotation" proposal sends it.
+    printable = {**own, "command_id": uuid4().hex, "subject": "Angebot SQ-00000012",
+                 "attachments": [{"kind": "sales-quotation", "id": QUOTATION}],
+                 "about": {"kind": "sales-quotation", "id": QUOTATION}}
+    quoted = call.ok(201, "POST", "/v1/documents/mail/outbound", printable)
+    assert quoted["state"] == "sent" and quoted["attachments"][0]["file_name"] == "SQ-00000012.pdf", quoted
+    def quote_arrived():
+        return any(message_from_bytes(raw)["Message-ID"] == f"<{quoted['message_id']}>" for raw in inbox(ports)[1])
+    eventually(quote_arrived, "the quotation mail in the mailbox")
+    raw = next(raw for raw in inbox(ports)[1] if message_from_bytes(raw)["Message-ID"] == f"<{quoted['message_id']}>")
+    attachment = next(message_from_bytes(raw, policy=policy.default).iter_attachments())
+    assert attachment.get_filename() == "SQ-00000012.pdf" and attachment.get_payload(decode=True) == QUOTATION_PDF
+    unknown = {**printable, "command_id": uuid4().hex, "attachments": [{"kind": "sales-quotation", "id": str(uuid4())}]}
+    call.fails(404, "POST", "/v1/documents/mail/outbound", unknown)
+    unconfigured = {**printable, "command_id": uuid4().hex, "attachments": [{"kind": "sales-order", "id": QUOTATION}]}
+    call.fails(422, "POST", "/v1/documents/mail/outbound", unconfigured)
+
     call.fails(409, "POST", "/v1/documents/mail/outbound", {**request, "command_id": uuid4().hex}, scope=NO_MAILBOX)
     call.fails(422, "POST", "/v1/documents/mail/outbound", {**request, "command_id": uuid4().hex, "to": ["not mail"]})
     call.fails(403, "POST", "/v1/documents/mail/outbound", {**request, "command_id": uuid4().hex}, who="reader")
@@ -207,6 +258,7 @@ def exercise_outbound(call, md, ports):
 def main():
     assert doc.BINARY.exists(), f"Build {doc.BINARY} first"
     with TemporaryDirectory() as directory, fixture_s3("documents") as s3, greenmail() as ports, \
+            quotation_owner() as quotations, \
             fixture_replica_databases({"master_data": "master_data", "documents": "documents"}) as (uris, _, _):
         identity.DIRECTORY = Path(directory) / "identity"
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
@@ -216,7 +268,8 @@ def main():
         with article_pim.master_data(uris["master_data"], directory, log="master-data.log") as md_port:
             extra = {"ERP4US_DOCUMENTS_MAIL_FILE": str(mail_file(directory, ports)),
                      "DOCUMENTS_MAIL_POLL_SECONDS": "1"}
-            with doc.documents(uris["documents"], directory, s3, doc.article_owner(md_port),
+            owners = doc.article_owner(md_port) | {"sales-quotation": quotations}
+            with doc.documents(uris["documents"], directory, s3, owners,
                                log="documents-mail.log", extra_env=extra) as port:
                 call = doc.Docs(port)
                 exercise_inbound(call, ports)

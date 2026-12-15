@@ -4,7 +4,7 @@
 //! tools as an answer. The result is the exact owner request a confirmation will send and a
 //! summary of what it does; nothing is written to an owner here.
 use super::{
-    delivery,
+    delivery, mail,
     process::{Language, Run, chosen, part, quantity, text},
     stock,
     tools::{InvalidArguments, Outcome, SeenIds, Tool, known_id, order_number},
@@ -46,16 +46,19 @@ pub(in crate::workspace) enum Kind {
     ReorderPurchaseOrders,
     /// A purchase order for stock with the lines the person stated.
     StockPurchaseOrder,
+    /// Send an issued quotation to the customer by mail.
+    QuotationMail,
 }
 
 impl Kind {
     /// The commands a model may propose.
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::SalesQuotation,
         Self::SalesOrderFromQuotation,
         Self::PurchaseOrderDrafts,
         Self::GoodsReceipt,
         Self::Shipment,
+        Self::QuotationMail,
     ];
 
     pub(super) const fn catalog(self) -> Catalog {
@@ -71,6 +74,7 @@ impl Kind {
             Self::OrderRemainderCancellation => Catalog::OrderRemainderCancellation,
             Self::OrderDeliveryDate => Catalog::OrderDeliveryDate,
             Self::ReorderPurchaseOrders | Self::StockPurchaseOrder => Catalog::StockPurchase,
+            Self::QuotationMail => Catalog::QuotationMail,
         }
     }
 
@@ -88,6 +92,7 @@ impl Kind {
                 Owner::Inventory
             }
             Self::MasterDataImport => Owner::MasterData,
+            Self::QuotationMail => Owner::Documents,
         }
     }
 
@@ -111,6 +116,7 @@ impl Kind {
             Self::OrderDeliveryDate => &[Owner::Sales, Owner::Procurement],
             Self::ReorderPurchaseOrders => &[Owner::Procurement],
             Self::StockPurchaseOrder => &[Owner::MasterData, Owner::Procurement],
+            Self::QuotationMail => &[Owner::Sales, Owner::MasterData, Owner::Documents],
         };
         needed.iter().all(|owner| owners.serves(*owner))
     }
@@ -122,6 +128,7 @@ impl Kind {
             Self::PurchaseOrderDrafts => "propose_purchase_orders",
             Self::GoodsReceipt => "propose_goods_receipt",
             Self::Shipment => "propose_shipment",
+            Self::QuotationMail => "propose_quotation_mail",
             Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
@@ -148,6 +155,9 @@ impl Kind {
             }
             Self::Shipment => {
                 r#"propose_shipment {"order_number": text}: ship what is reserved and ready for a confirmed Sales order."#
+            }
+            Self::QuotationMail => {
+                r#"propose_quotation_mail {"quotation_number": text}: send an issued quotation with its PDF to the customer's contact mail address (SQ-00000012, or just 12)."#
             }
             Self::MasterDataImport
             | Self::StockCorrection
@@ -184,6 +194,7 @@ impl Kind {
                 "create purchase orders for stock",
                 "Lagerbestellungen anlegen",
             ),
+            Self::QuotationMail => ("send quotations by mail", "Angebote per E-Mail senden"),
         }
     }
 }
@@ -259,6 +270,8 @@ pub(super) enum Command {
         supplier: String,
         lines: Vec<Wanted>,
     },
+    /// "Send quotation SQ-12 to the customer".
+    QuotationMail(String),
 }
 
 impl Command {
@@ -276,6 +289,7 @@ impl Command {
             Self::DeliveryDate(_) => Kind::OrderDeliveryDate,
             Self::Reorder => Kind::ReorderPurchaseOrders,
             Self::StockPurchase { .. } => Kind::StockPurchaseOrder,
+            Self::QuotationMail(_) => Kind::QuotationMail,
         }
     }
 }
@@ -735,6 +749,10 @@ pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
             return Some(Recognized { command, language });
         }
     }
+    if let Some((token, language)) = shaped(&lower, mail::SHAPES) {
+        let command = Command::QuotationMail(quotation_number(token)?);
+        return Some(Recognized { command, language });
+    }
     if let Some((token, language)) = shaped(&lower, delivery::ORDER) {
         let command = Command::DeliveryDate(order_number(token)?);
         return Some(Recognized { command, language });
@@ -849,6 +867,9 @@ pub(super) fn validate(
             Command::Receipt(number_of("purchase_order_number", purchase_order_number)?)
         }
         Kind::Shipment => Command::Shipment(number_of("order_number", order_number)?),
+        Kind::QuotationMail => {
+            Command::QuotationMail(number_of("quotation_number", quotation_number)?)
+        }
         Kind::MasterDataImport
         | Kind::StockCorrection
         | Kind::StockImport
@@ -919,6 +940,7 @@ pub(super) async fn prepare(command: Command, run: &mut Run<'_>) -> Result<(), S
         Command::StockPurchase { supplier, lines } => {
             prepare_stock_purchase(run, supplier, lines).await
         }
+        Command::QuotationMail(number) => mail::prepare(run, &number).await,
     }
 }
 
