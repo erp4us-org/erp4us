@@ -31,7 +31,7 @@ All Goal 1 screens exist in the [Workspace UI](https://github.com/erp4us-org/erp
 | Start: import master data (done), set opening stock (done) | [#682](https://github.com/erp4us-org/erp4us/issues/682) [#683](https://github.com/erp4us-org/erp4us/issues/683) |
 | Sell services (installation hours) and propose delivery dates | [#684](https://github.com/erp4us-org/erp4us/issues/684) [#685](https://github.com/erp4us-org/erp4us/issues/685) |
 | Restock without a sales order, supplier article numbers | [#681](https://github.com/erp4us-org/erp4us/issues/681) [#686](https://github.com/erp4us-org/erp4us/issues/686) |
-| Cancel the rest of a partly shipped order (API done, assistant in progress), serial numbers at shipment | [#680](https://github.com/erp4us-org/erp4us/issues/680) [#687](https://github.com/erp4us-org/erp4us/issues/687) |
+| Cancel the rest of a partly shipped order (done), serial numbers at shipment | [#680](https://github.com/erp4us-org/erp4us/issues/680) [#687](https://github.com/erp4us-org/erp4us/issues/687) |
 | Supplier order confirmations by mail, inbound mail proposals | [#689](https://github.com/erp4us-org/erp4us/issues/689) [#652](https://github.com/erp4us-org/erp4us/issues/652) |
 | Commercial rounding as decided in ADR 0009 | [#688](https://github.com/erp4us-org/erp4us/issues/688) |
 | Every action also works without a language model | [#690](https://github.com/erp4us-org/erp4us/issues/690) |

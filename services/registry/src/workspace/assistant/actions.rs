@@ -1,6 +1,6 @@
 //! Commands the assistant prepares and a person confirms: a quotation, an order from a
 //! quotation, purchase orders for the missing parts of an order, a goods receipt, a
-//! shipment, a stock correction and applying an uploaded import. Preparing only reads, with the caller's own credentials, through the same typed
+//! shipment, a stock correction, cancelling the open rest of an order and applying an uploaded import. Preparing only reads, with the caller's own credentials, through the same typed
 //! tools as an answer. The result is the exact owner request a confirmation will send and a
 //! summary of what it does; nothing is written to an owner here.
 use super::{
@@ -36,6 +36,8 @@ pub(in crate::workspace) enum Kind {
     StockCorrection,
     /// Apply a checked spreadsheet of opening or counted stock the person selected.
     StockImport,
+    /// Cancel what is still open of a partly shipped Sales order.
+    OrderRemainderCancellation,
 }
 
 impl Kind {
@@ -58,13 +60,16 @@ impl Kind {
             Self::MasterDataImport => Catalog::MasterDataImport,
             Self::StockCorrection => Catalog::StockCorrection,
             Self::StockImport => Catalog::StockImport,
+            Self::OrderRemainderCancellation => Catalog::OrderRemainderCancellation,
         }
     }
 
     /// The service that executes the command.
     pub(in crate::workspace) const fn owner(self) -> Owner {
         match self {
-            Self::SalesQuotation | Self::SalesOrderFromQuotation => Owner::Sales,
+            Self::SalesQuotation
+            | Self::SalesOrderFromQuotation
+            | Self::OrderRemainderCancellation => Owner::Sales,
             Self::PurchaseOrderDrafts => Owner::Procurement,
             Self::GoodsReceipt | Self::Shipment | Self::StockCorrection | Self::StockImport => {
                 Owner::Inventory
@@ -89,6 +94,7 @@ impl Kind {
             Self::MasterDataImport => &[Owner::MasterData],
             Self::StockCorrection => &[Owner::MasterData, Owner::Inventory],
             Self::StockImport => &[Owner::Inventory],
+            Self::OrderRemainderCancellation => &[Owner::Sales],
         };
         needed.iter().all(|owner| owners.serves(*owner))
     }
@@ -100,7 +106,10 @@ impl Kind {
             Self::PurchaseOrderDrafts => "propose_purchase_orders",
             Self::GoodsReceipt => "propose_goods_receipt",
             Self::Shipment => "propose_shipment",
-            Self::MasterDataImport | Self::StockCorrection | Self::StockImport => "",
+            Self::MasterDataImport
+            | Self::StockCorrection
+            | Self::StockImport
+            | Self::OrderRemainderCancellation => "",
         }
     }
 
@@ -121,7 +130,10 @@ impl Kind {
             Self::Shipment => {
                 r#"propose_shipment {"order_number": text}: ship what is reserved and ready for a confirmed Sales order."#
             }
-            Self::MasterDataImport | Self::StockCorrection | Self::StockImport => "",
+            Self::MasterDataImport
+            | Self::StockCorrection
+            | Self::StockImport
+            | Self::OrderRemainderCancellation => "",
         }
     }
 
@@ -138,6 +150,10 @@ impl Kind {
             Self::MasterDataImport => ("import master data", "Stammdaten importieren"),
             Self::StockCorrection => ("correct stock", "Bestände korrigieren"),
             Self::StockImport => ("import stock", "Bestände importieren"),
+            Self::OrderRemainderCancellation => (
+                "cancel the open rest of orders",
+                "offene Restmengen von Aufträgen stornieren",
+            ),
         }
     }
 }
@@ -199,6 +215,11 @@ pub(super) enum Command {
         reason: String,
     },
     StockImport(Uuid),
+    /// The open rest of an order; the reason is the person's own sentence.
+    Remainder {
+        number: String,
+        reason: String,
+    },
 }
 
 impl Command {
@@ -212,6 +233,7 @@ impl Command {
             Self::Import(_) => Kind::MasterDataImport,
             Self::StockCorrection { .. } => Kind::StockCorrection,
             Self::StockImport(_) => Kind::StockImport,
+            Self::Remainder { .. } => Kind::OrderRemainderCancellation,
         }
     }
 }
@@ -348,6 +370,48 @@ const SHIPMENT: &[Shape] = &[
     ("versende auftrag ", "", Language::German),
     ("lieferung für auftrag ", " buchen", Language::German),
 ];
+
+const REMAINDER: &[Shape] = &[
+    (
+        "the customer no longer wants the rest of order ",
+        "",
+        Language::English,
+    ),
+    (
+        "customer no longer wants the rest of order ",
+        "",
+        Language::English,
+    ),
+    (
+        "the customer does not want the rest of order ",
+        "",
+        Language::English,
+    ),
+    ("cancel the rest of order ", "", Language::English),
+    ("cancel the open rest of order ", "", Language::English),
+    ("cancel the remainder of order ", "", Language::English),
+    ("cancel what is still open of order ", "", Language::English),
+    (
+        "der kunde will den rest von auftrag ",
+        " nicht mehr",
+        Language::German,
+    ),
+    (
+        "der kunde möchte den rest von auftrag ",
+        " nicht mehr",
+        Language::German,
+    ),
+    ("storniere den rest von auftrag ", "", Language::German),
+    (
+        "storniere den offenen rest von auftrag ",
+        "",
+        Language::German,
+    ),
+    ("storniere die restmenge von auftrag ", "", Language::German),
+];
+
+/// Sales keeps a reduction reason of up to this many characters.
+const MAX_REMAINDER_REASON_CHARS: usize = 500;
 
 const QUOTATION: &[(&str, Language)] = &[
     ("create a quotation for ", Language::English),
@@ -628,6 +692,12 @@ pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
             return Some(Recognized { command, language });
         }
     }
+    if let Some((token, language)) = shaped(&lower, REMAINDER) {
+        let number = order_number(token)?;
+        let reason = original.chars().take(MAX_REMAINDER_REASON_CHARS).collect();
+        let command = Command::Remainder { number, reason };
+        return Some(Recognized { command, language });
+    }
     stock_count(&original, &lower).or_else(|| quotation(&original, &lower))
 }
 
@@ -700,7 +770,10 @@ pub(super) fn validate(
             Command::Receipt(number_of("purchase_order_number", purchase_order_number)?)
         }
         Kind::Shipment => Command::Shipment(number_of("order_number", order_number)?),
-        Kind::MasterDataImport | Kind::StockCorrection | Kind::StockImport => {
+        Kind::MasterDataImport
+        | Kind::StockCorrection
+        | Kind::StockImport
+        | Kind::OrderRemainderCancellation => {
             return Err(InvalidArguments);
         }
     })
@@ -750,6 +823,7 @@ pub(super) async fn prepare(command: Command, run: &mut Run<'_>) -> Result<(), S
             reason,
         } => prepare_stock_correction(run, item, counted, reason).await,
         Command::StockImport(id) => prepare_stock_import(run, id).await,
+        Command::Remainder { number, reason } => prepare_remainder(run, &number, reason).await,
     }
 }
 
@@ -1118,8 +1192,9 @@ async fn prepare_conversion(run: &mut Run<'_>, number: &str) -> Result<(), Statu
 }
 
 /// The confirmed Sales order with this number, or `None` after explaining why not.
-async fn sales_order(run: &mut Run<'_>, number: &str) -> Result<Option<Uuid>, StatusCode> {
-    let (outcome, directory) = run
+/// The Sales order with this number as the order directory shows it, if the caller may see it.
+async fn order_entry(run: &mut Run<'_>, number: &str) -> Result<Option<Value>, StatusCode> {
+    let (outcome, mut directory) = run
         .read(Tool::SalesOrderByNumber, json!({"order_number": number}))
         .await?;
     match outcome {
@@ -1147,7 +1222,13 @@ async fn sales_order(run: &mut Run<'_>, number: &str) -> Result<Option<Uuid>, St
             return Ok(None);
         }
     }
-    let order = &directory["items"][0]["order"];
+    Ok(Some(directory["items"][0]["order"].take()))
+}
+
+async fn sales_order(run: &mut Run<'_>, number: &str) -> Result<Option<Uuid>, StatusCode> {
+    let Some(order) = order_entry(run, number).await? else {
+        return Ok(None);
+    };
     let id = canonical(&order["id"]).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let status = text(&order["status"]).unwrap_or("?");
     if status != "confirmed" {
@@ -1447,6 +1528,89 @@ async fn prepare_shipment(run: &mut Run<'_>, number: &str) -> Result<(), StatusC
         details: json!({
             "sales_order": {"id": order, "order_number": number},
             "lines": shipments["lines"],
+        }),
+    });
+    Ok(())
+}
+
+async fn prepare_remainder(
+    run: &mut Run<'_>,
+    number: &str,
+    reason: String,
+) -> Result<(), StatusCode> {
+    let Some(order) = order_entry(run, number).await? else {
+        return Ok(());
+    };
+    let id = canonical(&order["id"]).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let revision = order["revision"]
+        .as_u64()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let status = text(&order["status"]).unwrap_or("?");
+    if status != "confirmed" {
+        run.say(
+            format!("Order {number} is {status}; only the open rest of a confirmed order can be cancelled."),
+            format!("Auftrag {number} ist {status}; nur die offene Restmenge eines bestätigten Auftrags kann storniert werden."),
+        );
+        return Ok(());
+    }
+    let fulfillment = order["fulfillment"]["lines"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut cancelled = Vec::new();
+    let mut any_shipped = false;
+    for line in &fulfillment {
+        let (Some(open), Some(shipped)) = (quantity(&line["open"]), quantity(&line["shipped"]))
+        else {
+            continue;
+        };
+        any_shipped |= shipped.value.is_positive();
+        if open.value.is_positive() {
+            let row = order["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["id"] == line["line_id"])
+                .unwrap_or(&Value::Null);
+            let name = text(&row["name"]).unwrap_or("");
+            cancelled.push(format!("{open} {} {name}", part(row)).trim_end().to_owned());
+        }
+    }
+    if !any_shipped {
+        run.say(
+            format!("Nothing of order {number} has shipped yet; cancel the whole order instead."),
+            format!("Von Auftrag {number} ist noch nichts geliefert; bitte den ganzen Auftrag stornieren."),
+        );
+        return Ok(());
+    }
+    if cancelled.is_empty() {
+        run.say(
+            format!("Nothing of order {number} is open any more; there is no rest to cancel."),
+            format!(
+                "Von Auftrag {number} ist nichts mehr offen; es gibt keine Restmenge zu stornieren."
+            ),
+        );
+        return Ok(());
+    }
+    let list = cancelled.join(", ");
+    run.say(
+        format!(
+            "Cancel the open rest of order {number}: {list}. Every line keeps what has shipped; lines with nothing shipped leave the order. Reason: \"{reason}\". Sales applies it only if the order is still at revision {revision} when you confirm; Inventory then hands the released reserved pieces to the next waiting orders."
+        ),
+        format!(
+            "Offene Restmenge von Auftrag {number} stornieren: {list}. Jede Position behält die gelieferte Menge; Positionen ohne Lieferung entfallen. Grund: \"{reason}\". Sales übernimmt das nur, wenn der Auftrag beim Bestätigen noch auf Revision {revision} steht; das Lager gibt freigewordene reservierte Stücke dann an die nächsten wartenden Aufträge."
+        ),
+    );
+    run.prepared = Some(Prepared {
+        kind: Kind::OrderRemainderCancellation,
+        path: format!("/v1/sales/orders/{id}/remainder-cancellation"),
+        body: json!({
+            "command_id": Uuid::new_v4(), "expected_revision": revision, "reason": reason,
+        }),
+        summary: String::new(),
+        details: json!({
+            "sales_order": {"id": id, "order_number": number, "revision": revision},
+            "lines": fulfillment,
         }),
     });
     Ok(())

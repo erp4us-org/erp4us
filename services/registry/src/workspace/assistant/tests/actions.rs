@@ -22,7 +22,9 @@ const PURCHASE_LINE_ID: &str = "00000000-0000-4000-8000-0000000000d2";
 const IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f1";
 const APPLIED_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f2";
 const STOCK_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f4";
-const WRITERS: [&str; 18] = [
+const SHIPPED_ORDER_ID: &str = "00000000-0000-4000-8000-0000000000c5";
+const SECOND_LINE_ID: &str = "00000000-0000-4000-8000-0000000000c6";
+const WRITERS: [&str; 19] = [
     "sales.quotation.draft.write",
     "sales.quotation.read",
     "sales.quotation.convert",
@@ -41,8 +43,9 @@ const WRITERS: [&str; 18] = [
     "master-data.import.check",
     "master-data.import.apply",
     "inventory.stock-correction.write",
+    "sales.order.cancel",
 ];
-const WRITES: [&str; 8] = [
+const WRITES: [&str; 9] = [
     "/v1/sales/quotations",
     "/v1/sales/quotations/00000000-0000-4000-8000-0000000000e1/conversion",
     "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/purchase-orders",
@@ -51,6 +54,7 @@ const WRITES: [&str; 8] = [
     "/v1/imports/00000000-0000-4000-8000-0000000000f1/apply",
     "/v1/inventory/stock-corrections",
     "/v1/inventory/stock-imports/00000000-0000-4000-8000-0000000000f4/apply",
+    "/v1/sales/orders/00000000-0000-4000-8000-0000000000c5/remainder-cancellation",
 ];
 
 fn each(value: u32) -> Value {
@@ -108,7 +112,22 @@ fn read(seen: &super::support::Seen) -> (u16, Value) {
         "/v1/sales/order-directory/combined?order_number=SO-00000042" => (
             200,
             json!({"items": [{"kind": "legacy", "order_number": "SO-00000042", "order": {
-                "id": ORDER_ID, "status": "confirmed", "lines": []}}], "next_after": null}),
+                "id": ORDER_ID, "status": "confirmed", "revision": 2, "lines": []}}],
+                "next_after": null}),
+        ),
+        "/v1/sales/order-directory/combined?order_number=SO-00000043" => (
+            200,
+            json!({"items": [{"kind": "legacy", "order_number": "SO-00000043", "order": {
+                "id": SHIPPED_ORDER_ID, "status": "confirmed", "revision": 3,
+                "lines": [
+                    {"id": LINE_ID, "sku": "NM-1000", "product_revision": "A",
+                     "name": "Machine NM", "quantity": each(10)},
+                    {"id": SECOND_LINE_ID, "sku": "NM-2000", "name": "Spare",
+                     "quantity": each(2)}],
+                "fulfillment": {"status": "partly_shipped", "shipments": [], "lines": [
+                    {"line_id": LINE_ID, "ordered": each(10), "shipped": each(6), "open": each(4)},
+                    {"line_id": SECOND_LINE_ID, "ordered": each(2), "shipped": each(2),
+                     "open": each(0)}]}}}], "next_after": null}),
         ),
         "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/purchase-proposal" => (
             200,
@@ -660,4 +679,77 @@ async fn an_uploaded_stock_file_is_booked_only_after_confirmation() {
     let mut both = goal.clone();
     both["import_id"] = json!(IMPORT_ID);
     assert_eq!(gateway.send(TENANT, &both).await.0, 400);
+}
+
+#[tokio::test]
+async fn the_open_rest_of_an_order_is_cancelled_only_after_confirmation() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let goal = |text: &str| json!({"text": text, "mode": "assistant_v1", "allow_model": false});
+    let (status, body) = gateway
+        .send(
+            TENANT,
+            &goal("The customer no longer wants the rest of order 43"),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["source"], "deterministic");
+    assert_eq!(
+        body["answer"],
+        "Cancel the open rest of order SO-00000043: 4 EA NM-1000 A Machine NM. Every line keeps \
+        what has shipped; lines with nothing shipped leave the order. Reason: \"The customer no \
+        longer wants the rest of order 43\". Sales applies it only if the order is still at \
+        revision 3 when you confirm; Inventory then hands the released reserved pieces to the \
+        next waiting orders."
+    );
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "order_remainder_cancellation");
+    assert_eq!(proposal["permission"], "sales.order.cancel");
+    assert_eq!(proposal["request"]["service"], "sales");
+    assert_eq!(proposal["request"]["path"], WRITES[8]);
+    let request = &proposal["request"]["body"];
+    assert_eq!(request["expected_revision"], 3);
+    assert_eq!(
+        request["reason"],
+        "The customer no longer wants the rest of order 43"
+    );
+    assert!(request.get("lines").is_none(), "{request}");
+    assert!(writes(&owner).is_empty());
+
+    let confirmation = proposal["confirm"].as_str().unwrap();
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 201);
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 200);
+    assert_eq!(writes(&owner).len(), 1);
+
+    // Nothing shipped yet: the whole order is cancelled the normal way, not proposed here.
+    let (_, body) = gateway
+        .send(TENANT, &goal("Storniere den Rest von Auftrag 42"))
+        .await;
+    assert!(body.get("proposal").is_none(), "{body}");
+    assert!(
+        body["answer"]
+            .as_str()
+            .unwrap()
+            .contains("den ganzen Auftrag stornieren"),
+        "{body}"
+    );
+
+    // Without the cancel permission it is named, and nothing is prepared.
+    let readers: Vec<&str> = WRITERS
+        .into_iter()
+        .filter(|permission| *permission != "sales.order.cancel")
+        .collect();
+    let gateway = Gateway::start_with_config(&readers, config(&owner, None), None).await;
+    let (_, body) = gateway
+        .send(TENANT, &goal("Cancel the rest of order 43"))
+        .await;
+    assert!(body.get("proposal").is_none(), "{body}");
+    assert!(
+        body["answer"]
+            .as_str()
+            .unwrap()
+            .contains("sales.order.cancel"),
+        "{body}"
+    );
+    assert_eq!(writes(&owner).len(), 1);
 }

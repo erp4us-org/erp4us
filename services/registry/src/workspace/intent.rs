@@ -56,6 +56,8 @@ pub(super) enum Catalog {
     StockCorrection,
     /// Prepare applying a checked spreadsheet of opening or counted stock.
     StockImport,
+    /// Prepare cancelling the open rest of a partly shipped Sales order.
+    OrderRemainderCancellation,
 }
 
 impl Catalog {
@@ -117,6 +119,7 @@ impl Catalog {
                 "master-data.article.read",
             ],
             Self::StockImport => &["inventory.stock-correction.write"],
+            Self::OrderRemainderCancellation => &["sales.order.cancel", "sales.order.read"],
         }
     }
 
@@ -144,7 +147,8 @@ impl Catalog {
             | Self::Documents
             | Self::MasterDataImport
             | Self::StockCorrection
-            | Self::StockImport => None,
+            | Self::StockImport
+            | Self::OrderRemainderCancellation => None,
         }
     }
 }
