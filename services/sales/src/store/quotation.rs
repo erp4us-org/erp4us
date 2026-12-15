@@ -1,8 +1,8 @@
 use super::{SavedOrder, Sequence, Store, duplicate_key, order_filter, scoped};
 use crate::{
     domain::{
-        Draft, Heading, LegacyOfferInput, Offer, OfferInput, QuotationSource, render_document,
-        stored, valid_delivery_date,
+        Draft, Heading, LegacyOfferInput, Letterhead, Offer, OfferInput, QuotationSource,
+        render_document, stored, valid_delivery_date,
     },
     quotation::{
         Change, Conversion, ConversionView, ConvertQuotation, CustomerDecision, Decision, Issuance,
@@ -98,9 +98,14 @@ impl SavedQuotation {
         })
     }
 
+    /// The company profile revision an issued quotation prints its letterhead from.
+    pub(crate) fn letterhead_revision(&self) -> Option<u32> {
+        self.issuance.as_ref()?.letterhead_revision
+    }
+
     /// The quotation number and printable document of an issued quotation. The issued
-    /// snapshot is frozen, so every read renders the same bytes.
-    pub(crate) fn document(&self) -> Option<(&str, Vec<u8>)> {
+    /// snapshot and its letterhead are frozen, so every read renders the same bytes.
+    pub(crate) fn document(&self, letterhead: Option<&Letterhead>) -> Option<(&str, Vec<u8>)> {
         let issuance = self.issuance.as_ref()?;
         let heading = Heading::quotation(
             &issuance.quotation_number,
@@ -109,7 +114,7 @@ impl SavedQuotation {
         );
         Some((
             &issuance.quotation_number,
-            render_document(&heading, &self.offer),
+            render_document(&heading, &self.offer, letterhead),
         ))
     }
 
@@ -360,6 +365,7 @@ impl Store {
         id: Uuid,
         revision: u32,
         valid_until: OffsetDateTime,
+        letterhead: Option<u32>,
     ) -> Result<Change<Quotation>, Error> {
         let Some(saved) = self.get_quotation(scope, id).await? else {
             return Ok(Change::Missing);
@@ -382,7 +388,12 @@ impl Store {
             .read_concern(ReadConcern::snapshot())
             .write_concern(WriteConcern::majority())
             .and_run(self, |session, store| {
-                Box::pin(store.issue_in_session(session, scope, id, revision, valid_until))
+                Box::pin(store.issue_in_session(
+                    session,
+                    scope,
+                    id,
+                    (revision, valid_until, letterhead),
+                ))
             })
             .await
     }
@@ -392,8 +403,7 @@ impl Store {
         session: &mut ClientSession,
         scope: Scope,
         id: Uuid,
-        revision: u32,
-        valid_until: OffsetDateTime,
+        (revision, valid_until, letterhead): (u32, OffsetDateTime, Option<u32>),
     ) -> Result<Change<Quotation>, Error> {
         let Some(saved) = self
             .quotations
@@ -423,6 +433,7 @@ impl Store {
             issued_by: scope.actor.to_string(),
             valid_until: timestamp(valid_until)?,
             issued_revision: next_revision(revision)?,
+            letterhead_revision: letterhead,
         };
         let saved = self.quotations.find_one_and_update(revision_filter(scope, id, revision),
             doc! { "$set": { "issuance": document(&issuance)?,
@@ -614,7 +625,7 @@ mod tests {
             organization: Uuid::from_u128(2),
             actor,
         };
-        assert!(saved.document().is_none(), "drafts have no document");
+        assert!(saved.document(None).is_none(), "drafts have no document");
         let view = serde_json::to_value(saved.create_retry(scope, &retry).unwrap()).unwrap();
         let line = &view["offer"]["lines"][0];
         assert_eq!(line["quantity"], json!({"value": "3", "unit": "EA"}));

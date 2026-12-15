@@ -334,7 +334,7 @@ def convert_multi_line(path, accepted):
     status, headers, document = order_pdf(order["id"])
     assert status == 200 and headers["Content-Type"] == "application/pdf"
     assert headers["Content-Disposition"] == f'inline; filename="{number}-r2.pdf"'
-    for text in (b"(Order confirmation)", number.encode(), b"(2099-03-15)", b"(8,850.44 EUR)",
+    for text in (f"(Order confirmation {number})".encode(), b"(2099-03-15)", b"(8,850.44 EUR)",
                  accepted["quotation_number"].encode()):
         assert text in document, text
     assert order_pdf(order["id"])[2] == document
@@ -385,8 +385,37 @@ def convert_multi_line(path, accepted):
     assert sales(path)[2]["conversion"]["order_id"] == order["id"]
 
 
+LETTERHEAD = {
+    "legal_name": "Synthetische Angebote GmbH",
+    "address": {"street": "Beispielweg 1", "postal_code": "10115", "city": "Berlin", "country": "DE"},
+    "contact_lines": ["sales@example.com"],
+    "vat_id": "DE000000009",
+    "bank": {"bank_name": "Beispielbank", "iban": "DE22600501010001234567"},
+}
+
+
+def put_letterhead(legal_name):
+    status, _, current = request("/v1/company-profile")
+    revision = current["revision"] if status == 200 else 0
+    body = {**LETTERHEAD, "legal_name": legal_name, "expected_revision": revision}
+    status, _, profile = request("/v1/company-profile", json.dumps(body).encode(), method="PUT")
+    assert status == 200, profile
+    return profile["revision"]
+
+
+def verify_letterhead(path, issued, revision):
+    """An issued quotation keeps printing the letterhead revision it was issued with."""
+    assert issued["letterhead_revision"] == revision, issued
+    _, _, document = pdf(path)
+    assert b"(IBAN DE22 6005 0101 0001 2345 67)" in document and b"(VAT ID DE000000009)" in document
+    assert b"Synthetische Angebote GmbH" in document
+    put_letterhead("Umbenannte Angebote GmbH")
+    assert pdf(path)[2] == document
+
+
 def main():
     wait_until_ready(ORIGIN)
+    letterhead = put_letterhead("Synthetische Angebote GmbH")
     status, _, customers = request("/v1/partners?role=customer&after=BZ")
     assert status == 200
     atlas = next(item for item in customers["items"] if item["code"] == "CUS-ATLAS")
@@ -395,6 +424,7 @@ def main():
     ]}
     original_input, original, issued = lifecycle(offer)
     path = f"{QUOTES}/{issued['id']}"
+    verify_letterhead(path, issued, letterhead)
     command = {"expected_revision": 4, "command_id": str(uuid4()), "order_id": str(uuid4())}
     verify_scope(path, command)
     convert_and_verify(path, offer, issued, command)

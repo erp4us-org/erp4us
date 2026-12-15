@@ -96,6 +96,7 @@ async fn accept(
             ConfirmOrder {
                 command_id: Uuid::new_v4(),
                 expected_revision: 1,
+                letterhead_revision: None,
             },
             None,
         )

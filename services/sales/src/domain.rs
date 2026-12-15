@@ -5,11 +5,21 @@ use uuid::Uuid;
 
 mod change;
 mod document;
+mod letterhead;
 mod offer;
 mod shipment;
 
 pub(crate) use change::{CancelOrder, ChangeOrder, Rejected, price_new_lines};
 pub(crate) use document::{Heading, render as render_document, render_delivery_note};
+pub(crate) use letterhead::Letterhead;
+
+/// A synthetic letterhead with a logo, for store tests.
+#[cfg(test)]
+pub(crate) fn letterhead_fixture() -> Letterhead {
+    let mut letterhead = letterhead::tests::letterhead();
+    letterhead.logo = Some(letterhead::tests::logo());
+    letterhead
+}
 pub(crate) use offer::{LegacyOfferInput, LineInput, MAX_LINES, Offer, OfferInput};
 pub(crate) use shipment::{
     DeliveryNote, Fulfillment, Shipment, ShippedLine, delivery_note, fulfillment,

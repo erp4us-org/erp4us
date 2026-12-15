@@ -129,9 +129,10 @@ def initialize():
     os.umask(0o077)
     DIRECTORY.mkdir()
     jwks = create_issuer(KEY)
+    # Issuing reads the company profile for the letterhead.
     quote_permissions = ["sales.quotation.read", "sales.quotation.draft.write",
                          "sales.quotation.issue", "sales.quotation.record-decision",
-                         "sales.quotation.convert"]
+                         "sales.quotation.convert", "master-data.company-profile.read"]
     policy = {"issuer": ISSUER, "audience": AUDIENCE, "principals": {
         "synthetic-writer": {"actor_id": ACTOR, "grants": [
             {
@@ -141,7 +142,7 @@ def initialize():
                                 for action in ("read", "register")] + [
                     "master-data.article.rename", "master-data.article-commercial.write", *CATALOG_PERMISSIONS,
                     "master-data.partner.addresses.write", "master-data.partner.roles.assign",
-                    "master-data.partner.details.write",
+                    "master-data.partner.details.write", "master-data.company-profile.write",
                     "manufacturing.plan.read", "sales.order.read", "sales.order.draft.create",
                     *quote_permissions,
                     "sales.order.confirm", "sales.order.change", "sales.order.cancel",
@@ -595,7 +596,8 @@ def initialize():
                                  "master-data.article.read"]),
                     ("seller", ["manufacturing.plan.read", "sales.order.draft.create",
                                 "sales.order.read", "master-data.partner.read"]),
-                    ("confirmer", ["sales.order.read", "sales.order.confirm"]),
+                    ("confirmer", ["sales.order.read", "sales.order.confirm",
+                                   "master-data.company-profile.read"]),
                     ("allocator", ["manufacturing.plan.read", "inventory.reservation.read",
                                    "inventory.material-plan.read", "inventory.material-plan.create",
                                    "inventory.stock-threshold.read"]),

@@ -328,7 +328,13 @@ async fn pdf(
     let order = saved.current();
     let note = delivery_note(&number, &order, &saved.shipments, index)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let document = render_delivery_note(&note);
+    // A delivery note prints the letterhead its order was confirmed with.
+    let letterhead = app
+        .orders
+        .printed_letterhead(scope, saved.letterhead_revision())
+        .await
+        .map_err(storage)?;
+    let document = render_delivery_note(&note, letterhead.as_ref());
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,

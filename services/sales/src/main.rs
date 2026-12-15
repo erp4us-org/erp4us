@@ -2,6 +2,7 @@ mod catalog;
 mod delivery;
 mod directory;
 mod domain;
+mod letterhead;
 mod order;
 #[cfg(feature = "preview-execution-proof")]
 mod preview;
@@ -147,10 +148,11 @@ async fn confirm(
     input: Result<Json<ConfirmOrder>, JsonRejection>,
 ) -> Result<(HeaderMap, Json<OrderView>), StatusCode> {
     let scope = scope(&app.auth, &headers, CONFIRM)?;
-    let Json(input) = input.map_err(command_rejection)?;
+    let Json(mut input) = input.map_err(command_rejection)?;
     if id.is_nil() || input.command_id.is_nil() || input.expected_revision == 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
+    input.letterhead_revision = letterhead::current(&headers, scope, &app.orders).await?;
     match app
         .orders
         .confirm(scope, id, input, traceparent(&headers).map(str::to_owned))
