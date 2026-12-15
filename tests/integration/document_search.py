@@ -320,6 +320,21 @@ def permissions(docs, sheet, terms):
     docs.ok(422, "POST", "/v1/documents/search", {"query": "torque", "extra": 1})
 
 
+def link_changes(docs, sheet):
+    """Read permission is decided at search time from the document's current links."""
+    question = "What is the max. torque of motor SM-48?"
+    revision = docs.ok(200, "GET", f"/v1/documents/{sheet}")["revision"]
+    linked = docs.ok(200, "POST", f"/v1/documents/{sheet}/links", {
+        "expected_revision": revision, "reference": {"kind": "article", "id": PROTOTYPE}})
+    docs.ok(404, "GET", f"/v1/documents/{sheet}", who=READER)
+    assert docs.search(question, who=READER)["passages"] == []
+    assert docs.search(question)["passages"][0]["document_id"] == sheet
+    docs.ok(200, "DELETE", f"/v1/documents/{sheet}/links/article/{PROTOTYPE}"
+            f"?expected_revision={linked['revision']}")
+    reader = docs.search(question, who=READER)
+    assert {p["document_id"] for p in reader["passages"]} == {sheet}, reader
+
+
 def new_version(docs, sheet):
     docs.upload(data_sheet(15), "application/pdf", "sm-48-b.pdf", document_id=sheet, expected_version=1)
     def indexed():
@@ -333,8 +348,9 @@ def new_version(docs, sheet):
 
 def semantic_search(docs, seen, name):
     def ready():
+        # Embedding runs in batches: wait until the data sheet's page 2 has its vector.
         result = docs.search(SEMANTIC)
-        return result["passages"] and result
+        return any(p["page"] == 2 for p in result["passages"]) and result
 
     result = eventually(ready, f"embeddings of {name}")
     assert result["ranking"] == "hybrid", result
@@ -368,7 +384,7 @@ def assistant(env, directory, docs_port, owner_port, model_port, seen, sheet):
             assert answer["answer"] == "SM-48 has a max. torque of 15 Nm (data sheet, page 2).", answer
             assert answer["sources"] == [{
                 "service": "documents", "resource": "document", "id": sheet,
-                "label": "SM-48 data sheet", "version": 2, "page": 2,
+                "label": "SM-48 data sheet", "version": 2, "page": 2, "basis": "document",
                 "api": f"/v1/documents/{sheet}/versions/2"}], answer
             searched = answer["steps"][0]["data"]["passages"]
             assert answer["steps"][0]["tool"] == "search_documents"
@@ -391,7 +407,7 @@ def exercise(uris, directory, s3):
         return [{"tenant_id": identity.TENANT, "organization_id": identity.ORGANIZATION,
                  "permissions": list(permissions)}]
 
-    policy["principals"][AUTHOR]["grants"] = grant("documents.upload", *READ)
+    policy["principals"][AUTHOR]["grants"] = grant("documents.upload", "documents.link.write", *READ)
     policy["principals"][READER]["grants"] = grant(*READ)
     policy["principals"][EDITOR]["grants"] = grant("documents.document.read")
     policy_path.write_text(json.dumps(policy))
@@ -408,6 +424,7 @@ def exercise(uris, directory, s3):
         with documents(directory, uris["documents"], s3, owner_port, docs_port, log="keyword.log"):
             sheet, terms = keyword_search(docs)
             permissions(docs, sheet, terms)
+            link_changes(docs, sheet)
             new_version(docs, sheet)
         assert seen["embeddings"] == []
         with documents(directory, uris["documents"], s3, owner_port, docs_port,

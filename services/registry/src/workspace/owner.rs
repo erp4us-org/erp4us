@@ -22,8 +22,6 @@ const ARTICLE_SEARCH: &str = "/v1/articles:search";
 const PARTNER_SEARCH: &str = "/v1/partners:search";
 const SEARCH_LIMIT: usize = 10;
 const DOCUMENT_SEARCH: &str = "/v1/documents/search";
-/// Passages asked for per document search; Documents returns at most this many.
-const DOCUMENT_PASSAGES: usize = 5;
 
 pub(super) enum ArticleRanking {
     Literal,
@@ -232,16 +230,16 @@ impl Owners {
         .await
     }
 
-    /// Passages of documents the caller may read, ranked by Documents. Returns the
-    /// evidence path, the owner's result and whether it found nothing.
+    /// Documents' answer to a passage search, with the caller's own credentials. The
+    /// retrieval provider in `knowledge` checks its shape.
     pub(super) async fn search_documents(
         &self,
         text: &str,
         scope: Scope,
         bearer: &HeaderValue,
-    ) -> Result<(String, Value, bool), StatusCode> {
+    ) -> Result<(String, Value), StatusCode> {
         let target = self.documents.ok_or(UNAVAILABLE)?;
-        let body = serde_json::json!({"query": text, "limit": DOCUMENT_PASSAGES});
+        let body = serde_json::json!({"query": text, "limit": super::knowledge::MAX_PASSAGES});
         let body = serde_json::to_vec(&body).map_err(|_| UNAVAILABLE)?;
         let request =
             Request::post(DOCUMENT_SEARCH).header(header::CONTENT_TYPE, "application/json");
@@ -253,12 +251,7 @@ impl Owners {
                 | StatusCode::UNPROCESSABLE_ENTITY => status,
                 _ => UNAVAILABLE,
             })?;
-        let passages = data["passages"].as_array().ok_or(UNAVAILABLE)?;
-        if passages.len() > DOCUMENT_PASSAGES {
-            return Err(UNAVAILABLE);
-        }
-        let empty = passages.is_empty();
-        Ok((DOCUMENT_SEARCH.to_owned(), data, empty))
+        Ok((DOCUMENT_SEARCH.to_owned(), data))
     }
 
     async fn search(

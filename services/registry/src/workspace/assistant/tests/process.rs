@@ -175,7 +175,7 @@ async fn what_is_missing_for_an_order_is_answered_from_owner_facts_without_a_mod
             source(&body, "sales_order"),
             json!({"service": "sales", "resource": "sales_order", "id": ORDER_ID,
                    "label": "SO-00000042", "api": format!("/v1/sales/orders/{ORDER_ID}"),
-                   "ui": format!("/sales/orders/{ORDER_ID}")})
+                   "ui": format!("/sales/orders/{ORDER_ID}"), "basis": "current_fact"})
         );
         assert_eq!(
             source(&body, "sales_order_availability")["api"],
@@ -186,7 +186,7 @@ async fn what_is_missing_for_an_order_is_answered_from_owner_facts_without_a_mod
             json!({"service": "procurement", "resource": "purchase_order",
                    "id": PURCHASE_ORDER_ID, "label": "PO-00000007",
                    "api": format!("/v1/procurement/order-purchase-orders/{PURCHASE_ORDER_ID}"),
-                   "ui": format!("/sales/orders/{ORDER_ID}")})
+                   "ui": format!("/sales/orders/{ORDER_ID}"), "basis": "current_fact"})
         );
         // Scope identifiers never leave the gateway in a result.
         assert!(!body.to_string().contains(&TENANT.to_string()));
@@ -356,7 +356,8 @@ async fn the_model_phrases_free_questions_with_the_same_tools_and_cites_what_it_
     assert_eq!(
         body["sources"],
         json!([{"service": "procurement", "resource": "sales_order_availability",
-                "id": ORDER_ID, "api": AVAILABILITY, "ui": format!("/sales/orders/{ORDER_ID}")}])
+                "id": ORDER_ID, "api": AVAILABILITY, "ui": format!("/sales/orders/{ORDER_ID}"),
+                "basis": "current_fact"}])
     );
     assert_eq!(body["steps"][0]["sources"][0]["label"], "SO-00000042");
     let request: Value = serde_json::from_str(&model.requests()[0].body).unwrap();

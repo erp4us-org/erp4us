@@ -2,6 +2,7 @@
 mod admin;
 mod assistant;
 mod intent;
+mod knowledge;
 mod model;
 mod owner;
 mod proposal;
