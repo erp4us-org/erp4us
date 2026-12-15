@@ -1,0 +1,147 @@
+//! Document passages through the real gateway: the model searches Documents with the
+//! caller's own credentials, and the answer cites document, version and page.
+use super::support::{Mock, owner};
+use super::{BEARER, Gateway, ORGANIZATION, Setup, TENANT, done, reason, scripted, tool};
+use serde_json::{Value, json};
+
+const DOCUMENT_ID: &str = "00000000-0000-4000-8000-0000000000e1";
+const READ: [&str; 2] = ["documents.document.read", "documents.version.read"];
+const QUESTION: &str = "What is the max. torque of motor SM-48?";
+const ANSWER: &str = "SM-48 has a max. torque of 12 Nm (data sheet, page 2).";
+
+fn passages() -> Value {
+    json!({"passages": [{
+        "document_id": DOCUMENT_ID, "version": 3, "page": 2,
+        "title": "SM-48 data sheet", "file_name": "sm-48.pdf", "media_type": "application/pdf",
+        "snippet": "Max. torque: 12 Nm Rated speed: 3000 rpm", "score": 0.91,
+        "download_grant_path": format!("/v1/documents/{DOCUMENT_ID}/versions/3/download-grants")
+    }, {
+        "document_id": DOCUMENT_ID, "version": 3, "page": 1,
+        "title": "SM-48 data sheet", "file_name": "sm-48.pdf", "media_type": "application/pdf",
+        "snippet": "Synthetic motor SM-48 Data sheet", "score": 0.52,
+        "download_grant_path": format!("/v1/documents/{DOCUMENT_ID}/versions/3/download-grants")
+    }], "ranking": "keyword", "incomplete": false})
+}
+
+fn config(owner: &Mock, model: &Mock, documents: bool) -> Value {
+    let mut config = json!({
+        "master_data": owner.addr, "inventory": owner.addr,
+        "model": Setup::new().model(model.addr)
+    });
+    if documents {
+        config["documents"] = json!(owner.addr);
+    }
+    config
+}
+
+fn system_prompt(model: &Mock) -> String {
+    let request: Value = serde_json::from_str(&model.requests()[0].body).unwrap();
+    request["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn answers_from_a_document_passage_and_cites_its_page() {
+    let documents = owner(vec![("/v1/documents/search", 200, passages())]).await;
+    let model = scripted(vec![
+        tool("search_documents", &json!({"query": "max torque SM-48"})),
+        done(ANSWER, &[1]),
+    ])
+    .await;
+    let gateway = Gateway::start_with_config(&READ, config(&documents, &model, true), None).await;
+    let (status, body) = gateway.ask(QUESTION).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["grounding"], "verified", "{body}");
+    assert_eq!(body["answer"], ANSWER);
+    assert_eq!(
+        body["sources"],
+        json!([{"service": "documents", "resource": "document", "id": DOCUMENT_ID,
+                "label": "SM-48 data sheet", "version": 3, "page": 2,
+                "api": format!("/v1/documents/{DOCUMENT_ID}/versions/3")}])
+    );
+    // The step read both pages; the answer's figure is only on page 2.
+    let pages: Vec<_> = body["steps"][0]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| source["page"].clone())
+        .collect();
+    assert_eq!(pages, [json!(2), json!(1)]);
+    assert!(system_prompt(&model).contains("search_documents"));
+    let [request] = documents.requests().try_into().ok().unwrap();
+    assert_eq!(
+        (request.method.as_str(), request.path.as_str()),
+        ("POST", "/v1/documents/search")
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&request.body).unwrap(),
+        json!({"query": "max torque SM-48", "limit": 5})
+    );
+    assert_eq!(request.headers["authorization"], BEARER);
+    assert_eq!(request.headers["x-erp4us-tenant"], TENANT.to_string());
+    assert_eq!(
+        request.headers["x-erp4us-organization"],
+        ORGANIZATION.to_string()
+    );
+}
+
+#[tokio::test]
+async fn a_figure_missing_from_the_passages_is_withheld() {
+    let documents = owner(vec![("/v1/documents/search", 200, passages())]).await;
+    let model = scripted(vec![
+        tool("search_documents", &json!({"query": "torque"})),
+        done("SM-48 has a max. torque of 15 Nm.", &[1]),
+    ])
+    .await;
+    let gateway = Gateway::start_with_config(&READ, config(&documents, &model, true), None).await;
+    let (_, body) = gateway.ask(QUESTION).await;
+    assert_eq!(body["grounding"], "withheld", "{body}");
+    assert!(body["answer"].is_null());
+}
+
+#[tokio::test]
+async fn the_tool_needs_the_document_grants_and_a_configured_documents_owner() {
+    let documents = owner(vec![("/v1/documents/search", 200, passages())]).await;
+    // Configured, but the caller may not read document content.
+    let model = scripted(vec![tool("search_documents", &json!({"query": "torque"}))]).await;
+    let gateway = Gateway::start_with_config(
+        &["documents.document.read", "master-data.article.read"],
+        config(&documents, &model, true),
+        None,
+    )
+    .await;
+    let (_, body) = gateway.ask(QUESTION).await;
+    assert_eq!(reason(&body), "model_invalid");
+    assert!(!system_prompt(&model).contains("search_documents"));
+    // Granted, but no Documents owner is configured.
+    let model = scripted(vec![tool("search_documents", &json!({"query": "torque"}))]).await;
+    let mut permissions = READ.to_vec();
+    permissions.push("master-data.article.read");
+    let gateway =
+        Gateway::start_with_config(&permissions, config(&documents, &model, false), None).await;
+    let (_, body) = gateway.ask(QUESTION).await;
+    assert_eq!(reason(&body), "model_invalid");
+    assert!(!system_prompt(&model).contains("search_documents"));
+    assert_eq!(documents.count(), 0);
+}
+
+#[tokio::test]
+async fn a_documents_refusal_is_reported_and_nothing_is_cited() {
+    let documents = owner(vec![(
+        "/v1/documents/search",
+        403,
+        json!({"type": "about:blank", "title": "Forbidden", "status": 403}),
+    )])
+    .await;
+    let model = scripted(vec![
+        tool("search_documents", &json!({"query": "torque"})),
+        done("No document I may read names the torque.", &[1]),
+    ])
+    .await;
+    let gateway = Gateway::start_with_config(&READ, config(&documents, &model, true), None).await;
+    let (_, body) = gateway.ask(QUESTION).await;
+    assert_eq!(body["steps"][0]["outcome"], "forbidden", "{body}");
+    assert_eq!(body["sources"], json!([]));
+}

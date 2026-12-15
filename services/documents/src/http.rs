@@ -30,6 +30,8 @@ pub(crate) struct App {
     pub(crate) owners: Arc<Owners>,
     pub(crate) auth: Auth,
     pub(crate) config: Config,
+    /// The optional embedding model for search; keyword search works without it.
+    pub(crate) embedder: Option<Arc<crate::search::Embedder>>,
 }
 
 pub(crate) fn problem(status: StatusCode, detail: &'static str) -> Response {
@@ -209,6 +211,10 @@ pub(crate) fn router(app: App) -> Router {
         .route(
             "/v1/documents/downloads/{id}",
             post(dl::redeem).route_layer(guard("documents.version.read")),
+        )
+        .route(
+            "/v1/documents/search",
+            post(crate::search::search).route_layer(guard("documents.document.read")),
         )
         .route(
             "/v1/documents",

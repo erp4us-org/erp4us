@@ -1153,6 +1153,7 @@ dependencies = [
  "axum",
  "cfb",
  "erp4us-identity",
+ "erp4us-model-adapter",
  "erp4us-owner-http",
  "erp4us-s3",
  "erp4us-service-runtime",

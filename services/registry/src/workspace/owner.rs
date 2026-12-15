@@ -21,6 +21,9 @@ const MAX_SAVED_QUOTES: u16 = 20;
 const ARTICLE_SEARCH: &str = "/v1/articles:search";
 const PARTNER_SEARCH: &str = "/v1/partners:search";
 const SEARCH_LIMIT: usize = 10;
+const DOCUMENT_SEARCH: &str = "/v1/documents/search";
+/// Passages asked for per document search; Documents returns at most this many.
+const DOCUMENT_PASSAGES: usize = 5;
 
 pub(super) enum ArticleRanking {
     Literal,
@@ -102,6 +105,7 @@ pub(super) enum Owner {
     Sales,
     Procurement,
     Manufacturing,
+    Documents,
 }
 
 impl Owner {
@@ -112,6 +116,7 @@ impl Owner {
             Self::Sales => "sales",
             Self::Procurement => "procurement",
             Self::Manufacturing => "manufacturing",
+            Self::Documents => "documents",
         }
     }
 }
@@ -122,6 +127,7 @@ pub(super) struct Owners {
     procurement: Option<SocketAddr>,
     sales: Option<SocketAddr>,
     manufacturing: Option<SocketAddr>,
+    documents: Option<SocketAddr>,
 }
 
 /// An owner's answer to a command, passed through to the person who confirmed it.
@@ -155,12 +161,14 @@ impl Owners {
         procurement: Option<SocketAddr>,
         sales: Option<SocketAddr>,
         manufacturing: Option<SocketAddr>,
+        documents: Option<SocketAddr>,
     ) -> Option<Self> {
         [master_data, inventory]
             .into_iter()
             .chain(procurement)
             .chain(sales)
             .chain(manufacturing)
+            .chain(documents)
             .all(|address| address.ip().is_loopback() && address.port() != 0)
             .then_some(Self {
                 master_data,
@@ -168,6 +176,7 @@ impl Owners {
                 procurement,
                 sales,
                 manufacturing,
+                documents,
             })
     }
 
@@ -178,6 +187,7 @@ impl Owners {
             Owner::Sales => self.sales,
             Owner::Procurement => self.procurement,
             Owner::Manufacturing => self.manufacturing,
+            Owner::Documents => self.documents,
         }
     }
 
@@ -220,6 +230,35 @@ impl Owners {
             bearer,
         )
         .await
+    }
+
+    /// Passages of documents the caller may read, ranked by Documents. Returns the
+    /// evidence path, the owner's result and whether it found nothing.
+    pub(super) async fn search_documents(
+        &self,
+        text: &str,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<(String, Value, bool), StatusCode> {
+        let target = self.documents.ok_or(UNAVAILABLE)?;
+        let body = serde_json::json!({"query": text, "limit": DOCUMENT_PASSAGES});
+        let body = serde_json::to_vec(&body).map_err(|_| UNAVAILABLE)?;
+        let request =
+            Request::post(DOCUMENT_SEARCH).header(header::CONTENT_TYPE, "application/json");
+        let data = observe(target, request, body.into(), scope, bearer)
+            .await
+            .map_err(|status| match status {
+                StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::UNPROCESSABLE_ENTITY => status,
+                _ => UNAVAILABLE,
+            })?;
+        let passages = data["passages"].as_array().ok_or(UNAVAILABLE)?;
+        if passages.len() > DOCUMENT_PASSAGES {
+            return Err(UNAVAILABLE);
+        }
+        let empty = passages.is_empty();
+        Ok((DOCUMENT_SEARCH.to_owned(), data, empty))
     }
 
     async fn search(

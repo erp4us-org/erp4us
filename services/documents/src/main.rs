@@ -8,6 +8,7 @@ mod model;
 mod owners;
 mod pdf_evidence;
 mod purchase_order_evidence;
+mod search;
 mod storage;
 mod store;
 mod uploads;
@@ -31,8 +32,12 @@ fn number(name: &str, default: u64, min: u64, max: u64) -> io::Result<u64> {
 
 fn main() -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if env::args_os().nth(1).as_deref() == Some(pdf_evidence::WORKER_ARG.as_ref()) {
-        return pdf_evidence::run_worker();
+    match env::args_os().nth(1) {
+        Some(arg) if arg == pdf_evidence::WORKER_ARG => return pdf_evidence::run_worker(),
+        Some(arg) if arg == pdf_evidence::TEXT_WORKER_ARG => {
+            return pdf_evidence::run_text_worker();
+        }
+        _ => {}
     }
     serve()
 }
@@ -59,6 +64,7 @@ async fn serve() -> io::Result<()> {
         grant_ttl: Duration::from_secs(number("DOCUMENTS_GRANT_TTL_SECONDS", 60, 1, 900)?),
     };
     let sweep = Duration::from_secs(number("DOCUMENTS_SWEEP_SECONDS", 30, 1, 3600)?);
+    let index = Duration::from_secs(number("DOCUMENTS_INDEX_SECONDS", 5, 1, 3600)?);
     let app = http::App {
         store: store::Store::open(&uri)
             .await
@@ -67,6 +73,7 @@ async fn serve() -> io::Result<()> {
         owners: Arc::new(owners::Owners::from_env()?),
         auth,
         config,
+        embedder: search::Embedder::from_env()?.map(Arc::new),
     };
     let address = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8100".into());
     let address: SocketAddr = address
@@ -77,6 +84,7 @@ async fn serve() -> io::Result<()> {
     tracing::info!(address = %listener.local_addr()?, "Documents listening");
     let client = app.store.client().clone();
     let sweeper = tokio::spawn(cleanup::sweep_forever(app.clone(), sweep));
+    let indexer = tokio::spawn(search::run_forever(app.clone(), index));
     let result = axum::serve(
         listener,
         http::router(app).layer(axum::middleware::map_response(
@@ -86,7 +94,9 @@ async fn serve() -> io::Result<()> {
     .with_graceful_shutdown(signal.recv())
     .await;
     sweeper.abort();
+    indexer.abort();
     let _ = sweeper.await;
+    let _ = indexer.await;
     if let Err(error) = mongo::shutdown(client, Duration::from_secs(5)).await {
         tracing::warn!(%error, "Documents storage cleanup did not complete");
     }

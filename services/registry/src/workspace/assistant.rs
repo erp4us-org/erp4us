@@ -475,6 +475,28 @@ fn grounded(answer: &str, evidence: &[u8], steps: &[Step]) -> bool {
         .all(|token| known.contains(&token))
 }
 
+/// Of the document passages an answer relies on, cite those that state a figure of the
+/// answer the question did not already name. Without such a figure all are kept.
+fn focus(sources: Vec<Citation>, answer: &str, question: &str) -> Vec<Citation> {
+    let asked: std::collections::HashSet<String> = tokens(question).collect();
+    let figures: Vec<String> = tokens(answer)
+        .filter(|token| token.chars().any(|c| c.is_ascii_digit()) && !asked.contains(token))
+        .collect();
+    let supports = |source: &Citation| {
+        source
+            .support
+            .as_deref()
+            .map(|text| tokens(text).any(|token| figures.contains(&token)))
+    };
+    if !sources.iter().any(|source| supports(source) == Some(true)) {
+        return sources;
+    }
+    sources
+        .into_iter()
+        .filter(|source| supports(source) != Some(false))
+        .collect()
+}
+
 impl Admission {
     pub(super) fn new(allowed: AllowedScope, limits: Limits, ledger: Arc<Ledger>) -> Self {
         Self {
@@ -639,7 +661,11 @@ impl<P: ModelProvider> Assistant<P> {
                         return Err(Stop::Clarify(ModelInvalid));
                     }
                     let verified = grounded(&answer, &evidence, &steps);
-                    let sources = cite(steps.iter().filter(|step| evidence.contains(&step.step)));
+                    let sources = focus(
+                        cite(steps.iter().filter(|step| evidence.contains(&step.step))),
+                        &answer,
+                        request.question,
+                    );
                     return Ok(Answer {
                         answer: verified.then_some(answer),
                         grounding: if verified {
