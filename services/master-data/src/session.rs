@@ -40,7 +40,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<&Principal, Denial> {
+    pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<Arc<Principal>, Denial> {
         self.auth.authenticate(headers)
     }
 
@@ -203,7 +203,7 @@ fn parse_scope_names(reader: impl Read) -> io::Result<ScopeNames> {
 
 pub(crate) async fn read(State(session): State<Session>, headers: HeaderMap) -> Response {
     no_store(match session.authenticate(&headers) {
-        Ok(principal) => session.response_for(principal),
+        Ok(principal) => session.response_for(&principal),
         Err(denial) => session_denial(denial),
     })
 }
