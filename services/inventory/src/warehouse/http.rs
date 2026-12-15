@@ -35,7 +35,7 @@ const READ_RESERVATION: &str = "inventory.warehouse-stock.reservation.read";
 const SETTLE_RESERVATION: &str = "inventory.warehouse-stock.settle";
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
-    fulfillment::routes(kanban::routes(count::routes(router)))
+    super::assistant_tools::routes(fulfillment::routes(kanban::routes(count::routes(router))))
         .route(
             "/v1/inventory/order-admissions/{order_id}/{line_id}",
             get(get_order_admission).put(admit_order),

@@ -137,7 +137,54 @@ def main():
         "preferred_supplier": {"partner_id": foreign_supplier, "lead_time_days": 0}}, **foreign)
     assert status == 200 and own["commercial"]["preferred_supplier"]["lead_time_days"] == 0, own
     assert call(f"/v1/articles/{own['id']}")[0] == 404
+    assistant_tools(supplier, foreign)
     print("Master Data Article commercial checks passed")
+
+
+def assistant_tools(supplier, foreign):
+    """The assistant's typed tools answer tables in the caller's own scope."""
+    tools = "/v1/assistant/tools"
+    status, _, catalog = call(tools)
+    assert status == 200, catalog
+    assert [tool["name"] for tool in catalog["tools"]] == ["article_search", "article_prices"]
+    assert all(tool["permission"] == "master-data.article.read" for tool in catalog["tools"])
+    assert call(tools, bearer=None)[0] == 401
+    assert call(tools, bearer=token(subject="synthetic-goods-receiver"))[2] == {"tools": []}
+
+    motor, cheaper = (register_article(name) for name in ("Synthetic tool motor", "Synthetic motor"))
+    for article, amount in ((motor, "48.5"), (cheaper, "39")):
+        status, _, changed = call(f"/v1/articles/{article['id']}/set-commercial", {
+            "expected_revision": 1, "kind": "bought_in_part", "sales_price": price(amount),
+            "purchase_price": price("31.2"), "preferred_supplier": {
+                "partner_id": supplier, "lead_time_days": 9, "supplier_article_number": "SDP-48"}})
+        assert status == 200, changed
+    skus = [motor["sku"], cheaper["sku"]]
+
+    status, _, table = call(f"{tools}/article_prices", {"sku": motor["sku"].lower()})
+    assert status == 200, table
+    assert table["kind"] == "article" and table["total"] == 1
+    assert table["query"] == {"tool": "article_prices", "arguments": {"sku": motor["sku"].lower()}}
+    assert [column["key"] for column in table["columns"]][:2] == ["sku", "name"]
+    assert table["rows"] == [{
+        "sku": motor["sku"], "name": "Synthetic tool motor", "sales_price": price("48.5"),
+        "purchase_price": price("31.2"), "supplier": "Synthetic Drive Parts",
+        "supplier_article_number": "SDP-48", "lead_time_days": 9}]
+
+    status, _, table = call(f"{tools}/article_search",
+                            {"skus": skus, "sort": "sales_price", "limit": 1})
+    assert status == 200 and table["total"] == 2, table
+    assert [row["sku"] for row in table["rows"]] == [cheaper["sku"]]
+    status, _, table = call(f"{tools}/article_search", {"text": "synthetic tool motor"})
+    assert status == 200 and motor["sku"] in [row["sku"] for row in table["rows"]], table
+
+    # Another company sees none of it; wrong arguments and unknown tools are refused.
+    status, _, table = call(f"{tools}/article_prices", {"skus": skus}, **foreign)
+    assert status == 200 and table["rows"] == [] and table["total"] == 0, table
+    for wrong in ({"sku": motor["sku"], "price": 1}, {"skus": []}, {"sku": ""}, ["x"]):
+        status, _, problem = call(f"{tools}/article_prices", wrong)
+        assert status in (400, 422) and is_problem(problem, status), (wrong, status, problem)
+    assert call(f"{tools}/article_prices", {"sku": "X"}, bearer=None)[0] == 401
+    assert call(f"{tools}/delete_everything", {})[0] == 404
 
 
 if __name__ == "__main__":

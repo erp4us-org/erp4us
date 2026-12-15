@@ -1,0 +1,287 @@
+//! The assistant's typed read tools over released BOM structures: which assemblies contain an
+//! article, and what an assembly consists of. They run the same where-used and explosion reads
+//! as the API, with the caller's own credentials.
+use super::{Api, Reply, explosion, where_used};
+use crate::{App, PLAN_READ};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use erp4us_assistant_tools::{
+    CATALOG_PATH, Catalog, Column, ColumnType, Param, ParamType, Spec, Table, quantity,
+};
+use erp4us_identity::Denial;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn sku_param() -> Param {
+    Param::new("sku", ParamType::Text, "The SKU of the article").required()
+}
+
+fn where_used_spec() -> Spec {
+    Spec {
+        name: "bom_where_used".into(),
+        description: "Which assemblies and machines contain an article in their released bill \
+                      of materials, and how many pieces of it each one needs."
+            .into(),
+        permission: PLAN_READ.into(),
+        kind: "article".into(),
+        parameters: vec![
+            sku_param(),
+            Param::new(
+                "level",
+                ParamType::Choice,
+                "all (default): every assembly that contains it; direct: only those that list \
+                 it; top_level: only the finished products",
+            )
+            .choices(&["all", "direct", "top_level"]),
+        ],
+        columns: vec![
+            Column::new("sku", "SKU", ColumnType::Text),
+            Column::new("revision", "Revision", ColumnType::Text),
+            Column::new("name", "Name", ColumnType::Text),
+            Column::new("relation", "Relation", ColumnType::Text),
+            Column::new("quantity", "Quantity per piece", ColumnType::Quantity),
+        ],
+    }
+}
+
+fn components_spec() -> Spec {
+    Spec {
+        name: "bom_components".into(),
+        description: "What an assembly or machine consists of according to its released bill \
+                      of materials, with the quantity per piece."
+            .into(),
+        permission: PLAN_READ.into(),
+        kind: "article".into(),
+        parameters: vec![
+            sku_param(),
+            Param::new(
+                "level",
+                ParamType::Choice,
+                "direct (default): the lines of its own bill of materials; materials: every \
+                 part to buy over all levels",
+            )
+            .choices(&["direct", "materials"]),
+        ],
+        columns: vec![
+            Column::new("sku", "SKU", ColumnType::Text),
+            Column::new("revision", "Revision", ColumnType::Text),
+            Column::new("name", "Name", ColumnType::Text),
+            Column::new("quantity", "Quantity per piece", ColumnType::Quantity),
+        ],
+    }
+}
+
+fn specs() -> [Spec; 2] {
+    [where_used_spec(), components_spec()]
+}
+
+pub(super) fn routes() -> Router<App> {
+    Router::new()
+        .route(CATALOG_PATH, get(catalog))
+        .route("/v1/assistant/tools/{name}", post(run))
+}
+
+/// The tools the caller may run in the requested scope.
+async fn catalog(State(app): State<App>, headers: HeaderMap) -> Reply<Json<Catalog>> {
+    let mut tools = Vec::new();
+    for spec in specs() {
+        match app.auth.authorize(&headers, &spec.permission) {
+            Ok(_) => tools.push(spec),
+            Err(Denial::Forbidden) => {}
+            Err(denial) => return Err(Denial::scoped_http_status(denial).into()),
+        }
+    }
+    Ok(Json(Catalog { tools }))
+}
+
+async fn run(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(spec) = specs().into_iter().find(|spec| spec.name == name) else {
+        return Api::not_found("Unknown assistant tool").into_response();
+    };
+    if let Err(denial) = app.auth.authorize(&headers, &spec.permission) {
+        return Api::from(Denial::scoped_http_status(denial)).into_response();
+    }
+    let invalid = |detail: &'static str| {
+        Api::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_arguments",
+            detail,
+        )
+        .into_response()
+    };
+    let Ok(arguments) = serde_json::from_slice::<Value>(&body) else {
+        return invalid("Arguments must be a JSON object");
+    };
+    let arguments = match spec.arguments(&arguments) {
+        Ok(arguments) => arguments,
+        Err(detail) => return invalid(detail),
+    };
+    let text = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let sku = text("sku").unwrap_or_default().to_ascii_uppercase();
+    if !crate::bom::valid_sku(&sku) {
+        return invalid("Invalid SKU");
+    }
+    let rows = if spec.name == "bom_where_used" {
+        let Ok(uri) = "/?mode=paths&limit=100".parse::<Uri>() else {
+            return invalid("Invalid SKU");
+        };
+        match where_used::list(State(app), Path(sku), headers, uri).await {
+            Ok(Json(usage)) => using(&value(&usage), text("level").as_deref()),
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        let level = text("level");
+        let view = if level.as_deref() == Some("materials") {
+            "summary"
+        } else {
+            "tree"
+        };
+        let Ok(uri) = format!("/?sku={sku}&view={view}").parse::<Uri>() else {
+            return invalid("Invalid SKU");
+        };
+        match explosion::explode_revision(State(app), headers, uri).await {
+            Ok(Json(exploded)) => parts(&value(&exploded), view),
+            Err(error) => return error.into_response(),
+        }
+    };
+    let total = rows.len() as u64;
+    Json(Table::new(&spec, arguments, rows, total)).into_response()
+}
+
+fn value(item: &impl Serialize) -> Value {
+    serde_json::to_value(item).unwrap_or_default()
+}
+
+fn row(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(cells) => cells.into_iter().filter(|(_, v)| !v.is_null()).collect(),
+        _ => Map::new(),
+    }
+}
+
+/// Every assembly on a path to the article, with the pieces of the article one piece of it
+/// needs over all its paths.
+fn using(usage: &Value, level: Option<&str>) -> Vec<Map<String, Value>> {
+    #[derive(Default)]
+    struct Found {
+        name: String,
+        direct: bool,
+        top: bool,
+        pieces: u64,
+        /// The ways down from this assembly to the article, each counted once.
+        below: BTreeSet<String>,
+    }
+    let mut found: BTreeMap<(String, String), Found> = BTreeMap::new();
+    for path in usage["items"].as_array().into_iter().flatten() {
+        let steps = path["steps"].as_array().cloned().unwrap_or_default();
+        let last = steps.len().saturating_sub(1);
+        for (index, step) in steps.iter().enumerate() {
+            let below: Vec<&str> = steps[index..]
+                .iter()
+                .map(|step| step["identifier"].as_str().unwrap_or_default())
+                .collect();
+            let pieces = steps[index..]
+                .iter()
+                .map(|step| step["pieces"].as_u64().unwrap_or(0))
+                .fold(1u64, u64::saturating_mul);
+            let key = (
+                step["sku"].as_str().unwrap_or_default().to_owned(),
+                step["revision"].as_str().unwrap_or_default().to_owned(),
+            );
+            let entry = found.entry(key).or_default();
+            entry.name = step["name"].as_str().unwrap_or_default().to_owned();
+            entry.direct |= index == last;
+            entry.top |= index == 0;
+            if entry.below.insert(below.join(">")) {
+                entry.pieces = entry.pieces.saturating_add(pieces);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .filter(|(_, found)| match level {
+            Some("direct") => found.direct,
+            Some("top_level") => found.top,
+            _ => true,
+        })
+        .map(|((sku, revision), found)| {
+            row(json!({
+                "sku": sku,
+                "revision": revision,
+                "name": found.name,
+                "relation": if found.direct { "direct" } else { "indirect" },
+                "quantity": quantity(&found.pieces.to_string(), "EA"),
+            }))
+        })
+        .collect()
+}
+
+fn parts(exploded: &Value, view: &str) -> Vec<Map<String, Value>> {
+    let list = if view == "summary" {
+        &exploded["materials"]
+    } else {
+        &exploded["tree"]
+    };
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .map(|part| {
+            row(json!({
+                "sku": part["sku"],
+                "revision": part["revision"],
+                "name": part["name"],
+                "quantity": quantity(
+                    part["quantity"].as_str().unwrap_or_default(),
+                    part["unit"].as_str().unwrap_or_default(),
+                ),
+            }))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_catalog_is_valid() {
+        for spec in specs() {
+            assert!(spec.valid(), "{}", spec.name);
+        }
+    }
+
+    #[test]
+    fn where_used_sums_every_path_per_assembly() {
+        let step = |sku: &str, pieces: u32| json!({"sku": sku, "revision": "A", "identifier": format!("{sku}/A"), "name": sku, "pieces": pieces});
+        let usage = json!({"items": [
+            {"steps": [step("M-1", 2), step("SUB-1", 3)]},
+            {"steps": [step("M-1", 1)]},
+            {"steps": [step("M-2", 4)]},
+            {"steps": [step("M-3", 1), step("SUB-1", 3)]},
+        ]});
+        let rows = using(&usage, None);
+        let get = |sku: &str| rows.iter().find(|row| row["sku"] == sku).cloned().unwrap();
+        assert_eq!(get("M-1")["quantity"], quantity("7", "EA"));
+        assert_eq!(get("M-1")["relation"], "direct");
+        assert_eq!(get("SUB-1")["quantity"], quantity("3", "EA"));
+        assert_eq!(using(&usage, Some("top_level")).len(), 3);
+        assert_eq!(using(&usage, Some("direct")).len(), 3);
+    }
+}

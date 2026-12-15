@@ -1,6 +1,7 @@
 """Inventory stock directory and cross-warehouse transfers against the real replica-set ledger."""
 
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import subprocess
@@ -484,6 +485,47 @@ def exercise_directory(port, state, other):
     page = directory(port, "limit=1")
     directory(port, "sort=physical&after=" + page["next_after"], 400)
     directory(port, "order=desc&after=" + page["next_after"], 400)
+    assistant_stock_tool(port, everything)
+
+
+def tool(port, method, path, status, body=None, subject="synthetic-writer"):
+    headers = {"X-Erp4us-Tenant": SCOPE["tenant"], "X-Erp4us-Organization": SCOPE["organization"],
+               "Authorization": "Bearer " + identity.token(subject=subject)}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    conn = HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        conn.request(method, path, json.dumps(body) if body is not None else None, headers)
+        reply = conn.getresponse()
+        data = reply.read()
+        assert reply.status == status, (method, path, reply.status, data)
+        return json.loads(data) if data else None
+    finally:
+        conn.close()
+
+
+def assistant_stock_tool(port, everything):
+    """The assistant's stock tool sums every warehouse and location per article."""
+    assert tool(port, "GET", "/v1/assistant/tools", 200)["tools"][0]["name"] == "article_stock"
+    assert tool(port, "GET", "/v1/assistant/tools", 200, subject="synthetic-planning-reader") == {"tools": []}
+    skus = ["BOLT-8", "NUT-8", "MISSING-1"]
+    tool(port, "POST", "/v1/assistant/tools/article_stock", 403, {"skus": skus}, subject="synthetic-planning-reader")
+
+    def each(value):
+        return {"value": str(value), "unit": "EA"}
+
+    expected = [{"sku": sku,
+                 "on_hand": each(sum(int(r["physical"] or 0) for r in everything if r["sku"] == sku)),
+                 "available": each(sum(int(r["available"]) for r in everything if r["sku"] == sku))}
+                for sku in skus]
+    table = tool(port, "POST", "/v1/assistant/tools/article_stock", 200, {"skus": ["bolt-8", "NUT-8", "MISSING-1"]})
+    assert table["rows"] == expected and table["total"] == 3, table
+    assert expected[0] == {"sku": "BOLT-8", "on_hand": each(100), "available": each(40)}
+    stocked = tool(port, "POST", "/v1/assistant/tools/article_stock", 200, {"skus": skus, "in_stock": True})
+    assert stocked["rows"] == [row for row in expected
+                               if row["on_hand"]["value"] != "0" or row["available"]["value"] != "0"], stocked
+    assert stocked["query"] == {"tool": "article_stock", "arguments": {"skus": skus, "in_stock": True}}
+    tool(port, "POST", "/v1/assistant/tools/article_stock", 422, {"skus": []})
 
 
 def verify_restart(port, state):

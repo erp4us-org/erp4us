@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ERP4US assistant read tools v1",
+  "description": "An owner publishes its typed read tools at GET /v1/assistant/tools (only those the caller may run in the requested scope) and runs one at POST /v1/assistant/tools/{name} with a JSON object of arguments and the caller's own credentials. Implemented by the erp4us-assistant-tools crate.",
+  "$defs": {
+    "Name": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,48}$"
+    },
+    "Catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tools"],
+      "properties": {
+        "tools": { "type": "array", "items": { "$ref": "#/$defs/Spec" } }
+      }
+    },
+    "Spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "permission", "kind", "parameters", "columns"],
+      "properties": {
+        "name": { "$ref": "#/$defs/Name" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "permission": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "kind": { "$ref": "#/$defs/Name" },
+        "parameters": { "type": "array", "maxItems": 12, "items": { "$ref": "#/$defs/Param" } },
+        "columns": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "$ref": "#/$defs/Column" } }
+      }
+    },
+    "Param": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "type", "required"],
+      "properties": {
+        "name": { "$ref": "#/$defs/Name" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "type": {
+          "description": "text: 1 to maximum (default 100) characters; integer: 1 to maximum (default 1000); texts: 1 to maximum (default 100) distinct texts; choice: one of choices.",
+          "enum": ["text", "integer", "boolean", "id", "texts", "choice"]
+        },
+        "required": { "type": "boolean" },
+        "choices": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "$ref": "#/$defs/Name" } },
+        "maximum": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "Column": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "label", "type"],
+      "properties": {
+        "key": { "$ref": "#/$defs/Name" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "type": {
+          "description": "money cells are business-values Money, or UnitPrice when they carry per; quantity cells are business-values Quantity; date is YYYY-MM-DD.",
+          "enum": ["text", "number", "money", "quantity", "date", "id"]
+        }
+      }
+    },
+    "Table": {
+      "description": "A typed result. Rows hold cells by column key; a missing key is an empty cell. total counts every match even when fewer rows are returned.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "columns", "rows", "total", "query"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/Name" },
+        "columns": { "type": "array", "items": { "$ref": "#/$defs/Column" } },
+        "rows": { "type": "array", "items": { "type": "object" } },
+        "total": { "type": "integer", "minimum": 0 },
+        "query": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool", "arguments"],
+          "properties": {
+            "service": { "type": "string", "description": "The owning service; set by Registry." },
+            "tool": { "$ref": "#/$defs/Name" },
+            "arguments": { "type": "object" }
+          }
+        }
+      }
+    }
+  }
+}

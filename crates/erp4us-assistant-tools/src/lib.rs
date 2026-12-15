@@ -1,0 +1,391 @@
+//! The assistant's typed read tools, shared by the owners that publish them and the Registry
+//! that offers them to the model.
+//!
+//! Each owning service answers `GET /v1/assistant/tools` with its [`Catalog`]: per tool a name,
+//! a description in business words, typed parameters, the result columns and the permission it
+//! needs. `POST /v1/assistant/tools/{name}` runs one tool with a JSON object of arguments and
+//! the caller's own credentials and returns a [`Table`]. A new question then needs one new
+//! query in the owning service; Registry discovers it without changes.
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+/// Where an owner publishes its catalog.
+pub const CATALOG_PATH: &str = "/v1/assistant/tools";
+
+/// Where an owner runs one of its tools.
+pub fn tool_path(name: &str) -> String {
+    format!("{CATALOG_PATH}/{name}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    pub tools: Vec<Spec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    /// Lowercase letters, digits and `_`; unique across all owners.
+    pub name: String,
+    /// What the tool answers, in business words, for the model and for people.
+    pub description: String,
+    /// The owner permission the caller needs; the owner checks it again on every call.
+    pub permission: String,
+    /// The record kind of each row, for example `article`.
+    pub kind: String,
+    pub parameters: Vec<Param>,
+    pub columns: Vec<Column>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamType {
+    /// Text of 1 to `maximum` (default 100) characters.
+    Text,
+    /// A whole number from 1 to `maximum` (default 1000).
+    Integer,
+    Boolean,
+    /// One record ID.
+    Id,
+    /// 1 to `maximum` (default 100) distinct texts of up to 100 characters, for example the
+    /// SKUs of an earlier result.
+    Texts,
+    /// One of `choices`.
+    Choice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Param {
+    pub name: String,
+    pub description: String,
+    #[serde(rename = "type")]
+    pub kind: ParamType,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<u32>,
+}
+
+impl Param {
+    pub fn new(name: &str, kind: ParamType, description: &str) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            kind,
+            required: false,
+            choices: Vec::new(),
+            maximum: None,
+        }
+    }
+
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    pub fn choices(mut self, choices: &[&str]) -> Self {
+        self.choices = choices.iter().map(|choice| (*choice).into()).collect();
+        self
+    }
+
+    pub fn maximum(mut self, maximum: u32) -> Self {
+        self.maximum = Some(maximum);
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnType {
+    Text,
+    /// A whole number.
+    Number,
+    /// `{"amount": "12.50", "currency": "EUR"}`, an exact decimal; a unit price adds the
+    /// quantity it is for: `"per": {"value": "1", "unit": "EA"}`.
+    Money,
+    /// `{"value": "3", "unit": "EA"}`, an exact decimal.
+    Quantity,
+    /// `YYYY-MM-DD`.
+    Date,
+    /// A record ID.
+    Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Column {
+    pub key: String,
+    /// An English label; clients may localize by `key`.
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: ColumnType,
+}
+
+impl Column {
+    pub fn new(key: &str, label: &str, kind: ColumnType) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            kind,
+        }
+    }
+}
+
+/// A typed result: `rows` hold the `columns` by key (a missing key is an empty cell), and
+/// `total` counts every match even when fewer rows are returned. `query` is what produced it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Table {
+    pub kind: String,
+    pub columns: Vec<Column>,
+    pub rows: Vec<Map<String, Value>>,
+    pub total: u64,
+    pub query: Query,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Query {
+    /// The owning service, filled in by Registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub tool: String,
+    pub arguments: Map<String, Value>,
+}
+
+impl Table {
+    pub fn new(
+        spec: &Spec,
+        arguments: Map<String, Value>,
+        rows: Vec<Map<String, Value>>,
+        total: u64,
+    ) -> Self {
+        Self {
+            kind: spec.kind.clone(),
+            columns: spec.columns.clone(),
+            rows,
+            total,
+            query: Query {
+                service: None,
+                tool: spec.name.clone(),
+                arguments,
+            },
+        }
+    }
+
+    /// The distinct texts of one column, in row order, for example the SKUs to ask about next.
+    pub fn texts(&self, key: &str) -> Vec<String> {
+        let mut texts: Vec<String> = Vec::new();
+        for text in self.rows.iter().filter_map(|row| row.get(key)?.as_str()) {
+            if !texts.iter().any(|known| known == text) {
+                texts.push(text.to_owned());
+            }
+        }
+        texts
+    }
+}
+
+/// A canonical, non-nil, lowercase hyphenated UUID.
+pub fn canonical(text: &str) -> Option<Uuid> {
+    Uuid::try_parse(text)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == text)
+}
+
+pub fn valid_name(name: &str) -> bool {
+    (1..=48).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+impl Spec {
+    /// A catalog entry Registry can offer: well-formed names and bounded texts.
+    pub fn valid(&self) -> bool {
+        let text = |value: &str, max: usize| {
+            !value.trim().is_empty()
+                && value.chars().count() <= max
+                && !value.chars().any(char::is_control)
+        };
+        valid_name(&self.name)
+            && text(&self.description, 400)
+            && text(&self.permission, 100)
+            && valid_name(&self.kind)
+            && self.parameters.len() <= 12
+            && self.parameters.iter().all(|param| {
+                valid_name(&param.name)
+                    && text(&param.description, 200)
+                    && (param.kind == ParamType::Choice) == !param.choices.is_empty()
+                    && param.choices.len() <= 20
+                    && param.choices.iter().all(|choice| valid_name(choice))
+            })
+            && (1..=16).contains(&self.columns.len())
+            && self
+                .columns
+                .iter()
+                .all(|column| valid_name(&column.key) && text(&column.label, 60))
+    }
+
+    /// Checks arguments against the parameters: no unknown or missing ones, every value of its
+    /// type and within its bounds. Returns them normalized.
+    pub fn arguments(&self, value: &Value) -> Result<Map<String, Value>, &'static str> {
+        let given = value.as_object().ok_or("Arguments must be an object")?;
+        if given
+            .keys()
+            .any(|key| !self.parameters.iter().any(|param| &param.name == key))
+        {
+            return Err("Unknown argument");
+        }
+        let mut checked = Map::new();
+        for param in &self.parameters {
+            let Some(value) = given.get(&param.name).filter(|value| !value.is_null()) else {
+                if param.required {
+                    return Err("A required argument is missing");
+                }
+                continue;
+            };
+            checked.insert(param.name.clone(), param.check(value)?);
+        }
+        Ok(checked)
+    }
+}
+
+impl Param {
+    fn check(&self, value: &Value) -> Result<Value, &'static str> {
+        let invalid = "An argument has the wrong type or is out of bounds";
+        let maximum = |default: u32| u64::from(self.maximum.unwrap_or(default));
+        match self.kind {
+            ParamType::Text => {
+                let text = value.as_str().map(str::trim).ok_or(invalid)?;
+                let count = text.chars().count() as u64;
+                (count >= 1 && count <= maximum(100) && !text.chars().any(char::is_control))
+                    .then(|| Value::from(text))
+                    .ok_or(invalid)
+            }
+            ParamType::Integer => value
+                .as_u64()
+                .filter(|number| (1..=maximum(1000)).contains(number))
+                .map(Value::from)
+                .ok_or(invalid),
+            ParamType::Boolean => value.as_bool().map(Value::from).ok_or(invalid),
+            ParamType::Id => value
+                .as_str()
+                .and_then(canonical)
+                .map(|id| Value::from(id.to_string()))
+                .ok_or(invalid),
+            ParamType::Texts => {
+                let list = value.as_array().ok_or(invalid)?;
+                if list.is_empty() || list.len() as u64 > maximum(100) {
+                    return Err(invalid);
+                }
+                let mut texts: Vec<&str> = Vec::with_capacity(list.len());
+                for item in list {
+                    let text = item.as_str().map(str::trim).ok_or(invalid)?;
+                    if text.is_empty()
+                        || text.chars().count() > 100
+                        || text.chars().any(char::is_control)
+                    {
+                        return Err(invalid);
+                    }
+                    if !texts.contains(&text) {
+                        texts.push(text);
+                    }
+                }
+                Ok(Value::from(texts))
+            }
+            ParamType::Choice => value
+                .as_str()
+                .filter(|choice| self.choices.iter().any(|known| known == choice))
+                .map(Value::from)
+                .ok_or(invalid),
+        }
+    }
+}
+
+/// A money cell from an exact amount text and a currency code.
+pub fn money(amount: &str, currency: &str) -> Value {
+    serde_json::json!({"amount": amount, "currency": currency})
+}
+
+/// A quantity cell from an exact value text and a unit code.
+pub fn quantity(value: &str, unit: &str) -> Value {
+    serde_json::json!({"value": value, "unit": unit})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn spec() -> Spec {
+        Spec {
+            name: "article_search".into(),
+            description: "Articles by text, class and status, sorted by price.".into(),
+            permission: "master-data.article.read".into(),
+            kind: "article".into(),
+            parameters: vec![
+                Param::new("text", ParamType::Text, "Words of the SKU or name"),
+                Param::new("skus", ParamType::Texts, "Only these articles"),
+                Param::new("sort", ParamType::Choice, "Order").choices(&["price", "sku"]),
+                Param::new("limit", ParamType::Integer, "Rows").maximum(50),
+                Param::new("sku", ParamType::Text, "Exact SKU").required(),
+            ],
+            columns: vec![Column::new("sku", "SKU", ColumnType::Text)],
+        }
+    }
+
+    #[test]
+    fn arguments_are_checked_and_normalized() {
+        let spec = spec();
+        assert!(spec.valid());
+        let checked = spec
+            .arguments(
+                &json!({"sku": " NM-1 ", "skus": ["NM-2", " NM-2"], "sort": "price", "limit": 5}),
+            )
+            .expect("valid");
+        assert_eq!(
+            Value::Object(checked),
+            json!({"sku": "NM-1", "skus": ["NM-2"], "sort": "price", "limit": 5})
+        );
+        for bad in [
+            json!({"text": "x"}),
+            json!({"sku": "x", "other": 1}),
+            json!({"sku": "x", "sort": "cheapest"}),
+            json!({"sku": "x", "limit": 51}),
+            json!({"sku": "x", "limit": 0}),
+            json!({"sku": "x", "skus": []}),
+            json!({"sku": "x", "skus": [""]}),
+            json!({"sku": "x", "skus": [1]}),
+            json!({"sku": "x", "id": "00000000-0000-0000-0000-000000000000"}),
+            json!({"sku": ""}),
+            json!(["sku"]),
+        ] {
+            assert!(spec.arguments(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_table_carries_its_query_and_column_texts() {
+        let spec = spec();
+        let rows = ["NM-1", "NM-2", "NM-1"]
+            .map(|sku| json!({"sku": sku}).as_object().cloned().unwrap())
+            .to_vec();
+        let table = Table::new(&spec, Map::new(), rows, 7);
+        assert_eq!(table.texts("sku"), ["NM-1", "NM-2"]);
+        let text = serde_json::to_value(&table).unwrap();
+        assert_eq!(
+            text["query"],
+            json!({"tool": "article_search", "arguments": {}})
+        );
+        assert_eq!(text["total"], 7);
+        assert_eq!(
+            text["columns"][0],
+            json!({"key": "sku", "label": "SKU", "type": "text"})
+        );
+    }
+}
