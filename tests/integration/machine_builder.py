@@ -273,12 +273,12 @@ def main():
     status, _, second = ship(order["id"], [(machine_line, 1)], shipment_id=second_id)
     assert status == 201, (status, second)
     booked_out(MACHINE, machines, 1)
-    status, _, pdf = delivery_note(order["id"], second_id)
-    assert status == 200 and b"(This delivery completes your order.)" in pdf
 
     # 7. Final states: order shipped, purchase orders received, nothing left to ship or buy.
     shipped = eventually(lambda: sales_order(order["id"], "shipped", 2), "complete shipment in Sales")
     assert all(line["open"] == each(0) for line in shipped["fulfillment"]["lines"]), shipped
+    status, _, pdf = delivery_note(order["id"], second_id)
+    assert status == 200 and b"(This delivery completes your order.)" in pdf
     for draft in (machine_po, spare_po):
         done = eventually(lambda: purchase_order(draft["purchase_order_id"], "received"), "purchase order received")
         assert not done["overdue"], done
