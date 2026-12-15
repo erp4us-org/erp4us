@@ -1,0 +1,342 @@
+//! The Keycloak Admin API through the realm's dedicated service-account client.
+//!
+//! The client secret stays in this process: it is sent only to Keycloak's token endpoint and
+//! never logged or returned.
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+use tokio::{net::TcpStream, sync::Mutex, task::JoinSet, time::timeout};
+use uuid::Uuid;
+
+const DEADLINE: Duration = Duration::from_secs(5);
+const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_USERS: usize = 1000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Unavailable,
+    /// Keycloak already has an account with this user name or e-mail.
+    Conflict,
+    NotFound,
+}
+
+pub(crate) struct Keycloak {
+    address: SocketAddr,
+    realm: String,
+    token_form: Bytes,
+    token: Mutex<Option<(HeaderValue, Instant)>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Account {
+    pub(crate) id: Uuid,
+    pub(crate) username: String,
+    #[serde(default)]
+    pub(crate) first_name: Option<String>,
+    #[serde(default)]
+    pub(crate) last_name: Option<String>,
+    #[serde(default)]
+    pub(crate) email: Option<String>,
+    #[serde(default)]
+    pub(crate) enabled: bool,
+}
+
+impl Account {
+    fn is_person(&self) -> bool {
+        !self.username.starts_with("service-account-")
+    }
+}
+
+impl Keycloak {
+    pub(crate) fn new(address: SocketAddr, realm: &str, client_id: &str, secret: &str) -> Self {
+        let form = form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "client_credentials")
+            .append_pair("client_id", client_id)
+            .append_pair("client_secret", secret)
+            .finish();
+        Self {
+            address,
+            realm: realm.to_owned(),
+            token_form: Bytes::from(form),
+            token: Mutex::new(None),
+        }
+    }
+
+    async fn bearer(&self) -> Result<HeaderValue, Failure> {
+        let mut cached = self.token.lock().await;
+        if let Some((token, until)) = cached.as_ref()
+            && Instant::now() < *until
+        {
+            return Ok(token.clone());
+        }
+        #[derive(Deserialize)]
+        struct Token {
+            access_token: String,
+            expires_in: u64,
+        }
+        let path = format!("/realms/{}/protocol/openid-connect/token", self.realm);
+        let (status, body) = self
+            .send(
+                Method::POST,
+                &path,
+                None,
+                Some(("application/x-www-form-urlencoded", self.token_form.clone())),
+            )
+            .await?;
+        if status != StatusCode::OK {
+            tracing::warn!(
+                event = "access_keycloak_token_refused",
+                status = status.as_u16(),
+                "Keycloak refused the user administration client"
+            );
+            return Err(Failure::Unavailable);
+        }
+        let token: Token = serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+            .map_err(|_| Failure::Unavailable)?;
+        bearer.set_sensitive(true);
+        let lifetime = Duration::from_secs(token.expires_in.saturating_sub(30));
+        *cached = Some((bearer.clone(), Instant::now() + lifetime));
+        Ok(bearer)
+    }
+
+    async fn admin(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Bytes), Failure> {
+        let bearer = self.bearer().await?;
+        let path = format!("/admin/realms/{}{path}", self.realm);
+        let body = body.map(|body| ("application/json", Bytes::from(body.to_string())));
+        self.send(method, &path, Some(bearer), body).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        bearer: Option<HeaderValue>,
+        body: Option<(&'static str, Bytes)>,
+    ) -> Result<(StatusCode, Bytes), Failure> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, self.address.to_string())
+            .header(header::CONNECTION, "close")
+            .header(header::ACCEPT, "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header(header::AUTHORIZATION, bearer);
+        }
+        let request = match body {
+            Some((kind, body)) => request
+                .header(header::CONTENT_TYPE, kind)
+                .body(Full::new(body)),
+            None => request.body(Full::default()),
+        }
+        .map_err(|_| Failure::Unavailable)?;
+        let address = self.address;
+        timeout(DEADLINE, async move {
+            let stream = TcpStream::connect(address)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            let (mut client, connection) = http1::Builder::new()
+                .handshake(TokioIo::new(stream))
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            let mut driver = JoinSet::new();
+            driver.spawn(connection);
+            let response = client
+                .send_request(request)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            let status = response.status();
+            let location = response.headers().get(header::LOCATION).cloned();
+            let mut bytes = Limited::new(response.into_body(), MAX_REPLY_BYTES)
+                .collect()
+                .await
+                .map_err(|_| Failure::Unavailable)?
+                .to_bytes();
+            // A created user answers with its address only.
+            if status == StatusCode::CREATED
+                && let Some(location) = location
+            {
+                bytes = Bytes::copy_from_slice(location.as_bytes());
+            }
+            Ok((status, bytes))
+        })
+        .await
+        .map_err(|_| Failure::Unavailable)?
+    }
+
+    /// Every person in the realm (service accounts excluded).
+    pub(crate) async fn accounts(&self) -> Result<Vec<Account>, Failure> {
+        let path = format!("/users?briefRepresentation=true&first=0&max={MAX_USERS}");
+        match self.admin(Method::GET, &path, None).await? {
+            (StatusCode::OK, body) => {
+                let accounts: Vec<Account> =
+                    serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
+                Ok(accounts.into_iter().filter(Account::is_person).collect())
+            }
+            _ => Err(Failure::Unavailable),
+        }
+    }
+
+    pub(crate) async fn account(&self, id: Uuid) -> Result<Account, Failure> {
+        match self
+            .admin(Method::GET, &format!("/users/{id}"), None)
+            .await?
+        {
+            (StatusCode::OK, body) => {
+                let account: Account =
+                    serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
+                (account.id == id && account.is_person())
+                    .then_some(account)
+                    .ok_or(Failure::NotFound)
+            }
+            (StatusCode::NOT_FOUND, _) => Err(Failure::NotFound),
+            _ => Err(Failure::Unavailable),
+        }
+    }
+
+    pub(crate) async fn find_by_email(&self, email: &str) -> Result<Option<Account>, Failure> {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("email", email)
+            .append_pair("exact", "true")
+            .append_pair("briefRepresentation", "true")
+            .finish();
+        match self
+            .admin(Method::GET, &format!("/users?{query}"), None)
+            .await?
+        {
+            (StatusCode::OK, body) => {
+                let accounts: Vec<Account> =
+                    serde_json::from_slice(&body).map_err(|_| Failure::Unavailable)?;
+                Ok(accounts.into_iter().find(|account| account.is_person()))
+            }
+            _ => Err(Failure::Unavailable),
+        }
+    }
+
+    /// Create an enabled account whose first password must be replaced at the first sign-in.
+    pub(crate) async fn create(
+        &self,
+        first_name: &str,
+        last_name: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<Uuid, Failure> {
+        let body = json!({
+            "username": email,
+            "email": email,
+            "emailVerified": true,
+            "firstName": first_name,
+            "lastName": last_name,
+            "enabled": true,
+            "credentials": [{"type": "password", "value": password, "temporary": true}],
+        });
+        match self.admin(Method::POST, "/users", Some(body)).await? {
+            (StatusCode::CREATED, location) => std::str::from_utf8(&location)
+                .ok()
+                .and_then(|location| location.rsplit('/').next())
+                .and_then(|id| Uuid::try_parse(id).ok())
+                .ok_or(Failure::Unavailable),
+            (StatusCode::CONFLICT, _) => Err(Failure::Conflict),
+            _ => Err(Failure::Unavailable),
+        }
+    }
+
+    pub(crate) async fn set_enabled(&self, id: Uuid, enabled: bool) -> Result<(), Failure> {
+        // Send the whole profile: Keycloak's user profile treats missing fields as unset.
+        let account = self.account(id).await?;
+        let body = json!({
+            "username": account.username,
+            "email": account.email,
+            "firstName": account.first_name,
+            "lastName": account.last_name,
+            "enabled": enabled,
+        });
+        expect_no_content(
+            self.admin(Method::PUT, &format!("/users/{id}"), Some(body))
+                .await?,
+        )?;
+        if !enabled {
+            self.sign_out(id).await?;
+        }
+        Ok(())
+    }
+
+    /// Set a temporary password and end the person's sessions.
+    pub(crate) async fn reset_password(&self, id: Uuid, password: &str) -> Result<(), Failure> {
+        let body = json!({"type": "password", "value": password, "temporary": true});
+        expect_no_content(
+            self.admin(
+                Method::PUT,
+                &format!("/users/{id}/reset-password"),
+                Some(body),
+            )
+            .await?,
+        )?;
+        self.sign_out(id).await
+    }
+
+    async fn sign_out(&self, id: Uuid) -> Result<(), Failure> {
+        expect_no_content(
+            self.admin(Method::POST, &format!("/users/{id}/logout"), None)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn delete(&self, id: Uuid) -> Result<(), Failure> {
+        expect_no_content(
+            self.admin(Method::DELETE, &format!("/users/{id}"), None)
+                .await?,
+        )
+    }
+
+    /// The latest sign-in of each person among the realm's recorded login events. Empty when
+    /// events are not recorded or cannot be read: the list of users does not depend on it.
+    pub(crate) async fn last_sign_ins(&self) -> HashMap<Uuid, i64> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Event {
+            time: i64,
+            user_id: Option<String>,
+        }
+        let path = format!("/events?type=LOGIN&first=0&max={MAX_USERS}");
+        let mut latest = HashMap::new();
+        let Ok((StatusCode::OK, body)) = self.admin(Method::GET, &path, None).await else {
+            return latest;
+        };
+        let events: Vec<Event> = serde_json::from_slice(&body).unwrap_or_default();
+        for event in events {
+            if let Some(user) = event
+                .user_id
+                .as_deref()
+                .and_then(|id| Uuid::try_parse(id).ok())
+            {
+                let time = latest.entry(user).or_insert(event.time);
+                *time = (*time).max(event.time);
+            }
+        }
+        latest
+    }
+}
+
+fn expect_no_content((status, _): (StatusCode, Bytes)) -> Result<(), Failure> {
+    match status {
+        StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
+        StatusCode::NOT_FOUND => Err(Failure::NotFound),
+        StatusCode::CONFLICT => Err(Failure::Conflict),
+        _ => Err(Failure::Unavailable),
+    }
+}

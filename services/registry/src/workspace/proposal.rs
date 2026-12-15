@@ -168,14 +168,7 @@ fn scope_header(headers: &HeaderMap, name: &str) -> Option<Uuid> {
 /// The verified person and the scope they act in. No permission is checked here: the owner
 /// checks its own when the command is sent, exactly as for any other request.
 fn caller(auth: &Auth, headers: &HeaderMap) -> Result<(Scope, HeaderValue), Denial> {
-    let principal = auth.authenticate(headers)?;
-    let actor = serde_json::to_value(principal)
-        .ok()
-        .and_then(|principal| {
-            principal["actor_id"]
-                .as_str()
-                .and_then(|id| Uuid::try_parse(id).ok())
-        })
+    let actor = Some(auth.authenticate(headers)?.actor_id())
         .filter(|actor| !actor.is_nil())
         .ok_or(Denial::Forbidden)?;
     let (Some(tenant), Some(organization)) = (

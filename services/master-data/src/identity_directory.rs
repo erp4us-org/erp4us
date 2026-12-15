@@ -262,7 +262,7 @@ async fn organizations(
         Ok(principal) => principal,
         Err(denial) => return denial.scoped_http_status().into_response(),
     };
-    let Ok(grants) = serde_json::to_value(principal).and_then(serde_json::from_value::<Grants>)
+    let Ok(grants) = serde_json::to_value(&*principal).and_then(serde_json::from_value::<Grants>)
     else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };

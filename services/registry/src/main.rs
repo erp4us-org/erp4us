@@ -1,4 +1,6 @@
-//! Backend proof of scoped discovery and lifecycle intent for a reviewed observer.
+//! Backend proof of scoped discovery and lifecycle intent for a reviewed observer, the
+//! workspace assistant, and the users and roles of each company.
+mod access;
 mod bundle;
 mod lifecycle;
 mod notifications;
@@ -212,14 +214,48 @@ async fn response_headers(mut response: Response) -> Response {
     response
 }
 
+/// `registry access ...` against the configured database and Keycloak client.
+async fn access_command(words: &[String]) -> io::Result<()> {
+    let invocation =
+        access::cli::parse(words).ok_or_else(|| io::Error::other(access::cli::USAGE))?;
+    let uri = config::required("ERP4US_REGISTRY_MONGO_URI").map_err(io::Error::other)?;
+    let client = mongo::open_client(&uri, Duration::from_secs(5))
+        .await
+        .map_err(io::Error::other)?;
+    let policy = config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?;
+    let auth = Auth::load(
+        &policy,
+        &config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?,
+    )?;
+    let access = access::Access::load(auth, &policy, &client.database("registry"))?
+        .ok_or_else(|| io::Error::other("User management is not configured"))?;
+    let (answer, success) = access::cli::run(&access, invocation).await;
+    access::cli::print(&answer, success)?;
+    if success {
+        Ok(())
+    } else {
+        std::process::exit(1)
+    }
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    if arguments.first().map(String::as_str) == Some("access") {
+        // Standard output carries the command's JSON answer; logs go to standard error.
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(io::stderr)
+            .try_init()
+            .map_err(|_| io::Error::other("Could not initialize Registry tracing"))?;
+        return access_command(&arguments[1..]).await;
+    }
     // The observer fixture discovers the ephemeral port from the JSON startup log on stdout.
     tracing_subscriber::fmt()
         .json()
         .try_init()
         .map_err(|_| io::Error::other("Could not initialize Registry tracing"))?;
-    match env::args().nth(1).as_deref() {
+    match arguments.first().map(String::as_str) {
         None => {}
         Some("provision-model-ledger") => {
             let path = workspace::provision_ledger()?;
@@ -233,9 +269,10 @@ async fn main() -> io::Result<()> {
         .await
         .map_err(io::Error::other)?;
     let database = client.database("registry");
+    let policy = config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?;
     let registry = Arc::new(Registry {
         auth: Auth::load(
-            &config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?,
+            &policy,
             &config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?,
         )?,
         approval: Approval::load(
@@ -245,6 +282,10 @@ async fn main() -> io::Result<()> {
     });
     let port = config::parse::<u16>("ERP4US_REGISTRY_PORT").map_err(io::Error::other)?;
     let workspace = workspace::load(registry.auth.clone(), &database)?;
+    let access = access::Access::load(registry.auth.clone(), &policy, &database)?;
+    if let Some(access) = &access {
+        access.start().await?;
+    }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
     let signal = ShutdownSignal::install()?;
@@ -271,6 +312,7 @@ async fn main() -> io::Result<()> {
             .with_state(registry)
             .merge(workspace)
             .merge(notifications)
+            .merge(access::routes(access))
             .layer(middleware::map_response(response_headers))
             .layer(axum::middleware::map_response(
                 erp4us_owner_http::problem::fill_empty_errors,

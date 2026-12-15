@@ -1,0 +1,402 @@
+openapi: 3.1.0
+info:
+  title: Users and roles
+  version: 1.0.0
+  description: >
+    Registry manages who may do what in a company (erp4us#716). Keycloak keeps the accounts
+    (name, e-mail, password, enabled); Registry keeps the roles and the role assignments per
+    company. Every operation requires registry.users.manage in the selected tenant and
+    organization. A change applies to every owner within takes_effect_within_seconds: Registry
+    rewrites the managed principals file and the owners read it again, without new tokens.
+    The predefined roles (administrator, sales, purchasing, warehouse) ship with the release:
+    unchanged they follow each release, changed or new roles list the release's permissions
+    they were not saved with as new_permissions until they are saved again. No change may
+    take registry.users.manage from the last enabled user who has it (409). First passwords
+    are temporary, returned once and never again. Responses are not cacheable; errors are
+    application/problem+json.
+security:
+  - bearer: []
+paths:
+  /v1/admin/permissions:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listAccessPermissions
+      responses:
+        '200':
+          description: The permissions of this release by business area, in business wording.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [areas, takes_effect_within_seconds]
+                properties:
+                  areas:
+                    type: array
+                    items: { $ref: '#/components/schemas/Area' }
+                  takes_effect_within_seconds: { $ref: '#/components/schemas/Effect' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+  /v1/admin/roles:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listAccessRoles
+      responses:
+        '200':
+          description: Predefined roles in release order, then the company's own roles by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [roles]
+                properties:
+                  roles:
+                    type: array
+                    items: { $ref: '#/components/schemas/Role' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createAccessRole
+      description: Create a role, also to copy one (send its permissions with a new name).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleChange' }
+      responses:
+        '201':
+          description: The new role.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Role' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/admin/roles/{roleId}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/RoleId'
+    put:
+      operationId: changeAccessRole
+      description: >
+        Replace a role's name and permissions. Saving acknowledges every permission of this
+        release; a changed predefined role no longer follows later releases.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleChange' }
+      responses:
+        '200':
+          description: The changed role.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Role' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteAccessRole
+      description: Delete a role of the company that no user has. Predefined roles cannot be deleted.
+      responses:
+        '204': { description: Deleted. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/admin/users:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listAccessUsers
+      responses:
+        '200':
+          description: Every person with an account, with their roles in this company.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [users, takes_effect_within_seconds]
+                properties:
+                  users:
+                    type: array
+                    items: { $ref: '#/components/schemas/User' }
+                  takes_effect_within_seconds: { $ref: '#/components/schemas/Effect' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: addAccessUser
+      description: Create the account with a temporary first password and give it roles.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [first_name, last_name, email]
+              properties:
+                first_name: { type: string, minLength: 1, maxLength: 100 }
+                last_name: { type: string, minLength: 1, maxLength: 100 }
+                email: { type: string, format: email, maxLength: 254 }
+                roles: { $ref: '#/components/schemas/RoleIds' }
+            example: { first_name: Max, last_name: Muster, email: max.muster@example.com, roles: [purchasing] }
+      responses:
+        '201':
+          description: The user and the first password, shown only this once.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user, first_password, takes_effect_within_seconds]
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+                  first_password: { $ref: '#/components/schemas/FirstPassword' }
+                  takes_effect_within_seconds: { $ref: '#/components/schemas/Effect' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/admin/users/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/UserId'
+    delete:
+      operationId: removeAccessUser
+      description: Remove the person's roles in every company and delete the account.
+      responses:
+        '204': { description: Removed. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/admin/users/{userId}/roles:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/UserId'
+    put:
+      operationId: setAccessUserRoles
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [roles]
+              properties:
+                roles: { $ref: '#/components/schemas/RoleIds' }
+      responses:
+        '200':
+          description: The user with the new roles.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/admin/users/{userId}/disable:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/UserId'
+    post:
+      operationId: disableAccessUser
+      description: Take every grant away, block the sign-in and end the person's sessions.
+      responses:
+        '204': { description: Disabled. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/admin/users/{userId}/enable:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/UserId'
+    post:
+      operationId: enableAccessUser
+      responses:
+        '204': { description: Enabled. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/admin/users/{userId}/password-reset:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/UserId'
+    post:
+      operationId: resetAccessUserPassword
+      description: Set a new temporary password and end the person's sessions.
+      responses:
+        '200':
+          description: The new first password, shown only this once.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [first_password]
+                properties:
+                  first_password: { $ref: '#/components/schemas/FirstPassword' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  parameters:
+    Tenant:
+      in: header
+      name: X-Erp4us-Tenant
+      required: true
+      schema: { type: string, format: uuid }
+    Organization:
+      in: header
+      name: X-Erp4us-Organization
+      required: true
+      schema: { type: string, format: uuid }
+    RoleId:
+      in: path
+      name: roleId
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 64 }
+    UserId:
+      in: path
+      name: userId
+      required: true
+      description: The Keycloak user ID, which is also the ERP actor ID.
+      schema: { type: string, format: uuid }
+  responses:
+    Problem:
+      description: A problem document.
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [status]
+            properties:
+              type: { type: string }
+              title: { type: string }
+              status: { type: integer }
+              detail: { type: string }
+  schemas:
+    Effect:
+      type: integer
+      minimum: 1
+      description: Seconds until a change applies to every owner, for the page to say so.
+    FirstPassword:
+      type: string
+      minLength: 12
+      description: Temporary; Keycloak asks for a new password at the first sign-in.
+    PermissionId:
+      type: string
+      pattern: '^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$'
+    RoleIds:
+      type: array
+      maxItems: 32
+      uniqueItems: true
+      items: { type: string, minLength: 1, maxLength: 64 }
+    Area:
+      type: object
+      required: [id, label, permissions]
+      properties:
+        id: { type: string, enum: [sales, purchasing, warehouse, production, master_data, documents, administration] }
+        label: { type: string }
+        permissions:
+          type: array
+          items:
+            type: object
+            required: [id, label]
+            properties:
+              id: { $ref: '#/components/schemas/PermissionId' }
+              label: { type: string, description: Business wording, e.g. "Create and issue quotations". }
+    Role:
+      type: object
+      required: [id, name, predefined, modified, permissions, new_permissions]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        predefined: { type: boolean }
+        modified: { type: boolean, description: A predefined role that no longer follows the release. }
+        permissions:
+          type: array
+          items: { $ref: '#/components/schemas/PermissionId' }
+        new_permissions:
+          type: array
+          description: Permissions of this release the role was not saved with; show them for the administrator to tick.
+          items: { $ref: '#/components/schemas/PermissionId' }
+      example:
+        id: sales
+        name: Sales
+        predefined: true
+        modified: true
+        permissions: [sales.quotation.read, sales.quotation.issue]
+        new_permissions: [sales.order.cancel]
+    RoleChange:
+      type: object
+      additionalProperties: false
+      required: [name, permissions]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        permissions:
+          type: array
+          items: { $ref: '#/components/schemas/PermissionId' }
+    User:
+      type: object
+      required: [id, username, first_name, last_name, email, enabled, roles, last_sign_in]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        first_name: { type: [string, 'null'] }
+        last_name: { type: [string, 'null'] }
+        email: { type: [string, 'null'] }
+        enabled: { type: boolean }
+        roles:
+          type: array
+          items: { type: string }
+        last_sign_in: { type: [string, 'null'], format: date-time }
+      example:
+        id: 7a0c5b0e-3c55-4a7c-9c43-5c3f0d1b8e21
+        username: max.muster@example.com
+        first_name: Max
+        last_name: Muster
+        email: max.muster@example.com
+        enabled: true
+        roles: [purchasing]
+        last_sign_in: null
