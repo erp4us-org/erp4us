@@ -71,6 +71,10 @@ async fn start(
     let store = Store::new(db.clone());
     let api = Api {
         supplier_quote_review_key: None,
+        order_purchases: crate::order_purchasing::store::Store::open(store.database())
+            .await
+            .unwrap(),
+        inventory: crate::order_purchasing::owners::Inventory::none(),
         manual_drafts: store.open_manual_drafts().await.unwrap(),
         supplier_quotes: crate::supplier_quotes::store::Store::open(db)
             .await

@@ -24,6 +24,7 @@ MANUAL_PREVIEW_BUYER = "b07a7669-54a2-4caa-a63e-8ee2efb10e90"
 PARTNER_STEWARD = "85a5f228-751d-40c5-b316-f06e537f1868"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
+PURCHASE_DRAFT_WRITE = "procurement.purchase-order.draft.write"
 CONFIRMATION_WRITE = "procurement.purchase-order.confirmation.write"
 MANUAL_DRAFT_READ = "procurement.manual-draft.read"
 MANUAL_DRAFT_WRITE = "procurement.manual-draft.write"
@@ -143,6 +144,14 @@ def initialize():
             {"tenant_id": OTHER_TENANT, "organization_id": EXTERNAL_ORGANIZATION,
              "permissions": ["master-data.article.read", "sales.order.read", "inventory.reservation.read",
                              "inventory.material-plan.read", "procurement.proposal.read"]},
+        ]},
+        # Buys what a Sales order is missing: reads the order's stock, articles and suppliers,
+        # creates and issues purchase orders.
+        "synthetic-order-buyer": {"actor_id": "6f1d8a52-3c47-4b9e-9a0d-5e2b7c41f803", "grants": [
+            {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
+                "inventory.reservation.read", "master-data.article.read", "master-data.partner.read",
+                PURCHASE_READ, PURCHASE_DRAFT_WRITE, PURCHASE_ISSUE,
+            ]},
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},

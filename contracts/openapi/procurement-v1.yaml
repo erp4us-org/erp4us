@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.13.0
+  version: 1.14.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -1035,6 +1035,199 @@ paths:
         '403': { description: Missing scoped purchase order read grant or outside the opted-in Automation scope }
         '404': { description: No matching visible issued order and line in the authorized plan and scope }
         '503': { description: Procurement cannot safely read the issued line or its projection state }
+  /v1/procurement/sales-orders/{order_id}/availability:
+    parameters: &salesOrderParameters
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: order_id, required: true, description: Confirmed Sales order, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getSalesOrderAvailability
+      description: >
+        Requires procurement.purchase-order.read and inventory.reservation.read with a verified
+        actor. One row per part (SKU and product revision) of the order: needed, physical stock,
+        free stock and reserved for this order from Inventory's stock coverage (read with the
+        caller's bearer), and drafted and ordered from this order's own purchase orders.
+        missing = needed - reserved - drafted - ordered, never negative. Released lines of
+        changed or cancelled orders are not shown. A read; nothing is written.
+      responses:
+        '200':
+          description: The order's availability.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SalesOrderAvailability' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/sales-orders/{order_id}/purchase-proposal:
+    parameters: *salesOrderParameters
+    get:
+      operationId: getSalesOrderPurchaseProposal
+      description: >
+        Requires procurement.purchase-order.read, inventory.reservation.read,
+        master-data.article.read and master-data.partner.read. Groups the missing parts by
+        each article's preferred supplier in Master Data into one proposed purchase order per
+        supplier and currency, priced with the article's purchase_price. The SKU of the order
+        line is what is bought; no bill of materials is exploded. expected_date is today (UTC)
+        plus the longest lead time of the order. Missing parts that cannot be proposed are
+        listed in unresolved with the reason, never dropped. A read; nothing is written.
+      responses:
+        '200':
+          description: The computed proposal.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SalesOrderPurchaseProposal' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/sales-orders/{order_id}/purchase-orders:
+    parameters: *salesOrderParameters
+    post:
+      operationId: createSalesOrderPurchaseDrafts
+      description: >
+        Requires procurement.purchase-order.draft.write and the grants of the proposal.
+        Computes the proposal again and saves each proposed purchase order as a draft, in one
+        transaction. Drafts count as drafted in the availability, so a later command creates
+        only what is still missing. The same actor retrying the same command_id for the same
+        order receives the original drafts (200) without recomputing; another actor or order
+        is a conflict. If another command changed this order's purchase orders meanwhile,
+        nothing is saved (409); retry with a new command_id. No supplier is contacted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateOrderPurchaseDrafts' }
+      responses:
+        '200':
+          description: Replay of the original command.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatedOrderPurchaseDrafts' }
+        '201':
+          description: Drafts created; an empty list if nothing can be bought.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatedOrderPurchaseDrafts' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/order-purchase-orders:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: listOrderPurchaseOrders
+      description: >
+        Requires procurement.purchase-order.read. Purchase orders raised for Sales orders,
+        sorted by ascending purchase order ID. overdue=true selects issued orders whose
+        expected date (UTC) has passed and that are not fully received. Pass next_cursor as
+        after with the same filters.
+      parameters:
+        - { in: query, name: sales_order_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: supplier_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: state, schema: { $ref: '#/components/schemas/OrderPurchaseState' } }
+        - { in: query, name: overdue, schema: { type: boolean, default: false } }
+        - { in: query, name: after, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        '200':
+          description: A scoped page.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 50
+                    items: { $ref: '#/components/schemas/OrderPurchaseOrder' }
+                  next_cursor:
+                    oneOf:
+                      - { $ref: '#/components/schemas/CanonicalId' }
+                      - { type: 'null' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/order-purchase-orders/{id}:
+    parameters: &orderPurchaseParameters
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getOrderPurchaseOrder
+      description: Requires procurement.purchase-order.read.
+      responses:
+        '200':
+          description: The purchase order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderPurchaseOrder' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/order-purchase-orders/{id}/issue:
+    parameters: *orderPurchaseParameters
+    post:
+      operationId: issueOrderPurchaseOrder
+      description: >
+        Requires procurement.purchase-order.read and procurement.purchase-order.issue. Issues a
+        draft: assigns the next purchase order number of the scope (shared with all purchase
+        orders) and sets expected_date to today (UTC) plus the longest lead time. A retry of the
+        same command by the same actor returns the issued order. A stale revision or an order
+        that is not a draft is a conflict. Nothing is sent to the supplier.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IssueOrderPurchaseOrder' }
+      responses:
+        '200':
+          description: The issued purchase order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderPurchaseOrder' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/order-purchase-orders/{id}/cancellation:
+    parameters: *orderPurchaseParameters
+    post:
+      operationId: cancelOrderPurchaseOrder
+      description: >
+        Requires procurement.purchase-order.read and procurement.purchase-order.issue. Cancels a
+        draft or issued order; its quantities count as missing again. A retry of the same
+        command by the same actor returns the cancelled order.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CancelOrderPurchaseOrder' }
+      responses:
+        '200':
+          description: The cancelled purchase order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderPurchaseOrder' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
 components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -1077,6 +1270,11 @@ components:
       required: true
       schema: { type: string, const: no-store }
   responses:
+    OrderPurchaseProblem:
+      description: RFC 9457 problem details.
+      content:
+        application/problem+json:
+          schema: { $ref: '../schemas/problem-v1.json' }
     DocumentAttachmentAllowed:
       description: This saved record may be linked by the caller. The decision applies only to this request.
       headers:
@@ -2181,3 +2379,172 @@ components:
           maxItems: 32
           description: Unique per supplier ID. Child totals sum exactly to the approved entire draft.
           items: { $ref: '#/components/schemas/IssuedPurchaseOrder' }
+    CountQuantity:
+      description: Whole pieces in the count unit.
+      $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+      properties:
+        value: { pattern: '^(?:0|[1-9][0-9]{0,9})(?![\s\S])' }
+        unit: { const: EA }
+    OrderPart:
+      type: object
+      required: [sku, product_revision]
+      properties:
+        sku: { $ref: '#/components/schemas/Sku' }
+        product_revision: { $ref: '#/components/schemas/OptionalRevision' }
+    SalesOrderAvailability:
+      type: object
+      additionalProperties: false
+      required: [sales_order_id, order_state, sales_revision, blocked, parts]
+      properties:
+        sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        order_state: { enum: [active, cancelled] }
+        sales_revision: { oneOf: [{ type: integer, minimum: 1 }, { type: 'null' }] }
+        blocked: { type: boolean, description: Inventory has a later order change it could not apply yet. }
+        parts:
+          type: array
+          maxItems: 200
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/OrderPart' }
+              - type: object
+                required: [line_ids, needed, in_stock, available, reserved, drafted, ordered, missing]
+                properties:
+                  line_ids: { type: array, minItems: 1, items: { $ref: '#/components/schemas/CanonicalId' } }
+                  needed: { $ref: '#/components/schemas/CountQuantity' }
+                  in_stock:
+                    description: Physical warehouse stock; null where Inventory does not track it.
+                    oneOf: [{ $ref: '#/components/schemas/CountQuantity' }, { type: 'null' }]
+                  available: { $ref: '#/components/schemas/CountQuantity' }
+                  reserved: { $ref: '#/components/schemas/CountQuantity' }
+                  drafted: { $ref: '#/components/schemas/CountQuantity' }
+                  ordered: { $ref: '#/components/schemas/CountQuantity' }
+                  missing: { $ref: '#/components/schemas/CountQuantity' }
+            unevaluatedProperties: false
+    OrderPurchaseSupplier:
+      type: object
+      additionalProperties: false
+      required: [id, code, name]
+      properties:
+        id: { $ref: '#/components/schemas/CanonicalId' }
+        code: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+        name: { type: string, minLength: 1, maxLength: 120 }
+    PurchaseLineFields:
+      type: object
+      required: [name, quantity, unit_price, net, lead_time_days]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        quantity: { $ref: '#/components/schemas/CountQuantity' }
+        unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
+        net: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
+        lead_time_days: { type: integer, minimum: 0, maximum: 365 }
+    ProposedPurchaseLine:
+      allOf:
+        - { $ref: '#/components/schemas/OrderPart' }
+        - { $ref: '#/components/schemas/PurchaseLineFields' }
+      unevaluatedProperties: false
+    UnresolvedOrderPart:
+      allOf:
+        - { $ref: '#/components/schemas/OrderPart' }
+        - type: object
+          required: [name, missing, reason]
+          properties:
+            name: { oneOf: [{ type: string }, { type: 'null' }] }
+            missing: { $ref: '#/components/schemas/CountQuantity' }
+            reason:
+              enum: [unknown_article, no_preferred_supplier, supplier_unavailable, no_purchase_price, price_unit_mismatch]
+      unevaluatedProperties: false
+    SalesOrderPurchaseProposal:
+      type: object
+      additionalProperties: false
+      required: [sales_order_id, sales_revision, purchase_orders, unresolved]
+      properties:
+        sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        sales_revision: { oneOf: [{ type: integer, minimum: 1 }, { type: 'null' }] }
+        purchase_orders:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [supplier, currency, expected_date, total, lines]
+            properties:
+              supplier: { $ref: '#/components/schemas/OrderPurchaseSupplier' }
+              currency: { $ref: '../schemas/business-values-v1.json#/$defs/Currency' }
+              expected_date: { type: string, format: date }
+              total: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
+              lines: { type: array, minItems: 1, items: { $ref: '#/components/schemas/ProposedPurchaseLine' } }
+        unresolved: { type: array, items: { $ref: '#/components/schemas/UnresolvedOrderPart' } }
+    CreateOrderPurchaseDrafts:
+      type: object
+      additionalProperties: false
+      required: [command_id]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+    CreatedOrderPurchaseDrafts:
+      type: object
+      additionalProperties: false
+      required: [sales_order_id, command_id, purchase_orders, unresolved]
+      properties:
+        sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_orders: { type: array, items: { $ref: '#/components/schemas/OrderPurchaseOrder' } }
+        unresolved: { type: array, items: { $ref: '#/components/schemas/UnresolvedOrderPart' } }
+    OrderPurchaseState: { enum: [draft, issued, cancelled] }
+    OrderPurchaseOrder:
+      type: object
+      additionalProperties: false
+      required: [purchase_order_id, purchase_order_number, sales_order_id, revision, state, supplier, currency,
+                 total, expected_date, overdue, lines, created_at, issued_at, cancellation]
+      properties:
+        purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_order_number:
+          description: Assigned on issue from the scope's purchase order sequence.
+          oneOf: [{ $ref: '#/components/schemas/PurchaseOrderNumber' }, { type: 'null' }]
+        sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        revision: { type: integer, minimum: 1 }
+        state: { $ref: '#/components/schemas/OrderPurchaseState' }
+        supplier: { $ref: '#/components/schemas/OrderPurchaseSupplier' }
+        currency: { $ref: '../schemas/business-values-v1.json#/$defs/Currency' }
+        total: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
+        expected_date:
+          type: string
+          format: date
+          description: Issue date (UTC) plus the longest lead time; for a draft, as if issued on the day it was created.
+        overdue: { type: boolean, description: Issued, the expected date has passed and the goods are not fully received. }
+        lines:
+          type: array
+          minItems: 1
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/OrderPart' }
+              - { $ref: '#/components/schemas/PurchaseLineFields' }
+              - type: object
+                required: [line_id]
+                properties:
+                  line_id: { $ref: '#/components/schemas/CanonicalId' }
+            unevaluatedProperties: false
+        created_at: { type: string, format: date-time }
+        issued_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
+        cancellation:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [reason, cancelled_at]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+                cancelled_at: { type: string, format: date-time }
+            - { type: 'null' }
+    IssueOrderPurchaseOrder:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_revision]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { type: integer, minimum: 1 }
+    CancelOrderPurchaseOrder:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_revision, reason]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { type: integer, minimum: 1 }
+        reason: { type: string, minLength: 1, maxLength: 500, pattern: '^\S(?:[^\x00-\x1f\x7f]*\S)?(?![\s\S])' }

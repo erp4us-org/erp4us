@@ -1,0 +1,838 @@
+//! Purchase orders raised for Sales orders: drafts per supplier, issue and cancellation.
+//!
+//! Every write runs in one transaction behind the Procurement write guard of the Sales order
+//! (draft creation) or of the purchase order (issue, cancel), so concurrent commands on the
+//! same target serialize. Commands carry a client `command_id`; a retry returns the original
+//! result and the same ID with another intent is a conflict.
+use super::{OnOrder, Part, ProposedLine, ProposedOrder, UnresolvedPart, expected_date};
+use crate::{
+    Scope,
+    material_plan::canonical_id,
+    purchase_store,
+    terms::Supplier,
+    terms_store::{DB_TIMEOUT, TransactionError, WriteGuard, majority_collection},
+};
+use erp4us_values::{Currency, Money};
+use futures_util::TryStreamExt;
+use jiff::civil::Date;
+use mongodb::{
+    ClientSession, Collection, Database, IndexModel,
+    bson::{self, DateTime, Document, doc},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, io};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+const ORDERS: &str = "order_purchase_orders";
+const COMMANDS: &str = "order_purchase_commands";
+const SCHEMA_VERSION: i32 = 1;
+pub(crate) const MAX_PAGE: usize = 50;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Failure {
+    Invalid,
+    NotFound,
+    Conflict,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum State {
+    Draft,
+    Issued,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct Line {
+    #[serde(with = "canonical_id")]
+    pub line_id: Uuid,
+    #[serde(flatten)]
+    pub line: ProposedLine,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Issued {
+    number: String,
+    issued_at: DateTime,
+    #[serde(with = "canonical_id")]
+    actor_id: Uuid,
+    #[serde(with = "canonical_id")]
+    command_id: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Cancelled {
+    reason: String,
+    cancelled_at: DateTime,
+    #[serde(with = "canonical_id")]
+    actor_id: Uuid,
+    #[serde(with = "canonical_id")]
+    command_id: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    #[serde(rename = "_id", with = "canonical_id")]
+    purchase_order_id: Uuid,
+    #[serde(with = "canonical_id")]
+    tenant_id: Uuid,
+    #[serde(with = "canonical_id")]
+    organization_id: Uuid,
+    #[serde(with = "canonical_id")]
+    sales_order_id: Uuid,
+    revision: i32,
+    state: State,
+    supplier: Supplier,
+    currency: Currency,
+    total: Money,
+    lines: Vec<Line>,
+    expected_date: String,
+    created_at: DateTime,
+    #[serde(with = "canonical_id")]
+    created_by: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issued: Option<Issued>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancelled: Option<Cancelled>,
+    schema_version: i32,
+}
+
+/// A purchase order as the API shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct PurchaseOrder {
+    pub purchase_order_id: Uuid,
+    pub purchase_order_number: Option<String>,
+    pub sales_order_id: Uuid,
+    pub revision: i32,
+    pub state: State,
+    pub supplier: Supplier,
+    pub currency: Currency,
+    pub total: Money,
+    /// When the goods are due: issue date plus the longest lead time (for a draft: if it were
+    /// issued on the day it was created).
+    pub expected_date: String,
+    /// Issued, the expected date has passed and the goods are not received.
+    pub overdue: bool,
+    pub lines: Vec<Line>,
+    pub created_at: String,
+    pub issued_at: Option<String>,
+    pub cancellation: Option<Cancellation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct Cancellation {
+    pub reason: String,
+    pub cancelled_at: String,
+}
+
+fn rfc3339(value: DateTime) -> Result<String, Failure> {
+    value
+        .try_to_rfc3339_string()
+        .map_err(|_| Failure::Unavailable)
+}
+
+impl Record {
+    fn view(self, today: Date) -> Result<PurchaseOrder, Failure> {
+        if self.schema_version != SCHEMA_VERSION
+            || self.lines.is_empty()
+            || (self.state == State::Draft) != (self.issued.is_none() && self.cancelled.is_none())
+            || (self.state == State::Cancelled) != self.cancelled.is_some()
+            || (self.state == State::Issued && self.issued.is_none())
+        {
+            return Err(Failure::Unavailable);
+        }
+        // Goods receipt does not report against these orders yet, so an issued order is open.
+        let overdue = self.state == State::Issued && self.expected_date < today.to_string();
+        Ok(PurchaseOrder {
+            purchase_order_id: self.purchase_order_id,
+            purchase_order_number: self.issued.as_ref().map(|issued| issued.number.clone()),
+            sales_order_id: self.sales_order_id,
+            revision: self.revision,
+            state: self.state,
+            supplier: self.supplier,
+            currency: self.currency,
+            total: self.total,
+            expected_date: self.expected_date,
+            overdue,
+            lines: self.lines,
+            created_at: rfc3339(self.created_at)?,
+            issued_at: self
+                .issued
+                .map(|issued| rfc3339(issued.issued_at))
+                .transpose()?,
+            cancellation: self
+                .cancelled
+                .map(|cancelled| {
+                    Ok(Cancellation {
+                        reason: cancelled.reason,
+                        cancelled_at: rfc3339(cancelled.cancelled_at)?,
+                    })
+                })
+                .transpose()?,
+        })
+    }
+}
+
+/// The receipt of a draft creation command.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Receipt {
+    #[serde(rename = "_id")]
+    key: Document,
+    #[serde(with = "canonical_id")]
+    sales_order_id: Uuid,
+    #[serde(with = "canonical_id")]
+    actor_id: Uuid,
+    purchase_order_ids: Vec<String>,
+    unresolved: Vec<UnresolvedPart>,
+    created_at: DateTime,
+    schema_version: i32,
+}
+
+fn command_key(scope: Scope, command_id: Uuid) -> Document {
+    doc! {
+        "tenantId": scope.tenant_id.to_string(),
+        "organizationId": scope.organization_id.to_string(),
+        "commandId": command_id.to_string(),
+    }
+}
+
+fn scoped(scope: Scope) -> Document {
+    doc! {
+        "tenantId": scope.tenant_id.to_string(),
+        "organizationId": scope.organization_id.to_string(),
+        "schemaVersion": SCHEMA_VERSION,
+    }
+}
+
+/// What a draft creation command did.
+pub(crate) struct Created {
+    pub replay: bool,
+    pub purchase_order_ids: Vec<Uuid>,
+    pub unresolved: Vec<UnresolvedPart>,
+}
+
+/// A list query.
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub sales_order_id: Option<Uuid>,
+    pub supplier_id: Option<Uuid>,
+    pub state: Option<State>,
+    pub overdue: bool,
+    pub after: Option<Uuid>,
+    pub limit: usize,
+}
+
+pub(crate) enum Change {
+    Issue,
+    Cancel(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct Store {
+    orders: Collection<Record>,
+    commands: Collection<Receipt>,
+}
+
+type Tx<T> = Result<T, TransactionError<Failure>>;
+
+impl Store {
+    pub(crate) async fn open(db: &Database) -> io::Result<Self> {
+        let orders: Collection<Record> = db.collection_with_options(ORDERS, majority_collection());
+        let index = |keys| IndexModel::builder().keys(keys).build();
+        orders
+            .create_indexes([
+                index(doc! {"tenantId": 1, "organizationId": 1, "salesOrderId": 1, "_id": 1}),
+                index(doc! {"tenantId": 1, "organizationId": 1, "state": 1, "expectedDate": 1}),
+                index(doc! {"tenantId": 1, "organizationId": 1, "supplier.id": 1, "_id": 1}),
+                index(doc! {"tenantId": 1, "organizationId": 1, "_id": 1}),
+            ])
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| {
+                io::Error::other("Cannot initialize Procurement order purchase indexes")
+            })?;
+        crate::terms_store::ensure_collection(db, COMMANDS)
+            .await
+            .map_err(|_| {
+                io::Error::other("Cannot initialize Procurement order purchase commands")
+            })?;
+        Ok(Self {
+            orders,
+            commands: db.collection_with_options(COMMANDS, majority_collection()),
+        })
+    }
+
+    fn open_filter(scope: Scope, sales_order_id: Uuid) -> Document {
+        let mut filter = scoped(scope);
+        filter.insert("salesOrderId", sales_order_id.to_string());
+        filter.insert("state", doc! {"$in": ["draft", "issued"]});
+        filter
+    }
+
+    fn sum(records: &[Record]) -> Result<HashMap<Part, OnOrder>, Failure> {
+        let mut open: HashMap<Part, OnOrder> = HashMap::new();
+        for record in records {
+            for line in &record.lines {
+                let entry = open.entry(line.line.part.clone()).or_default();
+                let field = match record.state {
+                    State::Draft => &mut entry.drafted,
+                    State::Issued => &mut entry.ordered,
+                    State::Cancelled => continue,
+                };
+                *field = field
+                    .checked_add(line.line.quantity)
+                    .ok_or(Failure::Unavailable)?;
+            }
+        }
+        Ok(open)
+    }
+
+    /// What this Sales order's draft and issued purchase orders cover, per part.
+    pub(crate) async fn on_order(
+        &self,
+        scope: Scope,
+        sales_order_id: Uuid,
+    ) -> Result<HashMap<Part, OnOrder>, Failure> {
+        let records: Vec<Record> = self
+            .orders
+            .find(Self::open_filter(scope, sales_order_id))
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_collect()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        Self::sum(&records)
+    }
+
+    async fn on_order_in(
+        &self,
+        scope: Scope,
+        sales_order_id: Uuid,
+        session: &mut ClientSession,
+    ) -> Tx<HashMap<Part, OnOrder>> {
+        let records: Vec<Record> = self
+            .orders
+            .find(Self::open_filter(scope, sales_order_id))
+            .session(&mut *session)
+            .await?
+            .stream(&mut *session)
+            .try_collect()
+            .await?;
+        Self::sum(&records).map_err(TransactionError::Rule)
+    }
+
+    /// A replayed draft creation, if this command was already applied.
+    pub(crate) async fn created(
+        &self,
+        scope: Scope,
+        actor_id: Uuid,
+        sales_order_id: Uuid,
+        command_id: Uuid,
+    ) -> Result<Option<Created>, Failure> {
+        let receipt = self
+            .commands
+            .find_one(doc! {"_id": command_key(scope, command_id)})
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        receipt
+            .map(|receipt| replayed(receipt, actor_id, sales_order_id))
+            .transpose()
+    }
+
+    /// Creates one draft per proposed purchase order. `basis` is what the proposal subtracted
+    /// as already on order; if another command changed it meanwhile, nothing is created.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_drafts(
+        &self,
+        guard: &WriteGuard,
+        scope: Scope,
+        actor_id: Uuid,
+        sales_order_id: Uuid,
+        command_id: Uuid,
+        basis: HashMap<Part, OnOrder>,
+        proposal: (Vec<ProposedOrder>, Vec<UnresolvedPart>),
+        deadline: Instant,
+    ) -> Result<Created, Failure> {
+        let context = (
+            self,
+            scope,
+            actor_id,
+            sales_order_id,
+            command_id,
+            basis,
+            proposal,
+        );
+        guard
+            .write(
+                (scope, sales_order_id),
+                deadline,
+                Failure::Unavailable,
+                &context,
+                |context, session| Box::pin(Self::apply_create(context, session)),
+            )
+            .await
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn apply_create(
+        (store, scope, actor_id, sales_order_id, command_id, basis, (orders, unresolved)): &(
+            &Self,
+            Scope,
+            Uuid,
+            Uuid,
+            Uuid,
+            HashMap<Part, OnOrder>,
+            (Vec<ProposedOrder>, Vec<UnresolvedPart>),
+        ),
+        session: &mut ClientSession,
+    ) -> Tx<Created> {
+        let key = command_key(*scope, *command_id);
+        if let Some(receipt) = store
+            .commands
+            .find_one(doc! {"_id": &key})
+            .session(&mut *session)
+            .await?
+        {
+            return replayed(receipt, *actor_id, *sales_order_id).map_err(TransactionError::Rule);
+        }
+        if store.on_order_in(*scope, *sales_order_id, session).await? != *basis {
+            return Err(TransactionError::Rule(Failure::Conflict));
+        }
+        let now = DateTime::now();
+        let mut ids = Vec::with_capacity(orders.len());
+        for order in orders {
+            let id = Uuid::new_v4();
+            let record = Record {
+                purchase_order_id: id,
+                tenant_id: scope.tenant_id,
+                organization_id: scope.organization_id,
+                sales_order_id: *sales_order_id,
+                revision: 1,
+                state: State::Draft,
+                supplier: order.supplier.clone(),
+                currency: order.currency,
+                total: order.total,
+                lines: order
+                    .lines
+                    .iter()
+                    .map(|line| Line {
+                        line_id: Uuid::new_v4(),
+                        line: line.clone(),
+                    })
+                    .collect(),
+                expected_date: order.expected_date.clone(),
+                created_at: now,
+                created_by: *actor_id,
+                issued: None,
+                cancelled: None,
+                schema_version: SCHEMA_VERSION,
+            };
+            store
+                .orders
+                .insert_one(&record)
+                .session(&mut *session)
+                .await?;
+            ids.push(id);
+        }
+        let receipt = Receipt {
+            key,
+            sales_order_id: *sales_order_id,
+            actor_id: *actor_id,
+            purchase_order_ids: ids.iter().map(Uuid::to_string).collect(),
+            unresolved: unresolved.clone(),
+            created_at: now,
+            schema_version: SCHEMA_VERSION,
+        };
+        store
+            .commands
+            .insert_one(&receipt)
+            .session(&mut *session)
+            .await?;
+        Ok(Created {
+            replay: false,
+            purchase_order_ids: ids,
+            unresolved: receipt.unresolved,
+        })
+    }
+
+    pub(crate) async fn get(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        today: Date,
+    ) -> Result<PurchaseOrder, Failure> {
+        let mut filter = scoped(scope);
+        filter.insert("_id", id.to_string());
+        self.orders
+            .find_one(filter)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .ok_or(Failure::NotFound)?
+            .view(today)
+    }
+
+    /// One page, ordered by purchase order ID, plus one more row if there is a next page.
+    pub(crate) async fn list(
+        &self,
+        scope: Scope,
+        selection: &Selection,
+        today: Date,
+    ) -> Result<Vec<PurchaseOrder>, Failure> {
+        let mut filter = scoped(scope);
+        if let Some(id) = selection.sales_order_id {
+            filter.insert("salesOrderId", id.to_string());
+        }
+        if let Some(id) = selection.supplier_id {
+            filter.insert("supplier.id", id.to_string());
+        }
+        if selection.overdue {
+            if selection.state.is_some_and(|state| state != State::Issued) {
+                return Ok(Vec::new());
+            }
+            filter.insert("state", "issued");
+            filter.insert("expectedDate", doc! {"$lt": today.to_string()});
+        } else if let Some(state) = selection.state {
+            filter.insert(
+                "state",
+                bson::to_bson(&state).map_err(|_| Failure::Unavailable)?,
+            );
+        }
+        if let Some(after) = selection.after {
+            filter.insert("_id", doc! {"$gt": after.to_string()});
+        }
+        let records: Vec<Record> = self
+            .orders
+            .find(filter)
+            .sort(doc! {"_id": 1})
+            .limit(selection.limit as i64 + 1)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_collect()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        records
+            .into_iter()
+            .map(|record| record.view(today))
+            .collect()
+    }
+
+    /// Issues a draft (assigning its number) or cancels a draft or issued order.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn change(
+        &self,
+        guard: &WriteGuard,
+        numbers: &purchase_store::Store,
+        scope: Scope,
+        actor_id: Uuid,
+        id: Uuid,
+        command_id: Uuid,
+        expected_revision: i32,
+        change: Change,
+        today: Date,
+        deadline: Instant,
+    ) -> Result<PurchaseOrder, Failure> {
+        if matches!(change, Change::Issue) {
+            numbers
+                .ensure_numbers(scope)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+        }
+        let context = (
+            self,
+            numbers,
+            scope,
+            actor_id,
+            id,
+            command_id,
+            expected_revision,
+            change,
+            today,
+        );
+        guard
+            .write(
+                (scope, id),
+                deadline,
+                Failure::Unavailable,
+                &context,
+                |context, session| Box::pin(Self::apply_change(context, session)),
+            )
+            .await
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn apply_change(
+        (store, numbers, scope, actor_id, id, command_id, expected_revision, change, today): &(
+            &Self,
+            &purchase_store::Store,
+            Scope,
+            Uuid,
+            Uuid,
+            Uuid,
+            i32,
+            Change,
+            Date,
+        ),
+        session: &mut ClientSession,
+    ) -> Tx<PurchaseOrder> {
+        let mut filter = scoped(*scope);
+        filter.insert("_id", id.to_string());
+        let record = store
+            .orders
+            .find_one(filter.clone())
+            .session(&mut *session)
+            .await?
+            .ok_or(TransactionError::Rule(Failure::NotFound))?;
+        let rule = TransactionError::Rule;
+        // A retry of the command that made the current state returns it unchanged.
+        let applied = match change {
+            Change::Issue => record.issued.as_ref().map(|i| (i.command_id, i.actor_id)),
+            Change::Cancel(_) => record
+                .cancelled
+                .as_ref()
+                .map(|c| (c.command_id, c.actor_id)),
+        };
+        if let Some((applied_command, applied_actor)) = applied
+            && applied_command == *command_id
+        {
+            if applied_actor != *actor_id {
+                return Err(rule(Failure::Conflict));
+            }
+            return record.view(*today).map_err(rule);
+        }
+        if record.revision != *expected_revision {
+            return Err(rule(Failure::Conflict));
+        }
+        let now = DateTime::now();
+        let revision = record
+            .revision
+            .checked_add(1)
+            .ok_or(rule(Failure::Conflict))?;
+        let update = match change {
+            Change::Issue => {
+                if record.state != State::Draft {
+                    return Err(rule(Failure::Conflict));
+                }
+                let lead = record
+                    .lines
+                    .iter()
+                    .map(|line| line.line.lead_time_days)
+                    .max()
+                    .unwrap_or(0);
+                let expected = expected_date(*today, lead)
+                    .ok_or(rule(Failure::Invalid))?
+                    .to_string();
+                let number = numbers
+                    .next_number(*scope, session)
+                    .await?
+                    .ok_or(rule(Failure::Unavailable))?;
+                let issued = Issued {
+                    number,
+                    issued_at: now,
+                    actor_id: *actor_id,
+                    command_id: *command_id,
+                };
+                doc! {"$set": {
+                    "state": "issued", "revision": revision, "expectedDate": expected,
+                    "issued": bson::to_bson(&issued).map_err(|_| rule(Failure::Unavailable))?,
+                }}
+            }
+            Change::Cancel(reason) => {
+                if record.state == State::Cancelled {
+                    return Err(rule(Failure::Conflict));
+                }
+                let cancelled = Cancelled {
+                    reason: reason.clone(),
+                    cancelled_at: now,
+                    actor_id: *actor_id,
+                    command_id: *command_id,
+                };
+                doc! {"$set": {
+                    "state": "cancelled", "revision": revision,
+                    "cancelled": bson::to_bson(&cancelled).map_err(|_| rule(Failure::Unavailable))?,
+                }}
+            }
+        };
+        filter.insert("revision", record.revision);
+        let updated = store
+            .orders
+            .find_one_and_update(filter, update)
+            .return_document(mongodb::options::ReturnDocument::After)
+            .session(&mut *session)
+            .await?
+            .ok_or(rule(Failure::Conflict))?;
+        updated.view(*today).map_err(rule)
+    }
+}
+
+fn replayed(receipt: Receipt, actor_id: Uuid, sales_order_id: Uuid) -> Result<Created, Failure> {
+    if receipt.schema_version != SCHEMA_VERSION {
+        return Err(Failure::Unavailable);
+    }
+    if receipt.actor_id != actor_id || receipt.sales_order_id != sales_order_id {
+        return Err(Failure::Conflict);
+    }
+    let purchase_order_ids = receipt
+        .purchase_order_ids
+        .iter()
+        .map(|id| crate::material_plan::canonical_uuid(id).ok_or(Failure::Unavailable))
+        .collect::<Result<_, _>>()?;
+    Ok(Created {
+        replay: true,
+        purchase_order_ids,
+        unresolved: receipt.unresolved,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::order_purchasing::{Pieces, tests::supplier};
+    use serde_json::json;
+
+    fn record(state: State) -> Record {
+        let line: ProposedLine = serde_json::from_value(json!({
+            "sku": "MB-GUIDE", "product_revision": "A", "name": "Guide",
+            "quantity": {"value": "5", "unit": "EA"},
+            "unit_price": {"amount": "7.25", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+            "net": {"amount": "36.25", "currency": "EUR"}, "lead_time_days": 14,
+        }))
+        .unwrap();
+        let actor = Uuid::from_u128(8);
+        Record {
+            purchase_order_id: Uuid::from_u128(1),
+            tenant_id: Uuid::from_u128(2),
+            organization_id: Uuid::from_u128(3),
+            sales_order_id: Uuid::from_u128(4),
+            revision: 2,
+            state,
+            supplier: supplier(5, "SUP-A"),
+            currency: Currency::EUR,
+            total: Money::parse("36.25", "EUR").unwrap(),
+            lines: vec![Line {
+                line_id: Uuid::from_u128(6),
+                line,
+            }],
+            expected_date: "2027-01-03".into(),
+            created_at: DateTime::from_millis(0),
+            created_by: actor,
+            issued: (state != State::Draft).then(|| Issued {
+                number: "PO-00000042".into(),
+                issued_at: DateTime::from_millis(1000),
+                actor_id: actor,
+                command_id: Uuid::from_u128(9),
+            }),
+            cancelled: (state == State::Cancelled).then(|| Cancelled {
+                reason: "Customer withdrew".into(),
+                cancelled_at: DateTime::from_millis(2000),
+                actor_id: actor,
+                command_id: Uuid::from_u128(10),
+            }),
+            schema_version: SCHEMA_VERSION,
+        }
+    }
+
+    #[test]
+    fn records_round_trip_through_bson_and_show_overdue_only_when_issued_and_late() {
+        let issued = record(State::Issued);
+        let document = bson::to_document(&issued).unwrap();
+        assert_eq!(
+            document.get_str("_id"),
+            Ok(Uuid::from_u128(1).to_string().as_str())
+        );
+        assert_eq!(document.get_str("expectedDate"), Ok("2027-01-03"));
+        let back: Record = bson::from_document(document).unwrap();
+        assert_eq!(back, issued);
+        let before = Date::constant(2027, 1, 3);
+        let after = Date::constant(2027, 1, 4);
+        assert!(!issued.clone().view(before).unwrap().overdue);
+        let late = issued.view(after).unwrap();
+        assert!(late.overdue);
+        assert_eq!(late.purchase_order_number.as_deref(), Some("PO-00000042"));
+        let view = serde_json::to_value(&late).unwrap();
+        assert_eq!(
+            view["lines"][0]["quantity"],
+            json!({"value": "5", "unit": "EA"})
+        );
+        assert_eq!(view["supplier"]["code"], "SUP-A");
+        assert!(!record(State::Draft).view(after).unwrap().overdue);
+        let cancelled = record(State::Cancelled).view(after).unwrap();
+        assert!(!cancelled.overdue && cancelled.cancellation.is_some());
+    }
+
+    #[test]
+    fn inconsistent_records_fail_closed() {
+        let mut draft_with_number = record(State::Draft);
+        draft_with_number.issued = record(State::Issued).issued;
+        let mut no_lines = record(State::Draft);
+        no_lines.lines.clear();
+        let mut future = record(State::Draft);
+        future.schema_version = 2;
+        for broken in [draft_with_number, no_lines, future] {
+            assert_eq!(
+                broken.view(Date::constant(2027, 1, 1)),
+                Err(Failure::Unavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn open_quantities_count_drafts_and_issued_orders_but_not_cancelled_ones() {
+        let records = [
+            record(State::Draft),
+            record(State::Issued),
+            record(State::Cancelled),
+        ];
+        let open = Store::sum(&records).unwrap();
+        let part = Part {
+            sku: "MB-GUIDE".into(),
+            product_revision: Some("A".into()),
+        };
+        assert_eq!(
+            open[&part],
+            OnOrder {
+                drafted: Pieces(5),
+                ordered: Pieces(5)
+            }
+        );
+    }
+
+    #[test]
+    fn a_replayed_command_must_come_from_the_same_actor_and_order() {
+        let receipt = || Receipt {
+            key: command_key(
+                Scope {
+                    tenant_id: Uuid::from_u128(1),
+                    organization_id: Uuid::from_u128(2),
+                },
+                Uuid::from_u128(3),
+            ),
+            sales_order_id: Uuid::from_u128(4),
+            actor_id: Uuid::from_u128(5),
+            purchase_order_ids: vec![Uuid::from_u128(6).to_string()],
+            unresolved: Vec::new(),
+            created_at: DateTime::from_millis(0),
+            schema_version: SCHEMA_VERSION,
+        };
+        let created = replayed(receipt(), Uuid::from_u128(5), Uuid::from_u128(4)).unwrap();
+        assert!(created.replay && created.purchase_order_ids == [Uuid::from_u128(6)]);
+        assert!(matches!(
+            replayed(receipt(), Uuid::from_u128(7), Uuid::from_u128(4)),
+            Err(Failure::Conflict)
+        ));
+        assert!(matches!(
+            replayed(receipt(), Uuid::from_u128(5), Uuid::from_u128(7)),
+            Err(Failure::Conflict)
+        ));
+    }
+}

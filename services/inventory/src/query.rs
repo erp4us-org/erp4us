@@ -223,6 +223,7 @@ pub(super) async fn serve(
             get(lookup),
         )
         .route(stock_threshold::PATH, get(stock_threshold::get))
+        .route(crate::order_coverage::PATH, get(crate::order_coverage::get))
         .route(
             "/v1/inventory/reservations/{order_id}/{line_id}/material-plan",
             get(material_plan::get)

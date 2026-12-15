@@ -31,6 +31,7 @@ services:
     environment:
       <<: *procurement-env
       ERP4US_BIND: 0.0.0.0:8094
+      ERP4US_PROCUREMENT_INVENTORY_AUTHORITY: inventory:8093
       ERP4US_IDENTITY_POLICY: /etc/erp4us/identity-policy.json
       ERP4US_ISSUER_JWKS: /etc/erp4us/issuer-jwks.json
     volumes:

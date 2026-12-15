@@ -205,6 +205,41 @@ impl Store {
         Ok(batch.is_some())
     }
 
+    /// Creates the scope's purchase order number row if missing. Call outside a transaction,
+    /// so that first issuances in a scope contend on an existing row.
+    pub(super) async fn ensure_numbers(&self, scope: Scope) -> Result<(), MongoError> {
+        match self
+            .sequences
+            .update_one(
+                doc! {"_id": sequence_key(scope)},
+                doc! {"$setOnInsert": {"last": 0_i64}},
+            )
+            .upsert(true)
+            .await
+        {
+            Err(error) if !terms_store::duplicate_key(&error) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// The next purchase order number of the scope, shared by every kind of purchase order.
+    pub(super) async fn next_number(
+        &self,
+        scope: Scope,
+        session: &mut ClientSession,
+    ) -> Result<Option<String>, MongoError> {
+        let sequence = self
+            .sequences
+            .find_one_and_update(
+                doc! {"_id": sequence_key(scope), "last": {"$type": "long", "$gte": 0_i64, "$lt": i64::MAX}},
+                doc! {"$inc": {"last": 1_i64}},
+            )
+            .return_document(ReturnDocument::After)
+            .session(session)
+            .await?;
+        Ok(sequence.map(|sequence| format!("PO-{:08}", sequence.last)))
+    }
+
     pub(super) async fn issue(
         &self,
         issue: Issue<'_>,

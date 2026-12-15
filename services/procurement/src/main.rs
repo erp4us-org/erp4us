@@ -11,6 +11,7 @@ mod exact_handoff_broker;
 mod manual_drafts;
 mod master_data;
 mod material_plan;
+mod order_purchasing;
 mod owner_http;
 mod partners;
 mod purchase_batch;

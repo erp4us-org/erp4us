@@ -1,0 +1,410 @@
+{
+  "stock_coverage": {
+    "order_id": "5d1c3a8e-2f47-4c1b-9e6a-0b8f7d2c4e11",
+    "state": "active",
+    "sales_revision": 3,
+    "blocked": false,
+    "lines": [
+      {
+        "line_id": "7a2e9c41-5b3d-4f8a-8c1e-2d6f0a9b3c52",
+        "warehouse_id": "49e7372b-0b8d-4363-b610-99ce38348825",
+        "sku": "NM-1000",
+        "product_revision": "A",
+        "needed": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "reserved": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "outstanding": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "in_stock": null,
+        "available": {
+          "value": "0",
+          "unit": "EA"
+        }
+      },
+      {
+        "line_id": "7a2e9c41-5b3d-4f8a-8c1e-2d6f0a9b3c53",
+        "warehouse_id": "49e7372b-0b8d-4363-b610-99ce38348825",
+        "sku": "NM-2000",
+        "product_revision": "A",
+        "needed": {
+          "value": "3",
+          "unit": "EA"
+        },
+        "reserved": {
+          "value": "1",
+          "unit": "EA"
+        },
+        "outstanding": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "in_stock": {
+          "value": "4",
+          "unit": "EA"
+        },
+        "available": {
+          "value": "0",
+          "unit": "EA"
+        }
+      }
+    ]
+  },
+  "availability": {
+    "sales_order_id": "5d1c3a8e-2f47-4c1b-9e6a-0b8f7d2c4e11",
+    "order_state": "active",
+    "sales_revision": 3,
+    "blocked": false,
+    "parts": [
+      {
+        "sku": "NM-1000",
+        "product_revision": "A",
+        "line_ids": [
+          "7a2e9c41-5b3d-4f8a-8c1e-2d6f0a9b3c52"
+        ],
+        "needed": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "in_stock": null,
+        "available": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "reserved": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "drafted": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "ordered": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "missing": {
+          "value": "2",
+          "unit": "EA"
+        }
+      },
+      {
+        "sku": "NM-2000",
+        "product_revision": "A",
+        "line_ids": [
+          "7a2e9c41-5b3d-4f8a-8c1e-2d6f0a9b3c53"
+        ],
+        "needed": {
+          "value": "3",
+          "unit": "EA"
+        },
+        "in_stock": {
+          "value": "4",
+          "unit": "EA"
+        },
+        "available": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "reserved": {
+          "value": "1",
+          "unit": "EA"
+        },
+        "drafted": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "ordered": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "missing": {
+          "value": "2",
+          "unit": "EA"
+        }
+      }
+    ]
+  },
+  "proposal": {
+    "sales_order_id": "5d1c3a8e-2f47-4c1b-9e6a-0b8f7d2c4e11",
+    "sales_revision": 3,
+    "purchase_orders": [
+      {
+        "supplier": {
+          "id": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+          "code": "SUP-DRIVES",
+          "name": "Synthetic Drive Works"
+        },
+        "currency": "EUR",
+        "expected_date": "2027-01-05",
+        "total": {
+          "amount": "4800.00",
+          "currency": "EUR"
+        },
+        "lines": [
+          {
+            "sku": "NM-1000",
+            "product_revision": "A",
+            "name": "NovaMotion Linear Module 1000",
+            "quantity": {
+              "value": "2",
+              "unit": "EA"
+            },
+            "unit_price": {
+              "amount": "2400",
+              "currency": "EUR",
+              "per": {
+                "value": "1",
+                "unit": "EA"
+              }
+            },
+            "net": {
+              "amount": "4800.00",
+              "currency": "EUR"
+            },
+            "lead_time_days": 21
+          }
+        ]
+      }
+    ],
+    "unresolved": [
+      {
+        "sku": "NM-2000",
+        "product_revision": "A",
+        "name": "NovaMotion Frame Kit 2000",
+        "missing": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "reason": "no_preferred_supplier"
+      }
+    ]
+  },
+  "create_drafts": {
+    "command_id": "c1f3e5a7-9b2d-4c6e-8f0a-1b3d5f7a9c2e"
+  },
+  "created_drafts": {
+    "sales_order_id": "5d1c3a8e-2f47-4c1b-9e6a-0b8f7d2c4e11",
+    "command_id": "c1f3e5a7-9b2d-4c6e-8f0a-1b3d5f7a9c2e",
+    "purchase_orders": [
+      {
+        "purchase_order_id": "9b4d2e6f-1a3c-4e5b-8d7f-6c0a2b4e8f19",
+        "purchase_order_number": null,
+        "sales_order_id": "5d1c3a8e-2f47-4c1b-9e6a-0b8f7d2c4e11",
+        "revision": 1,
+        "state": "draft",
+        "supplier": {
+          "id": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+          "code": "SUP-DRIVES",
+          "name": "Synthetic Drive Works"
+        },
+        "currency": "EUR",
+        "total": {
+          "amount": "4800.00",
+          "currency": "EUR"
+        },
+        "expected_date": "2027-01-05",
+        "overdue": false,
+        "lines": [
+          {
+            "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
+            "sku": "NM-1000",
+            "product_revision": "A",
+            "name": "NovaMotion Linear Module 1000",
+            "quantity": {
+              "value": "2",
+              "unit": "EA"
+            },
+            "unit_price": {
+              "amount": "2400",
+              "currency": "EUR",
+              "per": {
+                "value": "1",
+                "unit": "EA"
+              }
+            },
+            "net": {
+              "amount": "4800.00",
+              "currency": "EUR"
+            },
+            "lead_time_days": 21
+          }
+        ],
+        "created_at": "2026-12-15T09:30:00Z",
+        "issued_at": null,
+        "cancellation": null
+      }
+    ],
+    "unresolved": [
+      {
+        "sku": "NM-2000",
+        "product_revision": "A",
+        "name": "NovaMotion Frame Kit 2000",
+        "missing": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "reason": "no_preferred_supplier"
+      }
+    ]
+  },
+  "issue": {
+    "command_id": "d2a4c6e8-0f1b-4d3e-9c5a-7e9f1b3d5c4f",
+    "expected_revision": 1
+  },
+  "issued": {
+    "purchase_order_id": "9b4d2e6f-1a3c-4e5b-8d7f-6c0a2b4e8f19",
+    "purchase_order_number": "PO-00000042",
+    "sales_order_id": "5d1c3a8e-2f47-4c1b-9e6a-0b8f7d2c4e11",
+    "revision": 2,
+    "state": "issued",
+    "supplier": {
+      "id": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+      "code": "SUP-DRIVES",
+      "name": "Synthetic Drive Works"
+    },
+    "currency": "EUR",
+    "total": {
+      "amount": "4800.00",
+      "currency": "EUR"
+    },
+    "expected_date": "2027-01-06",
+    "overdue": false,
+    "lines": [
+      {
+        "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
+        "sku": "NM-1000",
+        "product_revision": "A",
+        "name": "NovaMotion Linear Module 1000",
+        "quantity": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "unit_price": {
+          "amount": "2400",
+          "currency": "EUR",
+          "per": {
+            "value": "1",
+            "unit": "EA"
+          }
+        },
+        "net": {
+          "amount": "4800.00",
+          "currency": "EUR"
+        },
+        "lead_time_days": 21
+      }
+    ],
+    "created_at": "2026-12-15T09:30:00Z",
+    "issued_at": "2026-12-16T08:00:00Z",
+    "cancellation": null
+  },
+  "overdue": {
+    "purchase_order_id": "9b4d2e6f-1a3c-4e5b-8d7f-6c0a2b4e8f19",
+    "purchase_order_number": "PO-00000042",
+    "sales_order_id": "5d1c3a8e-2f47-4c1b-9e6a-0b8f7d2c4e11",
+    "revision": 2,
+    "state": "issued",
+    "supplier": {
+      "id": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+      "code": "SUP-DRIVES",
+      "name": "Synthetic Drive Works"
+    },
+    "currency": "EUR",
+    "total": {
+      "amount": "4800.00",
+      "currency": "EUR"
+    },
+    "expected_date": "2027-01-06",
+    "overdue": true,
+    "lines": [
+      {
+        "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
+        "sku": "NM-1000",
+        "product_revision": "A",
+        "name": "NovaMotion Linear Module 1000",
+        "quantity": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "unit_price": {
+          "amount": "2400",
+          "currency": "EUR",
+          "per": {
+            "value": "1",
+            "unit": "EA"
+          }
+        },
+        "net": {
+          "amount": "4800.00",
+          "currency": "EUR"
+        },
+        "lead_time_days": 21
+      }
+    ],
+    "created_at": "2026-12-15T09:30:00Z",
+    "issued_at": "2026-12-16T08:00:00Z",
+    "cancellation": null
+  },
+  "cancel": {
+    "command_id": "e3b5d7f9-1a2c-4e4f-8d6b-8f0a2c4e6d5a",
+    "expected_revision": 2,
+    "reason": "Supplier cannot deliver"
+  },
+  "cancelled": {
+    "purchase_order_id": "9b4d2e6f-1a3c-4e5b-8d7f-6c0a2b4e8f19",
+    "purchase_order_number": "PO-00000042",
+    "sales_order_id": "5d1c3a8e-2f47-4c1b-9e6a-0b8f7d2c4e11",
+    "revision": 3,
+    "state": "cancelled",
+    "supplier": {
+      "id": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+      "code": "SUP-DRIVES",
+      "name": "Synthetic Drive Works"
+    },
+    "currency": "EUR",
+    "total": {
+      "amount": "4800.00",
+      "currency": "EUR"
+    },
+    "expected_date": "2027-01-06",
+    "overdue": false,
+    "lines": [
+      {
+        "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
+        "sku": "NM-1000",
+        "product_revision": "A",
+        "name": "NovaMotion Linear Module 1000",
+        "quantity": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "unit_price": {
+          "amount": "2400",
+          "currency": "EUR",
+          "per": {
+            "value": "1",
+            "unit": "EA"
+          }
+        },
+        "net": {
+          "amount": "4800.00",
+          "currency": "EUR"
+        },
+        "lead_time_days": 21
+      }
+    ],
+    "created_at": "2026-12-15T09:30:00Z",
+    "issued_at": "2026-12-16T08:00:00Z",
+    "cancellation": {
+      "reason": "Supplier cannot deliver",
+      "cancelled_at": "2026-12-17T10:00:00Z"
+    }
+  }
+}

@@ -27,12 +27,18 @@ Contracts: `contracts/openapi/procurement-v1.yaml` and `procurement-v2.yaml`. Ma
 - `/v1/procurement/manual-draft-preview`, `/v1/procurement/manual-drafts/{draft_id}`
 - `/v1/procurement/supplier-quote-draft-preview`, `/v1/procurement/supplier-quote-drafts/{draft_id}`
 - `/v1/procurement/purchase-orders`, `/v1/procurement/purchase-orders/{id}` – purchase directory
+- `/v1/procurement/sales-orders/{order_id}/availability`, `/purchase-proposal` and `/purchase-orders`
+  – what a Sales order is missing (needed, in stock, reserved, drafted, ordered, missing), the
+  proposal of one purchase order per preferred supplier, and the command that saves it as drafts
+- `/v1/procurement/order-purchase-orders` (`?sales_order_id=&supplier_id=&state=&overdue=true`),
+  `/{id}`, `/{id}/issue`, `/{id}/cancellation` – purchase orders raised for Sales orders
 - `/v2/.../terms` (with requested delivery dates), `/v2/.../supplier-confirmation`,
   `/v2/.../delivery-reliability`; `/health/live`, `/health/ready`
 
 Every route needs a grant from the identity policy (`procurement.proposal.read`,
 `procurement.proposal.terms.write`, `procurement.manual-draft.read|write`,
-`procurement.purchase-order.read`, `procurement.approval.<stage_key>`, ...). Supplier and article
+`procurement.purchase-order.read`, `procurement.purchase-order.draft.write`,
+`procurement.purchase-order.issue`, `procurement.approval.<stage_key>`, ...). Supplier and article
 checks call Master Data (`master-data:8080`) with the caller's bearer, so the caller also needs
 `master-data.partner.read` / `master-data.article.read`.
 
@@ -47,6 +53,7 @@ checks call Master Data (`master-data:8080`) with the caller's bearer, so the ca
 | `ERP4US_BIND` / `ERP4US_PROCUREMENT_PORT` | serve | Listen address (default `127.0.0.1:8094`) |
 | `NATS_URL`, `NATS_PASSWORD` | workers | Broker connection |
 | `ERP4US_PROCUREMENT_BUDGET_POLICY` | serve | Path to a budget policy (`contracts/schemas/procurement-budget-policy-v1.json`); absent = no approvals possible |
+| `ERP4US_PROCUREMENT_INVENTORY_AUTHORITY` | serve | Inventory `host:port` for order availability; absent = those routes answer `503` |
 | `ERP4US_PROCUREMENT_DOCUMENTS_AUTHORITY` | serve | Optional Documents service authority for confirmation sources |
 | `ERP4US_PROCUREMENT_SUPPLIER_QUOTE_REVIEW_KEY_FILE` | serve | Optional 32-byte HMAC key file for supplier-quote review tokens |
 | `ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF`, `..._RECEIPT_TIMING_PROOF`, `..._DELIVERY_EXPLANATION_PROOF`, `..._AUTOMATION_PROOF`, `..._AUTOMATION_RECEIPTS` | serve / workers | `1` enables the matching opt-in routes or workers; default off |
@@ -58,5 +65,8 @@ checks call Master Data (`master-data:8080`) with the caller's bearer, so the ca
   proposal. Invalid or conflicting events go to `procurement.material_plan_quarantine`.
 - Writes use `expected_revision` and a client `command_id`; a replay of the same command returns
   the original result, a stale revision returns `409`.
+- Order purchasing buys the SKU of each order line as it is (no bill of materials; a machine is
+  bought whole). Proposals are computed on read; draft creation re-checks under the order's write
+  guard that no other command changed its purchase orders.
 - Quantities and prices are exact decimals (EUR to cents). The terms editor cannot approve their
   own revision. Issuance freezes terms.
