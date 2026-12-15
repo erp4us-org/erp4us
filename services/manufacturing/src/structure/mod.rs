@@ -3,6 +3,7 @@
 //!
 //! Released revisions are immutable and are merged with the legacy per-scope catalog,
 //! so `requirements:preview` and Inventory's material plans keep working unchanged.
+mod assistant_tools;
 mod directory;
 mod drafts;
 pub(crate) mod engine;
@@ -63,6 +64,7 @@ pub(crate) fn routes() -> Router<App> {
             get(explosion::explode_revision),
         )
         .route("/v1/manufacturing/where-used/{sku}", get(where_used::list))
+        .merge(assistant_tools::routes())
         .layer(DefaultBodyLimit::max(AUTHORING_BODY))
 }
 

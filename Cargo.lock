@@ -1452,6 +1452,15 @@ name = "erp4us-article-code"
 version = "0.1.0"
 
 [[package]]
+name = "erp4us-assistant-tools"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "erp4us-identity"
 version = "0.1.0"
 source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4ad436b5e5dbc0bde9fc14fc82d25caba97222d8#4ad436b5e5dbc0bde9fc14fc82d25caba97222d8"
@@ -2269,6 +2278,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "erp4us-article-code",
+ "erp4us-assistant-tools",
  "erp4us-identity",
  "erp4us-manufacturing",
  "erp4us-messaging",
@@ -2617,6 +2627,7 @@ dependencies = [
  "axum",
  "erp4us-article-catalog",
  "erp4us-article-code",
+ "erp4us-assistant-tools",
  "erp4us-identity",
  "erp4us-manufacturing",
  "erp4us-messaging",
@@ -2641,6 +2652,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "erp4us-article-code",
+ "erp4us-assistant-tools",
  "erp4us-identity",
  "erp4us-messaging",
  "erp4us-owner-http",

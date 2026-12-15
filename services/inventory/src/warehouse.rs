@@ -1,5 +1,6 @@
 //! Inventory-owned warehouse configuration. Each warehouse and its bounded
 //! location tree share one revision and one transactional write fence.
+mod assistant_tools;
 mod directory;
 mod http;
 mod journal;
