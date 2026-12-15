@@ -3,6 +3,10 @@
 //! contact, the subject and text come from a short template in the customer's language, and
 //! the issued quotation's PDF is attached by reference; Documents reads it from Sales with the
 //! confirming person's own credentials and stores the sent mail with the quotation.
+//!
+//! "Send purchase order PO-7 to the supplier" (#695) works the same way for an issued purchase
+//! order: the supplier's contact, the supplier's language and the printed order from
+//! Procurement.
 use super::{
     actions::{Kind, Prepared, Shape},
     process::{Language, Run, text},
@@ -21,6 +25,45 @@ pub(super) const SHAPES: &[Shape] = &[
     ("schicke angebot ", " an den kunden", Language::German),
     ("angebot ", " an den kunden senden", Language::German),
     ("angebot ", " an den kunden schicken", Language::German),
+];
+
+pub(super) const PURCHASE_SHAPES: &[Shape] = &[
+    (
+        "send purchase order ",
+        " to the supplier",
+        Language::English,
+    ),
+    (
+        "mail purchase order ",
+        " to the supplier",
+        Language::English,
+    ),
+    (
+        "email purchase order ",
+        " to the supplier",
+        Language::English,
+    ),
+    (
+        "e-mail purchase order ",
+        " to the supplier",
+        Language::English,
+    ),
+    ("sende bestellung ", " an den lieferanten", Language::German),
+    (
+        "schicke bestellung ",
+        " an den lieferanten",
+        Language::German,
+    ),
+    (
+        "bestellung ",
+        " an den lieferanten senden",
+        Language::German,
+    ),
+    (
+        "bestellung ",
+        " an den lieferanten schicken",
+        Language::German,
+    ),
 ];
 
 /// The first plain mail address in a free-text contact such as "Erika Muster, einkauf@kunde.de".
@@ -62,6 +105,153 @@ fn template(language: &str, number: &str, name: &str) -> (String, String) {
     }
 }
 
+fn purchase_template(language: &str, number: &str, name: &str) -> (String, String) {
+    if language == "de" {
+        (
+            format!("Bestellung {number}"),
+            format!(
+                "Guten Tag,\n\nanbei erhalten Sie unsere Bestellung {number} an {name}. Bitte bestätigen Sie die Bestellung mit Ihrem Liefertermin.\n\nMit freundlichen Grüßen\n"
+            ),
+        )
+    } else {
+        (
+            format!("Purchase order {number}"),
+            format!(
+                "Hello,\n\nplease find attached our purchase order {number} to {name}. Please confirm it with your delivery date.\n\nKind regards\n"
+            ),
+        )
+    }
+}
+
+/// The partner's name, code, contact mail address and language; `None` once the reason was said.
+async fn recipient(
+    run: &mut Run<'_>,
+    partner_id: Uuid,
+    fallback: &serde_json::Value,
+) -> Result<Option<(String, String, String, String)>, StatusCode> {
+    let (outcome, partner) = run
+        .read(Tool::PartnerGet, json!({"partner_id": partner_id}))
+        .await?;
+    if outcome == Outcome::Forbidden {
+        run.refused("Master Data");
+        return Ok(None);
+    }
+    let name = text(&partner["name"])
+        .or_else(|| text(&fallback["name"]))
+        .unwrap_or("?")
+        .to_owned();
+    let code = text(&partner["code"])
+        .or_else(|| text(&fallback["code"]))
+        .unwrap_or("?")
+        .to_owned();
+    let Some(to) = text(&partner["profile"]["contact"]).and_then(mail_address) else {
+        run.say(
+            format!(
+                "{name} ({code}) has no mail address in its contact. Add one to the partner, then ask again."
+            ),
+            format!(
+                "{name} ({code}) hat keine E-Mail-Adresse im Kontakt. Bitte beim Partner ergänzen und erneut fragen."
+            ),
+        );
+        return Ok(None);
+    };
+    let language = text(&partner["profile"]["language"])
+        .unwrap_or(match run.language {
+            Language::German => "de",
+            _ => "en",
+        })
+        .to_owned();
+    Ok(Some((name, code, to, language)))
+}
+
+pub(super) async fn prepare_purchase_order(
+    run: &mut Run<'_>,
+    number: &str,
+) -> Result<(), StatusCode> {
+    let (outcome, page) = run
+        .read(
+            Tool::PurchaseOrderByNumber,
+            json!({"purchase_order_number": number}),
+        )
+        .await?;
+    match outcome {
+        Outcome::Found => {}
+        Outcome::Forbidden => {
+            run.refused("Procurement");
+            return Ok(());
+        }
+        _ => {
+            run.say(
+                format!("There is no purchase order {number} that you may see."),
+                format!("Es gibt keine Bestellung {number}, die Sie sehen dürfen."),
+            );
+            return Ok(());
+        }
+    }
+    let purchase = &page["items"][0];
+    let id = purchase["purchase_order_id"]
+        .as_str()
+        .and_then(|id| Uuid::try_parse(id).ok())
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let state = text(&purchase["state"]).unwrap_or("?");
+    match state {
+        "draft" => {
+            run.say(
+                format!("Purchase order {number} is still a draft; issue it before sending it."),
+                format!("Bestellung {number} ist noch ein Entwurf; bitte zuerst auslösen."),
+            );
+            return Ok(());
+        }
+        "cancelled" => {
+            run.say(
+                format!("Purchase order {number} is cancelled."),
+                format!("Bestellung {number} ist storniert."),
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+    let supplier = &purchase["supplier"];
+    let supplier_id = supplier["id"]
+        .as_str()
+        .and_then(|id| Uuid::try_parse(id).ok())
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let Some((name, code, to, language)) = recipient(run, supplier_id, supplier).await? else {
+        return Ok(());
+    };
+    let (subject, body) = purchase_template(&language, number, &name);
+    run.say(
+        format!(
+            "Send purchase order {number} to {name} ({code}) at {to}: subject \"{subject}\", with the purchase order PDF attached. The mail goes out from the company mailbox and is stored with the purchase order."
+        ),
+        format!(
+            "Bestellung {number} an {name} ({code}) senden, an {to}: Betreff „{subject}“, mit dem Bestell-PDF im Anhang. Die Mail geht aus dem Firmenpostfach und wird bei der Bestellung abgelegt."
+        ),
+    );
+    let reference = json!({"kind": "order-purchase-order", "id": id});
+    run.prepared = Some(Prepared {
+        kind: Kind::PurchaseOrderMail,
+        path: "/v1/documents/mail/outbound".into(),
+        body: json!({
+            "command_id": Uuid::new_v4(),
+            "to": [to],
+            "subject": subject,
+            "text": body,
+            "attachments": [reference],
+            "about": reference,
+        }),
+        summary: String::new(),
+        details: json!({
+            "purchase_order": {"id": id, "purchase_order_number": number, "state": state},
+            "supplier": {"id": supplier_id, "code": code, "name": name},
+            "to": to,
+            "subject": subject,
+            "text": body,
+        }),
+    });
+    Ok(())
+}
+
 pub(super) async fn prepare(run: &mut Run<'_>, number: &str) -> Result<(), StatusCode> {
     let (outcome, page) = run
         .read(Tool::QuotationByNumber, json!({"quotation_number": number}))
@@ -98,37 +288,10 @@ pub(super) async fn prepare(run: &mut Run<'_>, number: &str) -> Result<(), Statu
         .as_str()
         .and_then(|id| Uuid::try_parse(id).ok())
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let (outcome, partner) = run
-        .read(Tool::PartnerGet, json!({"partner_id": customer_id}))
-        .await?;
-    if outcome == Outcome::Forbidden {
-        run.refused("Master Data");
-        return Ok(());
-    }
-    let name = text(&partner["name"])
-        .or_else(|| text(&customer["name"]))
-        .unwrap_or("?")
-        .to_owned();
-    let code = text(&partner["code"])
-        .or_else(|| text(&customer["code"]))
-        .unwrap_or("?")
-        .to_owned();
-    let Some(to) = text(&partner["profile"]["contact"]).and_then(mail_address) else {
-        run.say(
-            format!(
-                "{name} ({code}) has no mail address in its contact. Add one to the partner, then ask again."
-            ),
-            format!(
-                "{name} ({code}) hat keine E-Mail-Adresse im Kontakt. Bitte beim Partner ergänzen und erneut fragen."
-            ),
-        );
+    let Some((name, code, to, language)) = recipient(run, customer_id, customer).await? else {
         return Ok(());
     };
-    let language = text(&partner["profile"]["language"]).unwrap_or(match run.language {
-        Language::German => "de",
-        _ => "en",
-    });
-    let (subject, body) = template(language, number, &name);
+    let (subject, body) = template(&language, number, &name);
     run.say(
         format!(
             "Send quotation {number} to {name} ({code}) at {to}: subject \"{subject}\", with the quotation PDF attached. The mail goes out from the company mailbox and is stored with the quotation."
@@ -187,6 +350,13 @@ mod tests {
         assert_eq!(
             template("en", "SQ-00000012", "Acme").0,
             "Quotation SQ-00000012"
+        );
+        let (subject, text) = purchase_template("de", "PO-00000007", "Lieferant GmbH");
+        assert_eq!(subject, "Bestellung PO-00000007");
+        assert!(text.contains("unsere Bestellung PO-00000007 an Lieferant GmbH"));
+        assert_eq!(
+            purchase_template("en", "PO-00000007", "Acme").0,
+            "Purchase order PO-00000007"
         );
     }
 }

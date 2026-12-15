@@ -254,6 +254,7 @@ impl Grants {
             Catalog::Reorder,
             Catalog::StockPurchase,
             Catalog::QuotationMail,
+            Catalog::PurchaseOrderMail,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;

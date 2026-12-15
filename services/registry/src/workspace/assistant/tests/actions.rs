@@ -112,6 +112,11 @@ fn read(seen: &super::support::Seen) -> (u16, Value) {
             json!({"matches": [{"article_id": ARTICLE_ID, "sku": "NM-1000", "name": "Machine NM"}],
                    "truncated": false}),
         ),
+        "/v1/partners/00000000-0000-4000-8000-0000000000b9" => (
+            200,
+            json!({"id": SUPPLIER_ID, "code": "SUP-WORKS", "name": "Synthetic Supply",
+                   "profile": {"contact": "Max Lieferant, orders@supply.example", "language": "en"}}),
+        ),
         "/v1/partners/00000000-0000-4000-8000-0000000000b1" => (
             200,
             json!({"id": CUSTOMER_ID, "code": "CUST-SYN", "name": "Synthetic Works",
@@ -969,6 +974,59 @@ async fn stock_is_reordered_and_bought_only_after_confirmation() {
     let confirmation = proposal["confirm"].as_str().unwrap();
     assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 201);
     assert_eq!(writes(&owner).len(), 2);
+}
+
+#[tokio::test]
+async fn a_purchase_order_is_mailed_to_the_supplier_only_after_confirmation() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let (status, body) = gateway
+        .ask("Send purchase order PO-00000007 to the supplier")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["answer"],
+        "Send purchase order PO-00000007 to Synthetic Supply (SUP-WORKS) at orders@supply.example: \
+         subject \"Purchase order PO-00000007\", with the purchase order PDF attached. The mail \
+         goes out from the company mailbox and is stored with the purchase order."
+    );
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "purchase_order_mail", "{body}");
+    assert_eq!(proposal["request"]["path"], "/v1/documents/mail/outbound");
+    let request = &proposal["request"]["body"];
+    assert_eq!(request["to"], json!(["orders@supply.example"]));
+    let purchase = json!({"kind": "order-purchase-order", "id": PURCHASE_ORDER_ID});
+    assert_eq!(request["attachments"], json!([purchase]));
+    assert_eq!(request["about"], purchase);
+    assert!(writes(&owner).is_empty());
+
+    let id = proposal["id"].as_str().unwrap();
+    let confirmation = format!("/v1/workspace/proposals/{id}/confirmation");
+    let (status, result) = call(&gateway, "POST", &confirmation, TENANT).await;
+    assert_eq!(status, 201, "{result}");
+    let sent = writes(&owner);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&sent[0].body).unwrap(),
+        *request
+    );
+
+    // The German shape finds the same order; without the mail grant nothing is prepared.
+    let reader = Gateway::start_with_config(
+        &[
+            "procurement.purchase-order.read",
+            "master-data.partner.read",
+        ],
+        config(&owner, None),
+        None,
+    )
+    .await;
+    let (_, body) = reader.ask("Bestellung 7 an den Lieferanten senden").await;
+    assert!(body["proposal"].is_null(), "{body}");
+    assert_eq!(
+        body["answer"],
+        "Sie dürfen keine Bestellungen per E-Mail senden; es fehlt documents.mail.send."
+    );
 }
 
 #[tokio::test]
