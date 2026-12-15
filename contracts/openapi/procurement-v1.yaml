@@ -1125,9 +1125,9 @@ paths:
       operationId: listOrderPurchaseOrders
       description: >
         Requires procurement.purchase-order.read. Purchase orders raised for Sales orders,
-        sorted by ascending purchase order ID. overdue=true selects issued orders whose
-        expected date (UTC) has passed and that are not fully received. Pass next_cursor as
-        after with the same filters.
+        sorted by ascending purchase order ID. overdue=true selects issued or partly received
+        orders whose due date (the confirmed delivery date, else the expected date; UTC) has
+        passed. Pass next_cursor as after with the same filters.
       parameters:
         - { in: query, name: sales_order_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: supplier_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -1209,8 +1209,9 @@ paths:
       operationId: cancelOrderPurchaseOrder
       description: >
         Requires procurement.purchase-order.read and procurement.purchase-order.issue. Cancels a
-        draft or issued order; its quantities count as missing again. A retry of the same
-        command by the same actor returns the cancelled order.
+        draft, issued or partly received order; what was not received counts as missing again.
+        A received order is a conflict. A retry of the same command by the same actor returns
+        the cancelled order.
       requestBody:
         required: true
         content:
@@ -1219,6 +1220,34 @@ paths:
       responses:
         '200':
           description: The cancelled purchase order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderPurchaseOrder' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/order-purchase-orders/{id}/supplier-confirmation:
+    parameters: *orderPurchaseParameters
+    post:
+      operationId: confirmOrderPurchaseOrder
+      description: >
+        Requires procurement.purchase-order.read and procurement.purchase-order.confirmation.write.
+        Records the supplier's order confirmation of an issued or partly received order: the
+        confirmed delivery date, optionally per line, and the supplier's reference. A later
+        confirmation replaces the earlier one. The order is overdue once the latest confirmed
+        date has passed. A retry of the same command by the same actor returns the order; a
+        stale revision or an order that is not open is a conflict.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConfirmOrderPurchaseOrder' }
+      responses:
+        '200':
+          description: The confirmed purchase order.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OrderPurchaseOrder' }
@@ -2488,12 +2517,12 @@ components:
         command_id: { $ref: '#/components/schemas/CanonicalId' }
         purchase_orders: { type: array, items: { $ref: '#/components/schemas/OrderPurchaseOrder' } }
         unresolved: { type: array, items: { $ref: '#/components/schemas/UnresolvedOrderPart' } }
-    OrderPurchaseState: { enum: [draft, issued, cancelled] }
+    OrderPurchaseState: { enum: [draft, issued, partly_received, received, cancelled] }
     OrderPurchaseOrder:
       type: object
       additionalProperties: false
       required: [purchase_order_id, purchase_order_number, sales_order_id, revision, state, supplier, currency,
-                 total, expected_date, overdue, lines, created_at, issued_at, cancellation]
+                 total, expected_date, overdue, lines, created_at, issued_at, confirmation, cancellation]
       properties:
         purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
         purchase_order_number:
@@ -2501,7 +2530,6 @@ components:
           oneOf: [{ $ref: '#/components/schemas/PurchaseOrderNumber' }, { type: 'null' }]
         sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
         revision: { type: integer, minimum: 1 }
-        state: { $ref: '#/components/schemas/OrderPurchaseState' }
         supplier: { $ref: '#/components/schemas/OrderPurchaseSupplier' }
         currency: { $ref: '../schemas/business-values-v1.json#/$defs/Currency' }
         total: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
@@ -2509,7 +2537,16 @@ components:
           type: string
           format: date
           description: Issue date (UTC) plus the longest lead time; for a draft, as if issued on the day it was created.
-        overdue: { type: boolean, description: Issued, the expected date has passed and the goods are not fully received. }
+        overdue:
+          type: boolean
+          description: >
+            Issued or partly received, and the due date (the supplier's latest confirmed delivery
+            date, else expected_date) has passed (UTC).
+        state:
+          $ref: '#/components/schemas/OrderPurchaseState'
+          description: >
+            partly_received and received follow the received quantities Inventory reports.
+            A received order cannot be cancelled.
         lines:
           type: array
           minItems: 1
@@ -2518,12 +2555,30 @@ components:
               - { $ref: '#/components/schemas/OrderPart' }
               - { $ref: '#/components/schemas/PurchaseLineFields' }
               - type: object
-                required: [line_id]
+                required: [line_id, received]
                 properties:
                   line_id: { $ref: '#/components/schemas/CanonicalId' }
+                  received:
+                    $ref: '#/components/schemas/CountQuantity'
+                    description: Received into the warehouse so far, as Inventory reports it.
             unevaluatedProperties: false
         created_at: { type: string, format: date-time }
         issued_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
+        confirmation:
+          description: The supplier's latest order confirmation.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [delivery_date, supplier_reference, lines, confirmed_at]
+              properties:
+                delivery_date: { type: string, format: date }
+                supplier_reference: { oneOf: [{ $ref: '#/components/schemas/SupplierReference' }, { type: 'null' }] }
+                lines:
+                  type: array
+                  maxItems: 50
+                  items: { $ref: '#/components/schemas/ConfirmedLineDate' }
+                confirmed_at: { type: string, format: date-time }
+            - { type: 'null' }
         cancellation:
           oneOf:
             - type: object
@@ -2540,6 +2595,28 @@ components:
       properties:
         command_id: { $ref: '#/components/schemas/CanonicalId' }
         expected_revision: { type: integer, minimum: 1 }
+    SupplierReference: { type: string, minLength: 1, maxLength: 64, pattern: '^\S(?:[^\x00-\x1f\x7f]*\S)?(?![\s\S])' }
+    ConfirmedLineDate:
+      type: object
+      additionalProperties: false
+      required: [line_id, delivery_date]
+      properties:
+        line_id: { $ref: '#/components/schemas/CanonicalId' }
+        delivery_date: { type: string, format: date }
+    ConfirmOrderPurchaseOrder:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_revision, delivery_date]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { type: integer, minimum: 1 }
+        delivery_date: { type: string, format: date, description: The date the supplier confirmed for the whole order. }
+        supplier_reference: { $ref: '#/components/schemas/SupplierReference' }
+        lines:
+          type: array
+          maxItems: 50
+          description: Line dates that differ from delivery_date; each line of this order at most once.
+          items: { $ref: '#/components/schemas/ConfirmedLineDate' }
     CancelOrderPurchaseOrder:
       type: object
       additionalProperties: false

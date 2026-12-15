@@ -482,6 +482,11 @@ jobs:
       - run: python3 tests/integration/sales_quotations.py
       - name: Buy the missing parts of a confirmed order from preferred suppliers
         run: python3 tests/integration/order_purchasing.py
+      - name: Receive purchase orders and allocate the goods to waiting orders
+        run: |
+          docker compose -f compose.yaml -f compose.delivery.yaml -f compose.manufacturing.yaml -f compose.sales.yaml -f compose.sales-events.yaml -f compose.inventory.yaml -f compose.procurement.yaml -f compose.procurement-approvals.yaml \
+            up --no-build -d inventory-purchase-worker inventory-purchase-relay procurement-relay procurement-purchase-receipts
+          python3 tests/integration/goods_receipt.py
       - name: Save trusted npm download cache
         if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

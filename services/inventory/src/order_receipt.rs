@@ -1,0 +1,1004 @@
+//! Goods receipt for purchase orders raised for Sales orders.
+//!
+//! Procurement announces each issued purchase order (`purchase-order.issued.v1`); Inventory
+//! keeps it as the goods it expects, line by line, in its one warehouse. A receipt command
+//! books full or partial line quantities into stock and, in the same transaction, allocates
+//! the free stock of each received article to the Sales order lines still waiting for it:
+//! earliest requested delivery date first (orders without a date last), then the earliest
+//! reservation, then order and line ID. Receiving more than is still open on a line is
+//! rejected; a cancelled purchase order receives nothing more. The receipt and its
+//! `purchase-receipt.recorded.v1` event commit together; the relay publishes the event so
+//! Procurement can record the received quantities.
+//!
+//! This replaces nothing of the plan-based receipt in `receipt` (preview builds only), which
+//! books against the older plan-based purchase orders and can go with them (#663, #633).
+pub(crate) mod events;
+pub(crate) mod http;
+
+use crate::{legacy_stock, preview, sales_order, stock_admission, values::count_unit};
+use erp4us_values::{Decimal, Quantity};
+use futures_util::{FutureExt, TryStreamExt};
+use mongodb::{
+    ClientSession, Collection, Database, IndexModel,
+    bson::{self, Bson, DateTime, Document, doc},
+    error::{Error, Result},
+    options::IndexOptions,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+const ORDERS: &str = "purchase_order_receipts";
+const RECEIPTS: &str = "purchase_receipts";
+const INBOX: &str = "purchase_order_inbox";
+/// Bound on one line quantity; far above any real order and within `i32` stock balances.
+pub(crate) const MAX_PIECES: i32 = 1_000_000;
+/// A Sales order has at most 50 lines, so its purchase orders have at most 50.
+pub(crate) const MAX_LINES: usize = 50;
+/// Bound on the waiting order lines read for one article.
+const MAX_WAITING: i64 = 500;
+const SCHEMA_VERSION: i32 = 1;
+
+/// Why a receipt is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Rejected {
+    /// No issued purchase order with this ID in the caller's scope.
+    NotFound,
+    /// The order is cancelled, or the command ID was used for another receipt.
+    Conflict,
+    /// A line is not on the order or more than its open quantity would be received.
+    OverReceipt,
+    /// A stored row does not have the shape Inventory writes.
+    Inconsistent,
+}
+
+fn reject(rule: Rejected) -> Error {
+    Error::custom(rule)
+}
+
+pub(crate) fn pieces(value: i32) -> Option<Quantity> {
+    let value = Decimal::new(i128::from(value), 0).ok()?;
+    Some(Quantity::new(value, count_unit().parse().ok()?))
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OrderKey {
+    #[serde(with = "uuid::serde::hyphenated")]
+    tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    organization_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    purchase_order_id: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReceiptKey {
+    #[serde(with = "uuid::serde::hyphenated")]
+    tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    organization_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    receipt_id: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OrderState {
+    /// Issued; goods are expected.
+    Open,
+    /// Every line is received in full.
+    Received,
+    /// Cancelled by Procurement; nothing more is received.
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpectedLine {
+    #[serde(with = "uuid::serde::hyphenated")]
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    /// The warehouse stock the line is received into.
+    stock: Document,
+    ordered: i32,
+    received: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Cancellation {
+    reason: String,
+    #[serde(with = "uuid::serde::hyphenated")]
+    message_id: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OutboxEvent {
+    #[serde(with = "uuid::serde::hyphenated")]
+    message_id: Uuid,
+    envelope_json: String,
+    pending: bool,
+}
+
+/// A purchase order as Inventory expects it. A cancellation that arrives before the issue is
+/// kept as a record without lines, so the late issue is ignored.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpectedOrder {
+    #[serde(rename = "_id")]
+    key: OrderKey,
+    #[serde(default)]
+    purchase_order_number: Option<String>,
+    #[serde(default, with = "optional_id")]
+    sales_order_id: Option<Uuid>,
+    #[serde(default)]
+    expected_date: Option<String>,
+    /// The Procurement revision of the last applied event.
+    revision: i64,
+    state: OrderState,
+    #[serde(default)]
+    lines: Vec<ExpectedLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancellation: Option<Cancellation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<OutboxEvent>,
+    schema_version: i32,
+}
+
+mod optional_id {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use uuid::Uuid;
+
+    pub fn serialize<S: Serializer>(id: &Option<Uuid>, output: S) -> Result<S::Ok, S::Error> {
+        match id {
+            Some(id) => output.serialize_str(&id.hyphenated().to_string()),
+            None => output.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Uuid>, D::Error> {
+        Option::<String>::deserialize(input)?
+            .map(|id| Uuid::parse_str(&id).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
+impl ExpectedOrder {
+    fn consistent(&self) -> bool {
+        self.schema_version == SCHEMA_VERSION
+            && self
+                .lines
+                .iter()
+                .all(|line| (0..=line.ordered).contains(&line.received) && line.ordered > 0)
+            && (self.state != OrderState::Received
+                || (!self.lines.is_empty()
+                    && self.lines.iter().all(|line| line.received == line.ordered)))
+            && (self.state == OrderState::Cancelled) == self.cancellation.is_some()
+    }
+}
+
+/// One line of a receipt command.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReceivedQuantity {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub line_id: Uuid,
+    pub quantity: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReceiptLine {
+    #[serde(with = "uuid::serde::hyphenated")]
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    quantity: i32,
+    received_total: i32,
+    ordered: i32,
+}
+
+/// Received stock given to a waiting Sales order line.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Allocation {
+    #[serde(with = "uuid::serde::hyphenated")]
+    sales_order_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    quantity: i32,
+    delivery_date: Option<String>,
+}
+
+/// A recorded receipt: the command, what it booked and where the stock went.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Receipt {
+    #[serde(rename = "_id")]
+    key: ReceiptKey,
+    #[serde(with = "uuid::serde::hyphenated")]
+    purchase_order_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    actor_id: Uuid,
+    request: Vec<ReceivedQuantity>,
+    lines: Vec<ReceiptLine>,
+    allocations: Vec<Allocation>,
+    #[serde(with = "uuid::serde::hyphenated")]
+    message_id: Uuid,
+    recorded_at: DateTime,
+    schema_version: i32,
+}
+
+fn orders(db: &Database) -> Collection<ExpectedOrder> {
+    db.collection(ORDERS)
+}
+
+fn receipts(db: &Database) -> Collection<Receipt> {
+    db.collection(RECEIPTS)
+}
+
+fn order_key(tenant: Uuid, organization: Uuid, purchase_order_id: Uuid) -> Result<Bson> {
+    bson::to_bson(&OrderKey {
+        tenant_id: tenant,
+        organization_id: organization,
+        purchase_order_id,
+    })
+    .map_err(Error::custom)
+}
+
+/// Indexes for receipts by order and for the relay.
+pub(crate) async fn indexes(db: &Database) -> Result<()> {
+    orders(db)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"_id.tenantId": 1, "events.pending": 1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"events.pending": true})
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"_id.tenantId": 1, "_id.organizationId": 1, "lines.stock": 1})
+                .build(),
+        ])
+        .await?;
+    receipts(db)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {
+                    "_id.tenantId": 1, "_id.organizationId": 1, "purchaseOrderId": 1, "recordedAt": 1,
+                })
+                .build(),
+        )
+        .await?;
+    Ok(())
+}
+
+/// A purchase order event as Inventory applies it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PurchaseFact {
+    Issued {
+        purchase_order_id: Uuid,
+        number: String,
+        revision: i64,
+        sales_order_id: Uuid,
+        expected_date: String,
+        /// Line ID, SKU, product revision and ordered pieces.
+        lines: Vec<(Uuid, String, Option<String>, i32)>,
+    },
+    Cancelled {
+        purchase_order_id: Uuid,
+        number: String,
+        revision: i64,
+        reason: String,
+    },
+}
+
+impl PurchaseFact {
+    fn purchase_order_id(&self) -> Uuid {
+        match self {
+            Self::Issued {
+                purchase_order_id, ..
+            }
+            | Self::Cancelled {
+                purchase_order_id, ..
+            } => *purchase_order_id,
+        }
+    }
+
+    fn revision(&self) -> i64 {
+        match self {
+            Self::Issued { revision, .. } | Self::Cancelled { revision, .. } => *revision,
+        }
+    }
+
+    fn intent(&self) -> Document {
+        let kind = match self {
+            Self::Issued { .. } => "issued",
+            Self::Cancelled { .. } => "cancelled",
+        };
+        doc! {
+            "kind": kind, "purchaseOrderId": self.purchase_order_id().to_string(),
+            "revision": self.revision(),
+        }
+    }
+}
+
+/// What applying a purchase order event did.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Applied {
+    Applied,
+    /// Already applied, or older than what is applied.
+    Ignored,
+}
+
+/// The same message ID arrived with another content.
+#[derive(Debug)]
+pub(crate) struct ConflictingMessage;
+
+/// Applies one purchase order event once.
+pub(crate) async fn apply(
+    db: &Database,
+    warehouse: preview::Warehouse,
+    message_id: Uuid,
+    fact: &PurchaseFact,
+) -> Result<Applied> {
+    stock_admission::transaction(db, (db, warehouse, message_id, fact), |session, ctx| {
+        apply_once(session, *ctx).boxed()
+    })
+    .await
+}
+
+async fn apply_once(
+    session: &mut ClientSession,
+    (db, warehouse, message_id, fact): (&Database, preview::Warehouse, Uuid, &PurchaseFact),
+) -> Result<Applied> {
+    let mut inbox_key = preview::scoped(warehouse.tenant, warehouse.organization);
+    inbox_key.insert("messageId", message_id.to_string());
+    let inbox = db.collection::<Document>(INBOX);
+    let intent = fact.intent();
+    if let Some(seen) = inbox
+        .find_one(doc! {"_id": &inbox_key})
+        .session(&mut *session)
+        .await?
+    {
+        if seen.get_document("intent") == Ok(&intent) {
+            return Ok(Applied::Ignored);
+        }
+        return Err(Error::custom(ConflictingMessage));
+    }
+    let key = order_key(
+        warehouse.tenant,
+        warehouse.organization,
+        fact.purchase_order_id(),
+    )?;
+    let record = orders(db)
+        .find_one(doc! {"_id": &key})
+        .session(&mut *session)
+        .await?;
+    let outcome = match (fact, record) {
+        (_, Some(record)) if record.revision >= fact.revision() => Applied::Ignored,
+        // An order is issued once; a later issue of the same order is not a new order.
+        (PurchaseFact::Issued { .. }, Some(_)) => Applied::Ignored,
+        (
+            PurchaseFact::Issued {
+                purchase_order_id,
+                number,
+                revision,
+                sales_order_id,
+                expected_date,
+                lines,
+            },
+            None,
+        ) => {
+            let record = ExpectedOrder {
+                key: OrderKey {
+                    tenant_id: warehouse.tenant,
+                    organization_id: warehouse.organization,
+                    purchase_order_id: *purchase_order_id,
+                },
+                purchase_order_number: Some(number.clone()),
+                sales_order_id: Some(*sales_order_id),
+                expected_date: Some(expected_date.clone()),
+                revision: *revision,
+                state: OrderState::Open,
+                lines: lines
+                    .iter()
+                    .map(|(line_id, sku, revision, ordered)| ExpectedLine {
+                        line_id: *line_id,
+                        sku: sku.clone(),
+                        product_revision: revision.clone(),
+                        stock: warehouse.stock_key(sku, revision.as_deref()),
+                        ordered: *ordered,
+                        received: 0,
+                    })
+                    .collect(),
+                cancellation: None,
+                events: Vec::new(),
+                schema_version: SCHEMA_VERSION,
+            };
+            orders(db)
+                .insert_one(&record)
+                .session(&mut *session)
+                .await
+                .map_err(stock_admission::retry_first_write)?;
+            Applied::Applied
+        }
+        (
+            PurchaseFact::Cancelled {
+                number,
+                revision,
+                reason,
+                ..
+            },
+            record,
+        ) => {
+            let cancellation = bson::to_bson(&Cancellation {
+                reason: reason.clone(),
+                message_id,
+            })
+            .map_err(Error::custom)?;
+            let mut set = doc! {
+                "state": "cancelled", "revision": revision, "cancellation": cancellation,
+                "updatedAt": DateTime::now(),
+            };
+            if record.is_none() {
+                set.insert("purchaseOrderNumber", number.clone());
+                set.insert("schemaVersion", SCHEMA_VERSION);
+                set.insert("lines", Bson::Array(Vec::new()));
+            }
+            orders(db)
+                .update_one(doc! {"_id": &key}, doc! {"$set": set})
+                .upsert(true)
+                .session(&mut *session)
+                .await
+                .map_err(stock_admission::retry_first_write)?;
+            Applied::Applied
+        }
+    };
+    let name = match outcome {
+        Applied::Applied => "applied",
+        Applied::Ignored => "ignored",
+    };
+    inbox
+        .insert_one(doc! {
+            "_id": inbox_key, "intent": intent, "outcome": name,
+            "processedAt": DateTime::now(), "schemaVersion": SCHEMA_VERSION,
+        })
+        .session(session)
+        .await
+        .map_err(stock_admission::retry_first_write)?;
+    Ok(outcome)
+}
+
+/// A Sales order line waiting for stock of one article.
+#[derive(Clone, Debug, PartialEq)]
+struct Waiting {
+    row: usize,
+    order_id: Uuid,
+    line_id: Uuid,
+    delivery_date: Option<String>,
+    reserved_since: i64,
+    outstanding: i32,
+}
+
+/// Who is served first: the earliest delivery date (none last), then the earliest
+/// reservation, then order and line ID.
+fn priority(waiting: &mut [Waiting]) {
+    waiting.sort_by(|a, b| {
+        (
+            a.delivery_date.is_none(),
+            &a.delivery_date,
+            a.reserved_since,
+        )
+            .cmp(&(
+                b.delivery_date.is_none(),
+                &b.delivery_date,
+                b.reserved_since,
+            ))
+            .then_with(|| (a.order_id, a.line_id).cmp(&(b.order_id, b.line_id)))
+    });
+}
+
+/// How much of `free` each waiting line gets, in priority order.
+fn share(mut free: i32, waiting: &mut [Waiting]) -> Vec<(usize, i32)> {
+    priority(waiting);
+    let mut takes = Vec::new();
+    for (index, line) in waiting.iter().enumerate() {
+        if free == 0 {
+            break;
+        }
+        let take = free.min(line.outstanding);
+        if take > 0 {
+            takes.push((index, take));
+            free -= take;
+        }
+    }
+    takes
+}
+
+fn row_ids(row: &Document) -> Option<(Uuid, Uuid)> {
+    let key = row.get_document("_id").ok()?;
+    Some((
+        Uuid::parse_str(key.get_str("orderId").ok()?).ok()?,
+        Uuid::parse_str(key.get_str("lineId").ok()?).ok()?,
+    ))
+}
+
+/// Requested delivery dates of the given Sales orders, as Inventory last applied them.
+async fn delivery_dates(
+    db: &Database,
+    tenant: Uuid,
+    organization: Uuid,
+    order_ids: impl Iterator<Item = Uuid>,
+    session: Option<&mut ClientSession>,
+) -> Result<HashMap<Uuid, Option<String>>> {
+    let ids: Vec<Bson> = order_ids
+        .map(|id| {
+            let mut key = preview::scoped(tenant, organization);
+            key.insert("orderId", id.to_string());
+            Bson::Document(key)
+        })
+        .collect();
+    let filter = doc! {"_id": {"$in": ids}};
+    let collection = db.collection::<Document>("sales_orders");
+    let records: Vec<Document> = match session {
+        Some(session) => {
+            collection
+                .find(filter)
+                .session(&mut *session)
+                .await?
+                .stream(&mut *session)
+                .try_collect()
+                .await?
+        }
+        None => collection.find(filter).await?.try_collect().await?,
+    };
+    Ok(records
+        .iter()
+        .filter_map(|record| {
+            let id =
+                Uuid::parse_str(record.get_document("_id").ok()?.get_str("orderId").ok()?).ok()?;
+            Some((id, record.get_str("deliveryDate").ok().map(str::to_owned)))
+        })
+        .collect())
+}
+
+/// Open reservation rows of Sales order lines on this stock.
+fn waiting_filter(stock: &Document, short_only: bool) -> Document {
+    let mut filter = doc! {
+        "stock": stock, "sourceEventId": {"$exists": true}, "cancellation": {"$exists": false},
+    };
+    if short_only {
+        filter.insert("outstanding", doc! {"$gt": 0});
+    }
+    filter
+}
+
+fn waiting_lines(rows: &[Document], dates: &HashMap<Uuid, Option<String>>) -> Result<Vec<Waiting>> {
+    let mut waiting = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        // A line that warehouse work holds is not changed here.
+        if !sales_order::plain(row) {
+            continue;
+        }
+        let (order_id, line_id) = row_ids(row).ok_or_else(|| reject(Rejected::Inconsistent))?;
+        waiting.push(Waiting {
+            row: index,
+            order_id,
+            line_id,
+            delivery_date: dates.get(&order_id).cloned().flatten(),
+            reserved_since: row
+                .get_datetime("createdAt")
+                .map(|at| at.timestamp_millis())
+                .unwrap_or(i64::MAX),
+            outstanding: row
+                .get_i32("outstanding")
+                .map_err(|_| reject(Rejected::Inconsistent))?,
+        });
+    }
+    Ok(waiting)
+}
+
+/// Books `quantity` of one line into its stock and allocates the free stock to waiting
+/// Sales order lines. Returns the allocations.
+async fn book(
+    session: &mut ClientSession,
+    db: &Database,
+    scope: erp4us_identity::Scope,
+    line: &ExpectedLine,
+    quantity: i32,
+) -> Result<Vec<Allocation>> {
+    let stock = &line.stock;
+    for (field, expected) in [
+        ("tenantId", scope.tenant),
+        ("organizationId", scope.organization),
+    ] {
+        if stock.get_str(field) != Ok(expected.to_string().as_str()) {
+            return Err(reject(Rejected::Inconsistent));
+        }
+    }
+    stock_admission::legacy(db, stock, session).await?;
+    let balances = db.collection::<Document>("balances");
+    let balance = match balances
+        .find_one(doc! {"_id": stock})
+        .session(&mut *session)
+        .await?
+    {
+        Some(balance) => balance,
+        None => {
+            // The first receipt of an article opens its stock.
+            let balance = doc! {
+                "_id": stock, "available": 0, "expected": 0, "onHand": 0,
+                "schemaVersion": SCHEMA_VERSION,
+            };
+            balances
+                .insert_one(&balance)
+                .session(&mut *session)
+                .await
+                .map_err(stock_admission::retry_first_write)?;
+            balance
+        }
+    };
+    let available =
+        legacy_stock::available(&balance).map_err(|_| reject(Rejected::Inconsistent))?;
+    let mut free = available
+        .checked_add(quantity)
+        .filter(|free| *free <= i32::MAX / 2)
+        .ok_or_else(|| reject(Rejected::OverReceipt))?;
+    let rows: Vec<Document> = preview::reservations(db)
+        .find(waiting_filter(stock, true))
+        .limit(MAX_WAITING)
+        .session(&mut *session)
+        .await?
+        .stream(&mut *session)
+        .try_collect()
+        .await?;
+    let order_ids: Vec<Uuid> = rows
+        .iter()
+        .filter_map(|row| row_ids(row).map(|ids| ids.0))
+        .collect();
+    let dates = delivery_dates(
+        db,
+        scope.tenant,
+        scope.organization,
+        order_ids.into_iter(),
+        Some(&mut *session),
+    )
+    .await?;
+    let mut waiting = waiting_lines(&rows, &dates)?;
+    let mut allocations = Vec::new();
+    for (index, take) in share(free, &mut waiting) {
+        let line_waiting = &waiting[index];
+        let row = &rows[line_waiting.row];
+        let reserved = row
+            .get_i32("reserved")
+            .map_err(|_| reject(Rejected::Inconsistent))?;
+        let outstanding = line_waiting.outstanding;
+        let mut filter = doc! {"_id": row.get("_id")};
+        for field in ["requested", "reserved", "outstanding"] {
+            filter.insert(
+                field,
+                row.get_i32(field)
+                    .map_err(|_| reject(Rejected::Inconsistent))?,
+            );
+        }
+        let result = preview::reservations(db)
+            .update_one(
+                filter,
+                doc! {"$set": {
+                    "reserved": reserved + take, "outstanding": outstanding - take,
+                    "updatedAt": DateTime::now(),
+                }},
+            )
+            .session(&mut *session)
+            .await?;
+        if result.matched_count != 1 {
+            return Err(Error::custom("reservation changed during the receipt"));
+        }
+        free -= take;
+        allocations.push(Allocation {
+            sales_order_id: line_waiting.order_id,
+            line_id: line_waiting.line_id,
+            sku: line.sku.clone(),
+            product_revision: line.product_revision.clone(),
+            quantity: take,
+            delivery_date: line_waiting.delivery_date.clone(),
+        });
+    }
+    let mut update = doc! {"$set": {"available": free}};
+    // A pool that tracks physical stock counts the goods on hand as well.
+    if balance.contains_key("onHand") {
+        update.insert("$inc", doc! {"onHand": quantity});
+    }
+    let result = balances
+        .update_one(doc! {"_id": stock, "available": available}, update)
+        .session(&mut *session)
+        .await?;
+    if result.matched_count != 1 {
+        return Err(Error::custom("stock balance changed during the receipt"));
+    }
+    Ok(allocations)
+}
+
+/// The command as the API receives it, validated.
+pub(crate) struct Command {
+    pub scope: erp4us_identity::Scope,
+    pub purchase_order_id: Uuid,
+    pub receipt_id: Uuid,
+    pub lines: Vec<ReceivedQuantity>,
+}
+
+/// Books a receipt once. Returns the receipt and whether this call recorded it.
+pub(crate) async fn receive(db: &Database, command: &Command) -> Result<(http::ReceiptView, bool)> {
+    let (receipt, created) =
+        stock_admission::transaction(db, (db, command), |session, (db, command)| {
+            receive_once(session, db, command).boxed()
+        })
+        .await?;
+    let number = orders(db)
+        .find_one(doc! {"_id": order_key(
+            command.scope.tenant,
+            command.scope.organization,
+            command.purchase_order_id,
+        )?})
+        .await?
+        .and_then(|order| order.purchase_order_number);
+    let view =
+        http::ReceiptView::of(&receipt, number).ok_or_else(|| reject(Rejected::Inconsistent))?;
+    Ok((view, created))
+}
+
+fn receipt_key(command: &Command) -> Result<Bson> {
+    bson::to_bson(&ReceiptKey {
+        tenant_id: command.scope.tenant,
+        organization_id: command.scope.organization,
+        receipt_id: command.receipt_id,
+    })
+    .map_err(Error::custom)
+}
+
+async fn receive_once(
+    session: &mut ClientSession,
+    db: &Database,
+    command: &Command,
+) -> Result<(Receipt, bool)> {
+    let scope = command.scope;
+    let key = receipt_key(command)?;
+    if let Some(receipt) = receipts(db)
+        .find_one(doc! {"_id": &key})
+        .session(&mut *session)
+        .await?
+    {
+        if receipt.purchase_order_id != command.purchase_order_id
+            || receipt.actor_id != scope.actor
+            || receipt.request != command.lines
+        {
+            return Err(reject(Rejected::Conflict));
+        }
+        return Ok((receipt, false));
+    }
+    let order_key = order_key(scope.tenant, scope.organization, command.purchase_order_id)?;
+    let mut order = orders(db)
+        .find_one(doc! {"_id": &order_key})
+        .session(&mut *session)
+        .await?
+        .ok_or_else(|| reject(Rejected::NotFound))?;
+    if !order.consistent() {
+        return Err(reject(Rejected::Inconsistent));
+    }
+    if order.lines.is_empty() {
+        return Err(reject(Rejected::NotFound));
+    }
+    if order.state == OrderState::Cancelled {
+        return Err(reject(Rejected::Conflict));
+    }
+    let mut lines = Vec::with_capacity(command.lines.len());
+    let mut allocations = Vec::new();
+    for received in &command.lines {
+        let line = order
+            .lines
+            .iter_mut()
+            .find(|line| line.line_id == received.line_id)
+            .ok_or_else(|| reject(Rejected::OverReceipt))?;
+        let total = line
+            .received
+            .checked_add(received.quantity)
+            .filter(|total| *total <= line.ordered)
+            .ok_or_else(|| reject(Rejected::OverReceipt))?;
+        allocations.extend(book(session, db, scope, line, received.quantity).await?);
+        line.received = total;
+        lines.push(ReceiptLine {
+            line_id: line.line_id,
+            sku: line.sku.clone(),
+            product_revision: line.product_revision.clone(),
+            quantity: received.quantity,
+            received_total: total,
+            ordered: line.ordered,
+        });
+    }
+    let state = if order.lines.iter().all(|line| line.received == line.ordered) {
+        OrderState::Received
+    } else {
+        OrderState::Open
+    };
+    let event = events::recorded(
+        scope,
+        events::PurchaseReceiptRecorded {
+            receipt_id: command.receipt_id,
+            purchase_order_id: command.purchase_order_id,
+            lines: lines
+                .iter()
+                .map(|line| {
+                    Ok(events::RecordedLine {
+                        line_id: line.line_id,
+                        sku: line.sku.clone(),
+                        product_revision: line.product_revision.clone(),
+                        quantity: pieces(line.quantity)
+                            .ok_or_else(|| reject(Rejected::Inconsistent))?,
+                        received_total: pieces(line.received_total)
+                            .ok_or_else(|| reject(Rejected::Inconsistent))?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        },
+    )
+    .map_err(Error::custom)?;
+    let outbox = OutboxEvent {
+        message_id: event.message_id,
+        envelope_json: serde_json::to_string(&event).map_err(Error::custom)?,
+        pending: true,
+    };
+    let result = orders(db)
+        .update_one(
+            doc! {"_id": &order_key, "state": "open"},
+            doc! {
+                "$set": {
+                    "lines": bson::to_bson(&order.lines).map_err(Error::custom)?,
+                    "state": bson::to_bson(&state).map_err(Error::custom)?,
+                    "updatedAt": DateTime::now(),
+                },
+                "$push": {"events": bson::to_bson(&outbox).map_err(Error::custom)?},
+            },
+        )
+        .session(&mut *session)
+        .await?;
+    if result.matched_count != 1 {
+        // Fully received meanwhile: nothing is open any more.
+        return Err(reject(Rejected::OverReceipt));
+    }
+    let receipt = Receipt {
+        key: ReceiptKey {
+            tenant_id: scope.tenant,
+            organization_id: scope.organization,
+            receipt_id: command.receipt_id,
+        },
+        purchase_order_id: command.purchase_order_id,
+        actor_id: scope.actor,
+        request: command.lines.clone(),
+        lines,
+        allocations,
+        message_id: event.message_id,
+        recorded_at: DateTime::now(),
+        schema_version: SCHEMA_VERSION,
+    };
+    receipts(db)
+        .insert_one(&receipt)
+        .session(&mut *session)
+        .await
+        .map_err(stock_admission::retry_first_write)?;
+    Ok((receipt, true))
+}
+
+/// The purchase order with the oldest unpublished receipt event in the tenant.
+async fn next_event(db: &Database, tenant: Uuid) -> Result<Option<ExpectedOrder>> {
+    orders(db)
+        .find_one(doc! {"_id.tenantId": tenant.to_string(), "events.pending": true})
+        .await
+}
+
+async fn mark_sent(db: &Database, order: &ExpectedOrder, message_id: Uuid) -> Result<()> {
+    orders(db)
+        .update_one(
+            doc! {
+                "_id": bson::to_bson(&order.key).map_err(Error::custom)?,
+                "events": {"$elemMatch": {"messageId": message_id.to_string(), "pending": true}},
+            },
+            doc! {"$set": {"events.$.pending": false, "events.$.publishedAt": DateTime::now()}},
+        )
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn waiting(
+        row: usize,
+        order: u128,
+        date: Option<&str>,
+        since: i64,
+        outstanding: i32,
+    ) -> Waiting {
+        Waiting {
+            row,
+            order_id: Uuid::from_u128(order),
+            line_id: Uuid::from_u128(100 + order),
+            delivery_date: date.map(str::to_owned),
+            reserved_since: since,
+            outstanding,
+        }
+    }
+
+    #[test]
+    fn received_stock_goes_to_the_earliest_delivery_date_first() {
+        let mut lines = vec![
+            waiting(0, 1, None, 1, 4),
+            waiting(1, 2, Some("2027-03-01"), 5, 2),
+            waiting(2, 3, Some("2027-02-01"), 9, 3),
+            waiting(3, 4, Some("2027-02-01"), 2, 1),
+        ];
+        let takes = share(5, &mut lines);
+        let served: Vec<_> = takes
+            .iter()
+            .map(|(index, take)| (lines[*index].order_id.as_u128(), *take))
+            .collect();
+        // Same date: the earlier reservation first; no date last.
+        assert_eq!(served, [(4, 1), (3, 3), (2, 1)]);
+        assert!(share(0, &mut lines).is_empty());
+        let all = share(100, &mut lines);
+        assert_eq!(all.iter().map(|(_, take)| take).sum::<i32>(), 10);
+    }
+
+    #[test]
+    fn expected_orders_are_consistent_or_unavailable() {
+        let line = ExpectedLine {
+            line_id: Uuid::from_u128(6),
+            sku: "MB-GUIDE".into(),
+            product_revision: Some("A".into()),
+            stock: doc! {"tenantId": "t"},
+            ordered: 5,
+            received: 2,
+        };
+        let mut order = ExpectedOrder {
+            key: OrderKey {
+                tenant_id: Uuid::from_u128(1),
+                organization_id: Uuid::from_u128(2),
+                purchase_order_id: Uuid::from_u128(3),
+            },
+            purchase_order_number: Some("PO-00000042".into()),
+            sales_order_id: Some(Uuid::from_u128(4)),
+            expected_date: Some("2027-01-03".into()),
+            revision: 2,
+            state: OrderState::Open,
+            lines: vec![line],
+            cancellation: None,
+            events: Vec::new(),
+            schema_version: SCHEMA_VERSION,
+        };
+        assert!(order.consistent());
+        let stored = bson::to_document(&order).unwrap();
+        assert_eq!(
+            stored
+                .get_document("_id")
+                .unwrap()
+                .get_str("purchaseOrderId"),
+            Ok(Uuid::from_u128(3).to_string().as_str())
+        );
+        assert_eq!(bson::from_document::<ExpectedOrder>(stored).unwrap(), order);
+        order.state = OrderState::Received;
+        assert!(!order.consistent());
+        order.lines[0].received = 5;
+        assert!(order.consistent());
+        order.lines[0].received = 6;
+        assert!(!order.consistent());
+    }
+}

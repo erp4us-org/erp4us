@@ -71,3 +71,29 @@ services:
         condition: service_completed_successfully
       procurement-consumer-init:
         condition: service_completed_successfully
+  procurement-relay:
+    <<: *procurement
+    command: ["relay"]
+    restart: on-failure
+    environment:
+      <<: [*procurement-scope, *procurement-env]
+      NATS_URL: nats://nats:4222
+      NATS_PASSWORD: ${DEV_NATS_PROCUREMENT_RELAY_PASSWORD:?Generate a local Procurement relay password}
+    depends_on:
+      procurement-db-init:
+        condition: service_completed_successfully
+      delivery-init:
+        condition: service_completed_successfully
+  procurement-purchase-receipts:
+    <<: *procurement
+    command: ["consume-purchase-receipts"]
+    restart: on-failure
+    environment:
+      <<: [*procurement-scope, *procurement-env]
+      NATS_URL: nats://nats:4222
+      NATS_PASSWORD: ${DEV_NATS_PROCUREMENT_PASSWORD:?Generate a local Procurement consumer password}
+    depends_on:
+      procurement-db-init:
+        condition: service_completed_successfully
+      procurement-consumer-init:
+        condition: service_completed_successfully

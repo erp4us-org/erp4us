@@ -33,6 +33,8 @@ pub(crate) struct Coverage {
     sales_revision: Option<i64>,
     /// A later Sales change that could not be applied yet (a line is held by warehouse work).
     blocked: bool,
+    /// The requested delivery date; received goods go to the earliest date first.
+    delivery_date: Option<String>,
     lines: Vec<Line>,
 }
 
@@ -194,11 +196,16 @@ pub(crate) async fn get(
         }
     }
     let (order_state, sales_revision, blocked) = order_state(record.as_ref());
+    let delivery_date = record
+        .as_ref()
+        .and_then(|record| record.get_str("deliveryDate").ok())
+        .map(str::to_owned);
     Ok(Json(Coverage {
         order_id,
         state: order_state,
         sales_revision,
         blocked,
+        delivery_date,
         lines,
     }))
 }

@@ -1,0 +1,617 @@
+//! Purchase order events Inventory reads, the receipt event it publishes, the durable
+//! consumer of the one and the relay of the other.
+use super::{Applied, ConflictingMessage, MAX_LINES, MAX_PIECES, PurchaseFact};
+use crate::{
+    consumer::valid_date,
+    preview::{self, Warehouse},
+    values::counted,
+};
+use erp4us_messaging::{
+    AckKind, Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, HeaderMap,
+    Kind, Layer, Route, Scope, Version, consumer, stream,
+};
+use erp4us_values::Quantity;
+use futures_util::StreamExt;
+use mongodb::bson::{DateTime, Document, doc};
+use serde::{Deserialize, Serialize};
+use std::{io, time::Duration};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::time::{sleep, timeout};
+use uuid::Uuid;
+
+const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
+const DURABLE: &str = "inventory-purchase-orders-v1";
+const PROCUREMENT: &str = "erp4us.procurement";
+const SOURCE: &str = "erp4us.inventory";
+const ACK_WAIT: Duration = Duration::from_secs(30);
+const RETRY: [u64; 4] = [1, 2, 4, 8];
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn valid_item(sku: &str, revision: Option<&str>) -> bool {
+    erp4us_article_code::is_valid(sku)
+        && revision.is_none_or(|revision| {
+            (1..=32).contains(&revision.len())
+                && revision
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+fn valid_number(number: &str) -> bool {
+    (1..=32).contains(&number.len())
+        && number
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn unique(ids: &[Uuid]) -> bool {
+    ids.iter()
+        .enumerate()
+        .all(|(index, id)| !ids[..index].contains(id))
+}
+
+/// One line of an issued purchase order.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct IssuedLine {
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    quantity: Quantity,
+}
+
+/// `procurement.event.purchase-order.issued.v1`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PurchaseOrderIssued {
+    purchase_order_id: Uuid,
+    purchase_order_number: String,
+    revision: i64,
+    sales_order_id: Uuid,
+    supplier_id: Uuid,
+    expected_date: String,
+    lines: Vec<IssuedLine>,
+}
+
+/// `procurement.event.purchase-order.cancelled.v1`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PurchaseOrderCancelled {
+    purchase_order_id: Uuid,
+    purchase_order_number: String,
+    revision: i64,
+    reason: String,
+}
+
+/// One received line: this receipt's quantity and the line's running total.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RecordedLine {
+    pub line_id: Uuid,
+    pub sku: String,
+    pub product_revision: Option<String>,
+    pub quantity: Quantity,
+    pub received_total: Quantity,
+}
+
+/// `inventory.event.purchase-receipt.recorded.v1`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PurchaseReceiptRecorded {
+    pub receipt_id: Uuid,
+    pub purchase_order_id: Uuid,
+    pub lines: Vec<RecordedLine>,
+}
+
+macro_rules! contract {
+    ($name:ty, $domain:literal, $resource:literal, $action:literal, |$payload:ident| $valid:expr) => {
+        impl Contract for $name {
+            const ROUTE: Route<'static> = Route {
+                layer: Layer::Business,
+                domain: $domain,
+                kind: Kind::Event,
+                resource: $resource,
+                action: $action,
+            };
+            const SCHEMA_VERSION: &'static str = "1.0.0";
+            const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
+            const SCHEMA_SUPPORT: &'static str = "=1.0.0";
+            const DELIVERY: Delivery = Delivery::JetStream(STREAM);
+
+            fn validate(&self) -> Result<(), Error> {
+                let $payload = self;
+                if $valid {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidEnvelope(concat!($resource, " ", $action)))
+                }
+            }
+        }
+    };
+}
+
+contract!(
+    PurchaseOrderIssued,
+    "procurement",
+    "purchase-order",
+    "issued",
+    |event| {
+        !event.purchase_order_id.is_nil()
+            && !event.sales_order_id.is_nil()
+            && !event.supplier_id.is_nil()
+            && valid_number(&event.purchase_order_number)
+            && event.revision >= 2
+            && valid_date(&event.expected_date)
+            && (1..=MAX_LINES).contains(&event.lines.len())
+            && unique(
+                &event
+                    .lines
+                    .iter()
+                    .map(|line| line.line_id)
+                    .collect::<Vec<_>>(),
+            )
+            && event.lines.iter().all(|line| {
+                !line.line_id.is_nil()
+                    && valid_item(&line.sku, line.product_revision.as_deref())
+                    && counted(&line.quantity, MAX_PIECES).is_some()
+            })
+    }
+);
+
+contract!(
+    PurchaseOrderCancelled,
+    "procurement",
+    "purchase-order",
+    "cancelled",
+    |event| {
+        !event.purchase_order_id.is_nil()
+            && valid_number(&event.purchase_order_number)
+            && event.revision >= 3
+            && event.reason.trim() == event.reason
+            && (1..=500).contains(&event.reason.chars().count())
+    }
+);
+
+contract!(
+    PurchaseReceiptRecorded,
+    "inventory",
+    "purchase-receipt",
+    "recorded",
+    |event| {
+        !event.receipt_id.is_nil()
+            && !event.purchase_order_id.is_nil()
+            && (1..=MAX_LINES).contains(&event.lines.len())
+            && unique(
+                &event
+                    .lines
+                    .iter()
+                    .map(|line| line.line_id)
+                    .collect::<Vec<_>>(),
+            )
+            && event.lines.iter().all(|line| {
+                let quantity = counted(&line.quantity, MAX_PIECES);
+                let total = counted(&line.received_total, MAX_PIECES);
+                !line.line_id.is_nil()
+                    && valid_item(&line.sku, line.product_revision.as_deref())
+                    && quantity.zip(total).is_some_and(|(q, t)| q <= t)
+            })
+    }
+);
+
+/// The receipt event of a receipt by the verified actor; it starts a correlation.
+pub(super) fn recorded(
+    scope: erp4us_identity::Scope,
+    payload: PurchaseReceiptRecorded,
+) -> Result<Envelope<PurchaseReceiptRecorded>, Error> {
+    let message_id = Uuid::new_v4();
+    let schema = Version::parse(PurchaseReceiptRecorded::SCHEMA_VERSION)
+        .map_err(|_| Error::InvalidContract)?;
+    let event = Envelope {
+        message_id,
+        message_type: PurchaseReceiptRecorded::ROUTE.subject(
+            1,
+            Scope::Tenant(scope.tenant),
+            schema.major,
+        )?,
+        protocol_version: Version::new(1, 0, 0),
+        schema_version: schema,
+        service_version: Version::parse(env!("CARGO_PKG_VERSION"))
+            .map_err(|_| Error::InvalidContract)?,
+        timestamp: OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .map_err(|_| Error::InvalidEnvelope("timestamp"))?,
+        source_service: SOURCE.into(),
+        tenant_id: Some(scope.tenant),
+        organization_id: Some(scope.organization),
+        actor: Some(Actor {
+            id: scope.actor.to_string(),
+            kind: "user".into(),
+        }),
+        correlation_id: message_id,
+        causation_id: None,
+        traceparent: None,
+        tracestate: None,
+        payload,
+    };
+    event.validate()?;
+    Ok(event)
+}
+
+/// A purchase order event as Inventory applies it, if it is a valid Procurement fact for the
+/// warehouse's tenant and organization.
+fn permitted(
+    warehouse: Warehouse,
+    subject: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Option<(Uuid, PurchaseFact)> {
+    fn header<T: Contract>(warehouse: Warehouse, event: &Envelope<T>) -> bool {
+        event.source_service == PROCUREMENT
+            && event.tenant_id == Some(warehouse.tenant)
+            && event.organization_id == Some(warehouse.organization)
+            && event
+                .actor
+                .as_ref()
+                .is_some_and(|actor| Uuid::parse_str(&actor.id).is_ok_and(|id| !id.is_nil()))
+    }
+    let parsed: erp4us_messaging::Subject = subject.parse().ok()?;
+    if parsed.domain != "procurement" || parsed.resource != "purchase-order" {
+        return None;
+    }
+    match (parsed.action.as_str(), parsed.schema_major) {
+        ("issued", 1) => {
+            let event: Envelope<PurchaseOrderIssued> =
+                Envelope::decode(subject, headers, body).ok()?;
+            if !header(warehouse, &event) {
+                return None;
+            }
+            let order = event.payload;
+            let lines = order
+                .lines
+                .into_iter()
+                .map(|line| {
+                    Some((
+                        line.line_id,
+                        line.sku,
+                        line.product_revision,
+                        counted(&line.quantity, MAX_PIECES)?,
+                    ))
+                })
+                .collect::<Option<_>>()?;
+            Some((
+                event.message_id,
+                PurchaseFact::Issued {
+                    purchase_order_id: order.purchase_order_id,
+                    number: order.purchase_order_number,
+                    revision: order.revision,
+                    sales_order_id: order.sales_order_id,
+                    expected_date: order.expected_date,
+                    lines,
+                },
+            ))
+        }
+        ("cancelled", 1) => {
+            let event: Envelope<PurchaseOrderCancelled> =
+                Envelope::decode(subject, headers, body).ok()?;
+            if !header(warehouse, &event) {
+                return None;
+            }
+            let order = event.payload;
+            Some((
+                event.message_id,
+                PurchaseFact::Cancelled {
+                    purchase_order_id: order.purchase_order_id,
+                    number: order.purchase_order_number,
+                    revision: order.revision,
+                    reason: order.reason,
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn filter_subjects(warehouse: Warehouse) -> Result<Vec<String>, Error> {
+    let scope = Scope::Tenant(warehouse.tenant);
+    Ok(vec![
+        PurchaseOrderIssued::ROUTE.subject(1, scope, 1)?,
+        PurchaseOrderCancelled::ROUTE.subject(1, scope, 1)?,
+    ])
+}
+
+fn unavailable<E>(_: E) -> io::Error {
+    io::Error::other("Inventory broker operation unavailable")
+}
+
+async fn connect(user: &str, inbox: &str, retry: bool) -> io::Result<Connection> {
+    let mut options =
+        ConnectOptions::with_user_and_password(user.into(), preview::required("NATS_PASSWORD")?)
+            .custom_inbox_prefix(inbox)
+            .connection_timeout(Duration::from_secs(3));
+    if retry {
+        options = options.retry_on_initial_connect();
+    }
+    Connection::connect(&preview::required("NATS_URL")?, options)
+        .await
+        .map_err(unavailable)
+}
+
+fn durable_config(filters: Vec<String>) -> consumer::pull::Config {
+    consumer::pull::Config {
+        durable_name: Some(DURABLE.into()),
+        filter_subjects: filters,
+        deliver_policy: consumer::DeliverPolicy::All,
+        ack_policy: consumer::AckPolicy::Explicit,
+        ack_wait: ACK_WAIT,
+        max_ack_pending: 1,
+        max_deliver: -1,
+        ..Default::default()
+    }
+}
+
+/// Creates the durable that reads the warehouse tenant's purchase order events.
+pub(crate) async fn provision(warehouse: Warehouse) -> io::Result<()> {
+    let filters = filter_subjects(warehouse).map_err(unavailable)?;
+    let broker = connect("provisioner", "_INBOX.inventory-purchases", false).await?;
+    let jetstream = broker.jetstream(Duration::from_secs(5));
+    let stream = jetstream
+        .operations()
+        .get_stream_no_info(STREAM)
+        .await
+        .map_err(unavailable)?;
+    let durable: consumer::PullConsumer = stream
+        .create_consumer(durable_config(filters.clone()))
+        .await
+        .map_err(unavailable)?;
+    let actual = &durable.cached_info().config;
+    if actual.filter_subjects != filters
+        || actual.ack_policy != consumer::AckPolicy::Explicit
+        || actual.max_ack_pending != 1
+        || actual.ack_wait != ACK_WAIT
+    {
+        return Err(io::Error::other(
+            "Inventory purchase order durable policy does not match configuration",
+        ));
+    }
+    Ok(())
+}
+
+/// Applies purchase order events of the warehouse's scope: the goods to expect.
+pub(crate) async fn consume(warehouse: Warehouse) -> io::Result<()> {
+    let db = preview::open().await?;
+    super::indexes(&db).await.map_err(unavailable)?;
+    let broker = connect("inventory_sales", "_INBOX.inventory-purchases", false).await?;
+    let jetstream = broker.jetstream(Duration::from_secs(5));
+    let stream: stream::Stream<()> = jetstream
+        .operations()
+        .get_stream_no_info(STREAM)
+        .await
+        .map_err(unavailable)?;
+    let durable: consumer::PullConsumer =
+        stream.get_consumer(DURABLE).await.map_err(unavailable)?;
+    let mut messages = durable
+        .stream()
+        .max_messages_per_batch(1)
+        .messages()
+        .await
+        .map_err(unavailable)?;
+    while let Some(message) = messages.next().await {
+        let message = message.map_err(unavailable)?;
+        let info = message.info().map_err(unavailable)?;
+        let fact = message.headers.as_ref().and_then(|headers| {
+            permitted(
+                warehouse,
+                message.subject.as_str(),
+                headers,
+                &message.payload,
+            )
+        });
+        let reason = match fact {
+            None => "invalid-or-forbidden-envelope",
+            Some((message_id, fact)) => {
+                match super::apply(&db, warehouse, message_id, &fact).await {
+                    Ok(Applied::Applied | Applied::Ignored) => {
+                        message.double_ack().await.map_err(unavailable)?;
+                        continue;
+                    }
+                    Err(error) if error.get_custom::<ConflictingMessage>().is_some() => {
+                        "conflicting-message"
+                    }
+                    Err(_) => {
+                        let delay = usize::try_from(info.delivered.saturating_sub(1))
+                            .ok()
+                            .and_then(|index| RETRY.get(index));
+                        if let Some(delay) = delay {
+                            message
+                                .ack_with(AckKind::Nak(Some(Duration::from_secs(*delay))))
+                                .await
+                                .map_err(unavailable)?;
+                            continue;
+                        }
+                        "inventory-retry-exhausted"
+                    }
+                }
+            }
+        };
+        let key = format!("{STREAM}:{}", info.stream_sequence);
+        let quarantine = db.collection::<Document>("purchase_order_quarantine");
+        if quarantine
+            .update_one(
+                doc! {"_id": key},
+                doc! {"$setOnInsert": {
+                    "reason": reason, "deliveryCount": info.delivered,
+                    "recordedAt": DateTime::now(), "schemaVersion": 1,
+                }},
+            )
+            .upsert(true)
+            .await
+            .is_ok()
+        {
+            tracing::warn!(reason, "Inventory quarantined a purchase order event");
+            message.ack_with(AckKind::Term).await.map_err(unavailable)?;
+        } else {
+            message
+                .ack_with(AckKind::Nak(Some(Duration::from_secs(10))))
+                .await
+                .map_err(unavailable)?;
+        }
+    }
+    Err(io::Error::other("Inventory purchase order consumer ended"))
+}
+
+/// Publishes the receipt events of the warehouse tenant.
+pub(crate) async fn relay(warehouse: Warehouse) -> io::Result<()> {
+    let db = preview::open().await?;
+    super::indexes(&db).await.map_err(unavailable)?;
+    let broker = connect("inventory_relay", "_INBOX.inventory-relay", true).await?;
+    let jetstream = broker.jetstream(PUBLISH_TIMEOUT);
+    let idle = Duration::from_millis(300);
+    let mut backoff = idle;
+    loop {
+        let result: Result<bool, &'static str> = async {
+            let Some(order) = super::next_event(&db, warehouse.tenant)
+                .await
+                .map_err(|_| "read")?
+            else {
+                return Ok(false);
+            };
+            let pending = order
+                .events
+                .iter()
+                .find(|event| event.pending)
+                .ok_or("outbox")?;
+            let event: Envelope<PurchaseReceiptRecorded> =
+                serde_json::from_str(&pending.envelope_json).map_err(|_| "decode")?;
+            event.validate().map_err(|_| "invalid")?;
+            if event.message_id != pending.message_id
+                || event.tenant_id != Some(order.key.tenant_id)
+                || event.organization_id != Some(order.key.organization_id)
+                || event.payload.purchase_order_id != order.key.purchase_order_id
+            {
+                return Err("identity");
+            }
+            timeout(PUBLISH_TIMEOUT, jetstream.publish(&event))
+                .await
+                .map_err(|_| "timeout")?
+                .map_err(|_| "publish")?;
+            super::mark_sent(&db, &order, pending.message_id)
+                .await
+                .map_err(|_| "mark")?;
+            Ok(true)
+        }
+        .await;
+        match result {
+            Ok(true) => backoff = idle,
+            Ok(false) => {
+                backoff = idle;
+                sleep(idle).await;
+            }
+            Err(stage) => {
+                tracing::warn!(stage, "Inventory receipt outbox pending; backing off");
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(PUBLISH_TIMEOUT);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WAREHOUSE: Warehouse = Warehouse {
+        tenant: Uuid::from_u128(1),
+        organization: Uuid::from_u128(2),
+        id: Uuid::from_u128(3),
+    };
+
+    fn quantity(value: &str) -> Quantity {
+        serde_json::from_value(serde_json::json!({"value": value, "unit": "EA"})).unwrap()
+    }
+
+    #[test]
+    fn the_receipt_event_is_a_tenant_fact_of_the_receiving_actor() {
+        let scope = erp4us_identity::Scope {
+            tenant: WAREHOUSE.tenant,
+            organization: WAREHOUSE.organization,
+            actor: Uuid::from_u128(9),
+        };
+        let payload = PurchaseReceiptRecorded {
+            receipt_id: Uuid::from_u128(4),
+            purchase_order_id: Uuid::from_u128(5),
+            lines: vec![RecordedLine {
+                line_id: Uuid::from_u128(6),
+                sku: "NM-1000".into(),
+                product_revision: Some("A".into()),
+                quantity: quantity("2"),
+                received_total: quantity("3"),
+            }],
+        };
+        let event = recorded(scope, payload.clone()).unwrap();
+        assert_eq!(
+            event.message_type,
+            "v1.business.00000000-0000-0000-0000-000000000001.inventory.event.purchase-receipt.recorded.v1"
+        );
+        assert_eq!(event.correlation_id, event.message_id);
+        let mut over = payload;
+        over.lines[0].quantity = quantity("4");
+        assert!(recorded(scope, over).is_err());
+    }
+
+    #[test]
+    fn reads_both_purchase_order_subjects_of_the_warehouse_tenant() {
+        let filters = filter_subjects(WAREHOUSE).unwrap();
+        assert_eq!(
+            filters,
+            [
+                "v1.business.00000000-0000-0000-0000-000000000001.procurement.event.purchase-order.issued.v1",
+                "v1.business.00000000-0000-0000-0000-000000000001.procurement.event.purchase-order.cancelled.v1",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_published_examples_are_what_both_sides_read() {
+        fn decoded<T: Contract + serde::de::DeserializeOwned>(json: &str) -> Envelope<T> {
+            let event: Envelope<T> = serde_json::from_str(json).unwrap();
+            event.validate().unwrap();
+            event
+        }
+        decoded::<PurchaseOrderIssued>(include_str!(
+            "../../../../contracts/examples/nats/procurement-purchase-order-issued-v1.json"
+        ));
+        decoded::<PurchaseOrderCancelled>(include_str!(
+            "../../../../contracts/examples/nats/procurement-purchase-order-cancelled-v1.json"
+        ));
+        let recorded = decoded::<PurchaseReceiptRecorded>(include_str!(
+            "../../../../contracts/examples/nats/inventory-purchase-receipt-recorded-v1.json"
+        ));
+        assert_eq!(recorded.payload.lines[0].received_total, quantity("1"));
+    }
+
+    #[test]
+    fn issued_orders_follow_the_procurement_rules() {
+        let issued = |lines: serde_json::Value| -> PurchaseOrderIssued {
+            serde_json::from_value(serde_json::json!({
+                "purchaseOrderId": Uuid::from_u128(3), "purchaseOrderNumber": "PO-00000042",
+                "revision": 2, "salesOrderId": Uuid::from_u128(4), "supplierId": Uuid::from_u128(5),
+                "expectedDate": "2027-01-03", "lines": lines,
+            }))
+            .unwrap()
+        };
+        let line = serde_json::json!({
+            "lineId": Uuid::from_u128(6), "sku": "NM-1000", "productRevision": "A",
+            "quantity": {"value": "2", "unit": "EA"},
+        });
+        assert!(issued(serde_json::json!([line.clone()])).validate().is_ok());
+        assert!(issued(serde_json::json!([])).validate().is_err());
+        assert!(
+            issued(serde_json::json!([line.clone(), line.clone()]))
+                .validate()
+                .is_err()
+        );
+        let mut half = line;
+        half["quantity"]["value"] = "1.5".into();
+        assert!(issued(serde_json::json!([half])).validate().is_err());
+    }
+}

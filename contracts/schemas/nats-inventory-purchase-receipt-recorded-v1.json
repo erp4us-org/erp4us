@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Goods were received against an issued purchase order. receivedTotal is the line's running total, so a repeated or late delivery changes nothing.",
+  "$ref": "nats-envelope-v1.json",
+  "required": [
+    "tenantId",
+    "organizationId",
+    "actor"
+  ],
+  "properties": {
+    "messageType": {
+      "pattern": "^v1\\.business\\.[0-9a-f-]{36}\\.inventory\\.event\\.purchase-receipt\\.recorded\\.v1$"
+    },
+    "protocolVersion": {
+      "const": "1.0.0"
+    },
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "sourceService": {
+      "const": "erp4us.inventory"
+    },
+    "actor": {
+      "properties": {
+        "id": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "receiptId",
+        "purchaseOrderId",
+        "lines"
+      ],
+      "properties": {
+        "receiptId": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        },
+        "purchaseOrderId": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        },
+        "lines": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "lineId",
+              "sku",
+              "productRevision",
+              "quantity",
+              "receivedTotal"
+            ],
+            "properties": {
+              "lineId": {
+                "$ref": "nats-envelope-v1.json#/$defs/id"
+              },
+              "sku": {
+                "$ref": "#/$defs/sku"
+              },
+              "productRevision": {
+                "$ref": "#/$defs/revision"
+              },
+              "quantity": {
+                "$ref": "#/$defs/pieces"
+              },
+              "receivedTotal": {
+                "$ref": "#/$defs/pieces"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sku": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "not": {
+        "pattern": "[^A-Z0-9-]"
+      }
+    },
+    "revision": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "not": {
+            "pattern": "[^A-Za-z0-9._-]"
+          }
+        }
+      ]
+    },
+    "pieces": {
+      "$ref": "business-values-v1.json#/$defs/Quantity",
+      "description": "Whole pieces of the count unit, 1 to 1000000.",
+      "properties": {
+        "value": {
+          "pattern": "^(?:[1-9][0-9]{0,5}|1000000)(?![\\s\\S])"
+        },
+        "unit": {
+          "const": "EA"
+        }
+      }
+    }
+  }
+}

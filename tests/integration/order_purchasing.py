@@ -174,7 +174,7 @@ def main():
     assert late["purchase_order_id"] == issued["purchase_order_id"] and late["overdue"] is True
     status, _, page = call("/v1/procurement/order-purchase-orders?overdue=true&limit=50")
     assert status == 200 and issued["purchase_order_id"] in [row["purchase_order_id"] for row in page["items"]]
-    assert call("/v1/procurement/order-purchase-orders?state=received")[0] == 400
+    assert call("/v1/procurement/order-purchase-orders?state=delivered")[0] == 400
 
     # Cancelling returns what it covered to missing.
     cancel = {"command_id": str(uuid4()), "expected_revision": 2, "reason": "Supplier cannot deliver"}

@@ -93,3 +93,29 @@ services:
         condition: service_completed_successfully
       delivery-init:
         condition: service_completed_successfully
+  inventory-purchase-worker:
+    <<: *inventory
+    command: ["consume-purchase-orders"]
+    restart: on-failure
+    environment:
+      <<: [*warehouse, *inventory-env]
+      NATS_URL: nats://nats:4222
+      NATS_PASSWORD: ${DEV_NATS_INVENTORY_PASSWORD:?Generate a local Inventory consumer password}
+    depends_on:
+      inventory-db-init:
+        condition: service_completed_successfully
+      inventory-consumer-init:
+        condition: service_completed_successfully
+  inventory-purchase-relay:
+    <<: *inventory
+    command: ["relay-purchase-receipts"]
+    restart: on-failure
+    environment:
+      <<: [*warehouse, *inventory-env]
+      NATS_URL: nats://nats:4222
+      NATS_PASSWORD: ${DEV_NATS_INVENTORY_RELAY_PASSWORD:?Generate a local Inventory relay password}
+    depends_on:
+      inventory-db-init:
+        condition: service_completed_successfully
+      delivery-init:
+        condition: service_completed_successfully
