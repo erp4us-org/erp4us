@@ -277,17 +277,10 @@ def stock_purchasing(spares):
     [row], _ = below()
     assert (row["on_order"]["value"], row["reorder"]["value"]) == ("5", "15"), row
 
-    # Issued, Inventory expects only the article line.
+    # Issued; Inventory expecting only the article line and the receipt are checked in goods_receipt.py.
     issue = {"command_id": str(uuid4()), "expected_revision": 1}
     status, _, issued = call(f"{path}/{draft['purchase_order_id']}/issue", issue)
     assert status == 200 and issued["state"] == "issued", issued
-
-    selector = {"_id.purchaseOrderId": draft["purchase_order_id"], "lines.0": {"$exists": True}}
-    query = f"db.getSiblingDB('inventory').purchase_order_receipts.findOne({json.dumps(selector)})"
-    lines = eventually(lambda: mongo_eval(COMPOSE, f"print(({query} || {{lines: []}}).lines.length)"),
-                       "Inventory expects the stock purchase order")
-    assert lines == 1, lines
-    assert mongo_eval(COMPOSE, f"print({query}.lines[0].sku === '{sku}')") is True
 
     # Saving the reorder proposal drafts what is still below the minimum, once.
     reorder = {"command_id": str(uuid4())}
