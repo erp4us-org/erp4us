@@ -26,6 +26,7 @@ Most screens are still missing in the [Workspace UI](https://github.com/erp4us-o
 
 | What | Issues |
 |---|---|
+| Own letterhead and logo on quotation, order confirmation, purchase order and delivery note | [#692](https://github.com/erp4us-org/erp4us/issues/692) |
 | Start: import master data, set opening stock | [#682](https://github.com/erp4us-org/erp4us/issues/682) [#683](https://github.com/erp4us-org/erp4us/issues/683) |
 | Sell services (installation hours) and propose delivery dates | [#684](https://github.com/erp4us-org/erp4us/issues/684) [#685](https://github.com/erp4us-org/erp4us/issues/685) |
 | Restock without a sales order, supplier article numbers | [#681](https://github.com/erp4us-org/erp4us/issues/681) [#686](https://github.com/erp4us-org/erp4us/issues/686) |
@@ -33,7 +34,9 @@ Most screens are still missing in the [Workspace UI](https://github.com/erp4us-o
 | Supplier order confirmations by mail, inbound mail proposals | [#689](https://github.com/erp4us-org/erp4us/issues/689) [#652](https://github.com/erp4us-org/erp4us/issues/652) |
 | Commercial rounding as decided in ADR 0009 | [#688](https://github.com/erp4us-org/erp4us/issues/688) |
 | Every action also works without a language model | [#690](https://github.com/erp4us-org/erp4us/issues/690) |
-| Several companies in one installation | [#677](https://github.com/erp4us-org/erp4us/issues/677) |
+| Several companies in one installation (done) | [#677](https://github.com/erp4us-org/erp4us/issues/677) |
+
+We work through the rows from top to bottom, one at a time, each across backend, UI and platform.
 
 The reference scenario for the whole goal is the end-to-end test
 [tests/integration/machine_builder.py](tests/integration/machine_builder.py).
