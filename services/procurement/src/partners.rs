@@ -74,6 +74,19 @@ pub(super) async fn resolve(
     .map_err(|_| Failure::Unavailable)?
 }
 
+/// One supplier of this company, or `None` if the partner is gone or is not a supplier.
+pub(super) async fn lookup(
+    bearer: &HeaderValue,
+    scope: Scope,
+    id: Uuid,
+) -> Result<Option<Supplier>, Failure> {
+    match get(bearer, scope, id).await {
+        Ok(supplier) => Ok(Some(supplier)),
+        Err(Failure::Invalid) => Ok(None),
+        Err(failure) => Err(failure),
+    }
+}
+
 async fn get(bearer: &HeaderValue, scope: Scope, id: Uuid) -> Result<Supplier, Failure> {
     let bytes = master_data::get(bearer, scope, partner_path(id), None)
         .await?

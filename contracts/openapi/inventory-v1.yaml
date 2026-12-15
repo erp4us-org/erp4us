@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.2.0
+  version: 1.3.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -1008,6 +1008,30 @@ paths:
         '404': { description: No persisted catalog balance evidence for the selected warehouse and unit }
         '422': { description: Candidate set exceeds the supported bound }
         '503': { description: 'Inventory evidence is stale, inconsistent or unavailable' }
+  /v1/inventory/sales-orders/{order_id}/stock-coverage:
+    get:
+      operationId: getSalesOrderStockCoverage
+      description: >
+        Requires inventory.reservation.read in the verified organization. Per open line of a
+        confirmed Sales order: what it needs, what is reserved for it and what is still
+        outstanding, next to the warehouse stock of its article (physical stock where the
+        pool tracks it, and free stock). Lines released by an order change or cancellation are
+        left out. Procurement reads this to show what is missing for the order. A read only.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: order_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      responses:
+        '200':
+          description: The order's stock coverage in the authorized scope.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SalesOrderStockCoverage' }
+        '400': { description: Invalid scope or order reference }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing reservation read grant }
+        '404': { description: No confirmed lines of this order in the authorized scope }
+        '503': { description: Inventory storage unavailable or stored rows inconsistent }
   /v1/inventory/reservations/{order_id}/{line_id}:
     get:
       operationId: getOrderLineReservation
@@ -1713,6 +1737,40 @@ components:
               event_id: { type: string, format: uuid }
               state: { enum: [pending, published] }
   schemas:
+    SalesOrderStockCoverage:
+      type: object
+      additionalProperties: false
+      required: [order_id, state, sales_revision, blocked, lines]
+      properties:
+        order_id: { $ref: '#/components/schemas/CanonicalId' }
+        state: { enum: [active, cancelled] }
+        sales_revision: { oneOf: [{ type: integer, minimum: 1 }, { type: 'null' }] }
+        blocked: { type: boolean, description: A later order change waits because a line is held by warehouse work. }
+        lines:
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            additionalProperties: false
+            required: [line_id, warehouse_id, sku, product_revision, needed, reserved, outstanding, in_stock, available]
+            properties:
+              line_id: { $ref: '#/components/schemas/CanonicalId' }
+              warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+              sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
+              product_revision: { oneOf: [{ type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' }, { type: 'null' }] }
+              needed: { $ref: '#/components/schemas/CoverageQuantity' }
+              reserved: { $ref: '#/components/schemas/CoverageQuantity' }
+              outstanding: { $ref: '#/components/schemas/CoverageQuantity' }
+              in_stock:
+                description: Physical stock of the article; null where the pool does not track it.
+                oneOf: [{ $ref: '#/components/schemas/CoverageQuantity' }, { type: 'null' }]
+              available: { $ref: '#/components/schemas/CoverageQuantity' }
+    CoverageQuantity:
+      description: Whole pieces in the count unit.
+      $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
+      properties:
+        value: { pattern: '^(?:0|[1-9][0-9]{0,6})(?![\s\S])' }
+        unit: { const: EA }
     StockRunPosting:
       type: object
       required: [run_id, posting_id, warehouse_id, location_id, posted_by, posted_at, unit, movements]

@@ -1,0 +1,189 @@
+"""Buy what a confirmed Sales order is missing, against the running Sales, Inventory, Master Data
+and Procurement owners: availability, proposal per preferred supplier, drafts, issue, overdue."""
+from datetime import date, datetime, timedelta, timezone
+import json
+import os
+from uuid import uuid4
+
+from delivery import eventually
+from identity_fixture import ORGANIZATION, TENANT, token
+from sales_drafts import ORDERS, ORIGIN as SALES, post
+from smoke import is_problem, mongo_eval, request, wait_until_ready
+
+
+PROCUREMENT = f"http://127.0.0.1:{os.getenv('ERP4US_PROCUREMENT_PORT', '8094')}"
+INVENTORY = f"http://127.0.0.1:{os.getenv('ERP4US_INVENTORY_PORT', '8093')}"
+COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.delivery.yaml",
+           "-f", "compose.manufacturing.yaml", "-f", "compose.sales.yaml", "-f", "compose.sales-events.yaml",
+           "-f", "compose.inventory.yaml", "-f", "compose.procurement.yaml"]
+BUYER = "synthetic-order-buyer"
+
+
+def call(path, command=None, *, origin=PROCUREMENT, subject=BUYER, **options):
+    payload = json.dumps(command).encode() if command is not None else None
+    options.setdefault("bearer", token(subject=subject))
+    return request(path, payload, origin=origin, **options)
+
+
+def price(amount):
+    return {"amount": amount, "currency": "EUR", "per": {"value": "1", "unit": "EA"}}
+
+
+def supplier(name):
+    status, _, partner = call("/v1/partners:register", {
+        "code": f"SUP-{uuid4().hex[:12].upper()}", "name": name, "roles": ["supplier"]},
+        origin="http://127.0.0.1:8080", subject="synthetic-writer")
+    assert status == 201, (status, partner)
+    return partner
+
+
+def set_commercial(sku, **facts):
+    master = {"origin": "http://127.0.0.1:8080", "subject": "synthetic-writer"}
+    status, _, article = call(f"/v1/articles:find-by-sku?sku={sku}", **master)
+    if status == 404:
+        status, _, article = call("/v1/articles:register", {"sku": sku, "name": f"Synthetic {sku}"}, **master)
+        assert status == 201, (status, article)
+    assert status in (200, 201), (status, article)
+    status, _, article = call(f"/v1/articles/{article['id']}/set-commercial",
+                              {"expected_revision": article["revision"], **facts}, **master)
+    assert status == 200, (status, article)
+
+
+def confirmed_order(customer_id):
+    status, _, draft = post({"id": str(uuid4()), "customer_id": customer_id, "sku": "NM-1000",
+                             "product_revision": "A", "quantity": {"value": "2", "unit": "EA"}})
+    assert status == 201, (status, draft)
+    command = {"command_id": str(uuid4()), "expected_revision": 1}
+    status, _, order = request(f"{ORDERS}/{draft['id']}/confirmation", json.dumps(command).encode(), origin=SALES)
+    assert status == 200, (status, order)
+    change = {"command_id": str(uuid4()), "expected_revision": order["revision"], "delivery_date": "2099-01-15",
+              "lines": [{"id": order["line"]["id"], "quantity": {"value": "2", "unit": "EA"}},
+                        {"sku": "NM-2000", "product_revision": "A", "quantity": {"value": "3", "unit": "EA"}}]}
+    status, _, changed = request(f"{ORDERS}/{order['id']}/change", json.dumps(change).encode(), origin=SALES)
+    assert status == 200, (status, changed)
+    return changed
+
+
+def coverage(order_id):
+    status, _, body = request(f"/v1/inventory/sales-orders/{order_id}/stock-coverage", origin=INVENTORY)
+    assert status in (200, 404), status
+    return body if status == 200 and len(body["lines"]) == 2 else None
+
+
+def parts(order_id):
+    status, headers, body = call(f"/v1/procurement/sales-orders/{order_id}/availability")
+    assert status == 200 and headers["Cache-Control"] == "no-store", (status, body)
+    for part in body["parts"]:
+        counts = {key: int(part[key]["value"]) for key in ("needed", "reserved", "drafted", "ordered", "missing")}
+        assert counts["missing"] == max(0, counts["needed"] - counts["reserved"] - counts["drafted"]
+                                        - counts["ordered"]), part
+    return {part["sku"]: part for part in body["parts"]}
+
+
+def orders_of(order_id, **query):
+    path = f"/v1/procurement/order-purchase-orders?sales_order_id={order_id}"
+    path += "".join(f"&{key}={value}" for key, value in query.items())
+    status, _, page = call(path)
+    assert status == 200, (status, page)
+    return page["items"]
+
+
+def main():
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+        raise RuntimeError("Run order purchasing against a fresh, explicitly named test stack")
+    for origin in (PROCUREMENT, INVENTORY):
+        wait_until_ready(origin)
+    status, _, partners = request("/v1/partners?role=customer&after=BZ")
+    assert status == 200
+    atlas = next(row["id"] for row in partners["items"] if row["code"] == "CUS-ATLAS")
+    machines, spares = supplier("Synthetic Machine Works"), supplier("Synthetic Spares")
+    set_commercial("NM-1000", kind="machine", purchase_price=price("2400"),
+                   preferred_supplier={"partner_id": machines["id"], "lead_time_days": 21})
+    set_commercial("NM-2000", kind="spare_part", sales_price=price("90"))
+
+    order = confirmed_order(atlas)
+    eventually(lambda: coverage(order["id"]), "both order lines reserved")
+    base = f"/v1/procurement/sales-orders/{order['id']}"
+    # Deny by default: no token, a principal without the grants, a foreign order.
+    assert call(base + "/availability", bearer=None)[0] == 401
+    status, headers, problem = call(base + "/availability", subject="synthetic-reader")
+    assert status == 403 and headers["Content-Type"] == "application/problem+json" and is_problem(problem, 403)
+    assert call(f"/v1/procurement/sales-orders/{uuid4()}/availability")[0] == 404
+    assert call("/v1/procurement/sales-orders/not-an-id/availability")[0] == 400
+
+    before = parts(order["id"])
+    machine, spare = before["NM-1000"], before["NM-2000"]
+    assert machine["needed"] == {"value": "2", "unit": "EA"} and machine["reserved"]["value"] == "0"
+    assert machine["missing"]["value"] == "2" and machine["line_ids"] == [order["lines"][0]["id"]]
+    spare_missing = int(spare["missing"]["value"])
+
+    # The proposal is computed: reading it writes nothing.
+    status, _, proposal = call(base + "/purchase-proposal")
+    assert status == 200, proposal
+    assert orders_of(order["id"]) == []
+    [proposed] = proposal["purchase_orders"]
+    assert proposed["supplier"]["id"] == machines["id"] and proposed["total"] == {"amount": "4800.00", "currency": "EUR"}
+    expected = (datetime.now(timezone.utc).date() + timedelta(days=21)).isoformat()
+    assert proposed["expected_date"] in (expected, (date.fromisoformat(expected) + timedelta(days=1)).isoformat())
+    unresolved = {row["sku"]: row["reason"] for row in proposal["unresolved"]}
+    assert unresolved == ({"NM-2000": "no_preferred_supplier"} if spare_missing else {}), unresolved
+
+    # Creating the drafts is an explicit, idempotent command of a permitted person.
+    create = {"command_id": str(uuid4())}
+    assert call(base + "/purchase-orders", create, subject="synthetic-writer")[0] == 403
+    assert call(base + "/purchase-orders", {**create, "tenant_id": TENANT})[0] == 400
+    status, _, created = call(base + "/purchase-orders", create)
+    assert status == 201, created
+    [draft] = created["purchase_orders"]
+    assert draft["state"] == "draft" and draft["purchase_order_number"] is None and draft["revision"] == 1
+    assert [line["sku"] for line in draft["lines"]] == ["NM-1000"]
+    status, _, replay = call(base + "/purchase-orders", create)
+    assert status == 200 and replay == created, replay
+    status, _, again = call(base + "/purchase-orders", {"command_id": str(uuid4())})
+    assert status == 201 and again["purchase_orders"] == [], again
+    drafted = parts(order["id"])["NM-1000"]
+    assert (drafted["drafted"]["value"], drafted["missing"]["value"]) == ("2", "0")
+
+    # The spare part gets a supplier: the next command buys only what is still missing.
+    set_commercial("NM-2000", kind="spare_part", purchase_price=price("35.5"),
+                   preferred_supplier={"partner_id": spares["id"], "lead_time_days": 0})
+    status, _, more = call(base + "/purchase-orders", {"command_id": str(uuid4())})
+    assert status == 201 and more["unresolved"] == []
+    assert [o["supplier"]["id"] for o in more["purchase_orders"]] == ([spares["id"]] if spare_missing else [])
+
+    # Issue: the number comes from the shared purchase order sequence.
+    path = f"/v1/procurement/order-purchase-orders/{draft['purchase_order_id']}"
+    issue = {"command_id": str(uuid4()), "expected_revision": 1}
+    assert call(path + "/issue", issue, subject="synthetic-writer")[0] == 403
+    status, _, issued = call(path + "/issue", issue)
+    assert status == 200 and issued["state"] == "issued" and issued["revision"] == 2, issued
+    assert issued["purchase_order_number"].startswith("PO-") and issued["issued_at"]
+    assert call(path + "/issue", issue)[2] == issued
+    assert call(path + "/issue", {**issue, "command_id": str(uuid4())})[0] == 409
+    assert call(path)[2] == issued
+    ordered = parts(order["id"])["NM-1000"]
+    assert (ordered["drafted"]["value"], ordered["ordered"]["value"]) == ("0", "2")
+
+    # Overdue: issued, the expected date has passed, nothing received. Fault injection moves
+    # the expected date into the past.
+    assert orders_of(order["id"], overdue="true") == []
+    key = {"_id": issued["purchase_order_id"], "tenantId": TENANT, "organizationId": ORGANIZATION}
+    assert mongo_eval(COMPOSE, "print(db.getSiblingDB('procurement').order_purchase_orders.updateOne("
+                      f"{json.dumps(key)}, {{$set: {{expectedDate: '2000-01-03'}}}}).modifiedCount)") == 1
+    [late] = orders_of(order["id"], overdue="true")
+    assert late["purchase_order_id"] == issued["purchase_order_id"] and late["overdue"] is True
+    status, _, page = call("/v1/procurement/order-purchase-orders?overdue=true&limit=50")
+    assert status == 200 and issued["purchase_order_id"] in [row["purchase_order_id"] for row in page["items"]]
+    assert call("/v1/procurement/order-purchase-orders?state=received")[0] == 400
+
+    # Cancelling returns what it covered to missing.
+    cancel = {"command_id": str(uuid4()), "expected_revision": 2, "reason": "Supplier cannot deliver"}
+    assert call(path + "/cancellation", {**cancel, "reason": " padded"})[0] == 400
+    status, _, cancelled = call(path + "/cancellation", cancel)
+    assert status == 200 and cancelled["state"] == "cancelled" and not cancelled["overdue"], cancelled
+    assert parts(order["id"])["NM-1000"]["missing"]["value"] == "2"
+    print("Order purchasing checks passed")
+
+
+if __name__ == "__main__":
+    main()

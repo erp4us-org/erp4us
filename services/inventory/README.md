@@ -26,6 +26,8 @@ Contracts: `contracts/openapi/inventory-v1.yaml` and `inventory-v2.yaml`. Under 
   `stock-threshold`
 - `order-admissions/{order_id}/{line_id}` (+ `settlement`, `fulfillment`) – commit located stock to
   a confirmed Sales line
+- `sales-orders/{order_id}/stock-coverage` – per open order line: needed, reserved, outstanding and
+  the article's stock (read by Procurement for what an order is missing)
 - `reservations/{order_id}/{line_id}` and its `material-plan` (shortages, procurement handoff,
   purchase-order receipts)
 - `kanban/replenishment-points`, `kanban/requests`

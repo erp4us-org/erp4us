@@ -1255,6 +1255,81 @@ def check_receipt_contracts(procurement, inventory):
     assert not status_view.is_valid({**observed, "through_receipt_sequence": 0})
 
 
+def check_order_purchasing(procurement, inventory):
+    """What a Sales order is missing, the proposal per preferred supplier and its purchase orders."""
+    path = ROOT / "openapi/procurement-v1.yaml"
+    example = load(ROOT / "examples/procurement/order-purchasing-v1.json")
+    coverage = api_validator(inventory, "SalesOrderStockCoverage", path=ROOT / "openapi/inventory-v1.yaml")
+    availability = api_validator(procurement, "SalesOrderAvailability", path=path)
+    proposal = api_validator(procurement, "SalesOrderPurchaseProposal", path=path)
+    create = api_validator(procurement, "CreateOrderPurchaseDrafts", path=path)
+    created = api_validator(procurement, "CreatedOrderPurchaseDrafts", path=path)
+    order = api_validator(procurement, "OrderPurchaseOrder", path=path)
+    issue = api_validator(procurement, "IssueOrderPurchaseOrder", path=path)
+    cancel = api_validator(procurement, "CancelOrderPurchaseOrder", path=path)
+    coverage.validate(example["stock_coverage"])
+    availability.validate(example["availability"])
+    proposal.validate(example["proposal"])
+    create.validate(example["create_drafts"])
+    created.validate(example["created_drafts"])
+    issue.validate(example["issue"])
+    cancel.validate(example["cancel"])
+    for name in ("issued", "overdue", "cancelled"):
+        order.validate(example[name])
+
+    # Availability is Inventory's coverage plus what this order's purchase orders cover.
+    lines = {line["line_id"]: line for line in example["stock_coverage"]["lines"]}
+    for part in example["availability"]["parts"]:
+        [line] = [lines[line_id] for line_id in part["line_ids"]]
+        assert (part["needed"], part["reserved"], part["in_stock"], part["available"]) == (
+            line["needed"], line["reserved"], line["in_stock"], line["available"])
+        count = {key: int(part[key]["value"]) for key in ("needed", "reserved", "drafted", "ordered", "missing")}
+        assert count["missing"] == max(0, count["needed"] - count["reserved"] - count["drafted"] - count["ordered"])
+    missing = {part["sku"]: part["missing"] for part in example["availability"]["parts"]}
+    proposed = [line for po in example["proposal"]["purchase_orders"] for line in po["lines"]]
+    listed = proposed + example["proposal"]["unresolved"]
+    assert {row["sku"]: row.get("quantity", row.get("missing")) for row in listed} == missing
+    for po in example["proposal"]["purchase_orders"]:
+        cents = sum(int(line["net"]["amount"].replace(".", "")) for line in po["lines"])
+        assert int(po["total"]["amount"].replace(".", "")) == cents
+    drafted = example["created_drafts"]["purchase_orders"][0]
+    assert drafted["state"] == "draft" and drafted["purchase_order_number"] is None
+    assert [{k: v for k, v in line.items() if k != "line_id"} for line in drafted["lines"]] == proposed
+    assert example["issued"]["revision"] == example["issue"]["expected_revision"] + 1
+    assert example["cancelled"]["revision"] == example["cancel"]["expected_revision"] + 1
+
+    # Values keep their exact shapes; unknown fields and client scope are rejected.
+    part = example["availability"]["parts"][0]
+    for bad in ({"missing": "2"}, {"missing": {"value": "2.5", "unit": "EA"}},
+                {"missing": {"value": "2", "unit": "KG"}}, {"tenant_id": str(uuid4())}):
+        assert not availability.is_valid({**example["availability"], "parts": [{**part, **bad}]}), bad
+    unresolved = example["proposal"]["unresolved"][0]
+    for reason in ("dropped", None):
+        assert not proposal.is_valid({**example["proposal"], "unresolved": [{**unresolved, "reason": reason}]})
+    assert not create.is_valid({**example["create_drafts"], "tenant_id": str(uuid4())})
+    assert not create.is_valid({})
+    for bad in ({"expected_revision": 0}, {"command_id": "x"}):
+        assert not issue.is_valid({**example["issue"], **bad}), bad
+    for reason in ("", " padded", "line\nbreak", "x" * 501):
+        assert not cancel.is_valid({**example["cancel"], "reason": reason}), reason
+    for bad in ({"state": "received"}, {"purchase_order_number": "42"}, {"total": "4800.00"},
+                {"lines": []}, {"overdue": "no"}):
+        assert not order.is_valid({**example["issued"], **bad}), bad
+    line = example["issued"]["lines"][0]
+    assert not order.is_valid({**example["issued"], "lines": [{**line, "extra": 1}]})
+    assert not order.is_valid({**example["issued"], "lines": [{k: v for k, v in line.items() if k != "line_id"}]})
+    paths = procurement["paths"]
+    assert {"get"} <= set(paths["/v1/procurement/sales-orders/{order_id}/availability"])
+    assert {"name": "overdue", "in": "query", "schema": {"type": "boolean", "default": False}} in \
+        paths["/v1/procurement/order-purchase-orders"]["get"]["parameters"]
+    assert "/v1/inventory/sales-orders/{order_id}/stock-coverage" in inventory["paths"]
+    for route in ("/v1/procurement/sales-orders/{order_id}/purchase-orders",
+                  "/v1/procurement/order-purchase-orders/{id}/issue",
+                  "/v1/procurement/order-purchase-orders/{id}/cancellation"):
+        responses = paths[route]["post"]["responses"]
+        assert responses["409"] == {"$ref": "#/components/responses/OrderPurchaseProblem"}, route
+
+
 def check_article_reader(api, response_schema, previous):
     for expected in previous["operations"]:
         path, method = expected["path"], expected["method"]
@@ -1359,6 +1434,7 @@ sales_api = yaml.safe_load((ROOT / "openapi/sales-v1.yaml").read_text())
 check_dispatch_contracts(sales_api)
 check_sales_values(sales_api)
 check_receipt_contracts(procurement_api, inventory_api)
+check_order_purchasing(procurement_api, inventory_api)
 supply_path = procurement_api["paths"][
     "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/expected-supply"
 ]

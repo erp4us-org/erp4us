@@ -41,6 +41,7 @@ mod line_lifecycle_http;
 mod line_lifecycle_store;
 mod manual_draft_http;
 mod manual_preview_http;
+mod order_purchasing_http;
 mod purchase_directory_http;
 mod receipt_timing;
 mod supplier_confirmation_http;
@@ -68,6 +69,8 @@ struct Api {
     supplier_quotes: crate::supplier_quotes::store::Store,
     configured_supplier_quotes: crate::supplier_quotes::store::Store,
     supplier_quote_review_key: Option<Arc<crate::supplier_quotes::review::ReviewKey>>,
+    order_purchases: crate::order_purchasing::store::Store,
+    inventory: crate::order_purchasing::owners::Inventory,
     terms: terms_store::Store,
     approvals: approval_store::Store,
     budget_policy: Option<Arc<Policy>>,
@@ -635,6 +638,8 @@ pub(super) async fn serve() -> io::Result<()> {
     let supplier_quote_review_key =
         crate::supplier_quotes::review::ReviewKey::load()?.map(Arc::new);
     let confirmation_documents = crate::supplier_confirmation_source::DocumentsOwner::from_env()?;
+    let order_purchases = crate::order_purchasing::store::Store::open(store.database()).await?;
+    let inventory = crate::order_purchasing::owners::Inventory::from_env()?;
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
     let ready_operations = operations.clone();
@@ -675,6 +680,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 delivery_explanation_enabled,
             ))
             .merge(expected_supply_http::routes())
+            .merge(order_purchasing_http::routes())
             .merge(purchase_directory_http::routes(receipt_observer))
             .merge(receipt_status)
             .merge(lifecycle)
@@ -717,6 +723,8 @@ pub(super) async fn serve() -> io::Result<()> {
                 supplier_quotes,
                 configured_supplier_quotes,
                 supplier_quote_review_key,
+                order_purchases,
+                inventory,
                 terms,
                 approvals,
                 budget_policy,

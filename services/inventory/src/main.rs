@@ -25,6 +25,7 @@ mod exact_stock;
 mod legacy_stock;
 mod material_plan;
 mod netting;
+mod order_coverage;
 mod owner_http;
 mod preview;
 #[cfg(any(test, feature = "preview-execution-proof"))]
