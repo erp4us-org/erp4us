@@ -352,6 +352,7 @@ pub(crate) struct Selection {
     pub supplier_id: Option<Uuid>,
     pub state: Option<State>,
     pub overdue: bool,
+    pub purchase_order_number: Option<String>,
     pub after: Option<Uuid>,
     pub limit: usize,
 }
@@ -417,6 +418,7 @@ impl Store {
                 index(doc! {"tenantId": 1, "organizationId": 1, "supplier.id": 1, "_id": 1}),
                 index(doc! {"tenantId": 1, "organizationId": 1, "_id": 1}),
                 index(doc! {"tenantId": 1, "organizationId": 1, "state": 1, "confirmedDate": 1}),
+                index(doc! {"tenantId": 1, "organizationId": 1, "issued.number": 1}),
                 IndexModel::builder()
                     .keys(doc! {"tenantId": 1, "events.pending": 1, "_id": 1})
                     .options(
@@ -675,6 +677,9 @@ impl Store {
         }
         if let Some(id) = selection.supplier_id {
             filter.insert("supplier.id", id.to_string());
+        }
+        if let Some(number) = &selection.purchase_order_number {
+            filter.insert("issued.number", number);
         }
         if selection.overdue {
             let states = match selection.state {

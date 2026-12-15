@@ -259,16 +259,46 @@ async fn check_document_attachment(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    after: Option<Uuid>,
+    limit: Option<u8>,
+    /// Selects the one issued quotation with this number.
+    quotation_number: Option<String>,
+}
+
+/// `SQ-` and eight digits, or nine to nineteen without a leading zero; never all zeros.
+fn quotation_number(number: &str) -> bool {
+    number.strip_prefix("SQ-").is_some_and(|digits| {
+        digits.bytes().all(|b| b.is_ascii_digit())
+            && (digits.len() == 8 && digits != "00000000"
+                || (9..=19).contains(&digits.len()) && !digits.starts_with('0'))
+    })
+}
+
 async fn list(
     State(app): State<Sales>,
     headers: HeaderMap,
-    Query(query): Query<PageQuery>,
+    query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Page>, StatusCode> {
     let scope = scope(&app.auth, &headers, READ)?;
-    let (after, limit) = query.bounds()?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (after, limit) = PageQuery {
+        after: query.after,
+        limit: query.limit,
+    }
+    .bounds()?;
+    if query
+        .quotation_number
+        .as_deref()
+        .is_some_and(|number| !quotation_number(number))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let (items, next_after) = app
         .orders
-        .quotation_page(scope, after, limit)
+        .quotation_page(scope, after, limit, query.quotation_number.as_deref())
         .await
         .map_err(storage)?;
     Ok(Json(Page { items, next_after }))
@@ -418,4 +448,23 @@ async fn pdf(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     headers.insert(header::CONTENT_DISPOSITION, disposition);
     Ok((headers, document))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_canonical_quotation_numbers_select_a_quotation() {
+        for number in ["SQ-00000012", "SQ-123456789"] {
+            assert!(super::quotation_number(number), "{number}");
+        }
+        for number in [
+            "SQ-00000000",
+            "SQ-12",
+            "sq-00000012",
+            "SQ-0123456789",
+            "PO-00000012",
+        ] {
+            assert!(!super::quotation_number(number), "{number}");
+        }
+    }
 }

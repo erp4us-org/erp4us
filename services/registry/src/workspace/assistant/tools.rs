@@ -43,6 +43,13 @@ pub(super) enum Tool {
     OrderPurchaseOrders,
     LatePurchaseOrders,
     ArticleStock,
+    // Reads that prepare a command; the gateway calls them, the model never selects them.
+    QuotationByNumber,
+    SalesProducts,
+    PurchaseProposal,
+    PurchaseOrderByNumber,
+    PurchaseOrderReceipts,
+    OrderShipments,
 }
 
 /// User-selected canonical identifiers the model can neither read nor choose.
@@ -60,7 +67,7 @@ pub(in crate::workspace) struct ShortageSelection {
 }
 
 impl Tool {
-    pub(super) const ALL: [Self; 12] = [
+    pub(super) const ALL: [Self; 18] = [
         Self::ArticleSearch,
         Self::ArticleBySku,
         Self::ArticleGet,
@@ -73,6 +80,12 @@ impl Tool {
         Self::OrderPurchaseOrders,
         Self::LatePurchaseOrders,
         Self::ArticleStock,
+        Self::QuotationByNumber,
+        Self::SalesProducts,
+        Self::PurchaseProposal,
+        Self::PurchaseOrderByNumber,
+        Self::PurchaseOrderReceipts,
+        Self::OrderShipments,
     ];
 
     pub(super) const fn name(self) -> &'static str {
@@ -89,7 +102,26 @@ impl Tool {
             Self::OrderPurchaseOrders => "order_purchase_orders",
             Self::LatePurchaseOrders => "late_purchase_orders",
             Self::ArticleStock => "article_stock",
+            Self::QuotationByNumber => "quotation_by_number",
+            Self::SalesProducts => "sales_products",
+            Self::PurchaseProposal => "purchase_proposal",
+            Self::PurchaseOrderByNumber => "purchase_order_by_number",
+            Self::PurchaseOrderReceipts => "purchase_order_receipts",
+            Self::OrderShipments => "order_shipments",
         }
+    }
+
+    /// Whether the model may select this tool; command preparation reads are the gateway's.
+    pub(super) const fn for_model(self) -> bool {
+        !matches!(
+            self,
+            Self::QuotationByNumber
+                | Self::SalesProducts
+                | Self::PurchaseProposal
+                | Self::PurchaseOrderByNumber
+                | Self::PurchaseOrderReceipts
+                | Self::OrderShipments
+        )
     }
 
     pub(super) const fn catalog(self) -> Catalog {
@@ -102,6 +134,11 @@ impl Tool {
             Self::OrderAvailability => Catalog::OrderAvailability,
             Self::OrderPurchaseOrders | Self::LatePurchaseOrders => Catalog::PurchaseOrders,
             Self::ArticleStock => Catalog::ArticleStock,
+            Self::QuotationByNumber => Catalog::QuotationConversion,
+            Self::SalesProducts => Catalog::QuotationDraft,
+            Self::PurchaseProposal => Catalog::PurchaseDrafts,
+            Self::PurchaseOrderByNumber | Self::PurchaseOrderReceipts => Catalog::GoodsReceipt,
+            Self::OrderShipments => Catalog::Shipment,
         }
     }
 
@@ -113,11 +150,18 @@ impl Tool {
             | Self::ArticleGet
             | Self::PartnerSearch
             | Self::PartnerGet => Owner::MasterData,
-            Self::StockBelow | Self::MaterialShortages | Self::ArticleStock => Owner::Inventory,
-            Self::SalesOrderByNumber => Owner::Sales,
-            Self::OrderAvailability | Self::OrderPurchaseOrders | Self::LatePurchaseOrders => {
-                Owner::Procurement
-            }
+            Self::StockBelow
+            | Self::MaterialShortages
+            | Self::ArticleStock
+            | Self::PurchaseOrderReceipts
+            | Self::OrderShipments => Owner::Inventory,
+            Self::SalesOrderByNumber | Self::QuotationByNumber => Owner::Sales,
+            Self::OrderAvailability
+            | Self::OrderPurchaseOrders
+            | Self::LatePurchaseOrders
+            | Self::PurchaseProposal
+            | Self::PurchaseOrderByNumber => Owner::Procurement,
+            Self::SalesProducts => Owner::Manufacturing,
         }
     }
 
@@ -159,6 +203,12 @@ impl Tool {
             Self::ArticleStock => {
                 r#"article_stock {"sku": text}: stock of the Article with exactly this SKU per product revision and warehouse: physical, free, reserved, still needed by open order lines, and open on purchase orders."#
             }
+            Self::QuotationByNumber
+            | Self::SalesProducts
+            | Self::PurchaseProposal
+            | Self::PurchaseOrderByNumber
+            | Self::PurchaseOrderReceipts
+            | Self::OrderShipments => "",
         }
     }
 
@@ -248,7 +298,7 @@ fn text(arguments: &Map<String, Value>, key: &str) -> Result<String, InvalidArgu
     .ok_or(InvalidArguments)
 }
 
-fn known_id(
+pub(super) fn known_id(
     arguments: &Map<String, Value>,
     key: &str,
     seen: &SeenIds,
@@ -327,6 +377,12 @@ pub(super) fn validate(
             let sku = intent::sku(&text(arguments, "sku")?).ok_or(InvalidArguments)?;
             json!({"sku": sku})
         }
+        Tool::QuotationByNumber
+        | Tool::SalesProducts
+        | Tool::PurchaseProposal
+        | Tool::PurchaseOrderByNumber
+        | Tool::PurchaseOrderReceipts
+        | Tool::OrderShipments => return Err(InvalidArguments),
     };
     Ok(Invocation { tool, arguments })
 }
@@ -482,6 +538,55 @@ pub(super) fn sources(invocation: &Invocation, executed: &Executed) -> Vec<Citat
         Tool::OrderPurchaseOrders | Tool::LatePurchaseOrders => {
             list(data, "items").filter_map(purchase_order).collect()
         }
+        Tool::QuotationByNumber => list(data, "items")
+            .filter_map(|quotation| {
+                let id = canonical(&quotation["id"])?;
+                Some(Citation {
+                    service: Owner::Sales.service(),
+                    resource: "quotation",
+                    id: id.to_string(),
+                    label: label(&quotation["quotation_number"]),
+                    api: format!("/v1/sales/quotations/{id}"),
+                    ui: Some(format!("/sales/quotations/{id}")),
+                })
+            })
+            .collect(),
+        Tool::SalesProducts => vec![Citation {
+            service: Owner::Manufacturing.service(),
+            resource: "products",
+            id: String::new(),
+            label: None,
+            api: evidence(),
+            ui: None,
+        }],
+        Tool::PurchaseProposal | Tool::OrderShipments => canonical(&data["sales_order_id"])
+            .map(|id| Citation {
+                service: invocation.tool.owner().service(),
+                resource: if invocation.tool == Tool::PurchaseProposal {
+                    "purchase_proposal"
+                } else {
+                    "sales_order_shipments"
+                },
+                id: id.to_string(),
+                label: None,
+                api: evidence(),
+                ui: Some(format!("/sales/orders/{id}")),
+            })
+            .into_iter()
+            .collect(),
+        Tool::PurchaseOrderByNumber => list(data, "items").filter_map(purchase_order).collect(),
+        Tool::PurchaseOrderReceipts => canonical(&data["purchase_order_id"])
+            .map(|id| Citation {
+                service: Owner::Inventory.service(),
+                resource: "purchase_order_receipts",
+                id: id.to_string(),
+                label: label(&data["purchase_order_number"]),
+                api: evidence(),
+                ui: canonical(&data["sales_order_id"])
+                    .map(|order| format!("/sales/orders/{order}")),
+            })
+            .into_iter()
+            .collect(),
         Tool::ArticleStock => label(&data["sku"])
             .map(|sku| Citation {
                 service: Owner::Inventory.service(),
@@ -614,6 +719,75 @@ pub(super) async fn execute(
                 executed.outcome = Outcome::NoEvidence;
             }
             return Ok(executed);
+        }
+        Tool::QuotationByNumber => {
+            let query = form_urlencoded::Serializer::new(String::new())
+                .append_pair("quotation_number", argument("quotation_number"))
+                .finish();
+            let evidence = format!("/v1/sales/quotations?{query}&limit=1");
+            return read(owners, Owner::Sales, evidence, scope, bearer, |data| {
+                list(data, "items").next().is_some()
+            })
+            .await;
+        }
+        Tool::PurchaseOrderByNumber => {
+            let query = form_urlencoded::Serializer::new(String::new())
+                .append_pair("purchase_order_number", argument("purchase_order_number"))
+                .finish();
+            let evidence = format!("/v1/procurement/order-purchase-orders?{query}&limit=1");
+            return read(
+                owners,
+                Owner::Procurement,
+                evidence,
+                scope,
+                bearer,
+                |data| list(data, "items").next().is_some(),
+            )
+            .await;
+        }
+        Tool::PurchaseProposal => {
+            let evidence = format!(
+                "/v1/procurement/sales-orders/{}/purchase-proposal",
+                argument("order_id")
+            );
+            return read(owners, Owner::Procurement, evidence, scope, bearer, |_| {
+                true
+            })
+            .await;
+        }
+        Tool::PurchaseOrderReceipts => {
+            let evidence = format!(
+                "/v1/inventory/purchase-orders/{}/receipts",
+                argument("purchase_order_id")
+            );
+            return read(owners, Owner::Inventory, evidence, scope, bearer, |_| true).await;
+        }
+        Tool::OrderShipments => {
+            let evidence = format!(
+                "/v1/inventory/sales-orders/{}/shipments",
+                argument("order_id")
+            );
+            return read(owners, Owner::Inventory, evidence, scope, bearer, |_| true).await;
+        }
+        Tool::SalesProducts => {
+            let evidence = "/v1/manufacturing/products".to_owned();
+            let (outcome, data) = match owners
+                .get_items(Owner::Manufacturing, &evidence, scope, bearer)
+                .await
+            {
+                Ok(Some(data)) => (Outcome::Found, data),
+                Ok(None) => (Outcome::NoMatch, Value::Null),
+                Err(StatusCode::FORBIDDEN) => (Outcome::Forbidden, Value::Null),
+                Err(StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY) => {
+                    (Outcome::Rejected, Value::Null)
+                }
+                Err(status) => return Err(status),
+            };
+            return Ok(Executed {
+                evidence,
+                outcome,
+                data,
+            });
         }
         Tool::MaterialShortages => {
             let selection = context.shortage.ok_or(StatusCode::BAD_REQUEST)?;

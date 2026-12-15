@@ -289,8 +289,16 @@ struct ListQuery {
     supplier_id: Option<String>,
     state: Option<OrderState>,
     overdue: Option<bool>,
+    purchase_order_number: Option<String>,
     after: Option<String>,
     limit: Option<usize>,
+}
+
+/// `PO-` and eight to nineteen digits, as issued.
+fn purchase_order_number(number: &str) -> bool {
+    number.strip_prefix("PO-").is_some_and(|digits| {
+        (8..=19).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 #[derive(Serialize)]
@@ -307,10 +315,16 @@ async fn list(
     let scope: Scope = purchase_identity(&api.auth, &headers, false)?.into();
     let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
     let limit = query.limit.unwrap_or(20);
-    if !(1..=MAX_PAGE).contains(&limit) {
+    if !(1..=MAX_PAGE).contains(&limit)
+        || query
+            .purchase_order_number
+            .as_deref()
+            .is_some_and(|number| !purchase_order_number(number))
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let selection = Selection {
+        purchase_order_number: query.purchase_order_number,
         sales_order_id: query.sales_order_id.as_deref().map(id).transpose()?,
         supplier_id: query.supplier_id.as_deref().map(id).transpose()?,
         state: query.state,
@@ -549,6 +563,9 @@ mod tests {
         assert!(!parse("state=delivered"));
         assert!(!parse("tenant_id=x"));
         assert!(!parse("overdue=yes"));
+        assert!(parse("purchase_order_number=PO-00000007"));
+        assert!(purchase_order_number("PO-00000007"));
+        assert!(!purchase_order_number("PO-7") && !purchase_order_number("SQ-00000007"));
     }
 
     #[test]

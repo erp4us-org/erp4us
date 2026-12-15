@@ -4,6 +4,7 @@ mod assistant;
 mod intent;
 mod model;
 mod owner;
+mod proposal;
 mod quote;
 mod retrieval;
 mod usage;
@@ -33,6 +34,7 @@ struct Config {
     inventory: SocketAddr,
     procurement: Option<SocketAddr>,
     sales: Option<SocketAddr>,
+    manufacturing: Option<SocketAddr>,
     model: Option<model::Config>,
 }
 
@@ -42,9 +44,22 @@ struct Workspace {
     model: Option<Arc<model::Configuration>>,
     article_retrieval_fixture: Option<retrieval::Fixtures>,
     requests: Semaphore,
+    proposals: proposal::Proposals,
 }
 
 impl Workspace {
+    /// Store the command an answer prepared and attach it for the person to confirm.
+    fn propose(&self, scope: Scope, answer: &mut assistant::Answer) -> Result<(), StatusCode> {
+        if let Some(prepared) = answer.take_prepared() {
+            let view = self
+                .proposals
+                .store(scope, prepared)
+                .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+            answer.propose(view);
+        }
+        Ok(())
+    }
+
     fn model(&self) -> Option<&model::Router<model::Live>> {
         self.model.as_ref()?.fast.as_ref().ok()
     }
@@ -192,14 +207,17 @@ impl Goal {
 struct Grants {
     scope: Scope,
     catalog: Vec<Catalog>,
+    /// Permissions of the catalog the caller does not hold, to name what is missing.
+    denied: Vec<&'static str>,
 }
 
 impl Grants {
     fn resolve(auth: &Auth, headers: &HeaderMap, quote_enabled: bool) -> Result<Self, StatusCode> {
-        let mut catalog = Vec::with_capacity(10);
+        let mut catalog = Vec::with_capacity(15);
+        let mut denied = Vec::new();
         let mut scope = None;
         // Missing a grant for one operation need not prevent another authorized observation.
-        'catalog: for operation in [
+        for operation in [
             Catalog::Article,
             Catalog::Partner,
             Catalog::Stock,
@@ -210,23 +228,40 @@ impl Grants {
             Catalog::OrderAvailability,
             Catalog::PurchaseOrders,
             Catalog::ArticleStock,
+            Catalog::QuotationDraft,
+            Catalog::QuotationConversion,
+            Catalog::PurchaseDrafts,
+            Catalog::GoodsReceipt,
+            Catalog::Shipment,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
             }
+            let mut granted = true;
             for permission in operation.permissions() {
                 match auth.authorize(headers, permission) {
                     Ok(verified) => scope = Some(verified),
-                    Err(Denial::Forbidden) => continue 'catalog,
+                    Err(Denial::Forbidden) => {
+                        granted = false;
+                        if !denied.contains(permission) {
+                            denied.push(*permission);
+                        }
+                    }
                     Err(denial) => return Err(super::denial_status(denial)),
                 }
             }
-            catalog.push(operation);
+            if granted {
+                catalog.push(operation);
+            }
         }
         let scope = scope
             .filter(|_| !catalog.is_empty())
             .ok_or(StatusCode::FORBIDDEN)?;
-        Ok(Self { scope, catalog })
+        Ok(Self {
+            scope,
+            catalog,
+            denied,
+        })
     }
 }
 
@@ -326,6 +361,30 @@ async fn evaluate(
             answer: Box::new(answer),
         }));
     }
+    // Clear commands are prepared from owner facts without a model; nothing is written
+    // until the person confirms the stored proposal.
+    if assistant_mode
+        && let Some(command) = assistant::recognize_command(question)
+            .filter(|command| command.served(&workspace.owners))
+    {
+        if goal.shortage_context.is_some() || warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut answer = assistant::prepare_exactly(
+            command,
+            &workspace.owners,
+            &grants.catalog,
+            &grants.denied,
+            grants.scope,
+            &bearer,
+        )
+        .await?;
+        workspace.propose(grants.scope, &mut answer)?;
+        return Ok(Json(ResultBody::AssistantAnswer {
+            source: Source::Deterministic,
+            answer: Box::new(answer),
+        }));
+    }
     let mut parsed = intent::parse(question);
     if assistant_mode {
         // Exact identifiers and recognized functions stay deterministic; actions are refused
@@ -333,7 +392,12 @@ async fn evaluate(
         parsed = match parsed {
             Parse::Clarify(Clarification::Unsupported)
             | Parse::Paraphrase(Catalog::Article | Catalog::Stock) => {
-                if let Some(reason) = intent::requested_action(question) {
+                if let Some(reason) = intent::requested_action(question).filter(|_| {
+                    // Free phrasing of a command goes to the model only for a person who
+                    // may have one prepared; it can still only propose, never write.
+                    !(goal.allow_model
+                        && assistant::may_prepare(&grants.catalog, &workspace.owners))
+                }) {
                     Parse::Clarify(reason)
                 } else if matches!(parsed, Parse::Paraphrase(Catalog::Stock)) && warehouse.is_none()
                 {
@@ -509,15 +573,19 @@ async fn assistant_goal(
         session,
         effort: goal.effort.unwrap_or_default(),
         granted: &grants.catalog,
+        denied: &grants.denied,
         warehouse,
         shortage,
         bearer,
     };
     match assistant.run(&workspace.owners, request).await {
-        Ok(answer) => Ok(Json(ResultBody::AssistantAnswer {
-            source: Source::Model,
-            answer: Box::new(answer),
-        })),
+        Ok(mut answer) => {
+            workspace.propose(grants.scope, &mut answer)?;
+            Ok(Json(ResultBody::AssistantAnswer {
+                source: Source::Model,
+                answer: Box::new(answer),
+            }))
+        }
         Err(assistant::Stop::Clarify(reason)) => Ok(clarify(reason)),
         Err(assistant::Stop::Status(status)) => Err(status),
     }
@@ -603,6 +671,7 @@ fn router(
         config.inventory,
         config.procurement,
         config.sales,
+        config.manufacturing,
     )
     .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
     let model = config
@@ -620,9 +689,18 @@ fn router(
         model,
         article_retrieval_fixture,
         requests: Semaphore::new(4),
+        proposals: proposal::Proposals::default(),
     };
     Ok(Router::new()
         .route("/v1/workspace/goals", post(evaluate))
+        .route(
+            "/v1/workspace/proposals/{id}",
+            get(proposal::show).delete(proposal::cancel),
+        )
+        .route(
+            "/v1/workspace/proposals/{id}/confirmation",
+            post(proposal::confirm),
+        )
         .route("/v1/admin/workspace-model-health", get(health))
         .layer(DefaultBodyLimit::max(2048))
         .with_state(Arc::new(state))

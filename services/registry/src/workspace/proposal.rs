@@ -1,0 +1,475 @@
+//! Commands the assistant prepared, waiting for the person who asked to confirm them.
+//!
+//! A proposal holds the exact owner request (path and body with a fresh command ID) and is
+//! bound to the verified tenant, organization and actor that asked. Nothing is written to an
+//! owner before confirmation. Confirming sends the request with the confirming person's own
+//! bearer, so the owner applies the same permission and validation checks as for any person,
+//! and its answer, success or problem, is passed through. A proposal executes once: a repeated
+//! confirmation returns the recorded answer, and when the outcome is unknown the same command
+//! ID is sent again, so the owner's idempotency decides. Proposals expire and can be cancelled.
+use super::{Workspace, assistant::Prepared};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use erp4us_identity::{Auth, Denial, ORGANIZATION_HEADER, Scope, TENANT_HEADER};
+use erp4us_owner_http::problem::Problem;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+/// How long a person has to confirm.
+const LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// How long a confirmed or cancelled proposal still answers a repeated request.
+const KEPT: Duration = Duration::from_secs(60 * 60);
+const MAX_PROPOSALS: usize = 4096;
+const MAX_PER_ACTOR: usize = 32;
+const PROBLEM: &str = "https://erp4us.org/problems/workspace-proposal";
+
+#[derive(Clone)]
+enum Phase {
+    Pending,
+    /// A confirmation is sending the command now.
+    Sending,
+    /// The owner answered; the answer is returned again on a repeated confirmation.
+    Answered {
+        status: StatusCode,
+        body: Value,
+    },
+    Cancelled,
+}
+
+struct Entry {
+    scope: Scope,
+    prepared: Prepared,
+    state: Phase,
+    /// Until when the proposal may be confirmed.
+    deadline: Instant,
+    expires_at: String,
+}
+
+impl Entry {
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.deadline
+    }
+
+    fn status(&self, now: Instant) -> &'static str {
+        match &self.state {
+            Phase::Pending if self.expired(now) => "expired",
+            Phase::Pending => "pending",
+            Phase::Sending => "confirming",
+            Phase::Answered { status, .. } if status.is_success() => "confirmed",
+            Phase::Answered { .. } => "rejected",
+            Phase::Cancelled => "cancelled",
+        }
+    }
+
+    fn view(&self, id: Uuid, now: Instant) -> Value {
+        let kind = self.prepared.kind;
+        json!({
+            "id": id,
+            "command": kind,
+            "status": self.status(now),
+            "summary": self.prepared.summary,
+            "details": self.prepared.details,
+            "request": {
+                "service": kind.owner().service(),
+                "method": "POST",
+                "path": self.prepared.path,
+                "body": self.prepared.body,
+            },
+            "permission": kind.permission(),
+            "expires_at": self.expires_at,
+            "confirm": format!("/v1/workspace/proposals/{id}/confirmation"),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Proposals(Mutex<HashMap<Uuid, Entry>>);
+
+#[derive(Debug)]
+pub(super) struct Full;
+
+impl Proposals {
+    /// Store a prepared command for the caller and return how a client shows it.
+    pub(super) fn store(&self, scope: Scope, prepared: Prepared) -> Result<Value, Full> {
+        let now = Instant::now();
+        let expires_at = (OffsetDateTime::now_utc() + LIFETIME)
+            .format(&Rfc3339)
+            .map_err(|_| Full)?;
+        let mut entries = self.0.lock().map_err(|_| Full)?;
+        entries.retain(|_, entry| now < entry.deadline + KEPT);
+        let mine = entries
+            .values()
+            .filter(|entry| same(entry.scope, scope))
+            .count();
+        if entries.len() >= MAX_PROPOSALS || mine >= MAX_PER_ACTOR {
+            return Err(Full);
+        }
+        let id = Uuid::new_v4();
+        let entry = Entry {
+            scope,
+            prepared,
+            state: Phase::Pending,
+            deadline: now + LIFETIME,
+            expires_at,
+        };
+        let view = entry.view(id, now);
+        entries.insert(id, entry);
+        Ok(view)
+    }
+}
+
+fn same(left: Scope, right: Scope) -> bool {
+    left.tenant == right.tenant
+        && left.organization == right.organization
+        && left.actor == right.actor
+}
+
+fn problem(status: StatusCode, title: &str, detail: &str) -> Response {
+    Problem::new(status)
+        .with_type(PROBLEM, title)
+        .with_detail(detail)
+        .into_response()
+}
+
+fn not_found() -> Response {
+    problem(
+        StatusCode::NOT_FOUND,
+        "Unknown proposal",
+        "There is no proposal with this ID for you.",
+    )
+}
+
+fn denied(denial: Denial) -> Response {
+    let status = super::super::denial_status(denial);
+    Problem::new(status).into_response()
+}
+
+fn scope_header(headers: &HeaderMap, name: &str) -> Option<Uuid> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Uuid::try_parse(value)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == value)
+}
+
+/// The verified person and the scope they act in. No permission is checked here: the owner
+/// checks its own when the command is sent, exactly as for any other request.
+fn caller(auth: &Auth, headers: &HeaderMap) -> Result<(Scope, HeaderValue), Denial> {
+    let principal = auth.authenticate(headers)?;
+    let actor = serde_json::to_value(principal)
+        .ok()
+        .and_then(|principal| {
+            principal["actor_id"]
+                .as_str()
+                .and_then(|id| Uuid::try_parse(id).ok())
+        })
+        .filter(|actor| !actor.is_nil())
+        .ok_or(Denial::Forbidden)?;
+    let (Some(tenant), Some(organization)) = (
+        scope_header(headers, TENANT_HEADER),
+        scope_header(headers, ORGANIZATION_HEADER),
+    ) else {
+        return Err(Denial::InvalidScope);
+    };
+    let mut bearer = headers
+        .get(header::AUTHORIZATION)
+        .cloned()
+        .ok_or(Denial::Unauthenticated)?;
+    bearer.set_sensitive(true);
+    Ok((
+        Scope {
+            tenant,
+            organization,
+            actor,
+        },
+        bearer,
+    ))
+}
+
+fn id(value: &str) -> Option<Uuid> {
+    Uuid::try_parse(value)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == value)
+}
+
+pub(super) async fn show(
+    State(workspace): State<Arc<Workspace>>,
+    Path(proposal): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (scope, _) = match caller(&workspace.auth, &headers) {
+        Ok(caller) => caller,
+        Err(denial) => return denied(denial),
+    };
+    let Some(proposal) = id(&proposal) else {
+        return not_found();
+    };
+    let Ok(entries) = workspace.proposals.0.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match entries.get(&proposal) {
+        Some(entry) if same(entry.scope, scope) => {
+            Json(entry.view(proposal, Instant::now())).into_response()
+        }
+        _ => not_found(),
+    }
+}
+
+pub(super) async fn cancel(
+    State(workspace): State<Arc<Workspace>>,
+    Path(proposal): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (scope, _) = match caller(&workspace.auth, &headers) {
+        Ok(caller) => caller,
+        Err(denial) => return denied(denial),
+    };
+    let Some(proposal) = id(&proposal) else {
+        return not_found();
+    };
+    let Ok(mut entries) = workspace.proposals.0.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(entry) = entries
+        .get_mut(&proposal)
+        .filter(|entry| same(entry.scope, scope))
+    else {
+        return not_found();
+    };
+    match entry.state {
+        Phase::Pending | Phase::Cancelled => {
+            entry.state = Phase::Cancelled;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Phase::Sending | Phase::Answered { .. } => problem(
+            StatusCode::CONFLICT,
+            "Proposal already confirmed",
+            "The command was already sent to its owner and cannot be cancelled here.",
+        ),
+    }
+}
+
+/// What a confirmation does with a proposal it found.
+enum Step {
+    Send(Prepared, Scope),
+    Answer(Response),
+}
+
+fn answered(id: Uuid, entry: &Entry, status: StatusCode, body: &Value, replayed: bool) -> Response {
+    if status.is_success() {
+        let mut view = entry.view(id, Instant::now());
+        view["status"] = json!("confirmed");
+        let result = json!({
+            "proposal": view,
+            "replayed": replayed,
+            "result": {
+                "service": entry.prepared.kind.owner().service(),
+                "status": status.as_u16(),
+                "body": body,
+            },
+        });
+        let status = if replayed { StatusCode::OK } else { status };
+        return (status, Json(result)).into_response();
+    }
+    // The owner's problem, as it sent it; a body without one gets the status's problem.
+    let problem = if body.get("status").is_some() && body.get("title").is_some() {
+        body.clone()
+    } else {
+        serde_json::to_value(Problem::new(status)).unwrap_or(Value::Null)
+    };
+    let mut response = (status, Json(problem)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(erp4us_owner_http::problem::CONTENT_TYPE),
+    );
+    response
+}
+
+fn claim(entries: &mut HashMap<Uuid, Entry>, id: Uuid, scope: Scope) -> Step {
+    let now = Instant::now();
+    let Some(entry) = entries
+        .get_mut(&id)
+        .filter(|entry| same(entry.scope, scope))
+    else {
+        return Step::Answer(not_found());
+    };
+    match &entry.state {
+        Phase::Answered { status, body } => {
+            let (status, body) = (*status, body.clone());
+            Step::Answer(answered(id, entry, status, &body, true))
+        }
+        Phase::Cancelled => Step::Answer(problem(
+            StatusCode::CONFLICT,
+            "Proposal cancelled",
+            "This proposal was cancelled; ask the assistant again.",
+        )),
+        Phase::Sending => Step::Answer(problem(
+            StatusCode::CONFLICT,
+            "Proposal being confirmed",
+            "Another confirmation of this proposal is in progress.",
+        )),
+        Phase::Pending if entry.expired(now) => Step::Answer(problem(
+            StatusCode::GONE,
+            "Proposal expired",
+            "This proposal expired before it was confirmed; ask the assistant again.",
+        )),
+        Phase::Pending => {
+            entry.state = Phase::Sending;
+            Step::Send(
+                Prepared {
+                    kind: entry.prepared.kind,
+                    path: entry.prepared.path.clone(),
+                    body: entry.prepared.body.clone(),
+                    summary: String::new(),
+                    details: Value::Null,
+                },
+                entry.scope,
+            )
+        }
+    }
+}
+
+pub(super) async fn confirm(
+    State(workspace): State<Arc<Workspace>>,
+    Path(proposal): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(_slot) = workspace.requests.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let (scope, bearer) = match caller(&workspace.auth, &headers) {
+        Ok(caller) => caller,
+        Err(denial) => return denied(denial),
+    };
+    let Some(proposal) = id(&proposal) else {
+        return not_found();
+    };
+    let step = match workspace.proposals.0.lock() {
+        Ok(mut entries) => claim(&mut entries, proposal, scope),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let (command, scope) = match step {
+        Step::Answer(response) => return response,
+        Step::Send(command, scope) => (command, scope),
+    };
+    let sent = workspace
+        .owners
+        .send(
+            command.kind.owner(),
+            &command.path,
+            &command.body,
+            scope,
+            &bearer,
+        )
+        .await;
+    let Ok(mut entries) = workspace.proposals.0.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(entry) = entries.get_mut(&proposal) else {
+        return not_found();
+    };
+    match sent {
+        Ok(delivered) => {
+            entry.state = Phase::Answered {
+                status: delivered.status,
+                body: delivered.body.clone(),
+            };
+            answered(proposal, entry, delivered.status, &delivered.body, false)
+        }
+        Err(_) => {
+            // The owner may or may not have written; the same command ID is sent again.
+            entry.state = Phase::Pending;
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Outcome unknown",
+                "The owner did not answer. Confirm again: the same command is sent, and the owner applies it at most once.",
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::assistant::Kind;
+
+    fn prepared() -> Prepared {
+        Prepared {
+            kind: Kind::Shipment,
+            path: "/v1/inventory/sales-orders/x/shipments".into(),
+            body: json!({"command_id": Uuid::from_u128(9)}),
+            summary: "Ship".into(),
+            details: Value::Null,
+        }
+    }
+
+    fn scope(actor: u128) -> Scope {
+        Scope {
+            tenant: Uuid::from_u128(1),
+            organization: Uuid::from_u128(2),
+            actor: Uuid::from_u128(actor),
+        }
+    }
+
+    #[test]
+    fn a_proposal_is_bound_to_its_actor_and_claimed_once() {
+        let proposals = Proposals::default();
+        let view = proposals.store(scope(3), prepared()).unwrap();
+        let id: Uuid = view["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(view["status"], "pending");
+        assert_eq!(view["request"]["service"], "inventory");
+        assert_eq!(view["permission"], "inventory.shipment.write");
+        let mut entries = proposals.0.lock().unwrap();
+        assert!(matches!(
+            claim(&mut entries, id, scope(4)),
+            Step::Answer(response) if response.status() == StatusCode::NOT_FOUND
+        ));
+        assert!(matches!(claim(&mut entries, id, scope(3)), Step::Send(..)));
+        assert!(matches!(
+            claim(&mut entries, id, scope(3)),
+            Step::Answer(response) if response.status() == StatusCode::CONFLICT
+        ));
+        entries.get_mut(&id).unwrap().state = Phase::Answered {
+            status: StatusCode::CREATED,
+            body: json!({"shipment_id": "x"}),
+        };
+        assert!(matches!(
+            claim(&mut entries, id, scope(3)),
+            Step::Answer(response) if response.status() == StatusCode::OK
+        ));
+    }
+
+    #[test]
+    fn an_expired_proposal_is_not_sent_and_each_actor_has_a_bound() {
+        let proposals = Proposals::default();
+        let view = proposals.store(scope(3), prepared()).unwrap();
+        let id: Uuid = view["id"].as_str().unwrap().parse().unwrap();
+        {
+            let mut entries = proposals.0.lock().unwrap();
+            let entry = entries.get_mut(&id).unwrap();
+            entry.deadline = Instant::now();
+            assert!(matches!(
+                claim(&mut entries, id, scope(3)),
+                Step::Answer(response) if response.status() == StatusCode::GONE
+            ));
+        }
+        for _ in 1..MAX_PER_ACTOR {
+            proposals.store(scope(3), prepared()).unwrap();
+        }
+        assert!(proposals.store(scope(3), prepared()).is_err());
+        assert!(proposals.store(scope(5), prepared()).is_ok());
+    }
+}

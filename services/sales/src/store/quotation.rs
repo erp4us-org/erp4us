@@ -248,8 +248,12 @@ impl Store {
         scope: Scope,
         after: Option<Uuid>,
         limit: usize,
+        number: Option<&str>,
     ) -> Result<(Vec<Quotation>, Option<Uuid>), Error> {
         let mut filter = scoped(scope);
+        if let Some(number) = number {
+            filter.insert("issuance.quotation_number", number);
+        }
         if let Some(after) = after {
             filter.insert("id", doc! { "$gt": after.to_string() });
         }
