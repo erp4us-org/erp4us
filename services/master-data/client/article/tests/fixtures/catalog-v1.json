@@ -1,0 +1,262 @@
+{
+  "owner_revision": "19d2ab059294a1abd67e6c1fa65ac80789ad0237",
+  "scope": {
+    "X-Erp4us-Tenant": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+    "X-Erp4us-Organization": "3e793fb5-75a7-45f6-8f66-45a58fcec674"
+  },
+  "browse": [
+    {
+      "path": "/v1/articles",
+      "request": {
+        "sort": "name",
+        "limit": 5,
+        "name": "Alpha stainless bolt"
+      },
+      "response": {
+        "items": [
+          {
+            "id": "43d5c0b7-e12b-4667-8946-b9ad52e63fde",
+            "sku": "FACET-16910B7B-B",
+            "name": "Alpha stainless bolt",
+            "revision": 1
+          },
+          {
+            "id": "fab7945c-ecbd-498c-b317-4af1c74f916d",
+            "sku": "FACET-16910B7B-BRASS",
+            "name": "Alpha stainless bolt",
+            "revision": 1
+          },
+          {
+            "id": "4a770f32-92b9-4640-8715-08cb3cd2bf0d",
+            "sku": "FACET-16910B7B-C",
+            "name": "Alpha stainless bolt",
+            "revision": 1
+          },
+          {
+            "id": "cd0456dd-210b-4869-897d-10d177b1a1fc",
+            "sku": "FACET-16910B7B-HIGH",
+            "name": "Alpha stainless bolt",
+            "revision": 1
+          },
+          {
+            "id": "8a738293-0b9e-4a3e-8627-07dd56e03bb1",
+            "sku": "FACET-16910B7B-M10",
+            "name": "Alpha stainless bolt",
+            "revision": 1
+          }
+        ],
+        "next_after": "FACET-16910B7B-M10"
+      }
+    },
+    {
+      "path": "/v1/articles",
+      "request": {
+        "sort": "name",
+        "limit": 5,
+        "name": "Alpha stainless bolt",
+        "after": "FACET-16910B7B-M10",
+        "after_name": "Alpha stainless bolt"
+      },
+      "response": {
+        "items": [
+          {
+            "id": "9fa11827-5c92-4bc8-a8f7-eabe946d08cc",
+            "sku": "FACET-16910B7B-UNKNOWN",
+            "name": "Alpha stainless bolt",
+            "revision": 1
+          }
+        ],
+        "next_after": null
+      }
+    }
+  ],
+  "classified_browse": [
+    {
+      "path": "/v1/classification/classes/3f33a2b0-8e2e-4dfb-922c-da363c226a91/revisions/1/articles",
+      "request": {
+        "criteria": "[{\"attribute_id\":\"29e743fa-41a8-4c0d-93bb-87d8faaad397\",\"type\":\"text\",\"value\":\"M8\"},{\"attribute_id\":\"8b672907-937a-4170-a06a-1d54d314789d\",\"type\":\"enum\",\"value\":\"Stainless steel\"},{\"attribute_id\":\"83143701-83e8-4814-985b-1a5a4369fad3\",\"type\":\"decimal_interval\",\"min\":\"9.999999\",\"max\":\"10\",\"unit\":\"G\"}]",
+        "limit": 2
+      },
+      "response": {
+        "items": [
+          {
+            "id": "43d5c0b7-e12b-4667-8946-b9ad52e63fde",
+            "sku": "FACET-16910B7B-B",
+            "name": "Alpha stainless bolt",
+            "revision": 1,
+            "assignment_revision": 1
+          },
+          {
+            "id": "4a770f32-92b9-4640-8715-08cb3cd2bf0d",
+            "sku": "FACET-16910B7B-C",
+            "name": "Alpha stainless bolt",
+            "revision": 1,
+            "assignment_revision": 1
+          }
+        ],
+        "next_after": "4a770f32-92b9-4640-8715-08cb3cd2bf0d"
+      }
+    },
+    {
+      "path": "/v1/classification/classes/3f33a2b0-8e2e-4dfb-922c-da363c226a91/revisions/1/articles",
+      "request": {
+        "criteria": "[{\"attribute_id\":\"29e743fa-41a8-4c0d-93bb-87d8faaad397\",\"type\":\"text\",\"value\":\"M8\"},{\"attribute_id\":\"8b672907-937a-4170-a06a-1d54d314789d\",\"type\":\"enum\",\"value\":\"Stainless steel\"},{\"attribute_id\":\"83143701-83e8-4814-985b-1a5a4369fad3\",\"type\":\"decimal_interval\",\"min\":\"9.999999\",\"max\":\"10\",\"unit\":\"G\"}]",
+        "limit": 2,
+        "after": "4a770f32-92b9-4640-8715-08cb3cd2bf0d"
+      },
+      "response": {
+        "items": [
+          {
+            "id": "50c755de-f441-4c35-8c3f-1850ad0b918b",
+            "sku": "FACET-16910B7B-NUT",
+            "name": "Stainless nut",
+            "revision": 1,
+            "assignment_revision": 1
+          },
+          {
+            "id": "58fe1546-4679-4a76-aebb-043b0df9621c",
+            "sku": "FACET-16910B7B-A",
+            "name": "Zeta stainless bolt",
+            "revision": 1,
+            "assignment_revision": 1
+          }
+        ]
+      }
+    }
+  ],
+  "classified_search": [
+    {
+      "path": "/v1/classification/classes/3f33a2b0-8e2e-4dfb-922c-da363c226a91/revisions/1/articles:search",
+      "request": {
+        "query": "facet-16910b7b-seed-069-069",
+        "criteria": [
+          {
+            "attribute_id": "8b672907-937a-4170-a06a-1d54d314789d",
+            "type": "enum",
+            "value": "Brass"
+          }
+        ],
+        "sort": "name",
+        "limit": 1
+      },
+      "response": {
+        "items": [
+          {
+            "id": "fc37b2f2-2f1e-4ae1-b93b-7508ee3d044e",
+            "sku": "FACET-16910B7B-SEED-069-069",
+            "name": "Standard brass bolt",
+            "revision": 1,
+            "assignment_revision": 1
+          }
+        ],
+        "next_after": {
+          "sku": "FACET-16910B7B-SEED-069-069",
+          "name": "Standard brass bolt"
+        },
+        "truncated": true
+      }
+    },
+    {
+      "path": "/v1/classification/classes/3f33a2b0-8e2e-4dfb-922c-da363c226a91/revisions/1/articles:search",
+      "request": {
+        "query": "facet-16910b7b-seed-069-069",
+        "criteria": [
+          {
+            "attribute_id": "8b672907-937a-4170-a06a-1d54d314789d",
+            "type": "enum",
+            "value": "Brass"
+          }
+        ],
+        "sort": "name",
+        "limit": 1,
+        "after": {
+          "sku": "FACET-16910B7B-SEED-069-069",
+          "name": "Standard brass bolt"
+        }
+      },
+      "response": {
+        "items": [
+          {
+            "id": "002448ca-7c1a-44bb-be54-60a8fd0c344e",
+            "sku": "FACET-16910B7B-SEED-118-118",
+            "name": "FACET-16910B7B-SEED-069-069",
+            "revision": 2,
+            "assignment_revision": 1
+          }
+        ],
+        "next_after": null,
+        "truncated": true
+      }
+    }
+  ],
+  "classified_empty": [
+    {
+      "path": "/v1/classification/classes/3f33a2b0-8e2e-4dfb-922c-da363c226a91/revisions/1/articles:search",
+      "request": {
+        "query": "hydraulic pump",
+        "criteria": [
+          {
+            "attribute_id": "29e743fa-41a8-4c0d-93bb-87d8faaad397",
+            "type": "text",
+            "value": "M8"
+          },
+          {
+            "attribute_id": "8b672907-937a-4170-a06a-1d54d314789d",
+            "type": "enum",
+            "value": "Stainless steel"
+          },
+          {
+            "attribute_id": "83143701-83e8-4814-985b-1a5a4369fad3",
+            "type": "decimal_interval",
+            "min": "9.999999",
+            "max": "10",
+            "unit": "G"
+          }
+        ],
+        "sort": "relevance"
+      },
+      "response": {
+        "items": [],
+        "next_after": null,
+        "truncated": false
+      }
+    },
+    {
+      "path": "/v1/classification/classes/3f33a2b0-8e2e-4dfb-922c-da363c226a91/revisions/1/articles:search",
+      "request": {
+        "query": "hydraulic pump",
+        "criteria": [
+          {
+            "attribute_id": "8b672907-937a-4170-a06a-1d54d314789d",
+            "type": "enum",
+            "value": "Brass"
+          }
+        ],
+        "sort": "relevance"
+      },
+      "response": {
+        "items": [],
+        "next_after": null,
+        "truncated": true
+      }
+    }
+  ],
+  "search": {
+    "path": "/v1/articles:search",
+    "request": {
+      "query": "FACET-16910B7B-SEED-069-069",
+      "limit": 1
+    },
+    "response": {
+      "matches": [
+        {
+          "id": "fc37b2f2-2f1e-4ae1-b93b-7508ee3d044e",
+          "sku": "FACET-16910B7B-SEED-069-069",
+          "name": "Standard brass bolt",
+          "revision": 1
+        }
+      ],
+      "truncated": true
+    }
+  }
+}

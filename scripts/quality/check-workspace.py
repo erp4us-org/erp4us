@@ -18,6 +18,12 @@ def service_owner(relative_path):
     return parts[1] if len(parts) > 1 and parts[0] == "services" else None
 
 
+def published_client(relative_path):
+    """A service's HTTP client (services/<owner>/client/...) is its public API for other packages."""
+    parts = relative_path.parts
+    return len(parts) > 2 and parts[0] == "services" and parts[2] == "client"
+
+
 def check(metadata, tracked_manifests):
     root = Path(metadata["workspace_root"])
     members = set(metadata["workspace_members"])
@@ -37,8 +43,10 @@ def check(metadata, tracked_manifests):
         for dependency in package["dependencies"]:
             path = dependency.get("path")
             target = Path(path).resolve() if path else None
-            target_owner = service_owner(target.relative_to(root)) if target and target.is_relative_to(root) else None
-            if target_owner is not None and target_owner != service_owner(relative):
+            target_path = target.relative_to(root) if target and target.is_relative_to(root) else None
+            target_owner = service_owner(target_path) if target_path else None
+            if (target_owner is not None and target_owner != service_owner(relative)
+                    and not published_client(target_path)):
                 errors.append(f"{relative}: must not depend on service-owned package {dependency['name']}")
             if dependency["name"] == "async-nats":
                 errors.append(f"{relative}: use erp4us-messaging instead of direct async-nats")

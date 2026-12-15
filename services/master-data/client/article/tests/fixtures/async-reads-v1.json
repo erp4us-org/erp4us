@@ -1,0 +1,62 @@
+{
+  "lookup": {
+    "query": {"sku": "GEAR"},
+    "response": {
+      "id": "00000000-0000-0000-0000-000000000003",
+      "tenant_id": "00000000-0000-0000-0000-000000000001",
+      "organization_id": "00000000-0000-0000-0000-000000000002",
+      "created_by": "00000000-0000-0000-0000-000000000009",
+      "schema_version": 1,
+      "revision": 8,
+      "created_at": "2026-12-01T10:15:00Z",
+      "sku": "GEAR",
+      "name": "Fixture gear"
+    }
+  },
+  "catalog": {
+    "query": {"query": "GEAR", "filters": {"has_image": false}, "sort": "relevance", "limit": 1},
+    "first": {
+      "items": [{
+        "id": "00000000-0000-0000-0000-000000000003",
+        "sku": "GEAR",
+        "name": "Fixture gear",
+        "revision": 8,
+        "management": {
+          "lifecycle": "phase_out",
+          "lifecycle_reason": "Fixture succession plan",
+          "lifecycle_changed_at": "2026-12-04T10:15:00Z",
+          "new_document_use": "discouraged",
+          "standard_kind": "standard_part",
+          "standard_references": ["DIN 933"],
+          "preferred": false,
+          "has_image": false,
+          "image_count": 0,
+          "replacement_count": 2
+        },
+        "primary_image": null
+      }],
+      "next_after": {"sku": "GEAR", "name": "Fixture gear"},
+      "truncated": false
+    },
+    "last": {
+      "items": [{
+        "id": "00000000-0000-0000-0000-000000000004",
+        "sku": "GEAR-SHIM",
+        "name": "Gear shim",
+        "revision": 3,
+        "management": {
+          "lifecycle": "blocked",
+          "new_document_use": "denied",
+          "standard_kind": "regular",
+          "standard_references": [],
+          "preferred": false,
+          "has_image": false,
+          "image_count": 0,
+          "replacement_count": 0
+        }
+      }],
+      "next_after": null,
+      "truncated": false
+    }
+  }
+}

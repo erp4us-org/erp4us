@@ -1,0 +1,216 @@
+{
+  "headers": {
+    "X-Erp4us-Tenant": "10000000-0000-4000-8000-000000000001",
+    "X-Erp4us-Organization": "20000000-0000-4000-8000-000000000001"
+  },
+  "exchanges": {
+    "directory": {
+      "operation": "listBoms",
+      "request": {"method":"GET","path":"/v1/manufacturing/boms","query":{"q":"MACHINE","revision":"A","status":"released","as_of":"2026-12-12","sort":"name","order":"asc","limit":1}},
+      "status": 200,
+      "response": {
+        "items":[{"sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A","status":"released","source":"authored","version":2,"line_count":3,"effective":true,"usage":"top_level"}],
+        "next_after":{"key":"Machine A","sku":"MACHINE-A","revision":"A"}
+      }
+    },
+    "directory_next": {
+      "operation": "listBoms",
+      "request": {"method":"GET","path":"/v1/manufacturing/boms","query":{"q":"MACHINE","revision":"A","status":"released","as_of":"2026-12-12","sort":"name","order":"asc","limit":1,"after_key":"Machine A","after_sku":"MACHINE-A","after_revision":"A"}},
+      "status": 200,
+      "response": {
+        "items":[{"sku":"MACHINE-B","revision":"A","identifier":"MACHINE-B/A","name":"Machine B","status":"released","source":"seeded","version":0,"line_count":2,"effective":true,"usage":"top_level"}],
+        "next_after":null
+      }
+    },
+    "directory_empty": {
+      "operation": "listBoms",
+      "request": {"method":"GET","path":"/v1/manufacturing/boms","query":{"sku":"NO-SUCH-ASSEMBLY"}},
+      "status": 200,
+      "response": {"items":[],"next_after":null}
+    },
+    "detail": {
+      "operation": "getBom",
+      "request": {"method":"GET","path":"/v1/manufacturing/boms/MACHINE-A/A","query":{"include":"article-status"}},
+      "status": 200,
+      "response": {
+        "sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A","status":"released","source":"authored","version":2,"line_count":3,
+        "usage":"top_level","released_at":"2026-12-11T12:00:00Z","article_status":"unavailable",
+        "lines":[
+          {"position":1,"sku":"DRIVE","name":"Drive module","revision":"A","pieces":2,"unit":"EA","kind":"assembly"},
+          {"position":2,"sku":"GRIPPER","name":"Gripper module","revision":"A","pieces":1,"unit":"EA","kind":"assembly"},
+          {"position":3,"sku":"FRAME","name":"Base frame","revision":"A","pieces":1,"unit":"EA","kind":"assembly"}
+        ],
+        "revisions":[
+          {"sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A","status":"released","source":"authored","version":2,"line_count":3,"released_at":"2026-12-11T12:00:00Z"},
+          {"sku":"MACHINE-A","revision":"B","identifier":"MACHINE-A/B","name":"Machine A","status":"released","source":"seeded","version":0,"line_count":3}
+        ]
+      }
+    },
+    "create": {
+      "operation": "createBomDraft",
+      "request": {"method":"POST","path":"/v1/manufacturing/boms","body":{"sku":"KIT","revision":"B","based_on":"A","valid_from":"2026-12-01","note":"Copied from A"}},
+      "status": 201,
+      "response": {
+        "sku":"KIT","revision":"B","identifier":"KIT/B","name":"Kit","status":"draft","source":"authored","version":1,"line_count":1,
+        "valid_from":"2026-12-01","note":"Copied from A","based_on_revision":"A",
+        "lines":[{"position":1,"sku":"CLIP","name":"Clip","pieces":4,"unit":"EA","kind":"component"}]
+      }
+    },
+    "patch": {
+      "operation": "updateBomDraftProperties",
+      "request": {"method":"PATCH","path":"/v1/manufacturing/boms/KIT/B","body":{"expected_version":1,"valid_to":"2026-12-31","note":null}},
+      "status": 200,
+      "response": {
+        "sku":"KIT","revision":"B","identifier":"KIT/B","name":"Kit","status":"draft","source":"authored","version":2,"line_count":1,
+        "valid_from":"2026-12-01","valid_to":"2026-12-31","based_on_revision":"A",
+        "lines":[{"position":1,"sku":"CLIP","name":"Clip","pieces":4,"unit":"EA","kind":"component"}]
+      }
+    },
+    "set_line": {
+      "operation": "setBomDraftLine",
+      "request": {"method":"PUT","path":"/v1/manufacturing/boms/KIT/B/lines/CLIP","body":{"expected_version":2,"pieces":6,"unit":"EA"}},
+      "status": 200,
+      "response": {
+        "sku":"KIT","revision":"B","identifier":"KIT/B","name":"Kit","status":"draft","source":"authored","version":3,"line_count":1,
+        "valid_from":"2026-12-01","valid_to":"2026-12-31","based_on_revision":"A",
+        "lines":[{"position":1,"sku":"CLIP","name":"Clip","pieces":6,"unit":"EA","kind":"component"}]
+      }
+    },
+    "stale_line": {
+      "operation": "setBomDraftLine",
+      "request": {"method":"PUT","path":"/v1/manufacturing/boms/KIT/B/lines/CLIP","body":{"expected_version":2,"pieces":6,"unit":"EA"}},
+      "status": 409,
+      "response": {"status":409,"code":"stale_revision","detail":"The draft changed; its current version is 3"}
+    },
+    "validate": {
+      "operation": "validateBomDraft",
+      "request": {"method":"POST","path":"/v1/manufacturing/boms/KIT/B/validate"},
+      "status": 200,
+      "response": {
+        "valid":true,"version":3,"issues":[],
+        "gross_requirement_for_1000":{"materials":[{"sku":"CLIP","name":"Clip","quantity":"6000","unit":"EA"}],"assemblies":[]}
+      }
+    },
+    "release": {
+      "operation": "releaseBomRevision",
+      "request": {"method":"POST","path":"/v1/manufacturing/boms/KIT/B/release","body":{"expected_version":3}},
+      "status": 200,
+      "response": {
+        "sku":"KIT","revision":"B","identifier":"KIT/B","name":"Kit","status":"released","source":"authored","version":4,"line_count":1,
+        "valid_from":"2026-12-01","valid_to":"2026-12-31","based_on_revision":"A","released_at":"2026-12-12T12:00:00Z",
+        "lines":[{"position":1,"sku":"CLIP","name":"Clip","pieces":6,"unit":"EA","kind":"component"}]
+      }
+    },
+    "remove_line": {
+      "operation": "removeBomDraftLine",
+      "request": {"method":"DELETE","path":"/v1/manufacturing/boms/KIT/C/lines/CLIP","query":{"expected_version":1}},
+      "status": 200,
+      "response": {
+        "sku":"KIT","revision":"C","identifier":"KIT/C","name":"Kit","status":"draft","source":"authored","version":2,"line_count":0,"lines":[]
+      }
+    },
+    "release_blocked": {
+      "operation": "releaseBomRevision",
+      "request": {"method":"POST","path":"/v1/manufacturing/boms/KIT/C/release","body":{"expected_version":2}},
+      "status": 422,
+      "response": {"status":422,"code":"release_blocked","detail":"The draft has blocking issues","issues":[{"severity":"error","code":"no_lines","detail":"A released revision needs at least one component line"}]}
+    },
+    "discard": {
+      "operation": "discardBomDraft",
+      "request": {"method":"DELETE","path":"/v1/manufacturing/boms/KIT/C","query":{"expected_version":2}},
+      "status": 204
+    },
+    "explode": {
+      "operation": "explodeBom",
+      "request": {"method":"GET","path":"/v1/manufacturing/explosions","query":{"sku":"MACHINE-A","revision":"A","quantity":"10","view":"full"}},
+      "status": 200,
+      "response": {
+        "basis":"gross","root":{"sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A","source":"authored"},
+        "quantity":"10","unit":"EA","edges":7,"depth":2,
+        "tree":[
+          {"sku":"DRIVE","name":"Drive module","revision":"A","kind":"assembly","level":1,"path":"MACHINE-A/A>DRIVE/A","pieces_per_parent":2,"quantity":"20","unit":"EA","children":[
+            {"sku":"MOTOR","name":"Servo motor","kind":"component","level":2,"path":"MACHINE-A/A>DRIVE/A>MOTOR","pieces_per_parent":1,"quantity":"20","unit":"EA","children":[]},
+            {"sku":"SCREW-M8","name":"M8 screw","kind":"component","level":2,"path":"MACHINE-A/A>DRIVE/A>SCREW-M8","pieces_per_parent":8,"quantity":"160","unit":"EA","children":[]}
+          ]},
+          {"sku":"GRIPPER","name":"Gripper module","revision":"A","kind":"assembly","level":1,"path":"MACHINE-A/A>GRIPPER/A","pieces_per_parent":1,"quantity":"10","unit":"EA","children":[
+            {"sku":"SCREW-M8","name":"M8 screw","kind":"component","level":2,"path":"MACHINE-A/A>GRIPPER/A>SCREW-M8","pieces_per_parent":4,"quantity":"40","unit":"EA","children":[]}
+          ]},
+          {"sku":"FRAME","name":"Base frame","revision":"A","kind":"assembly","level":1,"path":"MACHINE-A/A>FRAME/A","pieces_per_parent":1,"quantity":"10","unit":"EA","children":[
+            {"sku":"SCREW-M8","name":"M8 screw","kind":"component","level":2,"path":"MACHINE-A/A>FRAME/A>SCREW-M8","pieces_per_parent":16,"quantity":"160","unit":"EA","children":[]}
+          ]}
+        ],
+        "materials":[{"sku":"MOTOR","name":"Servo motor","quantity":"20","unit":"EA"},{"sku":"SCREW-M8","name":"M8 screw","quantity":"360","unit":"EA"}],
+        "assemblies":[{"sku":"DRIVE","revision":"A","name":"Drive module","quantity":"20","unit":"EA"},{"sku":"FRAME","revision":"A","name":"Base frame","quantity":"10","unit":"EA"},{"sku":"GRIPPER","revision":"A","name":"Gripper module","quantity":"10","unit":"EA"}]
+      }
+    },
+    "explode_effectivity": {
+      "operation": "explodeBom",
+      "request": {"method":"GET","path":"/v1/manufacturing/explosions","query":{"sku":"KIT","revision":"B","view":"tree","as_of":"2026-12-12"}},
+      "status": 200,
+      "response": {
+        "basis":"gross","root":{"sku":"KIT","revision":"B","identifier":"KIT/B","name":"Kit","source":"authored"},
+        "quantity":"1","unit":"EA","as_of":"2026-12-12","edges":2,"depth":2,
+        "tree":[
+          {"sku":"TRAY","name":"Tray","revision":"Rev.01","kind":"assembly","level":1,"path":"KIT/B>TRAY/Rev.01","pieces_per_parent":2,"quantity":"2","unit":"EA","effective":false,"children":[
+            {"sku":"CLIP","name":"Clip","kind":"component","level":2,"path":"KIT/B>TRAY/Rev.01>CLIP","pieces_per_parent":4,"quantity":"8","unit":"EA","children":[]}
+          ]}
+        ]
+      }
+    },
+    "ambiguous": {
+      "operation": "explodeBom",
+      "request": {"method":"GET","path":"/v1/manufacturing/explosions","query":{"sku":"MACHINE-A"}},
+      "status": 409,
+      "response": {"status":409,"code":"ambiguous_revision","detail":"Several released revisions apply; choose one with the revision parameter","issues":[
+        {"severity":"error","code":"candidate_revision","sku":"MACHINE-A","revision":"A","detail":"MACHINE-A/A is applicable"},
+        {"severity":"error","code":"candidate_revision","sku":"MACHINE-A","revision":"B","detail":"MACHINE-A/B is applicable"}
+      ]}
+    },
+    "paths": {
+      "operation": "whereUsed",
+      "request": {"method":"GET","path":"/v1/manufacturing/where-used/SCREW-M8","query":{"mode":"paths","limit":1}},
+      "status": 200,
+      "response": {
+        "component":"SCREW-M8","mode":"paths","next_after":"MACHINE-A/A>DRIVE/A","complete":true,
+        "items":[{"cursor":"MACHINE-A/A>DRIVE/A","relation":"indirect","top_level":{"sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A"},
+          "steps":[{"sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A","pieces":2},{"sku":"DRIVE","revision":"A","identifier":"DRIVE/A","name":"Drive module","pieces":8}],
+          "quantity_per_top_level_piece":"16"}]
+      }
+    },
+    "paths_next": {
+      "operation": "whereUsed",
+      "request": {"method":"GET","path":"/v1/manufacturing/where-used/SCREW-M8","query":{"mode":"paths","limit":1,"after":"MACHINE-A/A>DRIVE/A"}},
+      "status": 200,
+      "response": {
+        "component":"SCREW-M8","mode":"paths","next_after":"MACHINE-A/A>FRAME/A","complete":true,
+        "items":[{"cursor":"MACHINE-A/A>FRAME/A","relation":"indirect","top_level":{"sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A"},
+          "steps":[{"sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A","pieces":1},{"sku":"FRAME","revision":"A","identifier":"FRAME/A","name":"Base frame","pieces":16}],
+          "quantity_per_top_level_piece":"16"}]
+      }
+    },
+    "direct": {
+      "operation": "whereUsed",
+      "request": {"method":"GET","path":"/v1/manufacturing/where-used/DRIVE","query":{"revision":"A","mode":"direct","as_of":"2026-12-12"}},
+      "status": 200,
+      "response": {
+        "component":"DRIVE/A","mode":"direct","as_of":"2026-12-12","next_after":null,"complete":true,
+        "items":[{"cursor":"MACHINE-A/A","relation":"direct","parent":{"sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A"},"pieces":2}]
+      }
+    },
+    "where_used_empty": {
+      "operation": "whereUsed",
+      "request": {"method":"GET","path":"/v1/manufacturing/where-used/NOT-USED","query":{}},
+      "status": 200,
+      "response": {"component":"NOT-USED","mode":"paths","next_after":null,"complete":true,"items":[]}
+    },
+    "top_level_incomplete": {
+      "operation": "whereUsed",
+      "request": {"method":"GET","path":"/v1/manufacturing/where-used/SCREW-M8","query":{"mode":"top-level"}},
+      "status": 200,
+      "response": {
+        "component":"SCREW-M8","mode":"top-level","next_after":null,"complete":false,"incomplete_reason":"document_limit",
+        "items":[{"cursor":"MACHINE-A/A","top_level":{"sku":"MACHINE-A","revision":"A","identifier":"MACHINE-A/A","name":"Machine A"},"path_count":3,"quantity_per_top_level_piece":"36"}]
+      }
+    }
+  }
+}

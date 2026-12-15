@@ -55,6 +55,20 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(sum("service-owned package reader" in issue for issue in errors), 2)
         self.assertTrue(any("direct async-nats" in issue for issue in errors))
 
+    def test_published_service_clients_can_be_imported(self):
+        client = Path("services/reader/client/Cargo.toml")
+        (self.root / client).parent.mkdir(parents=True)
+        (self.root / client).write_text("[lints]\nworkspace = true\n")
+        self.manifests.append(client)
+        self.metadata["workspace_members"].append("reader-client")
+        self.metadata["packages"].append(
+            {"id": "reader-client", "manifest_path": str(self.root / client), "dependencies": []}
+        )
+        dependency = {"name": "reader-client", "path": str(self.root / client.parent)}
+        self.metadata["packages"][0]["dependencies"].append(dependency)
+        self.metadata["packages"][2]["dependencies"].append(dependency)
+        self.assertEqual(workspace["check"](self.metadata, self.manifests), [])
+
 
 class RatchetTests(unittest.TestCase):
     def test_changing_legacy_bytes_reenables_formatting(self):
