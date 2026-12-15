@@ -124,6 +124,9 @@
     {"id": "documents.link.write", "area": "documents", "label": "Attach documents to records"},
     {"id": "documents.category.manage", "area": "documents", "label": "Manage document categories"},
     {"id": "documents.audit.read", "area": "documents", "label": "View the document history"},
+    {"id": "documents.mail.read", "area": "documents", "label": "Read company mail"},
+    {"id": "documents.mail.send", "area": "documents", "label": "Send mail from the company mailbox"},
+    {"id": "documents.mailbox.manage", "area": "documents", "label": "Check the company mailbox connection"},
 
     {"id": "registry.users.manage", "area": "administration", "label": "Manage users and roles"},
     {"id": "master-data.identity-directory.read", "area": "administration", "label": "View the user directory"},
@@ -155,7 +158,7 @@
       "master-data.partner.details.write", "master-data.partner.addresses.write", "master-data.partner.roles.assign",
       "master-data.company-profile.read",
       "documents.directory.read", "documents.document.read", "documents.version.read", "documents.upload",
-      "documents.metadata.write", "documents.link.write"
+      "documents.metadata.write", "documents.link.write", "documents.mail.read", "documents.mail.send"
     ]},
     {"id": "purchasing", "name": "Purchasing", "permissions": [
       "procurement.proposal.read", "procurement.proposal.terms.write", "procurement.manual-draft.read",
@@ -172,7 +175,7 @@
       "master-data.partner.details.write", "master-data.partner.addresses.write", "master-data.partner.roles.assign",
       "master-data.supplier-catalog.read", "master-data.supplier-catalog.import", "master-data.company-profile.read",
       "documents.directory.read", "documents.document.read", "documents.version.read", "documents.upload",
-      "documents.metadata.write", "documents.link.write"
+      "documents.metadata.write", "documents.link.write", "documents.mail.read", "documents.mail.send"
     ]},
     {"id": "warehouse", "name": "Warehouse", "permissions": [
       "inventory.warehouse.read", "inventory.warehouse-stock.read", "inventory.warehouse-stock.directory.read",

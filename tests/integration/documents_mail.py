@@ -1,0 +1,231 @@
+"""Receive and send company mail through Documents against a real IMAP/SMTP test server.
+
+GreenMail (digest pinned) plays the company mailbox with one synthetic account. Synthetic
+supplier messages arrive by SMTP; Documents polls the inbox, stores each message once and
+marks it read. Sending goes through the same server with a document attached. Usage, from
+the repository root:
+
+    cargo build -p documents -p master-data && python3 tests/integration/documents_mail.py
+"""
+
+from contextlib import contextmanager
+from email.message import EmailMessage
+from email import message_from_bytes, policy
+import imaplib
+import json
+import os
+from pathlib import Path
+import smtplib
+import subprocess
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import article_pim
+from article_pim import Client, eventually, register
+import documents as doc
+import identity_fixture as identity
+from fixture_mongo import fixture_replica_databases
+from fixture_s3 import fixture_s3, free_port
+
+IMAGE = "greenmail/standalone@sha256:d556b8c7df01ba04a0e0f67dacab2c5f75a61207a51774e0654c179b83a671e1"
+USER, PASSWORD, ADDRESS = "buyer", "synthetic-mail-pass", "buyer@example.test"
+SUPPLIER = "Orders@Supplier.example"
+SCOPE_A = (doc.TENANT, doc.COMPANY_A)
+SCOPE_B = (doc.TENANT, doc.COMPANY_B)
+NO_MAILBOX = (doc.OTHER_TENANT, doc.COMPANY_A)
+MAIL_PERMISSIONS = ["documents.mail.read", "documents.mail.send", "documents.mailbox.manage"]
+
+
+@contextmanager
+def greenmail():
+    ports = {name: free_port() for name in ("smtp", "imap", "imaps")}
+    container = subprocess.check_output([
+        "docker", "run", "-d", "--rm",
+        "-p", f"127.0.0.1:{ports['smtp']}:3025", "-p", f"127.0.0.1:{ports['imap']}:3143",
+        "-p", f"127.0.0.1:{ports['imaps']}:3993",
+        "-e", "GREENMAIL_OPTS=-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 "
+              f"-Dgreenmail.users={USER}:{PASSWORD}@example.test -Dgreenmail.verbose=false",
+        IMAGE,
+    ], text=True, timeout=180).strip()
+    try:
+        def ready():
+            try:
+                with imaplib.IMAP4("127.0.0.1", ports["imap"], timeout=2) as imap:
+                    imap.login(USER, PASSWORD)
+                return True
+            except (OSError, imaplib.IMAP4.error):
+                return False
+        eventually(ready, "GreenMail", seconds=90)
+        yield ports
+    finally:
+        subprocess.run(["docker", "stop", "-t", "1", container], capture_output=True, timeout=60)
+
+
+def deliver(ports, subject, message_id, body):
+    message = EmailMessage()
+    message["From"] = f"Synthetic Supplier <{SUPPLIER}>"
+    message["To"] = ADDRESS
+    message["Subject"] = subject
+    message["Message-ID"] = message_id
+    message.set_content(body)
+    with smtplib.SMTP("127.0.0.1", ports["smtp"], timeout=10) as smtp:
+        smtp.send_message(message)
+
+
+def inbox(ports):
+    """(unseen count, raw messages) of the synthetic account, without changing flags."""
+    with imaplib.IMAP4("127.0.0.1", ports["imap"], timeout=5) as imap:
+        imap.login(USER, PASSWORD)
+        imap.select("INBOX", readonly=True)
+        unseen = imap.search(None, "UNSEEN")[1][0].split()
+        found = imap.search(None, "ALL")[1][0].split()
+        raw = [imap.fetch(number, "(BODY.PEEK[])")[1][0][1] for number in found]
+    return len(unseen), raw
+
+
+def mail_file(directory, ports):
+    def box(scope, password, folder="INBOX"):
+        return {
+            "tenant_id": scope[0], "organization_id": scope[1],
+            "imap": {"host": "127.0.0.1", "port": ports["imap"], "tls": "none", "user": USER,
+                     "password": password, "folder": folder},
+            "smtp": {"host": "127.0.0.1", "port": ports["smtp"], "tls": "none", "user": USER,
+                     "password": password, "from": ADDRESS},
+        }
+    path = Path(directory) / "mail.json"
+    # The second company has a wrong password: the poll and the test name the error.
+    path.write_text(json.dumps([box(SCOPE_A, PASSWORD), box(SCOPE_B, "wrong-synthetic-pass")]))
+    return path
+
+
+def grant_mail(directory):
+    path = identity.DIRECTORY / "identity-policy.json"
+    policy = json.loads(path.read_text())
+    for grant in policy["principals"][doc.WHO["author"]]["grants"]:
+        grant["permissions"] += MAIL_PERMISSIONS
+    path.write_text(json.dumps(policy))
+
+
+def exercise_inbound(call, ports):
+    deliver(ports, "Auftragsbestätigung 4711", "<confirm-4711@supplier.example>", "Wir bestätigen Ihre Bestellung.")
+    deliver(ports, "Angebot 815", "<quote-815@supplier.example>", "Anbei unser Angebot.")
+    # The same message delivered twice is stored once.
+    deliver(ports, "Auftragsbestätigung 4711", "<confirm-4711@supplier.example>", "Wir bestätigen Ihre Bestellung.")
+
+    def received():
+        items = call.ok(200, "GET", "/v1/documents/mail?direction=inbound")["items"]
+        return len(items) == 2 and inbox(ports)[0] == 0
+    eventually(received, "inbound mail stored and marked read", seconds=60)
+    items = call.ok(200, "GET", "/v1/documents/mail?direction=inbound")["items"]
+    assert sorted(item["message_id"] for item in items) == ["confirm-4711@supplier.example", "quote-815@supplier.example"]
+    assert all(item["state"] == "received" and item["from"] == SUPPLIER.lower() for item in items)
+    confirm = next(item for item in items if item["message_id"].startswith("confirm"))
+    assert confirm["subject"] == "Auftragsbestätigung 4711" and confirm["to"] == [ADDRESS]
+    detail = call.ok(200, "GET", f"/v1/documents/mail/{confirm['id']}")
+    assert detail["text"].strip() == "Wir bestätigen Ihre Bestellung.", detail
+    partner_mail = call.ok(200, "GET", f"/v1/documents/mail?address={SUPPLIER}")["items"]
+    assert len(partner_mail) == 2
+    assert call.ok(200, "GET", "/v1/documents/mail?address=nobody@example.test")["items"] == []
+
+    status = call.ok(200, "GET", "/v1/documents/mailbox")
+    assert status["configured"] and status["last_error"] is None and status["last_success_at"]
+    assert status["imap"] == {"host": "127.0.0.1", "port": ports["imap"], "tls": "none", "user": USER,
+                              "folder": "INBOX"}
+    assert PASSWORD not in json.dumps(status)
+
+    # Scope and permission: other companies see nothing, readers without the grant are refused.
+    assert call.ok(200, "GET", "/v1/documents/mail", scope=SCOPE_B)["items"] == []
+    call.fails(404, "GET", f"/v1/documents/mail/{confirm['id']}", scope=SCOPE_B)
+    call.fails(403, "GET", "/v1/documents/mail", who="reader")
+    call.fails(422, "GET", "/v1/documents/mail?direction=sideways")
+
+
+def exercise_test_and_errors(call, ports):
+    good = call.ok(200, "POST", "/v1/documents/mailbox/test")
+    assert good == {"imap": {"ok": True, "error": None}, "smtp": {"ok": True, "error": None}}, good
+    bad = call.ok(200, "POST", "/v1/documents/mailbox/test", scope=SCOPE_B)
+    assert bad["imap"] == {"ok": False, "error": "The server rejected the user name or password"}, bad
+    eventually(lambda: call.ok(200, "GET", "/v1/documents/mailbox", scope=SCOPE_B)["last_error"]
+               == "The server rejected the user name or password", "the failed poll in the status")
+    none = call.ok(200, "GET", "/v1/documents/mailbox", scope=NO_MAILBOX)
+    assert none["configured"] is False
+    call.fails(409, "POST", "/v1/documents/mailbox/test", scope=NO_MAILBOX)
+    call.fails(403, "POST", "/v1/documents/mailbox/test", who="reader")
+
+
+def exercise_outbound(call, md, ports):
+    article = register(md, "MAIL-QUOTE-01", "Synthetic quotation article")
+    data = doc.pdf("Angebot SQ-1001")
+    _, finalized = call.upload(data, name="Angebot SQ-1001.pdf", document={
+        "title": "Angebot SQ-1001", "references": [doc.reference(article)]})
+    document_id = finalized["document"]["document_id"]
+    command = uuid4().hex
+    request = {
+        "command_id": command, "to": ["kunde@example.test"], "subject": "Angebot SQ-1001",
+        "text": "Guten Tag,\nanbei unser Angebot SQ-1001.\n",
+        "attachments": [{"document_id": document_id, "version": 1}],
+        "about": {"kind": "article", "id": article["id"]},
+    }
+    sent = call.ok(201, "POST", "/v1/documents/mail/outbound", request)
+    assert sent["state"] == "sent" and sent["attempts"] == 1 and sent["error"] is None, sent
+    assert sent["attachments"][0]["file_name"] == "Angebot SQ-1001.pdf"
+    # A replay returns the sent mail and does not send again.
+    again = call.ok(200, "POST", "/v1/documents/mail/outbound", request)
+    assert again["id"] == sent["id"] and again["attempts"] == 1
+    call.fails(409, "POST", "/v1/documents/mail/outbound", {**request, "subject": "Other"})
+    listed = call.ok(200, "GET", f"/v1/documents/mail?about=article:{article['id']}")["items"]
+    assert [item["id"] for item in listed] == [sent["id"]]
+
+    # GreenMail delivers locally addressed mail to its users only; read what reached the server
+    # through the stored copy, which is exactly what was handed to SMTP.
+    stored = call.ok(200, "GET", f"/v1/documents/mail/{sent['id']}")
+    assert stored["text"].replace("\r\n", "\n") == request["text"], stored
+
+    # A failed send is shown and a retry sends it; the wrong password fails first.
+    failing = {**request, "command_id": uuid4().hex, "about": None, "attachments": []}
+    failed = call.ok(201, "POST", "/v1/documents/mail/outbound", failing, scope=SCOPE_B)
+    assert failed["state"] == "failed" and failed["error"] == "The server rejected the user name or password"
+    retried = call.ok(200, "POST", "/v1/documents/mail/outbound", failing, scope=SCOPE_B)
+    assert retried["state"] == "failed" and retried["attempts"] == 2, retried
+
+    # Mail to the company's own account arrives in the inbox: the sent bytes are the stored ones.
+    own = {**request, "command_id": uuid4().hex, "to": [ADDRESS], "about": None}
+    own_sent = call.ok(201, "POST", "/v1/documents/mail/outbound", own)
+    assert own_sent["state"] == "sent"
+    def arrived():
+        return any(message_from_bytes(raw)["Message-ID"] == f"<{own_sent['message_id']}>" for raw in inbox(ports)[1])
+    eventually(arrived, "the sent mail in the mailbox")
+    raw = next(raw for raw in inbox(ports)[1] if message_from_bytes(raw)["Message-ID"] == f"<{own_sent['message_id']}>")
+    attachment = next(message_from_bytes(raw, policy=policy.default).iter_attachments())
+    assert attachment.get_filename() == "Angebot SQ-1001.pdf" and attachment.get_payload(decode=True) == data
+
+    call.fails(409, "POST", "/v1/documents/mail/outbound", {**request, "command_id": uuid4().hex}, scope=NO_MAILBOX)
+    call.fails(422, "POST", "/v1/documents/mail/outbound", {**request, "command_id": uuid4().hex, "to": ["not mail"]})
+    call.fails(403, "POST", "/v1/documents/mail/outbound", {**request, "command_id": uuid4().hex}, who="reader")
+
+
+def main():
+    assert doc.BINARY.exists(), f"Build {doc.BINARY} first"
+    with TemporaryDirectory() as directory, fixture_s3("documents") as s3, greenmail() as ports, \
+            fixture_replica_databases({"master_data": "master_data", "documents": "documents"}) as (uris, _, _):
+        identity.DIRECTORY = Path(directory) / "identity"
+        identity.KEY = identity.DIRECTORY / "issuer-test.key"
+        identity.initialize()
+        grant_mail(directory)
+        article_pim.BINARY = Path(os.getenv("MASTER_DATA_BINARY", "target/debug/master-data")).resolve()
+        with article_pim.master_data(uris["master_data"], directory, log="master-data.log") as md_port:
+            extra = {"ERP4US_DOCUMENTS_MAIL_FILE": str(mail_file(directory, ports)),
+                     "DOCUMENTS_MAIL_POLL_SECONDS": "1"}
+            with doc.documents(uris["documents"], directory, s3, doc.article_owner(md_port),
+                               log="documents-mail.log", extra_env=extra) as port:
+                call = doc.Docs(port)
+                exercise_inbound(call, ports)
+                exercise_test_and_errors(call, ports)
+                exercise_outbound(call, Client(md_port), ports)
+            log = (Path(directory) / "documents-mail.log").read_text()
+            assert PASSWORD not in log and "wrong-synthetic-pass" not in log, "a mail password reached the log"
+    print("Documents mail: inbound once per Message-ID, connection test, idempotent sending passed")
+
+
+if __name__ == "__main__":
+    main()
