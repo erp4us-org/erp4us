@@ -34,7 +34,6 @@
         "purchaseOrderId",
         "purchaseOrderNumber",
         "revision",
-        "salesOrderId",
         "supplierId",
         "expectedDate",
         "lines"
@@ -51,6 +50,7 @@
           "minimum": 2
         },
         "salesOrderId": {
+          "description": "The Sales order the purchase is for; absent for a purchase order for stock.",
           "$ref": "nats-envelope-v1.json#/$defs/id"
         },
         "supplierId": {

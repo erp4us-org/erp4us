@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     Scope,
+    manual_drafts::optional_id,
     material_plan::canonical_id,
     purchase_store,
     terms::Supplier,
@@ -72,11 +73,16 @@ pub(crate) struct Line {
     pub received: Pieces,
 }
 
-/// The receipt state of an issued order with these lines.
+/// The receipt state of an issued order with these lines. Text lines are never received into
+/// the warehouse, so only article lines count; an order of text lines only is received at issue.
 fn receipt_state(lines: &[Line]) -> State {
-    if lines.iter().all(|line| line.received >= line.line.quantity) {
+    let mut stocked = lines.iter().filter(|line| line.line.part.is_some());
+    if stocked
+        .clone()
+        .all(|line| line.received >= line.line.quantity)
+    {
         State::Received
-    } else if lines.iter().any(|line| line.received.0 > 0) {
+    } else if stocked.any(|line| line.received.0 > 0) {
         State::PartlyReceived
     } else {
         State::Issued
@@ -148,8 +154,9 @@ struct Record {
     tenant_id: Uuid,
     #[serde(with = "canonical_id")]
     organization_id: Uuid,
-    #[serde(with = "canonical_id")]
-    sales_order_id: Uuid,
+    /// None for a purchase order for stock.
+    #[serde(default, with = "optional_id", skip_serializing_if = "Option::is_none")]
+    sales_order_id: Option<Uuid>,
     revision: i32,
     state: State,
     supplier: Supplier,
@@ -180,7 +187,8 @@ struct Record {
 pub(crate) struct PurchaseOrder {
     pub purchase_order_id: Uuid,
     pub purchase_order_number: Option<String>,
-    pub sales_order_id: Uuid,
+    /// None for a purchase order for stock.
+    pub sales_order_id: Option<Uuid>,
     pub revision: i32,
     pub state: State,
     pub supplier: Supplier,
@@ -236,10 +244,10 @@ impl Record {
             && (self.state == State::Cancelled) == self.cancelled.is_some()
             && (self.issued.is_some() || self.confirmed.is_none())
             && (self.confirmed.is_some() == self.confirmed_date.is_some())
-            && self
-                .lines
-                .iter()
-                .all(|line| line.received <= line.line.quantity)
+            && self.lines.iter().all(|line| {
+                line.received <= line.line.quantity
+                    && (line.line.part.is_some() || line.received.0 == 0)
+            })
             && (self.state == State::Cancelled
                 || (self.state == State::Draft
                     && self.lines.iter().all(|line| line.received.0 == 0))
@@ -312,8 +320,8 @@ impl Record {
 struct Receipt {
     #[serde(rename = "_id")]
     key: Document,
-    #[serde(with = "canonical_id")]
-    sales_order_id: Uuid,
+    #[serde(default, with = "optional_id", skip_serializing_if = "Option::is_none")]
+    sales_order_id: Option<Uuid>,
     #[serde(with = "canonical_id")]
     actor_id: Uuid,
     purchase_order_ids: Vec<String>,
@@ -335,6 +343,25 @@ fn scoped(scope: Scope) -> Document {
         "tenantId": scope.tenant_id.to_string(),
         "organizationId": scope.organization_id.to_string(),
         "schemaVersion": SCHEMA_VERSION,
+    }
+}
+
+/// What a draft creation compares, inside its transaction, with what the proposal subtracted.
+pub(crate) enum Basis {
+    /// The open purchase quantities of this Sales order, per part.
+    Order(Uuid, HashMap<Part, OnOrder>),
+    /// The open purchase quantities of these SKUs on any purchase order.
+    Stock(HashMap<String, Pieces>),
+    /// A person stated the lines; nothing was subtracted.
+    Stated,
+}
+
+impl Basis {
+    fn sales_order_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Order(id, _) => Some(*id),
+            Self::Stock(_) | Self::Stated => None,
+        }
     }
 }
 
@@ -458,7 +485,10 @@ impl Store {
         let mut open: HashMap<Part, OnOrder> = HashMap::new();
         for record in records {
             for line in &record.lines {
-                let entry = open.entry(line.line.part.clone()).or_default();
+                let Some(part) = &line.line.part else {
+                    continue;
+                };
+                let entry = open.entry(part.clone()).or_default();
                 let (field, open) = match record.state {
                     State::Draft => (&mut entry.drafted, line.line.quantity),
                     // What is received is in the warehouse, not on order any more.
@@ -491,21 +521,77 @@ impl Store {
         Self::sum(&records)
     }
 
-    async fn on_order_in(
+    fn stock_filter(scope: Scope, skus: &[String]) -> Document {
+        let mut filter = scoped(scope);
+        filter.insert("lines.sku", doc! {"$in": skus});
+        filter.insert(
+            "state",
+            doc! {"$in": ["draft", "issued", "partly_received"]},
+        );
+        filter
+    }
+
+    /// Still to come per SKU, any revision, on the draft and issued purchase orders of any Sales
+    /// order or for stock.
+    fn sum_by_sku(records: &[Record], skus: &[String]) -> Result<HashMap<String, Pieces>, Failure> {
+        let mut open: HashMap<String, Pieces> = HashMap::new();
+        for (part, totals) in Self::sum(records)? {
+            if skus.contains(&part.sku) {
+                let entry = open.entry(part.sku).or_default();
+                *entry = entry
+                    .checked_add(totals.drafted)
+                    .and_then(|sum| sum.checked_add(totals.ordered))
+                    .ok_or(Failure::Unavailable)?;
+            }
+        }
+        Ok(open)
+    }
+
+    /// What all open purchase orders still bring of these SKUs.
+    pub(crate) async fn on_order_by_sku(
         &self,
         scope: Scope,
-        sales_order_id: Uuid,
-        session: &mut ClientSession,
-    ) -> Tx<HashMap<Part, OnOrder>> {
+        skus: &[String],
+    ) -> Result<HashMap<String, Pieces>, Failure> {
         let records: Vec<Record> = self
             .orders
-            .find(Self::open_filter(scope, sales_order_id))
+            .find(Self::stock_filter(scope, skus))
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_collect()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        Self::sum_by_sku(&records, skus)
+    }
+
+    async fn basis_in(&self, scope: Scope, basis: &Basis, session: &mut ClientSession) -> Tx<bool> {
+        let filter = match basis {
+            Basis::Order(sales_order_id, _) => Self::open_filter(scope, *sales_order_id),
+            Basis::Stock(open) => {
+                let skus: Vec<String> = open.keys().cloned().collect();
+                Self::stock_filter(scope, &skus)
+            }
+            Basis::Stated => return Ok(true),
+        };
+        let records: Vec<Record> = self
+            .orders
+            .find(filter)
             .session(&mut *session)
             .await?
             .stream(&mut *session)
             .try_collect()
             .await?;
-        Self::sum(&records).map_err(TransactionError::Rule)
+        Ok(match basis {
+            Basis::Order(_, open) => Self::sum(&records).map_err(TransactionError::Rule)? == *open,
+            Basis::Stock(open) => {
+                let skus: Vec<String> = open.keys().cloned().collect();
+                let now = Self::sum_by_sku(&records, &skus).map_err(TransactionError::Rule)?;
+                skus.iter()
+                    .all(|sku| now.get(sku).copied().unwrap_or_default() == open[sku])
+            }
+            Basis::Stated => true,
+        })
     }
 
     /// A replayed draft creation, if this command was already applied.
@@ -513,7 +599,7 @@ impl Store {
         &self,
         scope: Scope,
         actor_id: Uuid,
-        sales_order_id: Uuid,
+        sales_order_id: Option<Uuid>,
         command_id: Uuid,
     ) -> Result<Option<Created>, Failure> {
         let receipt = self
@@ -529,30 +615,20 @@ impl Store {
 
     /// Creates one draft per proposed purchase order. `basis` is what the proposal subtracted
     /// as already on order; if another command changed it meanwhile, nothing is created.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_drafts(
         &self,
         guard: &WriteGuard,
-        scope: Scope,
-        actor_id: Uuid,
-        sales_order_id: Uuid,
-        command_id: Uuid,
-        basis: HashMap<Part, OnOrder>,
+        (scope, actor_id, command_id): (Scope, Uuid, Uuid),
+        basis: Basis,
         proposal: (Vec<ProposedOrder>, Vec<UnresolvedPart>),
         deadline: Instant,
     ) -> Result<Created, Failure> {
-        let context = (
-            self,
-            scope,
-            actor_id,
-            sales_order_id,
-            command_id,
-            basis,
-            proposal,
-        );
+        // Drafts for stock serialize on one key per organization.
+        let key = basis.sales_order_id().unwrap_or(Uuid::nil());
+        let context = (self, scope, actor_id, command_id, basis, proposal);
         guard
             .write(
-                (scope, sales_order_id),
+                (scope, key),
                 deadline,
                 Failure::Unavailable,
                 &context,
@@ -563,13 +639,12 @@ impl Store {
 
     #[allow(clippy::type_complexity)]
     async fn apply_create(
-        (store, scope, actor_id, sales_order_id, command_id, basis, (orders, unresolved)): &(
+        (store, scope, actor_id, command_id, basis, (orders, unresolved)): &(
             &Self,
             Scope,
             Uuid,
             Uuid,
-            Uuid,
-            HashMap<Part, OnOrder>,
+            Basis,
             (Vec<ProposedOrder>, Vec<UnresolvedPart>),
         ),
         session: &mut ClientSession,
@@ -581,11 +656,13 @@ impl Store {
             .session(&mut *session)
             .await?
         {
-            return replayed(receipt, *actor_id, *sales_order_id).map_err(TransactionError::Rule);
+            return replayed(receipt, *actor_id, basis.sales_order_id())
+                .map_err(TransactionError::Rule);
         }
-        if store.on_order_in(*scope, *sales_order_id, session).await? != *basis {
+        if !store.basis_in(*scope, basis, session).await? {
             return Err(TransactionError::Rule(Failure::Conflict));
         }
+        let sales_order_id = basis.sales_order_id();
         let now = DateTime::now();
         let mut ids = Vec::with_capacity(orders.len());
         for order in orders {
@@ -594,7 +671,7 @@ impl Store {
                 purchase_order_id: id,
                 tenant_id: scope.tenant_id,
                 organization_id: scope.organization_id,
-                sales_order_id: *sales_order_id,
+                sales_order_id,
                 revision: 1,
                 state: State::Draft,
                 supplier: order.supplier.clone(),
@@ -628,7 +705,7 @@ impl Store {
         }
         let receipt = Receipt {
             key,
-            sales_order_id: *sales_order_id,
+            sales_order_id,
             actor_id: *actor_id,
             purchase_order_ids: ids.iter().map(Uuid::to_string).collect(),
             unresolved: unresolved.clone(),
@@ -889,33 +966,52 @@ impl Store {
                     .next_number(*scope, session)
                     .await?
                     .ok_or(rule(Failure::Unavailable))?;
-                let event = events::issued(
-                    *scope,
-                    *actor_id,
-                    events::PurchaseOrderIssued {
-                        purchase_order_id: record.purchase_order_id,
-                        purchase_order_number: number.clone(),
-                        revision,
-                        sales_order_id: record.sales_order_id,
-                        supplier_id: record.supplier.id,
-                        expected_date: expected.clone(),
-                        lines: record.lines.iter().map(events::IssuedLine::from).collect(),
-                    },
-                )
-                .map_err(|_| rule(Failure::Unavailable))?;
+                // Inventory expects only article lines; text lines are never stocked.
+                let lines: Vec<_> = record
+                    .lines
+                    .iter()
+                    .filter_map(events::IssuedLine::of)
+                    .collect();
+                let event = if lines.is_empty() {
+                    None
+                } else {
+                    Some(
+                        events::issued(
+                            *scope,
+                            *actor_id,
+                            events::PurchaseOrderIssued {
+                                purchase_order_id: record.purchase_order_id,
+                                purchase_order_number: number.clone(),
+                                revision,
+                                sales_order_id: record.sales_order_id,
+                                supplier_id: record.supplier.id,
+                                expected_date: expected.clone(),
+                                lines,
+                            },
+                        )
+                        .map_err(|_| rule(Failure::Unavailable))?,
+                    )
+                };
                 let issued = Issued {
                     number,
                     issued_at: now,
                     actor_id: *actor_id,
                     command_id: *command_id,
                 };
-                doc! {
+                let state = match receipt_state(&record.lines) {
+                    State::Received => "received",
+                    _ => "issued",
+                };
+                let mut update = doc! {
                     "$set": {
-                        "state": "issued", "revision": revision, "expectedDate": expected,
+                        "state": state, "revision": revision, "expectedDate": expected,
                         "issued": bson::to_bson(&issued).map_err(|_| rule(Failure::Unavailable))?,
                     },
-                    "$push": {"events": outbox(event).map_err(rule)?},
+                };
+                if let Some(event) = event {
+                    update.insert("$push", doc! {"events": outbox(event).map_err(rule)?});
                 }
+                update
             }
             Change::Confirm(confirmation) => {
                 if !record.state.open() {
@@ -1032,9 +1128,9 @@ impl Store {
                 .iter_mut()
                 .find(|line| line.line_id == total.line_id)
                 .ok_or(rule(Failure::Conflict))?;
-            if line.line.part.sku != total.sku
-                || line.line.part.product_revision != total.product_revision
-                || total.received_total > line.line.quantity
+            if line.line.part.as_ref().is_none_or(|part| {
+                part.sku != total.sku || part.product_revision != total.product_revision
+            }) || total.received_total > line.line.quantity
             {
                 return Err(rule(Failure::Conflict));
             }
@@ -1152,7 +1248,11 @@ fn confirm(
     })
 }
 
-fn replayed(receipt: Receipt, actor_id: Uuid, sales_order_id: Uuid) -> Result<Created, Failure> {
+fn replayed(
+    receipt: Receipt,
+    actor_id: Uuid,
+    sales_order_id: Option<Uuid>,
+) -> Result<Created, Failure> {
     if receipt.schema_version != SCHEMA_VERSION {
         return Err(Failure::Unavailable);
     }
@@ -1190,7 +1290,7 @@ mod tests {
             purchase_order_id: Uuid::from_u128(1),
             tenant_id: Uuid::from_u128(2),
             organization_id: Uuid::from_u128(3),
-            sales_order_id: Uuid::from_u128(4),
+            sales_order_id: Some(Uuid::from_u128(4)),
             revision: 2,
             state,
             supplier: supplier(5, "SUP-A"),
@@ -1388,22 +1488,68 @@ mod tests {
                 },
                 Uuid::from_u128(3),
             ),
-            sales_order_id: Uuid::from_u128(4),
+            sales_order_id: Some(Uuid::from_u128(4)),
             actor_id: Uuid::from_u128(5),
             purchase_order_ids: vec![Uuid::from_u128(6).to_string()],
             unresolved: Vec::new(),
             created_at: DateTime::from_millis(0),
             schema_version: SCHEMA_VERSION,
         };
-        let created = replayed(receipt(), Uuid::from_u128(5), Uuid::from_u128(4)).unwrap();
+        let created = replayed(receipt(), Uuid::from_u128(5), Some(Uuid::from_u128(4))).unwrap();
         assert!(created.replay && created.purchase_order_ids == [Uuid::from_u128(6)]);
         assert!(matches!(
-            replayed(receipt(), Uuid::from_u128(7), Uuid::from_u128(4)),
+            replayed(receipt(), Uuid::from_u128(7), Some(Uuid::from_u128(4))),
             Err(Failure::Conflict)
         ));
         assert!(matches!(
-            replayed(receipt(), Uuid::from_u128(5), Uuid::from_u128(7)),
+            replayed(receipt(), Uuid::from_u128(5), Some(Uuid::from_u128(7))),
             Err(Failure::Conflict)
         ));
+        // A command for stock is not one for a Sales order.
+        assert!(matches!(
+            replayed(receipt(), Uuid::from_u128(5), None),
+            Err(Failure::Conflict)
+        ));
+    }
+
+    #[test]
+    fn text_lines_are_never_received_and_a_stock_order_names_no_sales_order() {
+        let mut order = record(State::Issued);
+        order.sales_order_id = None;
+        let text: ProposedLine = serde_json::from_value(json!({
+            "name": "Torque wrench", "quantity": {"value": "1", "unit": "EA"},
+            "unit_price": {"amount": "89", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+            "net": {"amount": "89.00", "currency": "EUR"}, "lead_time_days": 0,
+        }))
+        .unwrap();
+        assert_eq!(text.part, None);
+        order.lines.push(Line {
+            line_id: Uuid::from_u128(7),
+            line: text,
+            received: Pieces(0),
+        });
+        order.total = Money::parse("125.25", "EUR").unwrap();
+        let stored = bson::to_document(&order).unwrap();
+        assert!(!stored.contains_key("salesOrderId"));
+        let back: Record = bson::from_document(stored).unwrap();
+        assert_eq!(back, order);
+        assert!(order.consistent());
+        let view = order.clone().view(Date::constant(2026, 12, 20)).unwrap();
+        assert_eq!(view.sales_order_id, None);
+        assert_eq!(Store::sum(std::slice::from_ref(&order)).unwrap().len(), 1);
+        // The article line alone decides the receipt state.
+        order.lines[0].received = Pieces(5);
+        assert_eq!(receipt_state(&order.lines), State::Received);
+        // Only text lines: received as soon as issued. A received text line is inconsistent.
+        let only_text = vec![order.lines[1].clone()];
+        assert_eq!(receipt_state(&only_text), State::Received);
+        order.state = State::Received;
+        order.lines[1].received = Pieces(1);
+        assert!(!order.consistent());
+        assert_eq!(
+            events::IssuedLine::of(&order.lines[1]),
+            None,
+            "Inventory never expects a text line"
+        );
     }
 }

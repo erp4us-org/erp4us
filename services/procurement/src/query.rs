@@ -45,6 +45,7 @@ mod manual_preview_http;
 mod order_purchasing_http;
 mod purchase_directory_http;
 mod receipt_timing;
+mod stock_purchasing_http;
 mod supplier_confirmation_http;
 mod supplier_quote_http;
 
@@ -683,6 +684,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(expected_supply_http::routes())
             .merge(order_purchasing_http::routes())
             .merge(delivery_date_http::routes())
+            .merge(stock_purchasing_http::routes())
             .merge(purchase_directory_http::routes(receipt_observer))
             .merge(receipt_status)
             .merge(lifecycle)

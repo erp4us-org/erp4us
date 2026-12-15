@@ -5,7 +5,7 @@ use super::{ArticleFacts, Coverage, Part, Pieces, PreferredSupplier};
 use crate::{Scope, master_data, material_plan::canonical_id, owner_http, terms::Supplier};
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_owner_http::hyper_transport::Peer;
-use erp4us_values::UnitPrice;
+use erp4us_values::{Quantity, UnitPrice};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::json;
@@ -118,9 +118,15 @@ impl Inventory {
             {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
+            // The revision is named only where Inventory knows exactly one.
+            let mut named = revisions
+                .revisions
+                .iter()
+                .map(|stock| stock.product_revision.clone());
+            let single = named.next().filter(|_| named.next().is_none()).flatten();
             ArticleStock {
                 sku: revisions.sku,
-                product_revision: None,
+                product_revision: single,
                 warehouses: revisions
                     .revisions
                     .into_iter()
@@ -231,6 +237,8 @@ struct Commercial {
     purchase_price: Option<UnitPrice>,
     #[serde(default)]
     preferred_supplier: Option<PreferredSupplier>,
+    #[serde(default)]
+    minimum_stock: Option<Quantity>,
 }
 
 fn decode_article(body: &[u8], scope: Scope, sku: &str) -> Result<ArticleFacts, StatusCode> {
@@ -250,7 +258,14 @@ fn decode_article(body: &[u8], scope: Scope, sku: &str) -> Result<ArticleFacts, 
             .as_ref()
             .and_then(|facts| facts.purchase_price.clone())
             .filter(|price| !price.amount.is_negative()),
-        preferred_supplier: commercial.and_then(|facts| facts.preferred_supplier),
+        preferred_supplier: commercial
+            .as_ref()
+            .and_then(|facts| facts.preferred_supplier),
+        // A minimum stock is whole pieces; anything else is not one Procurement can keep.
+        minimum_stock: commercial
+            .and_then(|facts| facts.minimum_stock)
+            .and_then(|quantity| Pieces::counted(&quantity))
+            .filter(|pieces| pieces.0 > 0),
     })
 }
 
@@ -282,6 +297,60 @@ pub(crate) async fn articles(
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+/// At most this many articles with a minimum stock are checked in one reorder proposal.
+pub(crate) const MAX_STOCKED_ARTICLES: usize = 200;
+const ARTICLE_PAGE: usize = 50;
+
+#[derive(Deserialize)]
+struct ArticlePage {
+    items: Vec<ArticleSummary>,
+    next_after: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ArticleSummary {
+    sku: String,
+}
+
+/// The SKUs of the articles that have a minimum stock, in SKU order, and whether that is all
+/// of them.
+pub(crate) async fn stocked_articles(
+    bearer: &HeaderValue,
+    scope: Scope,
+) -> Result<(Vec<String>, bool), StatusCode> {
+    let mut skus = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut query = json!({"minimum_stock": true, "limit": ARTICLE_PAGE});
+        if let Some(sku) = &after {
+            query["after"] = json!(sku);
+        }
+        let body = master_data::get(bearer, scope, "/v1/articles".into(), Some(query))
+            .await
+            .map_err(status)?
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let page: ArticlePage =
+            serde_json::from_slice(&body).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if page.items.len() > ARTICLE_PAGE
+            || page
+                .items
+                .iter()
+                .any(|item| after.as_ref().is_some_and(|after| item.sku <= *after))
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        skus.extend(page.items.into_iter().map(|item| item.sku));
+        match page.next_after {
+            Some(next) if skus.len() < MAX_STOCKED_ARTICLES => after = Some(next),
+            Some(_) => {
+                skus.truncate(MAX_STOCKED_ARTICLES);
+                return Ok((skus, false));
+            }
+            None => return Ok((skus, true)),
+        }
+    }
 }
 
 /// The suppliers Master Data still confirms as suppliers of this company. A partner that is

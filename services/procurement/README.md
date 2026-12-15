@@ -35,10 +35,14 @@ Contracts: `contracts/openapi/procurement-v1.yaml` and `procurement-v2.yaml`. Ma
 - `/v1/procurement/sales-orders/{order_id}/delivery-date-proposal` and `POST
   /v1/procurement/delivery-date-proposal` (lines of a quotation or a question) – the earliest
   delivery date per line from reserved and free stock, open purchase orders (confirmed, else
-  expected date) or a new purchase (today + lead time); unknown without a lead time. A read
+  expected date) or a new purchase (today + lead time); unknown without a lead time. A read.
 - `/v1/procurement/order-purchase-orders` (`?sales_order_id=&supplier_id=&state=&overdue=true`),
   `/{id}`, `/{id}/issue`, `/{id}/supplier-confirmation`, `/{id}/cancellation` – purchase orders
-  raised for Sales orders; states `draft`, `issued`, `partly_received`, `received`, `cancelled`
+  raised for Sales orders or for stock; states `draft`, `issued`, `partly_received`, `received`,
+  `cancelled`. `POST` drafts a purchase order for stock with stated lines; a text line has no
+  article and is never stocked
+- `/v1/procurement/reorder-proposal` and `POST /v1/procurement/reorder-purchase-orders` – articles
+  below their minimum stock (Master Data), bought up to it from the preferred supplier
 - `/v2/.../terms` (with requested delivery dates), `/v2/.../supplier-confirmation`,
   `/v2/.../delivery-reliability`; `/health/live`, `/health/ready`
 

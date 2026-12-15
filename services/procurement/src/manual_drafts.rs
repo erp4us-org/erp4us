@@ -102,7 +102,7 @@ fn optional_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     Option::<JsonObject<T>>::deserialize(input).map(|value| value.map(|JsonObject(inner)| inner))
 }
 
-mod optional_id {
+pub(crate) mod optional_id {
     use super::*;
 
     pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Uuid>, D::Error> {

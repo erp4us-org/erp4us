@@ -7,6 +7,10 @@
 //! twice. The proposal groups the missing parts by each article's preferred supplier (Master
 //! Data) into one purchase order per supplier and currency. Computing it writes nothing; drafts
 //! are created only by an explicit command.
+//!
+//! Stock is bought the same way without a Sales order: an article with a minimum stock that
+//! falls below it is reordered up to the minimum, and a person can state a purchase order line
+//! by line, including text lines that are no article and never stocked.
 pub(super) mod delivery;
 pub(super) mod events;
 pub(super) mod owners;
@@ -27,11 +31,11 @@ pub(super) struct Pieces(pub i64);
 const MAX_PIECES: i64 = 1_000_000_000;
 
 impl Pieces {
-    fn quantity(self) -> Result<Quantity, erp4us_values::ValueError> {
+    pub(super) fn quantity(self) -> Result<Quantity, erp4us_values::ValueError> {
         Quantity::parse(&self.0.to_string(), procurement::values::count_unit())
     }
 
-    fn checked_add(self, other: Self) -> Option<Self> {
+    pub(super) fn checked_add(self, other: Self) -> Option<Self> {
         self.0
             .checked_add(other.0)
             .filter(|n| *n <= MAX_PIECES)
@@ -39,7 +43,7 @@ impl Pieces {
     }
 
     /// `self - other`, but never below zero.
-    fn less(self, other: Self) -> Self {
+    pub(super) fn less(self, other: Self) -> Self {
         Self((self.0 - other.0).max(0))
     }
 }
@@ -62,17 +66,24 @@ impl Serialize for Pieces {
 impl<'de> Deserialize<'de> for Pieces {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         let quantity = Quantity::deserialize(input)?;
+        Self::counted(&quantity)
+            .ok_or_else(|| de::Error::custom("expected whole pieces in the count unit"))
+    }
+}
+
+impl Pieces {
+    /// Whole, non-negative pieces in the count unit, if the quantity is that.
+    pub(super) fn counted(quantity: &Quantity) -> Option<Self> {
         if quantity.unit.as_str() != procurement::values::count_unit()
             || quantity.value.scale() != 0
             || quantity.value.is_negative()
         {
-            return Err(de::Error::custom("expected whole pieces in the count unit"));
+            return None;
         }
         i64::try_from(quantity.value.units())
             .ok()
             .filter(|n| *n <= MAX_PIECES)
             .map(Self)
-            .ok_or_else(|| de::Error::custom("quantity out of range"))
     }
 }
 
@@ -225,6 +236,7 @@ pub(super) struct ArticleFacts {
     pub name: String,
     pub purchase_price: Option<UnitPrice>,
     pub preferred_supplier: Option<PreferredSupplier>,
+    pub minimum_stock: Option<Pieces>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -256,13 +268,22 @@ pub(super) struct UnresolvedPart {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct ProposedLine {
+    /// None for a text line: bought, but not an article and never stocked.
     #[serde(flatten)]
-    pub part: Part,
+    pub part: Option<Part>,
     pub name: String,
     pub quantity: Pieces,
     pub unit_price: UnitPrice,
     pub net: Money,
     pub lead_time_days: u16,
+}
+
+#[cfg(test)]
+impl ProposedLine {
+    /// The article's SKU; empty for a text line.
+    pub(super) fn sku(&self) -> &str {
+        self.part.as_ref().map_or("", |part| part.sku.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -294,26 +315,48 @@ pub(super) fn order_total(currency: Currency, lines: &[ProposedLine]) -> Option<
 }
 
 /// Groups the missing parts into one purchase order per preferred supplier and currency.
-/// `facts` has an entry for every missing part's SKU (`None` = no such article); `suppliers`
-/// has the suppliers that Master Data still confirms as suppliers of this company.
 pub(super) fn propose(
     availability: &Availability,
     facts: &HashMap<String, Option<ArticleFacts>>,
     suppliers: &HashMap<Uuid, Supplier>,
     today: Date,
 ) -> Result<Proposal, Inconsistent> {
+    let (purchase_orders, unresolved) = group(
+        availability
+            .parts
+            .iter()
+            .filter(|row| row.missing.0 > 0)
+            .map(|row| (&row.part, row.missing)),
+        facts,
+        suppliers,
+        today,
+    )?;
+    Ok(Proposal {
+        sales_order_id: availability.sales_order_id,
+        sales_revision: availability.sales_revision,
+        purchase_orders,
+        unresolved,
+    })
+}
+
+/// Groups what is to be bought into one purchase order per preferred supplier and currency.
+/// `facts` has an entry for every SKU (`None` = no such article); `suppliers` has the suppliers
+/// that Master Data still confirms as suppliers of this company.
+pub(super) fn group<'a>(
+    wanted: impl Iterator<Item = (&'a Part, Pieces)>,
+    facts: &HashMap<String, Option<ArticleFacts>>,
+    suppliers: &HashMap<Uuid, Supplier>,
+    today: Date,
+) -> Result<(Vec<ProposedOrder>, Vec<UnresolvedPart>), Inconsistent> {
     let mut groups: BTreeMap<(String, Uuid, Currency), Vec<ProposedLine>> = BTreeMap::new();
     let mut unresolved = Vec::new();
-    for row in &availability.parts {
-        if row.missing.0 == 0 {
-            continue;
-        }
-        let article = facts.get(&row.part.sku).ok_or(Inconsistent)?.as_ref();
+    for (part, missing) in wanted {
+        let article = facts.get(&part.sku).ok_or(Inconsistent)?.as_ref();
         let mut skip = |reason| {
             unresolved.push(UnresolvedPart {
-                part: row.part.clone(),
+                part: part.clone(),
                 name: article.map(|facts| facts.name.clone()),
-                missing: row.missing,
+                missing,
                 reason,
             })
         };
@@ -333,7 +376,7 @@ pub(super) fn propose(
             skip(Unresolved::NoPurchasePrice);
             continue;
         };
-        let quantity = row.missing.quantity().map_err(|_| Inconsistent)?;
+        let quantity = missing.quantity().map_err(|_| Inconsistent)?;
         let Ok(net) = line_net(&quantity, &price, Rounding::HalfEven) else {
             skip(Unresolved::PriceUnitMismatch);
             continue;
@@ -342,9 +385,9 @@ pub(super) fn propose(
             .entry((supplier.code.clone(), supplier.id, price.currency))
             .or_default()
             .push(ProposedLine {
-                part: row.part.clone(),
+                part: Some(part.clone()),
                 name: article.name.clone(),
-                quantity: row.missing,
+                quantity: missing,
                 unit_price: price,
                 net,
                 lead_time_days: preferred.lead_time_days,
@@ -353,23 +396,216 @@ pub(super) fn propose(
     let mut purchase_orders = Vec::with_capacity(groups.len());
     for ((_, supplier_id, currency), lines) in groups {
         let supplier = suppliers.get(&supplier_id).ok_or(Inconsistent)?.clone();
-        let lead = lines.iter().map(|line| line.lead_time_days).max();
-        purchase_orders.push(ProposedOrder {
-            supplier,
-            currency,
-            expected_date: expected_date(today, lead.unwrap_or(0))
-                .ok_or(Inconsistent)?
-                .to_string(),
-            total: order_total(currency, &lines).ok_or(Inconsistent)?,
-            lines,
+        purchase_orders.push(order(supplier, currency, lines, today).ok_or(Inconsistent)?);
+    }
+    Ok((purchase_orders, unresolved))
+}
+
+/// A purchase order of these lines, expected today plus the longest lead time.
+fn order(
+    supplier: Supplier,
+    currency: Currency,
+    lines: Vec<ProposedLine>,
+    today: Date,
+) -> Option<ProposedOrder> {
+    let lead = lines.iter().map(|line| line.lead_time_days).max();
+    Some(ProposedOrder {
+        supplier,
+        currency,
+        expected_date: expected_date(today, lead.unwrap_or(0))?.to_string(),
+        total: order_total(currency, &lines)?,
+        lines,
+    })
+}
+
+/// An article with a minimum stock and what Inventory and the open purchase orders say about it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StockLevel {
+    pub part: Part,
+    pub minimum_stock: Pieces,
+    /// Free stock in the warehouses.
+    pub available: Pieces,
+    /// Still to come on draft and issued purchase orders, for any Sales order or for stock.
+    pub on_order: Pieces,
+    /// What waiting Sales order lines still need beyond their reservations.
+    pub waiting: Pieces,
+}
+
+impl StockLevel {
+    /// What brings the article up to its minimum stock again; `None` if it is not below it.
+    pub(super) fn reorder(&self) -> Result<Option<Pieces>, Inconsistent> {
+        let covered = self
+            .available
+            .checked_add(self.on_order)
+            .ok_or(Inconsistent)?;
+        let wanted = self
+            .minimum_stock
+            .checked_add(self.waiting)
+            .ok_or(Inconsistent)?;
+        Ok((covered < wanted).then(|| wanted.less(covered)))
+    }
+}
+
+/// An article whose free stock plus what is on order, less what waiting orders need, is below
+/// its minimum stock.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(super) struct BelowMinimum {
+    #[serde(flatten)]
+    pub part: Part,
+    pub name: String,
+    pub minimum_stock: Pieces,
+    pub available: Pieces,
+    pub on_order: Pieces,
+    pub waiting: Pieces,
+    /// Up to the minimum stock again.
+    pub reorder: Pieces,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct Reorder {
+    pub articles: Vec<BelowMinimum>,
+    pub purchase_orders: Vec<ProposedOrder>,
+    /// Articles below their minimum that cannot be proposed yet, with the reason.
+    pub unresolved: Vec<UnresolvedPart>,
+}
+
+/// What to reorder: every article below its minimum stock, bought up to the minimum again from
+/// its preferred supplier, one purchase order per supplier and currency. One number per article;
+/// no lot sizes or planning runs.
+pub(super) fn reorder(
+    levels: &[StockLevel],
+    facts: &HashMap<String, Option<ArticleFacts>>,
+    suppliers: &HashMap<Uuid, Supplier>,
+    today: Date,
+) -> Result<Reorder, Inconsistent> {
+    let mut articles = Vec::new();
+    for level in levels {
+        let Some(reorder) = level.reorder()? else {
+            continue;
+        };
+        let name = facts
+            .get(&level.part.sku)
+            .ok_or(Inconsistent)?
+            .as_ref()
+            .map_or_else(|| level.part.sku.clone(), |facts| facts.name.clone());
+        articles.push(BelowMinimum {
+            part: level.part.clone(),
+            name,
+            minimum_stock: level.minimum_stock,
+            available: level.available,
+            on_order: level.on_order,
+            waiting: level.waiting,
+            reorder,
         });
     }
-    Ok(Proposal {
-        sales_order_id: availability.sales_order_id,
-        sales_revision: availability.sales_revision,
+    let (purchase_orders, unresolved) = group(
+        articles.iter().map(|row| (&row.part, row.reorder)),
+        facts,
+        suppliers,
+        today,
+    )?;
+    Ok(Reorder {
+        articles,
         purchase_orders,
         unresolved,
     })
+}
+
+/// A line of a purchase order a person states: an article, or text without an article.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Wanted {
+    /// Priced at the article's purchase price unless a price is given.
+    Article {
+        part: Part,
+        quantity: Pieces,
+        unit_price: Option<UnitPrice>,
+    },
+    /// Bought but never stocked, e.g. a tool.
+    Text {
+        text: String,
+        quantity: Pieces,
+        unit_price: UnitPrice,
+    },
+}
+
+/// Why a stated purchase order cannot be drafted.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Refused {
+    UnknownArticle(String),
+    NoPurchasePrice(String),
+    /// A price is not per piece.
+    PriceUnit,
+    /// The lines are priced in more than one currency.
+    Currencies,
+}
+
+/// One purchase order from this supplier with exactly these lines. An article's lead time counts
+/// when this supplier is its preferred supplier.
+pub(super) fn stated(
+    supplier: Supplier,
+    wanted: &[Wanted],
+    facts: &HashMap<String, Option<ArticleFacts>>,
+    today: Date,
+) -> Result<ProposedOrder, Refused> {
+    let mut lines = Vec::with_capacity(wanted.len());
+    for line in wanted {
+        let (part, name, quantity, price, lead) = match line {
+            Wanted::Article {
+                part,
+                quantity,
+                unit_price,
+            } => {
+                let article = facts
+                    .get(&part.sku)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Refused::UnknownArticle(part.sku.clone()))?;
+                let price = unit_price
+                    .clone()
+                    .or_else(|| article.purchase_price.clone())
+                    .ok_or_else(|| Refused::NoPurchasePrice(part.sku.clone()))?;
+                let lead = article
+                    .preferred_supplier
+                    .filter(|preferred| preferred.partner_id == supplier.id)
+                    .map_or(0, |preferred| preferred.lead_time_days);
+                (
+                    Some(part.clone()),
+                    article.name.clone(),
+                    *quantity,
+                    price,
+                    lead,
+                )
+            }
+            Wanted::Text {
+                text,
+                quantity,
+                unit_price,
+            } => (None, text.clone(), *quantity, unit_price.clone(), 0),
+        };
+        let net = quantity
+            .quantity()
+            .ok()
+            .and_then(|quantity| line_net(&quantity, &price, Rounding::HalfEven).ok())
+            .ok_or(Refused::PriceUnit)?;
+        lines.push(ProposedLine {
+            part,
+            name,
+            quantity,
+            unit_price: price,
+            net,
+            lead_time_days: lead,
+        });
+    }
+    let currency = lines
+        .first()
+        .map(|line| line.unit_price.currency)
+        .ok_or(Refused::Currencies)?;
+    if lines
+        .iter()
+        .any(|line| line.unit_price.currency != currency)
+    {
+        return Err(Refused::Currencies);
+    }
+    order(supplier, currency, lines, today).ok_or(Refused::Currencies)
 }
 
 #[cfg(test)]
@@ -437,6 +673,7 @@ pub(super) mod tests {
                 partner_id: Uuid::from_u128(n),
                 lead_time_days: days,
             }),
+            minimum_stock: None,
         })
     }
 
@@ -523,7 +760,7 @@ pub(super) mod tests {
             order
                 .lines
                 .iter()
-                .map(|line| (line.part.sku.as_str(), line.quantity.0, line.net.amount()))
+                .map(|line| (line.sku(), line.quantity.0, line.net.amount()))
                 .collect::<Vec<_>>(),
             [
                 ("MB-GUIDE", 5, "36.25".into()),
@@ -568,6 +805,152 @@ pub(super) mod tests {
         assert_eq!(
             propose(&view, &HashMap::new(), &suppliers, today),
             Err(Inconsistent)
+        );
+    }
+
+    fn level(sku: &str, minimum: i64, available: i64, on_order: i64, waiting: i64) -> StockLevel {
+        StockLevel {
+            part: Part {
+                sku: sku.into(),
+                product_revision: None,
+            },
+            minimum_stock: Pieces(minimum),
+            available: Pieces(available),
+            on_order: Pieces(on_order),
+            waiting: Pieces(waiting),
+        }
+    }
+
+    #[test]
+    fn reorder_brings_articles_below_their_minimum_back_up_to_it() {
+        let known = HashMap::from([
+            (
+                "MB-BELT".to_owned(),
+                facts(Some(price("12.5", "1")), Some((1, 10))),
+            ),
+            ("MB-SEAL".to_owned(), facts(Some(price("1", "1")), None)),
+            (
+                "MB-BOLT".to_owned(),
+                facts(Some(price("1", "1")), Some((1, 2))),
+            ),
+        ]);
+        let suppliers = HashMap::from([(Uuid::from_u128(1), supplier(1, "SUP-A"))]);
+        let levels = [
+            // 6 free + 2 on order - 3 waiting = 5, minimum 20: reorder 15.
+            level("MB-BELT", 20, 6, 2, 3),
+            level("MB-SEAL", 10, 0, 0, 0),
+            // Exactly at the minimum counts as enough.
+            level("MB-BOLT", 5, 4, 4, 3),
+        ];
+        let today = Date::constant(2026, 12, 15);
+        let proposal = reorder(&levels, &known, &suppliers, today).unwrap();
+        let rows: Vec<_> = proposal
+            .articles
+            .iter()
+            .map(|row| (row.part.sku.as_str(), row.reorder.0))
+            .collect();
+        assert_eq!(rows, [("MB-BELT", 15), ("MB-SEAL", 10)]);
+        let [order] = proposal.purchase_orders.as_slice() else {
+            panic!("one purchase order");
+        };
+        assert_eq!(order.expected_date, "2026-12-25");
+        assert_eq!(order.total, Money::parse("187.50", "EUR").unwrap());
+        assert_eq!(
+            proposal
+                .unresolved
+                .iter()
+                .map(|row| (row.part.sku.as_str(), row.reason))
+                .collect::<Vec<_>>(),
+            [("MB-SEAL", Unresolved::NoPreferredSupplier)]
+        );
+        let json = serde_json::to_value(&proposal.articles[0]).unwrap();
+        assert_eq!(json["reorder"], json!({"value": "15", "unit": "EA"}));
+        assert_eq!(json["product_revision"], json!(null));
+    }
+
+    #[test]
+    fn a_stated_order_has_article_and_text_lines_in_one_currency() {
+        let known = HashMap::from([
+            (
+                "MB-BELT".to_owned(),
+                facts(Some(price("12.5", "1")), Some((1, 10))),
+            ),
+            ("MB-SEAL".to_owned(), facts(None, Some((2, 30)))),
+            ("MB-GONE".to_owned(), None),
+        ]);
+        let today = Date::constant(2026, 12, 15);
+        let belt = Wanted::Article {
+            part: part("MB-BELT"),
+            quantity: Pieces(5),
+            unit_price: None,
+        };
+        let wrench = Wanted::Text {
+            text: "Torque wrench".into(),
+            quantity: Pieces(1),
+            unit_price: price("89", "1"),
+        };
+        let order = stated(
+            supplier(1, "SUP-A"),
+            &[belt.clone(), wrench.clone()],
+            &known,
+            today,
+        )
+        .unwrap();
+        assert_eq!(order.total, Money::parse("151.50", "EUR").unwrap());
+        assert_eq!(order.expected_date, "2026-12-25");
+        assert_eq!(order.lines[1].part, None);
+        let json = serde_json::to_value(&order.lines[1]).unwrap();
+        assert!(json.get("sku").is_none() && json.get("product_revision").is_none());
+        assert_eq!(json["name"], "Torque wrench");
+        let back: ProposedLine = serde_json::from_value(json).unwrap();
+        assert_eq!(back, order.lines[1]);
+        // Another supplier than the preferred one: its lead time is not known, so none counts.
+        let other = stated(
+            supplier(3, "SUP-C"),
+            std::slice::from_ref(&belt),
+            &known,
+            today,
+        )
+        .unwrap();
+        assert_eq!(other.expected_date, "2026-12-15");
+        // A given price wins; a missing one, an unknown article and mixed currencies refuse.
+        let seal = |unit_price| Wanted::Article {
+            part: part("MB-SEAL"),
+            quantity: Pieces(2),
+            unit_price,
+        };
+        assert!(
+            stated(
+                supplier(1, "SUP-A"),
+                &[seal(Some(price("3", "1")))],
+                &known,
+                today
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            stated(supplier(1, "SUP-A"), &[seal(None)], &known, today),
+            Err(Refused::NoPurchasePrice("MB-SEAL".into()))
+        );
+        let gone = Wanted::Article {
+            part: part("MB-GONE"),
+            quantity: Pieces(1),
+            unit_price: None,
+        };
+        assert_eq!(
+            stated(supplier(1, "SUP-A"), &[gone], &known, today),
+            Err(Refused::UnknownArticle("MB-GONE".into()))
+        );
+        let mut usd = price("1", "1");
+        usd.currency = "USD".parse().unwrap();
+        let dollars = Wanted::Text {
+            text: "Gauge".into(),
+            quantity: Pieces(1),
+            unit_price: usd,
+        };
+        assert_eq!(
+            stated(supplier(1, "SUP-A"), &[belt, dollars], &known, today),
+            Err(Refused::Currencies)
         );
     }
 

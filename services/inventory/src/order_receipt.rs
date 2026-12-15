@@ -288,7 +288,8 @@ pub(crate) enum PurchaseFact {
         purchase_order_id: Uuid,
         number: String,
         revision: i64,
-        sales_order_id: Uuid,
+        /// None for a purchase order for stock.
+        sales_order_id: Option<Uuid>,
         expected_date: String,
         /// Line ID, SKU, product revision and ordered pieces.
         lines: Vec<(Uuid, String, Option<String>, i32)>,
@@ -405,7 +406,7 @@ async fn apply_once(
                     purchase_order_id: *purchase_order_id,
                 },
                 purchase_order_number: Some(number.clone()),
-                sales_order_id: Some(*sales_order_id),
+                sales_order_id: *sales_order_id,
                 expected_date: Some(expected_date.clone()),
                 revision: *revision,
                 state: OrderState::Open,

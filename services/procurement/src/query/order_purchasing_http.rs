@@ -11,8 +11,8 @@ use crate::{
     order_purchasing::{
         Availability, Proposal, UnresolvedPart, availability, owners, propose,
         store::{
-            Change, Failure, LineDate, MAX_PAGE, PurchaseOrder, Selection, State as OrderState,
-            SupplierConfirmation,
+            Basis, Change, Failure, LineDate, MAX_PAGE, PurchaseOrder, Selection,
+            State as OrderState, SupplierConfirmation,
         },
     },
 };
@@ -29,11 +29,11 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-const DRAFT_PERMISSION: &str = "procurement.purchase-order.draft.write";
+pub(super) const DRAFT_PERMISSION: &str = "procurement.purchase-order.draft.write";
 const CONFIRMATION_PERMISSION: &str = "procurement.purchase-order.confirmation.write";
 const MAX_REFERENCE: usize = 64;
 const MAX_LINES: usize = 50;
-const ARTICLE_READ_PERMISSION: &str = "master-data.article.read";
+pub(super) const ARTICLE_READ_PERMISSION: &str = "master-data.article.read";
 const INVENTORY_READ_PERMISSION: &str = "inventory.reservation.read";
 const BODY_LIMIT: usize = 2 * 1024;
 const MAX_REASON: usize = 500;
@@ -52,7 +52,14 @@ pub(super) fn routes() -> Router<Api> {
             "/v1/procurement/sales-orders/{order_id}/purchase-orders",
             post(create_drafts).layer(DefaultBodyLimit::max(BODY_LIMIT)),
         )
-        .route("/v1/procurement/order-purchase-orders", get(list))
+        .route(
+            "/v1/procurement/order-purchase-orders",
+            get(list)
+                .post(super::stock_purchasing_http::create_stated)
+                .layer(DefaultBodyLimit::max(
+                    super::stock_purchasing_http::STATED_BODY_LIMIT,
+                )),
+        )
         .route(
             "/v1/procurement/order-purchase-orders/{id}",
             get(read_order),
@@ -239,7 +246,7 @@ async fn create_drafts(
     bounded(&api.operations.clone(), deadline, async move {
         let created = match api
             .order_purchases
-            .created(scope, actor, order_id, command.command_id)
+            .created(scope, actor, Some(order_id), command.command_id)
             .await?
         {
             Some(created) => created,
@@ -251,11 +258,8 @@ async fn create_drafts(
                 api.order_purchases
                     .create_drafts(
                         api.terms.guard(),
-                        scope,
-                        actor,
-                        order_id,
-                        command.command_id,
-                        basis,
+                        (scope, actor, command.command_id),
+                        Basis::Order(order_id, basis),
                         (proposal.purchase_orders, proposal.unresolved),
                         deadline,
                     )

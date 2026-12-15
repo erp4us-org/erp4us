@@ -232,7 +232,72 @@ def main():
     status, _, cancelled = call(path + "/cancellation", cancel)
     assert status == 200 and cancelled["state"] == "cancelled" and not cancelled["overdue"], cancelled
     assert parts(order["id"])["NM-1000"]["missing"]["value"] == "2"
+    stock_purchasing(spares)
     print("Order purchasing checks passed")
+
+
+def stock_purchasing(spares):
+    """Buy for stock without a Sales order (#681): reorder below the minimum stock, and a stated
+    purchase order with an article line and a text line that creates no stock."""
+    sku = f"SYN-STOCK-{uuid4().hex[:8].upper()}"
+    set_commercial(sku, kind="spare_part", purchase_price=price("12.5"), minimum_stock={"value": "20", "unit": "EA"},
+                   preferred_supplier={"partner_id": spares["id"], "lead_time_days": 10})
+    assert call("/v1/procurement/reorder-proposal", subject="synthetic-reader")[0] == 403
+
+    def below():
+        status, _, proposal = call("/v1/procurement/reorder-proposal")
+        assert status == 200, proposal
+        return [row for row in proposal["articles"] if row["sku"] == sku], proposal
+
+    [row], proposal = below()
+    # Nothing in stock, nothing on order, nobody waiting: buy up to the minimum.
+    assert (row["available"]["value"], row["on_order"]["value"], row["reorder"]["value"]) == ("0", "0", "20"), row
+    [line] = [line for order in proposal["purchase_orders"] for line in order["lines"] if line.get("sku") == sku]
+    assert line["quantity"]["value"] == "20" and line["net"] == {"amount": "250.00", "currency": "EUR"}, line
+
+    # A stated order: five of the article and a tool as text. Validation before any read.
+    stated = {"command_id": str(uuid4()), "supplier_id": spares["id"], "lines": [
+        {"sku": sku, "quantity": {"value": "5", "unit": "EA"}},
+        {"text": "Synthetic torque wrench", "quantity": {"value": "1", "unit": "EA"}, "unit_price": price("89")}]}
+    path = "/v1/procurement/order-purchase-orders"
+    assert call(path, stated, subject="synthetic-reader")[0] == 403
+    assert call(path, {**stated, "lines": [{"text": "No price", "quantity": {"value": "1", "unit": "EA"}}]})[0] == 400
+    assert call(path, {**stated, "lines": []})[0] == 400
+    assert call(path, {**stated, "lines": [{"sku": "SYN-NO-SUCH-ARTICLE", "quantity": {"value": "1", "unit": "EA"}}]})[0] == 409
+    assert call(path, {**stated, "supplier_id": str(uuid4())})[0] == 409
+    status, _, draft = call(path, stated)
+    assert status == 201 and draft["state"] == "draft" and draft["sales_order_id"] is None, draft
+    assert draft["total"] == {"amount": "151.50", "currency": "EUR"}, draft
+    text = draft["lines"][1]
+    assert "sku" not in text and text["name"] == "Synthetic torque wrench", text
+    status, _, again = call(path, stated)
+    assert status == 200 and again == draft, again
+
+    # The draft counts as on order: the reorder is now 15.
+    [row], _ = below()
+    assert (row["on_order"]["value"], row["reorder"]["value"]) == ("5", "15"), row
+
+    # Issued, Inventory expects only the article line.
+    issue = {"command_id": str(uuid4()), "expected_revision": 1}
+    status, _, issued = call(f"{path}/{draft['purchase_order_id']}/issue", issue)
+    assert status == 200 and issued["state"] == "issued", issued
+
+    selector = {"_id.purchaseOrderId": draft["purchase_order_id"], "lines.0": {"$exists": True}}
+    query = f"db.getSiblingDB('inventory').purchase_order_receipts.findOne({json.dumps(selector)})"
+    lines = eventually(lambda: mongo_eval(COMPOSE, f"print(({query} || {{lines: []}}).lines.length)"),
+                       "Inventory expects the stock purchase order")
+    assert lines == 1, lines
+    assert mongo_eval(COMPOSE, f"print({query}.lines[0].sku === '{sku}')") is True
+
+    # Saving the reorder proposal drafts what is still below the minimum, once.
+    reorder = {"command_id": str(uuid4())}
+    status, _, created = call("/v1/procurement/reorder-purchase-orders", reorder)
+    assert status == 201, created
+    mine = [order for order in created["purchase_orders"] if any(line.get("sku") == sku for line in order["lines"])]
+    assert len(mine) == 1 and mine[0]["sales_order_id"] is None and mine[0]["state"] == "draft", created
+    assert call("/v1/procurement/reorder-purchase-orders", reorder)[2] == created
+    assert below()[0] == []
+
 
 
 if __name__ == "__main__":
