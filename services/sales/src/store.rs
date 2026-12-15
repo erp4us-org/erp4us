@@ -19,6 +19,7 @@ use uuid::Uuid;
 pub(crate) mod directory;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod dispatch;
+mod letterhead;
 pub(crate) mod partial;
 mod quotation;
 
@@ -71,6 +72,9 @@ fn stored_input<'de, D: Deserializer<'de>>(value: D) -> Result<Option<CreateDraf
 pub(crate) struct ConfirmOrder {
     pub command_id: Uuid,
     pub expected_revision: u32,
+    /// The company profile revision Sales kept for printing; not part of the request.
+    #[serde(skip)]
+    pub letterhead_revision: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -89,6 +93,9 @@ struct Confirmation {
     order_number: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shipment_terms: Option<ShipmentTerms>,
+    /// The company profile revision the order confirmation and delivery notes print.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    letterhead_revision: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -145,6 +152,7 @@ impl Confirmation {
                 pending: true,
                 order_number: Some(order_number),
                 shipment_terms: order.shipment_terms,
+                letterhead_revision: input.letterhead_revision,
             },
             confirmed,
         ))
@@ -335,6 +343,11 @@ impl SavedOrder {
         )
     }
 
+    /// The company profile revision the order's documents print their letterhead from.
+    pub(crate) fn letterhead_revision(&self) -> Option<u32> {
+        self.confirmation.as_ref()?.letterhead_revision
+    }
+
     fn confirm_retry(self, scope: Scope, input: &ConfirmOrder) -> Confirm {
         if self.confirmation.as_ref().is_some_and(|saved| {
             saved.command_id == input.command_id
@@ -490,6 +503,7 @@ pub(crate) struct Store {
     sequences: Collection<Sequence>,
     quotations: Collection<quotation::SavedQuotation>,
     quotation_sequences: Collection<Sequence>,
+    letterheads: Collection<letterhead::SavedLetterhead>,
 }
 
 #[derive(Deserialize)]
@@ -562,12 +576,14 @@ impl Store {
                 .build(),
         );
         let (quotations, quotation_sequences) = quotation::open(&db).await?;
+        let letterheads = letterhead::open(&db).await?;
         Ok(Self {
             db,
             orders,
             sequences,
             quotations,
             quotation_sequences,
+            letterheads,
         })
     }
 

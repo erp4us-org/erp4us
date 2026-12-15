@@ -100,7 +100,7 @@ paths:
       - $ref: '#/components/parameters/QuotationId'
     post:
       operationId: issueSalesQuotation
-      description: Requires sales.quotation.issue. Freezes the draft, assigns a number and records the exclusive validity deadline (must be in the future, else 422). Does not deliver the quotation; the printable document is available from `/pdf` afterwards.
+      description: Requires sales.quotation.issue. Freezes the draft, assigns a number and records the exclusive validity deadline (must be in the future, else 422). Also reads the Master Data company profile with the caller's credentials (master-data.company-profile.read) and records its revision as `letterhead_revision`; without a profile the quotation is issued without letterhead. Does not deliver the quotation; the printable document is available from `/pdf` afterwards.
       requestBody:
         required: true
         content:
@@ -169,7 +169,7 @@ paths:
       - $ref: '#/components/parameters/QuotationId'
     get:
       operationId: getSalesQuotationPdf
-      description: Requires sales.quotation.read. The printable quotation (A4 PDF) of an issued quotation, rendered from the frozen issued snapshot and its number, date and validity. The bytes are the same on every read. Drafts have no document (409). Not stored in Documents.
+      description: Requires sales.quotation.read. The printable quotation (A4 PDF) of an issued quotation, rendered from the frozen issued snapshot and its number, date and validity, with the letterhead (logo, sender line, company footer) of the company profile revision it was issued with. The bytes are the same on every read, also after the profile changed. Drafts have no document (409). Not stored in Documents.
       responses:
         '200':
           description: The quotation document
@@ -340,7 +340,7 @@ paths:
   /v1/sales/orders/{id}/confirmation:
     post:
       operationId: confirmSalesOrder
-      description: Requires sales.order.confirm. Atomically stores the confirmation, its business number and its pending JetStream event (`sales.event.order.confirmed.v2` with every line). Repeating the original command ID and expected revision as the same actor returns the original confirmation and number, without another event or number allocation. Confirmations made before numbering was introduced have no number. The command does not wait for broker acknowledgement or reserve stock.
+      description: Requires sales.order.confirm. Atomically stores the confirmation, its business number and its pending JetStream event (`sales.event.order.confirmed.v2` with every line). Repeating the original command ID and expected revision as the same actor returns the original confirmation and number, without another event or number allocation. Confirmations made before numbering was introduced have no number. The command does not wait for broker acknowledgement or reserve stock. It reads the Master Data company profile with the caller's credentials (master-data.company-profile.read) and records its revision for the order's documents.
       parameters:
         - $ref: '#/components/parameters/Tenant'
         - $ref: '#/components/parameters/Organization'
@@ -444,7 +444,7 @@ paths:
       - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
     get:
       operationId: getSalesOrderConfirmationPdf
-      description: Requires sales.order.read. The order confirmation (A4 PDF) of a confirmed or cancelled order at its current revision, with every line, the totals and the delivery date; a cancelled order is marked as cancelled. Drafts have none (409). Not stored in Documents.
+      description: Requires sales.order.read. The order confirmation (A4 PDF) of a confirmed or cancelled order at its current revision, with every line, the totals and the delivery date; a cancelled order is marked as cancelled. It prints the letterhead of the company profile revision recorded at confirmation. Drafts have none (409). Not stored in Documents.
       responses:
         '200':
           description: The order confirmation document
@@ -472,7 +472,7 @@ paths:
         Requires sales.order.read. The delivery note (A4 PDF) of one shipment of the order, as
         Inventory reported it in inventory.event.shipment.recorded.v1: the delivery address,
         the order number and per shipped line what was ordered, delivered now, delivered in
-        total and is still open; no prices. The same shipment always renders the same bytes.
+        total and is still open; no prices. It prints the letterhead the order was confirmed with. The same shipment always renders the same bytes.
         A shipment shows here shortly after Inventory recorded it. Not stored in Documents.
       responses:
         '200':
@@ -948,6 +948,7 @@ components:
         issued_at: { type: string, format: date-time }
         issued_by: { $ref: '#/components/schemas/DirectoryUuid' }
         issued_revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
+        letterhead_revision: { type: integer, minimum: 1, description: The company profile revision the issued quotation prints; absent when none was set up }
         valid_until: { type: string, format: date-time, description: Exclusive cutoff for an undecided offer }
         decision:
           type: object

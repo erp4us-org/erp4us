@@ -37,6 +37,7 @@ pub(super) fn fixture() -> (SavedOrder, Request, VerifiedShipComplete) {
         pending: false,
         order_number: None,
         shipment_terms: None,
+        letterhead_revision: None,
     });
     let request = Request::new(
         DISPATCHER,
@@ -108,6 +109,7 @@ fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() 
     let command = ConfirmOrder {
         command_id: Uuid::new_v4(),
         expected_revision: 1,
+        letterhead_revision: None,
     };
     let confirm = |order: &mut SavedOrder| {
         let (confirmation, confirmed) =

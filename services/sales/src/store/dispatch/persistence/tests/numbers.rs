@@ -25,6 +25,7 @@ fn command(command_id: Uuid) -> ConfirmOrder {
     ConfirmOrder {
         command_id,
         expected_revision: 1,
+        letterhead_revision: Some(4),
     }
 }
 
@@ -106,6 +107,40 @@ async fn mongo_allocates_scoped_order_numbers_atomically() {
     let mut numbers = [first_number, second_number];
     numbers.sort_unstable();
     assert_eq!(numbers, ["SO-00000001", "SO-00000002"]);
+
+    // The confirmation records the letterhead revision; the first kept copy of it wins.
+    let saved = orders.get(legacy_scope, first).await.unwrap().unwrap();
+    assert_eq!(saved.letterhead_revision(), Some(4));
+    let mut letterhead = crate::domain::letterhead_fixture();
+    letterhead.revision = 4;
+    orders
+        .keep_letterhead(legacy_scope, letterhead.clone())
+        .await
+        .unwrap();
+    let mut renamed = letterhead.clone();
+    renamed.legal_name = "Renamed GmbH".into();
+    orders.keep_letterhead(legacy_scope, renamed).await.unwrap();
+    let printed = orders
+        .printed_letterhead(legacy_scope, Some(4))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(printed.legal_name, letterhead.legal_name);
+    assert_eq!(printed.logo, letterhead.logo);
+    assert!(orders.has_letterhead(legacy_scope, 4).await.unwrap());
+    assert!(
+        orders
+            .printed_letterhead(legacy_scope, Some(5))
+            .await
+            .is_err()
+    );
+    assert!(
+        orders
+            .printed_letterhead(legacy_scope, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // The same number can exist in two organizations and in two tenants.
     for foreign in [

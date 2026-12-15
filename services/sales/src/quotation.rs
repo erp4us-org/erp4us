@@ -113,6 +113,9 @@ pub(crate) struct Issuance {
     pub issued_by: String,
     pub valid_until: String,
     pub issued_revision: u32,
+    /// The company profile revision the quotation prints its letterhead from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letterhead_revision: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -354,8 +357,9 @@ async fn issue(
     if valid_until <= OffsetDateTime::now_utc() || valid_until.format(&Rfc3339).is_err() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let letterhead = crate::letterhead::current(&headers, scope, &app.orders).await?;
     app.orders
-        .issue_quotation(scope, id, input.expected_revision, valid_until)
+        .issue_quotation(scope, id, input.expected_revision, valid_until, letterhead)
         .await
         .map_err(storage)?
         .response()
@@ -444,7 +448,14 @@ async fn pdf(
         .await
         .map_err(storage)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    let (number, document) = saved.document().ok_or(StatusCode::CONFLICT)?;
+    let letterhead = app
+        .orders
+        .printed_letterhead(scope, saved.letterhead_revision())
+        .await
+        .map_err(storage)?;
+    let (number, document) = saved
+        .document(letterhead.as_ref())
+        .ok_or(StatusCode::CONFLICT)?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,

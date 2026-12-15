@@ -195,6 +195,7 @@ async fn confirm_fixture(orders: &Store, request: Request) -> (SavedOrder, Verif
     let command = ConfirmOrder {
         command_id: Uuid::new_v4(),
         expected_revision: 1,
+        letterhead_revision: None,
     };
     assert!(matches!(
         orders

@@ -19,8 +19,10 @@ erp4us-partner-catalog.workspace = true
 erp4us-service-runtime.workspace = true
 erp4us-values.workspace = true
 futures-util = "=0.3.32"
+miniz_oxide = "=0.8.9"
 mongodb = "=3.10.2"
 pdf-writer = "=0.16.0"
+png = "=0.18.1"
 serde.workspace = true
 serde_json.workspace = true
 time = { version = "=0.3.55", features = ["formatting", "parsing"] }

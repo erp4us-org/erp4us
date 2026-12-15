@@ -118,7 +118,16 @@ async fn pdf(
     if order.status() == Status::Draft {
         return Err(StatusCode::CONFLICT);
     }
-    let document = render_document(&Heading::order_confirmation(&number, &order), order.offer());
+    let letterhead = app
+        .orders
+        .printed_letterhead(scope, saved.letterhead_revision())
+        .await
+        .map_err(storage)?;
+    let document = render_document(
+        &Heading::order_confirmation(&number, &order),
+        order.offer(),
+        letterhead.as_ref(),
+    );
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
