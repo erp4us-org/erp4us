@@ -13,7 +13,8 @@ master-data.partner.roles.assign, master-data.article-commercial.write and
 master-data.company-profile.{read,write} in that scope.
 
 With --inventory-url the seed also books opening stock for some parts in the company's one
-warehouse (inventory.stock-correction.write); with --sales-url it creates and issues open
+warehouse, creating one if the company has none
+(inventory.stock-correction.write, inventory.warehouse.{read,write}); with --sales-url it creates and issues open
 quotations (sales.quotation.{read,draft.write,issue}). --into-empty-company refuses a company that
 already has a company profile of its own, partners, articles or sales documents (exit status 3), and
 reports "already_loaded" without changing anything when this profile is complete there.
@@ -415,7 +416,11 @@ def company_state(clients, data, plan):
 
 
 def book_stock(client, stock):
-    """Opening stock through a stock import: checked, then applied; unchanged rows book nothing."""
+    """Opening stock through a stock import: checked, then applied; unchanged rows book nothing.
+    A company without a warehouse gets one, so that the stock has a place."""
+    if not client.call("GET", "/v1/inventory/warehouses?limit=1")[1]["rows"]:
+        client.call("POST", "/v1/inventory/warehouses", {"code": "MAIN", "name": "Main warehouse"},
+                    expect=(201,))
     rows = ["sku,quantity,reason"] + [f"{sku},{quantity},Opening stock" for sku, quantity in sorted(stock.items())]
     _, checked = client.call("POST", "/v1/inventory/stock-imports", "\n".join(rows).encode() + b"\n",
                              expect=(201,), content_type="text/csv")
