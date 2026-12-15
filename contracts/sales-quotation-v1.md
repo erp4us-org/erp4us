@@ -20,7 +20,7 @@ Under `/v1/sales/quotations` ([openapi/sales-v1.yaml](openapi/sales-v1.yaml)):
 
 `offer` is `customer_id`, `lines` (1–50) and an optional document `discount_percent`. Each line is
 `sku`, `product_revision`, `quantity` (whole `EA` from 1 to 1000, e.g. `{"value": "3", "unit": "EA"}`),
-an optional `unit_price` (EUR per 1 EA; omitted, the catalog price is used) and an optional
+an optional `unit_price` (EUR per `per` whole EA, e.g. per 100 EA; omitted, the catalog price is used) and an optional
 `discount_percent` (`"0"`–`"100"`, at most two fractional digits). Drafting also needs read access
 to that customer and the products. Responses carry `customer`, `lines` (with `net` each),
 `currency`, `subtotal`, an optional `discount {percent, amount}` and `total`; the rounding rule is in

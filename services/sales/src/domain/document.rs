@@ -223,6 +223,12 @@ fn price(value: &UnitPrice) -> String {
     amount(&value.amount.to_string())
 }
 
+/// `per 100 EA` for a price per more than one unit; nothing for a price per one.
+fn basis(value: &UnitPrice) -> Option<String> {
+    let one = value.per.value.units() == 10i128.pow(u32::from(value.per.value.scale()));
+    (!one).then(|| format!("per {}", value.per))
+}
+
 fn percent(value: &Decimal) -> String {
     format!("{value} %")
 }
@@ -371,6 +377,9 @@ fn row(pages: &mut Pages, position: usize, line: &Line) {
         None => line.sku().to_owned(),
     };
     pages.left(REGULAR, 7.5, ARTICLE, y - 10.0, &reference);
+    if let Some(basis) = basis(line.unit_price()) {
+        pages.right(REGULAR, 7.5, UNIT_PRICE, y - 10.0, &basis);
+    }
     pages.grey(false);
     pages.right(REGULAR, 9.0, QUANTITY, y, &line.quantity().to_string());
     pages.right(REGULAR, 9.0, UNIT_PRICE, y, &price(line.unit_price()));
@@ -637,6 +646,28 @@ mod tests {
             .collect();
         assert!(text.contains(&format!("<{name}>")), "customer name");
         assert_eq!(render(&heading(), &offer), bytes);
+    }
+
+    #[test]
+    fn prints_the_price_basis_of_a_price_per_several_units() {
+        let one = offer(1);
+        let price: UnitPrice = serde_json::from_value(
+            json!({"amount": "23.78", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}),
+        )
+        .unwrap();
+        let screws = Product::article("PRT-3028".into(), "Synthetic screw".into(), price).unwrap();
+        let input: OfferInput = serde_json::from_value(json!({
+            "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+            "lines": [{"sku": "PRT-3028", "quantity": {"value": "250", "unit": "EA"}}],
+        }))
+        .unwrap();
+        let offer = Offer::new(&input, one.customer().clone(), &[screws]).unwrap();
+        let text = String::from_utf8_lossy(&render(&heading(), &offer)).into_owned();
+        for expected in ["(250 EA)", "(23.78)", "(per 100 EA)", "(59.45 EUR)"] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        let text = String::from_utf8_lossy(&render(&heading(), &one)).into_owned();
+        assert!(!text.contains("(per "), "no basis for a price per one EA");
     }
 
     #[test]
