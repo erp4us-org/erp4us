@@ -1580,6 +1580,12 @@ validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-proposals-v1.yaml").as_uri())
+access_path = ROOT / "openapi/registry-access-v1.yaml"
+validate_url(access_path.as_uri())
+access_contract = yaml.safe_load(access_path.read_text())
+for schema in ("Role", "User"):
+    api_validator(access_contract, schema).validate(access_contract["components"]["schemas"][schema]["example"])
+assert not api_validator(access_contract, "RoleChange").is_valid({"name": "Buyer", "permissions": ["Not A Permission"]})
 model_admin_path = ROOT / "openapi/registry-workspace-models-v1.yaml"
 validate_url(model_admin_path.as_uri())
 model_admin = yaml.safe_load(model_admin_path.read_text())

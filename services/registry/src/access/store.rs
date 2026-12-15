@@ -1,0 +1,277 @@
+//! Changed or created roles and the role assignments, per company, in Registry's database.
+use super::model::{Member, StoredRole};
+use crate::store::bounded;
+use erp4us_identity::Scope;
+use futures_util::TryStreamExt;
+use mongodb::{
+    Collection, Database,
+    bson::{Document, doc},
+    options::{Acknowledgment, CollectionOptions, ReadConcern, WriteConcern},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+const ROLES: &str = "access_roles_v1";
+const MEMBERS: &str = "access_members_v1";
+
+#[derive(Debug)]
+pub(crate) struct Unavailable;
+
+#[derive(Clone)]
+pub(crate) struct Store {
+    roles: Collection<RoleRecord>,
+    members: Collection<MemberRecord>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RoleKey {
+    tenant_id: String,
+    organization_id: String,
+    role_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RoleRecord {
+    #[serde(rename = "_id")]
+    key: RoleKey,
+    name: String,
+    permissions: BTreeSet<String>,
+    known: BTreeSet<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberKey {
+    tenant_id: String,
+    organization_id: String,
+    subject: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberRecord {
+    #[serde(rename = "_id")]
+    key: MemberKey,
+    roles: BTreeSet<String>,
+    enabled: bool,
+}
+
+/// A company: tenant and organization.
+pub(crate) type Company = (Uuid, Uuid);
+
+fn unavailable(_: mongodb::error::Error) -> Unavailable {
+    // Driver errors may contain connection or document details.
+    tracing::warn!(
+        event = "access_store_unavailable",
+        "Access store operation failed"
+    );
+    Unavailable
+}
+
+fn company_filter(scope: Scope) -> Document {
+    doc! {
+        "_id.tenantId": scope.tenant.to_string(),
+        "_id.organizationId": scope.organization.to_string(),
+    }
+}
+
+fn company(tenant: &str, organization: &str) -> Option<Company> {
+    Some((
+        Uuid::try_parse(tenant).ok()?,
+        Uuid::try_parse(organization).ok()?,
+    ))
+}
+
+impl RoleRecord {
+    fn role(self) -> (Option<Company>, StoredRole) {
+        (
+            company(&self.key.tenant_id, &self.key.organization_id),
+            StoredRole {
+                id: self.key.role_id,
+                name: self.name,
+                permissions: self.permissions,
+                known: self.known,
+            },
+        )
+    }
+}
+
+impl MemberRecord {
+    fn member(self) -> Option<(Company, Member)> {
+        Some((
+            company(&self.key.tenant_id, &self.key.organization_id)?,
+            Member {
+                subject: Uuid::try_parse(&self.key.subject).ok()?,
+                roles: self.roles,
+                enabled: self.enabled,
+            },
+        ))
+    }
+}
+
+impl Store {
+    pub(crate) fn new(database: &Database) -> Self {
+        let options = || {
+            CollectionOptions::builder()
+                .read_concern(ReadConcern::majority())
+                .write_concern(
+                    WriteConcern::builder()
+                        .w(Acknowledgment::Majority)
+                        .w_timeout(crate::store::DB_LIMIT)
+                        .build(),
+                )
+                .build()
+        };
+        Self {
+            roles: database.collection_with_options(ROLES, options()),
+            members: database.collection_with_options(MEMBERS, options()),
+        }
+    }
+
+    pub(crate) async fn roles(&self, scope: Scope) -> Result<Vec<StoredRole>, Unavailable> {
+        let cursor = bounded(self.roles.find(company_filter(scope)))
+            .await
+            .map_err(unavailable)?;
+        let records: Vec<RoleRecord> = bounded(cursor.try_collect()).await.map_err(unavailable)?;
+        Ok(records.into_iter().map(|record| record.role().1).collect())
+    }
+
+    pub(crate) async fn members(&self, scope: Scope) -> Result<Vec<Member>, Unavailable> {
+        let cursor = bounded(self.members.find(company_filter(scope)))
+            .await
+            .map_err(unavailable)?;
+        let records: Vec<MemberRecord> =
+            bounded(cursor.try_collect()).await.map_err(unavailable)?;
+        Ok(records
+            .into_iter()
+            .filter_map(|record| record.member().map(|(_, member)| member))
+            .collect())
+    }
+
+    /// Every stored role and member, with its company.
+    pub(crate) async fn everything(
+        &self,
+    ) -> Result<(Vec<(Company, StoredRole)>, Vec<(Company, Member)>), Unavailable> {
+        let cursor = bounded(self.roles.find(doc! {}))
+            .await
+            .map_err(unavailable)?;
+        let roles: Vec<RoleRecord> = bounded(cursor.try_collect()).await.map_err(unavailable)?;
+        let cursor = bounded(self.members.find(doc! {}))
+            .await
+            .map_err(unavailable)?;
+        let members: Vec<MemberRecord> =
+            bounded(cursor.try_collect()).await.map_err(unavailable)?;
+        Ok((
+            roles
+                .into_iter()
+                .filter_map(|record| match record.role() {
+                    (Some(company), role) => Some((company, role)),
+                    (None, _) => None,
+                })
+                .collect(),
+            members
+                .into_iter()
+                .filter_map(MemberRecord::member)
+                .collect(),
+        ))
+    }
+
+    pub(crate) async fn put_role(
+        &self,
+        scope: Scope,
+        role: &StoredRole,
+    ) -> Result<(), Unavailable> {
+        let record = RoleRecord {
+            key: RoleKey {
+                tenant_id: scope.tenant.to_string(),
+                organization_id: scope.organization.to_string(),
+                role_id: role.id.clone(),
+            },
+            name: role.name.clone(),
+            permissions: role.permissions.clone(),
+            known: role.known.clone(),
+        };
+        let filter = doc! { "_id": {
+            "tenantId": &record.key.tenant_id,
+            "organizationId": &record.key.organization_id,
+            "roleId": &record.key.role_id,
+        } };
+        bounded(self.roles.replace_one(filter, &record).upsert(true))
+            .await
+            .map_err(unavailable)?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_role(&self, scope: Scope, id: &str) -> Result<(), Unavailable> {
+        let filter = doc! { "_id": {
+            "tenantId": scope.tenant.to_string(),
+            "organizationId": scope.organization.to_string(),
+            "roleId": id,
+        } };
+        bounded(self.roles.delete_one(filter))
+            .await
+            .map_err(unavailable)?;
+        Ok(())
+    }
+
+    pub(crate) async fn put_member(
+        &self,
+        scope: Scope,
+        member: &Member,
+    ) -> Result<(), Unavailable> {
+        let record = MemberRecord {
+            key: MemberKey {
+                tenant_id: scope.tenant.to_string(),
+                organization_id: scope.organization.to_string(),
+                subject: member.subject.to_string(),
+            },
+            roles: member.roles.clone(),
+            enabled: member.enabled,
+        };
+        bounded(
+            self.members
+                .replace_one(member_filter(scope, member.subject), &record)
+                .upsert(true),
+        )
+        .await
+        .map_err(unavailable)?;
+        Ok(())
+    }
+
+    /// Remove a person from every company.
+    pub(crate) async fn delete_member(&self, subject: Uuid) -> Result<(), Unavailable> {
+        bounded(
+            self.members
+                .delete_many(doc! { "_id.subject": subject.to_string() }),
+        )
+        .await
+        .map_err(unavailable)?;
+        Ok(())
+    }
+
+    /// Mirror the account status into every company of the person.
+    pub(crate) async fn set_enabled(
+        &self,
+        subject: Uuid,
+        enabled: bool,
+    ) -> Result<(), Unavailable> {
+        bounded(self.members.update_many(
+            doc! { "_id.subject": subject.to_string() },
+            doc! { "$set": { "enabled": enabled } },
+        ))
+        .await
+        .map_err(unavailable)?;
+        Ok(())
+    }
+}
+
+fn member_filter(scope: Scope, subject: Uuid) -> Document {
+    doc! { "_id": {
+        "tenantId": scope.tenant.to_string(),
+        "organizationId": scope.organization.to_string(),
+        "subject": subject.to_string(),
+    } }
+}
