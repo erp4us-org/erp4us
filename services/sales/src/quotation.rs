@@ -2,6 +2,7 @@ use crate::{
     PageQuery, Sales, catalog, command_rejection,
     domain::{Offer, OfferInput, OrderView, parse_date},
     scope, storage,
+    store::NumberFilter,
 };
 use axum::{
     Json, Router,
@@ -275,6 +276,21 @@ struct ListQuery {
     limit: Option<u8>,
     /// Selects the one issued quotation with this number.
     quotation_number: Option<String>,
+    /// The same exact match as `quotation_number`, named like the order filters.
+    number: Option<String>,
+    /// Issued quotations whose number starts with this part of `SQ-00000000`.
+    number_prefix: Option<String>,
+}
+
+/// A beginning of a quotation number, `S` up to a whole `SQ-` number, case ignored; in
+/// canonical upper case.
+fn number_prefix(prefix: &str) -> Option<String> {
+    let prefix = prefix.to_ascii_uppercase();
+    let canonical = match prefix.strip_prefix("SQ-") {
+        Some(digits) => digits.len() <= 19 && digits.bytes().all(|b| b.is_ascii_digit()),
+        None => !prefix.is_empty() && "SQ-".starts_with(prefix.as_str()),
+    };
+    canonical.then_some(prefix)
 }
 
 /// `SQ-` and eight digits, or nine to nineteen without a leading zero; never all zeros.
@@ -298,16 +314,22 @@ async fn list(
         limit: query.limit,
     }
     .bounds()?;
-    if query
-        .quotation_number
-        .as_deref()
-        .is_some_and(|number| !quotation_number(number))
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let filter = match (query.quotation_number, query.number, query.number_prefix) {
+        (None, None, None) => None,
+        (Some(number), None, None) | (None, Some(number), None) => {
+            if !quotation_number(&number) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Some(NumberFilter::Exact(number))
+        }
+        (None, None, Some(prefix)) => Some(NumberFilter::Prefix(
+            number_prefix(&prefix).ok_or(StatusCode::BAD_REQUEST)?,
+        )),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
     let (items, next_after) = app
         .orders
-        .quotation_page(scope, after, limit, query.quotation_number.as_deref())
+        .quotation_page(scope, after, limit, filter)
         .await
         .map_err(storage)?;
     Ok(Json(Page { items, next_after }))
@@ -482,6 +504,37 @@ mod tests {
             "PO-00000012",
         ] {
             assert!(!super::quotation_number(number), "{number}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::number_prefix;
+
+    #[test]
+    fn a_prefix_is_a_beginning_of_a_quotation_number() {
+        for (given, canonical) in [
+            ("S", "S"),
+            ("sq", "SQ"),
+            ("SQ-", "SQ-"),
+            ("sq-0000", "SQ-0000"),
+            ("SQ-00000012", "SQ-00000012"),
+        ] {
+            assert_eq!(number_prefix(given).as_deref(), Some(canonical));
+        }
+        for wrong in [
+            "",
+            "Q",
+            "SO-1",
+            "SQ1",
+            "SQ-1a",
+            "SQ-.*",
+            "SQ-ü",
+            "SÜ",
+            &format!("SQ-{}", "1".repeat(20)),
+        ] {
+            assert_eq!(number_prefix(wrong), None, "{wrong}");
         }
     }
 }
