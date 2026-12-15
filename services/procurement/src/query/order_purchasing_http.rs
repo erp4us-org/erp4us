@@ -9,12 +9,13 @@ use crate::{
     budget_policy::JsonObject,
     material_plan::{canonical_id, canonical_uuid},
     order_purchasing::{
-        Availability, Proposal, UnresolvedPart, availability, owners, propose,
+        Availability, Proposal, UnresolvedPart, availability, document, owners, propose,
         store::{
-            Basis, Change, Failure, LineDate, MAX_PAGE, PurchaseOrder, Selection,
+            Basis, Change, Failure, LineDate, MAX_PAGE, Printed, PurchaseOrder, Selection,
             State as OrderState, SupplierConfirmation,
         },
     },
+    partners,
 };
 use axum::{
     Json, Router,
@@ -64,6 +65,7 @@ pub(super) fn routes() -> Router<Api> {
             "/v1/procurement/order-purchase-orders/{id}",
             get(read_order),
         )
+        .route("/v1/procurement/order-purchase-orders/{id}/pdf", get(pdf))
         .route(
             "/v1/procurement/order-purchase-orders/{id}/issue",
             post(issue).layer(DefaultBodyLimit::max(BODY_LIMIT)),
@@ -475,6 +477,7 @@ async fn change(
         }
     };
     let order = id(&path)?;
+    let bearer = bearer(request.headers())?;
     let (command_id, expected_revision, change) = match kind {
         Kind::Cancel => {
             let command: Cancel = body(&api, request).await?;
@@ -489,7 +492,12 @@ async fn change(
         }
         Kind::Issue => {
             let command: Issue = body(&api, request).await?;
-            (command.command_id, command.expected_revision, Change::Issue)
+            let printed = Printed::default();
+            (
+                command.command_id,
+                command.expected_revision,
+                Change::Issue(printed),
+            )
         }
         Kind::Confirm => {
             let command: Confirm = body(&api, request).await?;
@@ -503,6 +511,10 @@ async fn change(
     let scope: Scope = identity.into();
     let deadline = Instant::now() + SAVE_TIMEOUT;
     bounded(&api.operations.clone(), deadline, async move {
+        let change = match change {
+            Change::Issue(_) => Change::Issue(printed(&api, &bearer, scope, order).await?),
+            change => change,
+        };
         let order = api
             .order_purchases
             .change(
@@ -520,6 +532,68 @@ async fn change(
             .await?;
         Ok(Json(order))
     })
+    .await
+}
+
+/// What a draft will print with once issued: the current letterhead and the supplier's postal
+/// address, both read with the caller's credentials. An order that is no draft any more keeps
+/// what it was issued with; the store answers a retry or rejects the change.
+async fn printed(
+    api: &Api,
+    bearer: &HeaderValue,
+    scope: Scope,
+    order: Uuid,
+) -> Result<Printed, StatusCode> {
+    let draft = api.order_purchases.get(scope, order, today()).await?;
+    if draft.state != OrderState::Draft {
+        return Ok(Printed::default());
+    }
+    let supplier_address = match partners::address(bearer, scope, draft.supplier.id).await {
+        Ok(address) => address,
+        // The supplier is gone or no longer a supplier.
+        Err(partners::Failure::Invalid) => return Err(StatusCode::CONFLICT),
+        Err(failure) => return Err(failure.into()),
+    };
+    Ok(Printed {
+        letterhead_revision: api.letterheads.current(bearer, scope).await?,
+        supplier_address,
+    })
+}
+
+/// The printed purchase order of an issued or cancelled order. Drafts have none (409).
+async fn pdf(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(order): Path<String>,
+) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+    let scope: Scope = purchase_identity(&api.auth, &headers, false)?.into();
+    let order = id(&order)?;
+    bounded(
+        &api.operations.clone(),
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move {
+            let order = api.order_purchases.get(scope, order, today()).await?;
+            let letterhead = api
+                .letterheads
+                .printed(scope, order.letterhead_revision)
+                .await?;
+            let number = order
+                .purchase_order_number
+                .clone()
+                .ok_or(StatusCode::CONFLICT)?;
+            let document =
+                document::render(&order, letterhead.as_ref()).ok_or(StatusCode::CONFLICT)?;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/pdf"),
+            );
+            let disposition = HeaderValue::try_from(format!("inline; filename=\"{number}.pdf\""))
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            headers.insert(header::CONTENT_DISPOSITION, disposition);
+            Ok((headers, document))
+        },
+    )
     .await
 }
 

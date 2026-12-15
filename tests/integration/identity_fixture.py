@@ -166,6 +166,7 @@ def initialize():
         "synthetic-order-buyer": {"actor_id": "6f1d8a52-3c47-4b9e-9a0d-5e2b7c41f803", "grants": [
             {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
                 "inventory.reservation.read", "master-data.article.read", "master-data.partner.read",
+                "master-data.company-profile.read",
                 PURCHASE_READ, PURCHASE_DRAFT_WRITE, PURCHASE_ISSUE, CONFIRMATION_WRITE,
             ]},
         ]},

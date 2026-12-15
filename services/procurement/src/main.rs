@@ -8,6 +8,7 @@ mod drafts;
 #[cfg(test)]
 #[path = "../../../tests/integration/exact_handoff_broker.rs"]
 mod exact_handoff_broker;
+mod letterhead;
 mod manual_drafts;
 mod master_data;
 mod material_plan;

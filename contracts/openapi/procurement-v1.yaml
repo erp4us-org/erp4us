@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.15.0
+  version: 1.16.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -1326,6 +1326,31 @@ paths:
         '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/order-purchase-orders/{id}/pdf:
+    parameters: *orderPurchaseParameters
+    get:
+      operationId: getOrderPurchaseOrderPdf
+      description: >
+        Requires procurement.purchase-order.read. The printed purchase order (A4 PDF) of an
+        issued or cancelled order: supplier address, number, date, delivery date, lines with
+        quantity, unit price, total and the supplier's article number, and the company's
+        address for delivery, with the letterhead of the company profile revision it was issued
+        with. The bytes are the same on every read while the order is unchanged. Drafts have no
+        document (409).
+      responses:
+        '200':
+          description: The purchase order document
+          headers:
+            Content-Disposition: { required: true, schema: { type: string, pattern: '^inline; filename="PO-[0-9]+\.pdf"$' } }
+            Cache-Control: { required: true, schema: { type: string, const: no-store } }
+          content:
+            application/pdf:
+              schema: { type: string, contentMediaType: application/pdf }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/order-purchase-orders/{id}/issue:
     parameters: *orderPurchaseParameters
     post:
@@ -1335,7 +1360,11 @@ paths:
         draft: assigns the next purchase order number of the scope (shared with all purchase
         orders) and sets expected_date to today (UTC) plus the longest lead time. A retry of the
         same command by the same actor returns the issued order. A stale revision or an order
-        that is not a draft is a conflict. Nothing is sent to the supplier.
+        that is not a draft is a conflict. Nothing is sent to the supplier. For the printed
+        order, the current company profile (letterhead) and the supplier's postal address are
+        read from Master Data with the caller's credentials and kept, so the caller also needs
+        master-data.company-profile.read and master-data.partner.read; a supplier that is gone
+        is a conflict.
       requestBody:
         required: true
         content:
@@ -2838,6 +2867,10 @@ components:
                  total, expected_date, overdue, lines, created_at, issued_at, confirmation, cancellation]
       properties:
         purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        letterhead_revision:
+          type: integer
+          minimum: 1
+          description: The company profile revision the printed order shows; absent when none was set up at issue.
         purchase_order_number:
           description: Assigned on issue from the scope's purchase order sequence.
           oneOf: [{ $ref: '#/components/schemas/PurchaseOrderNumber' }, { type: 'null' }]
