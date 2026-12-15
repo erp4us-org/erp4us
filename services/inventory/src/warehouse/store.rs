@@ -299,6 +299,33 @@ pub(super) async fn load_for_update(
     )
 }
 
+/// The company's warehouse when it has exactly one active warehouse.
+pub(crate) async fn single_active(
+    db: &Database,
+    tenant: Uuid,
+    organization: Uuid,
+) -> Result<Option<Uuid>> {
+    let rows: Vec<Document> = layouts(db)
+        .find(doc! {
+            "_id.tenantId": tenant.to_string(),
+            "_id.organizationId": organization.to_string(),
+            "warehouse.active": true,
+        })
+        .projection(doc! {"_id": 1})
+        .limit(2)
+        .await?
+        .try_collect()
+        .await?;
+    let [row] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let id = row
+        .get_document("_id")
+        .and_then(|key| key.get_str("warehouseId"))
+        .map_err(Error::custom)?;
+    Uuid::parse_str(id).map(Some).map_err(Error::custom)
+}
+
 pub(crate) async fn lock_for_stock(
     db: &Database,
     stock: &Document,

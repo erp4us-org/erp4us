@@ -228,8 +228,8 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
         return match mode {
             Some("serve") => query::serve(None, Some(warehouse), production).await,
             Some("seed-preview") => preview::seed(Some(warehouse)).await,
-            Some("provision-consumer") => consumer::provision(warehouse).await,
-            Some("consume") => consumer::consume(warehouse).await,
+            Some("provision-consumer") => consumer::provision().await,
+            Some("consume") => consumer::consume(preview::Warehouses::only(warehouse)).await,
             Some("relay-plans") => material_plan::handoff::relay(warehouse).await,
             #[cfg(feature = "preview-receiving-proof")]
             Some("relay-automation-receipts") => {
@@ -270,14 +270,12 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
         Some("provision-stock-threshold") => stock_threshold::provision().await,
         Some("provision-warehouse") => warehouse::provision().await,
         Some("seed-preview") => preview::seed(execution).await,
-        Some("provision-consumer") => consumer::provision(preview::Warehouse::load_legacy()?).await,
-        Some("consume") => consumer::consume(preview::Warehouse::load_legacy()?).await,
+        Some("provision-consumer") => consumer::provision().await,
+        Some("consume") => consumer::consume(preview::Warehouses::load()?).await,
         Some("consume-purchase-orders") => {
-            order_receipt::events::consume(preview::Warehouse::load_legacy()?).await
+            order_receipt::events::consume(preview::Warehouses::load()?).await
         }
-        Some("relay-purchase-receipts") => {
-            order_receipt::events::relay(preview::Warehouse::load_legacy()?).await
-        }
+        Some("relay-purchase-receipts") => order_receipt::events::relay().await,
         Some("relay-plans") => {
             material_plan::handoff::relay(preview::Warehouse::load_legacy()?).await
         }

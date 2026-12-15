@@ -134,10 +134,9 @@ pub(super) fn recorded(
 pub(crate) async fn relay_next(
     db: &Database,
     jetstream: &JetStream,
-    tenant: Uuid,
     publish_timeout: Duration,
 ) -> Result<bool, &'static str> {
-    let Some(shipment) = super::next_event(db, tenant).await.map_err(|_| "read")? else {
+    let Some(shipment) = super::next_event(db).await.map_err(|_| "read")? else {
         return Ok(false);
     };
     let event: Envelope<ShipmentRecorded> =

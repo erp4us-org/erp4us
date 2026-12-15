@@ -21,7 +21,7 @@ mod store;
 mod transfer;
 
 pub(super) use http::routes;
-pub(crate) use store::{lock_for_stock, provision};
+pub(crate) use store::{lock_for_stock, provision, single_active};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

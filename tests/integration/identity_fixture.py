@@ -16,6 +16,8 @@ ISSUER = "https://issuer.erp4us.test/realms/synthetic"
 AUDIENCE = "erp4us-master-data"
 TENANT = "ddcae139-c1e8-47d2-8b48-349cb6f30ce5"
 OTHER_TENANT = "a260610d-ebcf-4bb7-b871-9d221ace30a8"
+# A second company in the same installation: its own tenant, deliberately the same organization ID.
+SECOND_TENANT = "7c4e1f92-3a5b-4d68-9e0f-b1a2c3d4e5f6"
 ORGANIZATION = "3e793fb5-75a7-45f6-8f66-45a58fcec674"
 OTHER_ORGANIZATION = "8af68084-19d6-4e31-8203-f9f4708b9bee"
 EXTERNAL_ORGANIZATION = "2886c61e-85d8-4688-813a-b59c6641f9f8"
@@ -52,7 +54,18 @@ SEED_PERMISSIONS = [f"master-data.{resource}.{action}" for resource in ("unit", 
                     for action in ("read", "register")] + [
     "master-data.partner.roles.assign", "master-data.article-commercial.write"]
 SEED_PRINCIPALS = {"synthetic-seed-machine-builder": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b701", TENANT, ORGANIZATION),
-                   "synthetic-seed-small-shop": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b702", OTHER_TENANT, ORGANIZATION)}
+                   "synthetic-seed-small-shop": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b702", OTHER_TENANT, ORGANIZATION),
+                   "synthetic-seed-second-builder": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b703", SECOND_TENANT,
+                                                     ORGANIZATION)}
+# The machine builder's people (tests/integration/machine_builder.py), again in the second tenant.
+MACHINE_BUILDER_SUBJECTS = ("synthetic-mb-steward", "synthetic-mb-sales", "synthetic-order-buyer",
+                            "synthetic-goods-receiver", "synthetic-shipper")
+
+
+def second_tenant(subject):
+    """The same person's job in the second tenant: an own principal with only that tenant's grant."""
+    return f"{subject}-second-tenant"
+
 DIRECTORY_READ = "master-data.identity-directory.read"
 DOCUMENT_WRITE_PERMISSIONS = [
     "documents.upload", "documents.document.read", "documents.version.read",
@@ -538,6 +551,19 @@ def initialize():
                                               grant(OTHER_TENANT, EXTERNAL_ORGANIZATION, "register"),
                                               grant(OTHER_TENANT, ORGANIZATION, "register")]},
     }}
+    for subject in MACHINE_BUILDER_SUBJECTS:
+        [own] = policy["principals"][subject]["grants"]
+        policy["principals"][second_tenant(subject)] = {
+            "actor_id": str(uuid5(UUID(SECOND_TENANT), subject)),
+            "grants": [{**own, "tenant_id": SECOND_TENANT}],
+        }
+    # Sets up the second company's one warehouse.
+    policy["principals"][second_tenant("synthetic-warehouse-admin")] = {
+        "actor_id": str(uuid5(UUID(SECOND_TENANT), "synthetic-warehouse-admin")),
+        "grants": [{"tenant_id": SECOND_TENANT, "organization_id": ORGANIZATION,
+                    "permissions": ["inventory.warehouse.read", "inventory.warehouse.write"]}],
+    }
+
     if os.getenv("ERP4US_TEST_RECEIPT_TIMING") == "1":
         inventory_read = "inventory.purchase-receipt.read"
         source_read = "procurement.purchase-order.receipt-source.read"

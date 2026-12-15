@@ -257,7 +257,7 @@ pub(crate) async fn indexes(db: &Database) -> Result<()> {
     orders(db)
         .create_indexes([
             IndexModel::builder()
-                .keys(doc! {"_id.tenantId": 1, "events.pending": 1})
+                .keys(doc! {"events.pending": 1})
                 .options(
                     IndexOptions::builder()
                         .partial_filter_expression(doc! {"events.pending": true})
@@ -900,10 +900,8 @@ async fn receive_once(
 }
 
 /// The purchase order with the oldest unpublished receipt event in the tenant.
-async fn next_event(db: &Database, tenant: Uuid) -> Result<Option<ExpectedOrder>> {
-    orders(db)
-        .find_one(doc! {"_id.tenantId": tenant.to_string(), "events.pending": true})
-        .await
+async fn next_event(db: &Database) -> Result<Option<ExpectedOrder>> {
+    orders(db).find_one(doc! {"events.pending": true}).await
 }
 
 async fn mark_sent(db: &Database, order: &ExpectedOrder, message_id: Uuid) -> Result<()> {
