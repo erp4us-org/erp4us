@@ -161,6 +161,10 @@ def main():
     assert status == 200 and "sales_order_id" not in answer, answer
     asked = dated(answer, answer["today"])["NM-1000"]
     assert asked["delivery_date"] is not None and "line_id" not in asked, asked
+    # Without a revision the question counts the article in every revision.
+    status, _, any_revision = call("/v1/procurement/delivery-date-proposal",
+                                   {"lines": [{"sku": "NM-1000", "quantity": {"value": "2", "unit": "EA"}}]})
+    assert status == 200 and dated(any_revision, any_revision["today"])["NM-1000"]["delivery_date"], any_revision
     for bad in ({"lines": []}, {"lines": [{**question["lines"][0], "quantity": {"value": "0", "unit": "EA"}}]},
                 {**question, "tenant_id": TENANT}, {"lines": [{**question["lines"][0], "sku": "nm 1000"}]}):
         assert call("/v1/procurement/delivery-date-proposal", bad)[0] == 400, bad

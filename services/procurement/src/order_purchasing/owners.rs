@@ -74,23 +74,31 @@ impl Inventory {
 impl Inventory {
     /// The stock of one article: free stock, the order lines waiting for it in the order
     /// received goods go to them, and the issued purchase orders still bringing it. `None`
-    /// where Inventory keeps no stock of it.
+    /// where Inventory keeps no stock of it. A part without a revision and `any_revision`
+    /// reads every product revision Inventory keeps, as one.
     pub(crate) async fn article_stock(
         &self,
         bearer: &HeaderValue,
         scope: Scope,
         part: &Part,
+        any_revision: bool,
     ) -> Result<Option<ArticleStock>, StatusCode> {
         let peer = self.0.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let mut query = json!({"sku": part.sku});
-        if let Some(revision) = &part.product_revision {
-            query["product_revision"] = json!(revision);
-        }
+        let every = any_revision && part.product_revision.is_none();
+        let path = if every {
+            "/v1/inventory/article-stock/revisions"
+        } else {
+            if let Some(revision) = &part.product_revision {
+                query["product_revision"] = json!(revision);
+            }
+            "/v1/inventory/article-stock"
+        };
         let Some(body) = owner_http::get_from(
             peer,
             bearer,
             scope,
-            "/v1/inventory/article-stock".into(),
+            path.into(),
             Some(query),
             MAX_ARTICLE_STOCK_BYTES,
         )
@@ -99,13 +107,41 @@ impl Inventory {
         else {
             return Ok(None);
         };
-        let stock: ArticleStock =
-            serde_json::from_slice(&body).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if stock.sku != part.sku || stock.product_revision != part.product_revision {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
+        let broken = |_| StatusCode::SERVICE_UNAVAILABLE;
+        let stock = if every {
+            let revisions: Revisions = serde_json::from_slice(&body).map_err(broken)?;
+            if revisions.sku != part.sku
+                || revisions
+                    .revisions
+                    .iter()
+                    .any(|stock| stock.sku != part.sku)
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            ArticleStock {
+                sku: revisions.sku,
+                product_revision: None,
+                warehouses: revisions
+                    .revisions
+                    .into_iter()
+                    .flat_map(|stock| stock.warehouses)
+                    .collect(),
+            }
+        } else {
+            let stock: ArticleStock = serde_json::from_slice(&body).map_err(broken)?;
+            if stock.sku != part.sku || stock.product_revision != part.product_revision {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            stock
+        };
         Ok(Some(stock))
     }
+}
+
+#[derive(Deserialize)]
+struct Revisions {
+    sku: String,
+    revisions: Vec<ArticleStock>,
 }
 
 /// Inventory's stock of each part, read in parallel.
@@ -114,12 +150,15 @@ pub(crate) async fn article_stocks(
     bearer: &HeaderValue,
     scope: Scope,
     parts: impl Iterator<Item = Part>,
+    any_revision: bool,
 ) -> Result<HashMap<Part, Option<ArticleStock>>, StatusCode> {
     timeout(
         master_data::OWNER_DEADLINE,
         stream::iter(parts)
             .map(|part| async move {
-                let stock = inventory.article_stock(bearer, scope, &part).await?;
+                let stock = inventory
+                    .article_stock(bearer, scope, &part, any_revision)
+                    .await?;
                 Ok::<_, StatusCode>((part, stock))
             })
             .buffer_unordered(PARALLEL_LOOKUPS)

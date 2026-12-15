@@ -134,7 +134,9 @@ async fn propose_for_lines(
         .collect();
     let deadline = Instant::now() + LOOKUP_TIMEOUT;
     bounded(&api.operations.clone(), deadline, async move {
-        Ok(Json(propose(&api, &bearer, scope, wanted, deadline).await?))
+        Ok(Json(
+            propose(&api, &bearer, scope, wanted, true, deadline).await?,
+        ))
     })
     .await
 }
@@ -168,7 +170,7 @@ async fn propose_for_order(
                 queued: Some((order_id, line.line_id)),
             })
             .collect();
-        let proposed = propose(&api, &bearer, scope, wanted, deadline).await?;
+        let proposed = propose(&api, &bearer, scope, wanted, false, deadline).await?;
         Ok(Json(OrderProposed {
             sales_order_id: order_id,
             sales_revision: coverage.sales_revision,
@@ -273,14 +275,21 @@ async fn propose(
     bearer: &HeaderValue,
     scope: Scope,
     wanted: Vec<Wanted>,
+    any_revision: bool,
     deadline: Instant,
 ) -> Result<Proposed, StatusCode> {
     let today = today();
     let mut parts: Vec<Part> = wanted.iter().map(|line| line.part.clone()).collect();
     parts.sort();
     parts.dedup();
-    let stocks =
-        owners::article_stocks(&api.inventory, bearer, scope, parts.iter().cloned()).await?;
+    let stocks = owners::article_stocks(
+        &api.inventory,
+        bearer,
+        scope,
+        parts.iter().cloned(),
+        any_revision,
+    )
+    .await?;
     before(deadline)?;
     let mut skus: Vec<String> = parts.iter().map(|part| part.sku.clone()).collect();
     skus.dedup();

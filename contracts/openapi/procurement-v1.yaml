@@ -1121,7 +1121,9 @@ paths:
         they were ordered now, for a quotation or a question such as "when can we deliver 2
         machines M?". The same rule as for an order, but a new line waits behind every order
         line already waiting for the article, and a later line of the same article behind the
-        earlier ones. Service lines need no material and are not sent. A read despite POST
+        earlier ones. A line without product_revision counts the article in every product
+        revision Inventory keeps, as a question about an article usually means. Service lines
+        need no material and are not sent. A read despite POST
         (the lines are the question): nothing is reserved, ordered or written.
       requestBody:
         required: true
