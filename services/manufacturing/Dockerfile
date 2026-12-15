@@ -32,5 +32,9 @@ RUN apt-get update \
         zlib1g=1:1.2.13.dfsg-1+deb12u1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/manufacturing /usr/local/bin/manufacturing
+# GET /v1/version reports the build; publish passes both (erp4us-platform#307).
+ARG ERP4US_BUILD_COMMIT=
+ARG ERP4US_BUILD_DATE=
+ENV ERP4US_BUILD_COMMIT=$ERP4US_BUILD_COMMIT ERP4US_BUILD_DATE=$ERP4US_BUILD_DATE
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/manufacturing"]

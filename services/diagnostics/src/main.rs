@@ -6,6 +6,7 @@ mod mongo;
 mod preview;
 mod restart;
 mod runtime;
+mod versions;
 
 use axum::{
     Json, Router,
@@ -270,6 +271,7 @@ async fn main() -> io::Result<()> {
         listener,
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+            .merge(erp4us_service_runtime::version::router("diagnostics"))
             .route("/v1/admin/application-health", get(health))
             .route("/v1/admin/services", get(catalog::services))
             .route("/v1/admin/databases", get(mongo::databases))

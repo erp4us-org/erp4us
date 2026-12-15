@@ -150,6 +150,7 @@ async fn serve(database: Database) -> io::Result<()> {
     let ping = Arc::new(Ping::new(database));
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+        .merge(erp4us_service_runtime::version::router("manufacturing"))
         .route(
             "/health/ready",
             get(move || async move { ready(&probe_lifecycle, &ping).await }),

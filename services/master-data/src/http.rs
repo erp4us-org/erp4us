@@ -255,6 +255,7 @@ pub(crate) fn router(
         )
         .layer(DefaultBodyLimit::max(4096))
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+        .merge(erp4us_service_runtime::version::router("master-data"))
         .route("/health/ready", get(ready))
         .with_state(store)
 }

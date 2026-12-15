@@ -29,6 +29,10 @@ RUN apt-get update \
 COPY --from=build /src/target/release/master-data /usr/local/bin/master-data
 # The synthetic seed; `erpctl demo-data` copies it out and runs it against the owner APIs.
 COPY tools/seed/seed_master_data.py tools/seed/master_data_words.json /opt/erp4us/seed/
+# GET /v1/version reports the build; publish passes both (erp4us-platform#307).
+ARG ERP4US_BUILD_COMMIT=
+ARG ERP4US_BUILD_DATE=
+ENV ERP4US_BUILD_COMMIT=$ERP4US_BUILD_COMMIT ERP4US_BUILD_DATE=$ERP4US_BUILD_DATE
 USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/master-data"]
