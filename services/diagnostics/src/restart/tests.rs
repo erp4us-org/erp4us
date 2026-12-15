@@ -15,11 +15,23 @@ const OTHER_ACTOR: Uuid = Uuid::from_u128(2);
 const TARGET: Target = Target {
     deployment_id: Uuid::from_u128(3),
     service_id: ServiceId::Manufacturing,
+    operation: Operation::Restart,
+};
+const UPDATE: Target = Target {
+    operation: Operation::Update,
+    ..TARGET
+};
+const ROLLBACK: Target = Target {
+    operation: Operation::Rollback,
+    ..TARGET
 };
 const INITIAL: Snapshot = Snapshot {
     revision: Uuid::from_u128(4),
     state: RuntimeState::Running,
+    change: None,
 };
+const OLD: &str = "ghcr.io/erp4us-org/erp4us-runtime-manufacturing:1111@sha256:aaaa";
+const NEW: &str = "ghcr.io/erp4us-org/erp4us-runtime-manufacturing:2222@sha256:bbbb";
 
 #[derive(Clone)]
 struct TestHost(Arc<Mutex<TestRuntime>>);
@@ -29,6 +41,27 @@ struct TestRuntime {
     online: bool,
     readiness_after_restart: bool,
     restart_count: u128,
+    installed: &'static str,
+    available: Option<&'static str>,
+    previous: Option<&'static str>,
+    history: Vec<Record>,
+}
+
+impl TestRuntime {
+    fn change(&self, operation: Operation) -> Result<Option<Change>, Reason> {
+        let to = match operation {
+            Operation::Restart => return Ok(None),
+            Operation::Update => self.available,
+            Operation::Rollback => self.previous,
+        };
+        match to {
+            Some(to) if to != self.installed => Ok(Some(Change {
+                from: self.installed.into(),
+                to: to.into(),
+            })),
+            _ => Err(Reason::NoChange),
+        }
+    }
 }
 
 impl TestHost {
@@ -38,6 +71,10 @@ impl TestHost {
             online: true,
             readiness_after_restart: true,
             restart_count: 0,
+            installed: OLD,
+            available: Some(NEW),
+            previous: None,
+            history: Vec::new(),
         })))
     }
 
@@ -49,39 +86,80 @@ impl TestHost {
 impl Host for TestHost {
     fn snapshot(&self, target: Target) -> BoxFuture<'_, Result<Snapshot, Reason>> {
         async move {
-            assert_eq!(target, TARGET);
+            assert_eq!(target.deployment_id, TARGET.deployment_id);
+            assert_eq!(target.service_id, TARGET.service_id);
             let runtime = self.0.lock().unwrap();
-            runtime
-                .online
-                .then_some(runtime.snapshot)
-                .ok_or(Reason::HostUnavailable)
+            if !runtime.online {
+                return Err(Reason::HostUnavailable);
+            }
+            Ok(Snapshot {
+                change: runtime.change(target.operation)?,
+                ..runtime.snapshot.clone()
+            })
         }
         .boxed()
     }
 
-    fn compare_and_restart(
+    fn releases(&self) -> BoxFuture<'_, Result<ReleaseList, Reason>> {
+        async move {
+            let runtime = self.0.lock().unwrap();
+            Ok(ReleaseList {
+                services: vec![Release {
+                    service_id: ServiceId::Manufacturing,
+                    installed: runtime.installed.into(),
+                    available: runtime.available.map(Into::into),
+                    previous: runtime.previous.map(Into::into),
+                }],
+                history: runtime.history.clone(),
+            })
+        }
+        .boxed()
+    }
+
+    fn compare_and_run(
         &self,
         actor: Uuid,
         preview: Preview,
-    ) -> BoxFuture<'_, Result<(), Reason>> {
+    ) -> BoxFuture<'_, Result<Reason, Reason>> {
         async move {
             assert_eq!(actor, ACTOR);
-            assert_eq!(preview.target, TARGET);
+            let operation = preview.target.operation;
             let mut runtime = self.0.lock().unwrap();
             if !runtime.online {
                 return Err(Reason::HostUnavailable);
             }
-            if runtime.snapshot != preview.snapshot
-                || unix_ms().unwrap() >= preview.expires_at_unix_ms
-            {
+            let current = Snapshot {
+                change: runtime.change(operation).ok().flatten(),
+                ..runtime.snapshot.clone()
+            };
+            if current != preview.snapshot || unix_ms().unwrap() >= preview.expires_at_unix_ms {
                 return Err(Reason::StateChanged);
             }
             runtime.restart_count += 1;
             runtime.snapshot.revision =
                 Uuid::from_u128(INITIAL.revision.as_u128() + runtime.restart_count);
+            if let Some(change) = &preview.snapshot.change {
+                if !runtime.readiness_after_restart {
+                    return Ok(Reason::RolledBack);
+                }
+                runtime.history.insert(
+                    0,
+                    Record {
+                        at_unix_ms: unix_ms().unwrap(),
+                        actor_id: actor,
+                        service_id: preview.target.service_id,
+                        operation,
+                        change: Some(change.clone()),
+                        outcome: Reason::UpdateVerified,
+                    },
+                );
+                runtime.previous = Some(if change.from == OLD { OLD } else { NEW });
+                runtime.installed = if change.to == OLD { OLD } else { NEW };
+                return Ok(Reason::UpdateVerified);
+            }
             if runtime.readiness_after_restart {
                 runtime.snapshot.state = RuntimeState::Running;
-                Ok(())
+                Ok(Reason::RestartVerified)
             } else {
                 runtime.snapshot.state = RuntimeState::Exited;
                 Err(Reason::RecoveryRequired)
@@ -95,7 +173,8 @@ fn confirmation(preview: Preview) -> Confirmation {
     Confirmation {
         preview_id: preview.preview_id,
         target: preview.target,
-        confirm_restart: true,
+        confirm_restart: preview.target.operation.is_restart(),
+        confirm_update: !preview.target.operation.is_restart(),
     }
 }
 
@@ -420,34 +499,174 @@ async fn server_checks_grant_target_and_selectors_and_fails_closed_without_a_hos
 mod socket_fixture;
 
 #[tokio::test]
-async fn authorized_http_preview_and_execution_use_the_exact_test_plan() {
+async fn one_service_is_updated_rolled_back_and_a_failed_update_returns_to_its_image() {
     let host = TestHost::new();
-    let router = router(auth(&[PERMISSION], &[]), host.boundary());
-    let (status, preview) = call(router.clone(), PREVIEW, Some(BEARER), &[], json!(TARGET)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(preview["target"], json!(TARGET));
-    assert_eq!(preview["snapshot"], json!(INITIAL));
-    assert!(preview["expires_at_unix_ms"].as_u64().unwrap() > unix_ms().unwrap());
-    let request =
-        json!({"target": TARGET, "preview_id": preview["preview_id"], "confirm_restart": true});
-    let mut invalid = request.clone();
-    invalid["command"] = json!("synthetic-payload-canary");
+    let boundary = host.boundary();
+    let (releases, history) = boundary.releases().await.unwrap();
+    assert!(history.is_empty());
     assert_eq!(
-        call(router.clone(), EXECUTE, Some(BEARER), &[], invalid).await,
-        (
-            StatusCode::BAD_REQUEST,
-            json!({"state": "not_started", "reason": "invalid_request"}),
-        )
+        json!(releases),
+        json!([{"service_id": "manufacturing", "installed": OLD, "available": NEW,
+                "previous": null, "update_available": true}])
     );
-    assert_eq!(host.0.lock().unwrap().restart_count, 0);
-    for _ in 0..2 {
+    assert_eq!(
+        boundary.preview(ACTOR, ROLLBACK).await.unwrap_err(),
+        Reason::NoChange
+    );
+
+    let preview = boundary.preview(ACTOR, UPDATE).await.unwrap();
+    let change = preview.snapshot.change.clone().unwrap();
+    assert_eq!((change.from.as_str(), change.to.as_str()), (OLD, NEW));
+    let request = confirmation(preview);
+    let restart_confirmation = Confirmation {
+        confirm_restart: true,
+        confirm_update: false,
+        ..request
+    };
+    assert_eq!(
+        boundary.execute(ACTOR, restart_confirmation).await,
+        Reason::ConfirmationRequired
+    );
+    assert_eq!(
+        boundary.execute(ACTOR, request).await,
+        Reason::UpdateVerified
+    );
+    let (releases, history) = boundary.releases().await.unwrap();
+    let releases = json!(releases);
+    assert_eq!(
+        json!(history),
+        json!([{"at_unix_ms": history[0].at_unix_ms, "actor_id": ACTOR,
+                "service_id": "manufacturing", "operation": "update",
+                "change": {"from": OLD, "to": NEW}, "outcome": "update_verified"}])
+    );
+    assert_eq!(releases[0]["installed"], NEW);
+    assert_eq!(releases[0]["previous"], OLD);
+    assert_eq!(releases[0]["update_available"], false);
+    assert_eq!(
+        boundary.preview(ACTOR, UPDATE).await.unwrap_err(),
+        Reason::NoChange
+    );
+
+    let rollback = boundary.preview(ACTOR, ROLLBACK).await.unwrap();
+    assert_eq!(rollback.snapshot.change.as_ref().unwrap().to, OLD);
+    assert_eq!(
+        boundary.execute(ACTOR, confirmation(rollback)).await,
+        Reason::UpdateVerified
+    );
+    assert_eq!(host.0.lock().unwrap().installed, OLD);
+
+    host.0.lock().unwrap().readiness_after_restart = false;
+    let failing = confirmation(boundary.preview(ACTOR, UPDATE).await.unwrap());
+    assert_eq!(boundary.execute(ACTOR, failing).await, Reason::RolledBack);
+    assert_eq!(host.0.lock().unwrap().installed, OLD);
+}
+
+#[tokio::test]
+async fn updates_need_their_own_permission_and_routes_accept_only_their_operations() {
+    const UPDATES: &str = "/v1/admin/service-updates:preview";
+    const UPDATE_EXECUTE: &str = "/v1/admin/service-updates:execute";
+    let host = TestHost::new();
+    let restarter = router(auth(&[PERMISSION], &[]), host.boundary());
+    let updater = router(auth(&[UPDATE_PERMISSION], &[]), host.boundary());
+    assert_eq!(
+        call(restarter.clone(), UPDATES, Some(BEARER), &[], json!(UPDATE))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(updater.clone(), PREVIEW, Some(BEARER), &[], json!(TARGET))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    for (router, path, target) in [
+        (&restarter, PREVIEW, json!(UPDATE)),
+        (&updater, UPDATES, json!(TARGET)),
+    ] {
         assert_eq!(
-            call(router.clone(), EXECUTE, Some(BEARER), &[], request.clone()).await,
+            call(router.clone(), path, Some(BEARER), &[], target).await,
             (
-                StatusCode::OK,
-                json!({"state": "restarted", "reason": "restart_verified"}),
+                StatusCode::BAD_REQUEST,
+                json!({"state": "not_started", "reason": "invalid_request"}),
             )
         );
     }
-    assert_eq!(host.0.lock().unwrap().restart_count, 1);
+
+    let (status, preview) = call(updater.clone(), UPDATES, Some(BEARER), &[], json!(UPDATE)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["target"]["operation"], "update");
+    assert_eq!(
+        preview["snapshot"]["change"],
+        json!({"from": OLD, "to": NEW})
+    );
+    let confirm =
+        json!({"target": UPDATE, "preview_id": preview["preview_id"], "confirm_update": true});
+    assert_eq!(
+        call(updater.clone(), UPDATE_EXECUTE, Some(BEARER), &[], confirm).await,
+        (
+            StatusCode::OK,
+            json!({"state": "updated", "reason": "update_verified"}),
+        )
+    );
+    assert_eq!(
+        call(updater, UPDATES, Some(BEARER), &[], json!(UPDATE)).await,
+        (
+            StatusCode::CONFLICT,
+            json!({"state": "not_started", "reason": "no_change"}),
+        )
+    );
+}
+
+#[tokio::test]
+async fn releases_need_the_service_read_permission_and_a_host() {
+    const RELEASES: &str = "/v1/admin/service-releases";
+    let reader = router(
+        auth(&[super::super::catalog::PERMISSION], &[]),
+        TestHost::new().boundary(),
+    );
+    let (status, body) = get_json(reader, RELEASES).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["services"][0]["update_available"], true);
+    assert_eq!(body["deployment_id"], json!(TARGET.deployment_id));
+    assert_eq!(body["history"], json!([]));
+    let restarter = router(auth(&[PERMISSION], &[]), TestHost::new().boundary());
+    assert_eq!(get_json(restarter, RELEASES).await.0, StatusCode::FORBIDDEN);
+    let without_host = disabled_router(
+        auth(&[super::super::catalog::PERMISSION], &[]),
+        Some(TARGET.deployment_id),
+    );
+    assert_eq!(
+        get_json(without_host, RELEASES).await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"state": "not_started", "reason": "host_unavailable"}),
+        )
+    );
+}
+
+async fn get_json(router: Router, path: &str) -> (StatusCode, Value) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let socket = TcpStream::connect(address).await.unwrap();
+    let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .unwrap();
+    tasks.spawn(async move { connection.await.unwrap() });
+    let request = hyper::Request::get(path)
+        .header(header::AUTHORIZATION, BEARER)
+        .body(Body::empty())
+        .unwrap();
+    let response = client.send_request(request).await.unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
 }

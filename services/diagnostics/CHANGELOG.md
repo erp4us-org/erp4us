@@ -1,5 +1,15 @@
 # Diagnostics changes
 
+## 0.3.0
+
+- Restart any business service, not only Manufacturing, through the
+  installation's host agent (`erpctl agent`).
+- Add `GET /v1/admin/service-releases` (installed, available and previous image
+  per service) and `/v1/admin/service-updates:preview|execute` to update one
+  service to the image of the platform's images.lock or roll it back, with the
+  new platform permission `platform.service.update`. A failed update returns
+  to the previous image. No persistent data migration.
+
 ## 0.2.0
 
 - Add opt-in ingestion of Platform v2 runtime observations and structured

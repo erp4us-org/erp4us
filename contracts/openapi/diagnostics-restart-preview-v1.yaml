@@ -1,27 +1,48 @@
 openapi: 3.1.0
 info:
-  title: erp4us restricted demonstrator restart
-  version: 0.1.0
+  title: erp4us service restart, update and rollback
+  version: 0.2.0
   description: >
-    Internal Diagnostics owner contract for one operator-configured deployment and
-    the manufacturing service. Both operations require the dedicated
-    platform.service.restart grant on the verified platform principal. Tenant or
-    organization grants, health and observer grants do not imply this permission.
-    No query or tenant/organization selectors. Do not expose through public ingress.
-    Request bodies are limited to 1024 bytes. Both operations return Cache-Control no-store.
-    With no reviewed host adapter the owner returns host_unavailable; it cannot
-    produce restart previews from observations or report a successful restart.
+    Internal Diagnostics owner contract for restarting, updating and rolling back one
+    service of the configured deployment through the installation's host agent
+    (`erpctl agent`). Restarts require platform.service.restart; updates and rollbacks
+    require platform.service.update; the release list requires platform.services.read.
+    All are grants on the verified platform principal. Tenant or organization grants,
+    health and observer grants do not imply them. No query or tenant/organization
+    selectors. Request bodies are limited to 1024 bytes. Every operation returns
+    Cache-Control no-store. Without a configured host agent the owner returns
+    host_unavailable; it cannot produce previews from observations or report success.
+    Diagnostics itself, Keycloak and the one-shot jobs are not offered here; they follow
+    the whole installation (`erpctl update`).
 security:
   - AccessToken: []
 paths:
+  /v1/admin/service-releases:
+    get:
+      operationId: listServiceReleases
+      description: >
+        Installed, available and previous image of each service the host agent can
+        update, for the services the installation runs, and the agent's latest operations. available is the image that the
+        platform's images.lock names; update_available is true when it differs from the
+        installed one. previous is the image before the last update or rollback, if any.
+        Join rows by service_id with GET /v1/admin/services.
+      responses:
+        '200':
+          description: One row per updatable service.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Releases' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Progress' }
   /v1/admin/service-restarts:preview:
     post:
       operationId: previewServiceRestart
       description: >
-        Read the exact current state from the lifecycle owner without changing runtime
-        state. The opaque revision must cover effective deployment and service
-        incarnation, including changes that return to the same visible state.
-        The preview is bound to the verified actor, target, revision and state.
+        Read the exact current state from the host agent without changing runtime
+        state. The opaque revision covers the deployment and the service's containers
+        and images. The preview is bound to the verified actor, target, revision and state.
+        operation must be absent or restart.
       requestBody:
         required: true
         content:
@@ -41,14 +62,58 @@ paths:
     post:
       operationId: executeServiceRestart
       description: >
-        Confirm the exact preview. Before any mutation the lifecycle owner must
-        compare the expected revision and state under the shared lifecycle lock.
-        The first valid confirmation consumes the preview even on failure. An
-        identical retry by the same authorized actor returns the recorded outcome
-        for up to five minutes from preview issuance without another attempt. The
-        Diagnostics owner retains plans and receipts in one process only;
-        after Diagnostics restart an old preview cannot be used. Do not automatically
-        issue a new preview after an uncertain result.
+        Confirm the exact preview with confirm_restart. Before any mutation the host agent
+        compares the expected revision and state. The first valid confirmation consumes
+        the preview even on failure. An identical retry by the same authorized actor
+        returns the recorded outcome for up to five minutes from preview issuance
+        without another attempt. The Diagnostics owner retains plans and receipts in
+        one process only; after Diagnostics restart an old preview cannot be used. Do
+        not automatically issue a new preview after an uncertain result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Confirmation' }
+      responses:
+        '200': { $ref: '#/components/responses/Progress' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Progress' }
+        '410': { $ref: '#/components/responses/Progress' }
+        '503': { $ref: '#/components/responses/Progress' }
+  /v1/admin/service-updates:preview:
+    post:
+      operationId: previewServiceUpdate
+      description: >
+        operation update moves the service to the image that images.lock names;
+        operation rollback moves it back to its previous image. The preview carries the
+        change (from, to). 409 no_change when there is nothing to update or roll back to.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Target' }
+      responses:
+        '200':
+          description: An update or rollback preview valid for 60 seconds; confirmation is still required.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Preview' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Progress' }
+        '503': { $ref: '#/components/responses/Progress' }
+  /v1/admin/service-updates:execute:
+    post:
+      operationId: executeServiceUpdate
+      description: >
+        Confirm the exact preview with confirm_update. The host agent pulls the new image,
+        recreates the service's containers and waits until they are healthy (200 updated).
+        If they do not become healthy it returns them to the image they ran before
+        (503 rolled_back). It may take several minutes; replay and expiry rules are those
+        of the restart execution.
       requestBody:
         required: true
         content:
@@ -67,7 +132,9 @@ components:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
   responses:
     Invalid:
-      description: Invalid JSON, unsupported fields or selectors, or missing explicit confirmation.
+      description: >
+        Invalid JSON, unsupported fields or selectors, an operation the route does not
+        accept, or missing explicit confirmation.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Progress' }
@@ -78,28 +145,39 @@ components:
           schema: { const: Bearer }
     Forbidden:
       description: >
-        Missing dedicated platform permission (empty body) or target not
-        allowlisted (target_denied progress).
+        Missing dedicated platform permission (empty body) or a target of another
+        deployment or one the agent does not offer (target_denied progress).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Progress' }
     Progress:
       description: >
-        Sanitized outcome. 200 means restart and recovery were verified; 409 means
-        state changed before execution; 410 means preview unknown or no longer
-        usable; 503 means execution could not be offered or recovery is required.
+        Sanitized outcome. 200 means the restart or update was verified healthy; 409
+        means state changed before execution or there is nothing to change; 410 means
+        preview unknown or no longer usable; 503 means execution could not be offered,
+        a failed update was rolled back, or recovery is required.
         All responses carry Cache-Control no-store.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Progress' }
   schemas:
+    ServiceId:
+      enum: [master-data, registry, documents, ui, sales, procurement, inventory, manufacturing]
+    ImageReference:
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: '^[A-Za-z0-9.:/@_-]+$'
     Target:
       type: object
       additionalProperties: false
       required: [deployment_id, service_id]
       properties:
         deployment_id: { type: string, format: uuid }
-        service_id: { const: manufacturing }
+        service_id: { $ref: '#/components/schemas/ServiceId' }
+        operation:
+          description: Absent means restart.
+          enum: [restart, update, rollback]
     Snapshot:
       type: object
       additionalProperties: false
@@ -107,6 +185,14 @@ components:
       properties:
         revision: { type: string, format: uuid }
         state: { enum: [running, exited] }
+        change:
+          description: Present exactly for update and rollback.
+          type: object
+          additionalProperties: false
+          required: [from, to]
+          properties:
+            from: { $ref: '#/components/schemas/ImageReference' }
+            to: { $ref: '#/components/schemas/ImageReference' }
     Preview:
       type: object
       additionalProperties: false
@@ -119,11 +205,58 @@ components:
     Confirmation:
       type: object
       additionalProperties: false
-      required: [preview_id, target, confirm_restart]
+      required: [preview_id, target]
+      description: confirm_restart for a restart, confirm_update for an update or rollback.
       properties:
         preview_id: { type: string, format: uuid }
         target: { $ref: '#/components/schemas/Target' }
-        confirm_restart: { const: true }
+        confirm_restart: { type: boolean }
+        confirm_update: { type: boolean }
+    Releases:
+      type: object
+      additionalProperties: false
+      required: [deployment_id, services, history]
+      properties:
+        history:
+          description: >
+            The host agent's latest restarts, updates and rollbacks, newest first, with the
+            acting user. The agent also logs each one on the host.
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [at_unix_ms, actor_id, service_id, operation, outcome]
+            properties:
+              at_unix_ms: { type: integer, minimum: 0 }
+              actor_id: { type: string, format: uuid }
+              service_id: { $ref: '#/components/schemas/ServiceId' }
+              operation: { enum: [restart, update, rollback] }
+              change: { $ref: '#/components/schemas/Snapshot/properties/change' }
+              outcome: { type: string }
+        deployment_id:
+          description: The deployment that previews and confirmations name.
+          type: string
+          format: uuid
+        services:
+          type: array
+          maxItems: 32
+          items:
+            type: object
+            additionalProperties: false
+            required: [service_id, installed, available, previous, update_available]
+            properties:
+              service_id: { $ref: '#/components/schemas/ServiceId' }
+              installed: { $ref: '#/components/schemas/ImageReference' }
+              available:
+                oneOf:
+                  - { $ref: '#/components/schemas/ImageReference' }
+                  - { type: 'null' }
+              previous:
+                oneOf:
+                  - { $ref: '#/components/schemas/ImageReference' }
+                  - { type: 'null' }
+              update_available: { type: boolean }
     Progress:
       type: object
       additionalProperties: false
@@ -133,13 +266,19 @@ components:
             state: { const: restarted }
             reason: { const: restart_verified }
         - properties:
+            state: { const: updated }
+            reason: { const: update_verified }
+        - properties:
+            state: { const: rolled_back }
+            reason: { const: rolled_back }
+        - properties:
             state: { const: recovery_required }
             reason: { const: recovery_required }
         - properties:
             state: { const: not_started }
             reason:
               enum: [invalid_request, confirmation_required, target_denied, preview_gone,
-                     state_changed, host_unavailable, owner_unavailable]
+                     state_changed, host_unavailable, owner_unavailable, no_change]
       properties:
         state: { type: string }
         reason: { type: string }
