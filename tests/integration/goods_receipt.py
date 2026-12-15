@@ -168,6 +168,12 @@ def main():
     [purchase] = [row for row in warehouse["purchase_orders"] if row["purchase_order_id"] == draft["purchase_order_id"]]
     assert (purchase["received"], purchase["open"]) == (each(3), each(2)), purchase
     assert inventory("/v1/inventory/article-stock?sku=NM-NOT-STOCKED&product_revision=A")[0] == 404
+    # Without a known revision: every revision of the article, each exactly as above.
+    status, _, revisions = inventory(f"/v1/inventory/article-stock/revisions?sku={SKU}")
+    assert status == 200 and revisions["sku"] == SKU, revisions
+    assert [row for row in revisions["revisions"] if row["product_revision"] == "A"] == [article], revisions
+    assert inventory("/v1/inventory/article-stock/revisions?sku=NM-NOT-STOCKED")[0] == 404
+    assert inventory(f"/v1/inventory/article-stock/revisions?sku={SKU}&product_revision=A")[0] == 400
 
     # Full receipt closes the purchase order in both owners.
     rest = {"command_id": str(uuid4()), "lines": [{"line_id": po_line["line_id"], "quantity": each(2)}]}

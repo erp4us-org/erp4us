@@ -95,16 +95,30 @@ impl PlannedPurchaseLine {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Owner {
     MasterData,
     Inventory,
+    Sales,
+    Procurement,
+}
+
+impl Owner {
+    pub(super) const fn service(self) -> &'static str {
+        match self {
+            Self::MasterData => "master-data",
+            Self::Inventory => "inventory",
+            Self::Sales => "sales",
+            Self::Procurement => "procurement",
+        }
+    }
 }
 
 pub(super) struct Owners {
     master_data: SocketAddr,
     inventory: SocketAddr,
     procurement: Option<SocketAddr>,
+    sales: Option<SocketAddr>,
 }
 
 pub(super) struct Read {
@@ -129,16 +143,33 @@ impl Owners {
         master_data: SocketAddr,
         inventory: SocketAddr,
         procurement: Option<SocketAddr>,
+        sales: Option<SocketAddr>,
     ) -> Option<Self> {
         [master_data, inventory]
             .into_iter()
             .chain(procurement)
+            .chain(sales)
             .all(|address| address.ip().is_loopback() && address.port() != 0)
             .then_some(Self {
                 master_data,
                 inventory,
                 procurement,
+                sales,
             })
+    }
+
+    fn address(&self, owner: Owner) -> Option<SocketAddr> {
+        match owner {
+            Owner::MasterData => Some(self.master_data),
+            Owner::Inventory => Some(self.inventory),
+            Owner::Sales => self.sales,
+            Owner::Procurement => self.procurement,
+        }
+    }
+
+    /// Whether the operator configured this owner for the workspace.
+    pub(super) fn serves(&self, owner: Owner) -> bool {
+        self.address(owner).is_some()
     }
 
     pub(super) fn quote_enabled(&self) -> bool {
@@ -294,10 +325,7 @@ impl Owners {
         scope: Scope,
         bearer: &HeaderValue,
     ) -> Result<Option<Value>, StatusCode> {
-        let target = match owner {
-            Owner::MasterData => self.master_data,
-            Owner::Inventory => self.inventory,
-        };
+        let target = self.address(owner).ok_or(UNAVAILABLE)?;
         match observe(target, Request::get(path), Bytes::new(), scope, bearer).await {
             Ok(data) => Ok(Some(data)),
             Err(StatusCode::NOT_FOUND) => Ok(None),

@@ -32,6 +32,7 @@ struct Config {
     master_data: SocketAddr,
     inventory: SocketAddr,
     procurement: Option<SocketAddr>,
+    sales: Option<SocketAddr>,
     model: Option<model::Config>,
 }
 
@@ -195,7 +196,7 @@ struct Grants {
 
 impl Grants {
     fn resolve(auth: &Auth, headers: &HeaderMap, quote_enabled: bool) -> Result<Self, StatusCode> {
-        let mut catalog = Vec::with_capacity(5);
+        let mut catalog = Vec::with_capacity(10);
         let mut scope = None;
         // Missing a grant for one operation need not prevent another authorized observation.
         'catalog: for operation in [
@@ -205,6 +206,10 @@ impl Grants {
             Catalog::Quote,
             Catalog::SavedQuotes,
             Catalog::Shortage,
+            Catalog::SalesOrder,
+            Catalog::OrderAvailability,
+            Catalog::PurchaseOrders,
+            Catalog::ArticleStock,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
@@ -298,6 +303,29 @@ async fn evaluate(
         return Err(StatusCode::BAD_REQUEST);
     }
     let warehouse = goal.warehouse()?;
+    // Clear process questions are answered from owner facts without a model.
+    if let Some(recognized) =
+        assistant::recognize(question).filter(|recognized| recognized.served(&workspace.owners))
+    {
+        if goal.quote_selection.is_some()
+            || goal.planned_purchase_line.is_some()
+            || goal.shortage_context.is_some()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let answer = assistant::answer_exactly(
+            recognized,
+            &workspace.owners,
+            &grants.catalog,
+            grants.scope,
+            &bearer,
+        )
+        .await?;
+        return Ok(Json(ResultBody::AssistantAnswer {
+            source: Source::Deterministic,
+            answer: Box::new(answer),
+        }));
+    }
     let mut parsed = intent::parse(question);
     if assistant_mode {
         // Exact identifiers and recognized functions stay deterministic; actions are refused
@@ -570,8 +598,13 @@ fn router(
     runtime: Option<(admin::ConfigFile, &mongodb::Database)>,
     article_retrieval_fixture: Option<retrieval::Fixtures>,
 ) -> io::Result<Router> {
-    let owners = Owners::new(config.master_data, config.inventory, config.procurement)
-        .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
+    let owners = Owners::new(
+        config.master_data,
+        config.inventory,
+        config.procurement,
+        config.sales,
+    )
+    .ok_or_else(|| io::Error::other("Workspace owner sockets must be literal loopback"))?;
     let model = config
         .model
         .map(|config| match &runtime {

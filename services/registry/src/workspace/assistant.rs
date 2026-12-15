@@ -5,6 +5,7 @@
 //! the caller's own credentials, and returns the model's answer together with
 //! the evidence it was based on. The model never grants authorization, never
 //! sees credentials or scope, and never reaches a database.
+mod process;
 mod tools;
 
 use super::{
@@ -30,9 +31,10 @@ use tokio::{
     sync::Semaphore,
     time::{Instant, timeout_at},
 };
-use tools::{Context, Outcome, SeenIds, Tool};
+use tools::{Citation, Context, Invocation, Outcome, SeenIds, Tool};
 use uuid::Uuid;
 
+pub(in crate::workspace) use process::{answer as answer_exactly, recognize};
 pub(in crate::workspace) use tools::ShortageSelection;
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -227,6 +229,8 @@ pub(super) struct Step {
     outcome: Outcome,
     data: Value,
     data_truncated: bool,
+    /// The owner records this step read.
+    sources: Vec<Citation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -243,7 +247,49 @@ pub(super) struct Answer {
     answer: Option<String>,
     grounding: Grounding,
     steps: Vec<Step>,
+    /// Every owner record the answer relies on, with its API path and Workspace page.
+    sources: Vec<Citation>,
+    /// Reads the answer could not include because the caller lacks these permissions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_permissions: Vec<&'static str>,
     usage: Usage,
+}
+
+/// The sources of the given steps, each record once, in the order they were read.
+fn cite<'a>(steps: impl IntoIterator<Item = &'a Step>) -> Vec<Citation> {
+    let mut sources: Vec<Citation> = Vec::new();
+    for source in steps.into_iter().flat_map(|step| &step.sources) {
+        if !sources.contains(source) {
+            sources.push(source.clone());
+        }
+    }
+    sources
+}
+
+/// Run one validated read with the caller's own credentials. Returns the bounded step for
+/// the response and the owner's complete result.
+async fn perform(
+    number: u8,
+    invocation: Invocation,
+    context: &Context,
+    owners: &Owners,
+    scope: Scope,
+    bearer: &HeaderValue,
+) -> Result<(Step, Value), StatusCode> {
+    let executed = tools::execute(&invocation, context, owners, scope, bearer).await?;
+    let sources = tools::sources(&invocation, &executed);
+    let (data, data_truncated) = tools::compact(&executed.data);
+    let step = Step {
+        step: number,
+        tool: invocation.tool.name(),
+        arguments: invocation.arguments,
+        evidence: executed.evidence,
+        outcome: executed.outcome,
+        data,
+        data_truncated,
+        sources,
+    };
+    Ok((step, executed.data))
 }
 
 #[derive(Serialize)]
@@ -422,7 +468,9 @@ impl<P: ModelProvider> Assistant<P> {
         };
         let offered: Vec<Tool> = Tool::ALL
             .into_iter()
-            .filter(|tool| request.granted.contains(&tool.catalog()) && tool.available(&context))
+            .filter(|tool| {
+                request.granted.contains(&tool.catalog()) && tool.available(&context, owners)
+            })
             .collect();
         if offered.is_empty() {
             return Err(Stop::Status(StatusCode::FORBIDDEN));
@@ -451,10 +499,11 @@ impl<P: ModelProvider> Assistant<P> {
                     }
                     let invocation = tools::validate(&tool, &arguments, &offered, &seen)
                         .map_err(|_| Stop::Clarify(ModelInvalid))?;
-                    let executed = timeout_at(
+                    let (step, data) = timeout_at(
                         deadline,
-                        tools::execute(
-                            &invocation,
+                        perform(
+                            usage.tool_calls + 1,
+                            invocation,
                             &context,
                             owners,
                             request.scope,
@@ -464,18 +513,9 @@ impl<P: ModelProvider> Assistant<P> {
                     .await
                     .map_err(|_| Stop::Clarify(ModelTimedOut))?
                     .map_err(Stop::Status)?;
-                    seen.record(&executed.data);
-                    let (data, data_truncated) = tools::compact(&executed.data);
+                    seen.record(&data);
                     usage.tool_calls += 1;
-                    steps.push(Step {
-                        step: usage.tool_calls,
-                        tool: invocation.tool.name(),
-                        arguments: invocation.arguments,
-                        evidence: executed.evidence,
-                        outcome: executed.outcome,
-                        data,
-                        data_truncated,
-                    });
+                    steps.push(step);
                 }
                 Reply::Final { answer, evidence } => {
                     let answer = answer.trim().to_owned();
@@ -491,6 +531,7 @@ impl<P: ModelProvider> Assistant<P> {
                         return Err(Stop::Clarify(ModelInvalid));
                     }
                     let verified = grounded(&answer, &evidence, &steps);
+                    let sources = cite(steps.iter().filter(|step| evidence.contains(&step.step)));
                     return Ok(Answer {
                         answer: verified.then_some(answer),
                         grounding: if verified {
@@ -499,6 +540,8 @@ impl<P: ModelProvider> Assistant<P> {
                             Grounding::Withheld
                         },
                         steps,
+                        sources,
+                        missing_permissions: Vec::new(),
                         usage,
                     });
                 }

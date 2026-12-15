@@ -1,0 +1,888 @@
+//! Exact answers to the process questions people ask most: what an order still misses,
+//! which purchase orders are late and how much of an article is in stock. A recognized
+//! question runs the same typed read tools the model may choose, with the caller's own
+//! credentials, and the answer is composed from the owner facts alone. No model is called.
+use super::{
+    Answer, Grounding, Step, Usage, cite, perform,
+    tools::{Context, Invocation, Outcome, Tool, order_number},
+};
+use crate::workspace::{
+    intent::{self, Catalog},
+    owner::Owners,
+};
+use axum::http::{HeaderValue, StatusCode};
+use erp4us_identity::Scope;
+use erp4us_values::Quantity;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const MAX_NAME_CHARS: usize = 120;
+const NO_CONTEXT: Context = Context {
+    warehouse: None,
+    shortage: None,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Language {
+    English,
+    German,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Question {
+    /// What a Sales order, by its business number, still needs before it can ship.
+    OrderMissing(String),
+    LatePurchaseOrders,
+    ArticleStock(Article),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Article {
+    Sku(String),
+    Name(String),
+}
+
+/// A question with one exact meaning, recognized without a model.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::workspace) struct Recognized {
+    question: Question,
+    language: Language,
+}
+
+impl Recognized {
+    /// The tool that must succeed for any answer; its owner must be configured.
+    fn primary(&self) -> Tool {
+        match &self.question {
+            Question::OrderMissing(_) => Tool::SalesOrderByNumber,
+            Question::LatePurchaseOrders => Tool::LatePurchaseOrders,
+            Question::ArticleStock(_) => Tool::ArticleStock,
+        }
+    }
+
+    /// Whether the operator configured the owner this question needs.
+    pub(in crate::workspace) fn served(&self, owners: &Owners) -> bool {
+        owners.serves(self.primary().owner())
+    }
+}
+
+const ORDER_MISSING: &[(&str, Language)] = &[
+    ("what is missing for order", Language::English),
+    ("what's missing for order", Language::English),
+    ("what is still missing for order", Language::English),
+    ("what is missing for sales order", Language::English),
+    ("what is missing on order", Language::English),
+    ("what blocks order", Language::English),
+    ("what is blocking order", Language::English),
+    ("was fehlt für auftrag", Language::German),
+    ("was fehlt noch für auftrag", Language::German),
+    ("was fehlt bei auftrag", Language::German),
+    ("was fehlt für kundenauftrag", Language::German),
+    ("was blockiert auftrag", Language::German),
+];
+
+const LATE_PURCHASE_ORDERS: &[(&str, Language)] = &[
+    ("which purchase orders are late", Language::English),
+    ("which purchase orders are overdue", Language::English),
+    ("are any purchase orders late", Language::English),
+    ("late purchase orders", Language::English),
+    ("overdue purchase orders", Language::English),
+    ("show late purchase orders", Language::English),
+    ("list late purchase orders", Language::English),
+    ("welche bestellungen sind überfällig", Language::German),
+    ("welche bestellungen sind verspätet", Language::German),
+    ("überfällige bestellungen", Language::German),
+    ("verspätete bestellungen", Language::German),
+];
+
+const ARTICLE_STOCK: &[(&str, Language)] = &[
+    ("what do we have in stock of part", Language::English),
+    ("what do we have in stock of article", Language::English),
+    ("what do we have in stock of", Language::English),
+    ("how much do we have in stock of part", Language::English),
+    ("how much do we have in stock of", Language::English),
+    ("how much stock do we have of part", Language::English),
+    ("how much stock do we have of", Language::English),
+    ("show stock of part", Language::English),
+    ("show stock of", Language::English),
+    ("stock of part", Language::English),
+    ("stock of article", Language::English),
+    ("stock of", Language::English),
+    ("was haben wir auf lager von teil", Language::German),
+    ("was haben wir auf lager von artikel", Language::German),
+    ("was haben wir auf lager von", Language::German),
+    ("wie viel haben wir auf lager von", Language::German),
+    ("lagerbestand von teil", Language::German),
+    ("lagerbestand von artikel", Language::German),
+    ("lagerbestand von", Language::German),
+    ("bestand von teil", Language::German),
+    ("bestand von artikel", Language::German),
+    ("bestand von", Language::German),
+];
+
+/// The text after the longest matching prefix, in the caller's own spelling.
+fn after<'a>(
+    original: &'a str,
+    lower: &str,
+    prefixes: &[(&str, Language)],
+) -> Option<(&'a str, Language)> {
+    prefixes
+        .iter()
+        .filter(|(prefix, _)| {
+            lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(' '))
+        })
+        .max_by_key(|(prefix, _)| prefix.len())
+        .and_then(|(prefix, language)| {
+            let skip = prefix.chars().count();
+            let start = original
+                .char_indices()
+                .nth(skip)
+                .map_or(original.len(), |(index, _)| index);
+            Some((original.get(start..)?.trim(), *language))
+        })
+}
+
+/// `text` without `prefix` or `suffix`, compared in any ASCII letter case.
+fn strip_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, rest) = text.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+fn strip_suffix<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let (rest, tail) = text.split_at_checked(text.len().checked_sub(suffix.len())?)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(rest)
+}
+
+fn name(text: &str) -> Option<String> {
+    (!text.is_empty()
+        && text.chars().count() <= MAX_NAME_CHARS
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | ';' | '?' | '!')))
+    .then(|| text.to_owned())
+}
+
+fn article(text: &str) -> Option<Article> {
+    if let Some(quoted) = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return name(quoted.trim()).map(Article::Name);
+    }
+    if !text.contains(char::is_whitespace)
+        && text.bytes().any(|b| b.is_ascii_digit())
+        && let Some(sku) = intent::sku(text)
+    {
+        return Some(Article::Sku(sku));
+    }
+    name(text).map(Article::Name)
+}
+
+/// Recognize the exact question shapes. Everything else stays with the existing routing.
+pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
+    let trimmed = text.trim().trim_end_matches(['?', '.', '!']).trim_end();
+    let original = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = original.to_lowercase();
+    if lower.chars().count() != original.chars().count() {
+        return None;
+    }
+    if let Some((_, language)) = LATE_PURCHASE_ORDERS
+        .iter()
+        .find(|(phrase, _)| *phrase == lower)
+    {
+        return Some(Recognized {
+            question: Question::LatePurchaseOrders,
+            language: *language,
+        });
+    }
+    if let Some((rest, language)) = after(&original, &lower, ORDER_MISSING) {
+        let number = strip_prefix(rest, "nr. ").unwrap_or(rest);
+        return (!number.contains(' '))
+            .then(|| order_number(number))
+            .flatten()
+            .map(|number| Recognized {
+                question: Question::OrderMissing(number),
+                language,
+            });
+    }
+    let (rest, language) = after(&original, &lower, ARTICLE_STOCK)?;
+    let rest = strip_suffix(rest, " auf lager")
+        .or_else(|| strip_suffix(rest, " in stock"))
+        .unwrap_or(rest);
+    article(rest).map(|article| Recognized {
+        question: Question::ArticleStock(article),
+        language,
+    })
+}
+
+fn quantity(value: &Value) -> Option<Quantity> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+fn minus(left: &Quantity, right: &Quantity) -> Option<Quantity> {
+    (left.unit == right.unit)
+        .then(|| left.value.checked_sub(&right.value).ok())
+        .flatten()
+        .map(|value| Quantity::new(value, left.unit.clone()))
+}
+
+fn sum<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<Quantity> {
+    let mut total: Option<Quantity> = None;
+    for value in values {
+        let value = quantity(value)?;
+        total = Some(match total {
+            Some(total) => total.checked_add(&value).ok()?,
+            None => value,
+        });
+    }
+    total
+}
+
+fn text(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|text| !text.chars().any(char::is_control))
+}
+
+fn part(row: &Value) -> String {
+    let sku = text(&row["sku"]).unwrap_or("?");
+    match text(&row["product_revision"]) {
+        Some(revision) => format!("{sku} {revision}"),
+        None => sku.to_owned(),
+    }
+}
+
+/// Collects the steps of one exact answer.
+struct Run<'a> {
+    owners: &'a Owners,
+    granted: &'a [Catalog],
+    scope: Scope,
+    bearer: &'a HeaderValue,
+    language: Language,
+    steps: Vec<Step>,
+    missing_permissions: Vec<&'static str>,
+    sentences: Vec<String>,
+}
+
+impl Run<'_> {
+    fn say(&mut self, english: String, german: String) {
+        self.sentences.push(match self.language {
+            Language::English => english,
+            Language::German => german,
+        });
+    }
+
+    /// Whether the caller may use the tool; a missing grant is reported in the answer.
+    fn may(&mut self, tool: Tool) -> bool {
+        if !self.owners.serves(tool.owner()) {
+            return false;
+        }
+        let catalog = tool.catalog();
+        if self.granted.contains(&catalog) {
+            return true;
+        }
+        for permission in catalog.permissions() {
+            if !self.missing_permissions.contains(permission) {
+                self.missing_permissions.push(permission);
+            }
+        }
+        false
+    }
+
+    async fn read(&mut self, tool: Tool, arguments: Value) -> Result<(Outcome, Value), StatusCode> {
+        let number = u8::try_from(self.steps.len() + 1).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let (step, data) = perform(
+            number,
+            Invocation::exact(tool, arguments),
+            &NO_CONTEXT,
+            self.owners,
+            self.scope,
+            self.bearer,
+        )
+        .await?;
+        let outcome = step.outcome;
+        self.steps.push(step);
+        Ok((outcome, data))
+    }
+
+    /// The first read of an answer: without it there is nothing to say.
+    async fn primary(
+        &mut self,
+        tool: Tool,
+        arguments: Value,
+    ) -> Result<(Outcome, Value), StatusCode> {
+        if !self.granted.contains(&tool.catalog()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let read = self.read(tool, arguments).await?;
+        if read.0 == Outcome::Forbidden {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(read)
+    }
+
+    fn refused(&mut self, service: &str) {
+        let (english, german) = (
+            format!("{service} refused access to part of the answer."),
+            format!("{service} hat den Zugriff auf einen Teil der Antwort verweigert."),
+        );
+        if !self.sentences.contains(&english) && !self.sentences.contains(&german) {
+            self.say(english, german);
+        }
+    }
+
+    fn finish(self) -> Answer {
+        Answer {
+            answer: Some(self.sentences.join(" ")),
+            grounding: Grounding::Verified,
+            sources: cite(&self.steps),
+            steps: self.steps,
+            missing_permissions: self.missing_permissions,
+            usage: Usage::default(),
+        }
+    }
+}
+
+/// Answer a recognized question from owner facts read with the caller's credentials.
+pub(in crate::workspace) async fn answer(
+    recognized: Recognized,
+    owners: &Owners,
+    granted: &[Catalog],
+    scope: Scope,
+    bearer: &HeaderValue,
+) -> Result<Answer, StatusCode> {
+    let mut run = Run {
+        owners,
+        granted,
+        scope,
+        bearer,
+        language: recognized.language,
+        steps: Vec::new(),
+        missing_permissions: Vec::new(),
+        sentences: Vec::new(),
+    };
+    match recognized.question {
+        Question::OrderMissing(number) => order_missing(&mut run, &number).await?,
+        Question::LatePurchaseOrders => late_purchase_orders(&mut run).await?,
+        Question::ArticleStock(article) => article_stock(&mut run, article).await?,
+    }
+    Ok(run.finish())
+}
+
+async fn order_missing(run: &mut Run<'_>, number: &str) -> Result<(), StatusCode> {
+    let (outcome, directory) = run
+        .primary(Tool::SalesOrderByNumber, json!({"order_number": number}))
+        .await?;
+    match outcome {
+        Outcome::Found => {}
+        Outcome::Rejected => {
+            run.say(
+                format!(
+                    "More than one order has the number {number}; open it from the order list."
+                ),
+                format!(
+                    "Mehrere Aufträge haben die Nummer {number}; bitte in der Auftragsliste öffnen."
+                ),
+            );
+            return Ok(());
+        }
+        _ => {
+            run.say(
+                format!("There is no order {number} that you may see."),
+                format!("Es gibt keinen Auftrag {number}, den Sie sehen dürfen."),
+            );
+            return Ok(());
+        }
+    }
+    let order = &directory["items"][0]["order"];
+    let order_id = order["id"]
+        .as_str()
+        .and_then(|id| Uuid::try_parse(id).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let fulfillment = text(&order["fulfillment"]["status"]).unwrap_or("not_shipped");
+    match text(&order["status"]) {
+        Some("cancelled") => {
+            run.say(
+                format!("Order {number} is cancelled; nothing is needed for it."),
+                format!("Auftrag {number} ist storniert; dafür wird nichts mehr benötigt."),
+            );
+            return Ok(());
+        }
+        Some("draft") => {
+            run.say(
+                format!("Order {number} is not confirmed yet; nothing is reserved or bought for it."),
+                format!("Auftrag {number} ist noch nicht bestätigt; dafür ist nichts reserviert oder bestellt."),
+            );
+            return Ok(());
+        }
+        _ if fulfillment == "shipped" => {
+            run.say(
+                format!("Order {number} is shipped completely; nothing is missing."),
+                format!("Auftrag {number} ist vollständig geliefert; es fehlt nichts."),
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+    let (english, german) = match fulfillment {
+        "partly_shipped" => (
+            "confirmed and partly shipped",
+            "bestätigt und teilweise geliefert",
+        ),
+        _ => (
+            "confirmed and not shipped yet",
+            "bestätigt und noch nicht geliefert",
+        ),
+    };
+    run.say(
+        format!("Order {number} is {english}."),
+        format!("Auftrag {number} ist {german}."),
+    );
+    if run.may(Tool::OrderAvailability) {
+        let (outcome, availability) = run
+            .read(Tool::OrderAvailability, json!({"order_id": order_id}))
+            .await?;
+        match outcome {
+            Outcome::Found => parts(run, &availability),
+            Outcome::Forbidden => run.refused("Procurement"),
+            _ => run.say(
+                "Inventory has no open lines of this order yet.".to_owned(),
+                "Das Lager kennt noch keine offenen Positionen dieses Auftrags.".to_owned(),
+            ),
+        }
+    } else {
+        open_lines(run, order);
+    }
+    if run.may(Tool::OrderPurchaseOrders) {
+        let (outcome, page) = run
+            .read(Tool::OrderPurchaseOrders, json!({"order_id": order_id}))
+            .await?;
+        match outcome {
+            Outcome::Found => order_purchases(run, &page),
+            Outcome::Forbidden => run.refused("Procurement"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Per part: what is reserved and what still waits, and how much is not bought yet.
+fn parts(run: &mut Run<'_>, availability: &Value) {
+    if availability["blocked"] == Value::Bool(true) {
+        run.say(
+            "A later change of the order still waits in Inventory.".to_owned(),
+            "Eine spätere Auftragsänderung wartet noch im Lager.".to_owned(),
+        );
+    }
+    let mut waiting = Vec::new();
+    let mut to_buy = Vec::new();
+    for row in availability["parts"].as_array().into_iter().flatten() {
+        let (Some(needed), Some(reserved), Some(ordered), Some(missing)) = (
+            quantity(&row["needed"]),
+            quantity(&row["reserved"]),
+            quantity(&row["ordered"]),
+            quantity(&row["missing"]),
+        ) else {
+            continue;
+        };
+        let Some(open) = minus(&needed, &reserved).filter(|open| open.value.is_positive()) else {
+            continue;
+        };
+        let drafted = quantity(&row["drafted"]).filter(|drafted| drafted.value.is_positive());
+        let mut english = format!(
+            "{}: {needed} needed, {reserved} reserved, {open} waiting, {ordered} on order",
+            part(row)
+        );
+        let mut german = format!(
+            "{}: {needed} benötigt, {reserved} reserviert, {open} offen, {ordered} bestellt",
+            part(row)
+        );
+        if let Some(drafted) = drafted {
+            english.push_str(&format!(", {drafted} in draft purchase orders"));
+            german.push_str(&format!(", {drafted} in Bestellentwürfen"));
+        }
+        waiting.push((english, german));
+        if missing.value.is_positive() {
+            to_buy.push(format!("{} {missing}", part(row)));
+        }
+    }
+    if waiting.is_empty() {
+        run.say(
+            "Everything still open is reserved; the order can ship.".to_owned(),
+            "Alles Offene ist reserviert; der Auftrag kann geliefert werden.".to_owned(),
+        );
+        return;
+    }
+    let (english, german): (Vec<_>, Vec<_>) = waiting.into_iter().unzip();
+    run.say(
+        format!("Still waiting for stock: {}.", english.join("; ")),
+        format!("Wartet noch auf Ware: {}.", german.join("; ")),
+    );
+    if to_buy.is_empty() {
+        run.say(
+            "Everything missing is already on purchase orders.".to_owned(),
+            "Alles Fehlende ist bereits bestellt.".to_owned(),
+        );
+    } else {
+        let list = to_buy.join(", ");
+        run.say(
+            format!("Not yet reserved or ordered: {list}."),
+            format!("Weder reserviert noch bestellt: {list}."),
+        );
+    }
+}
+
+/// Without the availability grant: the open quantities Sales knows from shipments.
+fn open_lines(run: &mut Run<'_>, order: &Value) {
+    let lines: Vec<&Value> = match order["lines"].as_array() {
+        Some(lines) => lines.iter().collect(),
+        None => order.get("line").into_iter().collect(),
+    };
+    let open: Vec<String> = order["fulfillment"]["lines"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let open = quantity(&row["open"]).filter(|open| open.value.is_positive())?;
+                    let line = lines.iter().find(|line| line["id"] == row["line_id"])?;
+                    Some(format!("{} {open}", part(line)))
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            lines
+                .iter()
+                .filter_map(|line| Some(format!("{} {}", part(line), quantity(&line["quantity"])?)))
+                .collect()
+        });
+    if !open.is_empty() {
+        let list = open.join(", ");
+        run.say(
+            format!("Still to deliver: {list}."),
+            format!("Noch zu liefern: {list}."),
+        );
+    }
+}
+
+fn due(order: &Value) -> Option<&str> {
+    text(&order["confirmation"]["delivery_date"]).or_else(|| text(&order["expected_date"]))
+}
+
+fn order_purchases(run: &mut Run<'_>, page: &Value) {
+    let rows: Vec<(String, String)> = page["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|order| {
+            matches!(
+                text(&order["state"]),
+                Some("draft" | "issued" | "partly_received")
+            )
+        })
+        .map(|order| {
+            let number = text(&order["purchase_order_number"]).unwrap_or("draft");
+            let state = text(&order["state"]).unwrap_or("?").replace('_', " ");
+            let due = due(order).unwrap_or("?");
+            let late = order["overdue"] == Value::Bool(true);
+            (
+                format!(
+                    "{number} ({state}, due {due}{})",
+                    if late { ", late" } else { "" }
+                ),
+                format!(
+                    "{number} ({state}, fällig {due}{})",
+                    if late { ", überfällig" } else { "" }
+                ),
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let (english, german): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    run.say(
+        format!("Open purchase orders: {}.", english.join(", ")),
+        format!("Offene Bestellungen: {}.", german.join(", ")),
+    );
+}
+
+async fn late_purchase_orders(run: &mut Run<'_>) -> Result<(), StatusCode> {
+    let (_, page) = run.primary(Tool::LatePurchaseOrders, json!({})).await?;
+    let orders = page["items"].as_array().cloned().unwrap_or_default();
+    if orders.is_empty() {
+        run.say(
+            "No purchase order is late.".to_owned(),
+            "Keine Bestellung ist überfällig.".to_owned(),
+        );
+        return Ok(());
+    }
+    let mut english = Vec::new();
+    let mut german = Vec::new();
+    for order in &orders {
+        let number = text(&order["purchase_order_number"]).unwrap_or("?");
+        let supplier = text(&order["supplier"]["name"]).unwrap_or("?");
+        let due = due(order).unwrap_or("?");
+        let open: Vec<String> = order["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|line| {
+                let open = minus(&quantity(&line["quantity"])?, &quantity(&line["received"])?)?;
+                open.value
+                    .is_positive()
+                    .then(|| format!("{open} {}", part(line)))
+            })
+            .collect();
+        let open = open.join(", ");
+        english.push(format!("{number} from {supplier}, due {due}, open {open}"));
+        german.push(format!(
+            "{number} von {supplier}, fällig {due}, offen {open}"
+        ));
+    }
+    let count = orders.len();
+    run.say(
+        match count {
+            1 => format!("1 purchase order is late: {}.", english.join("")),
+            _ => format!("{count} purchase orders are late: {}.", english.join("; ")),
+        },
+        match count {
+            1 => format!("1 Bestellung ist überfällig: {}.", german.join("")),
+            _ => format!(
+                "{count} Bestellungen sind überfällig: {}.",
+                german.join("; ")
+            ),
+        },
+    );
+    if !page["next_cursor"].is_null() {
+        run.say(
+            format!("Only the first {count} are listed."),
+            format!("Nur die ersten {count} sind aufgeführt."),
+        );
+    }
+    Ok(())
+}
+
+/// The one Article a name means: an exact name or SKU, or the only match.
+fn chosen<'a>(matches: &'a [Value], wanted: &str) -> Option<&'a Value> {
+    let exact = |key: &str| {
+        let mut found = matches.iter().filter(|row| {
+            text(&row[key]).is_some_and(|value| value.to_lowercase() == wanted.to_lowercase())
+        });
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    };
+    exact("sku")
+        .or_else(|| exact("name"))
+        .or_else(|| (matches.len() == 1).then(|| &matches[0]))
+}
+
+async fn article_stock(run: &mut Run<'_>, article: Article) -> Result<(), StatusCode> {
+    if !run.granted.contains(&Tool::ArticleStock.catalog()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let (sku, label) = match article {
+        Article::Sku(sku) => {
+            let mut label = None;
+            if run.granted.contains(&Catalog::Article) {
+                let (outcome, found) = run.read(Tool::ArticleBySku, json!({"sku": sku})).await?;
+                if outcome == Outcome::Found {
+                    label = text(&found["name"]).map(str::to_owned);
+                }
+            }
+            (sku, label)
+        }
+        Article::Name(wanted) => {
+            if !run.granted.contains(&Catalog::Article) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let (_, found) = run
+                .read(Tool::ArticleSearch, json!({"query": wanted}))
+                .await?;
+            let matches = found["matches"].as_array().cloned().unwrap_or_default();
+            let Some(row) = chosen(&matches, &wanted) else {
+                if matches.is_empty() {
+                    run.say(
+                        format!("No article matches \"{wanted}\"."),
+                        format!("Kein Artikel passt zu \"{wanted}\"."),
+                    );
+                } else {
+                    let list = matches
+                        .iter()
+                        .filter_map(|row| {
+                            Some(format!("{} ({})", text(&row["sku"])?, text(&row["name"])?))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    run.say(
+                        format!("Several articles match \"{wanted}\": {list}. Ask again with the SKU."),
+                        format!("Mehrere Artikel passen zu \"{wanted}\": {list}. Bitte mit der SKU fragen."),
+                    );
+                }
+                return Ok(());
+            };
+            let sku = text(&row["sku"])
+                .and_then(intent::sku)
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            (sku, text(&row["name"]).map(str::to_owned))
+        }
+    };
+    let (outcome, stock) = run.primary(Tool::ArticleStock, json!({"sku": sku})).await?;
+    let named = match &label {
+        Some(label) => format!("{sku} ({label})"),
+        None => sku.clone(),
+    };
+    if outcome != Outcome::Found {
+        run.say(
+            format!("Inventory keeps no stock of {named}."),
+            format!("Das Lager führt keinen Bestand von {named}."),
+        );
+        return Ok(());
+    }
+    for revision in stock["revisions"].as_array().into_iter().flatten() {
+        let warehouses = revision["warehouses"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let total = |key: &str| sum(warehouses.iter().map(|row| &row[key]));
+        let (Some(available), Some(reserved), Some(outstanding), Some(on_order)) = (
+            total("available"),
+            total("reserved"),
+            total("outstanding"),
+            total("on_order"),
+        ) else {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let in_stock = warehouses
+            .iter()
+            .all(|row| !row["in_stock"].is_null())
+            .then(|| total("in_stock"))
+            .flatten();
+        let lines: usize = warehouses
+            .iter()
+            .map(|row| row["orders"].as_array().map_or(0, Vec::len))
+            .sum();
+        let subject = match text(&revision["product_revision"]) {
+            Some(product_revision) => format!("{named} revision {product_revision}"),
+            None => named.clone(),
+        };
+        let (physical_en, physical_de) = match &in_stock {
+            Some(in_stock) => (
+                format!("{in_stock} in stock, "),
+                format!("{in_stock} am Lager, "),
+            ),
+            None => (String::new(), String::new()),
+        };
+        run.say(
+            format!(
+                "{subject}: {physical_en}{available} free, {reserved} reserved for {lines} open order lines, {outstanding} still needed by them, {on_order} on order."
+            ),
+            format!(
+                "{subject}: {physical_de}{available} frei, {reserved} reserviert für {lines} offene Auftragspositionen, {outstanding} dafür noch benötigt, {on_order} bestellt."
+            ),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn question(text: &str) -> Option<Question> {
+        recognize(text).map(|recognized| recognized.question)
+    }
+
+    #[test]
+    fn clear_question_shapes_are_recognized_exactly() {
+        for text in [
+            "What is missing for order 42?",
+            "what's missing for order #42",
+            "What blocks order SO-00000042?",
+            "Was fehlt für Auftrag 42?",
+            "Was fehlt für Auftrag Nr. 42",
+        ] {
+            assert_eq!(
+                question(text),
+                Some(Question::OrderMissing("SO-00000042".into())),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            question("What is missing for order 123456789"),
+            Some(Question::OrderMissing("SO-123456789".into()))
+        );
+        for text in [
+            "Which purchase orders are late?",
+            "overdue purchase orders",
+            "Welche Bestellungen sind überfällig?",
+            "Überfällige Bestellungen",
+        ] {
+            assert_eq!(question(text), Some(Question::LatePurchaseOrders), "{text}");
+        }
+        for (text, article) in [
+            (
+                "What do we have in stock of part NM-1000?",
+                Article::Sku("NM-1000".into()),
+            ),
+            ("stock of nm-1000", Article::Sku("NM-1000".into())),
+            (
+                "What do we have in stock of Motor 24V?",
+                Article::Name("Motor 24V".into()),
+            ),
+            (
+                "Was haben wir auf Lager von Teil \"Großer Motor\"?",
+                Article::Name("Großer Motor".into()),
+            ),
+            (
+                "Lagerbestand von Artikel A610-DE",
+                Article::Sku("A610-DE".into()),
+            ),
+        ] {
+            assert_eq!(
+                question(text),
+                Some(Question::ArticleStock(article)),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            recognize("Welche Bestellungen sind überfällig").map(|r| r.language),
+            Some(Language::German)
+        );
+    }
+
+    #[test]
+    fn anything_else_keeps_its_existing_routing() {
+        for text in [
+            "What is missing for order 0",
+            "What is missing for order SO-00000000",
+            "What is missing for order 42 and 43",
+            "What is missing for order abc",
+            "Which purchase orders are late and cost more than 100 EUR?",
+            "Which items have fewer than 10 pieces in stock?",
+            "What do we have in stock of",
+            "stock of part \"\"",
+            "stock of motor; delete it",
+            "Find article with SKU NM-1000",
+            "Order the missing parts for order 42",
+        ] {
+            assert_eq!(question(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn exact_quantities_are_combined_only_in_the_same_unit() {
+        let three = json!({"value": "3", "unit": "EA"});
+        let half = json!({"value": "0.5", "unit": "EA"});
+        assert_eq!(
+            sum([&three, &half]).map(|total| total.to_string()),
+            Some("3.5 EA".to_owned())
+        );
+        let kilo = json!({"value": "1", "unit": "KG"});
+        assert_eq!(sum([&three, &kilo]), None);
+        assert_eq!(sum([&json!(3)]), None);
+        let (three, half) = (quantity(&three).unwrap(), quantity(&half).unwrap());
+        assert_eq!(minus(&three, &half).unwrap().to_string(), "2.5 EA");
+    }
+}
