@@ -1,0 +1,58 @@
+{
+  "question": {
+    "lines": [
+      {"sku": "NM-1000", "product_revision": "A", "quantity": {"value": "2", "unit": "EA"}},
+      {"sku": "NM-2000", "product_revision": "A", "quantity": {"value": "3", "unit": "EA"}}
+    ]
+  },
+  "proposal": {
+    "today": "2026-12-15",
+    "delivery_date": "2027-01-05",
+    "lines": [
+      {
+        "sku": "NM-1000", "product_revision": "A", "name": "Synthetic machine NM-1000",
+        "quantity": {"value": "2", "unit": "EA"}, "delivery_date": "2027-01-05", "unknown": null,
+        "sources": [
+          {"source": "stock", "quantity": {"value": "1", "unit": "EA"}, "date": "2026-12-15"},
+          {"source": "new_purchase", "quantity": {"value": "1", "unit": "EA"}, "date": "2027-01-05",
+           "supplier": {"id": "6b0d3b8e-6a54-4c2a-9a9e-5d3f0c1a2b01", "code": "SUP-MACHINES", "name": "Synthetic Machine Works"},
+           "lead_time_days": 21}
+        ]
+      },
+      {
+        "sku": "NM-2000", "product_revision": "A", "name": "Synthetic spare NM-2000",
+        "quantity": {"value": "3", "unit": "EA"}, "delivery_date": "2026-12-28", "unknown": null,
+        "sources": [
+          {"source": "purchase_order", "quantity": {"value": "3", "unit": "EA"}, "date": "2026-12-28",
+           "date_basis": "confirmed", "purchase_order_id": "6b0d3b8e-6a54-4c2a-9a9e-5d3f0c1a2b02",
+           "purchase_order_number": "PO-00000042"}
+        ]
+      }
+    ]
+  },
+  "order_proposal": {
+    "sales_order_id": "6b0d3b8e-6a54-4c2a-9a9e-5d3f0c1a2b03",
+    "sales_revision": 3,
+    "blocked": false,
+    "today": "2026-12-15",
+    "delivery_date": null,
+    "lines": [
+      {
+        "line_id": "6b0d3b8e-6a54-4c2a-9a9e-5d3f0c1a2b04",
+        "sku": "NM-1000", "product_revision": "A", "name": "Synthetic machine NM-1000",
+        "quantity": {"value": "2", "unit": "EA"}, "delivery_date": "2026-12-15", "unknown": null,
+        "sources": [
+          {"source": "reserved", "quantity": {"value": "2", "unit": "EA"}, "date": "2026-12-15"}
+        ]
+      },
+      {
+        "line_id": "6b0d3b8e-6a54-4c2a-9a9e-5d3f0c1a2b05",
+        "sku": "NM-3000", "product_revision": null, "name": "Synthetic part without supplier",
+        "quantity": {"value": "4", "unit": "EA"}, "delivery_date": null, "unknown": "no_lead_time",
+        "sources": [
+          {"source": "stock", "quantity": {"value": "1", "unit": "EA"}, "date": "2026-12-15"}
+        ]
+      }
+    ]
+  }
+}

@@ -32,6 +32,10 @@ Contracts: `contracts/openapi/procurement-v1.yaml` and `procurement-v2.yaml`. Ma
 - `/v1/procurement/sales-orders/{order_id}/availability`, `/purchase-proposal` and `/purchase-orders`
   – what a Sales order is missing (needed, in stock, reserved, drafted, ordered, missing), the
   proposal of one purchase order per preferred supplier, and the command that saves it as drafts
+- `/v1/procurement/sales-orders/{order_id}/delivery-date-proposal` and `POST
+  /v1/procurement/delivery-date-proposal` (lines of a quotation or a question) – the earliest
+  delivery date per line from reserved and free stock, open purchase orders (confirmed, else
+  expected date) or a new purchase (today + lead time); unknown without a lead time. A read
 - `/v1/procurement/order-purchase-orders` (`?sales_order_id=&supplier_id=&state=&overdue=true`),
   `/{id}`, `/{id}/issue`, `/{id}/supplier-confirmation`, `/{id}/cancellation` – purchase orders
   raised for Sales orders; states `draft`, `issued`, `partly_received`, `received`, `cancelled`

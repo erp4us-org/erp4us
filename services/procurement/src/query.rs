@@ -31,6 +31,7 @@ use tokio::{
 use uuid::Uuid;
 
 mod configured_quote_http;
+mod delivery_date_http;
 pub(crate) mod exact_handoff;
 #[cfg(test)]
 mod exact_read;
@@ -681,6 +682,7 @@ pub(super) async fn serve() -> io::Result<()> {
             ))
             .merge(expected_supply_http::routes())
             .merge(order_purchasing_http::routes())
+            .merge(delivery_date_http::routes())
             .merge(purchase_directory_http::routes(receipt_observer))
             .merge(receipt_status)
             .merge(lifecycle)

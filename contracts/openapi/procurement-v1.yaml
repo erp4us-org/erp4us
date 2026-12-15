@@ -1083,6 +1083,63 @@ paths:
         '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/sales-orders/{order_id}/delivery-date-proposal:
+    parameters: *salesOrderParameters
+    get:
+      operationId: getSalesOrderDeliveryDateProposal
+      description: >
+        Requires the grants of the purchase proposal. When the confirmed order can be delivered,
+        from material only (no capacity). Per open line: what is reserved is there today; the
+        rest comes, in Inventory's allocation order (the line keeps its place among the order
+        lines waiting for the article), from free stock (today) and the open purchase orders
+        (the supplier's confirmed date, else the expected date), or from a new purchase sent
+        today (today plus the preferred supplier's lead time), whichever is earlier. Without a
+        lead time the line date is null with the reason, never guessed. delivery_date is the
+        latest line date, null if any line has none; it is meant for the order's existing
+        delivery date (changeSalesOrder). Every source names its quantity and date. A read;
+        nothing is reserved, ordered or written. Dates are UTC calendar days.
+      responses:
+        '200':
+          description: The proposed delivery date of the order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SalesOrderDeliveryDateProposal' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/delivery-date-proposal:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: proposeDeliveryDate
+      description: >
+        Requires the grants of the purchase proposal. When these goods could be delivered if
+        they were ordered now, for a quotation or a question such as "when can we deliver 2
+        machines M?". The same rule as for an order, but a new line waits behind every order
+        line already waiting for the article, and a later line of the same article behind the
+        earlier ones. A line without product_revision counts the article in every product
+        revision Inventory keeps, as a question about an article usually means. Service lines
+        need no material and are not sent. A read despite POST
+        (the lines are the question): nothing is reserved, ordered or written.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeliveryDateQuestion' }
+      responses:
+        '200':
+          description: The proposed delivery date.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeliveryDateProposal' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/sales-orders/{order_id}/purchase-orders:
     parameters: *salesOrderParameters
     post:
@@ -2504,6 +2561,97 @@ components:
               total: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
               lines: { type: array, minItems: 1, items: { $ref: '#/components/schemas/ProposedPurchaseLine' } }
         unresolved: { type: array, items: { $ref: '#/components/schemas/UnresolvedOrderPart' } }
+    DeliveryDateQuestion:
+      type: object
+      additionalProperties: false
+      required: [lines]
+      properties:
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [sku, quantity]
+            properties:
+              sku: { $ref: '#/components/schemas/Sku' }
+              product_revision: { $ref: '#/components/schemas/OptionalRevision' }
+              quantity:
+                allOf:
+                  - { $ref: '#/components/schemas/CountQuantity' }
+                  - properties: { value: { not: { const: '0' } } }
+    DeliveryDateSource:
+      description: Where pieces of a line come from, with the day they are there.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [source, quantity, date]
+          properties:
+            source:
+              description: reserved = already held for this order line; stock = free stock nobody reserved.
+              enum: [reserved, stock]
+            quantity: { $ref: '#/components/schemas/CountQuantity' }
+            date: { type: string, format: date }
+        - type: object
+          additionalProperties: false
+          required: [source, quantity, date, date_basis, purchase_order_id, purchase_order_number]
+          properties:
+            source: { const: purchase_order }
+            quantity: { $ref: '#/components/schemas/CountQuantity' }
+            date: { type: string, format: date }
+            date_basis:
+              description: confirmed = the supplier's confirmed delivery date; expected = issue date plus lead time.
+              enum: [confirmed, expected]
+            purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+            purchase_order_number: { oneOf: [{ $ref: '#/components/schemas/PurchaseOrderNumber' }, { type: 'null' }] }
+        - type: object
+          additionalProperties: false
+          required: [source, quantity, date, supplier, lead_time_days]
+          properties:
+            source: { const: new_purchase }
+            quantity: { $ref: '#/components/schemas/CountQuantity' }
+            date: { type: string, format: date }
+            supplier: { $ref: '#/components/schemas/OrderPurchaseSupplier' }
+            lead_time_days: { type: integer, minimum: 0, maximum: 365 }
+    DeliveryDateLine:
+      allOf:
+        - { $ref: '#/components/schemas/OrderPart' }
+        - type: object
+          required: [name, quantity, delivery_date, unknown, sources]
+          properties:
+            line_id: { $ref: '#/components/schemas/CanonicalId', description: The Sales order line; only for an order. }
+            name: { oneOf: [{ type: string, minLength: 1, maxLength: 200 }, { type: 'null' }] }
+            quantity: { $ref: '#/components/schemas/CountQuantity' }
+            delivery_date:
+              description: The earliest day the whole line is there; null when it cannot be known.
+              oneOf: [{ type: string, format: date }, { type: 'null' }]
+            unknown:
+              description: Why delivery_date is null; null when it is known.
+              oneOf: [{ enum: [unknown_article, no_lead_time, supplier_unavailable] }, { type: 'null' }]
+            sources: { type: array, maxItems: 1001, items: { $ref: '#/components/schemas/DeliveryDateSource' } }
+      unevaluatedProperties: false
+    DeliveryDateProposal:
+      type: object
+      additionalProperties: false
+      required: [today, delivery_date, lines]
+      properties:
+        today: { type: string, format: date, description: The UTC day the proposal was computed. }
+        delivery_date:
+          description: The latest line date; null if any line has no date.
+          oneOf: [{ type: string, format: date }, { type: 'null' }]
+        lines: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/DeliveryDateLine' } }
+    SalesOrderDeliveryDateProposal:
+      type: object
+      additionalProperties: false
+      required: [sales_order_id, sales_revision, blocked, today, delivery_date, lines]
+      properties:
+        sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        sales_revision: { oneOf: [{ type: integer, minimum: 1 }, { type: 'null' }] }
+        blocked: { type: boolean, description: Inventory has a later order change it could not apply yet. }
+        today: { $ref: '#/components/schemas/DeliveryDateProposal/properties/today' }
+        delivery_date: { $ref: '#/components/schemas/DeliveryDateProposal/properties/delivery_date' }
+        lines: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/DeliveryDateLine' } }
     CreateOrderPurchaseDrafts:
       type: object
       additionalProperties: false

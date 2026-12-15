@@ -1368,6 +1368,40 @@ def check_order_purchasing(procurement, inventory):
         assert responses["409"] == {"$ref": "#/components/responses/OrderPurchaseProblem"}, route
 
 
+def check_delivery_dates(procurement):
+    """The proposed delivery date of a question, a quotation or an order (#685)."""
+    path = ROOT / "openapi/procurement-v1.yaml"
+    example = load(ROOT / "examples/procurement/delivery-date-v1.json")
+    question = api_validator(procurement, "DeliveryDateQuestion", path=path)
+    proposal = api_validator(procurement, "DeliveryDateProposal", path=path)
+    order = api_validator(procurement, "SalesOrderDeliveryDateProposal", path=path)
+    question.validate(example["question"])
+    proposal.validate(example["proposal"])
+    order.validate(example["order_proposal"])
+    # The order date is the latest line date, and unknown as soon as one line is.
+    for body in (example["proposal"], example["order_proposal"]):
+        dates = [line["delivery_date"] for line in body["lines"]]
+        assert body["delivery_date"] == (None if None in dates else max(dates))
+        for line in body["lines"]:
+            assert (line["delivery_date"] is None) == (line["unknown"] is not None)
+            if line["delivery_date"]:
+                assert sum(int(s["quantity"]["value"]) for s in line["sources"]) == int(line["quantity"]["value"])
+    line = example["question"]["lines"][0]
+    for bad in ({"lines": []}, {"lines": [{**line, "quantity": {"value": "0", "unit": "EA"}}]},
+                {"lines": [{**line, "quantity": {"value": "1.5", "unit": "EA"}}]},
+                {"lines": [{**line, "sku": "nm 1000"}]}, {**example["question"], "tenant_id": str(uuid4())}):
+        assert not question.is_valid(bad), bad
+    dated = example["proposal"]["lines"][1]
+    source = dated["sources"][0]
+    for bad in ({"date_basis": "guessed"}, {"supplier": None}, {"source": "kanban"}):
+        assert not proposal.is_valid({**example["proposal"], "lines": [{**dated, "sources": [{**source, **bad}]}]}), bad
+    assert not proposal.is_valid({**example["proposal"], "lines": [{**dated, "unknown": "capacity"}]})
+    assert not proposal.is_valid({**example["proposal"], "sales_order_id": example["order_proposal"]["sales_order_id"]})
+    paths = procurement["paths"]
+    assert {"post"} == set(paths["/v1/procurement/delivery-date-proposal"]) - {"parameters"}
+    assert {"get"} == set(paths["/v1/procurement/sales-orders/{order_id}/delivery-date-proposal"]) - {"parameters"}
+
+
 def check_goods_receipt(inventory):
     """Receipts against issued purchase orders and the events between Procurement and Inventory."""
     path = ROOT / "openapi/inventory-v1.yaml"
@@ -1608,6 +1642,7 @@ check_dispatch_contracts(sales_api)
 check_sales_values(sales_api)
 check_receipt_contracts(procurement_api, inventory_api)
 check_order_purchasing(procurement_api, inventory_api)
+check_delivery_dates(procurement_api)
 check_goods_receipt(inventory_api)
 check_shipment(inventory_api, sales_api)
 supply_path = procurement_api["paths"][
