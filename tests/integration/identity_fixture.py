@@ -165,6 +165,18 @@ def initialize():
                 "inventory.reservation.read", "inventory.shipment.write", "sales.order.read",
             ]},
         ]},
+        # The machine builder's office: keeps article prices and suppliers, quotes and takes orders.
+        "synthetic-mb-steward": {"actor_id": "1e7c4a90-5b2d-4f63-8a1e-7d9c0b3f5a21", "grants": [
+            {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
+                "master-data.article.read", "master-data.article-commercial.write", "master-data.partner.read",
+            ]},
+        ]},
+        "synthetic-mb-sales": {"actor_id": "2f8d5b01-6c3e-4a74-9b2f-8e0d1c4a6b32", "grants": [
+            {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
+                *quote_permissions, "sales.order.read", "sales.order.draft.create", "sales.order.confirm",
+                "master-data.partner.read", "manufacturing.plan.read",
+            ]},
+        ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",
                              "grants": [grant(TENANT, ORGANIZATION, "read")]},
         "synthetic-directory-reader": {

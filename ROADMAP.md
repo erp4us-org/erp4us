@@ -21,7 +21,8 @@ mostly by talking to the assistant:
 | 8. Install | Self-host the whole stack with a few commands | not yet | [Platform #256](https://github.com/erp4us-org/erp4us-platform/issues/256) |
 
 "Partly there" means the step works for the synthetic demo scenario but not yet as a general feature.
-The end-to-end test for the whole goal is [#644](https://github.com/erp4us-org/erp4us/issues/644).
+The reference scenario for the whole goal is the end-to-end test
+[tests/integration/machine_builder.py](tests/integration/machine_builder.py).
 All work for this goal is in the milestone **Goal 1: Quotation to shipment** of each repository.
 
 ## Capability map
