@@ -1,11 +1,12 @@
 //! Commands the assistant prepares and a person confirms: a quotation, an order from a
 //! quotation, purchase orders for the missing parts of an order, a goods receipt, a
-//! shipment, a stock correction, cancelling the open rest of an order and applying an uploaded import. Preparing only reads, with the caller's own credentials, through the same typed
+//! shipment, a stock correction, cancelling the open rest of an order, purchase orders for stock and applying an uploaded import. Preparing only reads, with the caller's own credentials, through the same typed
 //! tools as an answer. The result is the exact owner request a confirmation will send and a
 //! summary of what it does; nothing is written to an owner here.
 use super::{
     delivery,
     process::{Language, Run, chosen, part, quantity, text},
+    stock,
     tools::{InvalidArguments, Outcome, SeenIds, Tool, known_id, order_number},
 };
 use crate::workspace::{
@@ -41,6 +42,10 @@ pub(in crate::workspace) enum Kind {
     OrderRemainderCancellation,
     /// Set the delivery date of a Sales order to the date proposed from material.
     OrderDeliveryDate,
+    /// Save the reorder proposal as purchase orders for stock.
+    ReorderPurchaseOrders,
+    /// A purchase order for stock with the lines the person stated.
+    StockPurchaseOrder,
 }
 
 impl Kind {
@@ -65,6 +70,7 @@ impl Kind {
             Self::StockImport => Catalog::StockImport,
             Self::OrderRemainderCancellation => Catalog::OrderRemainderCancellation,
             Self::OrderDeliveryDate => Catalog::OrderDeliveryDate,
+            Self::ReorderPurchaseOrders | Self::StockPurchaseOrder => Catalog::StockPurchase,
         }
     }
 
@@ -75,7 +81,9 @@ impl Kind {
             | Self::SalesOrderFromQuotation
             | Self::OrderRemainderCancellation
             | Self::OrderDeliveryDate => Owner::Sales,
-            Self::PurchaseOrderDrafts => Owner::Procurement,
+            Self::PurchaseOrderDrafts | Self::ReorderPurchaseOrders | Self::StockPurchaseOrder => {
+                Owner::Procurement
+            }
             Self::GoodsReceipt | Self::Shipment | Self::StockCorrection | Self::StockImport => {
                 Owner::Inventory
             }
@@ -101,6 +109,8 @@ impl Kind {
             Self::StockImport => &[Owner::Inventory],
             Self::OrderRemainderCancellation => &[Owner::Sales],
             Self::OrderDeliveryDate => &[Owner::Sales, Owner::Procurement],
+            Self::ReorderPurchaseOrders => &[Owner::Procurement],
+            Self::StockPurchaseOrder => &[Owner::MasterData, Owner::Procurement],
         };
         needed.iter().all(|owner| owners.serves(*owner))
     }
@@ -116,7 +126,9 @@ impl Kind {
             | Self::StockCorrection
             | Self::StockImport
             | Self::OrderRemainderCancellation
-            | Self::OrderDeliveryDate => "",
+            | Self::OrderDeliveryDate
+            | Self::ReorderPurchaseOrders
+            | Self::StockPurchaseOrder => "",
         }
     }
 
@@ -141,7 +153,9 @@ impl Kind {
             | Self::StockCorrection
             | Self::StockImport
             | Self::OrderRemainderCancellation
-            | Self::OrderDeliveryDate => "",
+            | Self::OrderDeliveryDate
+            | Self::ReorderPurchaseOrders
+            | Self::StockPurchaseOrder => "",
         }
     }
 
@@ -165,6 +179,10 @@ impl Kind {
             Self::OrderDeliveryDate => (
                 "change the delivery date of orders",
                 "Liefertermine von Aufträgen ändern",
+            ),
+            Self::ReorderPurchaseOrders | Self::StockPurchaseOrder => (
+                "create purchase orders for stock",
+                "Lagerbestellungen anlegen",
             ),
         }
     }
@@ -234,6 +252,13 @@ pub(super) enum Command {
     },
     /// When an order can be delivered, and setting its delivery date to that day.
     DeliveryDate(String),
+    /// Buy what is below its minimum stock.
+    Reorder,
+    /// "Order 5 NM-1000 from SUP-A": a purchase order for stock.
+    StockPurchase {
+        supplier: String,
+        lines: Vec<Wanted>,
+    },
 }
 
 impl Command {
@@ -249,6 +274,8 @@ impl Command {
             Self::StockImport(_) => Kind::StockImport,
             Self::Remainder { .. } => Kind::OrderRemainderCancellation,
             Self::DeliveryDate(_) => Kind::OrderDeliveryDate,
+            Self::Reorder => Kind::ReorderPurchaseOrders,
+            Self::StockPurchase { .. } => Kind::StockPurchaseOrder,
         }
     }
 }
@@ -490,6 +517,7 @@ fn wanted(text: &str) -> Option<Wanted> {
         "units ",
         "stück ",
         "stk ",
+        "of ",
     ] {
         if let Some(after) = rest.strip_prefix(filler) {
             rest = after.trim_start();
@@ -717,7 +745,39 @@ pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
         let command = Command::Remainder { number, reason };
         return Some(Recognized { command, language });
     }
-    stock_count(&original, &lower).or_else(|| quotation(&original, &lower))
+    if let Some(language) = stock::reorder_command(&lower) {
+        let command = Command::Reorder;
+        return Some(Recognized { command, language });
+    }
+    stock_count(&original, &lower)
+        .or_else(|| quotation(&original, &lower))
+        .or_else(|| stock_purchase(&original, &lower))
+}
+
+const STOCK_PURCHASE: &[(&str, &str, Language)] = &[
+    ("order ", " from ", Language::English),
+    ("buy ", " from ", Language::English),
+    ("bestelle ", " bei ", Language::German),
+    ("kaufe ", " bei ", Language::German),
+];
+
+/// "Order 5 of NM-1000 from SUP-A", "Bestelle 5 NM-1000 und 2 NM-2000 bei SUP-A".
+fn stock_purchase(original: &str, lower: &str) -> Option<Recognized> {
+    STOCK_PURCHASE
+        .iter()
+        .find_map(|(prefix, marker, language)| {
+            let rest_lower = lower.strip_prefix(prefix)?;
+            let at = prefix.len() + rest_lower.rfind(marker)?;
+            let items = &original[prefix.len()..at];
+            let supplier = plain(&original[at + marker.len()..])?;
+            Some(Recognized {
+                command: Command::StockPurchase {
+                    supplier,
+                    lines: lines(items)?,
+                },
+                language: *language,
+            })
+        })
 }
 
 /// A command the model proposed, with arguments it may only copy from the question or
@@ -793,7 +853,9 @@ pub(super) fn validate(
         | Kind::StockCorrection
         | Kind::StockImport
         | Kind::OrderRemainderCancellation
-        | Kind::OrderDeliveryDate => {
+        | Kind::OrderDeliveryDate
+        | Kind::ReorderPurchaseOrders
+        | Kind::StockPurchaseOrder => {
             return Err(InvalidArguments);
         }
     })
@@ -853,6 +915,10 @@ pub(super) async fn prepare(command: Command, run: &mut Run<'_>) -> Result<(), S
         Command::StockImport(id) => prepare_stock_import(run, id).await,
         Command::Remainder { number, reason } => prepare_remainder(run, &number, reason).await,
         Command::DeliveryDate(number) => delivery::prepare_order(run, &number, true).await,
+        Command::Reorder => stock::prepare_reorder(run).await,
+        Command::StockPurchase { supplier, lines } => {
+            prepare_stock_purchase(run, supplier, lines).await
+        }
     }
 }
 
@@ -926,21 +992,27 @@ fn unresolved(run: &mut Run<'_>, matches: &[Value], wanted: &str, resource: &'st
 
 /// The customer's id, code and name, or `None` after explaining why not.
 async fn customer(run: &mut Run<'_>, party: Party) -> Result<Option<Value>, StatusCode> {
+    partner(run, party, "customer").await
+}
+
+/// The partner in this role by name or code, or `None` after explaining why not.
+async fn partner(run: &mut Run<'_>, party: Party, role: &str) -> Result<Option<Value>, StatusCode> {
+    let (english_role, german_role) = match role {
+        "supplier" => ("suppliers", "Lieferanten"),
+        _ => ("customers", "Kunden"),
+    };
     let row = match party {
         Party::Name(name) => {
             let (outcome, found) = run
-                .read(
-                    Tool::PartnerSearch,
-                    json!({"role": "customer", "query": name}),
-                )
+                .read(Tool::PartnerSearch, json!({"role": role, "query": name}))
                 .await?;
             let matches = match outcome {
                 Outcome::Found => found["matches"].as_array().cloned().unwrap_or_default(),
                 Outcome::NoMatch => Vec::new(),
                 _ => {
                     run.say(
-                        format!("Master Data could not search customers for \"{name}\"."),
-                        format!("Master Data konnte keine Kunden zu \"{name}\" suchen."),
+                        format!("Master Data could not search {english_role} for \"{name}\"."),
+                        format!("Master Data konnte keine {german_role} zu \"{name}\" suchen."),
                     );
                     return Ok(None);
                 }
@@ -957,8 +1029,8 @@ async fn customer(run: &mut Run<'_>, party: Party) -> Result<Option<Value>, Stat
                 .await?;
             if outcome != Outcome::Found {
                 run.say(
-                    "That customer is not known.".to_owned(),
-                    "Dieser Kunde ist nicht bekannt.".to_owned(),
+                    "That partner is not known.".to_owned(),
+                    "Dieser Partner ist nicht bekannt.".to_owned(),
                 );
                 return Ok(None);
             }
@@ -1130,6 +1202,51 @@ async fn prepare_quotation(
         }),
         summary: String::new(),
         details: json!({"customer": customer, "lines": lines, "total": total}),
+    });
+    Ok(())
+}
+
+/// A purchase order for stock from the named supplier. Procurement prices each article line
+/// at its purchase price when it saves the draft; nothing is ordered until it is issued.
+async fn prepare_stock_purchase(
+    run: &mut Run<'_>,
+    supplier: String,
+    wanted: Vec<Wanted>,
+) -> Result<(), StatusCode> {
+    let Some(supplier) = partner(run, Party::Name(supplier), "supplier").await? else {
+        return Ok(());
+    };
+    let mut body_lines = Vec::with_capacity(wanted.len());
+    let mut lines = Vec::with_capacity(wanted.len());
+    let mut said = Vec::with_capacity(wanted.len());
+    for line in wanted {
+        let Some((sku, name)) = article(run, line.item).await? else {
+            return Ok(());
+        };
+        said.push(format!("{} EA {sku} {name}", line.quantity));
+        body_lines.push(json!({"sku": sku, "quantity": count(line.quantity)}));
+        lines.push(json!({"sku": sku, "name": name, "quantity": count(line.quantity)}));
+    }
+    let who = format!(
+        "{} ({})",
+        text(&supplier["name"]).unwrap_or_default(),
+        text(&supplier["code"]).unwrap_or_default()
+    );
+    let list = said.join("; ");
+    run.say(
+        format!("Create a draft purchase order for stock from {who}: {list}. Procurement prices it at each article's purchase price when it saves the draft; nothing is sent to the supplier until the order is issued."),
+        format!("Lagerbestellung als Entwurf bei {who} anlegen: {list}. Procurement setzt beim Speichern den Einkaufspreis jedes Artikels ein; an den Lieferanten geht nichts, bevor die Bestellung freigegeben ist."),
+    );
+    run.prepared = Some(Prepared {
+        kind: Kind::StockPurchaseOrder,
+        path: "/v1/procurement/order-purchase-orders".to_owned(),
+        body: json!({
+            "command_id": Uuid::new_v4(),
+            "supplier_id": supplier["id"],
+            "lines": body_lines,
+        }),
+        summary: String::new(),
+        details: json!({"supplier": supplier, "lines": lines}),
     });
     Ok(())
 }

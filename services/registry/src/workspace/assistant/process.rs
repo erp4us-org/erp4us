@@ -5,7 +5,7 @@
 use super::{
     Answer, Grounding, Step, Usage,
     actions::{Candidate, Prepared},
-    cite, delivery, perform,
+    cite, delivery, perform, stock,
     tools::{Context, Invocation, Outcome, Tool, order_number},
 };
 use crate::workspace::{
@@ -68,6 +68,8 @@ enum Question {
     DeliveryDate(u32, Article),
     /// When the goods of a quotation could be delivered.
     QuotationDeliveryDate(String),
+    /// What is below its minimum stock and what to buy.
+    Reorder,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -91,6 +93,7 @@ impl Recognized {
             Question::LatePurchaseOrders => Tool::LatePurchaseOrders,
             Question::ArticleStock(_) => Tool::ArticleStock,
             Question::DeliveryDate(..) | Question::QuotationDeliveryDate(_) => Tool::DeliveryDate,
+            Question::Reorder => Tool::ReorderProposal,
         }
     }
 
@@ -231,6 +234,12 @@ pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
         return Some(Recognized {
             question: Question::LatePurchaseOrders,
             language: *language,
+        });
+    }
+    if let Some(language) = stock::reorder_question(&lower) {
+        return Some(Recognized {
+            question: Question::Reorder,
+            language,
         });
     }
     if let Some((question, language)) = delivery::question(&original, &lower) {
@@ -449,6 +458,7 @@ pub(in crate::workspace) async fn answer(
         Question::QuotationDeliveryDate(number) => {
             delivery::for_quotation(&mut run, &number).await?;
         }
+        Question::Reorder => stock::answer_reorder(&mut run).await?,
     }
     Ok(run.finish())
 }

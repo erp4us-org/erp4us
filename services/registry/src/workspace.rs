@@ -251,6 +251,8 @@ impl Grants {
             Catalog::OrderRemainderCancellation,
             Catalog::DeliveryDate,
             Catalog::OrderDeliveryDate,
+            Catalog::Reorder,
+            Catalog::StockPurchase,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;

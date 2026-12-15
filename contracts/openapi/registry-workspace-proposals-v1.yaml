@@ -109,7 +109,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         command:
-          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import, order_remainder_cancellation, order_delivery_date]
+          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import, order_remainder_cancellation, order_delivery_date, reorder_purchase_orders, stock_purchase_order]
         status: { enum: [pending, expired, confirming, confirmed, rejected, cancelled] }
         summary: { type: string, description: 'What confirming does, in the language of the question.' }
         details:
