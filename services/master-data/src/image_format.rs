@@ -127,6 +127,65 @@ fn classify(error: image::ImageError) -> Invalid {
 }
 
 fn decode(bytes: &[u8]) -> Result<Image, Invalid> {
+    let (format, decoded) = decoded(bytes)?;
+    let thumbnail = thumbnail(&decoded)?;
+    Ok(Image {
+        format,
+        width: decoded.width(),
+        height: decoded.height(),
+        thumbnail,
+    })
+}
+
+/// The longest sides of a normalized company logo: about 300 dpi for a 100 x 40 mm print box.
+pub(crate) const LOGO_BOX: (u32, u32) = (1200, 480);
+
+/// A company logo decoded, oriented, scaled down into [`LOGO_BOX`] and stored as an RGBA PNG,
+/// so every document that prints it gets the same pixels.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Logo {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) png: Vec<u8>,
+}
+
+/// Validates and normalizes a logo, under the same limits as Article images.
+pub(crate) async fn logo(bytes: Vec<u8>) -> Result<Logo, Invalid> {
+    let permit = timeout(DECODE_DEADLINE, Arc::clone(&DECODES).acquire_owned())
+        .await
+        .map_err(|_| Invalid::Busy)?
+        .map_err(|_| Invalid::Busy)?;
+    let work = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        normalized_logo(&bytes)
+    });
+    timeout(DECODE_DEADLINE, work)
+        .await
+        .map_err(|_| Invalid::Busy)?
+        .map_err(|_| Invalid::Busy)?
+}
+
+fn normalized_logo(bytes: &[u8]) -> Result<Logo, Invalid> {
+    let (_, mut picture) = decoded(bytes)?;
+    let (box_width, box_height) = LOGO_BOX;
+    if picture.width() > box_width || picture.height() > box_height {
+        picture = picture.resize(box_width, box_height, image::imageops::FilterType::Lanczos3);
+    }
+    let rgba = picture.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(
+            rgba.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|_| Invalid::Corrupt)?;
+    Ok(Logo { width, height, png })
+}
+
+fn decoded(bytes: &[u8]) -> Result<(Format, DynamicImage), Invalid> {
     let guessed = image::guess_format(bytes).map_err(|_| Invalid::Unsupported)?;
     let format = Format::from_image(guessed).ok_or(Invalid::Unsupported)?;
     if !ends_where_the_format_ends(format, bytes) {
@@ -147,13 +206,7 @@ fn decode(bytes: &[u8]) -> Result<Image, Invalid> {
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut decoded = DynamicImage::from_decoder(decoder).map_err(classify)?;
     decoded.apply_orientation(orientation);
-    let thumbnail = thumbnail(&decoded)?;
-    Ok(Image {
-        format,
-        width: decoded.width(),
-        height: decoded.height(),
-        thumbnail,
-    })
+    Ok((format, decoded))
 }
 
 /// Decoders stop at the end of the picture data. Lenient ones return a partial
@@ -246,6 +299,23 @@ mod tests {
 
     async fn accepted(bytes: Vec<u8>) -> Image {
         process(bytes).await.expect("a valid image")
+    }
+
+    #[tokio::test]
+    async fn normalizes_a_logo_into_the_print_box_as_rgba_png() {
+        let wide = logo(encode(ImageFormat::Jpeg, 3000, 600, false))
+            .await
+            .unwrap();
+        assert_eq!((wide.width, wide.height), (1200, 240));
+        assert!(wide.png.starts_with(b"\x89PNG"));
+        let small = encode(ImageFormat::Png, 300, 100, true);
+        let first = logo(small.clone()).await.unwrap();
+        assert_eq!((first.width, first.height), (300, 100));
+        assert_eq!(logo(small).await.unwrap(), first, "deterministic");
+        assert_eq!(
+            logo(b"<svg/>".to_vec()).await.unwrap_err(),
+            Invalid::Unsupported
+        );
     }
 
     #[tokio::test]

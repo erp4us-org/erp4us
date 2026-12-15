@@ -44,10 +44,11 @@ OWNER_ROUTES = {
     ),
     "purchase-order": ("procurement", "/v1/procurement/purchase-orders/{id}", ""),
     "partner": ("master-data", "/v1/partners/{id}", ""),
+    "company-profile": ("master-data", "/v1/company-profile/{id}", ""),
 }
 OWNER_READS = (
     "sales.quotation.read", "sales.order.read", "procurement.supplier-quote-draft.read",
-    "master-data.partner.read",
+    "master-data.partner.read", "master-data.company-profile.read",
 )
 
 
@@ -60,6 +61,7 @@ def fixture_policy():
             *OWNER_READS, identity.PURCHASE_READ, identity.PURCHASE_ISSUE, CONFIRM_WRITE,
             "sales.quotation.draft.write", "sales.order.draft.create",
             "procurement.supplier-quote-draft.write", "master-data.partner.details.write",
+            "master-data.company-profile.write",
         ]
     reader = principals[READER]["grants"][0]
     reader["permissions"] += [*OWNER_READS, identity.PURCHASE_READ, "documents.upload"]
@@ -530,6 +532,45 @@ def exercise_pdf_confirmation(call, procurement, batch, ids):
     assert state()["revision"] == applied["revision"]
 
 
+COMPANY = {
+    "legal_name": "Fixture Maschinenbau GmbH",
+    "address": {"street": "Fixture Road 2", "postal_code": "12345", "city": "Example", "country": "DE"},
+    "contact_lines": ["info@example.com"],
+    "bank": {"bank_name": "Fixture Bank", "iban": "DE89 3704 0044 0532 0130 00"},
+}
+
+
+def exercise_company_logo(call, md, profile):
+    """A logo is read once from Documents as the person who sets it, and printed from Master Data."""
+    logo = article_pim.png(40, 20)
+    refs = [{"kind": "company-profile", "id": profile["id"]}]
+    _, release = call.upload(logo, document={"title": "Logo", "references": refs},
+                             media="image/png", name="logo.png")
+    document = release["document"]["document_id"]
+    _, text = call.upload(b"Not a logo", document={"title": "Notes", "references": refs},
+                          media="text/plain", name="notes.txt")
+    body = {**COMPANY, "expected_revision": profile["revision"],
+            "logo": {"document_id": text["document"]["document_id"], "version": 1}}
+    md.ok(422, "PUT", "/v1/company-profile", body, subject=AUTHOR)
+    md.ok(422, "PUT", "/v1/company-profile",
+          {**body, "logo": {"document_id": str(uuid4()), "version": 1}}, subject=AUTHOR)
+    body["logo"] = {"document_id": document, "version": 1}
+    md.ok(403, "PUT", "/v1/company-profile", body, subject=READER)
+    saved = md.ok(200, "PUT", "/v1/company-profile", body, subject=AUTHOR)
+    assert saved["revision"] == profile["revision"] + 1
+    assert saved["logo"]["document_id"] == document and (saved["logo"]["width"], saved["logo"]["height"]) == (40, 20)
+    assert md.ok(200, "GET", "/v1/company-profile", subject=READER) == saved
+    status, headers, png = md("GET", f"/v1/company-profile/logo?revision={saved['revision']}", subject=READER)
+    assert (status, headers["content-type"], headers["cache-control"]) == (200, "image/png", "no-store")
+    assert png.startswith(b"\x89PNG")
+    md.ok(409, "GET", f"/v1/company-profile/logo?revision={profile['revision']}", subject=READER)
+    md.ok(409, "PUT", "/v1/company-profile", body, subject=AUTHOR)
+    # The same reference keeps the stored logo without reading Documents again.
+    again = md.ok(200, "PUT", "/v1/company-profile", {**body, "expected_revision": saved["revision"]},
+                  subject=AUTHOR)
+    assert again["logo"] == saved["logo"]
+
+
 def main():
     databases = {name: name for name in ("master_data", "documents", "sales", "procurement")}
     with TemporaryDirectory() as directory, fixture_s3("documents") as s3, \
@@ -542,7 +583,8 @@ def main():
         doc.BINARY = ROOT / "documents"
         policy = Path("contracts/examples/procurement/budget-policy-v1.json").resolve()
         documents_port = free_port()
-        with article_pim.master_data(uris["master_data"], directory) as md_port, \
+        with article_pim.master_data(uris["master_data"], directory, environment={
+                    "MASTER_DATA_DOCUMENTS_AUTHORITY": f"127.0.0.1:{documents_port}"}) as md_port, \
                 owner("sales", directory, {"SALES_MONGODB_URI": uris["sales"]}) as sales, \
                 owner("procurement", directory, {
                     "PROCUREMENT_MONGO_URI": uris["procurement"], "ERP4US_PROCUREMENT_BUDGET_POLICY": str(policy),
@@ -552,11 +594,21 @@ def main():
                 {"code": "DOC-PARTNER", "name": "Fixture Partner", "roles": ["customer", "supplier"]},
                 subject="synthetic-writer")
             partner_key = {key: partner[key] for key in ("id", "code", "name")}
+            md = Client(md_port)
+            md.ok(404, "GET", "/v1/company-profile", subject=READER)
+            md.ok(409, "PUT", "/v1/company-profile", {**COMPANY, "expected_revision": 1}, subject=AUTHOR)
+            md.ok(422, "PUT", "/v1/company-profile",
+                  {**COMPANY, "expected_revision": 0, "vat_id": "123"}, subject=AUTHOR)
+            profile = md.ok(200, "PUT", "/v1/company-profile", {**COMPANY, "expected_revision": 0},
+                            subject=AUTHOR)
+            assert profile["revision"] == 1 and profile["logo"] is None
+            assert profile["bank"]["iban"] == "DE89370400440532013000"
             order, quote = seed_sales(mongo, internal["sales"], partner_key)
             supplier_quote = seed_supplier_quotes(mongo, internal["procurement"])
             batch = issue_purchase(Client(buying), mongo, internal["procurement"], order, partner_key)
             purchase = batch["purchase_orders"][0]["purchase_order_id"]
-            ids = dict(zip(OWNER_ROUTES, (quote, order, supplier_quote, supplier_quote, purchase, partner["id"]), strict=True))
+            ids = dict(zip(OWNER_ROUTES, (quote, order, supplier_quote, supplier_quote, purchase, partner["id"],
+                                       profile["id"]), strict=True))
             ports = {"master-data": md_port, "sales": sales, "procurement": buying}
             config = {}
             for kind, (service, path, read_suffix) in OWNER_ROUTES.items():
@@ -579,6 +631,7 @@ def main():
             with doc.documents(uris["documents"], directory, s3, config,
                                log="documents-business.log", port=documents_port) as port:
                 exercise(doc.Docs(port), s3, ids)
+                exercise_company_logo(doc.Docs(port), md, profile)
                 exercise_mail_confirmation(doc.Docs(port), Client(buying), batch, ids)
                 exercise_pdf_confirmation(doc.Docs(port), Client(buying), batch, ids)
     print("Sales, Procurement, partner, native mail, PDF and supplier confirmation integration passed")

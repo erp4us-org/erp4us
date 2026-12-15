@@ -8,6 +8,7 @@ mod article_substitution;
 mod article_unit_roles;
 mod catalog_seed;
 mod classification;
+mod company_profile;
 mod domain;
 mod http;
 mod identity_directory;
@@ -63,7 +64,8 @@ async fn main() -> io::Result<()> {
     )?;
     let store = open_store(&uri)
         .await?
-        .with_image_storage(object_storage::ObjectStorage::from_env()?);
+        .with_image_storage(object_storage::ObjectStorage::from_env()?)
+        .with_documents(company_profile::Documents::from_env()?);
     // The existing bind setting also defaults on non-Unicode input.
     let address = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let address: SocketAddr = address

@@ -76,7 +76,7 @@ struct Addresses {
     delivery: Address,
 }
 
-fn text(value: &str) -> bool {
+pub(crate) fn text(value: &str) -> bool {
     (1..=120).contains(&value.chars().count())
         && !value.trim().is_empty()
         && !value.chars().any(char::is_control)
@@ -90,7 +90,7 @@ fn valid_code(value: &str) -> bool {
 }
 
 impl Address {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         text(&self.street)
             && text(&self.postal_code)
             && text(&self.city)

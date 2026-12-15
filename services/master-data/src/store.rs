@@ -25,6 +25,7 @@ pub(crate) struct Store {
     articles: Collection<Article>,
     outbox: Collection<Document>,
     images: Option<Arc<ObjectStorage>>,
+    documents: Option<Arc<crate::company_profile::Documents>>,
 }
 
 pub(crate) enum InsertError {
@@ -48,6 +49,7 @@ impl Store {
 
     pub(crate) async fn open(database: Database) -> mongodb::error::Result<Self> {
         crate::partners::ensure_index(&database).await?;
+        crate::company_profile::ensure_index(&database).await?;
         crate::article_pack_rules::ensure_index(&database).await?;
         crate::article_unit_roles::ensure_index(&database).await?;
         crate::classification::ensure_indexes(&database).await?;
@@ -125,6 +127,7 @@ impl Store {
             articles,
             outbox,
             images: None,
+            documents: None,
         };
         store.backfill_search_keys().await?;
         Ok(store)
@@ -135,6 +138,19 @@ impl Store {
     pub(crate) fn with_image_storage(mut self, storage: Option<ObjectStorage>) -> Self {
         self.images = storage.map(Arc::new);
         self
+    }
+
+    /// Enables reading company logos from Documents.
+    pub(crate) fn with_documents(
+        mut self,
+        documents: Option<Arc<crate::company_profile::Documents>>,
+    ) -> Self {
+        self.documents = documents;
+        self
+    }
+
+    pub(crate) fn documents(&self) -> Option<&crate::company_profile::Documents> {
+        self.documents.as_deref()
     }
 
     pub(crate) fn image_storage(&self) -> Option<&ObjectStorage> {

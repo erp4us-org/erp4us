@@ -2527,4 +2527,22 @@ def check_problem_details():
 
 
 check_problem_details()
+
+
+def check_company_profiles():
+    """The seeded letterheads are valid profile writes; unknown fields are not."""
+    import importlib.util
+    path = ROOT.parent / "tools/seed/seed_master_data.py"
+    spec = importlib.util.spec_from_file_location("seed_master_data", path)
+    seed = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(seed)
+    put = api_validator(master_data_api, "PutCompanyProfile", path=OPENAPI)
+    for company in seed.COMPANIES.values():
+        put.validate({"expected_revision": 0, **company})
+    company = next(iter(seed.COMPANIES.values()))
+    assert not put.is_valid({"expected_revision": 0, **company, "fax": "+49"})
+    assert not put.is_valid({"expected_revision": 0, **company, "accent_color": "blue"})
+
+
+check_company_profiles()
 print("OpenAPI, JSON Schemas and protocol examples validated")
