@@ -11,6 +11,12 @@ The bearer token comes from --token-env (default ERP4US_SEED_TOKEN) or --token-f
 master-data.{unit,partner,article}.register, master-data.{partner,article}.read,
 master-data.partner.roles.assign, master-data.article-commercial.write and
 master-data.company-profile.{read,write} in that scope.
+
+With --inventory-url the seed also books opening stock for some parts in the company's one
+warehouse (inventory.stock-correction.write); with --sales-url it creates and issues open
+quotations (sales.quotation.{read,draft.write,issue}). --into-empty-company refuses a company that
+already has a company profile of its own, partners, articles or sales documents (exit status 3), and
+reports "already_loaded" without changing anything when this profile is complete there.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +31,8 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from uuid import NAMESPACE_URL, uuid5
+from datetime import datetime, timedelta, timezone
 
 WORDS = Path(__file__).with_name("master_data_words.json")
 CODE = re.compile(r"^[A-Z0-9-]{1,32}$")
@@ -249,10 +257,13 @@ class Client:
         self.headers = {"Accept": "application/json", "Authorization": f"Bearer {token}",
                         "X-Erp4us-Tenant": tenant, "X-Erp4us-Organization": organization}
 
-    def call(self, method, path, body=None, expect=(200,)):
+    def call(self, method, path, body=None, expect=(200,), content_type=None):
         headers = dict(self.headers)
         data = None
-        if body is not None:
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+            data = body
+        elif body is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body).encode()
         for attempt in range(5):
@@ -347,7 +358,87 @@ def seed(client, data, workers=4):
         for created, changed in pool.map(article, data["articles"]):
             stats["articles_created"] += created
             stats["commercial_set"] += changed
+    stats["partner_ids"] = ids
     return stats
+
+
+def flow(profile_name, data):
+    """Opening stock and open quotations for the quotation → shipment flow, the same every run.
+
+    About a third of the spare and bought-in parts are in stock; machines are not, so an order
+    for one needs a purchase. The first quotation offers a machine with spare parts and
+    commissioning, the second only parts in stock, so it can be shipped at once."""
+    rng = random.Random(PROFILES[profile_name]["seed"] + 1)
+    stock = {}
+    for article in data["articles"]:
+        if article["kind"] in ("spare_part", "bought_in_part") and rng.random() < 0.34:
+            low, high = (2, 12) if article["kind"] == "spare_part" else (20, 400)
+            stock[article["sku"]] = rng.randint(low, high)
+    by_kind = lambda kind: [a["sku"] for a in data["articles"] if a["kind"] == kind]
+    stocked = [sku for sku in by_kind("spare_part") if stock.get(sku, 0) >= 4]
+    customers = [p["code"] for p in data["partners"]
+                 if "customer" in p["roles"] and p["profile"]["currency"] == CURRENCY]
+    each = lambda value: {"value": str(value), "unit": UNIT}
+    quotations = [
+        {"customer": customers[0], "lines": [
+            {"sku": by_kind("machine")[0], "quantity": each(1)},
+            {"sku": by_kind("spare_part")[0], "quantity": each(4)},
+            {"sku": by_kind("service")[1], "quantity": {"value": "4", "unit": "H"}}]},
+        {"customer": customers[1], "lines": [
+            {"sku": sku, "quantity": each(2)} for sku in stocked[:2]]},
+    ]
+    for number, quotation in enumerate(quotations, start=1):
+        quotation["id"] = str(uuid5(NAMESPACE_URL, f"https://erp4us.org/seed/{profile_name}/quotation/{number}"))
+    return {"stock": stock, "quotations": quotations}
+
+
+def first(client, path):
+    _, page = client.call("GET", f"{path}?limit=1")
+    return bool(page["items"])
+
+
+def company_state(clients, data, plan):
+    """"empty", "loaded" (this profile, complete), "partial" (this profile) or "other"."""
+    master, sales = clients["master"], clients.get("sales")
+    status, profile = master.call("GET", "/v1/company-profile", expect=(200, 404))
+    if status == 200 and profile.get("legal_name") == data["company"]["legal_name"]:
+        if sales is None:
+            return "partial"
+        found = [sales.call("GET", f"/v1/sales/quotations/{q['id']}", expect=(200, 404))[1]
+                 for q in plan["quotations"]]
+        done = all(quotation and quotation.get("status") != "draft" for quotation in found)
+        return "loaded" if done else "partial"
+    used = status == 200 or first(master, "/v1/partners") or first(master, "/v1/articles")
+    if sales is not None and not used:
+        used = first(sales, "/v1/sales/quotations") or first(sales, "/v1/sales/orders")
+    return "other" if used else "empty"
+
+
+def book_stock(client, stock):
+    """Opening stock through a stock import: checked, then applied; unchanged rows book nothing."""
+    rows = ["sku,quantity,reason"] + [f"{sku},{quantity},Opening stock" for sku, quantity in sorted(stock.items())]
+    _, checked = client.call("POST", "/v1/inventory/stock-imports", "\n".join(rows).encode() + b"\n",
+                             expect=(201,), content_type="text/csv")
+    errors = checked["check"]["counts"].get("error", 0)
+    if errors:
+        raise SeedError(f"stock import: {errors} rows refused")
+    _, applied = client.call("POST", f"/v1/inventory/stock-imports/{checked['id']}/apply")
+    return applied["result"]["counts"].get("booked", 0)
+
+
+def open_quotations(client, plan, partner_ids):
+    """Create and issue each quotation; a rerun finds them and issues only drafts."""
+    issued = 0
+    valid_until = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    for quotation in plan["quotations"]:
+        offer = {"customer_id": partner_ids[quotation["customer"]], "lines": quotation["lines"]}
+        _, current = client.call("POST", "/v1/sales/quotations", {"id": quotation["id"], "offer": offer},
+                                 expect=(200, 201))
+        if current["status"] == "draft":
+            client.call("POST", f"/v1/sales/quotations/{quotation['id']}/issue",
+                        {"expected_revision": current["revision"], "valid_until": valid_until})
+            issued += 1
+    return issued
 
 
 def read_token(args):
@@ -368,17 +459,42 @@ def main(argv=None):
     parser.add_argument("--token-env", default="ERP4US_SEED_TOKEN", help="environment variable with the bearer token")
     parser.add_argument("--token-file", help="file with the bearer token")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--inventory-url", help="also book opening stock through this Inventory")
+    parser.add_argument("--sales-url", help="also create and issue open quotations through this Sales")
+    parser.add_argument("--into-empty-company", action="store_true",
+                        help="refuse a company with data of its own; report a complete earlier run")
     parser.add_argument("--dry-run", action="store_true", help="generate and check the data without calling the API")
     parser.add_argument("--json", action="store_true", help="print the summary as JSON")
     args = parser.parse_args(argv)
     if not args.dry_run and not (args.tenant and args.organization):
         parser.error("--tenant and --organization are required unless --dry-run is given")
     data = generate(args.profile)
-    summary = {"profile": args.profile, **counts(data)}
+    plan = flow(args.profile, data)
+    summary = {"profile": args.profile, **counts(data), "state": "loaded"}
+    if args.inventory_url:
+        summary["stocked_articles"] = len(plan["stock"])
+    if args.sales_url:
+        summary["quotations"] = len(plan["quotations"])
     try:
         if not args.dry_run:
-            summary.update(seed(Client(args.base_url, args.tenant, args.organization, read_token(args)),
-                                data, max(1, args.workers)))
+            token = read_token(args)
+            clients = {name: Client(url, args.tenant, args.organization, token) for name, url in (
+                ("master", args.base_url), ("inventory", args.inventory_url), ("sales", args.sales_url)) if url}
+            state = company_state(clients, data, plan) if args.into_empty_company else None
+            if state == "other":
+                print("seed refused: the company already has data of its own; "
+                      "load the seed only into an empty company", file=sys.stderr)
+                sys.exit(3)
+            if state == "loaded":
+                summary["state"] = "already_loaded"
+            else:
+                stats = seed(clients["master"], data, max(1, args.workers))
+                ids = stats.pop("partner_ids")
+                summary.update(stats)
+                if "inventory" in clients:
+                    summary["stock_booked"] = book_stock(clients["inventory"], plan["stock"])
+                if "sales" in clients:
+                    summary["quotations_issued"] = open_quotations(clients["sales"], plan, ids)
     except SeedError as error:
         sys.exit(f"seed failed: {error}")
     if args.json:
@@ -388,7 +504,9 @@ def main(argv=None):
           f"({summary['customers']} customers, {summary['suppliers']} suppliers), {summary['articles']} articles "
           f"({summary['machine']} machines, {summary['spare_part']} spare parts, "
           f"{summary['bought_in_part']} bought-in parts, {summary['service']} services)")
-    if not args.dry_run:
+    if summary["state"] == "already_loaded":
+        print("Already loaded: this profile is complete in the company; nothing changed")
+    elif not args.dry_run:
         print(f"Created {summary['units_created']} units, {summary['partners_created']} partners, "
               f"{summary['articles_created']} articles, {summary['company_profile_created']} company profiles; added {summary['roles_added']} roles; "
               f"set commercial facts on {summary['commercial_set']} articles")

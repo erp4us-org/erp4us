@@ -368,10 +368,23 @@ impl Access {
         let _change = self.changes.lock().await;
         let (_, views, _) = self.state(scope).await?;
         let roles = Self::known_roles(&views, &request.roles)?;
-        let password = first_password();
+        // An operator-given password stays; a generated one is replaced at the first sign-in.
+        let kept = request.password.is_some();
+        if request
+            .password
+            .as_ref()
+            .is_some_and(|password| !(12..=128).contains(&password.chars().count()))
+        {
+            return Err(problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid password",
+                "A password needs 12 to 128 characters.",
+            ));
+        }
+        let password = request.password.unwrap_or_else(first_password);
         let id = self
             .keycloak
-            .create(&first_name, &last_name, &email, &password)
+            .create(&first_name, &last_name, &email, &password, !kept)
             .await
             .map_err(|failure| match failure {
                 Failure::Conflict => problem(
@@ -394,11 +407,14 @@ impl Access {
         self.published().await?;
         audit("user_added", scope, id);
         let account = self.keycloak.account(id).await.map_err(keycloak_failure)?;
-        Ok(json!({
+        let mut answer = json!({
             "user": UserView::new(account, member.roles, None),
-            "first_password": password,
             "takes_effect_within_seconds": TAKES_EFFECT_WITHIN_SECONDS,
-        }))
+        });
+        if !kept {
+            answer["first_password"] = Value::from(password);
+        }
+        Ok(answer)
     }
 
     pub(crate) async fn set_roles(
@@ -555,6 +571,28 @@ impl Access {
             .into_iter()
             .find(|view| view.id == role.id)
             .ok_or_else(unavailable)
+    }
+
+    /// Create the role with this name, or give the existing one these permissions; a role that
+    /// already has exactly them stays unchanged (for `registry access roles apply`).
+    pub(crate) async fn apply_role(
+        &self,
+        scope: Scope,
+        request: RoleChange,
+    ) -> Result<Value, Refusal> {
+        let name = model::role_name(&request.name).ok_or_else(invalid_role)?;
+        let wanted = self.known_permissions(&request.permissions)?;
+        let existing = self
+            .roles(scope)
+            .await?
+            .into_iter()
+            .find(|role| role.name.to_lowercase() == name.to_lowercase());
+        let (role, outcome) = match existing {
+            Some(role) if role.permissions == wanted => (role, "unchanged"),
+            Some(role) => (self.change_role(scope, &role.id, request).await?, "changed"),
+            None => (self.create_role(scope, request).await?, "created"),
+        };
+        Ok(json!({ "role": role, "outcome": outcome }))
     }
 
     async fn change_role(
@@ -753,13 +791,16 @@ pub(crate) struct NewUser {
     pub(crate) email: String,
     #[serde(default)]
     pub(crate) roles: Vec<String>,
+    /// Only `registry access users add --password-stdin`; the HTTP API always generates one.
+    #[serde(skip)]
+    pub(crate) password: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RoleChange {
-    name: String,
-    permissions: Vec<String>,
+pub(crate) struct RoleChange {
+    pub(crate) name: String,
+    pub(crate) permissions: Vec<String>,
 }
 
 #[derive(Deserialize)]

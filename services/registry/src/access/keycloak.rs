@@ -227,13 +227,14 @@ impl Keycloak {
         }
     }
 
-    /// Create an enabled account whose first password must be replaced at the first sign-in.
+    /// Create an enabled account; a `temporary` password must be replaced at the first sign-in.
     pub(crate) async fn create(
         &self,
         first_name: &str,
         last_name: &str,
         email: &str,
         password: &str,
+        temporary: bool,
     ) -> Result<Uuid, Failure> {
         let body = json!({
             "username": email,
@@ -242,7 +243,7 @@ impl Keycloak {
             "firstName": first_name,
             "lastName": last_name,
             "enabled": true,
-            "credentials": [{"type": "password", "value": password, "temporary": true}],
+            "credentials": [{"type": "password", "value": password, "temporary": temporary}],
         });
         match self.admin(Method::POST, "/users", Some(body)).await? {
             (StatusCode::CREATED, location) => std::str::from_utf8(&location)

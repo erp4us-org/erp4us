@@ -27,6 +27,8 @@ RUN apt-get update \
         zlib1g=1:1.2.13.dfsg-1+deb12u1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/master-data /usr/local/bin/master-data
+# The synthetic seed; `erpctl demo-data` copies it out and runs it against the owner APIs.
+COPY tools/seed/seed_master_data.py tools/seed/master_data_words.json /opt/erp4us/seed/
 USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/master-data"]
