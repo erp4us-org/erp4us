@@ -186,7 +186,7 @@ impl Tool {
                 r#"article_by_sku {"sku": text}: the Article with exactly this SKU, with its commercial facts when set."#
             }
             Self::ArticleGet => {
-                r#"article_get {"article_id": uuid}: one Article by an id returned by an earlier tool result. When set, commercial holds its kind (machine, spare_part or bought_in_part), sales and purchase price, and preferred supplier partner_id with lead time in days."#
+                r#"article_get {"article_id": uuid}: one Article by an id returned by an earlier tool result. When set, commercial holds its kind (machine, spare_part, bought_in_part or service, sold per hour), sales and purchase price, and preferred supplier partner_id with lead time in days."#
             }
             Self::PartnerSearch => {
                 r#"partner_search {"role": "customer"|"supplier", "query": text}: ranked business partners by code or name."#

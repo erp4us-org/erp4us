@@ -46,7 +46,13 @@ pub(crate) enum Kind {
     Machine,
     SparePart,
     BoughtInPart,
+    /// Work the company does itself (installation, commissioning, training): sold by the
+    /// hour, never stocked, reserved, shipped or bought.
+    Service,
 }
+
+/// The unit a service is sold in: hours.
+pub(crate) const HOURS: &str = "H";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +102,19 @@ impl Facts {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         validate_price(self.sales_price.as_ref())?;
         validate_price(self.purchase_price.as_ref())?;
+        if self.kind == Kind::Service {
+            let hourly = |price: &Option<UnitPrice>| {
+                price
+                    .as_ref()
+                    .is_none_or(|price| price.per.unit.as_str() == HOURS)
+            };
+            if !hourly(&self.sales_price) || !hourly(&self.purchase_price) {
+                return Err("A service is priced per hour (unit H)");
+            }
+            if self.preferred_supplier.is_some() {
+                return Err("A service is not bought: it has no preferred supplier");
+            }
+        }
         if let Some(supplier) = &self.preferred_supplier {
             if supplier.partner_id.is_nil() {
                 return Err("Invalid preferred supplier");
@@ -244,6 +263,23 @@ mod tests {
         assert_eq!(part.validate(), Ok(()));
         let machine = facts(json!({"kind": "machine"}));
         assert_eq!(machine.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_service_is_priced_per_hour_and_never_bought() {
+        let hourly = json!({"amount": "95", "currency": "EUR", "per": {"value": "1", "unit": "H"}});
+        let service =
+            facts(json!({"kind": "service", "sales_price": hourly, "purchase_price": hourly}));
+        assert_eq!(service.validate(), Ok(()));
+        assert_eq!(facts(json!({"kind": "service"})).validate(), Ok(()));
+        for invalid in [
+            json!({"kind": "service", "sales_price": price("95", "EUR")}),
+            json!({"kind": "service", "purchase_price": price("95", "EUR")}),
+            json!({"kind": "service", "preferred_supplier": {
+                "partner_id": Uuid::from_u128(7).to_string(), "lead_time_days": 1}}),
+        ] {
+            assert!(facts(invalid.clone()).validate().is_err(), "{invalid}");
+        }
     }
 
     #[test]
