@@ -86,15 +86,15 @@ impl From<Failure> for StatusCode {
 }
 
 /// Business dates of purchase orders are UTC calendar days.
-fn today() -> Date {
+pub(super) fn today() -> Date {
     Timestamp::now().to_zoned_datetime(TimeZone::UTC).date()
 }
 
-fn id(value: &str) -> Result<Uuid, StatusCode> {
+pub(super) fn id(value: &str) -> Result<Uuid, StatusCode> {
     canonical_uuid(value).ok_or(StatusCode::BAD_REQUEST)
 }
 
-fn bearer(headers: &HeaderMap) -> Result<HeaderValue, StatusCode> {
+pub(super) fn bearer(headers: &HeaderMap) -> Result<HeaderValue, StatusCode> {
     headers
         .get(header::AUTHORIZATION)
         .cloned()
@@ -102,7 +102,7 @@ fn bearer(headers: &HeaderMap) -> Result<HeaderValue, StatusCode> {
 }
 
 /// The caller must be allowed to read what the answer is made of, in each owner.
-fn reader(api: &Api, headers: &HeaderMap, proposal: bool) -> Result<Scope, StatusCode> {
+pub(super) fn reader(api: &Api, headers: &HeaderMap, proposal: bool) -> Result<Scope, StatusCode> {
     let identity = purchase_identity(&api.auth, headers, false)?;
     authorize(&api.auth, headers, INVENTORY_READ_PERMISSION)?;
     if proposal {
@@ -212,7 +212,10 @@ struct CreatedDrafts {
     unresolved: Vec<UnresolvedPart>,
 }
 
-async fn body<T: for<'de> Deserialize<'de>>(api: &Api, request: Request) -> Result<T, StatusCode> {
+pub(super) async fn body<T: for<'de> Deserialize<'de>>(
+    api: &Api,
+    request: Request,
+) -> Result<T, StatusCode> {
     let Json(JsonObject(command)) = Json::<JsonObject<T>>::from_request(request, api)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;

@@ -1,5 +1,6 @@
 """Buy what a confirmed Sales order is missing, against the running Sales, Inventory, Master Data
-and Procurement owners: availability, proposal per preferred supplier, drafts, issue, overdue."""
+and Procurement owners: availability, proposal per preferred supplier, drafts, issue, overdue, and
+the proposed delivery date."""
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -88,6 +89,21 @@ def orders_of(order_id, **query):
     return page["items"]
 
 
+def dated(body, today):
+    """Every line names where its pieces come from; the order date is the latest line date."""
+    for line in body["lines"]:
+        sources = line["sources"]
+        if line["delivery_date"] is None:
+            assert line["unknown"] in ("unknown_article", "no_lead_time", "supplier_unavailable"), line
+            continue
+        assert line["unknown"] is None and line["delivery_date"] >= today, line
+        assert sum(int(s["quantity"]["value"]) for s in sources) == int(line["quantity"]["value"]), line
+        assert all(s["date"] <= line["delivery_date"] for s in sources), line
+    dates = [line["delivery_date"] for line in body["lines"]]
+    assert body["delivery_date"] == (None if None in dates or not dates else max(dates)), body
+    return {line["sku"]: line for line in body["lines"]}
+
+
 def main():
     if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
         raise RuntimeError("Run order purchasing against a fresh, explicitly named test stack")
@@ -128,6 +144,32 @@ def main():
     unresolved = {row["sku"]: row["reason"] for row in proposal["unresolved"]}
     assert unresolved == ({"NM-2000": "no_preferred_supplier"} if spare_missing else {}), unresolved
 
+    # The proposed delivery date: per line from stock, open purchase orders or a new purchase
+    # with the lead time. Without a lead time it is unknown, never guessed. A read.
+    today = datetime.now(timezone.utc).date().isoformat()
+    status, _, proposed_date = call(base + "/delivery-date-proposal")
+    assert status == 200 and proposed_date["sales_order_id"] == order["id"], proposed_date
+    lines = dated(proposed_date, proposed_date["today"])
+    assert proposed_date["today"] >= today and lines["NM-1000"]["line_id"] == order["lines"][0]["id"]
+    assert lines["NM-1000"]["delivery_date"] is not None, lines
+    assert lines["NM-1000"]["delivery_date"] <= (date.fromisoformat(proposed_date["today"]) + timedelta(days=21)).isoformat()
+    if spare_missing and lines["NM-2000"]["delivery_date"] is None:
+        assert lines["NM-2000"]["unknown"] == "no_lead_time" and proposed_date["delivery_date"] is None
+    assert call(base + "/delivery-date-proposal", subject="synthetic-reader")[0] == 403
+    question = {"lines": [{"sku": "NM-1000", "product_revision": "A", "quantity": {"value": "2", "unit": "EA"}}]}
+    status, _, answer = call("/v1/procurement/delivery-date-proposal", question)
+    assert status == 200 and "sales_order_id" not in answer, answer
+    asked = dated(answer, answer["today"])["NM-1000"]
+    assert asked["delivery_date"] is not None and "line_id" not in asked, asked
+    for bad in ({"lines": []}, {"lines": [{**question["lines"][0], "quantity": {"value": "0", "unit": "EA"}}]},
+                {**question, "tenant_id": TENANT}, {"lines": [{**question["lines"][0], "sku": "nm 1000"}]}):
+        assert call("/v1/procurement/delivery-date-proposal", bad)[0] == 400, bad
+    status, _, unknown = call("/v1/procurement/delivery-date-proposal",
+                              {"lines": [{"sku": f"NM-X{uuid4().hex[:8].upper()}", "quantity": {"value": "1", "unit": "EA"}}]})
+    assert status == 200 and unknown["delivery_date"] is None, unknown
+    assert unknown["lines"][0]["unknown"] == "unknown_article", unknown
+    assert orders_of(order["id"]) == []
+
     # Creating the drafts is an explicit, idempotent command of a permitted person.
     create = {"command_id": str(uuid4())}
     assert call(base + "/purchase-orders", create, subject="synthetic-writer")[0] == 403
@@ -163,6 +205,10 @@ def main():
     assert call(path)[2] == issued
     ordered = parts(order["id"])["NM-1000"]
     assert (ordered["drafted"]["value"], ordered["ordered"]["value"]) == ("0", "2")
+    # The issued purchase order is now a source the date can name.
+    status, _, proposed_date = call(base + "/delivery-date-proposal")
+    assert status == 200, proposed_date
+    dated(proposed_date, proposed_date["today"])
 
     # Overdue: issued, the expected date has passed, nothing received. Fault injection moves
     # the expected date into the past.

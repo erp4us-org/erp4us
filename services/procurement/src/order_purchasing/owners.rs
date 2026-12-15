@@ -1,7 +1,7 @@
 //! Reads from the owners of the facts a purchase proposal needs: Inventory (what an order needs
 //! and has reserved) and Master Data (article prices and preferred suppliers). Every call
 //! forwards the caller's bearer and verified scope; nothing is read from another database.
-use super::{ArticleFacts, Coverage, PreferredSupplier};
+use super::{ArticleFacts, Coverage, Part, Pieces, PreferredSupplier};
 use crate::{Scope, master_data, material_plan::canonical_id, owner_http, terms::Supplier};
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_owner_http::hyper_transport::Peer;
@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 const INVENTORY_SETTING: &str = "ERP4US_PROCUREMENT_INVENTORY_AUTHORITY";
 const MAX_COVERAGE_BYTES: usize = 256 * 1024;
+/// Up to 10 warehouses with 500 waiting lines and 500 purchase order lines each.
+const MAX_ARTICLE_STOCK_BYTES: usize = 4 * 1024 * 1024;
 const PARALLEL_LOOKUPS: usize = 8;
 
 /// The Inventory owner, configured by operators. Absent: order availability answers `503`.
@@ -67,6 +69,100 @@ impl Inventory {
         }
         Ok(coverage)
     }
+}
+
+impl Inventory {
+    /// The stock of one article: free stock, the order lines waiting for it in the order
+    /// received goods go to them, and the issued purchase orders still bringing it. `None`
+    /// where Inventory keeps no stock of it.
+    pub(crate) async fn article_stock(
+        &self,
+        bearer: &HeaderValue,
+        scope: Scope,
+        part: &Part,
+    ) -> Result<Option<ArticleStock>, StatusCode> {
+        let peer = self.0.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut query = json!({"sku": part.sku});
+        if let Some(revision) = &part.product_revision {
+            query["product_revision"] = json!(revision);
+        }
+        let Some(body) = owner_http::get_from(
+            peer,
+            bearer,
+            scope,
+            "/v1/inventory/article-stock".into(),
+            Some(query),
+            MAX_ARTICLE_STOCK_BYTES,
+        )
+        .await
+        .map_err(status)?
+        else {
+            return Ok(None);
+        };
+        let stock: ArticleStock =
+            serde_json::from_slice(&body).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if stock.sku != part.sku || stock.product_revision != part.product_revision {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(Some(stock))
+    }
+}
+
+/// Inventory's stock of each part, read in parallel.
+pub(crate) async fn article_stocks(
+    inventory: &Inventory,
+    bearer: &HeaderValue,
+    scope: Scope,
+    parts: impl Iterator<Item = Part>,
+) -> Result<HashMap<Part, Option<ArticleStock>>, StatusCode> {
+    timeout(
+        master_data::OWNER_DEADLINE,
+        stream::iter(parts)
+            .map(|part| async move {
+                let stock = inventory.article_stock(bearer, scope, &part).await?;
+                Ok::<_, StatusCode>((part, stock))
+            })
+            .buffer_unordered(PARALLEL_LOOKUPS)
+            .try_collect(),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+/// Inventory's stock of one article, as far as a delivery date needs it.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct ArticleStock {
+    pub sku: String,
+    pub product_revision: Option<String>,
+    pub warehouses: Vec<WarehouseStock>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct WarehouseStock {
+    pub available: Pieces,
+    pub orders: Vec<WaitingLine>,
+    pub purchase_orders: Vec<ExpectedReceipt>,
+}
+
+/// An open order line waiting for the article, in the order received goods go to them.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct WaitingLine {
+    #[serde(with = "canonical_id")]
+    pub sales_order_id: Uuid,
+    #[serde(with = "canonical_id")]
+    pub line_id: Uuid,
+    pub outstanding: Pieces,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct ExpectedReceipt {
+    #[serde(with = "canonical_id")]
+    pub purchase_order_id: Uuid,
+    pub purchase_order_number: Option<String>,
+    #[serde(with = "canonical_id")]
+    pub line_id: Uuid,
+    pub expected_date: Option<String>,
+    pub open: Pieces,
 }
 
 fn status(failure: owner_http::Failure) -> StatusCode {

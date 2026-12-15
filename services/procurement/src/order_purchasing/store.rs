@@ -664,6 +664,56 @@ impl Store {
             .view(today)
     }
 
+    /// When the open lines of these issued purchase orders are due, per (order, line): the
+    /// supplier's confirmed date for the line, else for the order, else the expected date.
+    /// `true` marks a confirmed date. Orders that are not open are left out.
+    pub(crate) async fn due_dates(
+        &self,
+        scope: Scope,
+        ids: &[Uuid],
+    ) -> Result<HashMap<(Uuid, Uuid), (String, bool)>, Failure> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut filter = scoped(scope);
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        filter.insert("_id", doc! {"$in": ids});
+        filter.insert("state", doc! {"$in": ["issued", "partly_received"]});
+        let records: Vec<Record> = self
+            .orders
+            .find(filter)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_collect()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        let mut due = HashMap::new();
+        for record in records {
+            if !record.consistent() {
+                return Err(Failure::Unavailable);
+            }
+            for line in &record.lines {
+                let date = match &record.confirmed {
+                    Some(confirmed) => confirmed
+                        .lines
+                        .iter()
+                        .find(|confirmed| confirmed.line_id == line.line_id)
+                        .map_or(&confirmed.delivery_date, |confirmed| {
+                            &confirmed.delivery_date
+                        })
+                        .clone(),
+                    None => record.expected_date.clone(),
+                };
+                due.insert(
+                    (record.purchase_order_id, line.line_id),
+                    (date, record.confirmed.is_some()),
+                );
+            }
+        }
+        Ok(due)
+    }
+
     /// One page, ordered by purchase order ID, plus one more row if there is a next page.
     pub(crate) async fn list(
         &self,
