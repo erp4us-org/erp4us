@@ -2449,8 +2449,11 @@ for invalid in (
     {"preferred_supplier": {"partner_id": str(uuid4())}},
     {"preferred_supplier": {"partner_id": str(uuid4()), "lead_time_days": 366}},
     {"preferred_supplier": {"partner_id": str(uuid4()), "lead_time_days": 1.5}},
+    {"minimum_stock": {"value": "0", "unit": "EA"}}, {"minimum_stock": {"value": "2.5", "unit": "EA"}},
+    {"minimum_stock": {"value": "5", "unit": "H"}}, {"minimum_stock": 5},
 ):
     assert not set_commercial.is_valid({**commercial_command, **invalid}), invalid
+set_commercial.validate({**commercial_command, "minimum_stock": None})
 assert commercial_operation["responses"]["200"]["content"]["application/json"]["schema"] == {
     "$ref": "../schemas/article-v1.json"}
 article_validator = validator("article-v1.json")
