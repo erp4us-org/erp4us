@@ -27,12 +27,12 @@ All Goal 1 screens exist in the [Workspace UI](https://github.com/erp4us-org/erp
 
 | What | Issues |
 |---|---|
-| Own letterhead and logo on quotation, order confirmation, purchase order and delivery note | [#692](https://github.com/erp4us-org/erp4us/issues/692) (done; PO PDF [#695](https://github.com/erp4us-org/erp4us/issues/695), assistant [#696](https://github.com/erp4us-org/erp4us/issues/696) open) |
+| Own letterhead and logo on quotation, order confirmation, purchase order and delivery note | [#692](https://github.com/erp4us-org/erp4us/issues/692) (done; PO PDF [#695](https://github.com/erp4us-org/erp4us/issues/695) done for purchase orders of orders and stock; assistant [#696](https://github.com/erp4us-org/erp4us/issues/696) open) |
 | Start: import master data (done), set opening stock (done) | [#682](https://github.com/erp4us-org/erp4us/issues/682) [#683](https://github.com/erp4us-org/erp4us/issues/683) |
 | Sell services (installation hours) and propose delivery dates (both done) | [#684](https://github.com/erp4us-org/erp4us/issues/684) [#685](https://github.com/erp4us-org/erp4us/issues/685) |
 | Restock without a sales order, supplier article numbers (both done; printed on the PO PDF with [#695](https://github.com/erp4us-org/erp4us/issues/695), mail matching with [#652](https://github.com/erp4us-org/erp4us/issues/652)) | [#681](https://github.com/erp4us-org/erp4us/issues/681) [#686](https://github.com/erp4us-org/erp4us/issues/686) |
 | Cancel the rest of a partly shipped order (done), serial numbers at shipment | [#680](https://github.com/erp4us-org/erp4us/issues/680) [#687](https://github.com/erp4us-org/erp4us/issues/687) |
-| Company mailbox (IMAP/SMTP) connected in Documents, with "send quotation SQ-… to the customer" (done); next: supplier order confirmations by mail, inbound mail proposals, sending purchase orders by mail | [#712](https://github.com/erp4us-org/erp4us/issues/712) [#689](https://github.com/erp4us-org/erp4us/issues/689) [#652](https://github.com/erp4us-org/erp4us/issues/652) [#661](https://github.com/erp4us-org/erp4us/issues/661) |
+| Company mailbox (IMAP/SMTP) connected in Documents, with "send quotation SQ-… to the customer" and "send purchase order PO-… to the supplier" (done); next: supplier order confirmations by mail, inbound mail proposals | [#712](https://github.com/erp4us-org/erp4us/issues/712) [#689](https://github.com/erp4us-org/erp4us/issues/689) [#652](https://github.com/erp4us-org/erp4us/issues/652) [#661](https://github.com/erp4us-org/erp4us/issues/661) |
 | Commercial rounding as decided in ADR 0009 | [#688](https://github.com/erp4us-org/erp4us/issues/688) |
 | Every action also works without a language model | [#690](https://github.com/erp4us-org/erp4us/issues/690) |
 | Several companies in one installation (done) | [#677](https://github.com/erp4us-org/erp4us/issues/677) |
