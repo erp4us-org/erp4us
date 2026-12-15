@@ -117,9 +117,10 @@ def order(company):
     status, _, created = company.call(SALES, f"{path}/conversion", command(
         expected_revision=3, order_id=str(uuid4()), delivery_date=due), role=SELLER)
     assert status == 201, (company.name, status, created)
-    status, _, confirmed = company.call(SALES, f"{ORDERS}/{created['id']}/confirmation",
-                                        command(expected_revision=1), role=SELLER)
+    status, headers, confirmed = company.call(SALES, f"{ORDERS}/{created['id']}/confirmation",
+                                              command(expected_revision=1), role=SELLER)
     assert status == 200 and confirmed["status"] == "confirmed", (company.name, confirmed)
+    company.number = headers["Sales-Order-Number"]
     company.order, [company.line] = confirmed["id"], [line["id"] for line in confirmed["lines"]]
 
 
@@ -211,16 +212,28 @@ def check_events(company):
 
 
 def check_isolation(company, other):
-    """The other company's people find none of this company's records, and stock stays apart."""
+    """The other company's people find none of this company's records: another tenant's ID gets
+    the same answer as an ID that does not exist. Stock stays apart."""
+    unknown = str(uuid4())
     for origin, path, role in (
-        (SALES, f"{ORDERS}/{company.order}", SELLER),
-        (SALES, f"{ORDERS}/{company.order}/shipments/{company.shipment}/delivery-note", SHIPPER),
-        (PROCUREMENT, f"/v1/procurement/order-purchase-orders/{company.purchase_order}", BUYER),
-        (INVENTORY, f"/v1/inventory/purchase-orders/{company.purchase_order}/receipts", RECEIVER),
-        (INVENTORY, f"/v1/inventory/reservations/{company.order}/{company.line}", RECEIVER),
+        (SALES, f"{ORDERS}/{{order}}", SELLER),
+        (SALES, f"{ORDERS}/{{order}}/shipments/{{shipment}}/delivery-note", SHIPPER),
+        (PROCUREMENT, "/v1/procurement/order-purchase-orders/{purchase_order}", BUYER),
+        (INVENTORY, "/v1/inventory/purchase-orders/{purchase_order}/receipts", RECEIVER),
+        (INVENTORY, "/v1/inventory/reservations/{order}/{line}", RECEIVER),
+        (PROCUREMENT, "/v1/procurement/sales-orders/{order}/availability", BUYER),
+        (INVENTORY, "/v1/inventory/sales-orders/{order}/shipments", SHIPPER),
     ):
-        status, _, _ = other.call(origin, path, role=role)
-        assert status == 404, (other.name, "sees", company.name, path, status)
+        ids = {"order": company.order, "line": company.line, "shipment": company.shipment,
+               "purchase_order": company.purchase_order}
+        foreign = other.call(origin, path.format(**ids), role=role)
+        missing = other.call(origin, path.format(**{key: unknown for key in ids}), role=role)
+        assert foreign[0] == missing[0] and foreign[0] in (404, 422), (
+            other.name, "sees", company.name, path, foreign[0], missing[0])
+        answer = json.dumps(foreign[2], sort_keys=True)
+        for value in ids.values():
+            answer = answer.replace(value, unknown)
+        assert answer == json.dumps(missing[2], sort_keys=True), (path, foreign[2], missing[2])
     for viewer in COMPANIES:
         stock = viewer.get(INVENTORY, f"/v1/inventory/article-stock?sku={MACHINE}", SHIPPER)
         warehouses = {row["warehouse_id"] for row in stock["warehouses"]}
@@ -235,6 +248,23 @@ def check_isolation(company, other):
         assert reservation["warehouse_id"] == SECOND.warehouse, reservation
     else:
         assert reservation["warehouse_id"] != SECOND.warehouse, reservation
+
+
+def directory(company, number):
+    """The company's orders with this number, through the order search."""
+    page = company.get(SALES, f"/v1/sales/order-directory?order_number={number}", SELLER)
+    return [item["order"]["id"] for item in page["items"]]
+
+
+def check_numbers():
+    """Each tenant numbers its own orders from SO-00000001; a number never resolves across tenants."""
+    assert SECOND.number == "SO-00000001", SECOND.number
+    assert directory(SECOND, "SO-00000001") == [SECOND.order]
+    first = directory(FIRST, "SO-00000001")
+    assert len(first) == 1 and SECOND.order not in first, first
+    assert directory(FIRST, FIRST.number) == [FIRST.order]
+    if FIRST.number != SECOND.number:
+        assert directory(SECOND, FIRST.number) == [], FIRST.number
 
 
 def main():
@@ -252,8 +282,9 @@ def main():
     for company, other in ((FIRST, SECOND), (SECOND, FIRST)):
         check_events(company)
         check_isolation(company, other)
+    check_numbers()
     print("Two tenants side by side: quotation → order → purchase → receipt → shipment, "
-          "events on their own tenant subjects, no data across tenants")
+          "events on their own tenant subjects, numbers per tenant, no data across tenants")
 
 
 if __name__ == "__main__":
