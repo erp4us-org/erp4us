@@ -70,7 +70,9 @@ COMPANIES = {
 }
 PARTNER_PREFIX = {"customer": "K", "supplier": "L", "both": "KL"}
 ROLES = {"customer": ["customer"], "supplier": ["supplier"], "both": ["customer", "supplier"]}
-SKU_PREFIX = {"machine": "MCH", "spare_part": "SPR", "bought_in_part": "PRT"}
+SKU_PREFIX = {"machine": "MCH", "spare_part": "SPR", "bought_in_part": "PRT", "service": "SRV"}
+# Work the company does itself, sold per hour: (name, internal cost, sales price) per H.
+SERVICES = [("Installation on site", 58, 95), ("Commissioning", 65, 110), ("Operator training", 50, 85)]
 MARGIN = {"machine": (1.18, 1.42), "spare_part": (1.5, 2.2), "bought_in_part": (1.25, 1.6)}
 
 
@@ -81,8 +83,8 @@ def amount(value):
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def price(value, per="1"):
-    return {"amount": amount(value), "currency": CURRENCY, "per": {"value": per, "unit": UNIT}}
+def price(value, per="1", unit=UNIT):
+    return {"amount": amount(value), "currency": CURRENCY, "per": {"value": per, "unit": unit}}
 
 
 def weighted(rng, pairs):
@@ -201,6 +203,10 @@ def generate(profile_name, words=None):
     start, count = profile["articles"]["bought_in_part"]
     parts("bought_in_part", words["bought_in_parts"], count, start,
           lambda family, a, b: f"{family['name']} {family['a'][a]} {family['b'][b]}")
+    # Services come last and draw nothing at random, so the goods above stay the same.
+    for number, (name, cost, sales) in enumerate(SERVICES, start=5001):
+        articles.append({"sku": f"{SKU_PREFIX['service']}-{number}", "name": name, "kind": "service",
+                         "sales_price": price(sales, unit="H"), "purchase_price": price(cost, unit="H")})
     data = {"partners": partners, "articles": articles, "company": COMPANIES[profile_name]}
     validate(data)
     return data
@@ -291,8 +297,9 @@ def seed(client, data, workers=4):
         status, _ = client.call("PUT", "/v1/company-profile", {"expected_revision": 0, **data["company"]},
                                 expect=(200, 409))
         stats["company_profile_created"] += status == 200
-    status, _ = client.call("POST", "/v1/units:register", {"code": UNIT}, expect=(201, 409))
-    stats["units_created"] += status == 201
+    for unit in (UNIT, "H"):
+        status, _ = client.call("POST", "/v1/units:register", {"code": unit}, expect=(201, 409))
+        stats["units_created"] += status == 201
 
     existing = list_partners(client)
     ids = {}
@@ -380,7 +387,7 @@ def main(argv=None):
     print(f"Profile {summary['profile']}: {summary['partners']} partners "
           f"({summary['customers']} customers, {summary['suppliers']} suppliers), {summary['articles']} articles "
           f"({summary['machine']} machines, {summary['spare_part']} spare parts, "
-          f"{summary['bought_in_part']} bought-in parts)")
+          f"{summary['bought_in_part']} bought-in parts, {summary['service']} services)")
     if not args.dry_run:
         print(f"Created {summary['units_created']} units, {summary['partners_created']} partners, "
               f"{summary['articles_created']} articles, {summary['company_profile_created']} company profiles; added {summary['roles_added']} roles; "
