@@ -1,0 +1,240 @@
+//! Typed read tools the owners publish. Registry asks each configured owner for the tools the
+//! caller may run (`GET /v1/assistant/tools`), offers them to the model and to the exact
+//! questions, runs them with the caller's own credentials, and keeps each conversation's last
+//! result so a follow-up ("the cheapest", "only those in stock") can narrow it.
+use super::super::owner::{Owner, Owners};
+use axum::http::{HeaderValue, StatusCode};
+use erp4us_assistant_tools::{CATALOG_PATH, Catalog, Spec, Table, tool_path};
+use erp4us_identity::Scope;
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const OWNERS: [Owner; 5] = [
+    Owner::MasterData,
+    Owner::Manufacturing,
+    Owner::Inventory,
+    Owner::Sales,
+    Owner::Procurement,
+];
+const MAX_TOOLS: usize = 32;
+const MAX_ROWS: usize = 100;
+/// A conversation's last result is kept this long after it was produced.
+const REMEMBER: Duration = Duration::from_secs(30 * 60);
+const MAX_CONVERSATIONS: usize = 1000;
+
+/// One tool an owner offers to this caller.
+#[derive(Clone)]
+pub(in crate::workspace) struct Offered {
+    pub(super) owner: Owner,
+    pub(super) spec: Spec,
+}
+
+/// The tools the configured owners offer to the caller, each name once. An owner that does
+/// not answer, or answers without a catalog, offers none: the assistant still works without it.
+pub(in crate::workspace) async fn discover(
+    owners: &Owners,
+    scope: Scope,
+    bearer: &HeaderValue,
+) -> Vec<Offered> {
+    let mut offered: Vec<Offered> = Vec::new();
+    for owner in OWNERS.into_iter().filter(|owner| owners.serves(*owner)) {
+        let Ok(Some(data)) = owners.get(owner, CATALOG_PATH, scope, bearer).await else {
+            continue;
+        };
+        let Ok(catalog) = serde_json::from_value::<Catalog>(data) else {
+            continue;
+        };
+        for spec in catalog.tools {
+            if spec.valid()
+                && offered.len() < MAX_TOOLS
+                && !offered.iter().any(|known| known.spec.name == spec.name)
+            {
+                offered.push(Offered { owner, spec });
+            }
+        }
+    }
+    offered
+}
+
+pub(super) fn find<'a>(offered: &'a [Offered], name: &str) -> Option<&'a Offered> {
+    offered.iter().find(|tool| tool.spec.name == name)
+}
+
+/// Run one tool with checked arguments. The owner checks the permission again; its table must
+/// have the declared kind and columns.
+pub(super) async fn run(
+    owners: &Owners,
+    tool: &Offered,
+    arguments: &Value,
+    scope: Scope,
+    bearer: &HeaderValue,
+) -> Result<Table, StatusCode> {
+    let arguments = tool
+        .spec
+        .arguments(arguments)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let data = owners
+        .ask(
+            tool.owner,
+            &tool_path(&tool.spec.name),
+            &Value::Object(arguments),
+            scope,
+            bearer,
+        )
+        .await?
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut table: Table =
+        serde_json::from_value(data).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if table.kind != tool.spec.kind
+        || table.columns != tool.spec.columns
+        || table.query.tool != tool.spec.name
+        || table.rows.len() > MAX_ROWS
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    table.query.service = Some(tool.owner.service().to_owned());
+    Ok(table)
+}
+
+/// The model's description of one tool: name, arguments and what it returns.
+pub(super) fn describe(tool: &Offered) -> String {
+    let parameters: Vec<String> = tool
+        .spec
+        .parameters
+        .iter()
+        .map(|param| {
+            let kind = serde_json::to_value(param.kind)
+                .ok()
+                .and_then(|kind| kind.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let mut text = format!("{} ({kind}", param.name);
+            if param.required {
+                text.push_str(", required");
+            }
+            if !param.choices.is_empty() {
+                text.push_str(": ");
+                text.push_str(&param.choices.join("|"));
+            }
+            text.push_str("): ");
+            text.push_str(&param.description);
+            text
+        })
+        .collect();
+    let columns: Vec<&str> = tool
+        .spec
+        .columns
+        .iter()
+        .map(|column| column.key.as_str())
+        .collect();
+    format!(
+        "{}: {} Arguments: {}. Returns a table of {} rows with {}.",
+        tool.spec.name,
+        tool.spec.description,
+        if parameters.is_empty() {
+            "none".to_owned()
+        } else {
+            parameters.join("; ")
+        },
+        tool.spec.kind,
+        columns.join(", ")
+    )
+}
+
+/// What the assistant can do for this caller, for a question it could not answer.
+#[derive(Serialize)]
+pub(in crate::workspace) struct Capability {
+    tool: String,
+    service: &'static str,
+    description: String,
+}
+
+pub(in crate::workspace) fn capabilities(offered: &[Offered]) -> Vec<Capability> {
+    offered
+        .iter()
+        .map(|tool| Capability {
+            tool: tool.spec.name.clone(),
+            service: tool.owner.service(),
+            description: tool.spec.description.clone(),
+        })
+        .collect()
+}
+
+/// The last result of each conversation, kept in memory for follow-up questions. A restart
+/// forgets them; the person then asks the first question again.
+#[derive(Default)]
+pub(in crate::workspace) struct Memory(Mutex<HashMap<(Uuid, Uuid), (Instant, Table)>>);
+
+impl Memory {
+    pub(in crate::workspace) fn remember(&self, actor: Uuid, session: Uuid, table: Table) {
+        if session.is_nil() {
+            return;
+        }
+        let Ok(mut kept) = self.0.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        kept.retain(|_, (at, _)| now.duration_since(*at) < REMEMBER);
+        if kept.len() >= MAX_CONVERSATIONS
+            && let Some(oldest) = kept
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| *key)
+        {
+            kept.remove(&oldest);
+        }
+        kept.insert((actor, session), (now, table));
+    }
+
+    pub(in crate::workspace) fn recall(&self, actor: Uuid, session: Uuid) -> Option<Table> {
+        if session.is_nil() {
+            return None;
+        }
+        let kept = self.0.lock().ok()?;
+        kept.get(&(actor, session))
+            .filter(|(at, _)| at.elapsed() < REMEMBER)
+            .map(|(_, table)| table.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erp4us_assistant_tools::{Column, ColumnType, Query};
+    use serde_json::Map;
+
+    fn table(tool: &str) -> Table {
+        Table {
+            kind: "article".into(),
+            columns: vec![Column::new("sku", "SKU", ColumnType::Text)],
+            rows: Vec::new(),
+            total: 0,
+            query: Query {
+                service: None,
+                tool: tool.into(),
+                arguments: Map::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn each_conversation_keeps_its_own_last_result() {
+        let memory = Memory::default();
+        let (alice, bob, session) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        memory.remember(alice, session, table("article_search"));
+        memory.remember(alice, session, table("bom_where_used"));
+        assert_eq!(
+            memory.recall(alice, session).map(|t| t.query.tool),
+            Some("bom_where_used".into())
+        );
+        // Another person never sees it, and without a conversation nothing is kept.
+        assert!(memory.recall(bob, session).is_none());
+        memory.remember(alice, Uuid::nil(), table("article_prices"));
+        assert!(memory.recall(alice, Uuid::nil()).is_none());
+    }
+}

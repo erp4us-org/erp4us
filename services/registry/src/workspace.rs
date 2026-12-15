@@ -48,6 +48,8 @@ struct Workspace {
     article_retrieval_fixture: Option<retrieval::Fixtures>,
     requests: Semaphore,
     proposals: proposal::Proposals,
+    /// Each conversation's last typed result, for follow-up questions.
+    memory: assistant::Memory,
 }
 
 impl Workspace {
@@ -154,6 +156,11 @@ enum ResultBody {
     },
     Clarification {
         reason: Clarification,
+        /// Assistant only: the owners' tools this person may use, and questions to ask them.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<assistant::Capability>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        examples: Vec<&'static str>,
     },
     AssistantAnswer {
         source: Source,
@@ -168,7 +175,32 @@ enum ResultBody {
 }
 
 fn clarify(reason: Clarification) -> Json<ResultBody> {
-    Json(ResultBody::Clarification { reason })
+    Json(ResultBody::Clarification {
+        reason,
+        capabilities: Vec::new(),
+        examples: Vec::new(),
+    })
+}
+
+/// An assistant clarification that names what the person can ask instead.
+fn clarify_assistant(reason: Clarification, typed: &[assistant::Offered]) -> Json<ResultBody> {
+    Json(ResultBody::Clarification {
+        reason,
+        capabilities: assistant::capabilities(typed),
+        examples: assistant::lookup_examples(typed),
+    })
+}
+
+impl Goal {
+    /// The conversation key; nil without one, so nothing is remembered.
+    fn session(&self) -> Result<Uuid, StatusCode> {
+        Ok(self
+            .session_id
+            .as_deref()
+            .map(canonical_id)
+            .transpose()?
+            .unwrap_or_default())
+    }
 }
 
 fn ranked_result((evidence, data, empty): (String, Value, bool)) -> ResultBody {
@@ -393,6 +425,43 @@ async fn evaluate(
             answer: Box::new(answer),
         }));
     }
+    // Questions an owner's typed tool answers exactly, and follow-ups on the last result,
+    // need no model.
+    if assistant_mode && let Some(lookup) = assistant::recognize_lookup(question) {
+        if goal.shortage_context.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let session = goal.session()?;
+        let typed = assistant::discover(&workspace.owners, grants.scope, &bearer).await;
+        let previous = workspace.memory.recall(grants.scope.actor, session);
+        if lookup.follows_up() && previous.is_none() {
+            return Ok(clarify_assistant(Clarification::FollowUp, &typed));
+        }
+        let kept = lookup.kept();
+        return match assistant::answer_lookup(
+            lookup,
+            previous.as_ref(),
+            &typed,
+            &workspace.owners,
+            grants.scope,
+            &bearer,
+        )
+        .await?
+        {
+            Ok(answer) => {
+                if let Some(result) = answer.result().filter(|_| kept) {
+                    workspace
+                        .memory
+                        .remember(grants.scope.actor, session, result.clone());
+                }
+                Ok(Json(ResultBody::AssistantAnswer {
+                    source: Source::Deterministic,
+                    answer: Box::new(answer),
+                }))
+            }
+            Err(reason) => Ok(clarify_assistant(reason, &typed)),
+        };
+    }
     // Clear process questions are answered from owner facts without a model.
     if let Some(recognized) =
         assistant::recognize(question).filter(|recognized| recognized.served(&workspace.owners))
@@ -583,12 +652,7 @@ async fn assistant_goal(
     warehouse: Option<Uuid>,
     bearer: &HeaderValue,
 ) -> Result<Json<ResultBody>, StatusCode> {
-    let session = goal
-        .session_id
-        .as_deref()
-        .map(canonical_id)
-        .transpose()?
-        .unwrap_or_default();
+    let session = goal.session()?;
     let shortage = goal
         .shortage_context
         .as_ref()
@@ -600,9 +664,11 @@ async fn assistant_goal(
             })
         })
         .transpose()?;
+    let typed = assistant::discover(&workspace.owners, grants.scope, bearer).await;
     if !goal.allow_model {
-        return Ok(clarify(Clarification::ModelDisabled));
+        return Ok(clarify_assistant(Clarification::ModelDisabled, &typed));
     }
+    let previous = workspace.memory.recall(grants.scope.actor, session);
     let managed;
     let selected = match workspace
         .model
@@ -632,16 +698,23 @@ async fn assistant_goal(
         warehouse,
         shortage,
         bearer,
+        typed: &typed,
+        previous: previous.as_ref(),
     };
     match assistant.run(&workspace.owners, request).await {
         Ok(mut answer) => {
             workspace.propose(grants.scope, &mut answer)?;
+            if let Some(result) = answer.result() {
+                workspace
+                    .memory
+                    .remember(grants.scope.actor, session, result.clone());
+            }
             Ok(Json(ResultBody::AssistantAnswer {
                 source: Source::Model,
                 answer: Box::new(answer),
             }))
         }
-        Err(assistant::Stop::Clarify(reason)) => Ok(clarify(reason)),
+        Err(assistant::Stop::Clarify(reason)) => Ok(clarify_assistant(reason, &typed)),
         Err(assistant::Stop::Status(status)) => Err(status),
     }
 }
@@ -746,6 +819,7 @@ fn router(
         article_retrieval_fixture,
         requests: Semaphore::new(4),
         proposals: proposal::Proposals::default(),
+        memory: assistant::Memory::default(),
     };
     Ok(Router::new()
         .route("/v1/workspace/goals", post(evaluate))

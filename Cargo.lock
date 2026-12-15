@@ -3325,6 +3325,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "erp4us-article-code",
+ "erp4us-assistant-tools",
  "erp4us-identity",
  "erp4us-messaging",
  "erp4us-model-adapter",

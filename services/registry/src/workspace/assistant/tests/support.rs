@@ -72,7 +72,10 @@ pub(super) async fn serve(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'stat
                 let Some(request) = read(&mut socket).await else {
                     return;
                 };
-                recorded.lock().unwrap().push(request.clone());
+                // Tool discovery is not an owner read; tests list only the reads themselves.
+                if request.path != erp4us_assistant_tools::CATALOG_PATH {
+                    recorded.lock().unwrap().push(request.clone());
+                }
                 let reply = handler(&request);
                 tokio::time::sleep(reply.delay).await;
                 let response = format!(
