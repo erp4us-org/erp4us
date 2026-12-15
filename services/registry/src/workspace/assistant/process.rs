@@ -3,7 +3,9 @@
 //! question runs the same typed read tools the model may choose, with the caller's own
 //! credentials, and the answer is composed from the owner facts alone. No model is called.
 use super::{
-    Answer, Grounding, Step, Usage, cite, perform,
+    Answer, Grounding, Step, Usage,
+    actions::{Candidate, Prepared},
+    cite, perform,
     tools::{Context, Invocation, Outcome, Tool, order_number},
 };
 use crate::workspace::{
@@ -17,15 +19,43 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 const MAX_NAME_CHARS: usize = 120;
-const NO_CONTEXT: Context = Context {
+pub(super) const NO_CONTEXT: Context = Context {
     warehouse: None,
     shortage: None,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Language {
+pub(super) enum Language {
     English,
     German,
+}
+
+impl Language {
+    /// The language of free phrasing, for the sentences the gateway writes itself.
+    pub(super) fn guess(text: &str) -> Self {
+        let lower = text.to_lowercase();
+        let german = lower.contains(['ä', 'ö', 'ü', 'ß'])
+            || lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                matches!(
+                    word,
+                    "für"
+                        | "und"
+                        | "der"
+                        | "die"
+                        | "das"
+                        | "auftrag"
+                        | "angebot"
+                        | "bestellung"
+                        | "kunde"
+                        | "kunden"
+                        | "bitte"
+                        | "erstelle"
+                        | "bestelle"
+                        | "liefere"
+                )
+            });
+        if german { Self::German } else { Self::English }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -216,7 +246,7 @@ pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
     })
 }
 
-fn quantity(value: &Value) -> Option<Quantity> {
+pub(super) fn quantity(value: &Value) -> Option<Quantity> {
     serde_json::from_value(value.clone()).ok()
 }
 
@@ -239,13 +269,13 @@ fn sum<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<Quantity> {
     total
 }
 
-fn text(value: &Value) -> Option<&str> {
+pub(super) fn text(value: &Value) -> Option<&str> {
     value
         .as_str()
         .filter(|text| !text.chars().any(char::is_control))
 }
 
-fn part(row: &Value) -> String {
+pub(super) fn part(row: &Value) -> String {
     let sku = text(&row["sku"]).unwrap_or("?");
     match text(&row["product_revision"]) {
         Some(revision) => format!("{sku} {revision}"),
@@ -253,20 +283,49 @@ fn part(row: &Value) -> String {
     }
 }
 
-/// Collects the steps of one exact answer.
-struct Run<'a> {
-    owners: &'a Owners,
-    granted: &'a [Catalog],
-    scope: Scope,
-    bearer: &'a HeaderValue,
-    language: Language,
-    steps: Vec<Step>,
-    missing_permissions: Vec<&'static str>,
-    sentences: Vec<String>,
+/// Collects the steps of one exact answer or prepared command.
+pub(super) struct Run<'a> {
+    pub(super) owners: &'a Owners,
+    pub(super) granted: &'a [Catalog],
+    /// Permissions the caller does not hold, to name what is missing.
+    pub(super) denied: &'a [&'static str],
+    pub(super) scope: Scope,
+    pub(super) bearer: &'a HeaderValue,
+    pub(super) language: Language,
+    pub(super) steps: Vec<Step>,
+    pub(super) missing_permissions: Vec<&'static str>,
+    pub(super) sentences: Vec<String>,
+    pub(super) candidates: Vec<Candidate>,
+    pub(super) prepared: Option<Prepared>,
+}
+
+impl<'a> Run<'a> {
+    pub(super) fn new(
+        owners: &'a Owners,
+        granted: &'a [Catalog],
+        denied: &'a [&'static str],
+        scope: Scope,
+        bearer: &'a HeaderValue,
+        language: Language,
+    ) -> Self {
+        Self {
+            owners,
+            granted,
+            denied,
+            scope,
+            bearer,
+            language,
+            steps: Vec::new(),
+            missing_permissions: Vec::new(),
+            sentences: Vec::new(),
+            candidates: Vec::new(),
+            prepared: None,
+        }
+    }
 }
 
 impl Run<'_> {
-    fn say(&mut self, english: String, german: String) {
+    pub(super) fn say(&mut self, english: String, german: String) {
         self.sentences.push(match self.language {
             Language::English => english,
             Language::German => german,
@@ -290,7 +349,11 @@ impl Run<'_> {
         false
     }
 
-    async fn read(&mut self, tool: Tool, arguments: Value) -> Result<(Outcome, Value), StatusCode> {
+    pub(super) async fn read(
+        &mut self,
+        tool: Tool,
+        arguments: Value,
+    ) -> Result<(Outcome, Value), StatusCode> {
         let number = u8::try_from(self.steps.len() + 1).map_err(|_| StatusCode::BAD_REQUEST)?;
         let (step, data) = perform(
             number,
@@ -322,7 +385,7 @@ impl Run<'_> {
         Ok(read)
     }
 
-    fn refused(&mut self, service: &str) {
+    pub(super) fn refused(&mut self, service: &str) {
         let (english, german) = (
             format!("{service} refused access to part of the answer."),
             format!("{service} hat den Zugriff auf einen Teil der Antwort verweigert."),
@@ -332,13 +395,20 @@ impl Run<'_> {
         }
     }
 
-    fn finish(self) -> Answer {
+    pub(super) fn finish(mut self) -> Answer {
+        let answer = self.sentences.join(" ");
+        if let Some(prepared) = &mut self.prepared {
+            prepared.summary.clone_from(&answer);
+        }
         Answer {
-            answer: Some(self.sentences.join(" ")),
+            answer: Some(answer),
             grounding: Grounding::Verified,
             sources: cite(&self.steps),
             steps: self.steps,
             missing_permissions: self.missing_permissions,
+            candidates: self.candidates,
+            proposal: None,
+            prepared: self.prepared,
             usage: Usage::default(),
         }
     }
@@ -352,16 +422,7 @@ pub(in crate::workspace) async fn answer(
     scope: Scope,
     bearer: &HeaderValue,
 ) -> Result<Answer, StatusCode> {
-    let mut run = Run {
-        owners,
-        granted,
-        scope,
-        bearer,
-        language: recognized.language,
-        steps: Vec::new(),
-        missing_permissions: Vec::new(),
-        sentences: Vec::new(),
-    };
+    let mut run = Run::new(owners, granted, &[], scope, bearer, recognized.language);
     match recognized.question {
         Question::OrderMissing(number) => order_missing(&mut run, &number).await?,
         Question::LatePurchaseOrders => late_purchase_orders(&mut run).await?,
@@ -665,7 +726,7 @@ async fn late_purchase_orders(run: &mut Run<'_>) -> Result<(), StatusCode> {
 }
 
 /// The one Article a name means: an exact name or SKU, or the only match.
-fn chosen<'a>(matches: &'a [Value], wanted: &str) -> Option<&'a Value> {
+pub(super) fn chosen<'a>(matches: &'a [Value], wanted: &str) -> Option<&'a Value> {
     let exact = |key: &str| {
         let mut found = matches.iter().filter(|row| {
             text(&row[key]).is_some_and(|value| value.to_lowercase() == wanted.to_lowercase())

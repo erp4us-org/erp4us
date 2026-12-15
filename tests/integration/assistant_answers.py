@@ -1,10 +1,13 @@
-"""Ask the assistant about the process through the real Registry binary.
+"""Ask the assistant about the process and have it prepare commands, through the real
+Registry binary.
 
 Synthetic Sales, Procurement, Inventory and Master Data owners answer with contract-shaped
-facts and check that every read carries the caller's own bearer and verified scope; the
-Procurement fixture refuses one reader like a real owner would. Exact questions must be
-answered without a model, free phrasing through a loopback model fixture, and every answer
-must name its sources."""
+facts and check that every request carries the caller's own bearer and verified scope; the
+Procurement fixture refuses one reader like a real owner would, and the Inventory fixture
+refuses that reader's commands like an owner whose grant was withdrawn. Exact questions must
+be answered without a model, free phrasing through a loopback model fixture, and every answer
+must name its sources. A prepared command writes nothing until the person confirms it, the
+confirmation is sent once with the person's own token, and the owner's refusal is passed on."""
 import base64
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +31,10 @@ ARTICLE_ID = "9b2c3d4e-5f60-4b7c-8d9e-0f1a2b3c4d5e"
 WAREHOUSE_ID = "9b2c3d4e-5f60-4b7c-8d9e-0f1a2b3c4d5f"
 PROCESS = ["sales.order.read", "procurement.purchase-order.read", "inventory.reservation.read",
            "master-data.article.read"]
+ACTIONS = ["inventory.shipment.write", "procurement.purchase-order.draft.write",
+           "master-data.partner.read"]
+SHIPMENTS = f"/v1/inventory/sales-orders/{ORDER_ID}/shipments"
+PURCHASE_DRAFTS = f"/v1/procurement/sales-orders/{ORDER_ID}/purchase-orders"
 FREE_QUESTION = "Where do we stand with order 42?"
 MODEL_ANSWER = "NM-1000 still waits for 2 EA; 1 EA is on purchase order PO-00000007."
 
@@ -79,6 +86,20 @@ def owner_facts(path, query):
                          "orders": [{"sales_order_id": ORDER_ID, "line_id": LINE_ID, "delivery_date": None,
                                      "needed": each(3), "reserved": each(1), "outstanding": each(2)}],
                          "purchase_orders": []}]}]}
+    if path == SHIPMENTS:
+        return 200, {"sales_order_id": ORDER_ID, "lines": [{
+            "line_id": LINE_ID, "sku": "NM-1000", "product_revision": "A", "ordered": each(3),
+            "shipped": each(0), "ready": each(1), "outstanding": each(2)}], "shipments": []}
+    if path == f"/v1/procurement/sales-orders/{ORDER_ID}/purchase-proposal":
+        return 200, {"sales_order_id": ORDER_ID, "sales_revision": 2, "purchase_orders": [{
+            "supplier": {"id": SUPPLIER_ID, "code": "SUP-WORKS", "name": "Synthetic Works"},
+            "currency": "EUR", "expected_date": "2026-12-29",
+            "total": {"amount": "2400.00", "currency": "EUR"},
+            "lines": [{"sku": "NM-1000", "product_revision": "A", "name": "Linear module",
+                       "quantity": each(1), "unit_price": {"amount": "2400.00", "currency": "EUR",
+                                                           "per": each(1)},
+                       "net": {"amount": "2400.00", "currency": "EUR"}, "lead_time_days": 14}]}],
+            "unresolved": []}
     if path == "/v1/articles:find-by-sku":
         return 200, {"article_id": ARTICLE_ID, "sku": "NM-1000", "name": "Linear module", "revision": 1}
     return 404, {}
@@ -91,12 +112,35 @@ def subject_of(authorization):
 
 @contextmanager
 def owners():
-    """One loopback port for all four owners; Procurement refuses the synthetic reader."""
+    """One loopback port for all four owners; Procurement refuses the synthetic reader's reads
+    and Inventory its commands. A command is recorded once per command_id."""
     seen = []
+    writes = []
 
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
+
+        def reply(self, status, body):
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/problem+json" if status >= 400 else "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
+            assert self.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+            subject = subject_of(self.headers["Authorization"])
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.path in (SHIPMENTS, PURCHASE_DRAFTS), self.path
+            if subject == "synthetic-reader":
+                return self.reply(403, {"type": "about:blank", "title": "Forbidden", "status": 403})
+            replay = any(write[2]["command_id"] == body["command_id"] for write in writes)
+            writes.append((subject, self.path, body))
+            self.reply(200 if replay else 201, {"shipment_id": body["command_id"],
+                                                "delivery_note_number": "DN-00000001"})
 
         def do_GET(self):
             assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
@@ -108,18 +152,13 @@ def owners():
                 status, body = 403, {"type": "about:blank", "title": "Forbidden", "status": 403}
             else:
                 status, body = owner_facts(url.path, parse_qs(url.query))
-            data = json.dumps(body).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/problem+json" if status >= 400 else "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            self.reply(status, body)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield server.server_port, seen
+            yield server.server_port, seen, writes
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -235,6 +274,52 @@ def verify_permissions(port, seen):
     assert len(seen) == before
 
 
+def proposal_call(port, method, path, status, **options):
+    return call(port, status, path, method=method, problem=True, **options)[1]
+
+
+def verify_actions(port, writes):
+    answer = ask(port, "Ship order 42")
+    assert answer["source"] == "deterministic", answer
+    assert answer["answer"] == ("Ship from order SO-00000042: 1 EA NM-1000 A. Still waiting for stock: "
+                                "2 EA NM-1000 A. Inventory gives the shipment the next delivery note number."), answer
+    proposal = answer["proposal"]
+    assert proposal["command"] == "shipment" and proposal["status"] == "pending", proposal
+    assert proposal["request"]["path"] == SHIPMENTS
+    assert proposal["request"]["body"]["lines"] == [{"line_id": LINE_ID, "quantity": each(1)}]
+    # Preparing read only; nothing was written.
+    assert writes == []
+    confirm = proposal["confirm"]
+    # Another person cannot confirm it.
+    proposal_call(port, "POST", confirm, (404,), subject="synthetic-reader")
+    result = proposal_call(port, "POST", confirm, (201,))
+    assert result["replayed"] is False and result["result"]["status"] == 201, result
+    assert writes == [("synthetic-writer", SHIPMENTS, proposal["request"]["body"])], writes
+    # Single use: the recorded answer, no second command.
+    again = proposal_call(port, "POST", confirm, (200,))
+    assert again["replayed"] is True and again["result"] == result["result"], again
+    assert len(writes) == 1
+    assert proposal_call(port, "GET", f"/v1/workspace/proposals/{proposal['id']}", (200,))["status"] == "confirmed"
+
+    # Cancelled before confirmation: nothing is sent.
+    proposal = ask(port, "Order the missing parts for order 42")["proposal"]
+    assert proposal["command"] == "purchase_order_drafts", proposal
+    proposal_call(port, "DELETE", f"/v1/workspace/proposals/{proposal['id']}", (204,))
+    assert proposal_call(port, "POST", proposal["confirm"], (409,))["title"] == "Proposal cancelled"
+    assert len(writes) == 1
+
+    # The owner refuses this person's command: its own 403 is what they get.
+    proposal = ask(port, "Liefere Auftrag 42 aus", subject="synthetic-reader")["proposal"]
+    refused = proposal_call(port, "POST", proposal["confirm"], (403,), subject="synthetic-reader")
+    assert refused == {"type": "about:blank", "title": "Forbidden", "status": 403}, refused
+    assert len(writes) == 1
+
+    # Without the owner's write permission nothing is prepared, and the permission is named.
+    answer = ask(port, "Ship order 42", subject="synthetic-editor")
+    assert "proposal" not in answer, answer
+    assert answer["missing_permissions"] == ["inventory.shipment.write", "inventory.reservation.read"], answer
+
+
 def verify_model(port, prompts, seen):
     answer = ask(port, FREE_QUESTION, allow_model=True)
     assert answer["source"] == "model" and answer["grounding"] == "verified", answer
@@ -258,13 +343,13 @@ def exercise(mongo_uri, directory):
         return [{"tenant_id": identity.TENANT, "organization_id": identity.ORGANIZATION,
                  "permissions": list(permissions)}]
 
-    policy["principals"]["synthetic-writer"]["grants"] = grant(*PROCESS)
-    policy["principals"]["synthetic-reader"]["grants"] = grant(*PROCESS)
+    policy["principals"]["synthetic-writer"]["grants"] = grant(*PROCESS, *ACTIONS)
+    policy["principals"]["synthetic-reader"]["grants"] = grant(*PROCESS, *ACTIONS)
     policy["principals"]["synthetic-editor"]["grants"] = grant("sales.order.read")
     policy_path.write_text(json.dumps(policy))
     config_file = directory / "workspace.json"
     env = env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(config_file)}
-    with owners() as (owner_port, seen), model() as (model_port, prompts):
+    with owners() as (owner_port, seen, writes), model() as (model_port, prompts):
         address = f"127.0.0.1:{owner_port}"
         config = {"master_data": address, "inventory": address, "procurement": address, "sales": address}
         # No model configured at all: exact lookups still answer.
@@ -272,6 +357,7 @@ def exercise(mongo_uri, directory):
         with registry(env) as (port, _):
             verify_exact(port, seen)
             verify_permissions(port, seen)
+            verify_actions(port, writes)
             assert ask(port, FREE_QUESTION, allow_model=True)["reason"] == "model_disabled"
         config["model"] = {
             "scope": {"tenant": identity.TENANT, "organization": identity.ORGANIZATION},
@@ -294,4 +380,5 @@ if __name__ == "__main__":
         TemporaryDirectory(prefix="assistant-answers-") as directory,
     ):
         exercise(uris["registry"], Path(directory))
-    print("Assistant answers: exact lookups without a model, model phrasing, sources and permissions passed")
+    print("Assistant answers and actions: exact lookups without a model, model phrasing, sources, "
+          "permissions, and commands written only on confirmation passed")

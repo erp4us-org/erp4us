@@ -38,6 +38,16 @@ pub(super) enum Catalog {
     PurchaseOrders,
     /// Stock of one article per warehouse, with waiting orders and open purchases.
     ArticleStock,
+    /// Prepare a draft Sales quotation for a customer.
+    QuotationDraft,
+    /// Prepare the conversion of an accepted quotation into a Sales order draft.
+    QuotationConversion,
+    /// Prepare draft purchase orders for the missing parts of a Sales order.
+    PurchaseDrafts,
+    /// Prepare a goods receipt for an issued purchase order.
+    GoodsReceipt,
+    /// Prepare a shipment of what is ready for a Sales order.
+    Shipment,
 }
 
 impl Catalog {
@@ -60,6 +70,36 @@ impl Catalog {
             ],
             Self::PurchaseOrders => &["procurement.purchase-order.read"],
             Self::ArticleStock => &["inventory.reservation.read"],
+            // The owner's write permission first, then the reads that prepare the command.
+            Self::QuotationDraft => &[
+                "sales.quotation.draft.write",
+                "master-data.partner.read",
+                "master-data.article.read",
+                "manufacturing.plan.read",
+            ],
+            Self::QuotationConversion => &[
+                "sales.quotation.convert",
+                "sales.order.draft.create",
+                "sales.quotation.read",
+            ],
+            Self::PurchaseDrafts => &[
+                "procurement.purchase-order.draft.write",
+                "sales.order.read",
+                "procurement.purchase-order.read",
+                "inventory.reservation.read",
+                "master-data.article.read",
+                "master-data.partner.read",
+            ],
+            Self::GoodsReceipt => &[
+                "inventory.purchase-receipt.write",
+                "procurement.purchase-order.read",
+                "inventory.reservation.read",
+            ],
+            Self::Shipment => &[
+                "inventory.shipment.write",
+                "sales.order.read",
+                "inventory.reservation.read",
+            ],
         }
     }
 
@@ -78,7 +118,12 @@ impl Catalog {
             | Self::SalesOrder
             | Self::OrderAvailability
             | Self::PurchaseOrders
-            | Self::ArticleStock => None,
+            | Self::ArticleStock
+            | Self::QuotationDraft
+            | Self::QuotationConversion
+            | Self::PurchaseDrafts
+            | Self::GoodsReceipt
+            | Self::Shipment => None,
         }
     }
 }

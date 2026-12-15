@@ -1519,6 +1519,7 @@ check_measured_planning_contract(yaml.safe_load(manufacturing_v2_path.read_text(
 validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())
+validate_url((ROOT / "openapi/registry-workspace-proposals-v1.yaml").as_uri())
 model_admin_path = ROOT / "openapi/registry-workspace-models-v1.yaml"
 validate_url(model_admin_path.as_uri())
 model_admin = yaml.safe_load(model_admin_path.read_text())

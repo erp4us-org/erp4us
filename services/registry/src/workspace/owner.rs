@@ -101,6 +101,7 @@ pub(super) enum Owner {
     Inventory,
     Sales,
     Procurement,
+    Manufacturing,
 }
 
 impl Owner {
@@ -110,6 +111,7 @@ impl Owner {
             Self::Inventory => "inventory",
             Self::Sales => "sales",
             Self::Procurement => "procurement",
+            Self::Manufacturing => "manufacturing",
         }
     }
 }
@@ -119,6 +121,14 @@ pub(super) struct Owners {
     inventory: SocketAddr,
     procurement: Option<SocketAddr>,
     sales: Option<SocketAddr>,
+    manufacturing: Option<SocketAddr>,
+}
+
+/// An owner's answer to a command, passed through to the person who confirmed it.
+pub(super) struct Delivered {
+    pub(super) status: StatusCode,
+    /// The owner's JSON body; `Null` when it sent none or no JSON.
+    pub(super) body: Value,
 }
 
 pub(super) struct Read {
@@ -144,17 +154,20 @@ impl Owners {
         inventory: SocketAddr,
         procurement: Option<SocketAddr>,
         sales: Option<SocketAddr>,
+        manufacturing: Option<SocketAddr>,
     ) -> Option<Self> {
         [master_data, inventory]
             .into_iter()
             .chain(procurement)
             .chain(sales)
+            .chain(manufacturing)
             .all(|address| address.ip().is_loopback() && address.port() != 0)
             .then_some(Self {
                 master_data,
                 inventory,
                 procurement,
                 sales,
+                manufacturing,
             })
     }
 
@@ -164,6 +177,7 @@ impl Owners {
             Owner::Inventory => Some(self.inventory),
             Owner::Sales => self.sales,
             Owner::Procurement => self.procurement,
+            Owner::Manufacturing => self.manufacturing,
         }
     }
 
@@ -339,6 +353,58 @@ impl Owners {
         }
     }
 
+    /// An authorized read of an owner list that is a bare JSON array, as `{"items": [...]}`.
+    pub(super) async fn get_items(
+        &self,
+        owner: Owner,
+        path: &str,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<Option<Value>, StatusCode> {
+        let target = self.address(owner).ok_or(UNAVAILABLE)?;
+        let request = scoped(target, Request::get(path), Bytes::new(), scope, bearer)?;
+        let (status, body) = timeout(OWNER_TIMEOUT, deliver(target, request))
+            .await
+            .map_err(|_| UNAVAILABLE)??;
+        match status {
+            StatusCode::OK => match body {
+                Value::Array(items) => Ok(Some(serde_json::json!({"items": items}))),
+                _ => Err(UNAVAILABLE),
+            },
+            StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::CONFLICT
+            | StatusCode::UNPROCESSABLE_ENTITY => Err(status),
+            _ => Err(UNAVAILABLE),
+        }
+    }
+
+    /// Send one confirmed command to its owner with the confirming person's own bearer and
+    /// scope. Every definite answer of the owner is returned as it is; `Err` means the
+    /// outcome is unknown (no connection, timeout or a server error), so the same command
+    /// may be sent again.
+    pub(super) async fn send(
+        &self,
+        owner: Owner,
+        path: &str,
+        body: &Value,
+        scope: Scope,
+        bearer: &HeaderValue,
+    ) -> Result<Delivered, StatusCode> {
+        let target = self.address(owner).ok_or(UNAVAILABLE)?;
+        let body = serde_json::to_vec(body).map_err(|_| UNAVAILABLE)?;
+        let request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        let request = scoped(target, request, body.into(), scope, bearer)?;
+        let (status, body) = timeout(OWNER_TIMEOUT, deliver(target, request))
+            .await
+            .map_err(|_| UNAVAILABLE)??;
+        if status.is_server_error() || !(status.is_success() || status.is_client_error()) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(Delivered { status, body })
+    }
+
     pub(super) fn read(&self, intent: Intent, warehouse: Option<Uuid>) -> Option<Read> {
         fn query(key: &str, value: &str) -> String {
             form_urlencoded::Serializer::new(String::new())
@@ -402,6 +468,23 @@ impl Read {
     }
 }
 
+fn scoped(
+    target: SocketAddr,
+    request: hyper::http::request::Builder,
+    body: Bytes,
+    scope: Scope,
+    bearer: &HeaderValue,
+) -> Result<Request<Full<Bytes>>, StatusCode> {
+    request
+        .header(header::HOST, target.to_string())
+        .header(header::CONNECTION, "close")
+        .header(header::AUTHORIZATION, bearer)
+        .header(TENANT_HEADER, scope.tenant.to_string())
+        .header(ORGANIZATION_HEADER, scope.organization.to_string())
+        .body(Full::new(body))
+        .map_err(|_| UNAVAILABLE)
+}
+
 async fn observe(
     target: SocketAddr,
     request: hyper::http::request::Builder,
@@ -409,17 +492,41 @@ async fn observe(
     scope: Scope,
     bearer: &HeaderValue,
 ) -> Result<Value, StatusCode> {
-    let request = request
-        .header(header::HOST, target.to_string())
-        .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, bearer)
-        .header(TENANT_HEADER, scope.tenant.to_string())
-        .header(ORGANIZATION_HEADER, scope.organization.to_string())
-        .body(Full::new(body))
-        .map_err(|_| UNAVAILABLE)?;
+    let request = scoped(target, request, body, scope, bearer)?;
     timeout(OWNER_TIMEOUT, exchange(target, request))
         .await
         .map_err(|_| UNAVAILABLE)?
+}
+
+/// One exchange whose status and JSON body (or `Null`) are returned whatever the status.
+async fn deliver(
+    target: SocketAddr,
+    request: Request<Full<Bytes>>,
+) -> Result<(StatusCode, Value), StatusCode> {
+    let stream = TcpStream::connect(target).await.map_err(|_| UNAVAILABLE)?;
+    let (mut client, connection) = http1::Builder::new()
+        .max_buf_size(16 * 1024)
+        .handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    let mut connection_task = JoinSet::new();
+    connection_task.spawn(connection);
+    let response = client
+        .send_request(request)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    let status = response.status();
+    let bytes = Limited::new(response.into_body(), MAX_OWNER_BYTES)
+        .collect()
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    Ok((status, body))
 }
 
 async fn exchange(target: SocketAddr, request: Request<Full<Bytes>>) -> Result<Value, StatusCode> {

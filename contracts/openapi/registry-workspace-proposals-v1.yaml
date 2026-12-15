@@ -1,0 +1,138 @@
+openapi: 3.1.0
+info:
+  title: Workspace assistant proposals
+  version: 1.0.0
+  description: >
+    Commands the assistant prepared in answer to a workspace goal (mode assistant_v1): a draft
+    Sales quotation, a Sales order from an accepted quotation, draft purchase orders for the
+    missing parts of an order, a goods receipt and a shipment. A goal answer carries the stored
+    proposal in its proposal field; nothing is written to an owner before it is confirmed. A
+    proposal is bound to the verified tenant, organization and actor that asked; any other
+    caller gets 404. Confirming sends the stored owner request with the confirming person's own
+    bearer, so the owner applies its own permission and validation checks; its answer is passed
+    through, problems as the owner's application/problem+json. A proposal executes once: a
+    repeated confirmation returns the recorded answer. Pending proposals expire after 15 minutes
+    and are kept for an hour after that. Errors of this API are application/problem+json.
+security:
+  - bearer: []
+paths:
+  /v1/workspace/proposals/{proposalId}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ProposalId'
+    get:
+      operationId: getWorkspaceProposal
+      responses:
+        '200':
+          description: The proposal and its status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Proposal' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: cancelWorkspaceProposal
+      description: Cancels a pending proposal; cancelling again is a no-op.
+      responses:
+        '204': { description: Cancelled }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+  /v1/workspace/proposals/{proposalId}/confirmation:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ProposalId'
+    post:
+      operationId: confirmWorkspaceProposal
+      description: >
+        Sends the stored owner request. 201 or 200 is the owner's success (200 also for a
+        repeated confirmation, with replayed true). 403, 404, 409, 422 and other client errors
+        from the owner are its own problem bodies and final for the proposal. 409 from this API
+        means cancelled or being confirmed, 410 expired. 503 means the outcome is unknown;
+        confirming again sends the same command ID, which the owner applies at most once.
+      responses:
+        '200':
+          description: The recorded answer of an earlier confirmation, or the owner's replay.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Confirmed' }
+        '201':
+          description: The owner executed the command.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Confirmed' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '410': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  parameters:
+    Tenant: { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+    Organization: { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+    ProposalId: { in: path, name: proposalId, required: true, schema: { type: string, format: uuid } }
+  responses:
+    Problem:
+      description: RFC 9457 problem details.
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [type, title, status]
+            properties:
+              type: { type: string }
+              title: { type: string }
+              status: { type: integer }
+              detail: { type: string }
+  schemas:
+    Proposal:
+      type: object
+      additionalProperties: false
+      required: [id, command, status, summary, details, request, permission, expires_at, confirm]
+      properties:
+        id: { type: string, format: uuid }
+        command:
+          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment]
+        status: { enum: [pending, expired, confirming, confirmed, rejected, cancelled] }
+        summary: { type: string, description: 'What confirming does, in the language of the question.' }
+        details:
+          type: object
+          description: The facts of the summary (customer or supplier, lines with quantities and prices, totals) as the owners reported them.
+        request:
+          type: object
+          additionalProperties: false
+          required: [service, method, path, body]
+          description: The exact owner request a confirmation sends; the body carries a fresh command or record ID.
+          properties:
+            service: { enum: [sales, procurement, inventory] }
+            method: { const: POST }
+            path: { type: string }
+            body: { type: object }
+        permission: { type: string, description: The owner's write permission it checks. }
+        expires_at: { type: string, format: date-time }
+        confirm: { type: string, description: Path of the confirmation. }
+    Confirmed:
+      type: object
+      additionalProperties: false
+      required: [proposal, replayed, result]
+      properties:
+        proposal: { $ref: '#/components/schemas/Proposal' }
+        replayed: { type: boolean }
+        result:
+          type: object
+          additionalProperties: false
+          required: [service, status, body]
+          properties:
+            service: { type: string }
+            status: { type: integer }
+            body: { description: The owner's response body. }

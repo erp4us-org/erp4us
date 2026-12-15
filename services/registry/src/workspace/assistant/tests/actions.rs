@@ -1,0 +1,443 @@
+//! Commands through the real gateway, identity and owner client: the assistant prepares,
+//! nothing is written before the person confirms, and the confirmation is the person's own
+//! request to the owner, sent once.
+use super::support::{Mock, Reply, completion, exchange, serve};
+use super::{BEARER, Gateway, ORGANIZATION, Setup, TENANT, scripted, tool};
+use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use uuid::Uuid;
+
+const CUSTOMER_ID: &str = "00000000-0000-4000-8000-0000000000b1";
+const OTHER_CUSTOMER_ID: &str = "00000000-0000-4000-8000-0000000000b2";
+const ARTICLE_ID: &str = "00000000-0000-4000-8000-0000000000a1";
+const QUOTATION_ID: &str = "00000000-0000-4000-8000-0000000000e1";
+const ORDER_ID: &str = "00000000-0000-4000-8000-0000000000c1";
+const LINE_ID: &str = "00000000-0000-4000-8000-0000000000c2";
+const SUPPLIER_ID: &str = "00000000-0000-4000-8000-0000000000b9";
+const PURCHASE_ORDER_ID: &str = "00000000-0000-4000-8000-0000000000d1";
+const PURCHASE_LINE_ID: &str = "00000000-0000-4000-8000-0000000000d2";
+const WRITERS: [&str; 15] = [
+    "sales.quotation.draft.write",
+    "sales.quotation.read",
+    "sales.quotation.convert",
+    "sales.order.draft.create",
+    "sales.order.read",
+    "master-data.partner.read",
+    "master-data.article.read",
+    "manufacturing.plan.read",
+    "procurement.purchase-order.draft.write",
+    "procurement.purchase-order.read",
+    "inventory.reservation.read",
+    "inventory.purchase-receipt.write",
+    "inventory.shipment.write",
+    "inventory.stock-threshold.read",
+    "inventory.material-plan.read",
+];
+const WRITES: [&str; 5] = [
+    "/v1/sales/quotations",
+    "/v1/sales/quotations/00000000-0000-4000-8000-0000000000e1/conversion",
+    "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/purchase-orders",
+    "/v1/inventory/purchase-orders/00000000-0000-4000-8000-0000000000d1/receipts",
+    "/v1/inventory/sales-orders/00000000-0000-4000-8000-0000000000c1/shipments",
+];
+
+fn each(value: u32) -> Value {
+    json!({"value": value.to_string(), "unit": "EA"})
+}
+
+fn eur(amount: &str) -> Value {
+    json!({"amount": amount, "currency": "EUR"})
+}
+
+fn read(seen: &super::support::Seen) -> (u16, Value) {
+    let body: Value = serde_json::from_str(&seen.body).unwrap_or(Value::Null);
+    match seen.path.as_str() {
+        "/v1/partners:search" => {
+            let mut matches = vec![json!({"id": CUSTOMER_ID, "code": "CUST-SYN",
+                "name": "Synthetic Works", "roles": ["customer"]})];
+            if body["query"] == "works" {
+                matches.push(json!({"id": OTHER_CUSTOMER_ID, "code": "CUST-OTH",
+                    "name": "Other Works", "roles": ["customer"]}));
+            }
+            (200, json!({"matches": matches, "truncated": false}))
+        }
+        "/v1/articles:search" => (
+            200,
+            json!({"matches": [{"article_id": ARTICLE_ID, "sku": "NM-1000", "name": "Machine NM"}],
+                   "truncated": false}),
+        ),
+        "/v1/partners/00000000-0000-4000-8000-0000000000b1" => (
+            200,
+            json!({"id": CUSTOMER_ID, "code": "CUST-SYN", "name": "Synthetic Works"}),
+        ),
+        "/v1/articles/00000000-0000-4000-8000-0000000000a1" => (
+            200,
+            json!({"article_id": ARTICLE_ID, "sku": "NM-1000", "name": "Machine NM", "revision": 1}),
+        ),
+        "/v1/manufacturing/products" => (
+            200,
+            json!([{"sku": "NM-1000", "name": "Machine NM", "revision": "A", "price_eur": "1200.00"},
+                   {"sku": "NM-2000", "name": "Spare", "revision": "B", "price_eur": "5.00"}]),
+        ),
+        "/v1/sales/quotations?quotation_number=SQ-00000012&limit=1" => (
+            200,
+            json!({"items": [{"id": QUOTATION_ID, "revision": 4, "status": "accepted",
+                "quotation_number": "SQ-00000012", "offer": {
+                    "customer": {"id": CUSTOMER_ID, "revision": 1, "code": "CUST-SYN",
+                                 "name": "Synthetic Works", "profile": {}},
+                    "lines": [{"id": LINE_ID, "sku": "NM-1000", "product_revision": "A",
+                               "name": "Machine NM", "quantity": each(2),
+                               "unit_price": {"amount": "1200.00", "currency": "EUR",
+                                              "per": each(1)},
+                               "net": eur("2400.00")}],
+                    "currency": "EUR", "subtotal": eur("2400.00"), "total": eur("2400.00")}}],
+                "next_after": null}),
+        ),
+        "/v1/sales/order-directory/combined?order_number=SO-00000042" => (
+            200,
+            json!({"items": [{"kind": "legacy", "order_number": "SO-00000042", "order": {
+                "id": ORDER_ID, "status": "confirmed", "lines": []}}], "next_after": null}),
+        ),
+        "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/purchase-proposal" => (
+            200,
+            json!({"sales_order_id": ORDER_ID, "sales_revision": 2, "purchase_orders": [{
+                "supplier": {"id": SUPPLIER_ID, "code": "SUP-WORKS", "name": "Synthetic Supply"},
+                "currency": "EUR", "expected_date": "2026-12-29", "total": eur("40.00"),
+                "lines": [{"sku": "NM-2000", "product_revision": "B", "name": "Spare",
+                           "quantity": each(4), "unit_price": {"amount": "10.00",
+                           "currency": "EUR", "per": each(1)}, "net": eur("40.00"),
+                           "lead_time_days": 14}]}],
+                "unresolved": [{"sku": "NM-3000", "product_revision": null, "name": null,
+                                "missing": each(1), "reason": "no_preferred_supplier"}]}),
+        ),
+        "/v1/procurement/order-purchase-orders?purchase_order_number=PO-00000007&limit=1" => (
+            200,
+            json!({"items": [{"purchase_order_id": PURCHASE_ORDER_ID,
+                "purchase_order_number": "PO-00000007", "sales_order_id": ORDER_ID,
+                "state": "issued", "supplier": {"id": SUPPLIER_ID, "code": "SUP-WORKS",
+                "name": "Synthetic Supply"}}], "next_cursor": null}),
+        ),
+        "/v1/inventory/purchase-orders/00000000-0000-4000-8000-0000000000d1/receipts" => (
+            200,
+            json!({"purchase_order_id": PURCHASE_ORDER_ID, "purchase_order_number": "PO-00000007",
+                "sales_order_id": ORDER_ID, "state": "open", "expected_date": "2026-12-29",
+                "lines": [{"line_id": PURCHASE_LINE_ID, "sku": "NM-2000", "product_revision": "B",
+                           "ordered": each(4), "received": each(1), "open": each(3)}],
+                "receipts": []}),
+        ),
+        "/v1/inventory/sales-orders/00000000-0000-4000-8000-0000000000c1/shipments" => (
+            200,
+            json!({"sales_order_id": ORDER_ID, "lines": [{"line_id": LINE_ID, "sku": "NM-1000",
+                "product_revision": "A", "ordered": each(3), "shipped": each(0),
+                "ready": each(2), "outstanding": each(1)}], "shipments": []}),
+        ),
+        _ => (404, json!({})),
+    }
+}
+
+/// Owner fixture: reads answer from facts; writes record a command, or are refused.
+async fn owners(refuse: Arc<AtomicBool>) -> Mock {
+    serve(move |seen| {
+        if seen.method == "POST" && WRITES.contains(&seen.path.as_str()) {
+            if refuse.load(Ordering::SeqCst) {
+                return Reply::json(
+                    403,
+                    &json!({"type": "about:blank", "title": "Forbidden", "status": 403,
+                            "detail": "Missing grant"}),
+                );
+            }
+            let body: Value = serde_json::from_str(&seen.body).unwrap();
+            return Reply::json(201, &json!({"recorded": body}));
+        }
+        let (status, body) = read(seen);
+        Reply::json(status, &body)
+    })
+    .await
+}
+
+fn config(owner: &Mock, model: Option<Value>) -> Value {
+    let mut config = json!({
+        "master_data": owner.addr, "inventory": owner.addr, "procurement": owner.addr,
+        "sales": owner.addr, "manufacturing": owner.addr
+    });
+    if let Some(model) = model {
+        config["model"] = model;
+    }
+    config
+}
+
+fn writes(owner: &Mock) -> Vec<super::support::Seen> {
+    owner
+        .requests()
+        .into_iter()
+        .filter(|seen| seen.method == "POST" && WRITES.contains(&seen.path.as_str()))
+        .collect()
+}
+
+async fn call(gateway: &Gateway, method: &str, path: &str, tenant: Uuid) -> (u16, Value) {
+    let (tenant, organization) = (tenant.to_string(), ORGANIZATION.to_string());
+    exchange(
+        gateway.addr,
+        method,
+        path,
+        &[
+            ("authorization", BEARER),
+            ("x-erp4us-tenant", &tenant),
+            ("x-erp4us-organization", &organization),
+        ],
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn each_command_is_prepared_from_owner_facts_and_nothing_is_written() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let cases = [
+        (
+            "Create a quotation for 2 machines for customer Synthetic Works",
+            "sales_quotation",
+            WRITES[0],
+            "Create a draft quotation for Synthetic Works (CUST-SYN): 2 EA NM-1000 A Machine NM \
+             at 1200.00 EUR = 2400.00 EUR. Total 2400.00 EUR at today's catalog prices; Sales \
+             prices the draft when it saves it.",
+        ),
+        (
+            "Convert quotation SQ-00000012 into an order",
+            "sales_order_from_quotation",
+            WRITES[1],
+            "Create a draft Sales order from quotation SQ-00000012 for Synthetic Works \
+             (CUST-SYN): 2 EA NM-1000 A Machine NM = 2400.00 EUR. Total 2400.00 EUR. The order \
+             still needs to be confirmed.",
+        ),
+        (
+            "Order the missing parts for order 42",
+            "purchase_order_drafts",
+            WRITES[2],
+            "Create 1 draft purchase order for the missing parts of order SO-00000042: from \
+             Synthetic Supply (SUP-WORKS): 4 EA NM-2000 B = 40.00 EUR, total 40.00 EUR, \
+             expected 2026-12-29. Not proposed: NM-3000 1 EA (no preferred supplier). \
+             Procurement computes the proposal again when you confirm; no supplier is contacted.",
+        ),
+        (
+            "Receive purchase order PO-00000007",
+            "goods_receipt",
+            WRITES[3],
+            "Book the goods receipt of everything still open on purchase order PO-00000007 from \
+             Synthetic Supply (SUP-WORKS): 3 EA NM-2000 B. Inventory adds it to stock and fills \
+             waiting reservations.",
+        ),
+        (
+            "Liefere Auftrag 42 aus",
+            "shipment",
+            WRITES[4],
+            "Aus Auftrag SO-00000042 liefern: 2 EA NM-1000 A. Wartet noch auf Ware: 1 EA \
+             NM-1000 A. Das Lager vergibt die nächste Lieferscheinnummer.",
+        ),
+    ];
+    for (text, command, path, summary) in cases {
+        let (status, body) = gateway.ask(text).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["kind"], "assistant_answer", "{body}");
+        assert_eq!(body["source"], "deterministic");
+        assert_eq!(body["answer"], summary, "{text}");
+        let proposal = &body["proposal"];
+        assert_eq!(proposal["command"], command, "{body}");
+        assert_eq!(proposal["status"], "pending");
+        assert_eq!(proposal["summary"], summary);
+        assert_eq!(proposal["request"]["method"], "POST");
+        assert_eq!(proposal["request"]["path"], path);
+        assert!(!body["sources"].as_array().unwrap().is_empty(), "{body}");
+        assert!(!body.to_string().contains(&TENANT.to_string()));
+    }
+    // Preparing only reads: no owner command was sent.
+    assert!(writes(&owner).is_empty());
+    for seen in owner.requests() {
+        assert_eq!(seen.headers["authorization"], BEARER);
+    }
+}
+
+#[tokio::test]
+async fn confirming_sends_the_exact_request_once_with_the_persons_own_credentials() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let (_, body) = gateway.ask("Ship order 42").await;
+    let proposal = body["proposal"].clone();
+    let id = proposal["id"].as_str().unwrap();
+    let confirmation = format!("/v1/workspace/proposals/{id}/confirmation");
+    assert_eq!(proposal["confirm"], confirmation);
+    assert_eq!(
+        proposal["request"]["body"]["lines"],
+        json!([{"line_id": LINE_ID, "quantity": each(2)}])
+    );
+    // Another scope does not see the proposal and cannot confirm it.
+    let other = Uuid::from_u128(77);
+    assert_eq!(call(&gateway, "POST", &confirmation, other).await.0, 404);
+    assert!(writes(&owner).is_empty());
+
+    let (status, result) = call(&gateway, "POST", &confirmation, TENANT).await;
+    assert_eq!(status, 201, "{result}");
+    assert_eq!(result["replayed"], false);
+    assert_eq!(result["proposal"]["status"], "confirmed");
+    assert_eq!(result["result"]["service"], "inventory");
+    assert_eq!(
+        result["result"]["body"]["recorded"],
+        proposal["request"]["body"]
+    );
+    let sent = writes(&owner);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].headers["authorization"], BEARER);
+    assert_eq!(sent[0].headers["x-erp4us-tenant"], TENANT.to_string());
+    assert_eq!(
+        sent[0].headers["x-erp4us-organization"],
+        ORGANIZATION.to_string()
+    );
+    let body: Value = serde_json::from_str(&sent[0].body).unwrap();
+    assert_eq!(body, proposal["request"]["body"]);
+
+    // Single use: a repeat returns the recorded answer without a second command.
+    let (status, again) = call(&gateway, "POST", &confirmation, TENANT).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["result"], result["result"]);
+    assert_eq!(writes(&owner).len(), 1);
+    let path = format!("/v1/workspace/proposals/{id}");
+    assert_eq!(
+        call(&gateway, "GET", &path, TENANT).await.1["status"],
+        "confirmed"
+    );
+    assert_eq!(call(&gateway, "DELETE", &path, TENANT).await.0, 409);
+
+    // A cancelled proposal cannot be confirmed.
+    let (_, body) = gateway.ask("Ship order 42").await;
+    let id = body["proposal"]["id"].as_str().unwrap();
+    let path = format!("/v1/workspace/proposals/{id}");
+    assert_eq!(call(&gateway, "DELETE", &path, TENANT).await.0, 204);
+    let (status, problem) = call(&gateway, "POST", &format!("{path}/confirmation"), TENANT).await;
+    assert_eq!(status, 409);
+    assert_eq!(problem["title"], "Proposal cancelled");
+    assert_eq!(writes(&owner).len(), 1);
+    assert_eq!(
+        call(&gateway, "GET", "/v1/workspace/proposals/not-an-id", TENANT)
+            .await
+            .0,
+        404
+    );
+}
+
+#[tokio::test]
+async fn the_owners_refusal_is_passed_through() {
+    let refuse = Arc::new(AtomicBool::new(true));
+    let owner = owners(refuse.clone()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let (_, body) = gateway.ask("Receive purchase order 7").await;
+    let id = body["proposal"]["id"].as_str().unwrap();
+    let confirmation = format!("/v1/workspace/proposals/{id}/confirmation");
+    let (status, problem) = call(&gateway, "POST", &confirmation, TENANT).await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        problem,
+        json!({"type": "about:blank", "title": "Forbidden", "status": 403, "detail": "Missing grant"})
+    );
+    // The owner's answer is final for this proposal.
+    refuse.store(false, Ordering::SeqCst);
+    assert_eq!(call(&gateway, "POST", &confirmation, TENANT).await.0, 403);
+    assert_eq!(writes(&owner).len(), 1);
+    let path = format!("/v1/workspace/proposals/{id}");
+    assert_eq!(
+        call(&gateway, "GET", &path, TENANT).await.1["status"],
+        "rejected"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_permission_is_named_and_names_never_guess() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(
+        &["sales.order.read", "master-data.article.read"],
+        config(&owner, None),
+        None,
+    )
+    .await;
+    let (status, body) = gateway.ask("Ship order 42").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["answer"],
+        "You may not ship orders; you are missing inventory.shipment.write, inventory.reservation.read."
+    );
+    assert_eq!(
+        body["missing_permissions"],
+        json!(["inventory.shipment.write", "inventory.reservation.read"])
+    );
+    assert!(body.get("proposal").is_none());
+    assert_eq!(owner.count(), 0);
+
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let (_, body) = gateway
+        .ask("Create a quotation for 2 machines for customer works")
+        .await;
+    assert!(body.get("proposal").is_none(), "{body}");
+    assert_eq!(
+        body["answer"],
+        "Several customers match \"works\": CUST-SYN (Synthetic Works), CUST-OTH (Other Works). \
+         Ask again with the exact one."
+    );
+    assert_eq!(body["candidates"][1]["id"], OTHER_CUSTOMER_ID);
+}
+
+#[tokio::test]
+async fn the_model_proposes_free_phrasing_with_ids_it_has_read() {
+    let owner = owners(Arc::default()).await;
+    let model = scripted(vec![
+        tool(
+            "partner_search",
+            &json!({"role": "customer", "query": "Synthetic Works"}),
+        ),
+        tool("article_search", &json!({"query": "machine"})),
+        completion(
+            &json!({"action": "propose", "command": "propose_quotation", "arguments": {
+                "customer_id": CUSTOMER_ID,
+                "lines": [{"article_id": ARTICLE_ID, "quantity": 2}]}})
+            .to_string(),
+            Some((300, 20)),
+        ),
+    ])
+    .await;
+    let setup = Setup::new();
+    let gateway = Gateway::start_with_config(
+        &WRITERS,
+        config(&owner, Some(setup.model(model.addr))),
+        None,
+    )
+    .await;
+    let (status, body) = gateway
+        .ask("Synthetic Works wants two of our machines, please prepare an offer")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["source"], "model");
+    assert_eq!(body["proposal"]["command"], "sales_quotation", "{body}");
+    assert_eq!(
+        body["proposal"]["request"]["body"]["offer"]["lines"],
+        json!([{"sku": "NM-1000", "product_revision": "A", "quantity": each(2)}])
+    );
+    let request: Value = serde_json::from_str(&model.requests()[0].body).unwrap();
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("propose_shipment") && !system.contains("sales_products"));
+    assert!(writes(&owner).is_empty());
+
+    // A command phrase with no permission to prepare anything never reaches the model.
+    let model = scripted(vec![]).await;
+    let gateway = Gateway::start_with_config(
+        &["master-data.article.read"],
+        config(&owner, Some(setup.model(model.addr))),
+        None,
+    )
+    .await;
+    let (_, body) = gateway.ask("Please reorder motors for me").await;
+    assert_eq!(super::reason(&body), "reorder");
+    assert_eq!(model.count(), 0);
+}

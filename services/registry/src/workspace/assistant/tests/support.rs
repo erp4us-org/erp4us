@@ -14,6 +14,7 @@ use tokio::{
 
 #[derive(Clone)]
 pub(super) struct Seen {
+    pub(super) method: String,
     pub(super) path: String,
     pub(super) headers: HashMap<String, String>,
     pub(super) body: String,
@@ -103,7 +104,9 @@ async fn read(socket: &mut TcpStream) -> Option<Seen> {
     };
     let head = String::from_utf8(buffer[..end].to_vec()).ok()?;
     let mut lines = head.lines();
-    let path = lines.next()?.split(' ').nth(1)?.to_owned();
+    let mut start = lines.next()?.split(' ');
+    let method = start.next()?.to_owned();
+    let path = start.next()?.to_owned();
     let headers: HashMap<String, String> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_owned()))
@@ -121,6 +124,7 @@ async fn read(socket: &mut TcpStream) -> Option<Seen> {
         buffer.extend_from_slice(&chunk[..read]);
     }
     Some(Seen {
+        method,
         path,
         headers,
         body: String::from_utf8(buffer[end..end + length].to_vec()).ok()?,
@@ -185,7 +189,7 @@ pub(super) async fn get(gateway: SocketAddr, path: &str, headers: &[(&str, &str)
     exchange(gateway, "GET", path, headers, None).await
 }
 
-async fn exchange(
+pub(super) async fn exchange(
     gateway: SocketAddr,
     method: &str,
     path: &str,

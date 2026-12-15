@@ -20,6 +20,7 @@ use support::{Mock, Reply, action, completion, finish, get, model as scripted, o
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+mod actions;
 mod process;
 mod retrieval;
 mod shared_budget;

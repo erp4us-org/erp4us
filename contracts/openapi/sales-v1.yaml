@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 4.1.0
+  version: 4.2.0
   description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities, EUR unit prices per 1 EA, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every line. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
@@ -26,11 +26,14 @@ paths:
         default: { $ref: '#/components/responses/QuotationFailure' }
     get:
       operationId: listSalesQuotations
-      description: Requires sales.quotation.read. The exclusive cursor sorts by quotation UUID within the verified scope.
+      description: Requires sales.quotation.read. The exclusive cursor sorts by quotation UUID within the verified scope. quotation_number selects the one issued quotation with that number (an empty page if there is none).
       parameters:
         - in: query
           name: after
           schema: { $ref: '#/components/schemas/DirectoryUuid' }
+        - in: query
+          name: quotation_number
+          schema: { $ref: '#/components/schemas/QuotationNumber' }
         - in: query
           name: limit
           schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
