@@ -234,7 +234,20 @@ impl Access {
                 members,
             })
             .collect();
-        let mut data = serde_json::to_vec_pretty(&model::principals(&companies))
+        let principals = model::principals(&companies);
+        if principals["principals"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty)
+        {
+            // Nobody has a role yet (no first administrator in the policy): leave the
+            // policy's principals in charge rather than lock everyone out.
+            tracing::warn!(
+                event = "access_no_members",
+                "No user has a role yet; the identity policy's principals stay in effect"
+            );
+            return Ok(());
+        }
+        let mut data = serde_json::to_vec_pretty(&principals)
             .map_err(|_| invalid("Cannot encode principals"))?;
         data.push(b'\n');
         let mut written = self

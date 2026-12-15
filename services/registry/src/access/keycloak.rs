@@ -256,7 +256,15 @@ impl Keycloak {
     }
 
     pub(crate) async fn set_enabled(&self, id: Uuid, enabled: bool) -> Result<(), Failure> {
-        let body = json!({ "enabled": enabled });
+        // Send the whole profile: Keycloak's user profile treats missing fields as unset.
+        let account = self.account(id).await?;
+        let body = json!({
+            "username": account.username,
+            "email": account.email,
+            "firstName": account.first_name,
+            "lastName": account.last_name,
+            "enabled": enabled,
+        });
         expect_no_content(
             self.admin(Method::PUT, &format!("/users/{id}"), Some(body))
                 .await?,
