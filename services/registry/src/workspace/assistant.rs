@@ -36,7 +36,9 @@ use tokio::{
 use tools::{Citation, Context, Invocation, Outcome, SeenIds, Tool};
 use uuid::Uuid;
 
-pub(in crate::workspace) use actions::{Kind, Prepared, recognize as recognize_command};
+pub(in crate::workspace) use actions::{
+    Kind, Prepared, import as import_command, recognize as recognize_command,
+};
 pub(in crate::workspace) use process::{answer as answer_exactly, recognize};
 pub(in crate::workspace) use tools::ShortageSelection;
 

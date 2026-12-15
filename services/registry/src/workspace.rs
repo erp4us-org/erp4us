@@ -96,6 +96,8 @@ struct Goal {
     effort: Option<assistant::Effort>,
     /// Assistant only: the sales order line and material plan the user is looking at.
     shortage_context: Option<ShortageContext>,
+    /// Assistant only: the uploaded spreadsheet import (Master Data) the person wants applied.
+    import_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -203,7 +205,10 @@ impl Goal {
     }
 
     fn assistant_fields(&self) -> bool {
-        self.session_id.is_some() || self.effort.is_some() || self.shortage_context.is_some()
+        self.session_id.is_some()
+            || self.effort.is_some()
+            || self.shortage_context.is_some()
+            || self.import_id.is_some()
     }
 }
 
@@ -237,6 +242,7 @@ impl Grants {
             Catalog::GoodsReceipt,
             Catalog::Shipment,
             Catalog::Documents,
+            Catalog::MasterDataImport,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
@@ -342,6 +348,32 @@ async fn evaluate(
         return Err(StatusCode::BAD_REQUEST);
     }
     let warehouse = goal.warehouse()?;
+    // A file the person uploaded is checked by Master Data; the assistant prepares applying
+    // it, without a model, and nothing is written until the person confirms.
+    if let Some(import) = goal.import_id.as_deref() {
+        let import = canonical_id(import)?;
+        if goal.shortage_context.is_some() || warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let command = assistant::import_command(import, question);
+        if !command.served(&workspace.owners) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut answer = assistant::prepare_exactly(
+            command,
+            &workspace.owners,
+            &grants.catalog,
+            &grants.denied,
+            grants.scope,
+            &bearer,
+        )
+        .await?;
+        workspace.propose(grants.scope, &mut answer)?;
+        return Ok(Json(ResultBody::AssistantAnswer {
+            source: Source::Deterministic,
+            answer: Box::new(answer),
+        }));
+    }
     // Clear process questions are answered from owner facts without a model.
     if let Some(recognized) =
         assistant::recognize(question).filter(|recognized| recognized.served(&workspace.owners))

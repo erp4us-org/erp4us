@@ -52,6 +52,7 @@ pub(super) enum Tool {
     PurchaseOrderByNumber,
     PurchaseOrderReceipts,
     OrderShipments,
+    ImportGet,
 }
 
 /// User-selected canonical identifiers the model can neither read nor choose.
@@ -69,7 +70,7 @@ pub(in crate::workspace) struct ShortageSelection {
 }
 
 impl Tool {
-    pub(super) const ALL: [Self; 19] = [
+    pub(super) const ALL: [Self; 20] = [
         Self::ArticleSearch,
         Self::ArticleBySku,
         Self::ArticleGet,
@@ -89,6 +90,7 @@ impl Tool {
         Self::PurchaseOrderByNumber,
         Self::PurchaseOrderReceipts,
         Self::OrderShipments,
+        Self::ImportGet,
     ];
 
     pub(super) const fn name(self) -> &'static str {
@@ -112,6 +114,7 @@ impl Tool {
             Self::PurchaseOrderByNumber => "purchase_order_by_number",
             Self::PurchaseOrderReceipts => "purchase_order_receipts",
             Self::OrderShipments => "order_shipments",
+            Self::ImportGet => "import_get",
         }
     }
 
@@ -125,6 +128,7 @@ impl Tool {
                 | Self::PurchaseOrderByNumber
                 | Self::PurchaseOrderReceipts
                 | Self::OrderShipments
+                | Self::ImportGet
         )
     }
 
@@ -144,6 +148,7 @@ impl Tool {
             Self::PurchaseProposal => Catalog::PurchaseDrafts,
             Self::PurchaseOrderByNumber | Self::PurchaseOrderReceipts => Catalog::GoodsReceipt,
             Self::OrderShipments => Catalog::Shipment,
+            Self::ImportGet => Catalog::MasterDataImport,
         }
     }
 
@@ -154,7 +159,8 @@ impl Tool {
             | Self::ArticleBySku
             | Self::ArticleGet
             | Self::PartnerSearch
-            | Self::PartnerGet => Owner::MasterData,
+            | Self::PartnerGet
+            | Self::ImportGet => Owner::MasterData,
             Self::StockBelow
             | Self::MaterialShortages
             | Self::ArticleStock
@@ -217,7 +223,8 @@ impl Tool {
             | Self::PurchaseProposal
             | Self::PurchaseOrderByNumber
             | Self::PurchaseOrderReceipts
-            | Self::OrderShipments => "",
+            | Self::OrderShipments
+            | Self::ImportGet => "",
         }
     }
 
@@ -395,7 +402,8 @@ pub(super) fn validate(
         | Tool::PurchaseProposal
         | Tool::PurchaseOrderByNumber
         | Tool::PurchaseOrderReceipts
-        | Tool::OrderShipments => return Err(InvalidArguments),
+        | Tool::OrderShipments
+        | Tool::ImportGet => return Err(InvalidArguments),
     };
     Ok(Invocation { tool, arguments })
 }
@@ -684,6 +692,21 @@ pub(super) fn sources(invocation: &Invocation, executed: &Executed) -> Vec<Citat
             .into_iter()
             .collect(),
         Tool::SearchDocuments => list(data, "passages").filter_map(passage).collect(),
+        Tool::ImportGet => canonical(&data["id"])
+            .map(|id| Citation {
+                service: Owner::MasterData.service(),
+                resource: "import",
+                id: id.to_string(),
+                label: None,
+                api: format!("/v1/imports/{id}"),
+                ui: None,
+                version: None,
+                page: None,
+                support: None,
+                basis: Basis::CurrentFact,
+            })
+            .into_iter()
+            .collect(),
         Tool::ArticleStock => label(&data["sku"])
             .map(|sku| Citation {
                 service: Owner::Inventory.service(),
@@ -890,6 +913,11 @@ pub(super) async fn execute(
                 argument("purchase_order_id")
             );
             return read(owners, Owner::Inventory, evidence, scope, bearer, |_| true).await;
+        }
+        Tool::ImportGet => {
+            // Only the error rows: the counts cover the whole file and keep the read small.
+            let evidence = format!("/v1/imports/{}?only=errors", argument("import_id"));
+            return read(owners, Owner::MasterData, evidence, scope, bearer, |_| true).await;
         }
         Tool::OrderShipments => {
             let evidence = format!(

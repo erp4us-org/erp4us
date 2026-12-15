@@ -5,7 +5,9 @@ info:
   description: >
     Commands the assistant prepared in answer to a workspace goal (mode assistant_v1): a draft
     Sales quotation, a Sales order from an accepted quotation, draft purchase orders for the
-    missing parts of an order, a goods receipt and a shipment. A goal answer carries the stored
+    missing parts of an order, a goods receipt, a shipment, and applying a spreadsheet import
+    that Master Data checked (goal field import_id, the uploaded import the person selected; no
+    model is involved). A goal answer carries the stored
     proposal in its proposal field; nothing is written to an owner before it is confirmed. A
     proposal is bound to the verified tenant, organization and actor that asked; any other
     caller gets 404. Confirming sends the stored owner request with the confirming person's own
@@ -102,7 +104,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         command:
-          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment]
+          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import]
         status: { enum: [pending, expired, confirming, confirmed, rejected, cancelled] }
         summary: { type: string, description: 'What confirming does, in the language of the question.' }
         details:
@@ -114,7 +116,7 @@ components:
           required: [service, method, path, body]
           description: The exact owner request a confirmation sends; the body carries a fresh command or record ID.
           properties:
-            service: { enum: [sales, procurement, inventory] }
+            service: { enum: [sales, procurement, inventory, master-data] }
             method: { const: POST }
             path: { type: string }
             body: { type: object }

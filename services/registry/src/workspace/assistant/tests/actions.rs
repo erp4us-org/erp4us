@@ -19,7 +19,9 @@ const LINE_ID: &str = "00000000-0000-4000-8000-0000000000c2";
 const SUPPLIER_ID: &str = "00000000-0000-4000-8000-0000000000b9";
 const PURCHASE_ORDER_ID: &str = "00000000-0000-4000-8000-0000000000d1";
 const PURCHASE_LINE_ID: &str = "00000000-0000-4000-8000-0000000000d2";
-const WRITERS: [&str; 15] = [
+const IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f1";
+const APPLIED_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f2";
+const WRITERS: [&str; 17] = [
     "sales.quotation.draft.write",
     "sales.quotation.read",
     "sales.quotation.convert",
@@ -35,13 +37,16 @@ const WRITERS: [&str; 15] = [
     "inventory.shipment.write",
     "inventory.stock-threshold.read",
     "inventory.material-plan.read",
+    "master-data.import.check",
+    "master-data.import.apply",
 ];
-const WRITES: [&str; 5] = [
+const WRITES: [&str; 6] = [
     "/v1/sales/quotations",
     "/v1/sales/quotations/00000000-0000-4000-8000-0000000000e1/conversion",
     "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/purchase-orders",
     "/v1/inventory/purchase-orders/00000000-0000-4000-8000-0000000000d1/receipts",
     "/v1/inventory/sales-orders/00000000-0000-4000-8000-0000000000c1/shipments",
+    "/v1/imports/00000000-0000-4000-8000-0000000000f1/apply",
 ];
 
 fn each(value: u32) -> Value {
@@ -133,6 +138,25 @@ fn read(seen: &super::support::Seen) -> (u16, Value) {
             json!({"sales_order_id": ORDER_ID, "lines": [{"line_id": LINE_ID, "sku": "NM-1000",
                 "product_revision": "A", "ordered": each(3), "shipped": each(0),
                 "ready": each(2), "outstanding": each(1)}], "shipments": []}),
+        ),
+        "/v1/imports/00000000-0000-4000-8000-0000000000f1?only=errors" => (
+            200,
+            json!({"id": IMPORT_ID, "kind": "partners", "status": "checked",
+                "ignored_columns": [], "result": null, "check": {
+                    "counts": {"new": 12, "changed": 3, "unchanged": 40, "error": 2,
+                               "created": 0, "updated": 0},
+                    "rows": [
+                        {"row": 4, "key": "K-BAD", "status": "error",
+                         "errors": ["roles: customer, supplier or both"]},
+                        {"row": 9, "key": "", "status": "error",
+                         "errors": ["code: 1-32 letters, digits or hyphens", "name: 1-120 characters"]}]}}),
+        ),
+        "/v1/imports/00000000-0000-4000-8000-0000000000f2?only=errors" => (
+            200,
+            json!({"id": APPLIED_IMPORT_ID, "kind": "articles", "status": "applied",
+                "ignored_columns": [], "check": {"counts": {}, "rows": []},
+                "result": {"counts": {"new": 0, "changed": 0, "unchanged": 1, "error": 0,
+                                      "created": 5, "updated": 2}, "rows": []}}),
         ),
         _ => (404, json!({})),
     }
@@ -440,4 +464,81 @@ async fn the_model_proposes_free_phrasing_with_ids_it_has_read() {
     let (_, body) = gateway.ask("Please reorder motors for me").await;
     assert_eq!(super::reason(&body), "reorder");
     assert_eq!(model.count(), 0);
+}
+
+#[tokio::test]
+async fn an_uploaded_file_is_imported_only_after_confirmation() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let goal = |text: &str, id: &str| json!({"text": text, "mode": "assistant_v1", "allow_model": false, "import_id": id});
+    let (status, body) = gateway
+        .send(TENANT, &goal("Import this file", IMPORT_ID))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["source"], "deterministic");
+    let summary = "Import customers and suppliers from the file: 12 new, 3 changed, 40 \
+        unchanged. 2 rows have errors and are skipped: row 4 (K-BAD: roles: customer, supplier \
+        or both), row 9 (code: 1-32 letters, digits or hyphens; name: 1-120 characters). Master \
+        Data checks every row again when you confirm.";
+    assert_eq!(body["answer"], summary);
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "master_data_import");
+    assert_eq!(proposal["permission"], "master-data.import.apply");
+    assert_eq!(proposal["request"]["service"], "master-data");
+    assert_eq!(proposal["request"]["path"], WRITES[5]);
+    assert_eq!(proposal["details"]["counts"]["new"], 12);
+    assert!(writes(&owner).is_empty());
+
+    let confirmation = proposal["confirm"].as_str().unwrap();
+    let (status, result) = call(&gateway, "POST", confirmation, TENANT).await;
+    assert_eq!(status, 201, "{result}");
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 200);
+    assert_eq!(writes(&owner).len(), 1);
+
+    // German words get a German answer; an imported file is not proposed again.
+    let (_, body) = gateway
+        .send(
+            TENANT,
+            &goal("Bitte die Datei importieren", APPLIED_IMPORT_ID),
+        )
+        .await;
+    assert_eq!(
+        body["answer"],
+        "Diese Datei ist bereits importiert: 5 angelegt, 2 geändert, 1 unverändert, 0 mit Fehlern."
+    );
+    assert!(body.get("proposal").is_none(), "{body}");
+    let (_, body) = gateway
+        .send(
+            TENANT,
+            &goal("Import this file", "00000000-0000-4000-8000-0000000000f3"),
+        )
+        .await;
+    assert!(body.get("proposal").is_none(), "{body}");
+
+    // Only in assistant mode, with a canonical id and without other selections.
+    for invalid in [
+        json!({"text": "Import this file", "import_id": IMPORT_ID}),
+        goal("Import this file", "not-an-id"),
+        json!({"text": "Import this file", "mode": "assistant_v1", "import_id": IMPORT_ID,
+               "warehouse_id": IMPORT_ID}),
+    ] {
+        assert_eq!(gateway.send(TENANT, &invalid).await.0, 400, "{invalid}");
+    }
+
+    // Without the import permission the missing grant is named.
+    let gateway = Gateway::start_with_config(
+        &["master-data.import.check", "master-data.partner.read"],
+        config(&owner, None),
+        None,
+    )
+    .await;
+    let (_, body) = gateway
+        .send(TENANT, &goal("Import this file", IMPORT_ID))
+        .await;
+    assert_eq!(
+        body["answer"],
+        "You may not import master data; you are missing master-data.import.apply."
+    );
+    assert!(body.get("proposal").is_none());
+    assert_eq!(writes(&owner).len(), 1);
 }
