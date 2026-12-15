@@ -1368,6 +1368,34 @@ def check_order_purchasing(procurement, inventory):
         assert responses["409"] == {"$ref": "#/components/responses/OrderPurchaseProblem"}, route
 
 
+def check_stock_purchasing(procurement):
+    """Reordering below the minimum stock and purchase orders for stock with text lines (#681)."""
+    path = ROOT / "openapi/procurement-v1.yaml"
+    example = load(ROOT / "examples/procurement/stock-purchasing-v1.json")
+    proposal = api_validator(procurement, "ReorderProposal", path=path)
+    create = api_validator(procurement, "CreateOrderPurchaseDrafts", path=path)
+    created = api_validator(procurement, "CreatedReorderPurchaseOrders", path=path)
+    stated = api_validator(procurement, "CreateStatedPurchaseOrder", path=path)
+    order = api_validator(procurement, "OrderPurchaseOrder", path=path)
+    proposal.validate(example["reorder_proposal"])
+    create.validate(example["create_reorder"])
+    created.validate(example["created_reorder"])
+    stated.validate(example["stated"])
+    order.validate(example["stated_order"])
+    # Up to the minimum again: minimum + waiting - available - on order.
+    for row in example["reorder_proposal"]["articles"]:
+        count = {key: int(row[key]["value"]) for key in ("minimum_stock", "available", "on_order", "waiting", "reorder")}
+        assert count["reorder"] == count["minimum_stock"] + count["waiting"] - count["available"] - count["on_order"] > 0
+    # A text line has no article; it cannot also name one, and needs its price.
+    text = example["stated"]["lines"][1]
+    assert not stated.is_valid({**example["stated"], "lines": [{**text, "sku": "NM-1000"}]})
+    assert not stated.is_valid({**example["stated"], "lines": [{key: text[key] for key in ("text", "quantity")}]})
+    assert not stated.is_valid({**example["stated"], "lines": []})
+    lines = example["stated_order"]["lines"]
+    assert not order.is_valid({**example["stated_order"], "lines": [{**lines[1], "product_revision": None}]})
+    assert example["stated_order"]["sales_order_id"] is None
+
+
 def check_delivery_dates(procurement):
     """The proposed delivery date of a question, a quotation or an order (#685)."""
     path = ROOT / "openapi/procurement-v1.yaml"
@@ -1649,6 +1677,7 @@ check_sales_values(sales_api)
 check_receipt_contracts(procurement_api, inventory_api)
 check_order_purchasing(procurement_api, inventory_api)
 check_delivery_dates(procurement_api)
+check_stock_purchasing(procurement_api)
 check_goods_receipt(inventory_api)
 check_shipment(inventory_api, sales_api)
 supply_path = procurement_api["paths"][

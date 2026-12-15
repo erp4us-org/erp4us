@@ -1181,8 +1181,8 @@ paths:
     get:
       operationId: listOrderPurchaseOrders
       description: >
-        Requires procurement.purchase-order.read. Purchase orders raised for Sales orders,
-        sorted by ascending purchase order ID. overdue=true selects issued or partly received
+        Requires procurement.purchase-order.read. Purchase orders raised for Sales orders and
+        for stock, sorted by ascending purchase order ID. overdue=true selects issued or partly received
         orders whose due date (the confirmed delivery date, else the expected date; UTC) has
         passed. purchase_order_number selects the issued order with that number. Pass
         next_cursor as after with the same filters.
@@ -1215,6 +1215,97 @@ paths:
         '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+    post:
+      operationId: createStatedPurchaseOrder
+      description: >
+        Requires procurement.purchase-order.draft.write, master-data.article.read and
+        master-data.partner.read. Drafts one purchase order for stock, without a Sales order,
+        with exactly the stated lines. An article line is priced at the article's purchase
+        price unless unit_price is given; its lead time counts when this supplier is the
+        article's preferred supplier. A text line (text, quantity, unit_price) is no article:
+        it is never received into the warehouse and creates no stock. An unknown article, a
+        missing price, a price not per piece, more than one currency or a partner that is not a
+        supplier is a conflict (409). The same actor retrying the same command_id receives the
+        original draft (200). Issue it like any other purchase order.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateStatedPurchaseOrder' }
+      responses:
+        '200':
+          description: Replay of the original command.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderPurchaseOrder' }
+        '201':
+          description: Draft created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderPurchaseOrder' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/reorder-proposal:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getReorderProposal
+      description: >
+        Requires procurement.purchase-order.read, inventory.reservation.read,
+        master-data.article.read and master-data.partner.read. Lists every article with a
+        minimum stock (Master Data) whose free stock plus what is still to come on draft and
+        issued purchase orders, less what waiting Sales order lines still need, is below the
+        minimum, and proposes buying it up to the minimum again from its preferred supplier,
+        one purchase order per supplier and currency. Stock of every product revision counts;
+        a line names the revision only where Inventory keeps exactly one. At most 200 articles
+        with a minimum stock are checked; complete is false when there are more. A read: it
+        writes nothing.
+      responses:
+        '200':
+          description: The current reorder proposal.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReorderProposal' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/reorder-purchase-orders:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    post:
+      operationId: createReorderPurchaseOrders
+      description: >
+        Requires procurement.purchase-order.draft.write and the grants of the reorder
+        proposal. Computes the proposal again and saves each proposed purchase order as a draft
+        for stock, in one transaction. If what is on order for a proposed article changed
+        meanwhile, nothing is saved (409); retry with a new command_id. The same actor retrying
+        the same command_id receives the original drafts (200). No supplier is contacted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateOrderPurchaseDrafts' }
+      responses:
+        '200':
+          description: Replay of the original command.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatedReorderPurchaseOrders' }
+        '201':
+          description: Drafts created; an empty list if nothing is below its minimum or can be bought.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatedReorderPurchaseOrders' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/order-purchase-orders/{id}:
     parameters: &orderPurchaseParameters
@@ -2525,6 +2616,81 @@ components:
         unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
         net: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
         lead_time_days: { type: integer, minimum: 0, maximum: 365 }
+    PurchaseLinePart:
+      description: An article line names the part; a text line (bought, never stocked) has neither field.
+      oneOf:
+        - { $ref: '#/components/schemas/OrderPart' }
+        - not:
+            anyOf: [{ required: [sku] }, { required: [product_revision] }]
+    ProposedPurchaseOrder:
+      type: object
+      additionalProperties: false
+      required: [supplier, currency, expected_date, total, lines]
+      properties:
+        supplier: { $ref: '#/components/schemas/OrderPurchaseSupplier' }
+        currency: { $ref: '../schemas/business-values-v1.json#/$defs/Currency' }
+        expected_date: { type: string, format: date }
+        total: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
+        lines: { type: array, minItems: 1, items: { $ref: '#/components/schemas/ProposedPurchaseLine' } }
+    ReorderProposal:
+      type: object
+      additionalProperties: false
+      required: [complete, articles, purchase_orders, unresolved]
+      properties:
+        complete: { type: boolean }
+        articles:
+          type: array
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/OrderPart' }
+              - type: object
+                required: [name, minimum_stock, available, on_order, waiting, reorder]
+                properties:
+                  name: { type: string, minLength: 1, maxLength: 200 }
+                  minimum_stock: { $ref: '#/components/schemas/CountQuantity' }
+                  available: { $ref: '#/components/schemas/CountQuantity' }
+                  on_order: { $ref: '#/components/schemas/CountQuantity' }
+                  waiting: { $ref: '#/components/schemas/CountQuantity' }
+                  reorder: { $ref: '#/components/schemas/CountQuantity' }
+            unevaluatedProperties: false
+        purchase_orders: { type: array, items: { $ref: '#/components/schemas/ProposedPurchaseOrder' } }
+        unresolved: { type: array, items: { $ref: '#/components/schemas/UnresolvedOrderPart' } }
+    CreatedReorderPurchaseOrders:
+      type: object
+      additionalProperties: false
+      required: [command_id, purchase_orders, unresolved]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        purchase_orders: { type: array, items: { $ref: '#/components/schemas/OrderPurchaseOrder' } }
+        unresolved: { type: array, items: { $ref: '#/components/schemas/UnresolvedOrderPart' } }
+    CreateStatedPurchaseOrder:
+      type: object
+      additionalProperties: false
+      required: [command_id, supplier_id, lines]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        supplier_id: { $ref: '#/components/schemas/CanonicalId' }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            oneOf:
+              - type: object
+                additionalProperties: false
+                required: [sku, quantity]
+                properties:
+                  sku: { $ref: '#/components/schemas/Sku' }
+                  product_revision: { $ref: '#/components/schemas/OptionalRevision' }
+                  quantity: { $ref: '#/components/schemas/CountQuantity' }
+                  unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
+              - type: object
+                additionalProperties: false
+                required: [text, quantity, unit_price]
+                properties:
+                  text: { type: string, minLength: 1, maxLength: 200 }
+                  quantity: { $ref: '#/components/schemas/CountQuantity' }
+                  unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
     ProposedPurchaseLine:
       allOf:
         - { $ref: '#/components/schemas/OrderPart' }
@@ -2548,18 +2714,7 @@ components:
       properties:
         sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
         sales_revision: { oneOf: [{ type: integer, minimum: 1 }, { type: 'null' }] }
-        purchase_orders:
-          type: array
-          items:
-            type: object
-            additionalProperties: false
-            required: [supplier, currency, expected_date, total, lines]
-            properties:
-              supplier: { $ref: '#/components/schemas/OrderPurchaseSupplier' }
-              currency: { $ref: '../schemas/business-values-v1.json#/$defs/Currency' }
-              expected_date: { type: string, format: date }
-              total: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
-              lines: { type: array, minItems: 1, items: { $ref: '#/components/schemas/ProposedPurchaseLine' } }
+        purchase_orders: { type: array, items: { $ref: '#/components/schemas/ProposedPurchaseOrder' } }
         unresolved: { type: array, items: { $ref: '#/components/schemas/UnresolvedOrderPart' } }
     DeliveryDateQuestion:
       type: object
@@ -2678,7 +2833,9 @@ components:
         purchase_order_number:
           description: Assigned on issue from the scope's purchase order sequence.
           oneOf: [{ $ref: '#/components/schemas/PurchaseOrderNumber' }, { type: 'null' }]
-        sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        sales_order_id:
+          description: The Sales order the purchase is for; null for a purchase order for stock.
+          oneOf: [{ $ref: '#/components/schemas/CanonicalId' }, { type: 'null' }]
         revision: { type: integer, minimum: 1 }
         supplier: { $ref: '#/components/schemas/OrderPurchaseSupplier' }
         currency: { $ref: '../schemas/business-values-v1.json#/$defs/Currency' }
@@ -2695,14 +2852,15 @@ components:
         state:
           $ref: '#/components/schemas/OrderPurchaseState'
           description: >
-            partly_received and received follow the received quantities Inventory reports.
-            A received order cannot be cancelled.
+            partly_received and received follow the received quantities Inventory reports for
+            article lines; text lines are never received, so an order of text lines only is
+            received when issued. A received order cannot be cancelled.
         lines:
           type: array
           minItems: 1
           items:
             allOf:
-              - { $ref: '#/components/schemas/OrderPart' }
+              - { $ref: '#/components/schemas/PurchaseLinePart' }
               - { $ref: '#/components/schemas/PurchaseLineFields' }
               - type: object
                 required: [line_id, received]

@@ -66,7 +66,9 @@ pub(crate) struct PurchaseOrderIssued {
     purchase_order_id: Uuid,
     purchase_order_number: String,
     revision: i64,
-    sales_order_id: Uuid,
+    /// Absent for a purchase order for stock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sales_order_id: Option<Uuid>,
     supplier_id: Uuid,
     expected_date: String,
     lines: Vec<IssuedLine>,
@@ -136,7 +138,7 @@ contract!(
     "issued",
     |event| {
         !event.purchase_order_id.is_nil()
-            && !event.sales_order_id.is_nil()
+            && event.sales_order_id.is_none_or(|id| !id.is_nil())
             && !event.supplier_id.is_nil()
             && valid_number(&event.purchase_order_number)
             && event.revision >= 2
@@ -612,6 +614,12 @@ mod tests {
             "quantity": {"value": "2", "unit": "EA"},
         });
         assert!(issued(serde_json::json!([line.clone()])).validate().is_ok());
+        // A purchase order for stock names no Sales order.
+        let mut stock = issued(serde_json::json!([line.clone()]));
+        stock.sales_order_id = None;
+        assert!(stock.validate().is_ok());
+        stock.sales_order_id = Some(Uuid::nil());
+        assert!(stock.validate().is_err());
         assert!(issued(serde_json::json!([])).validate().is_err());
         assert!(
             issued(serde_json::json!([line.clone(), line.clone()]))

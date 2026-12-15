@@ -191,7 +191,37 @@ def main():
     assert call(path + "/cancellation", cancel)[0] == 409
     status, _, page = call(f"/v1/procurement/order-purchase-orders?sales_order_id={later['id']}&state=received")
     assert status == 200 and [row["purchase_order_id"] for row in page["items"]] == [draft["purchase_order_id"]]
+    stock_receipt(works)
     print("Goods receipt checks passed")
+
+
+def stock_receipt(works):
+    """A purchase order for stock (#681): Inventory expects only its article line, and the receipt
+    raises free stock that the reorder proposal counts."""
+    sku = f"SYN-STOCK-{uuid4().hex[:8].upper()}"
+    set_commercial(sku, kind="spare_part", purchase_price=price("12.5"), minimum_stock=each(20),
+                   preferred_supplier={"partner_id": works["id"], "lead_time_days": 10})
+    status, _, draft = call("/v1/procurement/order-purchase-orders", {
+        "command_id": str(uuid4()), "supplier_id": works["id"], "lines": [
+            {"sku": sku, "quantity": each(5)},
+            {"text": "Synthetic torque wrench", "quantity": each(1), "unit_price": price("89")}]})
+    assert status == 201 and draft["sales_order_id"] is None, draft
+    article_line = draft["lines"][0]["line_id"]
+    path = f"/v1/procurement/order-purchase-orders/{draft['purchase_order_id']}"
+    status, _, issued = call(path + "/issue", {"command_id": str(uuid4()), "expected_revision": 1})
+    assert status == 200 and issued["state"] == "issued", issued
+    expected = eventually(lambda: expected_in_inventory(draft["purchase_order_id"]), "stock order in Inventory")
+    assert expected.get("sales_order_id") is None, expected
+    assert [row["line_id"] for row in expected["lines"]] == [article_line], expected
+    receipts = f"/v1/inventory/purchase-orders/{draft['purchase_order_id']}/receipts"
+    status, _, receipt = inventory(receipts, {"command_id": str(uuid4()), "lines": [
+        {"line_id": article_line, "quantity": each(5)}]})
+    assert status == 201 and receipt["allocations"] == [], (status, receipt)
+    eventually(lambda: procurement_state(path, "received"), "stock order received in Procurement")
+    status, _, proposal = call("/v1/procurement/reorder-proposal")
+    assert status == 200, proposal
+    [row] = [row for row in proposal["articles"] if row["sku"] == sku]
+    assert (row["available"]["value"], row["on_order"]["value"], row["reorder"]["value"]) == ("5", "0", "15"), row
 
 
 if __name__ == "__main__":

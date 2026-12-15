@@ -71,14 +71,16 @@ pub(crate) struct IssuedLine {
     pub quantity: Pieces,
 }
 
-impl From<&Line> for IssuedLine {
-    fn from(line: &Line) -> Self {
-        Self {
+impl IssuedLine {
+    /// What Inventory is to receive for this line; nothing for a text line.
+    pub(crate) fn of(line: &Line) -> Option<Self> {
+        let part = line.line.part.as_ref()?;
+        Some(Self {
             line_id: line.line_id,
-            sku: line.line.part.sku.clone(),
-            product_revision: line.line.part.product_revision.clone(),
+            sku: part.sku.clone(),
+            product_revision: part.product_revision.clone(),
             quantity: line.line.quantity,
-        }
+        })
     }
 }
 
@@ -90,8 +92,9 @@ pub(crate) struct PurchaseOrderIssued {
     pub purchase_order_id: Uuid,
     pub purchase_order_number: String,
     pub revision: i32,
-    #[serde(with = "uuid::serde::hyphenated")]
-    pub sales_order_id: Uuid,
+    /// Absent for a purchase order for stock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_order_id: Option<Uuid>,
     #[serde(with = "uuid::serde::hyphenated")]
     pub supplier_id: Uuid,
     pub expected_date: String,
@@ -150,7 +153,7 @@ contract!(
     "issued",
     |event| {
         !event.purchase_order_id.is_nil()
-            && !event.sales_order_id.is_nil()
+            && event.sales_order_id.is_none_or(|id| !id.is_nil())
             && !event.supplier_id.is_nil()
             && valid_number(&event.purchase_order_number)
             && event.revision >= 2
@@ -561,7 +564,7 @@ mod tests {
             purchase_order_id: Uuid::from_u128(3),
             purchase_order_number: "PO-00000042".into(),
             revision: 2,
-            sales_order_id: Uuid::from_u128(4),
+            sales_order_id: Some(Uuid::from_u128(4)),
             supplier_id: Uuid::from_u128(5),
             expected_date: "2027-01-03".into(),
             lines: vec![IssuedLine {

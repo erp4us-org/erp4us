@@ -1,0 +1,285 @@
+{
+  "reorder_proposal": {
+    "complete": true,
+    "articles": [
+      {
+        "sku": "NM-SPARE-BELT",
+        "product_revision": "B",
+        "name": "Synthetic spare belt",
+        "minimum_stock": {
+          "value": "20",
+          "unit": "EA"
+        },
+        "available": {
+          "value": "6",
+          "unit": "EA"
+        },
+        "on_order": {
+          "value": "2",
+          "unit": "EA"
+        },
+        "waiting": {
+          "value": "3",
+          "unit": "EA"
+        },
+        "reorder": {
+          "value": "15",
+          "unit": "EA"
+        }
+      },
+      {
+        "sku": "NM-SPARE-SEAL",
+        "product_revision": null,
+        "name": "Synthetic seal kit",
+        "minimum_stock": {
+          "value": "10",
+          "unit": "EA"
+        },
+        "available": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "on_order": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "waiting": {
+          "value": "0",
+          "unit": "EA"
+        },
+        "reorder": {
+          "value": "10",
+          "unit": "EA"
+        }
+      }
+    ],
+    "purchase_orders": [
+      {
+        "supplier": {
+          "id": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+          "code": "SUP-DRIVES",
+          "name": "Synthetic Drive Works"
+        },
+        "currency": "EUR",
+        "expected_date": "2026-12-25",
+        "total": {
+          "amount": "187.50",
+          "currency": "EUR"
+        },
+        "lines": [
+          {
+            "sku": "NM-SPARE-BELT",
+            "product_revision": "B",
+            "name": "Synthetic spare belt",
+            "quantity": {
+              "value": "15",
+              "unit": "EA"
+            },
+            "unit_price": {
+              "amount": "12.5",
+              "currency": "EUR",
+              "per": {
+                "value": "1",
+                "unit": "EA"
+              }
+            },
+            "net": {
+              "amount": "187.50",
+              "currency": "EUR"
+            },
+            "lead_time_days": 10
+          }
+        ]
+      }
+    ],
+    "unresolved": [
+      {
+        "sku": "NM-SPARE-SEAL",
+        "product_revision": null,
+        "name": "Synthetic seal kit",
+        "missing": {
+          "value": "10",
+          "unit": "EA"
+        },
+        "reason": "no_preferred_supplier"
+      }
+    ]
+  },
+  "create_reorder": {
+    "command_id": "6a2f4c8e-1b3d-4e5f-a7c9-0d2e4f6a8b10"
+  },
+  "created_reorder": {
+    "command_id": "6a2f4c8e-1b3d-4e5f-a7c9-0d2e4f6a8b10",
+    "purchase_orders": [
+      {
+        "purchase_order_id": "7c3e5a9f-2d4b-4c6e-8f0a-1b3d5f7a9c21",
+        "purchase_order_number": null,
+        "sales_order_id": null,
+        "revision": 1,
+        "state": "draft",
+        "supplier": {
+          "id": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+          "code": "SUP-DRIVES",
+          "name": "Synthetic Drive Works"
+        },
+        "currency": "EUR",
+        "total": {
+          "amount": "187.50",
+          "currency": "EUR"
+        },
+        "expected_date": "2026-12-25",
+        "overdue": false,
+        "lines": [
+          {
+            "sku": "NM-SPARE-BELT",
+            "product_revision": "B",
+            "name": "Synthetic spare belt",
+            "quantity": {
+              "value": "15",
+              "unit": "EA"
+            },
+            "unit_price": {
+              "amount": "12.5",
+              "currency": "EUR",
+              "per": {
+                "value": "1",
+                "unit": "EA"
+              }
+            },
+            "net": {
+              "amount": "187.50",
+              "currency": "EUR"
+            },
+            "lead_time_days": 10,
+            "line_id": "8d4f6b0a-3e5c-4d7f-9a1b-2c4e6a8b0d32",
+            "received": {
+              "value": "0",
+              "unit": "EA"
+            }
+          }
+        ],
+        "created_at": "2026-12-15T09:30:00Z",
+        "issued_at": null,
+        "confirmation": null,
+        "cancellation": null
+      }
+    ],
+    "unresolved": [
+      {
+        "sku": "NM-SPARE-SEAL",
+        "product_revision": null,
+        "name": "Synthetic seal kit",
+        "missing": {
+          "value": "10",
+          "unit": "EA"
+        },
+        "reason": "no_preferred_supplier"
+      }
+    ]
+  },
+  "stated": {
+    "command_id": "9e5a7c1b-4f6d-4e8a-8b2c-3d5f7b9c1e43",
+    "supplier_id": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+    "lines": [
+      {
+        "sku": "NM-SPARE-BELT",
+        "quantity": {
+          "value": "5",
+          "unit": "EA"
+        }
+      },
+      {
+        "text": "Synthetic torque wrench",
+        "quantity": {
+          "value": "1",
+          "unit": "EA"
+        },
+        "unit_price": {
+          "amount": "89",
+          "currency": "EUR",
+          "per": {
+            "value": "1",
+            "unit": "EA"
+          }
+        }
+      }
+    ]
+  },
+  "stated_order": {
+    "purchase_order_id": "0f6b8d2c-5a7e-4f9b-9c3d-4e6a8c0d2f54",
+    "purchase_order_number": null,
+    "sales_order_id": null,
+    "revision": 1,
+    "state": "draft",
+    "supplier": {
+      "id": "3c9e1f27-8d4b-4a6e-b2c5-1f0e9d8a7b64",
+      "code": "SUP-DRIVES",
+      "name": "Synthetic Drive Works"
+    },
+    "currency": "EUR",
+    "total": {
+      "amount": "151.50",
+      "currency": "EUR"
+    },
+    "expected_date": "2026-12-25",
+    "overdue": false,
+    "lines": [
+      {
+        "sku": "NM-SPARE-BELT",
+        "product_revision": null,
+        "name": "Synthetic spare belt",
+        "quantity": {
+          "value": "5",
+          "unit": "EA"
+        },
+        "unit_price": {
+          "amount": "12.5",
+          "currency": "EUR",
+          "per": {
+            "value": "1",
+            "unit": "EA"
+          }
+        },
+        "net": {
+          "amount": "62.50",
+          "currency": "EUR"
+        },
+        "lead_time_days": 10,
+        "line_id": "1a7c9e3d-6b8f-4a0c-8d4e-5f7b9d1e3a65",
+        "received": {
+          "value": "0",
+          "unit": "EA"
+        }
+      },
+      {
+        "line_id": "2b8d0f4e-7c9a-4b1d-9e5f-6a8c0e2f4b76",
+        "name": "Synthetic torque wrench",
+        "quantity": {
+          "value": "1",
+          "unit": "EA"
+        },
+        "unit_price": {
+          "amount": "89",
+          "currency": "EUR",
+          "per": {
+            "value": "1",
+            "unit": "EA"
+          }
+        },
+        "net": {
+          "amount": "89.00",
+          "currency": "EUR"
+        },
+        "lead_time_days": 0,
+        "received": {
+          "value": "0",
+          "unit": "EA"
+        }
+      }
+    ],
+    "created_at": "2026-12-15T09:30:00Z",
+    "issued_at": null,
+    "confirmation": null,
+    "cancellation": null
+  }
+}
