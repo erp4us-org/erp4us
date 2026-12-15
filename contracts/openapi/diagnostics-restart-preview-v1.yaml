@@ -22,7 +22,7 @@ paths:
       operationId: listServiceReleases
       description: >
         Installed, available and previous image of each service the host agent can
-        update, for the services the installation runs. available is the image that the
+        update, for the services the installation runs, and the agent's latest operations. available is the image that the
         platform's images.lock names; update_available is true when it differs from the
         installed one. previous is the image before the last update or rollback, if any.
         Join rows by service_id with GET /v1/admin/services.
@@ -215,8 +215,25 @@ components:
     Releases:
       type: object
       additionalProperties: false
-      required: [deployment_id, services]
+      required: [deployment_id, services, history]
       properties:
+        history:
+          description: >
+            The host agent's latest restarts, updates and rollbacks, newest first, with the
+            acting user. The agent also logs each one on the host.
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [at_unix_ms, actor_id, service_id, operation, outcome]
+            properties:
+              at_unix_ms: { type: integer, minimum: 0 }
+              actor_id: { type: string, format: uuid }
+              service_id: { $ref: '#/components/schemas/ServiceId' }
+              operation: { enum: [restart, update, rollback] }
+              change: { $ref: '#/components/schemas/Snapshot/properties/change' }
+              outcome: { type: string }
         deployment_id:
           description: The deployment that previews and confirmations name.
           type: string

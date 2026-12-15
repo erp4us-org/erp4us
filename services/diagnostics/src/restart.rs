@@ -30,6 +30,7 @@ const PERMISSION: &str = "platform.service.restart";
 const UPDATE_PERMISSION: &str = "platform.service.update";
 const MAX_REFERENCE: usize = 256;
 const MAX_RELEASES: usize = 32;
+const MAX_HISTORY: usize = 50;
 const VALIDITY_MS: u64 = 60_000;
 const VALIDITY: Duration = Duration::from_millis(VALIDITY_MS);
 const RETENTION: Duration = Duration::from_secs(300);
@@ -132,6 +133,28 @@ struct Release {
     previous: Option<String>,
 }
 
+/// The release list and the agent's latest operations, newest first.
+#[derive(Clone, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ReleaseList {
+    services: Vec<Release>,
+    #[serde(default)]
+    history: Vec<Record>,
+}
+
+/// One restart, update or rollback the host agent ran, for the admin panel.
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    at_unix_ms: u64,
+    actor_id: Uuid,
+    service_id: ServiceId,
+    operation: Operation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<Change>,
+    outcome: Reason,
+}
+
 #[derive(Serialize)]
 struct ReleaseRow {
     #[serde(flatten)]
@@ -170,7 +193,7 @@ impl Confirmation {
 trait Host: Send + Sync {
     fn snapshot(&self, target: Target) -> BoxFuture<'_, Result<Snapshot, Reason>>;
 
-    fn releases(&self) -> BoxFuture<'_, Result<Vec<Release>, Reason>>;
+    fn releases(&self) -> BoxFuture<'_, Result<ReleaseList, Reason>>;
 
     // Compare the entire snapshot and check expiry under the shared lifecycle lock
     // before changing anything. The success reason requires a healthy service; a failed
@@ -343,21 +366,31 @@ impl Boundary {
         }
     }
 
-    async fn releases(&self) -> Result<Vec<ReleaseRow>, Reason> {
+    async fn releases(&self) -> Result<(Vec<ReleaseRow>, Vec<Record>), Reason> {
         if self.deployment.is_none() {
             return Err(Reason::HostUnavailable);
         }
-        let releases = self.host.releases().await?;
+        let ReleaseList {
+            services: releases,
+            history,
+        } = self.host.releases().await?;
         let valid = releases.len() <= MAX_RELEASES
             && releases.iter().all(|release| {
                 reference(&release.installed)
                     && release.available.as_deref().is_none_or(reference)
                     && release.previous.as_deref().is_none_or(reference)
+            })
+            && history.len() <= MAX_HISTORY
+            && history.iter().all(|record| {
+                record
+                    .change
+                    .as_ref()
+                    .is_none_or(|change| reference(&change.from) && reference(&change.to))
             });
         if !valid {
             return Err(Reason::HostUnavailable);
         }
-        Ok(releases
+        let rows = releases
             .into_iter()
             .map(|release| ReleaseRow {
                 update_available: release
@@ -366,7 +399,8 @@ impl Boundary {
                     .is_some_and(|available| *available != release.installed),
                 release,
             })
-            .collect())
+            .collect();
+        Ok((rows, history))
     }
 
     fn confirm(&self, actor: Uuid, request: Confirmation) -> Result<Outcome, Reason> {
@@ -553,13 +587,16 @@ struct Releases {
     /// The deployment that previews and confirmations name.
     deployment_id: Uuid,
     services: Vec<ReleaseRow>,
+    /// The host agent's latest restarts, updates and rollbacks, newest first.
+    history: Vec<Record>,
 }
 
 async fn releases(State(boundary): State<Arc<Boundary>>) -> Response {
     match (boundary.deployment, boundary.releases().await) {
-        (Some(deployment_id), Ok(services)) => Json(Releases {
+        (Some(deployment_id), Ok((services, history))) => Json(Releases {
             deployment_id,
             services,
+            history,
         })
         .into_response(),
         (None, _) => Reason::HostUnavailable.into_response(),

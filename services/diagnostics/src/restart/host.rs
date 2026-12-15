@@ -1,6 +1,6 @@
 //! Diagnostics client for the authenticated socket of the installation's host agent.
 
-use super::{Host, Preview, Reason, Release, Snapshot, Target};
+use super::{Host, Preview, Reason, ReleaseList, Snapshot, Target};
 use futures_util::{FutureExt, future::BoxFuture};
 use uuid::Uuid;
 
@@ -45,7 +45,7 @@ impl Host for LocalHost {
         .boxed()
     }
 
-    fn releases(&self) -> BoxFuture<'_, Result<Vec<Release>, Reason>> {
+    fn releases(&self) -> BoxFuture<'_, Result<ReleaseList, Reason>> {
         async move {
             #[cfg(target_os = "linux")]
             if let Some(socket) = &self.socket {
@@ -74,7 +74,7 @@ impl Host for LocalHost {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Preview, Reason, Release, Snapshot, Target};
+    use super::{Preview, Reason, ReleaseList, Snapshot, Target};
     use crate::restart::Progress;
     use serde::{Deserialize, Serialize};
     use std::{path::PathBuf, time::Duration};
@@ -88,7 +88,7 @@ mod linux {
 
     /// A dispatch carries the preview with both image references.
     const MAX_MESSAGE: u64 = 4096;
-    const MAX_REPLY: u64 = 16 * 1024;
+    const MAX_REPLY: u64 = 64 * 1024;
     const DEADLINE: Duration = Duration::from_secs(45);
     /// Pulling an image and waiting for health takes longer than a restart.
     const UPDATE_DEADLINE: Duration = Duration::from_secs(900);
@@ -113,21 +113,16 @@ mod linux {
     struct Dispatch {
         actor_id: Uuid,
         preview: Preview,
-        confirm: bool,
+        /// Named as in the first restart agent, which still reads it.
+        confirm_restart: bool,
     }
 
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Reply {
         Snapshot(Snapshot),
-        Releases(Releases),
+        Releases(ReleaseList),
         Progress(Progress),
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Releases {
-        services: Vec<Release>,
     }
 
     impl Socket {
@@ -165,9 +160,9 @@ mod linux {
             }
         }
 
-        pub(super) async fn releases(&self) -> Result<Vec<Release>, Reason> {
+        pub(super) async fn releases(&self) -> Result<ReleaseList, Reason> {
             match self.exchange(Request::Releases).await? {
-                Reply::Releases(releases) => Ok(releases.services),
+                Reply::Releases(releases) => Ok(releases),
                 _ => Err(Reason::HostUnavailable),
             }
         }
@@ -182,7 +177,7 @@ mod linux {
                 dispatch: Dispatch {
                     actor_id,
                     preview,
-                    confirm: true,
+                    confirm_restart: true,
                 },
             };
             match self.exchange(request).await? {

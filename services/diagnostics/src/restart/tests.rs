@@ -44,6 +44,7 @@ struct TestRuntime {
     installed: &'static str,
     available: Option<&'static str>,
     previous: Option<&'static str>,
+    history: Vec<Record>,
 }
 
 impl TestRuntime {
@@ -73,6 +74,7 @@ impl TestHost {
             installed: OLD,
             available: Some(NEW),
             previous: None,
+            history: Vec::new(),
         })))
     }
 
@@ -98,15 +100,18 @@ impl Host for TestHost {
         .boxed()
     }
 
-    fn releases(&self) -> BoxFuture<'_, Result<Vec<Release>, Reason>> {
+    fn releases(&self) -> BoxFuture<'_, Result<ReleaseList, Reason>> {
         async move {
             let runtime = self.0.lock().unwrap();
-            Ok(vec![Release {
-                service_id: ServiceId::Manufacturing,
-                installed: runtime.installed.into(),
-                available: runtime.available.map(Into::into),
-                previous: runtime.previous.map(Into::into),
-            }])
+            Ok(ReleaseList {
+                services: vec![Release {
+                    service_id: ServiceId::Manufacturing,
+                    installed: runtime.installed.into(),
+                    available: runtime.available.map(Into::into),
+                    previous: runtime.previous.map(Into::into),
+                }],
+                history: runtime.history.clone(),
+            })
         }
         .boxed()
     }
@@ -137,6 +142,17 @@ impl Host for TestHost {
                 if !runtime.readiness_after_restart {
                     return Ok(Reason::RolledBack);
                 }
+                runtime.history.insert(
+                    0,
+                    Record {
+                        at_unix_ms: unix_ms().unwrap(),
+                        actor_id: actor,
+                        service_id: preview.target.service_id,
+                        operation,
+                        change: Some(change.clone()),
+                        outcome: Reason::UpdateVerified,
+                    },
+                );
                 runtime.previous = Some(if change.from == OLD { OLD } else { NEW });
                 runtime.installed = if change.to == OLD { OLD } else { NEW };
                 return Ok(Reason::UpdateVerified);
@@ -486,7 +502,8 @@ mod socket_fixture;
 async fn one_service_is_updated_rolled_back_and_a_failed_update_returns_to_its_image() {
     let host = TestHost::new();
     let boundary = host.boundary();
-    let releases = boundary.releases().await.unwrap();
+    let (releases, history) = boundary.releases().await.unwrap();
+    assert!(history.is_empty());
     assert_eq!(
         json!(releases),
         json!([{"service_id": "manufacturing", "installed": OLD, "available": NEW,
@@ -514,7 +531,14 @@ async fn one_service_is_updated_rolled_back_and_a_failed_update_returns_to_its_i
         boundary.execute(ACTOR, request).await,
         Reason::UpdateVerified
     );
-    let releases = json!(boundary.releases().await.unwrap());
+    let (releases, history) = boundary.releases().await.unwrap();
+    let releases = json!(releases);
+    assert_eq!(
+        json!(history),
+        json!([{"at_unix_ms": history[0].at_unix_ms, "actor_id": ACTOR,
+                "service_id": "manufacturing", "operation": "update",
+                "change": {"from": OLD, "to": NEW}, "outcome": "update_verified"}])
+    );
     assert_eq!(releases[0]["installed"], NEW);
     assert_eq!(releases[0]["previous"], OLD);
     assert_eq!(releases[0]["update_available"], false);
@@ -605,6 +629,7 @@ async fn releases_need_the_service_read_permission_and_a_host() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["services"][0]["update_available"], true);
     assert_eq!(body["deployment_id"], json!(TARGET.deployment_id));
+    assert_eq!(body["history"], json!([]));
     let restarter = router(auth(&[PERMISSION], &[]), TestHost::new().boundary());
     assert_eq!(get_json(restarter, RELEASES).await.0, StatusCode::FORBIDDEN);
     let without_host = disabled_router(

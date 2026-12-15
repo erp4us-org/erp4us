@@ -120,7 +120,7 @@ async fn signed_http_confirmation_sends_exact_wire_plan_and_shares_one_receipt()
                 "dispatch":{
                     "actor_id":"00000000-0000-0000-0000-000000000001",
                     "preview":preview,
-                    "confirm":true
+                    "confirm_restart":true
                 }
                 })
             );
@@ -209,7 +209,7 @@ async fn refusals_and_invalid_or_lost_dispatch_replies_are_terminal() {
     let owner = Boundary::new(Some(TARGET.deployment_id), fixture.host(IO_LIMIT));
     let oversized = format!(
         r#"{{"state":"restarted","reason":"restart_verified"}}{}"#,
-        " ".repeat(16 * 1024)
+        " ".repeat(64 * 1024)
     );
     for (reply, expected) in [
         (
@@ -260,7 +260,7 @@ async fn refusals_and_invalid_or_lost_dispatch_replies_are_terminal() {
             );
             // The client may close early when the size bound is exceeded.
             let result = socket.write_all(reply.as_bytes()).await;
-            if reply.len() <= 16 * 1024 {
+            if reply.len() <= 64 * 1024 {
                 result.unwrap();
             }
         });
@@ -319,6 +319,12 @@ async fn releases_come_from_the_agent_and_malformed_references_are_refused() {
         (row("ghcr.io/x y"), Err(Reason::HostUnavailable)),
         (row(""), Err(Reason::HostUnavailable)),
         (
+            json!({"services": [], "history": [{"at_unix_ms": 1, "actor_id": ACTOR,
+                   "service_id": "sales", "operation": "update",
+                   "change": {"from": OLD, "to": "bad ref"}, "outcome": "update_verified"}]}),
+            Err(Reason::HostUnavailable),
+        ),
+        (
             json!({"services": [{"service_id": "keycloak", "installed": OLD,
                                  "available": null, "previous": null}]}),
             Err(Reason::HostUnavailable),
@@ -333,7 +339,7 @@ async fn releases_come_from_the_agent_and_malformed_references_are_refused() {
                 .unwrap();
         });
         assert_eq!(
-            result.map(|rows| rows[0].update_available),
+            result.map(|(rows, _)| rows[0].update_available),
             expected,
             "reply: {reply}"
         );
