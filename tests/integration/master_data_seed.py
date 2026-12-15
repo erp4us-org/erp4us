@@ -147,13 +147,17 @@ def main():
     print(f"Seeded {len(a_partners)} partners and {len(a_articles)} Articles into tenant A, "
           f"{len(b_partners)} partners and {len(b_articles)} Articles into tenant B")
     check_isolation(a_partners, a_articles, b_partners, b_articles)
+    for company in (A, B):
+        profile = call(company, "/v1/company-profile")[2]
+        assert profile["legal_name"] == company["data"]["company"]["legal_name"], profile
     print("Seeded tenants are isolated; shared SKUs and codes resolve to each tenant's own records")
 
     # A rerun finds everything and changes nothing.
     for company, before in ((A, (a_partners, a_articles)), (B, (b_partners, b_articles))):
         summary = run_seed(company)
         assert (summary["units_created"], summary["partners_created"], summary["roles_added"],
-                summary["articles_created"], summary["commercial_set"]) == (0, 0, 0, 0, 0), summary
+                summary["articles_created"], summary["commercial_set"],
+                summary["company_profile_created"]) == (0, 0, 0, 0, 0, 0), summary
         assert state(company) == before
     print("Master Data seed rerun created no duplicates and changed nothing")
 

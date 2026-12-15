@@ -9,7 +9,8 @@ The same profile always produces the same data, and reruns only add what is miss
 
 The bearer token comes from --token-env (default ERP4US_SEED_TOKEN) or --token-file and needs
 master-data.{unit,partner,article}.register, master-data.{partner,article}.read,
-master-data.partner.roles.assign and master-data.article-commercial.write in that scope.
+master-data.partner.roles.assign, master-data.article-commercial.write and
+master-data.company-profile.{read,write} in that scope.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,29 @@ PROFILES = {
         "seed": 633_002,
         "partners": {"customer": (10053, 9), "supplier": (20024, 5), "both": (30004, 1)},
         "articles": {"machine": (1039, 4), "spare_part": (2151, 26), "bought_in_part": (3381, 50)},
+    },
+}
+# The letterhead of each company: invented names, addresses, register entries and bank accounts.
+COMPANIES = {
+    "machine-builder": {
+        "legal_name": "Beispiel Maschinenbau GmbH",
+        "address": {"street": "Musterstraße 12", "postal_code": "70565", "city": "Stuttgart", "country": "DE"},
+        "contact_lines": ["Phone +49 711 000000-0", "info@machine-builder.example.com",
+                          "www.machine-builder.example.com"],
+        "vat_id": "DE000000001",
+        "register_entry": "Amtsgericht Stuttgart HRB 000001",
+        "bank": {"bank_name": "Beispielbank Stuttgart", "iban": "DE22600501010001234567", "bic": "SOLADEST600"},
+        "footer_text": "Managing directors: Erika Beispiel, Max Muster",
+        "accent_color": "#1F4E79",
+    },
+    "small-shop": {
+        "legal_name": "Kleinwerk Muster KG",
+        "address": {"street": "Am Beispielhof 3", "postal_code": "90402", "city": "Nürnberg", "country": "DE"},
+        "contact_lines": ["Phone +49 911 000000-0", "post@small-shop.example.org"],
+        "vat_id": "DE000000002",
+        "register_entry": "Amtsgericht Nürnberg HRA 000002",
+        "bank": {"bank_name": "Musterbank Nürnberg", "iban": "DE80760500000007654321", "bic": "SSKNDE77XXX"},
+        "accent_color": "#5A3E1B",
     },
 }
 PARTNER_PREFIX = {"customer": "K", "supplier": "L", "both": "KL"}
@@ -177,7 +201,7 @@ def generate(profile_name, words=None):
     start, count = profile["articles"]["bought_in_part"]
     parts("bought_in_part", words["bought_in_parts"], count, start,
           lambda family, a, b: f"{family['name']} {family['a'][a]} {family['b'][b]}")
-    data = {"partners": partners, "articles": articles}
+    data = {"partners": partners, "articles": articles, "company": COMPANIES[profile_name]}
     validate(data)
     return data
 
@@ -261,7 +285,12 @@ def list_partners(client):
 
 def seed(client, data, workers=4):
     stats = {"units_created": 0, "partners_created": 0, "roles_added": 0,
-             "articles_created": 0, "commercial_set": 0}
+             "articles_created": 0, "commercial_set": 0, "company_profile_created": 0}
+    status, _ = client.call("GET", "/v1/company-profile", expect=(200, 404))
+    if status == 404:
+        status, _ = client.call("PUT", "/v1/company-profile", {"expected_revision": 0, **data["company"]},
+                                expect=(200, 409))
+        stats["company_profile_created"] += status == 200
     status, _ = client.call("POST", "/v1/units:register", {"code": UNIT}, expect=(201, 409))
     stats["units_created"] += status == 201
 
@@ -354,7 +383,7 @@ def main(argv=None):
           f"{summary['bought_in_part']} bought-in parts)")
     if not args.dry_run:
         print(f"Created {summary['units_created']} units, {summary['partners_created']} partners, "
-              f"{summary['articles_created']} articles; added {summary['roles_added']} roles; "
+              f"{summary['articles_created']} articles, {summary['company_profile_created']} company profiles; added {summary['roles_added']} roles; "
               f"set commercial facts on {summary['commercial_set']} articles")
     return summary
 

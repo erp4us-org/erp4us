@@ -25,6 +25,9 @@ Contracts: `contracts/openapi/master-data-v1.yaml` and `master-data-identity-dir
   `management-history`, `change-lifecycle`, `set-policy`, `set-commercial` (kind, prices,
   preferred supplier and lead time), `substitutions`, `images`
 - Classification: `/v1/classification/classes/{id}/revisions/{revision}/articles` (+ `:search`)
+- Company profile (the letterhead of every business document): `GET`/`PUT /v1/company-profile`
+  with the expected revision, `GET /v1/company-profile/logo?revision=`; the logo is a Documents
+  PNG or JPEG version, read once with the caller's credentials and stored normalized
 - Partners: `GET /v1/partners?role=&query=&sort=`, `POST /v1/partners:search`,
   `POST /v1/partners:register`, `/v1/partners/{id}` with `update-details`, `set-addresses`,
   `assign-role`
@@ -41,6 +44,7 @@ Grants follow `master-data.<object>.<action>`, e.g. `master-data.article.read`,
 | `ERP4US_IDENTITY_POLICY`, `ERP4US_ISSUER_JWKS` | Grants and token verification keys |
 | `ERP4US_BIND` | Listen address (default `127.0.0.1:8080`) |
 | `MASTER_DATA_IMAGE_STORAGE_ENDPOINT`, `_BUCKET`, `_REGION` (default `us-east-1`), `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY_FILE` | S3-compatible image storage; without it image routes return `503` |
+| `MASTER_DATA_DOCUMENTS_AUTHORITY` | Documents `host:port` for company logos; without it a new logo returns `503` |
 | `MASTER_DATA_IMAGE_MAX_BYTES` | Per-image limit, 1 KiB–25 MiB (default 5 MiB) |
 | `MASTER_DATA_IMAGE_SWEEP_SECONDS` | Orphaned-object sweep interval, 1–3600 (default 30) |
 | `MASTER_DATA_KEYCLOAK_DIRECTORY_CLIENT_ID`, `MASTER_DATA_KEYCLOAK_DIRECTORY_SECRET_FILE` | Optional user directory lookup |

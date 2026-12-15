@@ -38,6 +38,7 @@ pub(crate) fn router(
         .merge(crate::classification::routes(auth.clone()))
         .merge(article_management::routes(&auth))
         .merge(crate::article_commercial::routes(&auth))
+        .merge(crate::company_profile::routes(&auth))
         .merge(article_catalog::routes(&auth))
         .merge(identity_directory::routes(&auth, session.clone(), users))
         .merge(crate::article_substitution::routes(&auth))

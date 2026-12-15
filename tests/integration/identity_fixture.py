@@ -52,7 +52,8 @@ SCOPED_DEMO_SUBJECT = "synthetic-alpha3-demo"
 # tools/seed/seed_master_data.py: one seeding principal per tenant, so isolation is checked with each one's own token.
 SEED_PERMISSIONS = [f"master-data.{resource}.{action}" for resource in ("unit", "partner", "article")
                     for action in ("read", "register")] + [
-    "master-data.partner.roles.assign", "master-data.article-commercial.write"]
+    "master-data.partner.roles.assign", "master-data.article-commercial.write",
+    "master-data.company-profile.read", "master-data.company-profile.write"]
 SEED_PRINCIPALS = {"synthetic-seed-machine-builder": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b701", TENANT, ORGANIZATION),
                    "synthetic-seed-small-shop": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b702", OTHER_TENANT, ORGANIZATION),
                    "synthetic-seed-second-builder": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b703", SECOND_TENANT,
