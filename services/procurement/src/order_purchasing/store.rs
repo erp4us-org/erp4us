@@ -98,6 +98,31 @@ struct Issued {
     actor_id: Uuid,
     #[serde(with = "canonical_id")]
     command_id: Uuid,
+    /// Orders issued before printing existed have none.
+    #[serde(default)]
+    printed: Printed,
+}
+
+/// What an issued order prints with, taken at issue so every print renders the same bytes.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Printed {
+    /// The company profile revision of the letterhead; none if no profile was set up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letterhead_revision: Option<u32>,
+    /// The supplier's postal address; none if the supplier has no profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier_address: Option<PostalAddress>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PostalAddress {
+    pub contact: String,
+    pub street: String,
+    pub postal_code: String,
+    pub city: String,
+    pub country: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -205,6 +230,11 @@ pub(crate) struct PurchaseOrder {
     pub issued_at: Option<String>,
     pub confirmation: Option<Confirmation>,
     pub cancellation: Option<Cancellation>,
+    /// The company profile revision the order prints its letterhead from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub letterhead_revision: Option<u32>,
+    #[serde(skip)]
+    pub supplier_address: Option<PostalAddress>,
 }
 
 /// The supplier's confirmation as the API shows it.
@@ -269,6 +299,14 @@ impl Record {
         Ok(PurchaseOrder {
             purchase_order_id: self.purchase_order_id,
             purchase_order_number: self.issued.as_ref().map(|issued| issued.number.clone()),
+            letterhead_revision: self
+                .issued
+                .as_ref()
+                .and_then(|issued| issued.printed.letterhead_revision),
+            supplier_address: self
+                .issued
+                .as_ref()
+                .and_then(|issued| issued.printed.supplier_address.clone()),
             sales_order_id: self.sales_order_id,
             revision: self.revision,
             state: self.state,
@@ -393,7 +431,7 @@ pub(crate) struct SupplierConfirmation {
 }
 
 pub(crate) enum Change {
-    Issue,
+    Issue(Printed),
     Confirm(SupplierConfirmation),
     Cancel(String),
 }
@@ -865,7 +903,7 @@ impl Store {
         today: Date,
         deadline: Instant,
     ) -> Result<PurchaseOrder, Failure> {
-        if matches!(change, Change::Issue) {
+        if matches!(change, Change::Issue(_)) {
             numbers
                 .ensure_numbers(scope)
                 .await
@@ -922,7 +960,7 @@ impl Store {
         }
         // A retry of the command that made the current state returns it unchanged.
         let applied = match change {
-            Change::Issue => record.issued.as_ref().map(|i| (i.command_id, i.actor_id)),
+            Change::Issue(_) => record.issued.as_ref().map(|i| (i.command_id, i.actor_id)),
             Change::Confirm(_) => record
                 .confirmed
                 .as_ref()
@@ -949,7 +987,7 @@ impl Store {
             .checked_add(1)
             .ok_or(rule(Failure::Conflict))?;
         let update = match change {
-            Change::Issue => {
+            Change::Issue(printed) => {
                 if record.state != State::Draft {
                     return Err(rule(Failure::Conflict));
                 }
@@ -997,6 +1035,7 @@ impl Store {
                     issued_at: now,
                     actor_id: *actor_id,
                     command_id: *command_id,
+                    printed: printed.clone(),
                 };
                 let state = match receipt_state(&record.lines) {
                     State::Received => "received",
@@ -1309,6 +1348,7 @@ mod tests {
                 issued_at: DateTime::from_millis(1000),
                 actor_id: actor,
                 command_id: Uuid::from_u128(9),
+                printed: Printed::default(),
             }),
             cancelled: (state == State::Cancelled).then(|| Cancelled {
                 reason: "Customer withdrew".into(),
@@ -1321,6 +1361,49 @@ mod tests {
             events: Vec::new(),
             schema_version: SCHEMA_VERSION,
         }
+    }
+
+    #[test]
+    fn an_issued_order_prints_its_supplier_address_and_article_numbers_the_same_every_time() {
+        let mut issued = record(State::Issued);
+        issued.lines[0].line.supplier_article_number = Some("SUP-4711".into());
+        if let Some(issued) = issued.issued.as_mut() {
+            issued.printed.supplier_address = Some(PostalAddress {
+                contact: "Erika Muster".into(),
+                street: "Lieferweg 1".into(),
+                postal_code: "12345".into(),
+                city: "Musterstadt".into(),
+                country: "DE".into(),
+            });
+        }
+        let back: Record = bson::from_document(bson::to_document(&issued).unwrap()).unwrap();
+        assert_eq!(back, issued);
+        let today = Date::constant(2027, 1, 1);
+        let order = issued.view(today).unwrap();
+        assert_eq!(order.letterhead_revision, None);
+        let pdf = super::super::document::render(&order, None).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        for expected in [
+            "PO-00000042",
+            "Attn. Erika Muster",
+            "Lieferweg 1",
+            "12345 Musterstadt",
+            "Your art. no. SUP-4711",
+            "MB-GUIDE rev. A",
+            "5 EA",
+            "36.25 EUR",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        assert_eq!(super::super::document::render(&order, None).unwrap(), pdf);
+        assert!(
+            super::super::document::render(&record(State::Draft).view(today).unwrap(), None)
+                .is_none()
+        );
+        let json = serde_json::to_value(&order).unwrap();
+        assert!(
+            json.get("supplier_address").is_none() && json.get("letterhead_revision").is_none()
+        );
     }
 
     #[test]

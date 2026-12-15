@@ -1,5 +1,8 @@
 //! Verify supplier choices through the owning API, never through another service's database.
-use crate::{Scope, master_data, material_plan::canonical_id, terms::Supplier};
+use crate::{
+    Scope, master_data, material_plan::canonical_id, order_purchasing::store::PostalAddress,
+    terms::Supplier,
+};
 use axum::http::HeaderValue;
 use erp4us_partner_catalog::{Role, partner_path};
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -87,6 +90,55 @@ pub(super) async fn lookup(
     }
 }
 
+#[derive(Deserialize)]
+struct Postal {
+    #[serde(default)]
+    profile: Option<PostalProfile>,
+}
+
+#[derive(Deserialize)]
+struct PostalProfile {
+    contact: String,
+    address: PostalLines,
+}
+
+#[derive(Deserialize)]
+struct PostalLines {
+    street: String,
+    postal_code: String,
+    city: String,
+    country: String,
+}
+
+fn decode_address(body: &[u8], id: Uuid, scope: Scope) -> Result<Option<PostalAddress>, Failure> {
+    decode_supplier(body, id, scope)?;
+    let postal: Postal = serde_json::from_slice(body).map_err(|_| Failure::Unavailable)?;
+    Ok(postal.profile.map(|profile| PostalAddress {
+        contact: profile.contact,
+        street: profile.address.street,
+        postal_code: profile.address.postal_code,
+        city: profile.address.city,
+        country: profile.address.country,
+    }))
+}
+
+/// The postal address a purchase order to this supplier is printed with; `None` when the
+/// supplier has no profile. A partner that is gone or no supplier is `Invalid`.
+pub(super) async fn address(
+    bearer: &HeaderValue,
+    scope: Scope,
+    id: Uuid,
+) -> Result<Option<PostalAddress>, Failure> {
+    let bytes = timeout(
+        master_data::OWNER_DEADLINE,
+        master_data::get(bearer, scope, partner_path(id), None),
+    )
+    .await
+    .map_err(|_| Failure::Unavailable)??
+    .ok_or(Failure::Invalid)?;
+    decode_address(&bytes, id, scope)
+}
+
 async fn get(bearer: &HeaderValue, scope: Scope, id: Uuid) -> Result<Supplier, Failure> {
     let bytes = master_data::get(bearer, scope, partner_path(id), None)
         .await?
@@ -141,5 +193,36 @@ mod tests {
             partner["roles"] = roles;
             assert_eq!(decode(&partner), Err(Failure::Unavailable));
         }
+    }
+
+    #[test]
+    fn a_supplier_address_comes_from_its_profile() {
+        let id = Uuid::new_v4();
+        let scope = Scope {
+            tenant_id: Uuid::new_v4(),
+            organization_id: Uuid::new_v4(),
+        };
+        let mut partner = json!({
+            "id": id, "tenant_id": scope.tenant_id, "organization_id": scope.organization_id,
+            "code": "SUP-1", "name": "Industrial Components", "roles": ["supplier"],
+        });
+        let decode = |partner: &serde_json::Value| {
+            decode_address(&serde_json::to_vec(partner).unwrap(), id, scope)
+        };
+        assert_eq!(decode(&partner), Ok(None));
+        partner["profile"] = json!({
+            "contact": "Erika Muster", "payment_days": 30, "currency": "EUR", "language": "de",
+            "address": {"street": "Lieferweg 1", "postal_code": "12345", "city": "Musterstadt",
+                        "country": "DE"},
+            "delivery_address": {"street": "Lager 2", "postal_code": "12345",
+                                 "city": "Musterstadt", "country": "DE"},
+        });
+        let address = decode(&partner).unwrap().unwrap();
+        assert_eq!(
+            (address.contact.as_str(), address.street.as_str()),
+            ("Erika Muster", "Lieferweg 1")
+        );
+        partner["roles"] = json!(["customer"]);
+        assert_eq!(decode(&partner), Err(Failure::Invalid));
     }
 }

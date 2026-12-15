@@ -1,0 +1,180 @@
+//! The printable purchase order: an A4 business letter to the supplier, built only from the
+//! issued order and the letterhead and supplier address taken at issue, so every print of the
+//! same order renders the same bytes. The letter layout is shared with Sales (`erp4us-letter`).
+use super::store::{Line, PurchaseOrder};
+use erp4us_letter::{
+    BOLD, Document, LEFT, Letter, Letterhead, REGULAR, RIGHT, Recipient, amount, date, fit,
+};
+use erp4us_values::{Money, UnitPrice};
+
+const ROW: f32 = 26.0;
+const POSITION: f32 = LEFT;
+const ARTICLE: f32 = 96.0;
+const QUANTITY: f32 = 380.0;
+const UNIT_PRICE: f32 = 460.0;
+
+fn money(value: &Money) -> String {
+    format!("{} {}", amount(&value.amount()), value.currency())
+}
+
+/// `per 100 EA` for a price per more than one unit; nothing for a price per one.
+fn basis(value: &UnitPrice) -> Option<String> {
+    let one = value.per.value.units() == 10i128.pow(u32::from(value.per.value.scale()));
+    (!one).then(|| format!("per {}", value.per))
+}
+
+fn letter(order: &PurchaseOrder, number: &str, issued_at: &str) -> Letter {
+    let mut facts = vec![
+        ("Number".to_owned(), number.to_owned()),
+        ("Date".to_owned(), date(issued_at, false)),
+        ("Delivery date".to_owned(), delivery_date(order).to_owned()),
+        ("Supplier no.".to_owned(), order.supplier.code.clone()),
+    ];
+    if let Some(reference) = order
+        .confirmation
+        .as_ref()
+        .and_then(|confirmation| confirmation.supplier_reference.clone())
+    {
+        facts.push(("Your reference".to_owned(), reference));
+    }
+    let lines = order
+        .supplier_address
+        .as_ref()
+        .map(|address| {
+            vec![
+                format!("Attn. {}", address.contact),
+                address.street.clone(),
+                format!("{} {}", address.postal_code, address.city),
+                address.country.clone(),
+            ]
+        })
+        .unwrap_or_default();
+    Letter {
+        title: "Purchase order".to_owned(),
+        number: number.to_owned(),
+        facts,
+        notice: order
+            .cancellation
+            .as_ref()
+            .map(|cancellation| format!("Cancelled: {}", cancellation.reason)),
+        recipient: Recipient {
+            label: "Supplier".to_owned(),
+            name: order.supplier.name.clone(),
+            lines,
+        },
+    }
+}
+
+/// The supplier's confirmed delivery date, else the date the order asks for.
+fn delivery_date(order: &PurchaseOrder) -> &str {
+    order
+        .confirmation
+        .as_ref()
+        .map_or(order.expected_date.as_str(), |confirmation| {
+            confirmation.delivery_date.as_str()
+        })
+}
+
+fn table_head(pages: &mut Document) {
+    let y = pages.y;
+    pages.left(BOLD, 9.0, POSITION, y, "Pos.");
+    pages.left(BOLD, 9.0, ARTICLE, y, "Article");
+    pages.right(BOLD, 9.0, QUANTITY, y, "Quantity");
+    pages.right(BOLD, 9.0, UNIT_PRICE, y, "Unit price");
+    pages.right(BOLD, 9.0, RIGHT, y, "Total");
+    pages.accent(true);
+    pages.rule(y - 6.0, 0.8);
+    pages.accent(false);
+    pages.y = y - 20.0;
+}
+
+fn row(pages: &mut Document, position: usize, line: &Line) {
+    let line = &line.line;
+    let mut references: Vec<String> = Vec::new();
+    if let Some(part) = &line.part {
+        references.push(match &part.product_revision {
+            Some(revision) => format!("{} rev. {revision}", part.sku),
+            None => part.sku.clone(),
+        });
+    }
+    if let Some(number) = &line.supplier_article_number {
+        references.push(format!("Your art. no. {number}"));
+    }
+    let height = ROW + 10.0 * references.len().saturating_sub(1) as f32;
+    if pages.reserve(height) {
+        table_head(pages);
+    }
+    let y = pages.y;
+    pages.left(REGULAR, 9.0, POSITION, y, &position.to_string());
+    let name = fit(&line.name, REGULAR, 9.0, QUANTITY - ARTICLE - 60.0);
+    pages.text(REGULAR, 9.0, ARTICLE, y, &name);
+    pages.grey(true);
+    for (index, reference) in references.iter().enumerate() {
+        pages.left(
+            REGULAR,
+            7.5,
+            ARTICLE,
+            y - 10.0 * (index + 1) as f32,
+            reference,
+        );
+    }
+    if let Some(basis) = basis(&line.unit_price) {
+        pages.right(REGULAR, 7.5, UNIT_PRICE, y - 10.0, &basis);
+    }
+    pages.grey(false);
+    pages.right(
+        REGULAR,
+        9.0,
+        QUANTITY,
+        y,
+        &format!("{} EA", line.quantity.0),
+    );
+    let price = amount(&line.unit_price.amount.to_string());
+    pages.right(REGULAR, 9.0, UNIT_PRICE, y, &price);
+    pages.right(REGULAR, 9.0, RIGHT, y, &money(&line.net));
+    pages.y = y - height;
+}
+
+fn closing(pages: &mut Document, order: &PurchaseOrder, letterhead: Option<&Letterhead>) {
+    pages.reserve(140.0);
+    pages.rule(pages.y + ROW - 14.0, 0.5);
+    let mut y = pages.y - 4.0;
+    pages.left(BOLD, 10.0, 330.0, y, "Total (net)");
+    pages.right(BOLD, 10.0, RIGHT, y, &money(&order.total));
+    y -= 35.0;
+    let mut texts = vec![format!(
+        "Please deliver by {}. All amounts in {}, excluding taxes.",
+        delivery_date(order),
+        order.currency
+    )];
+    if let Some(letterhead) = letterhead {
+        let address = &letterhead.address;
+        texts.push(format!(
+            "Delivery address: {}, {}, {} {}, {}",
+            letterhead.legal_name,
+            address.street,
+            address.postal_code,
+            address.city,
+            address.country
+        ));
+    }
+    texts.push("Please confirm this order with your delivery date.".to_owned());
+    for text in &texts {
+        let bytes = fit(text, REGULAR, 9.0, RIGHT - LEFT);
+        pages.text(REGULAR, 9.0, LEFT, y, &bytes);
+        y -= 13.0;
+    }
+}
+
+/// Renders an issued order as PDF bytes; `None` for a draft, which has no number yet.
+pub(crate) fn render(order: &PurchaseOrder, letterhead: Option<&Letterhead>) -> Option<Vec<u8>> {
+    let number = order.purchase_order_number.as_deref()?;
+    let issued_at = order.issued_at.as_deref()?;
+    let mut pages = Document::new(letter(order, number, issued_at), letterhead);
+    table_head(&mut pages);
+    for (index, line) in order.lines.iter().enumerate() {
+        row(&mut pages, index + 1, line);
+    }
+    closing(&mut pages, order, letterhead);
+    Some(pages.finish())
+}
