@@ -93,7 +93,7 @@ def identity_policy(issuer=ISSUER, *, execution=False):
             "manufacturing.plan.read", "master-data.article.read", "master-data.article.register",
             "master-data.partner.read", "master-data.unit.read", "sales.order.read", "sales.order.draft.create",
             "sales.order.confirm", "sales.order.change", "sales.order.cancel", "inventory.reservation.read",
-            "inventory.material-plan.read", "inventory.material-plan.create",
+            "master-data.company-profile.read", "inventory.material-plan.read", "inventory.material-plan.create",
             "inventory.material-plan.send", "procurement.proposal.read",
             "procurement.proposal.terms.write",
         ])]},

@@ -334,7 +334,7 @@ def convert_multi_line(path, accepted):
     status, headers, document = order_pdf(order["id"])
     assert status == 200 and headers["Content-Type"] == "application/pdf"
     assert headers["Content-Disposition"] == f'inline; filename="{number}-r2.pdf"'
-    for text in (b"(Order confirmation)", number.encode(), b"(2099-03-15)", b"(8,850.44 EUR)",
+    for text in (f"(Order confirmation {number})".encode(), b"(2099-03-15)", b"(8,850.44 EUR)",
                  accepted["quotation_number"].encode()):
         assert text in document, text
     assert order_pdf(order["id"])[2] == document
