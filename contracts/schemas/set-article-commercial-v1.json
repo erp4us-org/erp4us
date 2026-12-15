@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Set Article commercial facts v1",
-  "description": "Replaces all commercial facts of an Article. Omitted prices or supplier are cleared.",
+  "description": "Replaces the commercial facts of an Article. Omitted prices or supplier are cleared; an omitted minimum_stock is kept and null clears it.",
   "type": "object",
   "required": ["expected_revision", "kind"],
   "additionalProperties": false,
@@ -10,6 +10,7 @@
     "kind": { "$ref": "article-commercial-v1.json#/properties/kind" },
     "sales_price": { "$ref": "article-commercial-v1.json#/$defs/Price" },
     "purchase_price": { "$ref": "article-commercial-v1.json#/$defs/Price" },
-    "preferred_supplier": { "$ref": "article-commercial-v1.json#/properties/preferred_supplier" }
+    "preferred_supplier": { "$ref": "article-commercial-v1.json#/properties/preferred_supplier" },
+    "minimum_stock": { "oneOf": [{ "$ref": "article-commercial-v1.json#/$defs/MinimumStock" }, { "type": "null" }] }
   }
 }

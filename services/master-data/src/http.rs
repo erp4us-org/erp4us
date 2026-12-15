@@ -428,6 +428,8 @@ struct ArticleListQuery {
     after_name: Option<String>,
     sort: Option<ArticleSort>,
     limit: Option<u8>,
+    /// `true`: only Articles with a minimum stock.
+    minimum_stock: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -481,7 +483,14 @@ async fn list(
     };
     let result = timeout(
         Duration::from_secs(5),
-        store.list_articles(scope, prefix, name, order, limit),
+        store.list_articles(
+            scope,
+            prefix,
+            name,
+            query.minimum_stock == Some(true),
+            order,
+            limit,
+        ),
     )
     .await
     .map_err(mongodb::error::Error::custom)

@@ -94,6 +94,22 @@ def main():
     assert spare["revision"] == 3 and set(spare["commercial"]) == {"kind", "sales_price", "updated_at", "updated_by"}
     assert call(path, command)[0] == 409
 
+    # A minimum stock in whole pieces: kept when a later write omits it, cleared by null, and
+    # listed for the reorder proposal.
+    status, _, minimum = call(path, {"expected_revision": 3, "kind": "spare_part",
+                                     "minimum_stock": {"value": "20", "unit": "EA"}})
+    assert status == 200 and minimum["commercial"]["minimum_stock"] == {"value": "20", "unit": "EA"}, minimum
+    for wrong in ({"value": "0", "unit": "EA"}, {"value": "2.5", "unit": "EA"}, {"value": "3", "unit": "KG"}):
+        status, _, problem = call(path, {"expected_revision": 4, "kind": "spare_part", "minimum_stock": wrong})
+        assert status in (400, 422), (wrong, status, problem)
+    status, _, kept = call(path, {"expected_revision": 4, "kind": "spare_part", "sales_price": price("24")})
+    assert status == 200 and kept["commercial"]["minimum_stock"] == {"value": "20", "unit": "EA"}, kept
+    status, _, listed = call(f"/v1/articles?minimum_stock=true&sku_prefix={part['sku']}")
+    assert status == 200 and [item["sku"] for item in listed["items"]] == [part["sku"]], listed
+    status, _, cleared = call(path, {"expected_revision": 5, "kind": "spare_part", "minimum_stock": None})
+    assert status == 200 and "minimum_stock" not in cleared["commercial"], cleared
+    assert call(f"/v1/articles?minimum_stock=true&sku_prefix={part['sku']}")[2]["items"] == []
+
     # A machine without prices; renaming keeps the facts.
     machine = register_article("Synthetic pick-and-place cell")
     machine_path = f"/v1/articles/{machine['id']}"

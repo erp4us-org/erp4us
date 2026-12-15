@@ -1,5 +1,6 @@
 //! Commercial facts of an Article: what kind of article it is, its sales and
-//! purchase price, and for bought items the preferred supplier with its lead time.
+//! purchase price, for bought items the preferred supplier with its lead time, and an
+//! optional minimum stock that Procurement proposes to reorder below.
 //!
 //! The facts live inside the Article document, so one revision-checked write changes
 //! them together with the Article revision. Articles without them read as before.
@@ -19,7 +20,7 @@ use axum::{
     routing::post,
 };
 use erp4us_identity::Auth;
-use erp4us_values::UnitPrice;
+use erp4us_values::{Quantity, UnitPrice};
 use mongodb::bson::{doc, to_bson};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -29,6 +30,9 @@ use uuid::Uuid;
 const WRITE: &str = "master-data.article-commercial.write";
 const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_LEAD_TIME_DAYS: u16 = 365;
+/// Minimum stock is counted in whole pieces, like stock in the warehouse.
+const COUNT_UNIT: &str = "EA";
+const MAX_MINIMUM_STOCK: i64 = 1_000_000;
 
 pub(crate) fn routes(auth: &Auth) -> Router<Store> {
     Router::new().route(
@@ -73,6 +77,17 @@ pub(crate) struct Facts {
     pub(crate) purchase_price: Option<UnitPrice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preferred_supplier: Option<PreferredSupplier>,
+    /// Keep at least this much in stock; below it the article is proposed for reordering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) minimum_stock: Option<Quantity>,
+}
+
+/// A minimum stock in whole pieces, from 1 to 1,000,000 EA.
+pub(crate) fn valid_minimum_stock(quantity: &Quantity) -> bool {
+    quantity.unit.as_str() == COUNT_UNIT
+        && quantity.value.scale() == 0
+        && quantity.value.is_positive()
+        && i64::try_from(quantity.value.units()).is_ok_and(|n| n <= MAX_MINIMUM_STOCK)
 }
 
 /// Stored and returned commercial facts, with who changed them last.
@@ -114,6 +129,16 @@ impl Facts {
             if self.preferred_supplier.is_some() {
                 return Err("A service is not bought: it has no preferred supplier");
             }
+            if self.minimum_stock.is_some() {
+                return Err("A service is not stocked: it has no minimum stock");
+            }
+        }
+        if self
+            .minimum_stock
+            .as_ref()
+            .is_some_and(|minimum| !valid_minimum_stock(minimum))
+        {
+            return Err("Minimum stock must be whole pieces from 1 to 1000000 EA");
         }
         if let Some(supplier) = &self.preferred_supplier {
             if supplier.partner_id.is_nil() {
@@ -135,6 +160,16 @@ struct SetCommercial {
     sales_price: Option<UnitPrice>,
     purchase_price: Option<UnitPrice>,
     preferred_supplier: Option<PreferredSupplier>,
+    /// Absent keeps the stored minimum stock, so a client that does not know the field
+    /// cannot clear it; `null` clears it.
+    #[serde(default, deserialize_with = "present")]
+    minimum_stock: Option<Option<Quantity>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<Quantity>>, D::Error> {
+    Option::<Quantity>::deserialize(input).map(Some)
 }
 
 async fn set(
@@ -156,11 +191,22 @@ async fn set(
             "Invalid expected revision",
         );
     }
+    let minimum_stock = match command.minimum_stock {
+        Some(minimum_stock) => minimum_stock,
+        None => match store.get(scope, id).await {
+            Ok(Some(article)) => article
+                .commercial
+                .and_then(|commercial| commercial.facts.minimum_stock),
+            Ok(None) => return problem(StatusCode::NOT_FOUND, "Article not found"),
+            Err(error) => return unavailable("set_article_commercial", error),
+        },
+    };
     let facts = Facts {
         kind: command.kind,
         sales_price: command.sales_price,
         purchase_price: command.purchase_price,
         preferred_supplier: command.preferred_supplier,
+        minimum_stock,
     };
     if let Err(detail) = facts.validate() {
         return problem(StatusCode::UNPROCESSABLE_ENTITY, detail);
@@ -280,6 +326,28 @@ mod tests {
         ] {
             assert!(facts(invalid.clone()).validate().is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn a_minimum_stock_is_whole_pieces_and_never_on_a_service() {
+        let spare = |minimum: serde_json::Value| {
+            facts(json!({"kind": "spare_part", "minimum_stock": minimum})).validate()
+        };
+        assert_eq!(spare(json!({"value": "20", "unit": "EA"})), Ok(()));
+        for wrong in [
+            json!({"value": "0", "unit": "EA"}),
+            json!({"value": "2.5", "unit": "EA"}),
+            json!({"value": "5", "unit": "KG"}),
+            json!({"value": "1000001", "unit": "EA"}),
+        ] {
+            assert!(spare(wrong.clone()).is_err(), "{wrong}");
+        }
+        let service = facts(json!({"kind": "service",
+            "minimum_stock": {"value": "1", "unit": "EA"}}));
+        assert_eq!(
+            service.validate(),
+            Err("A service is not stocked: it has no minimum stock")
+        );
     }
 
     #[test]

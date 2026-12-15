@@ -850,6 +850,10 @@ paths:
           description: SKU part of the exclusive position. If a prefix is supplied, this value must start with it.
           schema: { $ref: '../schemas/register-article-v1.json#/properties/sku' }
         - in: query
+          name: minimum_stock
+          description: true lists only Articles with a minimum stock (for the reorder proposal).
+          schema: { type: boolean }
+        - in: query
           name: after_name
           description: Name part of the exclusive position. Required alongside `after` for `sort=name`, forbidden for SKU order. Must equal the exact `name` filter if one is set.
           schema: { $ref: '../schemas/register-article-v1.json#/properties/name' }
@@ -1290,8 +1294,10 @@ paths:
         Requires master-data.article-commercial.write. Replaces the Article kind (machine, spare_part,
         bought_in_part, or service: work the company does itself, priced per hour (unit H), never
         stocked or bought, so it has no preferred supplier), its sales and purchase unit prices and its preferred supplier with lead time
-        in whole days if expected_revision matches, and increments the Article revision. Omitted prices
-        or supplier are cleared. Prices are exact, non-negative and per a positive quantity basis; amounts
+        in whole days, and its optional minimum stock in whole pieces (EA, never for a service; below
+        it Procurement proposes to reorder) if expected_revision matches, and increments the Article
+        revision. Omitted prices or supplier are cleared; an omitted minimum_stock is kept and null
+        clears it. Prices are exact, non-negative and per a positive quantity basis; amounts
         are canonical decimal strings. The preferred supplier must be a partner with the supplier role in
         the same company, otherwise 422. getArticle, findArticleBySku and this response return the facts
         as commercial. An absent or foreign Article produces the same 404. Request bodies are limited to 4096 bytes.
@@ -1306,6 +1312,7 @@ paths:
               sales_price: { amount: '18.9', currency: EUR, per: { value: '1', unit: EA } }
               purchase_price: { amount: '7.25', currency: EUR, per: { value: '1', unit: EA } }
               preferred_supplier: { partner_id: 7d0c7a3e-63a1-4d61-9a43-5f1f6c2b9e10, lead_time_days: 14 }
+              minimum_stock: { value: '20', unit: EA }
       responses:
         '200':
           description: The Article with its new revision and commercial facts.
@@ -2231,9 +2238,10 @@ paths:
 
         Articles: `sku`, `name` and the commercial facts: `kind` (machine, spare_part,
         bought_in_part, service with `unit` H), `sales_price` and `purchase_price` with `currency`, `price_per` (default 1)
-        and `unit` (default EA), and `supplier_code` with `lead_time_days` together. A missing
+        and `unit` (default EA), `supplier_code` with `lead_time_days` together, and
+        `minimum_stock` in whole pieces. A missing
         column or an empty cell keeps the stored value, so re-importing an export with gaps
-        changes nothing; `-` in a price cell or in `supplier_code` clears that value, and the dry
+        changes nothing; `-` in a price cell, in `supplier_code` or in `minimum_stock` clears that value, and the dry
         run names it as `<field>: cleared`. An Article without commercial facts needs a `kind`
         before prices or a supplier. Decimals may use a decimal comma.
 

@@ -387,12 +387,16 @@ impl Store {
         scope: Scope,
         prefix: Option<&str>,
         name: Option<&str>,
+        with_minimum_stock: bool,
         order: ArticleOrder<'_>,
         limit: u8,
     ) -> mongodb::error::Result<ArticlePage> {
         let mut selector = Self::scope_selector(scope);
         if let Some(name) = name {
             selector.insert("name", name);
+        }
+        if with_minimum_stock {
+            selector.insert("commercial.minimum_stock", doc! { "$exists": true });
         }
         let mut sku_range = Document::new();
         if let Some(prefix) = prefix {

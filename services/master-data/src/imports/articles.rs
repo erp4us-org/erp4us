@@ -1,6 +1,6 @@
 //! Article rows of a spreadsheet import, matched by SKU. A new SKU is registered (active) like
 //! `POST /v1/articles:register`; a different name renames it; kind, prices and preferred supplier
-//! are changed like `set-commercial`. An empty cell or a missing column keeps the stored value,
+//! and minimum stock are changed like `set-commercial`. An empty cell or a missing column keeps the stored value,
 //! so re-importing an export with gaps loses nothing; only the marker `-` in a price or
 //! `supplier_code` cell clears that value.
 use super::{Report, Row, Status, decimal, repeated, whole};
@@ -26,6 +26,7 @@ pub(crate) const COLUMNS: &[&str] = &[
     "price_per",
     "supplier_code",
     "lead_time_days",
+    "minimum_stock",
 ];
 
 /// The marker that clears a price or the preferred supplier.
@@ -57,6 +58,7 @@ struct Patch {
     sales_price: Cell<UnitPrice>,
     purchase_price: Cell<UnitPrice>,
     preferred_supplier: Cell<PreferredSupplier>,
+    minimum_stock: Cell<Quantity>,
 }
 
 impl Patch {
@@ -67,9 +69,12 @@ impl Patch {
                 matches!(self.sales_price, Cell::Set(_)),
                 matches!(self.purchase_price, Cell::Set(_)),
                 matches!(self.preferred_supplier, Cell::Set(_)),
+                matches!(self.minimum_stock, Cell::Set(_)),
             ];
             if sets.contains(&true) {
-                return Err("Set the kind to import prices or a supplier".to_owned());
+                return Err(
+                    "Set the kind to import prices, a supplier or a minimum stock".to_owned(),
+                );
             }
             return Ok(None);
         };
@@ -84,6 +89,9 @@ impl Patch {
             preferred_supplier: self
                 .preferred_supplier
                 .over(stored.and_then(|stored| stored.preferred_supplier.as_ref())),
+            minimum_stock: self
+                .minimum_stock
+                .over(stored.and_then(|stored| stored.minimum_stock.as_ref())),
         };
         facts.validate().map_err(str::to_owned)?;
         Ok(Some(facts))
@@ -197,11 +205,28 @@ fn wanted(row: &Row, suppliers: &BTreeMap<String, Uuid>) -> Result<Wanted, Vec<S
             Cell::Keep
         }
     };
+    let minimum_stock = match row.get("minimum_stock") {
+        None => Cell::Keep,
+        Some(CLEAR) => Cell::Clear,
+        Some(text) => match decimal(text)
+            .and_then(|value| Quantity::parse(&value, "EA").ok())
+            .filter(article_commercial::valid_minimum_stock)
+        {
+            Some(minimum) => Cell::Set(minimum),
+            None => {
+                errors.push(
+                    "minimum_stock: whole pieces from 1 to 1000000, or - to clear it".to_owned(),
+                );
+                Cell::Keep
+            }
+        },
+    };
     let commercial = Patch {
         kind,
         sales_price,
         purchase_price,
         preferred_supplier,
+        minimum_stock,
     };
     if errors.is_empty() {
         Ok(Wanted {
@@ -257,6 +282,12 @@ fn changes(
         "preferred_supplier",
         supplier != facts.preferred_supplier.as_ref(),
         facts.preferred_supplier.is_none(),
+    );
+    let minimum = current.and_then(|current| current.minimum_stock.as_ref());
+    field(
+        "minimum_stock",
+        minimum != facts.minimum_stock.as_ref(),
+        facts.minimum_stock.is_none(),
     );
     changes
 }
@@ -486,6 +517,40 @@ mod tests {
     }
 
     #[test]
+    fn a_minimum_stock_column_sets_keeps_or_clears_it() {
+        let stored = facts_of(
+            &[
+                ("sku", "SP-1"),
+                ("name", "Seal"),
+                ("kind", "spare_part"),
+                ("minimum_stock", "20"),
+            ],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(stored.minimum_stock.as_ref().unwrap()).unwrap(),
+            serde_json::json!({"value": "20", "unit": "EA"})
+        );
+        let kept = facts_of(&[("sku", "SP-1"), ("name", "Seal")], Some(&stored));
+        assert_eq!(kept.unwrap().unwrap().minimum_stock, stored.minimum_stock);
+        let cleared = facts_of(
+            &[("sku", "SP-1"), ("name", "Seal"), ("minimum_stock", "-")],
+            Some(&stored),
+        );
+        assert_eq!(cleared.unwrap().unwrap().minimum_stock, None);
+        for wrong in ["0", "2.5", "x"] {
+            let errors = wanted_of(&[("sku", "SP-1"), ("name", "Seal"), ("minimum_stock", wrong)])
+                .unwrap_err();
+            assert!(
+                errors[0].starts_with("minimum_stock:"),
+                "{wrong}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_service_row_is_priced_per_hour() {
         let hourly = [
             ("sku", "SRV-INST"),
@@ -530,7 +595,7 @@ mod tests {
                 ],
                 None
             ),
-            Err("Set the kind to import prices or a supplier".to_owned())
+            Err("Set the kind to import prices, a supplier or a minimum stock".to_owned())
         );
         let errors = wanted_of(&[
             ("sku", "P-1"),
