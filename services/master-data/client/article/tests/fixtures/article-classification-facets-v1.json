@@ -1,0 +1,31 @@
+{
+  "owner_revision": "caeac7e205d9995e9ab44654e4de652f9b8eba4c",
+  "headers": {
+    "X-Erp4us-Tenant": "10000000-0000-4000-8000-000000000001",
+    "X-Erp4us-Organization": "10000000-0000-4000-8000-000000000002",
+    "X-Erp4us-Classification-Types": "boolean",
+    "X-Erp4us-Classification-Constraints": "numeric-range",
+    "X-Erp4us-Classification-Multi-Select": "true"
+  },
+  "exchanges": {
+    "facets": {
+      "operation": "getClassificationFacets",
+      "request": {
+        "method": "GET",
+        "path": "/v1/classification/classes/20000000-0000-4000-8000-000000000001/revisions/3/facets",
+        "query": {"criteria": "[{\"attribute_id\":\"20000000-0000-4000-8000-000000000005\",\"type\":\"boolean\",\"value\":false}]"}
+      },
+      "response": {
+        "class_id": "20000000-0000-4000-8000-000000000001", "class_revision": 3, "articles": 4,
+        "attributes": [
+          {"attribute_id": "20000000-0000-4000-8000-000000000002", "name": "Thread", "type": "text", "required": true, "recorded": 4, "unknown": 0},
+          {"attribute_id": "20000000-0000-4000-8000-000000000003", "name": "Length", "type": "decimal", "required": false, "recorded": 3, "unknown": 1, "unit": "MM", "min": "0.000001", "max": "999999999999999999.999999"},
+          {"attribute_id": "20000000-0000-4000-8000-000000000004", "name": "Slots", "type": "integer", "required": false, "recorded": 0, "unknown": 4},
+          {"attribute_id": "20000000-0000-4000-8000-000000000005", "name": "Magnetic", "type": "boolean", "required": false, "recorded": 4, "unknown": 0, "values": [{"value": true, "count": 0}, {"value": false, "count": 4}]},
+          {"attribute_id": "20000000-0000-4000-8000-000000000006", "name": "Material", "type": "enum", "required": true, "recorded": 4, "unknown": 0, "values": [{"value": "Brass", "count": 4}, {"value": "Steel", "count": 0}]},
+          {"attribute_id": "20000000-0000-4000-8000-000000000007", "name": "Finish", "type": "multi_select", "required": false, "recorded": 3, "unknown": 1, "values": [{"value": "bare", "count": 2}, {"value": "sealed", "count": 2}]}
+        ]
+      }
+    }
+  }
+}

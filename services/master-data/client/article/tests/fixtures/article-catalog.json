@@ -1,0 +1,78 @@
+{
+  "method": "GET",
+  "path": "/v1/articles",
+  "headers": {
+    "X-Erp4us-Tenant": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+    "X-Erp4us-Organization": "3e793fb5-75a7-45f6-8f66-45a58fcec674"
+  },
+  "pages": {
+    "first": {
+      "query": { "sku_prefix": "NM-1", "limit": 2 },
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "items": [
+          { "id": "93ab6547-59f9-4372-9abb-d43515ef0100", "sku": "NM-1000", "name": "NovaMotion Linear Module 1000", "revision": 1 },
+          { "id": "93ab6547-59f9-4372-9abb-d43515ef0110", "sku": "NM-1100", "name": "Base frame assembly", "revision": 1 }
+        ],
+        "next_after": "NM-1100"
+      }
+    },
+    "next": {
+      "query": { "sku_prefix": "NM-1", "limit": 2, "after": "NM-1100" },
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "items": [
+          { "id": "93ab6547-59f9-4372-9abb-d43515ef0120", "sku": "NM-1200", "name": "Drive assembly", "revision": 1 }
+        ],
+        "next_after": null
+      }
+    },
+    "exact": {
+      "query": { "sku_prefix": "NM-1", "name": "Base frame assembly" },
+      "status": 200,
+      "contentType": "application/json",
+      "body": {
+        "items": [
+          { "id": "93ab6547-59f9-4372-9abb-d43515ef0110", "sku": "NM-1100", "name": "Base frame assembly", "revision": 1 }
+        ],
+        "next_after": null
+      }
+    },
+    "empty": {
+      "query": { "sku_prefix": "NM-1", "name": "base frame assembly" },
+      "status": 200,
+      "contentType": "application/json",
+      "body": { "items": [], "next_after": null }
+    },
+    "wrongPrefix": {
+      "query": { "sku_prefix": "NM-2", "name": "Base frame assembly" },
+      "status": 200,
+      "contentType": "application/json",
+      "body": { "items": [], "next_after": null }
+    },
+    "unavailable": {
+      "query": { "sku_prefix": "NM-1", "name": "base frame assembly" },
+      "status": 503,
+      "contentType": "application/problem+json",
+      "body": { "status": 503, "detail": "Persistence unavailable" }
+    }
+  },
+  "detail": {
+    "path": "/v1/articles/93ab6547-59f9-4372-9abb-d43515ef0110",
+    "status": 200,
+    "contentType": "application/json",
+    "body": {
+      "id": "93ab6547-59f9-4372-9abb-d43515ef0110",
+      "tenant_id": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+      "organization_id": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
+      "created_by": "242a290f-4bbc-438e-aefe-e3697a8bcd16",
+      "schema_version": 1,
+      "revision": 1,
+      "created_at": "2026-01-01T00:00:00Z",
+      "sku": "NM-1100",
+      "name": "Base frame assembly"
+    }
+  }
+}

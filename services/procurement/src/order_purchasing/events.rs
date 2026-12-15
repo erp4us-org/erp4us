@@ -12,10 +12,9 @@ use super::{
 };
 use crate::{Scope, configured_scope, drafts, required, terms_store::WriteGuard};
 use erp4us_messaging::{
-    AckKind, Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream,
-    Kind, Layer, Route, Scope as Subject, Version, consumer,
+    Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer,
+    Outcome, Quarantine, Route, Scope as Subject, Version, Worker, consumer,
 };
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
@@ -27,7 +26,12 @@ const INVENTORY: &str = "erp4us.inventory";
 const DURABLE: &str = "procurement-purchase-receipts-v1";
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 const ACK_WAIT: Duration = Duration::from_secs(30);
-const RETRY: [u64; 4] = [1, 2, 4, 8];
+const BACKOFF: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
 const APPLY_TIMEOUT: Duration = Duration::from_secs(8);
 /// A Sales order has at most 50 lines, so its purchase orders have at most 50 parts.
 const MAX_LINES: usize = 50;
@@ -455,14 +459,13 @@ pub(crate) async fn provision(scope: Scope) -> io::Result<()> {
     Ok(())
 }
 
-/// The receipt, if it is a valid Inventory fact for this scope.
+const INVALID: &str = "invalid-or-forbidden-envelope";
+
+/// The receipt, if the decoded event is an Inventory fact for this scope.
 fn permitted(
     scope: Scope,
-    subject: &str,
-    headers: &erp4us_messaging::HeaderMap,
-    body: &[u8],
+    event: Envelope<PurchaseReceiptRecorded>,
 ) -> Option<PurchaseReceiptRecorded> {
-    let event: Envelope<PurchaseReceiptRecorded> = Envelope::decode(subject, headers, body).ok()?;
     (event.source_service == INVENTORY
         && event.tenant_id == Some(scope.tenant_id)
         && event.organization_id == Some(scope.organization_id)
@@ -473,30 +476,19 @@ fn permitted(
     .then_some(event.payload)
 }
 
-/// What to do with one delivery.
-#[derive(Debug, PartialEq, Eq)]
-enum Action {
-    Ack,
-    Retry(Duration),
-    Quarantine(&'static str),
-}
-
-fn action(delivered: i64, result: Result<Received, Failure>) -> Action {
+/// What to do with one receipt once it was applied or refused.
+fn outcome(result: Result<Received, Failure>) -> Outcome {
     match result {
-        Ok(_) => Action::Ack,
-        Err(Failure::NotFound) => Action::Quarantine("unknown-purchase-order"),
-        Err(Failure::Conflict | Failure::Invalid) => Action::Quarantine("conflicting-receipt"),
-        Err(Failure::Unavailable) => usize::try_from(delivered.saturating_sub(1))
-            .ok()
-            .and_then(|index| RETRY.get(index))
-            .map_or(Action::Quarantine("retry-exhausted"), |delay| {
-                Action::Retry(Duration::from_secs(*delay))
-            }),
+        Ok(_) => Outcome::Ack,
+        Err(Failure::NotFound) => Outcome::Quarantine("unknown-purchase-order"),
+        Err(Failure::Conflict | Failure::Invalid) => Outcome::Quarantine("conflicting-receipt"),
+        Err(Failure::Unavailable) => Outcome::Retry,
     }
 }
 
-fn unavailable<E>(_: E) -> io::Error {
-    io::Error::other("Procurement broker operation unavailable")
+/// Redeliver unavailable storage with backoff; quarantine definite failures and the fifth.
+fn worker() -> Worker<'static> {
+    Worker::new(STREAM, DURABLE, &BACKOFF).invalid_reason(INVALID)
 }
 
 /// Records Inventory's receipts on the purchase orders of the configured scope.
@@ -511,61 +503,48 @@ pub(crate) async fn consume_receipts() -> io::Result<()> {
     )
     .await?;
     let jetstream = broker.jetstream(Duration::from_secs(5));
-    let stream = jetstream
-        .operations()
-        .get_stream_no_info(STREAM)
-        .await
-        .map_err(unavailable)?;
-    let durable: consumer::PullConsumer =
-        stream.get_consumer(DURABLE).await.map_err(unavailable)?;
-    let mut messages = durable
-        .stream()
-        .max_messages_per_batch(1)
-        .messages()
-        .await
-        .map_err(unavailable)?;
-    while let Some(message) = messages.next().await {
-        let message = message.map_err(unavailable)?;
-        let info = message.info().map_err(unavailable)?;
-        let receipt = message.headers.as_ref().and_then(|headers| {
-            permitted(scope, message.subject.as_str(), headers, &message.payload)
-        });
-        let action = match receipt {
-            None => Action::Quarantine("invalid-or-forbidden-envelope"),
-            Some(receipt) => action(
-                info.delivered,
-                orders
-                    .record_receipt(
-                        &guard,
-                        scope,
-                        receipt.purchase_order_id,
-                        receipt.lines,
-                        Instant::now() + APPLY_TIMEOUT,
+    let stopped = worker()
+        .run::<PurchaseReceiptRecorded>(
+            &jetstream,
+            async |received| {
+                let Some(receipt) = permitted(scope, received.envelope) else {
+                    return Outcome::Quarantine(INVALID);
+                };
+                outcome(
+                    orders
+                        .record_receipt(
+                            &guard,
+                            scope,
+                            receipt.purchase_order_id,
+                            receipt.lines,
+                            Instant::now() + APPLY_TIMEOUT,
+                        )
+                        .await,
+                )
+            },
+            async |record: Quarantine<'_>| {
+                let delivered = i64::try_from(record.delivered).unwrap_or(i64::MAX);
+                let stored = drafts
+                    .quarantine(
+                        record.stream,
+                        record.stream_sequence,
+                        delivered,
+                        record.reason,
                     )
-                    .await,
-            ),
-        };
-        let ack = match action {
-            Action::Ack => AckKind::Ack,
-            Action::Retry(delay) => AckKind::Nak(Some(delay)),
-            Action::Quarantine(reason) => {
-                match drafts
-                    .quarantine(STREAM, info.stream_sequence, info.delivered, reason)
                     .await
-                {
-                    Ok(()) => {
-                        tracing::warn!(reason, "Procurement quarantined an Inventory receipt");
-                        AckKind::Term
-                    }
-                    Err(_) => AckKind::Nak(Some(Duration::from_secs(10))),
+                    .is_ok();
+                if stored {
+                    let reason = record.reason;
+                    tracing::warn!(reason, "Procurement quarantined an Inventory receipt");
                 }
-            }
-        };
-        message.ack_with(ack).await.map_err(unavailable)?;
-    }
-    Err(io::Error::other(
-        "Procurement receipt consumer stream ended",
-    ))
+                stored
+            },
+        )
+        .await;
+    Err(io::Error::other(match stopped {
+        Error::ConsumerEnded => "Procurement receipt consumer stream ended",
+        _ => "Procurement broker operation unavailable",
+    }))
 }
 
 #[cfg(test)]
@@ -674,23 +653,29 @@ mod tests {
 
     #[test]
     fn receipts_go_back_to_inventory_only_for_unavailable_storage() {
-        assert_eq!(action(1, Ok(Received::Applied)), Action::Ack);
-        assert_eq!(action(3, Ok(Received::Unchanged)), Action::Ack);
+        use erp4us_messaging::Settlement;
+        let action = |delivered, result| worker().settle(delivered, outcome(result));
+        assert_eq!(action(1, Ok(Received::Applied)), Settlement::Ack);
+        assert_eq!(action(3, Ok(Received::Unchanged)), Settlement::Ack);
         assert_eq!(
             action(1, Err(Failure::Unavailable)),
-            Action::Retry(Duration::from_secs(1))
+            Settlement::Nak(Duration::from_secs(1))
+        );
+        assert_eq!(
+            action(4, Err(Failure::Unavailable)),
+            Settlement::Nak(Duration::from_secs(8))
         );
         assert_eq!(
             action(5, Err(Failure::Unavailable)),
-            Action::Quarantine("retry-exhausted")
+            Settlement::Quarantine("retry-exhausted")
         );
         assert_eq!(
             action(1, Err(Failure::NotFound)),
-            Action::Quarantine("unknown-purchase-order")
+            Settlement::Quarantine("unknown-purchase-order")
         );
         assert_eq!(
             action(1, Err(Failure::Conflict)),
-            Action::Quarantine("conflicting-receipt")
+            Settlement::Quarantine("conflicting-receipt")
         );
     }
 

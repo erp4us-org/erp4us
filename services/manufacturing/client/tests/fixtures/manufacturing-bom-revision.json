@@ -1,0 +1,86 @@
+{
+  "headers": {
+    "X-Erp4us-Tenant": "a260610d-ebcf-4bb7-b871-9d221ace30a8",
+    "X-Erp4us-Organization": "2886c61e-85d8-4688-813a-b59c6641f9f8"
+  },
+  "revisions": [
+    {
+      "create": {
+        "sku": "FIELD-TRAY", "revision": "A",
+        "components": [{ "sku": "FIELD-CLIP", "pieces": 4 }]
+      },
+      "select": { "sku": "FIELD-TRAY", "revision": "A" },
+      "saved": {
+        "sku": "FIELD-TRAY", "revision": "A",
+        "article_id": "00000000-0000-4000-8000-000000000002", "name": "Tray Assembly",
+        "components": [
+          {
+            "sku": "FIELD-CLIP", "revision": null, "pieces": 4,
+            "article_id": "00000000-0000-4000-8000-000000000003", "name": "Clip"
+          }
+        ]
+      }
+    },
+    {
+      "create": {
+        "sku": "FIELD-KIT", "revision": "A",
+        "components": [{ "sku": "FIELD-TRAY", "revision": "A", "pieces": 2 }]
+      },
+      "select": { "sku": "FIELD-KIT", "revision": "A" },
+      "saved": {
+        "sku": "FIELD-KIT", "revision": "A",
+        "article_id": "00000000-0000-4000-8000-000000000001", "name": "Field Repair Kit",
+        "components": [
+          {
+            "sku": "FIELD-TRAY", "revision": "A", "pieces": 2,
+            "article_id": "00000000-0000-4000-8000-000000000002", "name": "Tray Assembly"
+          }
+        ]
+      }
+    },
+    {
+      "create": {
+        "sku": "FIELD-KIT", "revision": "B",
+        "components": [{ "sku": "FIELD-CLIP", "revision": null, "pieces": 4 }]
+      },
+      "select": { "sku": "FIELD-KIT", "revision": "B" },
+      "saved": {
+        "sku": "FIELD-KIT", "revision": "B",
+        "article_id": "00000000-0000-4000-8000-000000000001", "name": "Field Repair Kit",
+        "components": [
+          {
+            "sku": "FIELD-CLIP", "revision": null, "pieces": 4,
+            "article_id": "00000000-0000-4000-8000-000000000003", "name": "Clip"
+          }
+        ]
+      }
+    }
+  ],
+  "previews": [
+    {
+      "request": { "sku": "FIELD-KIT", "revision": "A", "pieces": "3" },
+      "response": {
+        "sku": "FIELD-KIT", "revision": "A", "pieces": "3",
+        "tree": [
+          {
+            "sku": "FIELD-TRAY", "name": "Tray Assembly", "revision": "A", "pieces": "6",
+            "children": [
+              { "sku": "FIELD-CLIP", "name": "Clip", "revision": null, "pieces": "24", "children": [] }
+            ]
+          }
+        ],
+        "materials": [{ "sku": "FIELD-CLIP", "name": "Clip", "pieces": "24", "unit": "EA" }]
+      }
+    },
+    {
+      "request": { "sku": "FIELD-KIT", "revision": "B", "pieces": "3" },
+      "response": {
+        "sku": "FIELD-KIT", "revision": "B", "pieces": "3",
+        "tree": [
+          { "sku": "FIELD-CLIP", "name": "Clip", "revision": null, "pieces": "12", "children": [] }
+        ],
+        "materials": [{ "sku": "FIELD-CLIP", "name": "Clip", "pieces": "12", "unit": "EA" }]
+      }
+    }
+  ]
+}
