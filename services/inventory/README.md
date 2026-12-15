@@ -42,6 +42,9 @@ Contracts: `contracts/openapi/inventory-v1.yaml` and `inventory-v2.yaml`. Under 
 - `stock-corrections` (+ `preview`) – book a count of one article as one correction, or its
   opening stock: found pieces go to waiting order lines, missing ones come from free stock and
   then from the order lines served last, which the result names
+- `stock-imports` (+ `{id}`, `{id}/apply`) – opening or counted stock from one CSV or XLSX file
+  (`sku`, `quantity`, optional `product_revision`, `reason`): the upload only checks every row as a
+  correction preview; apply books each differing row as one guarded correction
 - `reservations/{order_id}/{line_id}` and its `material-plan` (shortages, procurement handoff,
   purchase-order receipts)
 - `kanban/replenishment-points`, `kanban/requests`

@@ -1,4 +1,6 @@
-"""Correct counted stock and set opening stock through scoped HTTP on the Inventory replica set."""
+"""Correct counted stock and set opening stock, one by one or from a spreadsheet, through scoped
+HTTP on the Inventory replica set."""
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -129,4 +131,58 @@ def prove_stock_corrections(inventory, env, mongo, db):
             # One movement per booked correction, nothing else.
             assert mongo(db + "print(dbi.stock_corrections.countDocuments({}))") == "4"
             assert mongo(db + f'print(dbi.balances.findOne({{_id:{json.dumps(stock)}}}).onHand)') == "9"
-    print("Inventory stock corrections: preview, guarded command, reserved pieces and opening stock passed")
+            prove_stock_import(port, correct, mongo, db, stock)
+    print("Inventory stock corrections: preview, guarded command, reserved pieces, opening stock and import passed")
+
+
+def upload(port, data, status, media_type="text/csv"):
+    headers = {"X-Erp4us-Tenant": identity.TENANT, "X-Erp4us-Organization": identity.ORGANIZATION,
+               "Authorization": "Bearer " + identity.token(subject="synthetic-writer"),
+               "Content-Type": media_type}
+    conn = HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        conn.request("POST", "/v1/inventory/stock-imports", data, headers)
+        reply = conn.getresponse()
+        body = reply.read()
+        assert reply.status == status, (reply.status, body)
+        return json.loads(body)
+    finally:
+        conn.close()
+
+
+def prove_stock_import(port, correct, mongo, db, stock):
+    upload(port, b"{}", 415, "application/json")
+    assert upload(port, b"sku;name\nCORR-1;x\n", 422)["detail"] == "The header row must name the columns sku and quantity"
+    csv = ("SKU;Revision;Quantity;Reason;Note\nCORR-1;A;9;;on the shelf\nCORR-NEW;A;10;Two broken;\n"
+           "CORR-OPEN;A;5;;\nbad sku;;1;;\nCORR-OPEN;A;3;;\n").encode()
+    before = mongo(db + "print(dbi.stock_corrections.countDocuments({}))")
+    checked = upload(port, csv, 201)
+    assert checked["status"] == "checked" and checked["ignored_columns"] == ["Note"], checked
+    assert checked["check"]["counts"] == {"new": 1, "changed": 1, "unchanged": 1, "error": 2}, checked
+    rows = {row["row"]: row for row in checked["check"]["rows"]}
+    assert (rows[3]["expected"], rows[3]["counted"], rows[3]["reason"]) == (12, 10, "Two broken")
+    assert (rows[4]["status"], rows[4]["reason"]) == ("new", "Opening stock")
+    assert rows[6]["errors"] == ["Repeats CORR-OPEN of row 4"]
+    assert checked["check"]["withdrawals"] == [], checked
+    assert mongo(db + "print(dbi.stock_corrections.countDocuments({}))") == before, "A check booked stock"
+    path = f"/stock-imports/{checked['id']}"
+    errors = request(port, path + "?only=errors", 200)[1]
+    assert [row["row"] for row in errors["check"]["rows"]] == [5, 6]
+    assert errors["check"]["counts"] == checked["check"]["counts"]
+    request(port, path, 403, subject="synthetic-reader")
+    request(port, f"/stock-imports/{uuid4()}", 404)
+
+    applied = request(port, path + "/apply", 200, method="POST", body={})[1]
+    assert applied["status"] == "applied"
+    assert applied["result"]["counts"] == {"booked": 2, "unchanged": 1, "error": 2}, applied
+    assert request(port, path + "/apply", 200, method="POST", body={})[1] == applied
+    opening = dict(stock, catalogSku="CORR-OPEN")
+    assert mongo(db + f'print(dbi.balances.findOne({{_id:{json.dumps(opening)}}}).onHand)') == "5"
+    assert int(mongo(db + "print(dbi.stock_corrections.countDocuments({}))")) == int(before) + 2
+
+    # A row whose stock moved after the check is not booked.
+    stale = upload(port, b"sku,product_revision,quantity\nCORR-NEW,A,8\n", 201)
+    correct(7, 201, sku="CORR-NEW")
+    result = request(port, f"/stock-imports/{stale['id']}/apply", 200, method="POST", body={})[1]
+    [row] = result["result"]["rows"]
+    assert (row["status"], row["errors"]) == ("error", ["The stock changed since the check; check the file again"])

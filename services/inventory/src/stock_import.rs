@@ -1,0 +1,727 @@
+//! Opening stock and stock counts from one spreadsheet.
+//!
+//! Uploading a file (`POST /v1/inventory/stock-imports`, CSV or XLSX with the columns `sku`,
+//! `quantity`, optionally `product_revision` and `reason`) only checks it: every row is
+//! previewed as a stock correction (see `stock_correction`) and kept with its result, and no
+//! stock changes. Applying the import books every row that differs as one correction, guarded
+//! by the stock the check saw: a row whose stock moved since the check is reported and not
+//! booked. Bad rows do not block good ones. Each row carries its correction ID from the check,
+//! so applying again, or after an interruption, books nothing twice.
+use crate::{
+    order_receipt::http::valid_revision,
+    preview::{Warehouse, Warehouses},
+    query::{Inventory, authorize},
+    stock_correction::{self, Command, MAX_COUNTED, Outcome, Rejected, Request},
+    values::count_or_zero,
+};
+use axum::{
+    Extension, Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use erp4us_owner_http::problem::Problem;
+use erp4us_spreadsheet::{self as table, Unreadable};
+use mongodb::{
+    Collection, Database,
+    bson::{self, DateTime, doc},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, time::Duration};
+use uuid::Uuid;
+
+const CORRECT: &str = "inventory.stock-correction.write";
+const PATH: &str = "/v1/inventory/stock-imports";
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_ROWS: usize = 1000;
+const MAX_REASON_CHARS: usize = 200;
+/// At most this many rows answer `only=errors`; the counts still tell all.
+const MAX_ERROR_ROWS: usize = 100;
+/// Checking or booking every row of a large file takes longer than one command.
+const DB_TIME: Duration = Duration::from_secs(50);
+const COLUMNS: [&str; 4] = ["sku", "product_revision", "quantity", "reason"];
+
+pub(crate) fn routes(router: Router<Inventory>, warehouses: Warehouses) -> Router<Inventory> {
+    let imports = Router::new()
+        .route(
+            PATH,
+            post(check).layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
+        )
+        .route(&format!("{PATH}/{{import_id}}"), get(find))
+        .route(&format!("{PATH}/{{import_id}}/apply"), post(apply))
+        .route_layer(Extension(warehouses));
+    router.merge(imports)
+}
+
+fn problem(status: StatusCode, detail: &str) -> Response {
+    Problem::new(status).with_detail(detail).into_response()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    /// Check: the first stock of an article (opening stock).
+    New,
+    /// Check: the count differs from the stock Inventory keeps.
+    Changed,
+    Unchanged,
+    Error,
+    /// Apply: booked as one stock correction.
+    Booked,
+}
+
+/// One row and what the check, or the apply, made of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Report {
+    row: u32,
+    /// The SKU; empty when the row has none.
+    key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    product_revision: Option<String>,
+    status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counted: Option<i32>,
+    /// Order lines that give reserved pieces back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    withdrawals: Vec<Withdrawal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "optional_id")]
+    correction_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Withdrawal {
+    #[serde(with = "uuid::serde::hyphenated")]
+    sales_order_id: Uuid,
+    quantity: i32,
+}
+
+mod optional_id {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use uuid::Uuid;
+
+    pub fn serialize<S: Serializer>(id: &Option<Uuid>, output: S) -> Result<S::Ok, S::Error> {
+        match id {
+            Some(id) => output.serialize_str(&id.hyphenated().to_string()),
+            None => output.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Uuid>, D::Error> {
+        Option::<String>::deserialize(input)?
+            .map(|id| Uuid::parse_str(&id).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
+impl Report {
+    fn error(row: u32, key: &str, errors: Vec<String>) -> Self {
+        Self {
+            row,
+            key: key.to_owned(),
+            product_revision: None,
+            status: Status::Error,
+            expected: None,
+            counted: None,
+            withdrawals: Vec::new(),
+            reason: None,
+            correction_id: None,
+            errors,
+        }
+    }
+}
+
+fn withdrawals(outcome: &Outcome) -> Vec<Withdrawal> {
+    outcome
+        .changes
+        .iter()
+        .filter(|change| change.quantity < 0)
+        .map(|change| Withdrawal {
+            sales_order_id: change.sales_order_id,
+            quantity: -change.quantity,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Checked,
+    Applied,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportKey {
+    #[serde(with = "uuid::serde::hyphenated")]
+    tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    organization_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    import_id: Uuid,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Import {
+    #[serde(rename = "_id")]
+    key: ImportKey,
+    #[serde(with = "uuid::serde::hyphenated")]
+    created_by: Uuid,
+    created_at: DateTime,
+    ignored_columns: Vec<String>,
+    check: Vec<Report>,
+    phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied: Option<Applied>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Applied {
+    applied_at: DateTime,
+    #[serde(with = "uuid::serde::hyphenated")]
+    applied_by: Uuid,
+    rows: Vec<Report>,
+}
+
+fn counts(reports: &[Report]) -> BTreeMap<Status, usize> {
+    let mut counts = BTreeMap::new();
+    for report in reports {
+        *counts.entry(report.status).or_default() += 1;
+    }
+    counts
+}
+
+fn counts_view(reports: &[Report], statuses: &[Status]) -> serde_json::Value {
+    let counts = counts(reports);
+    statuses
+        .iter()
+        .map(|status| {
+            let name = serde_json::to_value(status)
+                .ok()
+                .and_then(|name| name.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            (name, counts.get(status).copied().unwrap_or(0).into())
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// The Sales orders that would give reserved pieces back, with the pieces each, in the order
+/// the rows name them; at most 100.
+fn withdrawn(reports: &[Report]) -> Vec<Withdrawal> {
+    let mut orders: Vec<Withdrawal> = Vec::new();
+    for withdrawal in reports.iter().flat_map(|report| &report.withdrawals) {
+        let known = orders
+            .iter()
+            .position(|order| order.sales_order_id == withdrawal.sales_order_id);
+        match known {
+            Some(index) => orders[index].quantity += withdrawal.quantity,
+            None if orders.len() < MAX_ERROR_ROWS => orders.push(withdrawal.clone()),
+            None => {}
+        }
+    }
+    orders
+}
+
+const CHECKED: [Status; 4] = [
+    Status::New,
+    Status::Changed,
+    Status::Unchanged,
+    Status::Error,
+];
+const BOOKED: [Status; 3] = [Status::Booked, Status::Unchanged, Status::Error];
+
+impl Import {
+    fn view(&self, only_errors: bool) -> serde_json::Value {
+        let rows = |rows: &[Report]| -> Vec<Report> {
+            if only_errors {
+                rows.iter()
+                    .filter(|row| row.status == Status::Error)
+                    .take(MAX_ERROR_ROWS)
+                    .cloned()
+                    .collect()
+            } else {
+                rows.to_vec()
+            }
+        };
+        let time = |at: DateTime| at.try_to_rfc3339_string().unwrap_or_default();
+        serde_json::json!({
+            "id": self.key.import_id,
+            "kind": "stock",
+            "status": match self.phase {
+                Phase::Checked => "checked",
+                Phase::Applied => "applied",
+            },
+            "created_at": time(self.created_at),
+            "created_by": self.created_by,
+            "ignored_columns": self.ignored_columns,
+            "check": {
+                "counts": counts_view(&self.check, &CHECKED),
+                "withdrawals": withdrawn(&self.check),
+                "rows": rows(&self.check),
+            },
+            "result": self.applied.as_ref().map(|applied| serde_json::json!({
+                "applied_at": time(applied.applied_at),
+                "applied_by": applied.applied_by,
+                "counts": counts_view(&applied.rows, &BOOKED),
+                "rows": rows(&applied.rows),
+            })),
+        })
+    }
+}
+
+fn imports(db: &Database) -> Collection<Import> {
+    db.collection("stock_imports")
+}
+
+fn key(scope: erp4us_identity::Scope, import_id: Uuid) -> Result<bson::Bson, StatusCode> {
+    bson::to_bson(&ImportKey {
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+        import_id,
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// A row with the cells of the known columns.
+#[derive(Debug, PartialEq)]
+struct Row {
+    row: u32,
+    cells: BTreeMap<&'static str, String>,
+}
+
+/// The rows of a file, or why it cannot be imported at all.
+fn rows_of(table: table::Table) -> Result<(Vec<String>, Vec<Row>), &'static str> {
+    let mut known: BTreeMap<usize, &'static str> = BTreeMap::new();
+    let mut ignored = Vec::new();
+    for (index, column) in table.header.iter().enumerate() {
+        let normalized = column.trim().to_lowercase().replace([' ', '-'], "_");
+        let name = match normalized.as_str() {
+            "counted" => "quantity",
+            "revision" => "product_revision",
+            other => other,
+        };
+        match COLUMNS.iter().find(|known| **known == name) {
+            Some(column) if !known.values().any(|seen| seen == column) => {
+                known.insert(index, column);
+            }
+            _ if !column.is_empty() => ignored.push(column.clone()),
+            _ => {}
+        }
+    }
+    if !known.values().any(|column| *column == "sku")
+        || !known.values().any(|column| *column == "quantity")
+    {
+        return Err("The header row must name the columns sku and quantity");
+    }
+    if table.rows.is_empty() {
+        return Err("The file has no rows below the header");
+    }
+    if table.rows.len() > MAX_ROWS {
+        return Err("A file may hold at most 1000 rows");
+    }
+    let rows = table
+        .rows
+        .into_iter()
+        .map(|(row, cells)| Row {
+            row,
+            cells: cells
+                .into_iter()
+                .enumerate()
+                .filter(|(_, value)| !value.is_empty())
+                .filter_map(|(index, value)| Some((*known.get(&index)?, value)))
+                .collect(),
+        })
+        .collect();
+    Ok((ignored, rows))
+}
+
+/// The correction a valid row asks for, or what is wrong with it.
+fn request(row: &Row) -> Result<(Request, bool), Vec<String>> {
+    let cell = |column| row.cells.get(column).map(String::as_str);
+    let mut errors = Vec::new();
+    let sku = cell("sku").unwrap_or_default();
+    if sku.is_empty() {
+        errors.push("The SKU is missing".to_owned());
+    } else if !erp4us_article_code::is_valid(sku) {
+        errors.push(format!("{sku} is not a valid SKU"));
+    }
+    let revision = cell("product_revision");
+    if revision.is_some_and(|revision| !valid_revision(revision)) {
+        errors.push("The product revision is not valid".to_owned());
+    }
+    let counted = match cell("quantity") {
+        None => {
+            errors.push("The quantity is missing".to_owned());
+            None
+        }
+        Some(text) => {
+            let counted = count_or_zero(text, MAX_COUNTED);
+            if counted.is_none() {
+                errors.push(format!(
+                    "The quantity {text} is not a whole number of pieces from 0 to 1000000"
+                ));
+            }
+            counted
+        }
+    };
+    let reason = cell("reason");
+    if reason.is_some_and(|reason| reason.chars().count() > MAX_REASON_CHARS) {
+        errors.push("The reason is longer than 200 characters".to_owned());
+    }
+    match counted {
+        Some(counted) if errors.is_empty() => Ok((
+            Request {
+                sku: sku.to_owned(),
+                product_revision: revision.map(str::to_owned),
+                counted,
+                expected: None,
+                reason: reason.unwrap_or_default().to_owned(),
+            },
+            reason.is_some(),
+        )),
+        _ => Err(errors),
+    }
+}
+
+/// Previews every row as a correction.
+async fn check_rows(
+    db: &Database,
+    warehouse: Warehouse,
+    rows: &[Row],
+) -> mongodb::error::Result<Vec<Report>> {
+    let mut first: BTreeMap<(String, Option<String>), u32> = BTreeMap::new();
+    let mut reports = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = row.cells.get("sku").cloned().unwrap_or_default();
+        let (request, named_reason) = match request(row) {
+            Ok(request) => request,
+            Err(errors) => {
+                reports.push(Report::error(row.row, &key, errors));
+                continue;
+            }
+        };
+        let article = (request.sku.clone(), request.product_revision.clone());
+        if let Some(earlier) = first.get(&article) {
+            reports.push(Report::error(
+                row.row,
+                &key,
+                vec![format!("Repeats {key} of row {earlier}")],
+            ));
+            continue;
+        }
+        first.insert(article, row.row);
+        let outcome = match stock_correction::preview(
+            db,
+            warehouse,
+            &request.sku,
+            request.product_revision.as_deref(),
+            request.counted,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) if error.get_custom::<Rejected>() == Some(&Rejected::Conflict) => {
+                reports.push(Report::error(
+                    row.row,
+                    &key,
+                    vec![
+                        "Reserved pieces held by warehouse work would have to be taken back"
+                            .to_owned(),
+                    ],
+                ));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let status = match outcome.difference() {
+            0 => Status::Unchanged,
+            _ if outcome.expected == 0 => Status::New,
+            _ => Status::Changed,
+        };
+        let reason = if named_reason {
+            request.reason
+        } else if status == Status::New {
+            "Opening stock".to_owned()
+        } else {
+            "Stock count".to_owned()
+        };
+        reports.push(Report {
+            row: row.row,
+            key,
+            product_revision: request.product_revision,
+            status,
+            expected: Some(outcome.expected),
+            counted: Some(outcome.counted),
+            withdrawals: withdrawals(&outcome),
+            reason: Some(reason),
+            correction_id: matches!(status, Status::New | Status::Changed).then(Uuid::new_v4),
+            errors: Vec::new(),
+        });
+    }
+    Ok(reports)
+}
+
+/// Books every row the check found different, each as its own guarded correction.
+async fn book_rows(
+    db: &Database,
+    warehouse: Warehouse,
+    actor: Uuid,
+    checked: &[Report],
+) -> mongodb::error::Result<Vec<Report>> {
+    let mut rows = Vec::with_capacity(checked.len());
+    for report in checked {
+        let (Some(correction_id), Some(expected), Some(counted), Some(reason)) = (
+            report.correction_id,
+            report.expected,
+            report.counted,
+            report.reason.clone(),
+        ) else {
+            rows.push(report.clone());
+            continue;
+        };
+        let command = Command {
+            warehouse,
+            actor,
+            correction_id,
+            request: Request {
+                sku: report.key.clone(),
+                product_revision: report.product_revision.clone(),
+                counted,
+                expected: Some(expected),
+                reason,
+            },
+        };
+        let mut row = report.clone();
+        match stock_correction::correct(db, &command).await {
+            Ok((correction, _)) => {
+                row.status = Status::Booked;
+                row.withdrawals = withdrawals(&correction.outcome);
+            }
+            Err(error) => match error.get_custom::<Rejected>() {
+                Some(Rejected::NoDifference) => row.status = Status::Unchanged,
+                Some(Rejected::Conflict) => {
+                    row.status = Status::Error;
+                    row.errors =
+                        vec!["The stock changed since the check; check the file again".to_owned()];
+                }
+                _ => return Err(error),
+            },
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+async fn bounded<T>(
+    operation: impl IntoFuture<Output = mongodb::error::Result<T>>,
+) -> Result<T, StatusCode> {
+    tokio::time::timeout(DB_TIME, operation.into_future())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn warehouse(
+    state: &Inventory,
+    warehouses: Warehouses,
+    scope: erp4us_identity::Scope,
+) -> Result<Warehouse, StatusCode> {
+    bounded(warehouses.of(&state.db, scope.tenant, scope.organization))
+        .await?
+        .ok_or(StatusCode::CONFLICT)
+}
+
+async fn check(
+    State(state): State<Inventory>,
+    Extension(warehouses): Extension<Warehouses>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    let scope = authorize(&state.auth, &headers, CORRECT)?;
+    if scope.actor.is_nil() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let media_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let table = match table::read(media_type, &body) {
+        Ok(table) => table,
+        Err(Unreadable::MediaType) => {
+            return Ok(problem(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Upload a CSV (text/csv) or XLSX file",
+            ));
+        }
+        Err(Unreadable::Content(detail)) => {
+            return Ok(problem(StatusCode::UNPROCESSABLE_ENTITY, detail));
+        }
+    };
+    let (ignored_columns, rows) = match rows_of(table) {
+        Ok(parts) => parts,
+        Err(detail) => return Ok(problem(StatusCode::UNPROCESSABLE_ENTITY, detail)),
+    };
+    let warehouse = warehouse(&state, warehouses, scope).await?;
+    let check = bounded(check_rows(&state.db, warehouse, &rows)).await?;
+    let import = Import {
+        key: ImportKey {
+            tenant_id: scope.tenant,
+            organization_id: scope.organization,
+            import_id: Uuid::new_v4(),
+        },
+        created_by: scope.actor,
+        created_at: DateTime::now(),
+        ignored_columns,
+        check,
+        phase: Phase::Checked,
+        applied: None,
+    };
+    bounded(imports(&state.db).insert_one(&import)).await?;
+    Ok((
+        StatusCode::CREATED,
+        [(header::LOCATION, format!("{PATH}/{}", import.key.import_id))],
+        Json(import.view(false)),
+    )
+        .into_response())
+}
+
+fn import_id(id: &str) -> Result<Uuid, StatusCode> {
+    Uuid::try_parse(id)
+        .ok()
+        .filter(|parsed| !parsed.is_nil() && parsed.hyphenated().to_string() == id)
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindQuery {
+    only: Option<Only>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Only {
+    Errors,
+}
+
+async fn find(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    query: Result<Query<FindQuery>, QueryRejection>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, CORRECT)?;
+    let id = import_id(&id)?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let import = bounded(imports(&state.db).find_one(doc! {"_id": key(scope, id)?}))
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(import.view(matches!(query.only, Some(Only::Errors)))))
+}
+
+async fn apply(
+    State(state): State<Inventory>,
+    Extension(warehouses): Extension<Warehouses>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, CORRECT)?;
+    if scope.actor.is_nil() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let id = import_id(&id)?;
+    let filter = doc! {"_id": key(scope, id)?};
+    let mut import = bounded(imports(&state.db).find_one(filter.clone()))
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if import.phase == Phase::Applied {
+        return Ok(Json(import.view(false)));
+    }
+    let warehouse = warehouse(&state, warehouses, scope).await?;
+    // Every booked row has its own correction ID, so a concurrent or repeated apply books
+    // nothing twice and reaches the same result.
+    let rows = bounded(book_rows(&state.db, warehouse, scope.actor, &import.check)).await?;
+    let applied = Applied {
+        applied_at: DateTime::now(),
+        applied_by: scope.actor,
+        rows,
+    };
+    let encoded = bson::to_bson(&applied).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    bounded(imports(&state.db).update_one(
+        doc! {"_id": key(scope, id)?, "phase": "checked"},
+        doc! {"$set": {"phase": "applied", "applied": encoded}},
+    ))
+    .await?;
+    let stored = bounded(imports(&state.db).find_one(filter)).await?;
+    import = stored.ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(import.view(false)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(csv: &str) -> Result<(Vec<String>, Vec<Row>), &'static str> {
+        rows_of(table::read(table::CSV, csv.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn reads_the_template_columns_and_lists_the_others() {
+        let (ignored, rows) =
+            parse("SKU;Counted;Revision;Shelf\nNM-1000;3;A;R1\nNM-2000;0;;\n").unwrap();
+        assert_eq!(ignored, ["Shelf"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            request(&rows[0]).unwrap(),
+            (
+                Request {
+                    sku: "NM-1000".into(),
+                    product_revision: Some("A".into()),
+                    counted: 3,
+                    expected: None,
+                    reason: String::new(),
+                },
+                false
+            )
+        );
+        assert_eq!(request(&rows[1]).unwrap().0.counted, 0);
+        assert!(parse("sku;name\nNM-1;x\n").is_err());
+        assert!(parse("sku;quantity\n").is_err());
+    }
+
+    #[test]
+    fn a_bad_row_names_every_problem() {
+        let (_, rows) = parse("sku,quantity,reason\nnm 1,1.5,x\n,,\u{20}\nNM-1,,\n").unwrap();
+        assert_eq!(
+            request(&rows[0]).unwrap_err(),
+            [
+                "nm 1 is not a valid SKU",
+                "The quantity 1.5 is not a whole number of pieces from 0 to 1000000",
+            ]
+        );
+        assert_eq!(request(&rows[1]).unwrap_err(), ["The quantity is missing"]);
+    }
+
+    #[test]
+    fn counts_name_every_status_of_the_phase() {
+        let mut row = Report::error(2, "NM-1", vec!["x".into()]);
+        let reports = vec![row.clone(), {
+            row.status = Status::New;
+            row
+        }];
+        assert_eq!(
+            counts_view(&reports, &CHECKED),
+            serde_json::json!({"new": 1, "changed": 0, "unchanged": 0, "error": 1})
+        );
+    }
+}

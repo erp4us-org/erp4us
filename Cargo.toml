@@ -3,6 +3,7 @@ members = [
     "crates/erp4us-article-code",
     "crates/erp4us-model-adapter",
     "crates/erpctl",
+    "crates/erp4us-spreadsheet",
     "services/master-data",
     "services/master-data/client/article",
     "services/master-data/client/partner",
@@ -28,6 +29,7 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 erp4us-article-code = { path = "crates/erp4us-article-code", version = "0.1.0" }
+erp4us-spreadsheet = { path = "crates/erp4us-spreadsheet", version = "0.1.0" }
 erp4us-article-catalog = { path = "services/master-data/client/article", version = "0.1.0" }
 erp4us-identity = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "f03cb2281dcf1e3c6bc01caf793221efac1c64f6", version = "0.1.0" }
 erp4us-manufacturing = { path = "services/manufacturing/client", version = "0.1.0" }

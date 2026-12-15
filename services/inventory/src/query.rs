@@ -242,7 +242,9 @@ pub(super) async fn serve(
     let router = if automation.is_some() {
         router
     } else {
-        let router = crate::stock_correction::http::routes(router, preview::Warehouses::serving());
+        let warehouses = preview::Warehouses::serving();
+        let router = crate::stock_correction::http::routes(router, warehouses);
+        let router = crate::stock_import::routes(router, warehouses);
         crate::warehouse::stock_run::routes(crate::warehouse::routes(router))?
             .layer(Extension(crate::warehouse::order_admission::sales_peer()?))
             .route(

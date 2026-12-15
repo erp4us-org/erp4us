@@ -8,7 +8,6 @@
 //! Articles by SKU, so importing the same file again creates nothing twice. A repeated apply
 //! returns the recorded result.
 mod articles;
-pub(crate) mod table;
 
 use crate::{
     domain::Scope,
@@ -25,6 +24,7 @@ use axum::{
     routing::{get, post},
 };
 use erp4us_identity::Auth;
+use erp4us_spreadsheet::{self as table, Unreadable};
 use mongodb::{
     Collection, Database, IndexModel,
     bson::{self, DateTime, doc},
@@ -32,7 +32,6 @@ use mongodb::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
-use table::Unreadable;
 use uuid::Uuid;
 
 const CHECK: &str = "master-data.import.check";

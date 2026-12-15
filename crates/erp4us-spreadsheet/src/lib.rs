@@ -4,28 +4,28 @@
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
 use std::io::{Cursor, Read};
 
-pub(crate) const CSV: &str = "text/csv";
-pub(crate) const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+pub const CSV: &str = "text/csv";
+pub const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 /// Uncompressed size of all parts of a workbook; a larger one is refused before parsing.
 const MAX_UNPACKED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CELL_CHARS: usize = 500;
 
 /// The first non-empty row and every later row with at least one value.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Table {
-    pub(crate) header: Vec<String>,
+pub struct Table {
+    pub header: Vec<String>,
     /// The spreadsheet row number (the header row is 1 in a file without leading blank rows)
     /// with the cells of that row.
-    pub(crate) rows: Vec<(u32, Vec<String>)>,
+    pub rows: Vec<(u32, Vec<String>)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Unreadable {
+pub enum Unreadable {
     MediaType,
     Content(&'static str),
 }
 
-pub(crate) fn read(media_type: &str, bytes: &[u8]) -> Result<Table, Unreadable> {
+pub fn read(media_type: &str, bytes: &[u8]) -> Result<Table, Unreadable> {
     let essence = media_type
         .split(';')
         .next()

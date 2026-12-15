@@ -1191,6 +1191,90 @@ paths:
         '409': { description: 'The stock is no longer as expected, command_id was used for another correction, the company has no warehouse, or reserved pieces held by warehouse work would have to be taken back' }
         '422': { description: The count equals the expected stock }
         '503': { description: 'Inventory storage unavailable, busy or stored rows inconsistent' }
+  /v1/inventory/stock-imports:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: checkStockImport
+      description: >
+        Requires inventory.stock-correction.write and an actor in the verified organization.
+        Upload opening stock or counted stock as one CSV (UTF-8 or Windows-1252, comma, semicolon
+        or tab separated) or XLSX file (first sheet), at most 1 MiB and 1000 rows, and get its
+        check. The header row names `sku` and `quantity` (or `counted`) and optionally
+        `product_revision` (or `revision`) and `reason`, in any order and case; other columns are
+        ignored and listed. Every row is previewed like previewStockCorrection: `new` (the first
+        stock of the article), `changed`, `unchanged` or `error` (with the reasons; a repeated
+        article is an error). No stock changes before the import is applied. A row without a
+        reason books "Opening stock" or "Stock count".
+      requestBody:
+        required: true
+        content:
+          text/csv: { schema: { type: string } }
+          application/vnd.openxmlformats-officedocument.spreadsheetml.sheet: { schema: { type: string, format: binary } }
+      responses:
+        '201':
+          description: The checked import.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StockImport' }
+        '400': { description: Invalid scope }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing correction grant or no actor }
+        '409': { description: The company has no warehouse }
+        '413': { description: The file is larger than 1 MiB }
+        '415': { description: Neither CSV nor XLSX }
+        '422': { description: 'The file cannot be read, has no rows, too many rows or not the sku and quantity columns' }
+        '503': { description: Inventory storage unavailable or stored rows inconsistent }
+  /v1/inventory/stock-imports/{import_id}:
+    get:
+      operationId: getStockImport
+      description: >
+        Requires inventory.stock-correction.write in the verified organization. The import with
+        its check and, once applied, its result. `only=errors` returns at most 100 error rows of
+        each; the counts stay those of the whole file. A read only.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: import_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: only, schema: { type: string, enum: [errors] } }
+      responses:
+        '200':
+          description: The import.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StockImport' }
+        '400': { description: 'Invalid scope, ID or query' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing correction grant }
+        '404': { description: No such import in the authorized scope }
+        '503': { description: Inventory storage unavailable }
+  /v1/inventory/stock-imports/{import_id}/apply:
+    post:
+      operationId: applyStockImport
+      description: >
+        Requires inventory.stock-correction.write and an actor in the verified organization.
+        Books every `new` or `changed` row as one stock correction (correctStock), guarded by the
+        stock the check saw: a row whose stock moved since the check is reported as an error and
+        not booked; bad rows do not block good ones. Each row keeps its correction ID from the
+        check, so applying again, concurrently or after an interruption books nothing twice; an
+        applied import answers its recorded result. The request body is ignored.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: import_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      responses:
+        '200':
+          description: The applied import.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StockImport' }
+        '400': { description: 'Invalid scope or ID' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing correction grant or no actor }
+        '404': { description: No such import in the authorized scope }
+        '409': { description: The company has no warehouse }
+        '503': { description: Inventory storage unavailable; applying again continues }
   /v1/inventory/sales-orders/{order_id}/shipments:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
@@ -2048,6 +2132,79 @@ components:
       properties:
         value: { pattern: '^(?:0|[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
         unit: { const: EA }
+    StockImportRow:
+      type: object
+      additionalProperties: false
+      required: [row, key, status]
+      properties:
+        row: { type: integer, minimum: 1, description: Spreadsheet row number. }
+        key: { type: string, maxLength: 500, description: The SKU as written; empty when missing. }
+        product_revision: { type: string }
+        status: { type: string, enum: [new, changed, unchanged, error, booked] }
+        expected: { type: integer, minimum: 0, description: Physical stock at the check, in whole pieces. }
+        counted: { type: integer, minimum: 0, maximum: 1000000 }
+        withdrawals:
+          description: Sales orders that give reserved pieces back.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [sales_order_id, quantity]
+            properties:
+              sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+              quantity: { type: integer, minimum: 1 }
+        reason: { type: string, maxLength: 200 }
+        correction_id: { $ref: '#/components/schemas/CanonicalId' }
+        errors: { type: array, items: { type: string } }
+    StockImport:
+      type: object
+      additionalProperties: false
+      required: [id, kind, status, created_at, created_by, ignored_columns, check, result]
+      properties:
+        id: { $ref: '#/components/schemas/CanonicalId' }
+        kind: { const: stock }
+        status: { type: string, enum: [checked, applied] }
+        created_at: { type: string, format: date-time }
+        created_by: { $ref: '#/components/schemas/CanonicalId' }
+        ignored_columns: { type: array, items: { type: string } }
+        check:
+          type: object
+          additionalProperties: false
+          required: [counts, withdrawals, rows]
+          properties:
+            withdrawals:
+              description: Sales orders that give reserved pieces back when the import is applied, with the pieces each; at most 100.
+              type: array
+              maxItems: 100
+              items: { $ref: '#/components/schemas/StockImportRow/properties/withdrawals/items' }
+            counts:
+              type: object
+              additionalProperties: false
+              required: [new, changed, unchanged, error]
+              properties:
+                new: { type: integer, minimum: 0 }
+                changed: { type: integer, minimum: 0 }
+                unchanged: { type: integer, minimum: 0 }
+                error: { type: integer, minimum: 0 }
+            rows: { type: array, maxItems: 1000, items: { $ref: '#/components/schemas/StockImportRow' } }
+        result:
+          oneOf:
+            - { type: 'null' }
+            - type: object
+              additionalProperties: false
+              required: [applied_at, applied_by, counts, rows]
+              properties:
+                applied_at: { type: string, format: date-time }
+                applied_by: { $ref: '#/components/schemas/CanonicalId' }
+                counts:
+                  type: object
+                  additionalProperties: false
+                  required: [booked, unchanged, error]
+                  properties:
+                    booked: { type: integer, minimum: 0 }
+                    unchanged: { type: integer, minimum: 0 }
+                    error: { type: integer, minimum: 0 }
+                rows: { type: array, maxItems: 1000, items: { $ref: '#/components/schemas/StockImportRow' } }
     StockCorrectionLine:
       type: object
       additionalProperties: false

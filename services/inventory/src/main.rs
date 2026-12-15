@@ -46,6 +46,7 @@ mod shipment;
 mod stock_admission;
 mod stock_correction;
 mod stock_identity;
+mod stock_import;
 mod stock_threshold;
 mod values;
 mod warehouse;
