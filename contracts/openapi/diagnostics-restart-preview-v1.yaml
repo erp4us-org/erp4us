@@ -215,8 +215,12 @@ components:
     Releases:
       type: object
       additionalProperties: false
-      required: [services]
+      required: [deployment_id, services]
       properties:
+        deployment_id:
+          description: The deployment that previews and confirmations name.
+          type: string
+          format: uuid
         services:
           type: array
           maxItems: 32

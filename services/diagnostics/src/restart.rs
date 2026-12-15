@@ -550,13 +550,20 @@ async fn execute(
 
 #[derive(Serialize)]
 struct Releases {
+    /// The deployment that previews and confirmations name.
+    deployment_id: Uuid,
     services: Vec<ReleaseRow>,
 }
 
 async fn releases(State(boundary): State<Arc<Boundary>>) -> Response {
-    match boundary.releases().await {
-        Ok(services) => Json(Releases { services }).into_response(),
-        Err(reason) => reason.into_response(),
+    match (boundary.deployment, boundary.releases().await) {
+        (Some(deployment_id), Ok(services)) => Json(Releases {
+            deployment_id,
+            services,
+        })
+        .into_response(),
+        (None, _) => Reason::HostUnavailable.into_response(),
+        (_, Err(reason)) => reason.into_response(),
     }
 }
 

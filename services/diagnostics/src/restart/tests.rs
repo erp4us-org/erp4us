@@ -604,6 +604,7 @@ async fn releases_need_the_service_read_permission_and_a_host() {
     let (status, body) = get_json(reader, RELEASES).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["services"][0]["update_available"], true);
+    assert_eq!(body["deployment_id"], json!(TARGET.deployment_id));
     let restarter = router(auth(&[PERMISSION], &[]), TestHost::new().boundary());
     assert_eq!(get_json(restarter, RELEASES).await.0, StatusCode::FORBIDDEN);
     let without_host = disabled_router(
