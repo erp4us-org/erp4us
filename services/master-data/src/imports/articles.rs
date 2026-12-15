@@ -1,6 +1,8 @@
 //! Article rows of a spreadsheet import, matched by SKU. A new SKU is registered (active) like
-//! `POST /v1/articles:register`; a different name renames it; a row with a kind sets the
-//! commercial facts like `set-commercial`, so its empty price or supplier cells clear them.
+//! `POST /v1/articles:register`; a different name renames it; kind, prices and preferred supplier
+//! are changed like `set-commercial`. An empty cell or a missing column keeps the stored value,
+//! so re-importing an export with gaps loses nothing; only the marker `-` in a price or
+//! `supplier_code` cell clears that value.
 use super::{Report, Row, Status, decimal, repeated, whole};
 use crate::{
     article_commercial::{self, Commercial, Facts, Kind, PreferredSupplier},
@@ -25,21 +27,74 @@ pub(crate) const COLUMNS: &[&str] = &[
     "supplier_code",
     "lead_time_days",
 ];
-const COMMERCIAL: &[&str] = &[
-    "sales_price",
-    "purchase_price",
-    "price_per",
-    "currency",
-    "unit",
-    "supplier_code",
-    "lead_time_days",
-];
+
+/// The marker that clears a price or the preferred supplier.
+pub(crate) const CLEAR: &str = "-";
+
+/// One commercial value as a row asks for it.
+#[derive(Clone, Debug, PartialEq)]
+enum Cell<T> {
+    /// Empty cell or no column: the stored value stays.
+    Keep,
+    Clear,
+    Set(T),
+}
+
+impl<T: Clone> Cell<T> {
+    fn over(&self, stored: Option<&T>) -> Option<T> {
+        match self {
+            Self::Keep => stored.cloned(),
+            Self::Clear => None,
+            Self::Set(value) => Some(value.clone()),
+        }
+    }
+}
+
+/// The commercial values a row names; everything else stays as stored.
+#[derive(Clone, Debug, PartialEq)]
+struct Patch {
+    kind: Option<Kind>,
+    sales_price: Cell<UnitPrice>,
+    purchase_price: Cell<UnitPrice>,
+    preferred_supplier: Cell<PreferredSupplier>,
+}
+
+impl Patch {
+    /// The facts after the row, or `None` when the row sets none and none are stored.
+    fn over(&self, stored: Option<&Facts>) -> Result<Option<Facts>, String> {
+        let Some(kind) = self.kind.or(stored.map(|stored| stored.kind)) else {
+            let sets = [
+                matches!(self.sales_price, Cell::Set(_)),
+                matches!(self.purchase_price, Cell::Set(_)),
+                matches!(self.preferred_supplier, Cell::Set(_)),
+            ];
+            if sets.contains(&true) {
+                return Err("Set the kind to import prices or a supplier".to_owned());
+            }
+            return Ok(None);
+        };
+        let facts = Facts {
+            kind,
+            sales_price: self
+                .sales_price
+                .over(stored.and_then(|stored| stored.sales_price.as_ref())),
+            purchase_price: self
+                .purchase_price
+                .over(stored.and_then(|stored| stored.purchase_price.as_ref())),
+            preferred_supplier: self
+                .preferred_supplier
+                .over(stored.and_then(|stored| stored.preferred_supplier.as_ref())),
+        };
+        facts.validate().map_err(str::to_owned)?;
+        Ok(Some(facts))
+    }
+}
 
 #[derive(Debug)]
 struct Wanted {
     sku: String,
     name: String,
-    facts: Option<Facts>,
+    commercial: Patch,
 }
 
 fn key(row: &Row) -> String {
@@ -66,117 +121,142 @@ fn wanted(row: &Row, suppliers: &BTreeMap<String, Uuid>) -> Result<Wanted, Vec<S
     if let Err(rule) = validate_article_name(&name) {
         errors.push(format!("name: {rule}"));
     }
-    let facts = match row.get("kind") {
-        None => {
-            if COMMERCIAL.iter().any(|column| row.get(column).is_some()) {
-                errors.push("Set the kind to import prices or a supplier".to_owned());
-            }
-            None
-        }
+    let kind = match row.get("kind") {
+        None => None,
         Some(text) => {
-            let kind = kind(text).unwrap_or_else(|| {
+            let kind = kind(text);
+            if kind.is_none() {
                 errors.push("kind: machine, spare_part or bought_in_part".to_owned());
-                Kind::Machine
-            });
-            let unit = row.get("unit").unwrap_or("EA").to_uppercase();
-            let per = decimal(row.get("price_per").unwrap_or("1"))
-                .and_then(|per| Quantity::parse(&per, &unit).ok())
-                .filter(|per| per.value.is_positive());
+            }
+            kind
+        }
+    };
+    let unit = row.get("unit").unwrap_or("EA").to_uppercase();
+    let per = decimal(row.get("price_per").unwrap_or("1"))
+        .and_then(|per| Quantity::parse(&per, &unit).ok())
+        .filter(|per| per.value.is_positive());
+    let currency = row.get("currency").map(str::to_uppercase);
+    let mut price = |column: &str| match row.get(column) {
+        None => Cell::Keep,
+        Some(CLEAR) => Cell::Clear,
+        Some(amount) => {
             if per.is_none() {
                 errors.push(
                     "price_per and unit: a positive number per unit code such as EA".to_owned(),
                 );
             }
-            let currency = row.get("currency").map(str::to_uppercase);
-            let mut price = |column: &str| {
-                let amount = row.get(column)?;
-                let price = (|| {
-                    let currency: Currency = currency.as_deref()?.parse().ok()?;
-                    let amount = decimal(amount)?.parse().ok()?;
-                    UnitPrice::new(amount, currency, per.clone()?).ok()
-                })();
-                if price.is_none() {
+            let price = (|| {
+                let currency: Currency = currency.as_deref()?.parse().ok()?;
+                let amount = decimal(amount)?.parse().ok()?;
+                UnitPrice::new(amount, currency, per.clone()?)
+                    .ok()
+                    .filter(|price| !price.amount.is_negative())
+            })();
+            match price {
+                Some(price) => Cell::Set(price),
+                None => {
                     errors.push(format!(
-                        "{column}: a number with currency (EUR) and up to 6 decimals"
+                        "{column}: a number with currency (EUR) and up to 6 decimals, or - to clear it"
                     ));
+                    Cell::Keep
                 }
-                price
-            };
-            let sales_price = price("sales_price");
-            let purchase_price = price("purchase_price");
-            let preferred_supplier = match (row.get("supplier_code"), row.get("lead_time_days")) {
-                (None, None) => None,
-                (Some(code), Some(days)) => {
-                    let partner_id = suppliers.get(&code.to_uppercase()).copied();
-                    if partner_id.is_none() {
-                        errors.push(format!(
-                            "supplier_code: {} is not a supplier of this company",
-                            code.to_uppercase()
-                        ));
-                    }
-                    let lead_time_days = whole(days, 0..=365);
-                    if lead_time_days.is_none() {
-                        errors.push("lead_time_days: whole days 0-365".to_owned());
-                    }
-                    partner_id
-                        .zip(lead_time_days)
-                        .map(|(partner_id, lead_time_days)| PreferredSupplier {
-                            partner_id,
-                            lead_time_days,
-                        })
-                }
-                _ => {
-                    errors.push("Give supplier_code and lead_time_days together".to_owned());
-                    None
-                }
-            };
-            let facts = Facts {
-                kind,
-                sales_price,
-                purchase_price,
-                preferred_supplier,
-            };
-            if let Err(rule) = facts.validate() {
-                errors.push(rule.to_owned());
             }
-            Some(facts)
         }
     };
+    let sales_price = price("sales_price");
+    let purchase_price = price("purchase_price");
+    let preferred_supplier = match (row.get("supplier_code"), row.get("lead_time_days")) {
+        (None, None) => Cell::Keep,
+        (Some(CLEAR), None | Some(CLEAR)) => Cell::Clear,
+        (Some(code), Some(days)) if code != CLEAR => {
+            let partner_id = suppliers.get(&code.to_uppercase()).copied();
+            if partner_id.is_none() {
+                errors.push(format!(
+                    "supplier_code: {} is not a supplier of this company",
+                    code.to_uppercase()
+                ));
+            }
+            let lead_time_days = whole(days, 0..=365);
+            if lead_time_days.is_none() {
+                errors.push("lead_time_days: whole days 0-365".to_owned());
+            }
+            match partner_id.zip(lead_time_days) {
+                Some((partner_id, lead_time_days)) => Cell::Set(PreferredSupplier {
+                    partner_id,
+                    lead_time_days,
+                }),
+                None => Cell::Keep,
+            }
+        }
+        _ => {
+            errors.push(
+                "Give supplier_code and lead_time_days together, or - as supplier_code to clear it"
+                    .to_owned(),
+            );
+            Cell::Keep
+        }
+    };
+    let commercial = Patch {
+        kind,
+        sales_price,
+        purchase_price,
+        preferred_supplier,
+    };
     if errors.is_empty() {
-        Ok(Wanted { sku, name, facts })
+        Ok(Wanted {
+            sku,
+            name,
+            commercial,
+        })
     } else {
         Err(errors)
     }
 }
 
-fn changes(current: &Article, wanted: &Wanted) -> Vec<String> {
+/// The changed fields; a value the row clears is named `field: cleared`.
+fn changes(
+    current: Option<&Facts>,
+    name: Option<&str>,
+    wanted: &Wanted,
+    facts: Option<&Facts>,
+) -> Vec<String> {
     let mut changes = Vec::new();
-    if current.name != wanted.name {
+    if name.is_some_and(|name| name != wanted.name) {
         changes.push("name".to_owned());
     }
-    if let Some(facts) = &wanted.facts {
-        let stored = current
-            .commercial
-            .as_ref()
-            .map(|commercial| &commercial.facts);
-        if stored.map(|stored| stored.kind) != Some(facts.kind) {
-            changes.push("kind".to_owned());
-        }
-        let price = |stored: Option<&Facts>, read: fn(&Facts) -> &Option<UnitPrice>| {
-            stored.and_then(|stored| read(stored).as_ref()).cloned()
-        };
-        if price(stored, |f| &f.sales_price) != facts.sales_price {
-            changes.push("sales_price".to_owned());
-        }
-        if price(stored, |f| &f.purchase_price) != facts.purchase_price {
-            changes.push("purchase_price".to_owned());
-        }
-        if stored.and_then(|stored| stored.preferred_supplier.as_ref())
-            != facts.preferred_supplier.as_ref()
-        {
-            changes.push("preferred_supplier".to_owned());
-        }
+    let Some(facts) = facts else {
+        return changes;
+    };
+    if current.map(|current| current.kind) != Some(facts.kind) {
+        changes.push("kind".to_owned());
     }
+    let mut field = |name: &str, changed: bool, cleared: bool| {
+        if changed {
+            changes.push(if cleared {
+                format!("{name}: cleared")
+            } else {
+                name.to_owned()
+            });
+        }
+    };
+    let sales = current.and_then(|current| current.sales_price.as_ref());
+    field(
+        "sales_price",
+        sales != facts.sales_price.as_ref(),
+        facts.sales_price.is_none(),
+    );
+    let purchase = current.and_then(|current| current.purchase_price.as_ref());
+    field(
+        "purchase_price",
+        purchase != facts.purchase_price.as_ref(),
+        facts.purchase_price.is_none(),
+    );
+    let supplier = current.and_then(|current| current.preferred_supplier.as_ref());
+    field(
+        "preferred_supplier",
+        supplier != facts.preferred_supplier.as_ref(),
+        facts.preferred_supplier.is_none(),
+    );
     changes
 }
 
@@ -208,7 +288,12 @@ async fn set_commercial(
     }
 }
 
-async fn register(store: &Store, scope: Scope, wanted: Wanted) -> Result<(), String> {
+async fn register(
+    store: &Store,
+    scope: Scope,
+    wanted: Wanted,
+    facts: Option<Facts>,
+) -> Result<(), String> {
     let article = Article::register(
         scope,
         RegisterArticle {
@@ -226,7 +311,7 @@ async fn register(store: &Store, scope: Scope, wanted: Wanted) -> Result<(), Str
         }
         Err(InsertError::Database(_)) => return Err(UNAVAILABLE.to_owned()),
     }
-    match wanted.facts {
+    match facts {
         Some(facts) => set_commercial(store, scope, article.id, article.revision, facts).await,
         None => Ok(()),
     }
@@ -237,6 +322,7 @@ async fn update(
     scope: Scope,
     current: &Article,
     wanted: Wanted,
+    facts: Option<Facts>,
     changes: &[String],
 ) -> Result<(), String> {
     let mut revision = current.revision;
@@ -250,7 +336,7 @@ async fn update(
             Err(_) => return Err(UNAVAILABLE.to_owned()),
         }
     }
-    match wanted.facts {
+    match facts {
         Some(facts) if changes.iter().any(|change| change != "name") => {
             set_commercial(store, scope, current.id, revision, facts).await
         }
@@ -295,19 +381,30 @@ pub(crate) async fn run(
                 continue;
             }
         };
-        let (status, changes, outcome) = match existing.get(&sku) {
+        let current = existing.get(&sku);
+        let stored = current
+            .and_then(|current| current.commercial.as_ref())
+            .map(|commercial| &commercial.facts);
+        let facts = match wanted.commercial.over(stored) {
+            Ok(facts) => facts,
+            Err(error) => {
+                reports.push(Report::error(number, &sku, vec![error]));
+                continue;
+            }
+        };
+        let (status, changes, outcome) = match current {
             None if write => (
                 Status::Created,
                 Vec::new(),
-                register(store, scope, wanted).await,
+                register(store, scope, wanted, facts).await,
             ),
             None => (Status::New, Vec::new(), Ok(())),
             Some(current) => {
-                let changes = changes(current, &wanted);
+                let changes = changes(stored, Some(&current.name), &wanted, facts.as_ref());
                 if changes.is_empty() {
                     (Status::Unchanged, changes, Ok(()))
                 } else if write {
-                    let outcome = update(store, scope, current, wanted, &changes).await;
+                    let outcome = update(store, scope, current, wanted, facts, &changes).await;
                     (Status::Updated, changes, outcome)
                 } else {
                     (Status::Changed, changes, Ok(()))
@@ -346,25 +443,30 @@ mod tests {
         BTreeMap::from([("L-20001".to_owned(), Uuid::from_u128(9))])
     }
 
+    fn wanted_of(cells: &[(&str, &str)]) -> Result<Wanted, Vec<String>> {
+        wanted(&row(cells), &suppliers())
+    }
+
+    fn facts_of(cells: &[(&str, &str)], stored: Option<&Facts>) -> Result<Option<Facts>, String> {
+        wanted_of(cells).unwrap().commercial.over(stored)
+    }
+
     #[test]
     fn a_bought_in_part_row_becomes_exact_prices_and_a_supplier() {
-        let wanted = wanted(
-            &row(&[
-                ("sku", "prt-3001"),
-                ("name", "Linear guide 20 mm"),
-                ("kind", "Bought-in part"),
-                ("currency", "eur"),
-                ("sales_price", "18,90"),
-                ("purchase_price", "725"),
-                ("price_per", "100"),
-                ("supplier_code", "l-20001"),
-                ("lead_time_days", "14.0"),
-            ]),
-            &suppliers(),
-        )
+        let wanted = wanted_of(&[
+            ("sku", "prt-3001"),
+            ("name", "Linear guide 20 mm"),
+            ("kind", "Bought-in part"),
+            ("currency", "eur"),
+            ("sales_price", "18,90"),
+            ("purchase_price", "725"),
+            ("price_per", "100"),
+            ("supplier_code", "l-20001"),
+            ("lead_time_days", "14.0"),
+        ])
         .unwrap();
         assert_eq!(wanted.sku, "PRT-3001");
-        let facts = wanted.facts.unwrap();
+        let facts = wanted.commercial.over(None).unwrap().unwrap();
         assert_eq!(facts.kind, Kind::BoughtInPart);
         let sales = serde_json::to_value(facts.sales_price.unwrap()).unwrap();
         assert_eq!(
@@ -376,12 +478,10 @@ mod tests {
             (supplier.partner_id, supplier.lead_time_days),
             (Uuid::from_u128(9), 14)
         );
-        let plain = wanted_of(&[("sku", "MCH-1"), ("name", "Press")]).unwrap();
-        assert!(plain.facts.is_none());
-    }
-
-    fn wanted_of(cells: &[(&str, &str)]) -> Result<Wanted, Vec<String>> {
-        wanted(&row(cells), &suppliers())
+        assert_eq!(
+            facts_of(&[("sku", "MCH-1"), ("name", "Press")], None),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -397,9 +497,18 @@ mod tests {
         .unwrap_err();
         // SKU, kind, price without currency, unknown supplier, lead time.
         assert_eq!(errors.len(), 5, "{errors:?}");
-        let errors =
-            wanted_of(&[("sku", "P-1"), ("name", "Gear"), ("sales_price", "1")]).unwrap_err();
-        assert_eq!(errors, ["Set the kind to import prices or a supplier"]);
+        assert_eq!(
+            facts_of(
+                &[
+                    ("sku", "P-1"),
+                    ("name", "Gear"),
+                    ("currency", "EUR"),
+                    ("sales_price", "1")
+                ],
+                None
+            ),
+            Err("Set the kind to import prices or a supplier".to_owned())
+        );
         let errors = wanted_of(&[
             ("sku", "P-1"),
             ("name", "Gear"),
@@ -409,39 +518,87 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(errors.len(), 1);
+        let errors =
+            wanted_of(&[("sku", "P-1"), ("name", "Gear"), ("lead_time_days", "5")]).unwrap_err();
+        assert_eq!(errors.len(), 1);
     }
 
     #[test]
-    fn changes_name_only_what_differs() {
-        let scope = Scope {
-            tenant: Uuid::from_u128(1),
-            organization: Uuid::from_u128(2),
-            actor: Uuid::from_u128(3),
-        };
-        let wanted = wanted_of(&[
+    fn empty_cells_keep_stored_values_and_only_the_marker_clears() {
+        let stored = facts_of(
+            &[
+                ("sku", "SPR-2001"),
+                ("name", "Belt"),
+                ("kind", "spare_part"),
+                ("currency", "EUR"),
+                ("sales_price", "12.5"),
+                ("purchase_price", "7"),
+                ("supplier_code", "L-20001"),
+                ("lead_time_days", "10"),
+            ],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        // An export with gaps: no kind, no prices, no supplier.
+        let gaps = [("sku", "SPR-2001"), ("name", "Belt")];
+        assert_eq!(facts_of(&gaps, Some(&stored)), Ok(Some(stored.clone())));
+        let wanted = wanted_of(&gaps).unwrap();
+        assert!(changes(Some(&stored), Some("Belt"), &wanted, Some(&stored)).is_empty());
+        // One new price, the rest kept.
+        let cells = [
             ("sku", "SPR-2001"),
             ("name", "Belt"),
-            ("kind", "spare_part"),
             ("currency", "EUR"),
-            ("sales_price", "12.5"),
-        ])
-        .unwrap();
-        let mut current = Article::register(
-            scope,
-            RegisterArticle {
-                sku: "SPR-2001".into(),
-                name: "Belt".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(changes(&current, &wanted), ["kind", "sales_price"]);
-        current.commercial = Some(Commercial {
-            facts: wanted.facts.clone().unwrap(),
-            updated_at: "2026-12-15T00:00:00Z".into(),
-            updated_by: scope.actor,
-        });
-        assert!(changes(&current, &wanted).is_empty());
-        current.name = "Old belt".into();
-        assert_eq!(changes(&current, &wanted), ["name"]);
+            ("sales_price", "13"),
+        ];
+        let facts = facts_of(&cells, Some(&stored)).unwrap().unwrap();
+        assert_eq!(
+            (facts.kind, &facts.purchase_price),
+            (Kind::SparePart, &stored.purchase_price)
+        );
+        assert_eq!(
+            changes(
+                Some(&stored),
+                Some("Belt"),
+                &wanted_of(&cells).unwrap(),
+                Some(&facts)
+            ),
+            ["sales_price"]
+        );
+        // The marker clears the purchase price and the supplier; the dry run says so.
+        let cells = [
+            ("sku", "SPR-2001"),
+            ("name", "Belt"),
+            ("purchase_price", "-"),
+            ("supplier_code", "-"),
+        ];
+        let facts = facts_of(&cells, Some(&stored)).unwrap().unwrap();
+        assert_eq!(
+            (&facts.sales_price, &facts.purchase_price),
+            (&stored.sales_price, &None)
+        );
+        assert_eq!(facts.preferred_supplier, None);
+        assert_eq!(
+            changes(
+                Some(&stored),
+                Some("Belt"),
+                &wanted_of(&cells).unwrap(),
+                Some(&facts)
+            ),
+            ["purchase_price: cleared", "preferred_supplier: cleared"]
+        );
+        // A new name and a new kind.
+        let cells = [("sku", "SPR-2001"), ("name", "Belt 2"), ("kind", "machine")];
+        let facts = facts_of(&cells, Some(&stored)).unwrap().unwrap();
+        assert_eq!(
+            changes(
+                Some(&stored),
+                Some("Belt"),
+                &wanted_of(&cells).unwrap(),
+                Some(&facts)
+            ),
+            ["name", "kind"]
+        );
     }
 }
