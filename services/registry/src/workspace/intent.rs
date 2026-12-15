@@ -50,6 +50,8 @@ pub(super) enum Catalog {
     Shipment,
     /// Search passages of stored documents.
     Documents,
+    /// Prepare applying a checked spreadsheet import of partners or Articles.
+    MasterDataImport,
 }
 
 impl Catalog {
@@ -104,6 +106,7 @@ impl Catalog {
             ],
             // Passages are document content: the grants for reading a document version.
             Self::Documents => &["documents.document.read", "documents.version.read"],
+            Self::MasterDataImport => &["master-data.import.apply", "master-data.import.check"],
         }
     }
 
@@ -128,7 +131,8 @@ impl Catalog {
             | Self::PurchaseDrafts
             | Self::GoodsReceipt
             | Self::Shipment
-            | Self::Documents => None,
+            | Self::Documents
+            | Self::MasterDataImport => None,
         }
     }
 }

@@ -27,7 +27,7 @@ Most screens are still missing in the [Workspace UI](https://github.com/erp4us-o
 | What | Issues |
 |---|---|
 | Own letterhead and logo on quotation, order confirmation, purchase order and delivery note | [#692](https://github.com/erp4us-org/erp4us/issues/692) |
-| Start: import master data, set opening stock | [#682](https://github.com/erp4us-org/erp4us/issues/682) [#683](https://github.com/erp4us-org/erp4us/issues/683) |
+| Start: import master data (done), set opening stock | [#682](https://github.com/erp4us-org/erp4us/issues/682) [#683](https://github.com/erp4us-org/erp4us/issues/683) |
 | Sell services (installation hours) and propose delivery dates | [#684](https://github.com/erp4us-org/erp4us/issues/684) [#685](https://github.com/erp4us-org/erp4us/issues/685) |
 | Restock without a sales order, supplier article numbers | [#681](https://github.com/erp4us-org/erp4us/issues/681) [#686](https://github.com/erp4us-org/erp4us/issues/686) |
 | Cancel the rest of a partly shipped order, serial numbers at shipment | [#680](https://github.com/erp4us-org/erp4us/issues/680) [#687](https://github.com/erp4us-org/erp4us/issues/687) |

@@ -30,9 +30,12 @@ pub(in crate::workspace) enum Kind {
     PurchaseOrderDrafts,
     GoodsReceipt,
     Shipment,
+    /// Apply a checked spreadsheet import; prepared only for the file the person selected.
+    MasterDataImport,
 }
 
 impl Kind {
+    /// The commands a model may propose.
     pub(super) const ALL: [Self; 5] = [
         Self::SalesQuotation,
         Self::SalesOrderFromQuotation,
@@ -48,6 +51,7 @@ impl Kind {
             Self::PurchaseOrderDrafts => Catalog::PurchaseDrafts,
             Self::GoodsReceipt => Catalog::GoodsReceipt,
             Self::Shipment => Catalog::Shipment,
+            Self::MasterDataImport => Catalog::MasterDataImport,
         }
     }
 
@@ -57,6 +61,7 @@ impl Kind {
             Self::SalesQuotation | Self::SalesOrderFromQuotation => Owner::Sales,
             Self::PurchaseOrderDrafts => Owner::Procurement,
             Self::GoodsReceipt | Self::Shipment => Owner::Inventory,
+            Self::MasterDataImport => Owner::MasterData,
         }
     }
 
@@ -73,6 +78,7 @@ impl Kind {
             Self::PurchaseOrderDrafts => &[Owner::Sales, Owner::Procurement],
             Self::GoodsReceipt => &[Owner::Procurement, Owner::Inventory],
             Self::Shipment => &[Owner::Sales, Owner::Inventory],
+            Self::MasterDataImport => &[Owner::MasterData],
         };
         needed.iter().all(|owner| owners.serves(*owner))
     }
@@ -84,6 +90,7 @@ impl Kind {
             Self::PurchaseOrderDrafts => "propose_purchase_orders",
             Self::GoodsReceipt => "propose_goods_receipt",
             Self::Shipment => "propose_shipment",
+            Self::MasterDataImport => "",
         }
     }
 
@@ -104,6 +111,7 @@ impl Kind {
             Self::Shipment => {
                 r#"propose_shipment {"order_number": text}: ship what is reserved and ready for a confirmed Sales order."#
             }
+            Self::MasterDataImport => "",
         }
     }
 
@@ -117,6 +125,7 @@ impl Kind {
             Self::PurchaseOrderDrafts => ("create purchase orders", "Bestellungen anlegen"),
             Self::GoodsReceipt => ("book goods receipts", "Wareneingänge buchen"),
             Self::Shipment => ("ship orders", "Aufträge ausliefern"),
+            Self::MasterDataImport => ("import master data", "Stammdaten importieren"),
         }
     }
 }
@@ -167,6 +176,7 @@ pub(super) enum Command {
     PurchaseDrafts(String),
     Receipt(String),
     Shipment(String),
+    Import(Uuid),
 }
 
 impl Command {
@@ -177,6 +187,7 @@ impl Command {
             Self::PurchaseDrafts(_) => Kind::PurchaseOrderDrafts,
             Self::Receipt(_) => Kind::GoodsReceipt,
             Self::Shipment(_) => Kind::Shipment,
+            Self::Import(_) => Kind::MasterDataImport,
         }
     }
 }
@@ -453,6 +464,14 @@ fn quotation(original: &str, lower: &str) -> Option<Recognized> {
     })
 }
 
+/// Applying the spreadsheet import the person selected, whatever the words asked.
+pub(in crate::workspace) fn import(id: Uuid, text: &str) -> Recognized {
+    Recognized {
+        command: Command::Import(id),
+        language: Language::guess(text),
+    }
+}
+
 /// Recognize the exact command shapes. Everything else keeps its existing routing.
 pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
     let trimmed = text.trim().trim_end_matches(['?', '.', '!']).trim_end();
@@ -552,6 +571,7 @@ pub(super) fn validate(
             Command::Receipt(number_of("purchase_order_number", purchase_order_number)?)
         }
         Kind::Shipment => Command::Shipment(number_of("order_number", order_number)?),
+        Kind::MasterDataImport => return Err(InvalidArguments),
     })
 }
 
@@ -592,6 +612,7 @@ pub(super) async fn prepare(command: Command, run: &mut Run<'_>) -> Result<(), S
         Command::PurchaseDrafts(number) => prepare_purchase_drafts(run, &number).await,
         Command::Receipt(number) => prepare_receipt(run, &number).await,
         Command::Shipment(number) => prepare_shipment(run, &number).await,
+        Command::Import(id) => prepare_import(run, id).await,
     }
 }
 
@@ -1289,6 +1310,141 @@ async fn prepare_shipment(run: &mut Run<'_>, number: &str) -> Result<(), StatusC
         details: json!({
             "sales_order": {"id": order, "order_number": number},
             "lines": shipments["lines"],
+        }),
+    });
+    Ok(())
+}
+
+fn tally(counts: &Value, key: &str) -> u64 {
+    counts[key].as_u64().unwrap_or(0)
+}
+
+/// The first error rows of an import, as `row 4 (K-9: roles: customer, supplier or both)`.
+fn error_rows(rows: &Value, language: Language) -> String {
+    const SHOWN: usize = 5;
+    let rows: Vec<&Value> = rows.as_array().into_iter().flatten().collect();
+    let word = match language {
+        Language::English => "row",
+        Language::German => "Zeile",
+    };
+    let mut listed: Vec<String> = rows
+        .iter()
+        .take(SHOWN)
+        .map(|row| {
+            let errors: Vec<&str> = row["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(text)
+                .collect();
+            match text(&row["key"]).filter(|key| !key.is_empty()) {
+                Some(key) => format!("{word} {} ({key}: {})", row["row"], errors.join("; ")),
+                None => format!("{word} {} ({})", row["row"], errors.join("; ")),
+            }
+        })
+        .collect();
+    if rows.len() > SHOWN {
+        listed.push("…".to_owned());
+    }
+    listed.join(", ")
+}
+
+async fn prepare_import(run: &mut Run<'_>, id: Uuid) -> Result<(), StatusCode> {
+    let (outcome, import) = run.read(Tool::ImportGet, json!({"import_id": id})).await?;
+    match outcome {
+        Outcome::Found => {}
+        Outcome::Forbidden => {
+            run.refused("Master Data");
+            return Ok(());
+        }
+        _ => {
+            run.say(
+                "There is no such uploaded file that you may see; upload it again.".to_owned(),
+                "Diese hochgeladene Datei gibt es nicht für Sie; bitte erneut hochladen."
+                    .to_owned(),
+            );
+            return Ok(());
+        }
+    }
+    let (what, was) = match text(&import["kind"]) {
+        Some("articles") => ("articles", "Artikel"),
+        _ => ("customers and suppliers", "Kunden und Lieferanten"),
+    };
+    match text(&import["status"]) {
+        Some("checked") => {}
+        Some("applied") => {
+            let counts = &import["result"]["counts"];
+            let (created, updated, unchanged, errors) = (
+                tally(counts, "created"),
+                tally(counts, "updated"),
+                tally(counts, "unchanged"),
+                tally(counts, "error"),
+            );
+            run.say(
+                format!("This file is already imported: {created} created, {updated} updated, {unchanged} unchanged, {errors} with errors."),
+                format!("Diese Datei ist bereits importiert: {created} angelegt, {updated} geändert, {unchanged} unverändert, {errors} mit Fehlern."),
+            );
+            return Ok(());
+        }
+        _ => {
+            run.say(
+                "This file is being imported right now.".to_owned(),
+                "Diese Datei wird gerade importiert.".to_owned(),
+            );
+            return Ok(());
+        }
+    }
+    let counts = &import["check"]["counts"];
+    let (new, changed, unchanged, errors) = (
+        tally(counts, "new"),
+        tally(counts, "changed"),
+        tally(counts, "unchanged"),
+        tally(counts, "error"),
+    );
+    let rows = &import["check"]["rows"];
+    let mut said = if new + changed == 0 {
+        (
+            format!("Nothing to import: {unchanged} rows are unchanged."),
+            format!("Nichts zu importieren: {unchanged} Zeilen sind unverändert."),
+        )
+    } else {
+        (
+            format!(
+                "Import {what} from the file: {new} new, {changed} changed, {unchanged} unchanged."
+            ),
+            format!(
+                "{was} aus der Datei importieren: {new} neu, {changed} geändert, {unchanged} unverändert."
+            ),
+        )
+    };
+    if errors > 0 {
+        said.0.push_str(&format!(
+            " {errors} rows have errors and are skipped: {}.",
+            error_rows(rows, Language::English)
+        ));
+        said.1.push_str(&format!(
+            " {errors} Zeilen haben Fehler und werden übersprungen: {}.",
+            error_rows(rows, Language::German)
+        ));
+    }
+    if new + changed == 0 {
+        run.say(said.0, said.1);
+        return Ok(());
+    }
+    said.0
+        .push_str(" Master Data checks every row again when you confirm.");
+    said.1
+        .push_str(" Master Data prüft beim Bestätigen jede Zeile erneut.");
+    run.say(said.0, said.1);
+    run.prepared = Some(Prepared {
+        kind: Kind::MasterDataImport,
+        path: format!("/v1/imports/{id}/apply"),
+        body: json!({}),
+        summary: String::new(),
+        details: json!({
+            "import": {"id": id, "kind": import["kind"]},
+            "counts": counts,
+            "error_rows": rows,
         }),
     });
     Ok(())
