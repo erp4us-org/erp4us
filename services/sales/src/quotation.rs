@@ -41,7 +41,13 @@ async fn price(input: &OfferInput, headers: &HeaderMap, scope: Scope) -> Result<
     if !input.is_valid() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let (customer, products) = catalog::snapshots(headers, scope, input.customer_id).await?;
+    let wanted: Vec<catalog::Wanted> = input
+        .lines
+        .iter()
+        .map(|line| (line.sku.as_str(), line.product_revision.as_deref()))
+        .collect();
+    let (customer, products) =
+        catalog::snapshots(headers, scope, input.customer_id, &wanted).await?;
     Offer::new(input, customer, &products).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
 }
 

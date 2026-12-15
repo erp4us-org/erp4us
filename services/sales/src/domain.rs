@@ -264,13 +264,49 @@ impl Customer {
     }
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A sellable article with its current sales price: a Manufacturing product revision, or a
+/// Master Data article sold as it is (no product revision).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Product {
     pub sku: String,
-    pub revision: String,
+    pub revision: Option<String>,
     name: String,
-    price_eur: String,
+    price: UnitPrice,
+}
+
+impl Product {
+    /// A Manufacturing catalog product revision; `price_eur` is EUR text per one EA. `None` when
+    /// the published price breaks the Sales price rule.
+    pub(crate) fn revision_of(
+        sku: String,
+        revision: String,
+        name: String,
+        price_eur: &str,
+    ) -> Option<Self> {
+        Some(Self {
+            sku,
+            revision: Some(revision),
+            name,
+            price: price_per_each(price_eur)?,
+        })
+    }
+
+    /// A Master Data article with its sales price. `None` when the price breaks the Sales price
+    /// rule (EUR per one EA, not negative).
+    pub(crate) fn article(sku: String, name: String, price: UnitPrice) -> Option<Self> {
+        offer::valid_price(&price).then_some(Self {
+            sku,
+            revision: None,
+            name,
+            price,
+        })
+    }
+
+    /// Whether this is the article a line names: same SKU and the same product revision, or no
+    /// revision on either side.
+    pub(crate) fn is(&self, sku: &str, revision: Option<&str>) -> bool {
+        self.sku == sku && self.revision.as_deref() == revision
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -278,7 +314,9 @@ pub(crate) struct Line {
     #[serde(with = "uuid::serde::hyphenated")]
     pub(crate) id: Uuid,
     sku: String,
-    product_revision: String,
+    /// The Manufacturing product revision; absent for a Master Data article.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    product_revision: Option<String>,
     name: String,
     quantity: Quantity,
     unit_price: UnitPrice,
@@ -313,7 +351,7 @@ impl TryFrom<LegacyLine> for Line {
         let mut line = Self::new(
             old.id,
             old.sku,
-            old.product_revision,
+            Some(old.product_revision),
             old.name,
             each(&old.pieces)?,
             price,
@@ -436,7 +474,7 @@ impl Line {
     pub(crate) fn new(
         id: Uuid,
         sku: String,
-        product_revision: String,
+        product_revision: Option<String>,
         name: String,
         quantity: Quantity,
         unit_price: UnitPrice,
@@ -457,14 +495,13 @@ impl Line {
     }
 
     pub(crate) fn priced(product: Product, quantity: Quantity) -> Option<Self> {
-        let price = price_per_each(&product.price_eur)?;
         Self::new(
             Uuid::new_v4(),
             product.sku,
             product.revision,
             product.name,
             quantity,
-            price,
+            product.price,
             None,
         )
         .ok()
@@ -489,8 +526,8 @@ impl Line {
         &self.sku
     }
 
-    pub(crate) fn product_revision(&self) -> &str {
-        &self.product_revision
+    pub(crate) fn product_revision(&self) -> Option<&str> {
+        self.product_revision.as_deref()
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -523,7 +560,7 @@ impl Line {
             revision: 2,
             line_id: self.id,
             sku: self.sku.clone(),
-            product_revision: self.product_revision.clone(),
+            product_revision: self.product_revision.clone()?,
             unit: Unit::Each,
             pieces: v1_pieces(&self.quantity)?,
         })
@@ -644,7 +681,7 @@ impl Draft {
             && self.offer.customer().id == input.customer_id
             && self.offer.customer().code == customer_code
             && line.sku == input.sku
-            && line.product_revision == input.product_revision
+            && line.product_revision.as_ref() == Some(&input.product_revision)
             && line.quantity == input.quantity
     }
 
@@ -726,12 +763,8 @@ mod tests {
 
     #[test]
     fn line_net_and_total_are_exact_money() {
-        let product = Product {
-            sku: "NM-1000".into(),
-            revision: "A".into(),
-            name: "Module".into(),
-            price_eur: "0.07".into(),
-        };
+        let product =
+            Product::revision_of("NM-1000".into(), "A".into(), "Module".into(), "0.07").unwrap();
         let line = Line::priced(product, each("3").unwrap()).unwrap();
         let view = serde_json::to_value(&line).unwrap();
         assert_eq!(view["quantity"], json!({"value": "3", "unit": "EA"}));
@@ -803,12 +836,13 @@ mod tests {
             serde_json::to_value(order.into_view()).unwrap(),
             example["order"]
         );
-        let product = Product {
-            sku: "NM-1000".into(),
-            revision: "A".into(),
-            name: "Synthetic module".into(),
-            price_eur: "2490.50".into(),
-        };
+        let product = Product::revision_of(
+            "NM-1000".into(),
+            "A".into(),
+            "Synthetic module".into(),
+            "2490.50",
+        )
+        .unwrap();
         let line = serde_json::to_value(Line::priced(product, input.quantity).unwrap()).unwrap();
         for field in ["quantity", "unit_price", "net"] {
             assert_eq!(line[field], example["order"]["line"][field], "{field}");

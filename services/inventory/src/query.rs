@@ -83,7 +83,8 @@ struct Reservation {
     line_id: Uuid,
     warehouse_id: Uuid,
     sku: String,
-    product_revision: String,
+    /// `None` for an article kept without a product revision.
+    product_revision: Option<String>,
     unit: &'static str,
     requested: String,
     reserved: String,
@@ -107,7 +108,11 @@ fn view(order_id: Uuid, line_id: Uuid, row: &Document) -> Option<Reservation> {
         line_id,
         warehouse_id: Uuid::parse_str(stock.get_str("warehouseId").ok()?).ok()?,
         sku: stock.get_str("catalogSku").ok()?.into(),
-        product_revision: stock.get_str("productRevision").ok()?.into(),
+        product_revision: match stock.get("productRevision")? {
+            mongodb::bson::Bson::String(revision) => Some(revision.clone()),
+            mongodb::bson::Bson::Null => None,
+            _ => return None,
+        },
         unit: count_unit(),
         requested: quantity("requested")?,
         reserved: quantity("reserved")?,

@@ -270,12 +270,18 @@ async fn create(
     {
         return create_retry(saved, scope, &input);
     }
-    let (customer, products) = catalog::snapshots(&headers, scope, input.customer_id).await?;
+    let wanted: Vec<catalog::Wanted> = input
+        .lines
+        .iter()
+        .map(|line| (line.sku.as_str(), Some(line.product_revision.as_str())))
+        .collect();
+    let (customer, products) =
+        catalog::snapshots(&headers, scope, input.customer_id, &wanted).await?;
     let mut lines = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
         let product = products
             .iter()
-            .find(|product| product.sku == line.sku && product.revision == line.product_revision)
+            .find(|product| product.is(&line.sku, Some(&line.product_revision)))
             .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
         lines.push(
             Line::priced(product.clone(), line.quantity.clone())

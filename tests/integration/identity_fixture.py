@@ -174,7 +174,7 @@ def initialize():
         "synthetic-mb-sales": {"actor_id": "2f8d5b01-6c3e-4a74-9b2f-8e0d1c4a6b32", "grants": [
             {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
                 *quote_permissions, "sales.order.read", "sales.order.draft.create", "sales.order.confirm",
-                "master-data.partner.read", "manufacturing.plan.read",
+                "master-data.partner.read", "master-data.article.read",
             ]},
         ]},
         "synthetic-reader": {"actor_id": "254474cf-c105-473e-9843-38dd023d8a39",

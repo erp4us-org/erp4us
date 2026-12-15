@@ -57,7 +57,11 @@ async fn change(
         if app.orders.get(scope, id).await.map_err(storage)?.is_none() {
             return Err(StatusCode::NOT_FOUND);
         }
-        let products = catalog::products(&headers, scope).await?;
+        let wanted: Vec<catalog::Wanted> = new_lines
+            .iter()
+            .map(|line| (line.sku.as_str(), line.product_revision.as_deref()))
+            .collect();
+        let products = catalog::products(&headers, scope, &wanted).await?;
         price_new_lines(&new_lines, &products).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?
     };
     let command = OrderMutation::Change {

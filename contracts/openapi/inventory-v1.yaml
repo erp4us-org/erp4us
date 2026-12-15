@@ -3330,7 +3330,9 @@ components:
         line_id: { type: string, format: uuid }
         warehouse_id: { type: string, format: uuid }
         sku: { type: string }
-        product_revision: { type: string }
+        product_revision:
+          description: '`null` for an article kept without a product revision (a Master Data article sold as it is).'
+          oneOf: [{ type: string }, { type: 'null' }]
         unit: { const: EA }
         requested: { $ref: '#/components/schemas/Quantity' }
         reserved: { $ref: '#/components/schemas/Quantity' }

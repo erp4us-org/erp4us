@@ -67,13 +67,15 @@ impl Contract for ConfirmedOrder {
     }
 }
 
-/// One order line in an order event: what Inventory reserves.
+/// One order line in an order event: what Inventory reserves. A Master Data article sold
+/// without a Manufacturing product revision has no `productRevision`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OrderLine {
     pub line_id: Uuid,
     pub sku: String,
-    pub product_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_revision: Option<String>,
     pub quantity: Quantity,
 }
 
@@ -93,7 +95,10 @@ fn valid_lines(lines: &[OrderLine]) -> bool {
         && lines.iter().enumerate().all(|(index, line)| {
             !line.line_id.is_nil()
                 && valid_sku(&line.sku)
-                && valid_product_revision(&line.product_revision)
+                && line
+                    .product_revision
+                    .as_deref()
+                    .is_none_or(valid_product_revision)
                 && valid_line_quantity(&line.quantity)
                 && lines[..index]
                     .iter()
@@ -280,7 +285,7 @@ impl Outgoing {
                 let line = OrderLine {
                     line_id: payload.line_id,
                     sku: payload.sku.clone(),
-                    product_revision: payload.product_revision.clone(),
+                    product_revision: Some(payload.product_revision.clone()),
                     quantity: from_v1_pieces(&payload.pieces)?,
                 };
                 let (order, revision) = (payload.order_id, payload.revision);

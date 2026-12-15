@@ -69,7 +69,7 @@ impl ChangeLine {
                     && self.unit_price.is_none()
                     && self.discount_percent.is_none()
             }
-            None => self.sku.is_some() && self.product_revision.is_some(),
+            None => self.sku.is_some(),
         }
     }
 
@@ -79,7 +79,7 @@ impl ChangeLine {
         }
         Some(LineInput {
             sku: self.sku.clone()?,
-            product_revision: self.product_revision.clone()?,
+            product_revision: self.product_revision.clone(),
             quantity: self.quantity.clone(),
             unit_price: self.unit_price.clone(),
             discount_percent: self.discount_percent,
@@ -236,10 +236,7 @@ mod tests {
     }
 
     fn product(sku: &str, price: &str) -> Product {
-        serde_json::from_value(json!({
-            "sku": sku, "revision": "A", "name": format!("Synthetic {sku}"), "price_eur": price,
-        }))
-        .unwrap()
+        Product::revision_of(sku.into(), "A".into(), format!("Synthetic {sku}"), price).unwrap()
     }
 
     fn order() -> Draft {
@@ -382,10 +379,18 @@ mod tests {
             json!({"command_id": Uuid::from_u128(3), "expected_revision": 1,
                    "lines": [{"id": kept, "sku": "NM-1000", "quantity": {"value": "1", "unit": "EA"}}]}),
             json!({"command_id": Uuid::from_u128(3), "expected_revision": 1,
-                   "lines": [{"sku": "NM-1000", "quantity": {"value": "1", "unit": "EA"}}]}),
+                   "lines": [{"product_revision": "A", "quantity": {"value": "1", "unit": "EA"}}]}),
         ] {
             assert!(!change(malformed.clone()).well_formed(), "{malformed}");
         }
+        // A new line of a Master Data article names no product revision.
+        assert!(
+            change(
+                json!({"command_id": Uuid::from_u128(3), "expected_revision": 1,
+                          "lines": [{"sku": "MCH-1001", "quantity": {"value": "1", "unit": "EA"}}]})
+            )
+            .well_formed()
+        );
         assert!(
             serde_json::from_value::<ChangeOrder>(json!({
                 "command_id": Uuid::from_u128(3), "expected_revision": 1, "delivery_date": TODAY,

@@ -823,13 +823,19 @@ components:
     QuotationLineInput:
       type: object
       additionalProperties: false
-      required: [sku, product_revision, quantity]
+      required: [sku, quantity]
       properties:
         sku: { type: string, pattern: '^[A-Z0-9-]{1,32}(?![\s\S])' }
-        product_revision: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])' }
+        product_revision:
+          description: >-
+            The Manufacturing product revision of the article. Omitted, the line names a Master
+            Data article and uses its Master Data sales price (EUR per one EA); an article without
+            one is not sellable.
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])'
         quantity: { $ref: '#/components/schemas/LineQuantity' }
         unit_price:
-          description: Overrides the catalog sales price for this line. Omitted, the line uses the catalog price of the article revision when the draft is saved.
+          description: Overrides the catalog sales price for this line. Omitted, the line uses the sales price of the product revision or Master Data article when the draft is saved.
           $ref: '#/components/schemas/QuotationUnitPrice'
         discount_percent: { $ref: '#/components/schemas/DiscountPercent' }
     QuotationOfferInput:
@@ -849,11 +855,11 @@ components:
           $ref: '#/components/schemas/DiscountPercent'
     QuotationLine:
       type: object
-      required: [id, sku, product_revision, name, quantity, unit_price, net]
+      required: [id, sku, name, quantity, unit_price, net]
       properties:
         id: { type: string, format: uuid }
         sku: { type: string }
-        product_revision: { type: string }
+        product_revision: { type: string, description: Absent for a Master Data article sold without a Manufacturing product revision. }
         name: { type: string }
         quantity: { $ref: '#/components/schemas/LineQuantity' }
         unit_price: { $ref: '#/components/schemas/QuotationUnitPrice' }
@@ -1206,11 +1212,11 @@ components:
       pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}(?![\s\S])'
     OrderLine:
       type: object
-      required: [id, sku, product_revision, name, quantity, unit_price, net]
+      required: [id, sku, name, quantity, unit_price, net]
       properties:
         id: { type: string, format: uuid }
         sku: { type: string }
-        product_revision: { type: string }
+        product_revision: { type: string, description: Absent for a Master Data article sold without a Manufacturing product revision. }
         name: { type: string }
         quantity: { $ref: '#/components/schemas/LineQuantity' }
         unit_price: { $ref: '#/components/schemas/QuotationUnitPrice' }

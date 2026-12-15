@@ -68,13 +68,15 @@ impl Contract for ConfirmedOrder {
     }
 }
 
-/// One order line in a Sales order event.
+/// One order line in a Sales order event. A Master Data article sold without a Manufacturing
+/// product revision has none; its stock is kept without one.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct OrderLine {
     line_id: Uuid,
     sku: String,
-    product_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    product_revision: Option<String>,
     quantity: Quantity,
 }
 
@@ -116,7 +118,7 @@ fn valid_lines(lines: &[OrderLine]) -> bool {
     (1..=MAX_LINES).contains(&lines.len())
         && lines.iter().enumerate().all(|(index, line)| {
             !line.line_id.is_nil()
-                && valid_item(&line.sku, &line.product_revision)
+                && valid_item(&line.sku, line.product_revision.as_deref())
                 && counted(&line.quantity, 1000).is_some()
                 && lines[..index]
                     .iter()
@@ -124,12 +126,14 @@ fn valid_lines(lines: &[OrderLine]) -> bool {
         })
 }
 
-fn valid_item(sku: &str, revision: &str) -> bool {
+fn valid_item(sku: &str, revision: Option<&str>) -> bool {
     erp4us_article_code::is_valid(sku)
-        && (1..=32).contains(&revision.len())
-        && revision
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && revision.is_none_or(|revision| {
+            (1..=32).contains(&revision.len())
+                && revision
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
 }
 
 macro_rules! order_contract {
@@ -225,7 +229,8 @@ impl Intent {
 pub(super) struct FactLine {
     pub line_id: Uuid,
     pub sku: String,
-    pub product_revision: String,
+    /// `None` for a Master Data article sold without a Manufacturing product revision.
+    pub product_revision: Option<String>,
     pub requested: i32,
 }
 
@@ -366,7 +371,7 @@ pub(super) fn line_fact(event: &Envelope<ConfirmedOrder>) -> Option<OrderFact> {
     let lines = vec![FactLine {
         line_id: line.line_id,
         sku: line.sku.clone(),
-        product_revision: line.product_revision.clone(),
+        product_revision: Some(line.product_revision.clone()),
         requested: line.quantity()?,
     }];
     let mut fact = OrderFact::new(
@@ -428,10 +433,9 @@ fn allowed(warehouse: Warehouse, header: &Header<'_>, fact: &OrderFact) -> bool 
     header.source_service == SALES
         && header.tenant_id == Some(warehouse.tenant)
         && header.organization_id == Some(warehouse.organization)
-        && fact
-            .lines
-            .iter()
-            .all(|line| preview::accepts_product(warehouse, &line.sku, &line.product_revision))
+        && fact.lines.iter().all(|line| {
+            preview::accepts_product(warehouse, &line.sku, line.product_revision.as_deref())
+        })
         && header
             .actor
             .is_some_and(|actor| Uuid::parse_str(actor).is_ok_and(|id| !id.is_nil()))
@@ -558,11 +562,7 @@ pub(super) async fn consume(warehouse: Warehouse) -> io::Result<()> {
                                 .map_err(unavailable)?;
                             continue;
                         }
-                        if matches!(error.get_custom::<Rule>(), Some(Rule::UnconfiguredStock)) {
-                            "unconfigured-stock"
-                        } else {
-                            "inventory-retry-exhausted"
-                        }
+                        "inventory-retry-exhausted"
                     }
                 },
             },
@@ -696,6 +696,43 @@ mod tests {
             [("NM-1000", 8), ("NM-1100", 1)]
         );
         assert!(subject_of("confirmed", 3).is_none());
+    }
+
+    #[test]
+    fn keeps_master_data_articles_without_a_product_revision() {
+        let text = include_str!("../../../contracts/examples/nats/sales-order-confirmed-v2.json");
+        let mut event: serde_json::Value = serde_json::from_str(text).unwrap();
+        let line = event["payload"]["lines"][0].as_object_mut().unwrap();
+        line.remove("productRevision");
+        line.insert("sku".into(), "MCH-1001".into());
+        let event: Envelope<OrderConfirmed> = serde_json::from_value(event).unwrap();
+        event.validate().unwrap();
+        let warehouse = Warehouse {
+            tenant: event.tenant_id.unwrap(),
+            organization: event.organization_id.unwrap(),
+            id: Uuid::from_u128(7),
+        };
+        let fact = permitted(warehouse, &SalesEvent::Confirmed(event)).unwrap();
+        assert_eq!(
+            (
+                fact.lines[0].sku.as_str(),
+                fact.lines[0].product_revision.as_deref()
+            ),
+            ("MCH-1001", None)
+        );
+        assert_eq!(fact.lines[1].product_revision.as_deref(), Some("A"));
+        // Its stock pool is the article's pool without a revision, as for received parts.
+        let pool = warehouse.stock_key("MCH-1001", None);
+        assert_eq!(
+            pool.get("productRevision"),
+            Some(&mongodb::bson::Bson::Null)
+        );
+        // The Automation proof warehouse still takes only its pinned product revision.
+        assert!(!preview::accepts_product(
+            preview::AUTOMATION_WAREHOUSE,
+            preview::AUTOMATION_PRODUCT,
+            None
+        ));
     }
 
     #[test]
