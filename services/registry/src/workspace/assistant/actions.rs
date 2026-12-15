@@ -1,6 +1,6 @@
 //! Commands the assistant prepares and a person confirms: a quotation, an order from a
-//! quotation, purchase orders for the missing parts of an order, a goods receipt and a
-//! shipment. Preparing only reads, with the caller's own credentials, through the same typed
+//! quotation, purchase orders for the missing parts of an order, a goods receipt, a
+//! shipment, a stock correction and applying an uploaded import. Preparing only reads, with the caller's own credentials, through the same typed
 //! tools as an answer. The result is the exact owner request a confirmation will send and a
 //! summary of what it does; nothing is written to an owner here.
 use super::{
@@ -32,6 +32,10 @@ pub(in crate::workspace) enum Kind {
     Shipment,
     /// Apply a checked spreadsheet import; prepared only for the file the person selected.
     MasterDataImport,
+    /// Book a counted quantity of one article as a stock correction (or its opening stock).
+    StockCorrection,
+    /// Apply a checked spreadsheet of opening or counted stock the person selected.
+    StockImport,
 }
 
 impl Kind {
@@ -52,6 +56,8 @@ impl Kind {
             Self::GoodsReceipt => Catalog::GoodsReceipt,
             Self::Shipment => Catalog::Shipment,
             Self::MasterDataImport => Catalog::MasterDataImport,
+            Self::StockCorrection => Catalog::StockCorrection,
+            Self::StockImport => Catalog::StockImport,
         }
     }
 
@@ -60,7 +66,9 @@ impl Kind {
         match self {
             Self::SalesQuotation | Self::SalesOrderFromQuotation => Owner::Sales,
             Self::PurchaseOrderDrafts => Owner::Procurement,
-            Self::GoodsReceipt | Self::Shipment => Owner::Inventory,
+            Self::GoodsReceipt | Self::Shipment | Self::StockCorrection | Self::StockImport => {
+                Owner::Inventory
+            }
             Self::MasterDataImport => Owner::MasterData,
         }
     }
@@ -79,6 +87,8 @@ impl Kind {
             Self::GoodsReceipt => &[Owner::Procurement, Owner::Inventory],
             Self::Shipment => &[Owner::Sales, Owner::Inventory],
             Self::MasterDataImport => &[Owner::MasterData],
+            Self::StockCorrection => &[Owner::MasterData, Owner::Inventory],
+            Self::StockImport => &[Owner::Inventory],
         };
         needed.iter().all(|owner| owners.serves(*owner))
     }
@@ -90,7 +100,7 @@ impl Kind {
             Self::PurchaseOrderDrafts => "propose_purchase_orders",
             Self::GoodsReceipt => "propose_goods_receipt",
             Self::Shipment => "propose_shipment",
-            Self::MasterDataImport => "",
+            Self::MasterDataImport | Self::StockCorrection | Self::StockImport => "",
         }
     }
 
@@ -111,7 +121,7 @@ impl Kind {
             Self::Shipment => {
                 r#"propose_shipment {"order_number": text}: ship what is reserved and ready for a confirmed Sales order."#
             }
-            Self::MasterDataImport => "",
+            Self::MasterDataImport | Self::StockCorrection | Self::StockImport => "",
         }
     }
 
@@ -126,6 +136,8 @@ impl Kind {
             Self::GoodsReceipt => ("book goods receipts", "Wareneingänge buchen"),
             Self::Shipment => ("ship orders", "Aufträge ausliefern"),
             Self::MasterDataImport => ("import master data", "Stammdaten importieren"),
+            Self::StockCorrection => ("correct stock", "Bestände korrigieren"),
+            Self::StockImport => ("import stock", "Bestände importieren"),
         }
     }
 }
@@ -171,12 +183,22 @@ pub(super) struct Wanted {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Command {
-    Quotation { customer: Party, lines: Vec<Wanted> },
+    Quotation {
+        customer: Party,
+        lines: Vec<Wanted>,
+    },
     Conversion(String),
     PurchaseDrafts(String),
     Receipt(String),
     Shipment(String),
     Import(Uuid),
+    /// A count of one article; the reason is the person's own sentence.
+    StockCorrection {
+        item: Item,
+        counted: u32,
+        reason: String,
+    },
+    StockImport(Uuid),
 }
 
 impl Command {
@@ -188,6 +210,8 @@ impl Command {
             Self::Receipt(_) => Kind::GoodsReceipt,
             Self::Shipment(_) => Kind::Shipment,
             Self::Import(_) => Kind::MasterDataImport,
+            Self::StockCorrection { .. } => Kind::StockCorrection,
+            Self::StockImport(_) => Kind::StockImport,
         }
     }
 }
@@ -472,6 +496,111 @@ pub(in crate::workspace) fn import(id: Uuid, text: &str) -> Recognized {
     }
 }
 
+/// Applying the stock spreadsheet the person selected, whatever the words asked.
+pub(in crate::workspace) fn stock_import(id: Uuid, text: &str) -> Recognized {
+    Recognized {
+        command: Command::StockImport(id),
+        language: Language::guess(text),
+    }
+}
+
+/// Bound on a counted quantity, as Inventory accepts it.
+const MAX_COUNTED: u32 = 1_000_000;
+/// Inventory keeps a correction reason of up to this many characters.
+const MAX_REASON_CHARS: usize = 200;
+
+/// Sentences that state how many pieces of an article are really there. `{n}` is the count,
+/// `{item}` the article (SKU or name).
+const COUNTS: &[(&str, Language)] = &[
+    ("we only have {n} of {item} left", Language::English),
+    ("we only have {n} {item} left", Language::English),
+    ("we have only {n} of {item} left", Language::English),
+    ("we have only {n} {item} left", Language::English),
+    ("there are only {n} of {item} left", Language::English),
+    ("there are only {n} {item} left", Language::English),
+    ("only {n} of {item} left", Language::English),
+    ("only {n} {item} left", Language::English),
+    ("we counted {n} of {item}", Language::English),
+    ("we counted {n} {item}", Language::English),
+    ("set the stock of {item} to {n}", Language::English),
+    ("set stock of {item} to {n}", Language::English),
+    ("set the opening stock of {item} to {n}", Language::English),
+    ("set opening stock of {item} to {n}", Language::English),
+    ("opening stock of {item} is {n}", Language::English),
+    ("wir haben nur noch {n} von {item}", Language::German),
+    ("wir haben nur noch {n} {item}", Language::German),
+    ("es sind nur noch {n} von {item} da", Language::German),
+    ("es sind nur noch {n} {item} da", Language::German),
+    ("nur noch {n} von {item} übrig", Language::German),
+    ("nur noch {n} {item} übrig", Language::German),
+    ("wir haben {n} von {item} gezählt", Language::German),
+    ("wir haben {n} {item} gezählt", Language::German),
+    ("setze den bestand von {item} auf {n}", Language::German),
+    ("setze bestand von {item} auf {n}", Language::German),
+    (
+        "setze den anfangsbestand von {item} auf {n}",
+        Language::German,
+    ),
+    ("anfangsbestand von {item} ist {n}", Language::German),
+];
+
+/// The count and the article text of one sentence shape, in the original spelling.
+fn counted_in<'a>(original: &'a str, lower: &str, shape: &str) -> Option<(u32, &'a str)> {
+    let (before_n, after_n) = shape.split_once("{n}")?;
+    let (count, item) = if let Some((middle, rest)) = after_n.split_once("{item}") {
+        // "{n} … {item}": the count is the word right after the prefix.
+        let body = lower.strip_prefix(before_n)?.strip_suffix(rest)?;
+        let start = before_n.len();
+        let split = body.find(middle)?;
+        (
+            &original[start..start + split],
+            &original[start + split + middle.len()..start + body.len()],
+        )
+    } else {
+        // "{item} … {n}": the count is the last word.
+        let (prefix, middle) = before_n.split_once("{item}")?;
+        let body = lower.strip_prefix(prefix)?.strip_suffix(after_n)?;
+        let split = body.rfind(middle)?;
+        let start = prefix.len();
+        (
+            &original[start + split + middle.len()..start + body.len()],
+            &original[start..start + split],
+        )
+    };
+    let counted: u32 = count.parse().ok()?;
+    (counted <= MAX_COUNTED && counted.to_string() == count).then_some((counted, item))
+}
+
+fn stock_count(original: &str, lower: &str) -> Option<Recognized> {
+    COUNTS.iter().find_map(|(shape, language)| {
+        let (counted, item) = counted_in(original, lower, shape)?;
+        let mut item = item.trim();
+        for filler in [
+            "article ",
+            "artikel ",
+            "pieces of ",
+            "pcs of ",
+            "pcs ",
+            "stück ",
+            "stk ",
+            "x ",
+        ] {
+            if item.to_lowercase().starts_with(filler) {
+                item = item[filler.len()..].trim_start();
+            }
+        }
+        let reason: String = original.chars().take(MAX_REASON_CHARS).collect();
+        Some(Recognized {
+            command: Command::StockCorrection {
+                item: Item::Text(plain(item)?),
+                counted,
+                reason,
+            },
+            language: *language,
+        })
+    })
+}
+
 /// Recognize the exact command shapes. Everything else keeps its existing routing.
 pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
     let trimmed = text.trim().trim_end_matches(['?', '.', '!']).trim_end();
@@ -499,7 +628,7 @@ pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
             return Some(Recognized { command, language });
         }
     }
-    quotation(&original, &lower)
+    stock_count(&original, &lower).or_else(|| quotation(&original, &lower))
 }
 
 /// A command the model proposed, with arguments it may only copy from the question or
@@ -571,7 +700,9 @@ pub(super) fn validate(
             Command::Receipt(number_of("purchase_order_number", purchase_order_number)?)
         }
         Kind::Shipment => Command::Shipment(number_of("order_number", order_number)?),
-        Kind::MasterDataImport => return Err(InvalidArguments),
+        Kind::MasterDataImport | Kind::StockCorrection | Kind::StockImport => {
+            return Err(InvalidArguments);
+        }
     })
 }
 
@@ -613,6 +744,12 @@ pub(super) async fn prepare(command: Command, run: &mut Run<'_>) -> Result<(), S
         Command::Receipt(number) => prepare_receipt(run, &number).await,
         Command::Shipment(number) => prepare_shipment(run, &number).await,
         Command::Import(id) => prepare_import(run, id).await,
+        Command::StockCorrection {
+            item,
+            counted,
+            reason,
+        } => prepare_stock_correction(run, item, counted, reason).await,
+        Command::StockImport(id) => prepare_stock_import(run, id).await,
     }
 }
 
@@ -1445,6 +1582,295 @@ async fn prepare_import(run: &mut Run<'_>, id: Uuid) -> Result<(), StatusCode> {
             "import": {"id": id, "kind": import["kind"]},
             "counts": counts,
             "error_rows": rows,
+        }),
+    });
+    Ok(())
+}
+
+/// A whole number of pieces as an owner wrote it (`{"value": "-4", "unit": "EA"}`).
+fn pieces(value: &Value) -> Option<i64> {
+    text(&value["value"])?.parse().ok()
+}
+
+/// How people know a Sales order: its number and customer. Without a Sales answer, its ID.
+async fn order_label(run: &mut Run<'_>, id: Uuid) -> Result<String, StatusCode> {
+    let (outcome, page) = run
+        .read(Tool::SalesOrderById, json!({"order_id": id}))
+        .await?;
+    let entry = &page["items"][0];
+    Ok(match (outcome, text(&entry["order_number"])) {
+        (Outcome::Found, Some(number)) => match text(&entry["order"]["customer"]["name"]) {
+            Some(name) => format!("{number} ({name})"),
+            None => number.to_owned(),
+        },
+        _ => id.to_string(),
+    })
+}
+
+/// The orders of `lines` with their pieces, at most five named: `SO-00000042 (Customer) 2 EA`.
+async fn order_list(run: &mut Run<'_>, lines: &Value) -> Result<String, StatusCode> {
+    const SHOWN: usize = 5;
+    let mut orders: Vec<(Uuid, i64)> = Vec::new();
+    for line in lines.as_array().into_iter().flatten() {
+        let (Some(order), Some(quantity)) = (
+            canonical(&line["sales_order_id"]),
+            line["quantity"]
+                .as_i64()
+                .or_else(|| pieces(&line["quantity"])),
+        ) else {
+            continue;
+        };
+        match orders.iter_mut().find(|(known, _)| *known == order) {
+            Some((_, total)) => *total += quantity,
+            None => orders.push((order, quantity)),
+        }
+    }
+    let mut listed = Vec::new();
+    for (order, quantity) in orders.iter().take(SHOWN) {
+        listed.push(format!("{} {quantity} EA", order_label(run, *order).await?));
+    }
+    if orders.len() > SHOWN {
+        listed.push("…".to_owned());
+    }
+    Ok(listed.join(", "))
+}
+
+async fn prepare_stock_correction(
+    run: &mut Run<'_>,
+    item: Item,
+    counted: u32,
+    reason: String,
+) -> Result<(), StatusCode> {
+    let Some((sku, name)) = article(run, item).await? else {
+        return Ok(());
+    };
+    // The stock pool to correct: the article's one product revision Inventory keeps, or none
+    // yet (opening stock).
+    let (outcome, stock) = run.read(Tool::ArticleStock, json!({"sku": sku})).await?;
+    let revision = match outcome {
+        Outcome::Found => {
+            let revisions: Vec<Option<String>> = stock["revisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| text(&row["product_revision"]).map(str::to_owned))
+                .collect();
+            match revisions.as_slice() {
+                [] => None,
+                [one] => one.clone(),
+                several => {
+                    let list: Vec<&str> = several.iter().flatten().map(String::as_str).collect();
+                    let list = list.join(", ");
+                    run.say(
+                        format!("Inventory keeps {sku} in several product revisions ({list}); correct the stock of one revision in the article's stock view."),
+                        format!("Das Lager führt {sku} in mehreren Revisionen ({list}); bitte den Bestand einer Revision in der Bestandsansicht des Artikels korrigieren."),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        Outcome::Forbidden => {
+            run.refused("Inventory");
+            return Ok(());
+        }
+        _ => None,
+    };
+    let mut arguments = json!({"sku": sku, "counted": counted});
+    if let Some(revision) = &revision {
+        arguments["product_revision"] = json!(revision);
+    }
+    let (outcome, preview) = run.read(Tool::StockCorrectionPreview, arguments).await?;
+    match outcome {
+        Outcome::Found => {}
+        Outcome::Forbidden => {
+            run.refused("Inventory");
+            return Ok(());
+        }
+        _ => {
+            run.say(
+                "Inventory cannot book this count: the company has no warehouse yet, or pieces held by warehouse work would have to be taken back.".to_owned(),
+                "Das Lager kann diese Zählung nicht buchen: Es gibt noch kein Lager, oder Stücke aus laufender Lagerarbeit müssten zurückgenommen werden.".to_owned(),
+            );
+            return Ok(());
+        }
+    }
+    let (Some(expected), Some(difference)) =
+        (pieces(&preview["expected"]), pieces(&preview["difference"]))
+    else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let expected = u32::try_from(expected).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let label = match &revision {
+        Some(revision) => format!("{sku} {revision} {name}"),
+        None => format!("{sku} {name}"),
+    };
+    if difference == 0 {
+        run.say(
+            format!(
+                "Inventory already keeps {counted} EA of {label}; there is nothing to correct."
+            ),
+            format!(
+                "Das Lager führt bereits {counted} EA von {label}; es gibt nichts zu korrigieren."
+            ),
+        );
+        return Ok(());
+    }
+    let mut said = if expected == 0 {
+        (
+            format!("Set the opening stock of {label} to {counted} EA."),
+            format!("Anfangsbestand von {label} auf {counted} EA setzen."),
+        )
+    } else {
+        (
+            format!(
+                "Correct the stock of {label}: Inventory expects {expected} EA, counted {counted} EA, difference {difference:+} EA."
+            ),
+            format!(
+                "Bestand von {label} korrigieren: Das Lager erwartet {expected} EA, gezählt {counted} EA, Differenz {difference:+} EA."
+            ),
+        )
+    };
+    said.0.push_str(&format!(" Reason: \"{reason}\"."));
+    said.1.push_str(&format!(" Grund: \"{reason}\"."));
+    let given = order_list(run, &preview["allocations"]).await?;
+    if !given.is_empty() {
+        said.0
+            .push_str(&format!(" Waiting orders get the pieces: {given}."));
+        said.1
+            .push_str(&format!(" Wartende Aufträge erhalten die Stücke: {given}."));
+    }
+    let taken = order_list(run, &preview["withdrawals"]).await?;
+    if !taken.is_empty() {
+        said.0.push_str(&format!(
+            " Free stock does not cover the missing pieces, so these orders give reserved pieces back and wait for them again: {taken}."
+        ));
+        said.1.push_str(&format!(
+            " Der freie Bestand deckt die fehlenden Stücke nicht; diese Aufträge geben reservierte Stücke zurück und warten wieder darauf: {taken}."
+        ));
+    }
+    said.0.push_str(&format!(
+        " Inventory books it as one correction if the stock is still {expected} EA when you confirm."
+    ));
+    said.1.push_str(&format!(
+        " Das Lager bucht sie als eine Korrektur, wenn der Bestand beim Bestätigen noch {expected} EA ist."
+    ));
+    run.say(said.0, said.1);
+    let mut body = json!({
+        "command_id": Uuid::new_v4(), "sku": sku, "counted": count(counted),
+        "expected": count(expected), "reason": reason,
+    });
+    if let Some(revision) = &revision {
+        body["product_revision"] = json!(revision);
+    }
+    run.prepared = Some(Prepared {
+        kind: Kind::StockCorrection,
+        path: "/v1/inventory/stock-corrections".to_owned(),
+        body,
+        summary: String::new(),
+        details: json!({
+            "article": {"sku": sku, "name": name, "product_revision": revision},
+            "preview": preview,
+        }),
+    });
+    Ok(())
+}
+
+async fn prepare_stock_import(run: &mut Run<'_>, id: Uuid) -> Result<(), StatusCode> {
+    let (outcome, import) = run
+        .read(Tool::StockImportGet, json!({"import_id": id}))
+        .await?;
+    match outcome {
+        Outcome::Found => {}
+        Outcome::Forbidden => {
+            run.refused("Inventory");
+            return Ok(());
+        }
+        _ => {
+            run.say(
+                "There is no such uploaded stock file that you may see; upload it again."
+                    .to_owned(),
+                "Diese hochgeladene Bestandsdatei gibt es nicht für Sie; bitte erneut hochladen."
+                    .to_owned(),
+            );
+            return Ok(());
+        }
+    }
+    if text(&import["status"]) == Some("applied") {
+        let counts = &import["result"]["counts"];
+        let (booked, unchanged, errors) = (
+            tally(counts, "booked"),
+            tally(counts, "unchanged"),
+            tally(counts, "error"),
+        );
+        run.say(
+            format!("This file is already booked: {booked} booked, {unchanged} unchanged, {errors} with errors."),
+            format!("Diese Datei ist bereits gebucht: {booked} gebucht, {unchanged} unverändert, {errors} mit Fehlern."),
+        );
+        return Ok(());
+    }
+    let counts = &import["check"]["counts"];
+    let (new, changed, unchanged, errors) = (
+        tally(counts, "new"),
+        tally(counts, "changed"),
+        tally(counts, "unchanged"),
+        tally(counts, "error"),
+    );
+    let rows = &import["check"]["rows"];
+    let mut said = if new + changed == 0 {
+        (
+            format!("Nothing to book: {unchanged} rows match the stock."),
+            format!("Nichts zu buchen: {unchanged} Zeilen entsprechen dem Bestand."),
+        )
+    } else {
+        (
+            format!(
+                "Book stock from the file: {new} articles get their opening stock, {changed} are corrected, {unchanged} unchanged."
+            ),
+            format!(
+                "Bestände aus der Datei buchen: {new} Artikel erhalten ihren Anfangsbestand, {changed} werden korrigiert, {unchanged} unverändert."
+            ),
+        )
+    };
+    if errors > 0 {
+        said.0.push_str(&format!(
+            " {errors} rows have errors and are skipped: {}.",
+            error_rows(rows, Language::English)
+        ));
+        said.1.push_str(&format!(
+            " {errors} Zeilen haben Fehler und werden übersprungen: {}.",
+            error_rows(rows, Language::German)
+        ));
+    }
+    if new + changed == 0 {
+        run.say(said.0, said.1);
+        return Ok(());
+    }
+    let taken = order_list(run, &import["check"]["withdrawals"]).await?;
+    if !taken.is_empty() {
+        said.0.push_str(&format!(
+            " These orders give reserved pieces back and wait for them again: {taken}."
+        ));
+        said.1.push_str(&format!(
+            " Diese Aufträge geben reservierte Stücke zurück und warten wieder darauf: {taken}."
+        ));
+    }
+    said.0.push_str(
+        " Inventory books each row as one correction and skips rows whose stock changed since the check.",
+    );
+    said.1.push_str(
+        " Das Lager bucht jede Zeile als eine Korrektur und überspringt Zeilen, deren Bestand sich seit der Prüfung geändert hat.",
+    );
+    run.say(said.0, said.1);
+    run.prepared = Some(Prepared {
+        kind: Kind::StockImport,
+        path: format!("/v1/inventory/stock-imports/{id}/apply"),
+        body: json!({}),
+        summary: String::new(),
+        details: json!({
+            "import": {"id": id, "kind": "stock"},
+            "counts": counts,
+            "error_rows": rows,
+            "withdrawals": import["check"]["withdrawals"],
         }),
     });
     Ok(())

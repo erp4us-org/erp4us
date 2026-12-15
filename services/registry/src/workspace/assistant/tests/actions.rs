@@ -21,7 +21,8 @@ const PURCHASE_ORDER_ID: &str = "00000000-0000-4000-8000-0000000000d1";
 const PURCHASE_LINE_ID: &str = "00000000-0000-4000-8000-0000000000d2";
 const IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f1";
 const APPLIED_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f2";
-const WRITERS: [&str; 17] = [
+const STOCK_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f4";
+const WRITERS: [&str; 18] = [
     "sales.quotation.draft.write",
     "sales.quotation.read",
     "sales.quotation.convert",
@@ -39,14 +40,17 @@ const WRITERS: [&str; 17] = [
     "inventory.material-plan.read",
     "master-data.import.check",
     "master-data.import.apply",
+    "inventory.stock-correction.write",
 ];
-const WRITES: [&str; 6] = [
+const WRITES: [&str; 8] = [
     "/v1/sales/quotations",
     "/v1/sales/quotations/00000000-0000-4000-8000-0000000000e1/conversion",
     "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/purchase-orders",
     "/v1/inventory/purchase-orders/00000000-0000-4000-8000-0000000000d1/receipts",
     "/v1/inventory/sales-orders/00000000-0000-4000-8000-0000000000c1/shipments",
     "/v1/imports/00000000-0000-4000-8000-0000000000f1/apply",
+    "/v1/inventory/stock-corrections",
+    "/v1/inventory/stock-imports/00000000-0000-4000-8000-0000000000f4/apply",
 ];
 
 fn each(value: u32) -> Value {
@@ -157,6 +161,37 @@ fn read(seen: &super::support::Seen) -> (u16, Value) {
                 "ignored_columns": [], "check": {"counts": {}, "rows": []},
                 "result": {"counts": {"new": 0, "changed": 0, "unchanged": 1, "error": 0,
                                       "created": 5, "updated": 2}, "rows": []}}),
+        ),
+        "/v1/inventory/article-stock/revisions?sku=NM-1000" => (
+            200,
+            json!({"sku": "NM-1000", "unit": "EA", "revisions": [{"product_revision": "A",
+                "available": each(0), "on_hand": each(5)}]}),
+        ),
+        "/v1/inventory/stock-corrections/preview?sku=NM-1000&product_revision=A&counted=3" => (
+            200,
+            json!({"sku": "NM-1000", "product_revision": "A", "warehouse_id": PURCHASE_LINE_ID,
+                "expected": each(5), "counted": each(3),
+                "difference": {"value": "-2", "unit": "EA"}, "available": each(0),
+                "allocations": [], "withdrawals": [
+                    {"sales_order_id": ORDER_ID, "line_id": LINE_ID,
+                     "delivery_date": "2026-12-30", "quantity": each(2)}]}),
+        ),
+        "/v1/sales/order-directory/combined?order_id=00000000-0000-4000-8000-0000000000c1&limit=1" => {
+            (
+                200,
+                json!({"items": [{"kind": "legacy", "order_number": "SO-00000042", "order": {
+                "id": ORDER_ID, "status": "confirmed",
+                "customer": {"id": CUSTOMER_ID, "name": "Synthetic Works"}, "lines": []}}],
+                "next_after": null}),
+            )
+        }
+        "/v1/inventory/stock-imports/00000000-0000-4000-8000-0000000000f4?only=errors" => (
+            200,
+            json!({"id": STOCK_IMPORT_ID, "kind": "stock", "status": "checked", "result": null,
+                "check": {"counts": {"new": 4, "changed": 1, "unchanged": 7, "error": 1},
+                    "withdrawals": [{"sales_order_id": ORDER_ID, "quantity": each(1)}],
+                    "rows": [{"row": 3, "key": "NM-9999", "status": "error",
+                              "errors": ["sku: no stock pool for this revision"]}]}}),
         ),
         _ => (404, json!({})),
     }
@@ -541,4 +576,88 @@ async fn an_uploaded_file_is_imported_only_after_confirmation() {
     );
     assert!(body.get("proposal").is_none());
     assert_eq!(writes(&owner).len(), 1);
+}
+
+#[tokio::test]
+async fn a_counted_stock_is_booked_as_one_correction_after_confirmation() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let goal = |text: &str| json!({"text": text, "mode": "assistant_v1", "allow_model": false});
+    let (status, body) = gateway
+        .send(TENANT, &goal("We only have 3 of Machine NM left"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["source"], "deterministic");
+    assert_eq!(
+        body["answer"],
+        "Correct the stock of NM-1000 A Machine NM: Inventory expects 5 EA, counted 3 EA, \
+        difference -2 EA. Reason: \"We only have 3 of Machine NM left\". Free stock does not \
+        cover the missing pieces, so these orders give reserved pieces back and wait for them \
+        again: SO-00000042 (Synthetic Works) 2 EA. Inventory books it as one correction if the \
+        stock is still 5 EA when you confirm."
+    );
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "stock_correction");
+    assert_eq!(proposal["permission"], "inventory.stock-correction.write");
+    assert_eq!(proposal["request"]["service"], "inventory");
+    assert_eq!(proposal["request"]["path"], WRITES[6]);
+    let request = &proposal["request"]["body"];
+    assert_eq!(request["sku"], "NM-1000");
+    assert_eq!(request["product_revision"], "A");
+    assert_eq!(request["counted"], each(3));
+    assert_eq!(request["expected"], each(5));
+    assert!(writes(&owner).is_empty());
+
+    let confirmation = proposal["confirm"].as_str().unwrap();
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 201);
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 200);
+    assert_eq!(writes(&owner).len(), 1);
+
+    // The same count is understood in German; without the write permission it is named.
+    let gateway = Gateway::start_with_config(
+        &["inventory.reservation.read", "master-data.article.read"],
+        config(&owner, None),
+        None,
+    )
+    .await;
+    let (_, body) = gateway
+        .send(TENANT, &goal("Wir haben nur noch 3 von Machine NM"))
+        .await;
+    assert!(body.get("proposal").is_none(), "{body}");
+    assert!(
+        body["answer"]
+            .as_str()
+            .unwrap()
+            .contains("inventory.stock-correction.write"),
+        "{body}"
+    );
+    assert_eq!(writes(&owner).len(), 1);
+}
+
+#[tokio::test]
+async fn an_uploaded_stock_file_is_booked_only_after_confirmation() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let goal = json!({"text": "Book this stock file", "mode": "assistant_v1",
+                      "allow_model": false, "stock_import_id": STOCK_IMPORT_ID});
+    let (status, body) = gateway.send(TENANT, &goal).await;
+    assert_eq!(status, 200, "{body}");
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "stock_import", "{body}");
+    assert_eq!(proposal["request"]["path"], WRITES[7]);
+    let answer = body["answer"].as_str().unwrap();
+    assert!(answer.starts_with("Book stock from the file: 4 articles get their opening stock, 1 are corrected, 7 unchanged."), "{answer}");
+    assert!(
+        answer.contains("SO-00000042 (Synthetic Works) 1 EA"),
+        "{answer}"
+    );
+    assert!(writes(&owner).is_empty());
+    let confirmation = proposal["confirm"].as_str().unwrap();
+    assert_eq!(call(&gateway, "POST", confirmation, TENANT).await.0, 201);
+    assert_eq!(writes(&owner).len(), 1);
+
+    // One selected file at a time.
+    let mut both = goal.clone();
+    both["import_id"] = json!(IMPORT_ID);
+    assert_eq!(gateway.send(TENANT, &both).await.0, 400);
 }
