@@ -2616,6 +2616,14 @@ components:
         unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
         net: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
         lead_time_days: { type: integer, minimum: 0, maximum: 365 }
+        supplier_article_number:
+          description: >
+            The preferred supplier's own number for the article, copied from Master Data when the line was
+            proposed and kept on the purchase order (snapshot). Absent for text lines, and on a stated order
+            when the supplier is not the article's preferred supplier.
+          type: string
+          minLength: 1
+          maxLength: 64
     PurchaseLinePart:
       description: An article line names the part; a text line (bought, never stocked) has neither field.
       oneOf:

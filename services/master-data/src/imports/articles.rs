@@ -2,7 +2,8 @@
 //! `POST /v1/articles:register`; a different name renames it; kind, prices and preferred supplier
 //! and minimum stock are changed like `set-commercial`. An empty cell or a missing column keeps the stored value,
 //! so re-importing an export with gaps loses nothing; only the marker `-` in a price or
-//! `supplier_code` cell clears that value.
+//! `supplier_code` cell clears that value. `supplier_article_number` belongs to the preferred
+//! supplier: an empty cell keeps the stored number while the supplier stays the same.
 use super::{Report, Row, Status, decimal, repeated, whole};
 use crate::{
     article_commercial::{self, Commercial, Facts, Kind, PreferredSupplier},
@@ -27,6 +28,7 @@ pub(crate) const COLUMNS: &[&str] = &[
     "supplier_code",
     "lead_time_days",
     "minimum_stock",
+    "supplier_article_number",
 ];
 
 /// The marker that clears a price or the preferred supplier.
@@ -58,6 +60,7 @@ struct Patch {
     sales_price: Cell<UnitPrice>,
     purchase_price: Cell<UnitPrice>,
     preferred_supplier: Cell<PreferredSupplier>,
+    supplier_article_number: Cell<String>,
     minimum_stock: Cell<Quantity>,
 }
 
@@ -69,6 +72,7 @@ impl Patch {
                 matches!(self.sales_price, Cell::Set(_)),
                 matches!(self.purchase_price, Cell::Set(_)),
                 matches!(self.preferred_supplier, Cell::Set(_)),
+                matches!(self.supplier_article_number, Cell::Set(_)),
                 matches!(self.minimum_stock, Cell::Set(_)),
             ];
             if sets.contains(&true) {
@@ -78,6 +82,20 @@ impl Patch {
             }
             return Ok(None);
         };
+        let stored_supplier = stored.and_then(|stored| stored.preferred_supplier.as_ref());
+        let mut preferred_supplier = self.preferred_supplier.over(stored_supplier);
+        match preferred_supplier.as_mut() {
+            Some(supplier) => {
+                let same = stored_supplier
+                    .filter(|stored| stored.partner_id == supplier.partner_id)
+                    .and_then(|stored| stored.supplier_article_number.as_ref());
+                supplier.supplier_article_number = self.supplier_article_number.over(same);
+            }
+            None if matches!(self.supplier_article_number, Cell::Set(_)) => {
+                return Err("A supplier article number needs a preferred supplier".to_owned());
+            }
+            None => {}
+        }
         let facts = Facts {
             kind,
             sales_price: self
@@ -86,9 +104,7 @@ impl Patch {
             purchase_price: self
                 .purchase_price
                 .over(stored.and_then(|stored| stored.purchase_price.as_ref())),
-            preferred_supplier: self
-                .preferred_supplier
-                .over(stored.and_then(|stored| stored.preferred_supplier.as_ref())),
+            preferred_supplier,
             minimum_stock: self
                 .minimum_stock
                 .over(stored.and_then(|stored| stored.minimum_stock.as_ref())),
@@ -193,6 +209,7 @@ fn wanted(row: &Row, suppliers: &BTreeMap<String, Uuid>) -> Result<Wanted, Vec<S
                 Some((partner_id, lead_time_days)) => Cell::Set(PreferredSupplier {
                     partner_id,
                     lead_time_days,
+                    supplier_article_number: None,
                 }),
                 None => Cell::Keep,
             }
@@ -202,6 +219,18 @@ fn wanted(row: &Row, suppliers: &BTreeMap<String, Uuid>) -> Result<Wanted, Vec<S
                 "Give supplier_code and lead_time_days together, or - as supplier_code to clear it"
                     .to_owned(),
             );
+            Cell::Keep
+        }
+    };
+    let supplier_article_number = match row.get("supplier_article_number") {
+        None => Cell::Keep,
+        Some(CLEAR) => Cell::Clear,
+        Some(number) if article_commercial::valid_supplier_article_number(number) => {
+            Cell::Set(number.to_owned())
+        }
+        Some(_) => {
+            errors
+                .push("supplier_article_number: up to 64 characters, or - to clear it".to_owned());
             Cell::Keep
         }
     };
@@ -226,6 +255,7 @@ fn wanted(row: &Row, suppliers: &BTreeMap<String, Uuid>) -> Result<Wanted, Vec<S
         sales_price,
         purchase_price,
         preferred_supplier,
+        supplier_article_number,
         minimum_stock,
     };
     if errors.is_empty() {
@@ -548,6 +578,58 @@ mod tests {
                 "{wrong}: {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_supplier_article_number_follows_its_supplier() {
+        let supplier = [
+            ("sku", "PRT-1"),
+            ("name", "Guide"),
+            ("kind", "bought_in_part"),
+            ("supplier_code", "L-20001"),
+            ("lead_time_days", "5"),
+        ];
+        let stored = facts_of(
+            &[&supplier[..], &[("supplier_article_number", "LG-20/7")]].concat(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let number = |facts: Facts| facts.preferred_supplier.unwrap().supplier_article_number;
+        assert_eq!(number(stored.clone()), Some("LG-20/7".to_owned()));
+        // An empty cell keeps it, also when the same supplier is imported again.
+        let kept = facts_of(&[("sku", "PRT-1"), ("name", "Guide")], Some(&stored));
+        assert_eq!(number(kept.unwrap().unwrap()), Some("LG-20/7".to_owned()));
+        let again = facts_of(&supplier, Some(&stored));
+        assert_eq!(number(again.unwrap().unwrap()), Some("LG-20/7".to_owned()));
+        let cleared = facts_of(
+            &[
+                ("sku", "PRT-1"),
+                ("name", "Guide"),
+                ("supplier_article_number", "-"),
+            ],
+            Some(&stored),
+        );
+        assert_eq!(number(cleared.unwrap().unwrap()), None);
+        // Without a preferred supplier there is nothing to number.
+        let alone = [
+            ("sku", "PRT-2"),
+            ("name", "Rail"),
+            ("kind", "bought_in_part"),
+            ("supplier_article_number", "R-1"),
+        ];
+        assert!(facts_of(&alone, None).is_err());
+        let long = "R".repeat(65);
+        let errors = wanted_of(&[
+            ("sku", "PRT-1"),
+            ("name", "Guide"),
+            ("supplier_article_number", &long),
+        ])
+        .unwrap_err();
+        assert!(
+            errors[0].starts_with("supplier_article_number:"),
+            "{errors:?}"
+        );
     }
 
     #[test]

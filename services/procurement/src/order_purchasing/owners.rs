@@ -260,7 +260,7 @@ fn decode_article(body: &[u8], scope: Scope, sku: &str) -> Result<ArticleFacts, 
             .filter(|price| !price.amount.is_negative()),
         preferred_supplier: commercial
             .as_ref()
-            .and_then(|facts| facts.preferred_supplier),
+            .and_then(|facts| facts.preferred_supplier.clone()),
         // A minimum stock is whole pieces; anything else is not one Procurement can keep.
         minimum_stock: commercial
             .and_then(|facts| facts.minimum_stock)
@@ -399,14 +399,20 @@ mod tests {
                 "updated_by": Uuid::from_u128(4),
                 "purchase_price": {"amount": "7.25", "currency": "EUR",
                                    "per": {"value": "1", "unit": "EA"}},
-                "preferred_supplier": {"partner_id": supplier, "lead_time_days": 14},
+                "preferred_supplier": {"partner_id": supplier, "lead_time_days": 14,
+                                       "supplier_article_number": "LG-20/7"},
             },
         });
         let decode = |value: &serde_json::Value, sku| {
             decode_article(&serde_json::to_vec(value).unwrap(), scope, sku)
         };
         let facts = decode(&article, "MB-GUIDE").unwrap();
-        assert_eq!(facts.preferred_supplier.unwrap().partner_id, supplier);
+        let preferred = facts.preferred_supplier.unwrap();
+        assert_eq!(preferred.partner_id, supplier);
+        assert_eq!(
+            preferred.supplier_article_number.as_deref(),
+            Some("LG-20/7")
+        );
         assert_eq!(facts.purchase_price.unwrap().amount.to_string(), "7.25");
         let mut bare = article.clone();
         bare.as_object_mut().unwrap().remove("commercial");

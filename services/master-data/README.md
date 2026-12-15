@@ -23,7 +23,7 @@ Contracts: `contracts/openapi/master-data-v1.yaml` and `master-data-identity-dir
   `GET /v1/articles:find-by-sku`, `POST /v1/articles:catalog` (combined filters),
   `POST /v1/articles:register`, `/v1/articles/{id}` with `rename`, `management`,
   `management-history`, `change-lifecycle`, `set-policy`, `set-commercial` (kind, prices,
-  preferred supplier and lead time), `substitutions`, `images`
+  preferred supplier with lead time and supplier article number), `substitutions`, `images`
 - Classification: `/v1/classification/classes/{id}/revisions/{revision}/articles` (+ `:search`)
 - Company profile (the letterhead of every business document): `GET`/`PUT /v1/company-profile`
   with the expected revision, `GET /v1/company-profile/logo?revision=`; the logo is a Documents

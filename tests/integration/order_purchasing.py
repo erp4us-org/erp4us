@@ -241,7 +241,8 @@ def stock_purchasing(spares):
     purchase order with an article line and a text line that creates no stock."""
     sku = f"SYN-STOCK-{uuid4().hex[:8].upper()}"
     set_commercial(sku, kind="spare_part", purchase_price=price("12.5"), minimum_stock={"value": "20", "unit": "EA"},
-                   preferred_supplier={"partner_id": spares["id"], "lead_time_days": 10})
+                   preferred_supplier={"partner_id": spares["id"], "lead_time_days": 10,
+                                       "supplier_article_number": "SP-4711"})
     assert call("/v1/procurement/reorder-proposal", subject="synthetic-reader")[0] == 403
 
     def below():
@@ -254,6 +255,7 @@ def stock_purchasing(spares):
     assert (row["available"]["value"], row["on_order"]["value"], row["reorder"]["value"]) == ("0", "0", "20"), row
     [line] = [line for order in proposal["purchase_orders"] for line in order["lines"] if line.get("sku") == sku]
     assert line["quantity"]["value"] == "20" and line["net"] == {"amount": "250.00", "currency": "EUR"}, line
+    assert line["supplier_article_number"] == "SP-4711", line
 
     # A stated order: five of the article and a tool as text. Validation before any read.
     stated = {"command_id": str(uuid4()), "supplier_id": spares["id"], "lines": [
@@ -270,6 +272,8 @@ def stock_purchasing(spares):
     assert draft["total"] == {"amount": "151.50", "currency": "EUR"}, draft
     text = draft["lines"][1]
     assert "sku" not in text and text["name"] == "Synthetic torque wrench", text
+    # The supplier article number is a snapshot on the article line only (#686).
+    assert draft["lines"][0]["supplier_article_number"] == "SP-4711" and "supplier_article_number" not in text
     status, _, again = call(path, stated)
     assert status == 200 and again == draft, again
 

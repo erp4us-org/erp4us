@@ -159,7 +159,7 @@ async fn current_proposal(
         facts
             .values()
             .flatten()
-            .filter_map(|facts| facts.preferred_supplier)
+            .filter_map(|facts| facts.preferred_supplier.as_ref())
             .map(|supplier| supplier.partner_id),
     )
     .await?;
