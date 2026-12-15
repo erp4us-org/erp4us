@@ -215,6 +215,23 @@ fn counts_view(reports: &[Report], statuses: &[Status]) -> serde_json::Value {
         .into()
 }
 
+/// The Sales orders that would give reserved pieces back, with the pieces each, in the order
+/// the rows name them; at most 100.
+fn withdrawn(reports: &[Report]) -> Vec<Withdrawal> {
+    let mut orders: Vec<Withdrawal> = Vec::new();
+    for withdrawal in reports.iter().flat_map(|report| &report.withdrawals) {
+        let known = orders
+            .iter()
+            .position(|order| order.sales_order_id == withdrawal.sales_order_id);
+        match known {
+            Some(index) => orders[index].quantity += withdrawal.quantity,
+            None if orders.len() < MAX_ERROR_ROWS => orders.push(withdrawal.clone()),
+            None => {}
+        }
+    }
+    orders
+}
+
 const CHECKED: [Status; 4] = [
     Status::New,
     Status::Changed,
@@ -247,7 +264,11 @@ impl Import {
             "created_at": time(self.created_at),
             "created_by": self.created_by,
             "ignored_columns": self.ignored_columns,
-            "check": {"counts": counts_view(&self.check, &CHECKED), "rows": rows(&self.check)},
+            "check": {
+                "counts": counts_view(&self.check, &CHECKED),
+                "withdrawals": withdrawn(&self.check),
+                "rows": rows(&self.check),
+            },
             "result": self.applied.as_ref().map(|applied| serde_json::json!({
                 "applied_at": time(applied.applied_at),
                 "applied_by": applied.applied_by,

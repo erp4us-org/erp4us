@@ -2170,8 +2170,13 @@ components:
         check:
           type: object
           additionalProperties: false
-          required: [counts, rows]
+          required: [counts, withdrawals, rows]
           properties:
+            withdrawals:
+              description: Sales orders that give reserved pieces back when the import is applied, with the pieces each; at most 100.
+              type: array
+              maxItems: 100
+              items: { $ref: '#/components/schemas/StockImportRow/properties/withdrawals/items' }
             counts:
               type: object
               additionalProperties: false

@@ -163,6 +163,7 @@ def prove_stock_import(port, correct, mongo, db, stock):
     assert (rows[3]["expected"], rows[3]["counted"], rows[3]["reason"]) == (12, 10, "Two broken")
     assert (rows[4]["status"], rows[4]["reason"]) == ("new", "Opening stock")
     assert rows[6]["errors"] == ["Repeats CORR-OPEN of row 4"]
+    assert checked["check"]["withdrawals"] == [], checked
     assert mongo(db + "print(dbi.stock_corrections.countDocuments({}))") == before, "A check booked stock"
     path = f"/stock-imports/{checked['id']}"
     errors = request(port, path + "?only=errors", 200)[1]
