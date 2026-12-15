@@ -16,7 +16,9 @@ from smoke import env, mongo_eval, request, wait_until_ready
 COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.delivery.yaml",
            "-f", "compose.manufacturing.yaml", "-f", "compose.sales.yaml",
            "-f", "compose.sales-events.yaml"]
-SUBJECT = f"v1.business.{TENANT}.sales.event.order.confirmed.v1"
+SUBJECT = f"v1.business.{TENANT}.sales.event.order.confirmed.v2"
+# Partial-delivery orders still confirm each line with v1.
+LINE_SUBJECT = f"v1.business.{TENANT}.sales.event.order.confirmed.v1"
 STREAM = "ERP4US_BUSINESS_EVENTS_V1"
 
 
@@ -123,10 +125,11 @@ def main():
     assert event["messageId"] == event["correlationId"] == event_id
     assert event["tenantId"] == TENANT and event["organizationId"] == ORGANIZATION
     assert event["payload"] == {
-        "orderId": draft["id"], "revision": 2, "lineId": draft["line"]["id"], "sku": "NM-1000",
-        "productRevision": "A", "unit": "EA", "pieces": "10",
+        "orderId": draft["id"], "revision": 2,
+        "lines": [{"lineId": draft["line"]["id"], "sku": "NM-1000", "productRevision": "A",
+                   "quantity": {"value": "10", "unit": "EA"}}],
     }
-    assert event["schemaVersion"] == event["protocolVersion"] == "1.0.0"
+    assert event["schemaVersion"] == "2.0.0" and event["protocolVersion"] == "1.0.0"
     assert f"Nats-Msg-Id: {event_id}".lower() in headers.lower()
     assert f"Erp4us-Message-Id: {event_id}".lower() in headers.lower()
     assert subject_count() == baseline + 1

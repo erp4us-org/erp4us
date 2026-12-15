@@ -74,12 +74,12 @@ async fn accept(
 ) -> Accepted {
     let (mut order, mut request, _) = fixture();
     order.draft.id = Uuid::new_v4();
-    order.input.id = order.draft.id;
+    order.input.as_mut().unwrap().id = order.draft.id;
     order.tenant_id = tenant.to_string();
     order.organization_id = organization.to_string();
     order.confirmation = None;
     request.line.order_id = order.draft.id;
-    request.line.line_id = order.draft.confirmation_payload().unwrap().line_id;
+    request.line.line_id = order.draft.single_line().unwrap().id;
     request.line.tenant_id = tenant;
     request.line.organization_id = organization;
     request.command_id = Uuid::new_v4();

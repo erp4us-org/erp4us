@@ -1,16 +1,19 @@
 use crate::{
-    delivery::{self, ConfirmedOrder},
-    domain::{CreateDraft, Draft, LegacyCreateDraft, ShipmentTerms, stored},
+    delivery::{self, OrderCancelled, OrderChanged, OrderConfirmed, Outgoing},
+    domain::{
+        CancelOrder, ChangeOrder, CreateDraft, Draft, LegacyCreateDraft, Line, OrderView, Rejected,
+        ShipmentTerms, Status, stored,
+    },
 };
 use erp4us_identity::Scope;
-use erp4us_messaging::Envelope;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{self, DateTime, Document, doc, oid::ObjectId},
     error::{Error, ErrorKind, WriteFailure},
     options::{CollectionOptions, IndexOptions, ReadConcern, ReturnDocument, WriteConcern},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub(crate) mod directory;
@@ -19,19 +22,44 @@ pub(crate) mod dispatch;
 pub(crate) mod partial;
 mod quotation;
 
+/// Sales dispatch intents (execution preview). An order with one cannot change any more.
+const DISPATCHES: &str = "dispatches";
+/// Orders written since multi-line orders keep their state in `draft`.
+const SCHEMA_VERSION: u32 = 2;
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct SavedOrder {
     schema_version: u32,
     tenant_id: String,
     organization_id: String,
     created_by: String,
-    #[serde(deserialize_with = "stored::<_, CreateDraft, LegacyCreateDraft>")]
-    input: CreateDraft,
+    /// The create command of an order made through `POST /v1/sales/orders`; absent for orders
+    /// converted from a quotation.
+    #[serde(
+        default,
+        deserialize_with = "stored_input",
+        skip_serializing_if = "Option::is_none"
+    )]
+    input: Option<CreateDraft>,
     pub draft: Draft,
+    /// The order as first saved, kept when `draft` first changes: create and conversion
+    /// replays return it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created: Option<Draft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shipment_terms: Option<ShipmentTerms>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmation: Option<Confirmation>,
+    /// Change and cancel commands, for exact replays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<OrderCommand>,
+    /// Outbox for change and cancellation events, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<OutboxEvent>,
+}
+
+fn stored_input<'de, D: Deserializer<'de>>(value: D) -> Result<Option<CreateDraft>, D::Error> {
+    stored::<D, CreateDraft, LegacyCreateDraft>(value).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -50,6 +78,7 @@ struct Confirmation {
     confirmed_at: String,
     #[serde(with = "uuid::serde::hyphenated")]
     message_id: Uuid,
+    /// The confirmation event: `order.confirmed.v2`, or v1 for orders confirmed before.
     envelope_json: String,
     pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,30 +87,63 @@ struct Confirmation {
     shipment_terms: Option<ShipmentTerms>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CommandKind {
+    Change,
+    Cancel,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OrderCommand {
+    #[serde(with = "uuid::serde::hyphenated")]
+    command_id: Uuid,
+    kind: CommandKind,
+    actor: String,
+    /// The command body as received, for exact replays.
+    request: String,
+    revision: u32,
+    recorded_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OutboxEvent {
+    #[serde(with = "uuid::serde::hyphenated")]
+    message_id: Uuid,
+    envelope_json: String,
+    pending: bool,
+}
+
 impl Confirmation {
+    /// The confirmation record and the confirmed order.
     fn new(
         order: &SavedOrder,
         scope: Scope,
         input: &ConfirmOrder,
         traceparent: Option<String>,
         order_number: String,
-    ) -> Result<Self, Error> {
-        let payload = order
+    ) -> Result<(Self, Draft), Error> {
+        let at_revision = order.draft.clone().confirmed(String::new(), Uuid::nil());
+        let event = delivery::envelope(scope, OrderConfirmed(at_revision.fact()), traceparent)
+            .map_err(Error::custom)?;
+        let confirmed = order
             .draft
-            .confirmation_payload()
-            .ok_or_else(|| Error::custom("Sales order line outside the v1 event range"))?;
-        let event = delivery::event(scope, payload, traceparent).map_err(Error::custom)?;
-        Ok(Self {
-            command_id: input.command_id,
-            expected_revision: input.expected_revision,
-            confirmed_by: scope.actor.to_string(),
-            confirmed_at: event.timestamp.clone(),
-            message_id: event.message_id,
-            envelope_json: serde_json::to_string(&event).map_err(Error::custom)?,
-            pending: true,
-            order_number: Some(order_number),
-            shipment_terms: order.shipment_terms,
-        })
+            .clone()
+            .confirmed(event.timestamp.clone(), event.message_id);
+        Ok((
+            Self {
+                command_id: input.command_id,
+                expected_revision: input.expected_revision,
+                confirmed_by: scope.actor.to_string(),
+                confirmed_at: event.timestamp.clone(),
+                message_id: event.message_id,
+                envelope_json: serde_json::to_string(&event).map_err(Error::custom)?,
+                pending: true,
+                order_number: Some(order_number),
+                shipment_terms: order.shipment_terms,
+            },
+            confirmed,
+        ))
     }
 }
 
@@ -98,25 +160,67 @@ pub(crate) struct PendingEvent {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct PendingChange {
+    #[serde(rename = "_id")]
+    storage_id: ObjectId,
+    #[serde(with = "uuid::serde::hyphenated")]
+    tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    organization_id: Uuid,
+    draft: OrderId,
+    events: Vec<OutboxEvent>,
+}
+
+#[derive(Deserialize)]
 struct OrderId {
     #[serde(with = "uuid::serde::hyphenated")]
     id: Uuid,
 }
 
+fn outgoing(
+    json: &str,
+    message_id: Uuid,
+    tenant: Uuid,
+    organization: Uuid,
+    order: Uuid,
+) -> Result<Outgoing, erp4us_messaging::Error> {
+    let event = Outgoing::decode(json)?;
+    if event.identity() != (message_id, Some(tenant), Some(organization), order) {
+        return Err(erp4us_messaging::Error::InvalidEnvelope(
+            "sales outbox identity",
+        ));
+    }
+    Ok(event)
+}
+
 impl PendingEvent {
-    pub(crate) fn envelope(&self) -> Result<Envelope<ConfirmedOrder>, erp4us_messaging::Error> {
-        use erp4us_messaging::Error;
-        let event: Envelope<ConfirmedOrder> =
-            serde_json::from_str(&self.confirmation.envelope_json).map_err(Error::Deserialize)?;
-        if event.tenant_id != Some(self.tenant_id)
-            || event.organization_id != Some(self.organization_id)
-            || event.message_id != self.confirmation.message_id
-            || event.payload.order_id != self.draft.id
-        {
-            return Err(Error::InvalidEnvelope("sales outbox identity"));
-        }
-        event.validate()?;
-        Ok(event)
+    pub(crate) fn envelope(&self) -> Result<Outgoing, erp4us_messaging::Error> {
+        outgoing(
+            &self.confirmation.envelope_json,
+            self.confirmation.message_id,
+            self.tenant_id,
+            self.organization_id,
+            self.draft.id,
+        )
+    }
+}
+
+impl PendingChange {
+    fn next(&self) -> Option<&OutboxEvent> {
+        self.events.iter().find(|event| event.pending)
+    }
+
+    pub(crate) fn envelope(&self) -> Result<Outgoing, erp4us_messaging::Error> {
+        let event = self
+            .next()
+            .ok_or(erp4us_messaging::Error::InvalidEnvelope("sales outbox"))?;
+        outgoing(
+            &event.envelope_json,
+            event.message_id,
+            self.tenant_id,
+            self.organization_id,
+            self.draft.id,
+        )
     }
 }
 
@@ -125,48 +229,105 @@ impl SavedOrder {
         // Keep the original stored input shape for older readers. The term
         // applies to this order's single immutable draft line.
         let shipment_terms = input.shipment_terms.take();
+        let mut order = Self::converted(scope, draft);
+        order.input = Some(input);
+        order.shipment_terms = shipment_terms;
+        order
+    }
+
+    /// An order converted from an accepted quotation.
+    pub(crate) fn converted(scope: Scope, draft: Draft) -> Self {
         Self {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             tenant_id: scope.tenant.to_string(),
             organization_id: scope.organization.to_string(),
             created_by: scope.actor.to_string(),
-            input,
+            input: None,
             draft,
-            shipment_terms,
+            created: None,
+            shipment_terms: None,
             confirmation: None,
+            commands: Vec::new(),
+            events: Vec::new(),
         }
     }
 
     pub(crate) fn is_retry(&self, scope: Scope, input: &CreateDraft) -> bool {
+        let Some(saved) = &self.input else {
+            return false;
+        };
         if self.draft.has_quotation_source() || self.created_by != scope.actor.to_string() {
             return false;
         }
         let original = CreateDraft {
             shipment_terms: self.shipment_terms,
-            ..self.input.clone()
+            ..saved.clone()
         };
         &original == input
     }
 
     pub(crate) fn is_same_command_as(&self, other: &Self) -> bool {
         !other.draft.has_quotation_source()
+            && self.input.is_some()
             && self.created_by == other.created_by
             && self.input == other.input
             && self.shipment_terms == other.shipment_terms
     }
 
-    pub(crate) fn view(self) -> Draft {
-        if let Some(confirmation) = self.confirmation {
-            self.draft
-                .confirmed(confirmation.confirmed_at, confirmation.message_id)
-                .with_shipment_terms(confirmation.shipment_terms)
-        } else {
-            self.draft_view()
+    /// The order's current state. Orders confirmed before multi-line orders kept the draft
+    /// unchanged and recorded only the confirmation.
+    pub(crate) fn current(&self) -> Draft {
+        match &self.confirmation {
+            Some(confirmation) if self.draft.status() == Status::Draft => self
+                .draft
+                .clone()
+                .confirmed(confirmation.confirmed_at.clone(), confirmation.message_id),
+            _ => self.draft.clone(),
         }
     }
 
-    pub(crate) fn draft_view(self) -> Draft {
-        self.draft.with_shipment_terms(self.shipment_terms)
+    fn terms(&self) -> Option<ShipmentTerms> {
+        match &self.confirmation {
+            Some(confirmation) => confirmation.shipment_terms,
+            None => self.shipment_terms,
+        }
+    }
+
+    pub(crate) fn view(self) -> OrderView {
+        self.current().with_shipment_terms(self.terms()).into_view()
+    }
+
+    pub(crate) fn draft_view(self) -> OrderView {
+        self.created
+            .unwrap_or(self.draft)
+            .with_shipment_terms(self.shipment_terms)
+            .into_view()
+    }
+
+    /// The `$set` fields that save `draft` and keep the first saved order.
+    fn replace_draft(&self, draft: &Draft) -> Result<Document, Error> {
+        let mut set = doc! {
+            "draft": bson::to_document(draft).map_err(Error::custom)?,
+            "schema_version": i64::from(SCHEMA_VERSION),
+        };
+        if self.created.is_none() {
+            set.insert(
+                "created",
+                bson::to_document(&self.draft).map_err(Error::custom)?,
+            );
+        }
+        Ok(set)
+    }
+
+    /// The order number, or the order ID for confirmations from before numbering.
+    pub(crate) fn document_number(&self) -> Option<String> {
+        let confirmation = self.confirmation.as_ref()?;
+        Some(
+            confirmation
+                .order_number
+                .clone()
+                .unwrap_or_else(|| self.draft.id.to_string()),
+        )
     }
 
     fn confirm_retry(self, scope: Scope, input: &ConfirmOrder) -> Confirm {
@@ -180,6 +341,126 @@ impl SavedOrder {
             Confirm::Conflict
         }
     }
+
+    /// The outcome of a replayed change or cancel command, if `command_id` was used before.
+    fn command_replay(
+        &self,
+        scope: Scope,
+        command_id: Uuid,
+        kind: CommandKind,
+        request: &str,
+    ) -> Option<Mutation> {
+        let saved = self
+            .commands
+            .iter()
+            .find(|saved| saved.command_id == command_id)?;
+        Some(
+            if saved.kind == kind
+                && saved.actor == scope.actor.to_string()
+                && saved.request == request
+            {
+                Mutation::Saved(Box::new(self.current_view()))
+            } else {
+                Mutation::Conflict
+            },
+        )
+    }
+
+    fn current_view(&self) -> OrderView {
+        self.current().with_shipment_terms(self.terms()).into_view()
+    }
+}
+
+/// A change or cancel command for [`Store::mutate`].
+pub(crate) enum OrderMutation<'a> {
+    Change {
+        input: &'a ChangeOrder,
+        priced: &'a [Line],
+    },
+    Cancel(&'a CancelOrder),
+}
+
+impl OrderMutation<'_> {
+    fn kind(&self) -> CommandKind {
+        match self {
+            Self::Change { .. } => CommandKind::Change,
+            Self::Cancel(_) => CommandKind::Cancel,
+        }
+    }
+
+    fn command_id(&self) -> Uuid {
+        match self {
+            Self::Change { input, .. } => input.command_id,
+            Self::Cancel(input) => input.command_id,
+        }
+    }
+
+    fn expected_revision(&self) -> u32 {
+        match self {
+            Self::Change { input, .. } => input.expected_revision,
+            Self::Cancel(input) => input.expected_revision,
+        }
+    }
+
+    fn request(&self) -> Result<String, Error> {
+        match self {
+            Self::Change { input, .. } => serde_json::to_string(input),
+            Self::Cancel(input) => serde_json::to_string(input),
+        }
+        .map_err(Error::custom)
+    }
+
+    fn apply(&self, order: &Draft, scope: Scope, at: OffsetDateTime) -> Result<Draft, Rejected> {
+        let timestamp = at
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| Rejected::Invalid)?;
+        match self {
+            Self::Change { input, priced } => order.changed(input, priced, at.date(), timestamp),
+            Self::Cancel(input) => order.cancel(input, scope.actor.to_string(), timestamp),
+        }
+    }
+
+    /// The event for a confirmed order: its new line set, or the cancellation.
+    fn event(
+        &self,
+        before: &Draft,
+        after: &Draft,
+        scope: Scope,
+        traceparent: Option<String>,
+    ) -> Result<OutboxEvent, Error> {
+        let (message_id, json) = match self {
+            Self::Change { .. } => {
+                let event = delivery::envelope(scope, OrderChanged(after.fact()), traceparent)
+                    .map_err(Error::custom)?;
+                (event.message_id, serde_json::to_string(&event))
+            }
+            Self::Cancel(input) => {
+                let payload = OrderCancelled {
+                    order_id: after.id,
+                    revision: after.revision(),
+                    reason: input.reason.clone(),
+                    lines: before.fact().lines,
+                };
+                let event =
+                    delivery::envelope(scope, payload, traceparent).map_err(Error::custom)?;
+                (event.message_id, serde_json::to_string(&event))
+            }
+        };
+        Ok(OutboxEvent {
+            message_id,
+            envelope_json: json.map_err(Error::custom)?,
+            pending: true,
+        })
+    }
+}
+
+pub(crate) enum Mutation {
+    Saved(Box<OrderView>),
+    Missing,
+    /// Stale revision, or a command ID used for another command.
+    Conflict,
+    /// The order is cancelled or has a dispatch, or the change breaks a Sales rule.
+    Rejected,
 }
 
 #[derive(Clone)]
@@ -239,6 +520,18 @@ impl Store {
                     .build(),
             )
             .await?;
+        orders
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "tenant_id": 1, "events.pending": 1, "_id": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .partial_filter_expression(doc! {"events.pending": true})
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
         directory::create_indexes(&orders).await?;
         partial::index(&db).await?;
         let sequences = db.collection_with_options(
@@ -278,7 +571,7 @@ impl Store {
         scope: Scope,
         after: Option<Uuid>,
         limit: usize,
-    ) -> Result<(Vec<Draft>, Option<Uuid>), Error> {
+    ) -> Result<(Vec<OrderView>, Option<Uuid>), Error> {
         let (items, next) = self.page_orders(scoped(scope), after, limit).await?;
         Ok((items.into_iter().map(SavedOrder::view).collect(), next))
     }
@@ -322,8 +615,13 @@ impl Store {
         let Some(order) = self.get(scope, id).await? else {
             return Ok(Confirm::Missing);
         };
-        if order.confirmation.is_some() || input.expected_revision != 1 {
+        if order.confirmation.is_some() {
             return Ok(order.confirm_retry(scope, &input));
+        }
+        if order.draft.status() != Status::Draft
+            || input.expected_revision != order.draft.revision()
+        {
+            return Ok(Confirm::Conflict);
         }
         self.initialize_order_sequence(scope).await?;
         self.db
@@ -394,21 +692,30 @@ impl Store {
         if order.confirmation.is_some() {
             return Ok(order.confirm_retry(scope, input));
         }
+        if order.draft.status() != Status::Draft
+            || input.expected_revision != order.draft.revision()
+        {
+            return Ok(Confirm::Conflict);
+        }
 
         let number = self.next_order_number(session, scope).await?;
-        let confirmation =
+        let (confirmation, confirmed) =
             Confirmation::new(&order, scope, input, traceparent.map(str::to_owned), number)?;
-        // A competing confirmation changes this document, causing MongoDB to
+        // A competing confirmation or change modifies this document, causing MongoDB to
         // retry the transaction or let the next attempt see the saved result.
         filter.extend(doc! {
             "draft.revision": i64::from(input.expected_revision),
+            "draft.status": "draft",
             "confirmation": { "$exists": false },
         });
-        let saved = self.orders
-            .find_one_and_update(
-                filter,
-                doc! { "$set": {"confirmation": bson::to_document(&confirmation).map_err(Error::custom)? } },
-            )
+        let mut set = order.replace_draft(&confirmed)?;
+        set.insert(
+            "confirmation",
+            bson::to_document(&confirmation).map_err(Error::custom)?,
+        );
+        let saved = self
+            .orders
+            .find_one_and_update(filter, doc! { "$set": set })
             .return_document(ReturnDocument::After)
             .session(session)
             .await?
@@ -442,6 +749,166 @@ impl Store {
         ).await?;
         Ok(())
     }
+}
+
+impl Store {
+    /// Applies a change or cancel command to the current order in one transaction, with the
+    /// event for a confirmed order in the same write.
+    pub(crate) async fn mutate(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        command: OrderMutation<'_>,
+        traceparent: Option<String>,
+    ) -> Result<Mutation, Error> {
+        let request = command.request()?;
+        self.db
+            .client()
+            .start_session()
+            .await?
+            .start_transaction()
+            .read_concern(ReadConcern::snapshot())
+            .write_concern(WriteConcern::majority())
+            .and_run(
+                (self, &command, request.as_str(), traceparent.as_deref()),
+                |session, context| {
+                    let (store, command, request, traceparent) = *context;
+                    Box::pin(store.mutate_in_session(
+                        session,
+                        scope,
+                        id,
+                        command,
+                        request,
+                        traceparent,
+                    ))
+                },
+            )
+            .await
+    }
+
+    async fn mutate_in_session(
+        &self,
+        session: &mut ClientSession,
+        scope: Scope,
+        id: Uuid,
+        command: &OrderMutation<'_>,
+        request: &str,
+        traceparent: Option<&str>,
+    ) -> Result<Mutation, Error> {
+        let filter = order_filter(scope, id);
+        let Some(order) = self
+            .orders
+            .find_one(filter.clone())
+            .session(&mut *session)
+            .await?
+        else {
+            return Ok(Mutation::Missing);
+        };
+        if let Some(replay) =
+            order.command_replay(scope, command.command_id(), command.kind(), request)
+        {
+            return Ok(replay);
+        }
+        let before = order.current();
+        if before.revision() != command.expected_revision() {
+            return Ok(Mutation::Conflict);
+        }
+        if self.dispatched(session, scope, id).await? {
+            return Ok(Mutation::Rejected);
+        }
+        let now = OffsetDateTime::now_utc();
+        let Ok(after) = command.apply(&before, scope, now) else {
+            return Ok(Mutation::Rejected);
+        };
+        let record = OrderCommand {
+            command_id: command.command_id(),
+            kind: command.kind(),
+            actor: scope.actor.to_string(),
+            request: request.to_owned(),
+            revision: after.revision(),
+            recorded_at: after_timestamp(now)?,
+        };
+        let mut push = doc! { "commands": bson::to_document(&record).map_err(Error::custom)? };
+        if before.status() == Status::Confirmed {
+            let event = command.event(&before, &after, scope, traceparent.map(str::to_owned))?;
+            push.insert("events", bson::to_document(&event).map_err(Error::custom)?);
+        }
+        let mut guarded = filter;
+        guarded.insert("draft.revision", i64::from(order.draft.revision()));
+        let saved = self
+            .orders
+            .find_one_and_update(
+                guarded,
+                doc! {"$set": order.replace_draft(&after)?, "$push": push},
+            )
+            .return_document(ReturnDocument::After)
+            .session(session)
+            .await?
+            .ok_or_else(|| Error::custom("Sales order changed during the command"))?;
+        Ok(Mutation::Saved(Box::new(saved.view())))
+    }
+
+    /// Whether a dispatch was requested for any line of the order.
+    async fn dispatched(
+        &self,
+        session: &mut ClientSession,
+        scope: Scope,
+        id: Uuid,
+    ) -> Result<bool, Error> {
+        let mut filter = scoped(scope);
+        filter.insert("order_id", id.to_string());
+        Ok(self
+            .db
+            .collection::<Document>(DISPATCHES)
+            .find_one(filter)
+            .projection(doc! {"_id": 1})
+            .session(session)
+            .await?
+            .is_some())
+    }
+
+    /// The oldest order with a pending change or cancellation event whose confirmation event
+    /// is already published.
+    pub(crate) async fn next_change_event(
+        &self,
+        tenant: Uuid,
+    ) -> Result<Option<PendingChange>, Error> {
+        self.orders
+            .clone_with_type()
+            .find_one(doc! {
+                "tenant_id": tenant.to_string(),
+                "events.pending": true,
+                "confirmation.pending": { "$ne": true },
+            })
+            .projection(doc! { "draft.id": 1, "tenant_id": 1, "organization_id": 1, "events": 1 })
+            .sort(doc! {"_id": 1})
+            .await
+    }
+
+    pub(crate) async fn mark_change_sent(&self, pending: &PendingChange) -> Result<(), Error> {
+        let Some(event) = pending.next() else {
+            return Ok(());
+        };
+        self.orders
+            .update_one(
+                doc! {
+                    "_id": pending.storage_id,
+                    "tenant_id": pending.tenant_id.to_string(),
+                    "organization_id": pending.organization_id.to_string(),
+                    "events": { "$elemMatch": {
+                        "message_id": event.message_id.to_string(), "pending": true,
+                    } },
+                },
+                doc! {"$set": {"events.$.pending": false, "events.$.published_at": DateTime::now()}},
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+fn after_timestamp(at: OffsetDateTime) -> Result<String, Error> {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .map_err(Error::custom)
 }
 
 fn order_filter(scope: Scope, id: Uuid) -> Document {

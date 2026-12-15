@@ -21,17 +21,16 @@ async fn posts_joined_novamotion_dispatch() {
         .read_to_end(&mut bytes)
         .unwrap();
     assert!((bytes.len() as u64) <= WIRE_LIMIT);
-    let sale: Envelope<ConfirmedOrder> = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        sale.tenant_id.unwrap().to_string(),
-        "ddcae139-c1e8-47d2-8b48-349cb6f30ce5"
-    );
-    assert_eq!(
-        sale.organization_id.unwrap().to_string(),
-        "3e793fb5-75a7-45f6-8f66-45a58fcec674"
-    );
+    // Sales confirms orders with `order.confirmed.v2`.
+    let sale: Envelope<crate::consumer::OrderConfirmed> = serde_json::from_slice(&bytes).unwrap();
+    sale.validate().unwrap();
+    assert_eq!(sale.source_service, "erp4us.sales");
+    let scope = (sale.tenant_id.unwrap(), sale.organization_id.unwrap());
+    assert_eq!(scope.0.to_string(), "ddcae139-c1e8-47d2-8b48-349cb6f30ce5");
+    assert_eq!(scope.1.to_string(), "3e793fb5-75a7-45f6-8f66-45a58fcec674");
+    let fact = crate::consumer::SalesEvent::Confirmed(sale).fact().unwrap();
     let access = Access::from_environment();
-    run_scenario(&db, sale, Finish::Joined(&access)).await;
+    run_scenario(&db, scope, fact, Finish::Joined(&access)).await;
 }
 
 pub(super) async fn dispatch(scenario: &Scenario<'_>, access: &Access) {

@@ -1,7 +1,7 @@
-//! The printable quotation: a plain A4 PDF built from the issued snapshot only, so the same
-//! revision always renders the same bytes. Text uses the standard Helvetica fonts in
-//! WinAnsi encoding; characters outside it print as `?`.
-use super::offer::{QuoteLine, QuoteOffer};
+//! Printable Sales documents (quotation, order confirmation): a plain A4 PDF built from a saved
+//! snapshot only, so the same revision always renders the same bytes. Text uses the standard
+//! Helvetica fonts in WinAnsi encoding; characters outside it print as `?`.
+use super::{Draft, Line, Offer, Status};
 use erp4us_values::{Decimal, Money, UnitPrice};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 
@@ -22,11 +22,78 @@ const QUANTITY: f32 = 345.0;
 const UNIT_PRICE: f32 = 425.0;
 const DISCOUNT: f32 = 470.0;
 
-/// The issuance facts printed in the header.
-pub(crate) struct Heading<'a> {
-    pub number: &'a str,
-    pub issued_at: &'a str,
-    pub valid_until: &'a str,
+/// What a document prints around the offer: its title and number, the facts in the header and
+/// the closing terms.
+pub(crate) struct Heading {
+    title: &'static str,
+    number: String,
+    facts: Vec<(&'static str, String)>,
+    notice: Option<String>,
+    terms: Vec<String>,
+}
+
+impl Heading {
+    /// The issued quotation.
+    pub(crate) fn quotation(number: &str, issued_at: &str, valid_until: &str) -> Self {
+        Self {
+            title: "Quotation",
+            number: number.to_owned(),
+            facts: vec![
+                ("Number", number.to_owned()),
+                ("Date", date(issued_at, false)),
+                ("Valid until", date(valid_until, true)),
+            ],
+            notice: None,
+            terms: vec![format!(
+                "This quotation is valid until {}.",
+                date(valid_until, true)
+            )],
+        }
+    }
+
+    /// The order confirmation of a confirmed (or later cancelled) order at its current revision.
+    /// `number` is the order number, or the order ID for orders confirmed before numbering.
+    pub(crate) fn order_confirmation(number: &str, order: &Draft) -> Self {
+        let delivery = order
+            .delivery_date()
+            .map_or_else(|| "to be agreed".to_owned(), str::to_owned);
+        let mut facts = vec![
+            ("Order", number.to_owned()),
+            (
+                "Date",
+                date(order.confirmed_at().unwrap_or_default(), false),
+            ),
+            ("Revision", order.revision().to_string()),
+            ("Delivery date", delivery.clone()),
+        ];
+        if let Some(quotation) = order.quotation_number() {
+            facts.push(("Your quotation", quotation.to_owned()));
+        }
+        let notice = (order.status() == Status::Cancelled)
+            .then(|| order.cancellation())
+            .flatten()
+            .map(|cancellation| {
+                format!(
+                    "CANCELLED on {}: {}",
+                    date(&cancellation.cancelled_at, false),
+                    cancellation.reason
+                )
+            });
+        let delivery = match order.delivery_date() {
+            Some(day) => format!("Requested delivery date: {day}."),
+            None => "The delivery date is still to be agreed.".to_owned(),
+        };
+        Self {
+            title: "Order confirmation",
+            number: number.to_owned(),
+            facts,
+            notice,
+            terms: vec![
+                "We confirm your order with the following lines.".to_owned(),
+                delivery,
+            ],
+        }
+    }
 }
 
 /// Helvetica and Helvetica-Bold advance widths (per 1000 em) for ASCII 32..=126.
@@ -197,25 +264,20 @@ impl Pages {
     }
 }
 
-fn header(pages: &mut Pages, heading: &Heading, offer: &QuoteOffer) {
+fn header(pages: &mut Pages, heading: &Heading, offer: &Offer) {
     let top = pages.y;
     pages.grey(true);
     pages.left(REGULAR, 9.0, LEFT, top, "[Company letterhead]");
     pages.grey(false);
-    pages.right(BOLD, 20.0, RIGHT, top - 6.0, "Quotation");
+    pages.right(BOLD, 20.0, RIGHT, top - 6.0, heading.title);
     let customer = offer.customer();
-    let facts = [
-        ("Number", heading.number.to_owned()),
-        ("Date", date(heading.issued_at, false)),
-        ("Valid until", date(heading.valid_until, true)),
-        ("Customer no.", customer.code.clone()),
-    ];
+    let customer_number = [("Customer no.", customer.code.clone())];
     let mut y = top - 34.0;
-    for (label, value) in facts {
+    for (label, value) in heading.facts.iter().chain(&customer_number) {
         pages.grey(true);
         pages.left(REGULAR, 9.0, 360.0, y, label);
         pages.grey(false);
-        pages.right(REGULAR, 9.0, RIGHT, y, &value);
+        pages.right(REGULAR, 9.0, RIGHT, y, value);
         y -= 13.0;
     }
 
@@ -237,6 +299,11 @@ fn header(pages: &mut Pages, heading: &Heading, offer: &QuoteOffer) {
         pages.text(REGULAR, 10.0, LEFT, y, &bytes);
     }
     pages.y = top - 165.0;
+    if let Some(notice) = &heading.notice {
+        let bytes = fit(notice, BOLD, 11.0, RIGHT - LEFT);
+        pages.text(BOLD, 11.0, LEFT, pages.y + 20.0, &bytes);
+        pages.y -= 10.0;
+    }
 }
 
 fn table_head(pages: &mut Pages) {
@@ -251,7 +318,7 @@ fn table_head(pages: &mut Pages) {
     pages.y = y - 20.0;
 }
 
-fn row(pages: &mut Pages, position: usize, line: &QuoteLine) {
+fn row(pages: &mut Pages, position: usize, line: &Line) {
     if pages.reserve(ROW) {
         table_head(pages);
     }
@@ -272,7 +339,7 @@ fn row(pages: &mut Pages, position: usize, line: &QuoteLine) {
     pages.y = y - ROW;
 }
 
-fn totals(pages: &mut Pages, heading: &Heading, offer: &QuoteOffer) {
+fn totals(pages: &mut Pages, heading: &Heading, offer: &Offer) {
     pages.reserve(120.0);
     pages.rule(pages.y + ROW - 14.0, 0.5);
     let mut y = pages.y - 4.0;
@@ -288,25 +355,20 @@ fn totals(pages: &mut Pages, heading: &Heading, offer: &QuoteOffer) {
     }
     sum(pages, BOLD, "Total (net)", money(offer.total_amount()));
     y -= 20.0;
-    let terms = [
-        format!(
-            "This quotation is valid until {}.",
-            date(heading.valid_until, true)
-        ),
-        format!(
-            "Payment within {} days net. All amounts in {}, excluding taxes.",
-            offer.customer().profile.payment_days,
-            offer.total_amount().currency()
-        ),
-    ];
-    for text in terms {
-        pages.left(REGULAR, 9.0, LEFT, y, &text);
+    let payment = format!(
+        "Payment within {} days net. All amounts in {}, excluding taxes.",
+        offer.customer().profile.payment_days,
+        offer.total_amount().currency()
+    );
+    for text in heading.terms.iter().chain([&payment]) {
+        let bytes = fit(text, REGULAR, 9.0, RIGHT - LEFT);
+        pages.text(REGULAR, 9.0, LEFT, y, &bytes);
         y -= 13.0;
     }
 }
 
-/// Renders the issued quotation as PDF bytes.
-pub(crate) fn render(heading: &Heading, offer: &QuoteOffer) -> Vec<u8> {
+/// Renders the document as PDF bytes.
+pub(crate) fn render(heading: &Heading, offer: &Offer) -> Vec<u8> {
     let mut pages = Pages::new();
     header(&mut pages, heading, offer);
     table_head(&mut pages);
@@ -341,7 +403,7 @@ pub(crate) fn render(heading: &Heading, offer: &QuoteOffer) -> Vec<u8> {
             .base_font(Name(font.as_bytes()))
             .encoding_predefined(Name(b"WinAnsiEncoding"));
     }
-    let title = format!("Quotation {}", heading.number);
+    let title = format!("{} {}", heading.title, heading.number);
     pdf.document_info(info)
         .title(TextStr(&title))
         .producer(TextStr("erp4us"));
@@ -381,7 +443,7 @@ mod tests {
     use crate::domain::{Customer, Product};
     use serde_json::json;
 
-    fn offer(lines: usize) -> QuoteOffer {
+    fn offer(lines: usize) -> Offer {
         let customer: Customer = serde_json::from_value(json!({
             "id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
             "revision": 1,
@@ -411,19 +473,21 @@ mod tests {
             name: "Synthetic linear module with a rather long name (Ø 40 mm)".into(),
             price_eur: "2490.00".into(),
         };
-        QuoteOffer::new(&input, customer, &[product]).unwrap()
+        Offer::new(&input, customer, &[product]).unwrap()
     }
 
-    const HEADING: Heading<'static> = Heading {
-        number: "SQ-00000042",
-        issued_at: "2026-12-14T09:30:00Z",
-        valid_until: "2027-01-13T23:00:00Z",
-    };
+    fn heading() -> Heading {
+        Heading::quotation(
+            "SQ-00000042",
+            "2026-12-14T09:30:00Z",
+            "2027-01-13T23:00:00Z",
+        )
+    }
 
     #[test]
     fn renders_a_deterministic_pdf_with_every_line_and_the_totals() {
         let offer = offer(3);
-        let bytes = render(&HEADING, &offer);
+        let bytes = render(&heading(), &offer);
         assert!(bytes.starts_with(b"%PDF-1.4"));
         assert!(bytes.ends_with(b"%%EOF") || bytes.ends_with(b"%%EOF\n"));
         // Content streams are uncompressed, so the printed text is searchable.
@@ -448,16 +512,65 @@ mod tests {
             .map(|byte| format!("{byte:02X}"))
             .collect();
         assert!(text.contains(&format!("<{name}>")), "customer name");
-        assert_eq!(render(&HEADING, &offer), bytes);
+        assert_eq!(render(&heading(), &offer), bytes);
     }
 
     #[test]
     fn long_quotations_continue_on_further_pages() {
-        let bytes = render(&HEADING, &offer(50));
+        let bytes = render(&heading(), &offer(50));
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("/Count 3"), "page count");
         assert!(text.contains("Page 3 of 3"));
         assert_eq!(text.matches("(Article)").count(), 3);
+    }
+
+    #[test]
+    fn an_order_confirmation_names_the_delivery_date_and_a_cancellation() {
+        use crate::domain::{Cancellation, QuotationSource};
+        use uuid::Uuid;
+        let source = QuotationSource {
+            id: Uuid::from_u128(1),
+            quotation_number: "SQ-00000042".into(),
+            accepted_revision: 2,
+        };
+        let order = Draft::from_quotation(
+            Uuid::from_u128(2),
+            &offer(2),
+            "2026-12-14T09:30:00Z".into(),
+            source,
+            Some("2027-01-20".into()),
+        )
+        .confirmed("2026-12-14T10:00:00Z".into(), Uuid::from_u128(3));
+        let bytes = render(
+            &Heading::order_confirmation("SO-00000007", &order),
+            order.offer(),
+        );
+        let text = String::from_utf8_lossy(&bytes);
+        for expected in [
+            "(Order confirmation)",
+            "(SO-00000007)",
+            "(2027-01-20)",
+            "(SQ-00000042)",
+            "(Requested delivery date: 2027-01-20.)",
+            "(We confirm your order with the following lines.)",
+            "(14,193.00 EUR)",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        assert!(!text.contains("CANCELLED"));
+        let cancelled = order
+            .cancelled(Cancellation {
+                reason: "Customer withdrew".into(),
+                cancelled_at: "2026-12-15T08:00:00Z".into(),
+                cancelled_by: "actor".into(),
+            })
+            .unwrap();
+        let bytes = render(
+            &Heading::order_confirmation("SO-00000007", &cancelled),
+            cancelled.offer(),
+        );
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("(CANCELLED on 2026-12-15: Customer withdrew)"));
     }
 
     #[test]

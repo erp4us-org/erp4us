@@ -8,7 +8,7 @@ the shortage handoff to Procurement. A reservation is not permission to ship and
 
 The binary takes the role as its first argument: `serve` (HTTP API), `provision-warehouse` and
 `provision-stock-threshold` (create indexes; idempotent, run before `serve`), `seed-preview`,
-`provision-consumer` / `consume` (Sales order-confirmed events → reservations), `relay-plans` /
+`provision-consumer` / `consume` (Sales order confirmed, changed and cancelled events → reservations), `relay-plans` /
 `relay-exact-plans` (publish material-plan shortages from the outbox), and
 `relay-shortage-notifications` (opt-in shortage alerts). With no argument it is a stdin fixture
 used by `tests/integration/inventory.py`. Run locally with `compose.inventory.yaml`; test with
@@ -35,7 +35,7 @@ Each operation needs its own grant (`inventory.warehouse.read|write`, `inventory
 `inventory.warehouse-stock.reserve|settle`, `inventory.material-plan.send`,
 `inventory.stock-threshold.read`, `inventory.kanban.*`, ...).
 
-Events: consumes `sales` order confirmations; publishes material-plan shortages
+Events: consumes `sales` order confirmations, changes and cancellations (the latest revision wins; a line already held by warehouse work is not changed and the order is recorded as blocked in `sales_orders`); publishes material-plan shortages
 (`contracts/schemas/nats-inventory-material-plan-netted-v1.json`) via the outbox.
 
 ## Configuration

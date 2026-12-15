@@ -97,7 +97,7 @@ def check_altered_replay(order, sequence):
     retained = js_query("MSG.GET", {"seq": sequence})["message"]
     event = json.loads(base64.b64decode(retained["data"]))
     assert event["messageId"] == order["confirmation_event_id"]
-    event["payload"]["pieces"] = "9"
+    event["payload"]["lines"][0]["quantity"]["value"] = "9"
     payload = json.dumps(event, separators=(",", ":"), ensure_ascii=True)
     original = base64.b64decode(retained["hdrs"]).decode()
     headers = original.strip("\r\n").split("\r\n")

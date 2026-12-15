@@ -127,9 +127,53 @@ def check_wrong_organization():
         json.dumps({"_id": f"{STREAM}:{sequence}", "reason": "invalid-or-forbidden-envelope"}) + "))")),
         "organization denial quarantine")
     foreign_key = {"tenantId": TENANT, "organizationId": EXTERNAL_ORGANIZATION,
-                   "orderId": event["payload"]["orderId"], "lineId": event["payload"]["lineId"]}
+                   "orderId": event["payload"]["orderId"], "lineId": event["payload"]["lines"][0]["lineId"]}
     assert mongo_eval(COMPOSE, "print(db.getSiblingDB('inventory').reservations.countDocuments("
                       f"{{_id: {json.dumps(foreign_key)}}}))") == 0
+
+
+def line_lookup(order_id, line_id):
+    status, _, body = request(f"/v1/inventory/reservations/{order_id}/{line_id}", origin=INVENTORY)
+    return body if status == 200 else None
+
+
+def amounts(order_id, line_id):
+    row = line_lookup(order_id, line_id)
+    return row and (row["requested"], row["reserved"], row["outstanding"])
+
+
+def check_change_and_cancel(order):
+    """A confirmed order's change and cancellation reach the reservations through the outbox."""
+    path = f"{ORDERS}/{order['id']}"
+    line = order["line"]["id"]
+    change = {"command_id": str(uuid4()), "expected_revision": order["revision"],
+              "delivery_date": "2099-01-15",
+              "lines": [{"id": line, "quantity": {"value": "4", "unit": "EA"}},
+                        {"sku": "NM-2000", "product_revision": "A",
+                         "quantity": {"value": "1", "unit": "EA"}}]}
+    status, _, changed = request(path + "/change", json.dumps(change).encode(), origin=SALES)
+    assert status == 200, status
+    assert changed["revision"] == order["revision"] + 1 and len(changed["lines"]) == 2
+    added = next(row["id"] for row in changed["lines"] if row["id"] != line)
+    eventually(lambda: amounts(order["id"], line) == ("4", "0", "4"), "changed quantity reserved")
+    eventually(lambda: amounts(order["id"], added) == ("1", "0", "1"), "added line reserved")
+    # The same change again is a replay; a stale revision is a conflict.
+    assert request(path + "/change", json.dumps(change).encode(), origin=SALES)[2] == changed
+    assert request(path + "/change", json.dumps({**change, "command_id": str(uuid4())}).encode(),
+                   origin=SALES)[0] == 409
+    cancel = {"command_id": str(uuid4()), "expected_revision": changed["revision"],
+              "reason": "Customer withdrew the order"}
+    status, _, cancelled = request(path + "/cancellation", json.dumps(cancel).encode(), origin=SALES)
+    assert status == 200 and cancelled["status"] == "cancelled"
+    eventually(lambda: amounts(order["id"], line) == ("4", "0", "0"), "cancelled line released")
+    eventually(lambda: amounts(order["id"], added) == ("1", "0", "0"), "added line released")
+    key = {"tenantId": TENANT, "organizationId": ORGANIZATION, "orderId": order["id"]}
+    state = mongo_eval(COMPOSE, "const row = db.getSiblingDB('inventory').sales_orders.findOne("
+                       f"{{_id: {json.dumps(key)}}}); "
+                       "print(JSON.stringify({revision: Number(row.revision), state: row.state}))")
+    assert state == {"revision": cancelled["revision"], "state": "cancelled"}, state
+    assert request(path + "/change", json.dumps({**change, "command_id": str(uuid4()),
+                   "expected_revision": cancelled["revision"]}).encode(), origin=SALES)[0] == 422
 
 
 def main():
@@ -168,7 +212,8 @@ def main():
     assert by_event(winner, "sales_inbox") == 1 and lookup(winner)[2] == before
     assert warehouse_quantity() == 0
     check_wrong_organization()
-    print("Sales-to-Inventory partial allocation, worker recovery, scope quarantine and replay passed")
+    check_change_and_cancel(scenario)
+    print("Sales-to-Inventory allocation, change, cancellation, worker recovery, scope quarantine and replay passed")
 
 
 if __name__ == "__main__":

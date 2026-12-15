@@ -1,5 +1,5 @@
 use super::{SavedOrder, Store, partial};
-use crate::domain::Draft;
+use crate::domain::OrderView;
 use erp4us_identity::Scope;
 use mongodb::{
     Collection, IndexModel,
@@ -18,7 +18,8 @@ struct Fields {
     number: &'static str,
     customer_id: &'static str,
     customer_code: &'static str,
-    sku: &'static str,
+    /// Every path an article code can have; orders stored with one line used `draft.line`.
+    sku: &'static [&'static str],
 }
 
 const LEGACY: Fields = Fields {
@@ -28,7 +29,7 @@ const LEGACY: Fields = Fields {
     number: "confirmation.order_number",
     customer_id: "draft.customer.id",
     customer_code: "draft.customer.code",
-    sku: "draft.line.sku",
+    sku: &["draft.lines.sku", "draft.line.sku"],
 };
 
 const PARTIAL: Fields = Fields {
@@ -38,7 +39,7 @@ const PARTIAL: Fields = Fields {
     number: "confirmation.number",
     customer_id: "customer.id",
     customer_code: "customer.code",
-    sku: "lines.sku",
+    sku: &["lines.sku"],
 };
 
 pub(crate) enum Filter {
@@ -52,7 +53,7 @@ pub(crate) enum Filter {
 #[derive(Serialize)]
 pub(crate) struct Entry {
     pub order_number: Option<String>,
-    pub order: Draft,
+    pub order: OrderView,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -107,7 +108,7 @@ impl CombinedEntry {
     fn cursor(&self) -> Cursor {
         match self {
             Self::Legacy(entry) => Cursor {
-                id: entry.order.id,
+                id: entry.order.id(),
                 kind: Kind::Legacy,
             },
             Self::PartialDelivery { order, .. } => Cursor {
@@ -144,12 +145,15 @@ impl Fields {
         doc! { self.tenant: 1, self.organization: 1, field: 1 }
     }
 
-    fn search_indexes(&self) -> [IndexModel; 3] {
-        [self.customer_id, self.customer_code, self.sku].map(|field| {
-            let mut keys = self.keys(field);
-            keys.insert(self.id, 1);
-            IndexModel::builder().keys(keys).build()
-        })
+    fn search_indexes(&self) -> impl Iterator<Item = IndexModel> + '_ {
+        [self.customer_id, self.customer_code]
+            .into_iter()
+            .chain(self.sku.iter().copied())
+            .map(|field| {
+                let mut keys = self.keys(field);
+                keys.insert(self.id, 1);
+                IndexModel::builder().keys(keys).build()
+            })
     }
 
     fn query(&self, scope: Scope, filter: Option<&Filter>) -> Document {
@@ -164,7 +168,16 @@ impl Fields {
             Some(Filter::OrderId(value)) => query.insert(self.id, value.to_string()),
             Some(Filter::CustomerId(value)) => query.insert(self.customer_id, value.to_string()),
             Some(Filter::CustomerCode(value)) => query.insert(self.customer_code, value),
-            Some(Filter::Sku(value)) => query.insert(self.sku, value),
+            Some(Filter::Sku(value)) => match self.sku {
+                [path] => query.insert(*path, value),
+                paths => query.insert(
+                    "$or",
+                    paths
+                        .iter()
+                        .map(|path| doc! { *path: value.as_str() })
+                        .collect::<Vec<_>>(),
+                ),
+            },
             None => None,
         };
         query

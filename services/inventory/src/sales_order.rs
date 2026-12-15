@@ -1,0 +1,602 @@
+//! Applies Sales order events to reservations. Each event carries the order at one revision
+//! with all its lines, so Inventory brings the order's reservation rows to that state: new
+//! lines are allocated, changed quantities are re-reserved and removed or cancelled lines are
+//! released. Older and repeated revisions are ignored. A line that warehouse work already
+//! holds (an admission, material plan, receipt or fulfillment) is not changed here: the order
+//! is marked blocked at that revision and nothing is applied.
+use crate::{
+    allocate,
+    consumer::{FactLine, Intent, OrderFact},
+    legacy_stock, line_key,
+    preview::{Rule, Warehouse, reservations, scoped},
+    stock_admission,
+};
+use futures_util::{FutureExt, TryStreamExt};
+use mongodb::{
+    ClientSession, Collection, Database,
+    bson::{Bson, DateTime, Document, doc},
+    error::{Error, Result},
+};
+use uuid::Uuid;
+
+const ACTOR: &str = "inventory.sales-order";
+
+/// Reservation fields of a line no warehouse step has touched yet.
+const PLAIN_LINE: [&str; 11] = [
+    "_id",
+    "stock",
+    "requested",
+    "reserved",
+    "outstanding",
+    "schemaVersion",
+    "createdAt",
+    "actor",
+    "sourceEventId",
+    "salesRevision",
+    "updatedAt",
+];
+
+/// What applying one event did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Applied,
+    /// Already applied, or an older revision than the one applied.
+    Ignored,
+    /// A line is held by warehouse work; nothing was changed.
+    Blocked(&'static str),
+}
+
+impl Outcome {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Ignored => "ignored",
+            Self::Blocked(_) => "blocked",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Allocate(usize),
+    Adjust { row: usize, requested: i32 },
+    Release(usize),
+}
+
+fn orders(db: &Database) -> Collection<Document> {
+    db.collection("sales_orders")
+}
+
+fn line_id(row: &Document) -> Option<Uuid> {
+    row.get_document("_id")
+        .ok()?
+        .get_str("lineId")
+        .ok()
+        .and_then(|id| Uuid::parse_str(id).ok())
+}
+
+fn plain(row: &Document) -> bool {
+    row.keys().all(|key| PLAIN_LINE.contains(&key.as_str()))
+}
+
+fn admitted(row: &Document) -> bool {
+    row.contains_key("locatedAdmission") || row.contains_key("partialAdmission")
+}
+
+/// The steps that bring `rows` (the order's reservation rows) to `fact`, or why they cannot.
+fn plan(
+    warehouse: Warehouse,
+    fact: &OrderFact,
+    rows: &[Document],
+) -> Result<std::result::Result<Vec<Step>, &'static str>> {
+    let wanted: &[FactLine] = if fact.intent == Intent::Cancelled {
+        &[]
+    } else {
+        &fact.lines
+    };
+    let mut steps = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let id = line_id(row).ok_or_else(|| Error::custom("invalid reservation key"))?;
+        if !fact.whole_order
+            || row.contains_key("cancellation")
+            || wanted.iter().any(|line| line.line_id == id)
+        {
+            continue;
+        }
+        if !plain(row) {
+            return Ok(Err("line-in-progress"));
+        }
+        steps.push(Step::Release(index));
+    }
+    for (index, line) in wanted.iter().enumerate() {
+        let Some((at, row)) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| line_id(row) == Some(line.line_id))
+        else {
+            steps.push(Step::Allocate(index));
+            continue;
+        };
+        if admitted(row) {
+            let event = (fact.intent == Intent::Confirmed).then_some(fact.message_id);
+            match crate::warehouse::order_admission::matches_confirmation(row, event, line)? {
+                Some(true) => continue,
+                _ => return Ok(Err("line-admitted")),
+            }
+        }
+        let stock = warehouse.stock_key(&line.sku, Some(&line.product_revision));
+        if row.contains_key("cancellation") || row.get_document("stock") != Ok(&stock) {
+            return Ok(Err("line-conflict"));
+        }
+        if row.get_i32("requested") == Ok(line.requested) {
+            continue;
+        }
+        if !plain(row) {
+            return Ok(Err("line-in-progress"));
+        }
+        steps.push(Step::Adjust {
+            row: at,
+            requested: line.requested,
+        });
+    }
+    Ok(Ok(steps))
+}
+
+fn intent(warehouse: Warehouse, fact: &OrderFact) -> Document {
+    let scope = scoped(warehouse.tenant, warehouse.organization);
+    let lines: Vec<Bson> = fact
+        .lines
+        .iter()
+        .map(|line| {
+            Bson::Document(doc! {
+                "line": line_key(&scope, fact.order_id, line.line_id),
+                "stock": warehouse.stock_key(&line.sku, Some(&line.product_revision)),
+                "requested": line.requested,
+            })
+        })
+        .collect();
+    doc! {
+        "order": fact.order_id.to_string(), "revision": i64::from(fact.revision),
+        "kind": fact.intent.name(), "lines": lines,
+    }
+}
+
+/// The inbox intent a v1 confirmation recorded before order events.
+fn line_intent(warehouse: Warehouse, fact: &OrderFact) -> Option<Document> {
+    let [line] = fact.lines.as_slice() else {
+        return None;
+    };
+    let scope = scoped(warehouse.tenant, warehouse.organization);
+    Some(doc! {
+        "line": line_key(&scope, fact.order_id, line.line_id),
+        "stock": warehouse.stock_key(&line.sku, Some(&line.product_revision)),
+        "requested": line.requested,
+    })
+}
+
+/// Applies one Sales order event once. Redelivery of the same message is a no-op; the same
+/// message ID with another content is a conflict.
+pub(crate) async fn apply(
+    db: &Database,
+    warehouse: Warehouse,
+    fact: &OrderFact,
+) -> Result<Outcome> {
+    let outcome = stock_admission::transaction(db, (db, warehouse, fact), |session, ctx| {
+        apply_once(session, *ctx).boxed()
+    })
+    .await?;
+    if let Outcome::Blocked(reason) = outcome {
+        tracing::warn!(
+            reason,
+            order = %fact.order_id,
+            revision = fact.revision,
+            "Inventory did not apply a Sales order change"
+        );
+    }
+    Ok(outcome)
+}
+
+async fn apply_once(
+    session: &mut ClientSession,
+    (db, warehouse, fact): (&Database, Warehouse, &OrderFact),
+) -> Result<Outcome> {
+    let scope = scoped(warehouse.tenant, warehouse.organization);
+    let mut inbox_key = scope.clone();
+    inbox_key.insert("messageId", fact.message_id.to_string());
+    let intent = intent(warehouse, fact);
+    let inbox = db.collection::<Document>("sales_inbox");
+    if let Some(receipt) = inbox
+        .find_one(doc! {"_id": &inbox_key})
+        .session(&mut *session)
+        .await?
+    {
+        let recorded = receipt.get_document("intent").ok();
+        let legacy = line_intent(warehouse, fact).filter(|_| fact.intent == Intent::Confirmed);
+        if recorded == Some(&intent) || (legacy.is_some() && recorded == legacy.as_ref()) {
+            return Ok(Outcome::Ignored);
+        }
+        return Err(Error::custom(Rule::ConflictingMessage));
+    }
+    let mut order_key = scope.clone();
+    order_key.insert("orderId", fact.order_id.to_string());
+    let record = orders(db)
+        .find_one(doc! {"_id": &order_key})
+        .session(&mut *session)
+        .await?;
+    let applied = record
+        .as_ref()
+        .and_then(|record| record.get_i64("revision").ok())
+        .unwrap_or(0);
+    // A v1 line confirmation names one line of the order; each is applied on its own.
+    let outcome = if fact.whole_order && i64::from(fact.revision) <= applied {
+        Outcome::Ignored
+    } else {
+        let rows: Vec<Document> = reservations(db)
+            .find(doc! {
+                "_id.tenantId": scope.get_str("tenantId").map_err(Error::custom)?,
+                "_id.organizationId": scope.get_str("organizationId").map_err(Error::custom)?,
+                "_id.orderId": fact.order_id.to_string(),
+            })
+            .session(&mut *session)
+            .await?
+            .stream(&mut *session)
+            .try_collect()
+            .await?;
+        match plan(warehouse, fact, &rows)? {
+            Err(reason) if fact.intent == Intent::Confirmed => {
+                // A confirmation never changes what an earlier one reserved.
+                tracing::warn!(reason, "Sales confirmation conflicts with reservations");
+                return Err(Error::custom(Rule::ConflictingLine));
+            }
+            Err(reason) => {
+                orders(db)
+                    .update_one(
+                        doc! {"_id": &order_key},
+                        doc! {
+                            "$set": {"blocked": {
+                                "revision": i64::from(fact.revision), "kind": fact.intent.name(),
+                                "reason": reason, "messageId": fact.message_id.to_string(),
+                                "recordedAt": DateTime::now(),
+                            }},
+                            "$setOnInsert": {"revision": 0_i64, "schemaVersion": 1},
+                        },
+                    )
+                    .upsert(true)
+                    .session(&mut *session)
+                    .await?;
+                Outcome::Blocked(reason)
+            }
+            Ok(steps) => {
+                if fact.intent == Intent::Confirmed
+                    && steps.iter().any(|step| !matches!(step, Step::Allocate(_)))
+                {
+                    return Err(Error::custom(Rule::ConflictingLine));
+                }
+                for step in steps {
+                    run(session, db, warehouse, fact, &rows, step).await?;
+                }
+                let state = if fact.intent == Intent::Cancelled {
+                    "cancelled"
+                } else {
+                    "active"
+                };
+                orders(db)
+                    .update_one(
+                        doc! {"_id": &order_key},
+                        doc! {
+                            "$set": {
+                                "state": state, "messageId": fact.message_id.to_string(),
+                                "updatedAt": DateTime::now(), "schemaVersion": 1,
+                            },
+                            "$max": {"revision": i64::from(fact.revision)},
+                            "$unset": {"blocked": ""},
+                        },
+                    )
+                    .upsert(true)
+                    .session(&mut *session)
+                    .await?;
+                Outcome::Applied
+            }
+        }
+    };
+    inbox
+        .insert_one(doc! {
+            "_id": inbox_key, "intent": &intent, "outcome": outcome.name(),
+            "correlationId": fact.correlation_id.to_string(),
+            "processedAt": DateTime::now(), "schemaVersion": 1,
+        })
+        .session(session)
+        .await
+        .map_err(stock_admission::retry_first_write)?;
+    Ok(outcome)
+}
+
+async fn run(
+    session: &mut ClientSession,
+    db: &Database,
+    warehouse: Warehouse,
+    fact: &OrderFact,
+    rows: &[Document],
+    step: Step,
+) -> Result<()> {
+    let revision = i64::from(fact.revision);
+    match step {
+        Step::Allocate(index) => {
+            let line = &fact.lines[index];
+            let scope = scoped(warehouse.tenant, warehouse.organization);
+            let key = line_key(&scope, fact.order_id, line.line_id);
+            let stock = warehouse.stock_key(&line.sku, Some(&line.product_revision));
+            if db
+                .collection::<Document>("balances")
+                .find_one(doc! {"_id": &stock})
+                .session(&mut *session)
+                .await?
+                .is_none()
+            {
+                return Err(Error::custom(Rule::UnconfiguredStock));
+            }
+            allocate(session, db, &stock, &key, line.requested).await?;
+            reservations(db)
+                .update_one(
+                    doc! {"_id": &key, "sourceEventId": {"$exists": false}},
+                    doc! {"$set": {
+                        "sourceEventId": fact.message_id.to_string(),
+                        "actor": "inventory.sales-confirmed", "salesRevision": revision,
+                    }},
+                )
+                .session(session)
+                .await?;
+        }
+        Step::Adjust { row, requested } => {
+            let row = &rows[row];
+            let reserved = rebalance(session, db, warehouse, row, requested).await?;
+            guarded(
+                session,
+                db,
+                row,
+                doc! {"$set": {
+                    "requested": requested, "reserved": reserved,
+                    "outstanding": requested - reserved, "salesRevision": revision,
+                    "updatedAt": DateTime::now(),
+                }},
+            )
+            .await?;
+        }
+        Step::Release(row) => {
+            let row = &rows[row];
+            let released = row.get_i32("reserved").map_err(Error::custom)?;
+            let withdrawn = row.get_i32("outstanding").map_err(Error::custom)?;
+            rebalance(session, db, warehouse, row, 0).await?;
+            guarded(
+                session,
+                db,
+                row,
+                doc! {"$set": {"reserved": 0, "outstanding": 0, "cancellation": {
+                    "released": released, "withdrawnDemand": withdrawn,
+                    "recordedAt": DateTime::now(), "actor": ACTOR,
+                    "kind": fact.intent.name(), "salesRevision": revision,
+                    "messageId": fact.message_id.to_string(),
+                }}},
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns the row's reservation to the balance and reserves up to `requested` again.
+/// Returns the new reserved amount.
+async fn rebalance(
+    session: &mut ClientSession,
+    db: &Database,
+    warehouse: Warehouse,
+    row: &Document,
+    requested: i32,
+) -> Result<i32> {
+    let reserved = row.get_i32("reserved").map_err(Error::custom)?;
+    let stock = row.get_document("stock").map_err(Error::custom)?;
+    for (field, expected) in [
+        ("tenantId", warehouse.tenant),
+        ("organizationId", warehouse.organization),
+    ] {
+        if stock.get_str(field) != Ok(expected.to_string().as_str()) {
+            return Err(Error::custom(stock_admission::Denied::InvalidIdentity));
+        }
+    }
+    stock_admission::legacy(db, stock, session).await?;
+    let balances = db.collection::<Document>("balances");
+    let balance = balances
+        .find_one(doc! {"_id": stock})
+        .session(&mut *session)
+        .await?
+        .ok_or_else(|| Error::custom("missing stock balance"))?;
+    let available = legacy_stock::available(&balance).map_err(Error::custom)?;
+    let free = available
+        .checked_add(reserved)
+        .ok_or_else(|| Error::custom("cannot restore stock balance"))?;
+    let again = requested.min(free);
+    let after = free - again;
+    if after != available {
+        let result = balances
+            .update_one(
+                doc! {"_id": stock, "available": available},
+                doc! {"$set": {"available": after}},
+            )
+            .session(&mut *session)
+            .await?;
+        if result.matched_count != 1 {
+            return Err(Error::custom("cannot restore stock balance"));
+        }
+    }
+    Ok(again)
+}
+
+/// Updates the row only if its amounts are still as read.
+async fn guarded(
+    session: &mut ClientSession,
+    db: &Database,
+    row: &Document,
+    change: Document,
+) -> Result<()> {
+    let mut filter = doc! {"_id": row.get("_id")};
+    for field in ["requested", "reserved", "outstanding"] {
+        filter.insert(field, row.get_i32(field).map_err(Error::custom)?);
+    }
+    let result = reservations(db)
+        .update_one(filter, change)
+        .session(&mut *session)
+        .await?;
+    if result.matched_count != 1 {
+        return Err(Error::custom("reservation changed"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consumer::OrderFact;
+
+    const WAREHOUSE: Warehouse = Warehouse {
+        tenant: Uuid::from_u128(1),
+        organization: Uuid::from_u128(2),
+        id: Uuid::from_u128(3),
+    };
+
+    fn line(id: u128, requested: i32) -> FactLine {
+        FactLine {
+            line_id: Uuid::from_u128(id),
+            sku: "NM-2000".into(),
+            product_revision: "A".into(),
+            requested,
+        }
+    }
+
+    fn fact(intent: Intent, lines: Vec<FactLine>) -> OrderFact {
+        OrderFact {
+            message_id: Uuid::from_u128(9),
+            correlation_id: Uuid::from_u128(9),
+            order_id: Uuid::from_u128(7),
+            revision: 3,
+            intent,
+            lines,
+            whole_order: true,
+        }
+    }
+
+    fn row(id: u128, requested: i32) -> Document {
+        let scope = scoped(WAREHOUSE.tenant, WAREHOUSE.organization);
+        doc! {
+            "_id": line_key(&scope, Uuid::from_u128(7), Uuid::from_u128(id)),
+            "stock": WAREHOUSE.stock_key("NM-2000", Some("A")),
+            "requested": requested, "reserved": requested, "outstanding": 0,
+            "schemaVersion": 1, "createdAt": DateTime::from_millis(0),
+            "actor": "inventory.sales-confirmed", "sourceEventId": "x",
+        }
+    }
+
+    #[test]
+    fn plans_new_changed_and_removed_lines() {
+        let rows = [row(10, 2), row(11, 3), row(12, 1)];
+        let change = fact(Intent::Changed, vec![line(10, 2), line(11, 5), line(13, 1)]);
+        assert_eq!(
+            plan(WAREHOUSE, &change, &rows).unwrap(),
+            Ok(vec![
+                Step::Release(2),
+                Step::Adjust {
+                    row: 1,
+                    requested: 5
+                },
+                Step::Allocate(2),
+            ])
+        );
+        let cancel = fact(Intent::Cancelled, vec![line(10, 2), line(11, 3)]);
+        assert_eq!(
+            plan(WAREHOUSE, &cancel, &rows).unwrap(),
+            Ok(vec![Step::Release(0), Step::Release(1), Step::Release(2)])
+        );
+        let same = fact(
+            Intent::Confirmed,
+            vec![line(10, 2), line(11, 3), line(12, 1)],
+        );
+        assert_eq!(plan(WAREHOUSE, &same, &rows).unwrap(), Ok(vec![]));
+        let mut released = row(12, 1);
+        released.insert("cancellation", doc! {"released": 1});
+        assert_eq!(
+            plan(WAREHOUSE, &cancel, &[released.clone()]).unwrap(),
+            Ok(vec![])
+        );
+        let mut first_line = fact(Intent::Confirmed, vec![line(13, 1)]);
+        first_line.whole_order = false;
+        assert_eq!(
+            plan(WAREHOUSE, &first_line, &rows).unwrap(),
+            Ok(vec![Step::Allocate(0)])
+        );
+        let again = fact(Intent::Changed, vec![line(12, 1)]);
+        assert_eq!(
+            plan(WAREHOUSE, &again, &[released]).unwrap(),
+            Err("line-conflict")
+        );
+    }
+
+    #[test]
+    fn leaves_lines_held_by_warehouse_work_alone() {
+        for field in [
+            "materialPlanId",
+            "allocation",
+            "fulfillment",
+            "productionGuard",
+        ] {
+            let mut held = row(11, 3);
+            held.insert(field, "x");
+            let rows = [row(10, 2), held];
+            for change in [
+                fact(Intent::Changed, vec![line(10, 2), line(11, 4)]),
+                fact(Intent::Changed, vec![line(10, 2)]),
+                fact(Intent::Cancelled, vec![line(10, 2), line(11, 3)]),
+            ] {
+                assert_eq!(
+                    plan(WAREHOUSE, &change, &rows).unwrap(),
+                    Err("line-in-progress"),
+                    "{field}"
+                );
+            }
+            let unchanged = fact(Intent::Changed, vec![line(10, 1), line(11, 3)]);
+            assert_eq!(
+                plan(WAREHOUSE, &unchanged, &rows).unwrap(),
+                Ok(vec![Step::Adjust {
+                    row: 0,
+                    requested: 1
+                }])
+            );
+        }
+        let mut other = line(10, 2);
+        other.sku = "NM-1000".into();
+        assert_eq!(
+            plan(
+                WAREHOUSE,
+                &fact(Intent::Changed, vec![other]),
+                &[row(10, 2)]
+            )
+            .unwrap(),
+            Err("line-conflict")
+        );
+    }
+
+    #[test]
+    fn a_redelivered_v1_confirmation_matches_its_old_inbox_intent() {
+        let confirmed = fact(Intent::Confirmed, vec![line(10, 2)]);
+        let old = line_intent(WAREHOUSE, &confirmed).unwrap();
+        assert_eq!(old.get_i32("requested"), Ok(2));
+        assert!(
+            line_intent(
+                WAREHOUSE,
+                &fact(Intent::Changed, vec![line(1, 1), line(2, 1)])
+            )
+            .is_none()
+        );
+        let intent = intent(WAREHOUSE, &confirmed);
+        assert_eq!(intent.get_str("kind"), Ok("confirmed"));
+        assert_eq!(intent.get_array("lines").unwrap().len(), 1);
+    }
+}

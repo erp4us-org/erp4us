@@ -320,7 +320,7 @@ async fn mongo_commits_one_pending_dispatch_and_recovers_after_an_uncertain_inse
     // command index independently of the line index.
     let (mut second, mut second_request, _) = fixture();
     second.draft.id = Uuid::new_v4();
-    second.input.id = second.draft.id;
+    second.input.as_mut().unwrap().id = second.draft.id;
     second_request.line.order_id = second.draft.id;
     second.confirmation = None;
     assert!(matches!(

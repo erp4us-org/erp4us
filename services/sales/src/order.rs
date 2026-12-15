@@ -1,0 +1,130 @@
+//! Change and cancel an order before anything ships, and its printable order confirmation.
+use crate::{
+    READ, Sales, catalog, command_rejection,
+    domain::{
+        CancelOrder, ChangeOrder, Heading, OrderView, Status, price_new_lines, render_document,
+    },
+    scope, storage,
+    store::{Mutation, OrderMutation},
+    traceparent,
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    routing::{get, post},
+};
+use uuid::Uuid;
+
+const CHANGE: &str = "sales.order.change";
+const CANCEL: &str = "sales.order.cancel";
+
+pub(crate) fn router() -> Router<Sales> {
+    Router::new()
+        .route("/v1/sales/orders/{id}/change", post(change))
+        .route("/v1/sales/orders/{id}/cancellation", post(cancel))
+        .route("/v1/sales/orders/{id}/pdf", get(pdf))
+        // A change can name up to 50 lines.
+        .layer(DefaultBodyLimit::max(32 * 1024))
+}
+
+fn reply(mutation: Mutation) -> Result<Json<OrderView>, StatusCode> {
+    match mutation {
+        Mutation::Saved(order) => Ok(Json(*order)),
+        Mutation::Missing => Err(StatusCode::NOT_FOUND),
+        Mutation::Conflict => Err(StatusCode::CONFLICT),
+        Mutation::Rejected => Err(StatusCode::UNPROCESSABLE_ENTITY),
+    }
+}
+
+async fn change(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    input: Result<Json<ChangeOrder>, JsonRejection>,
+) -> Result<Json<OrderView>, StatusCode> {
+    let scope = scope(&app.auth, &headers, CHANGE)?;
+    let Json(input) = input.map_err(command_rejection)?;
+    if id.is_nil() || !input.well_formed() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // New lines are priced from the catalog before the transaction; the order is read again
+    // inside it.
+    let new_lines = input.new_lines();
+    let priced = if new_lines.is_empty() {
+        Vec::new()
+    } else {
+        if app.orders.get(scope, id).await.map_err(storage)?.is_none() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let products = catalog::products(&headers, scope).await?;
+        price_new_lines(&new_lines, &products).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?
+    };
+    let command = OrderMutation::Change {
+        input: &input,
+        priced: &priced,
+    };
+    let trace = traceparent(&headers).map(str::to_owned);
+    reply(
+        app.orders
+            .mutate(scope, id, command, trace)
+            .await
+            .map_err(storage)?,
+    )
+}
+
+async fn cancel(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    input: Result<Json<CancelOrder>, JsonRejection>,
+) -> Result<Json<OrderView>, StatusCode> {
+    let scope = scope(&app.auth, &headers, CANCEL)?;
+    let Json(input) = input.map_err(command_rejection)?;
+    if id.is_nil() || !input.well_formed() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let trace = traceparent(&headers).map(str::to_owned);
+    reply(
+        app.orders
+            .mutate(scope, id, OrderMutation::Cancel(&input), trace)
+            .await
+            .map_err(storage)?,
+    )
+}
+
+/// The order confirmation of a confirmed order at its current revision. Drafts have none.
+async fn pdf(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+    let scope = scope(&app.auth, &headers, READ)?;
+    if id.is_nil() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let saved = app
+        .orders
+        .get(scope, id)
+        .await
+        .map_err(storage)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let number = saved.document_number().ok_or(StatusCode::CONFLICT)?;
+    let order = saved.current();
+    if order.status() == Status::Draft {
+        return Err(StatusCode::CONFLICT);
+    }
+    let document = render_document(&Heading::order_confirmation(&number, &order), order.offer());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    let disposition = HeaderValue::try_from(format!(
+        "inline; filename=\"{number}-r{}.pdf\"",
+        order.revision()
+    ))
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    Ok((headers, document))
+}

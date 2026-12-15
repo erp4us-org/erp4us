@@ -31,7 +31,8 @@ pub(crate) fn sales_peer() -> io::Result<Option<Authority>> {
     }
 }
 
-/// The Sales order fields admission needs. Sales lines carry an exact quantity.
+/// The Sales order fields admission needs. Sales lines carry an exact quantity. Orders read
+/// before multi-line orders had one `line`.
 #[derive(Deserialize)]
 struct OrderSnapshot {
     id: Uuid,
@@ -39,7 +40,10 @@ struct OrderSnapshot {
     revision: u32,
     #[serde(default)]
     confirmation_event_id: Option<Uuid>,
-    line: OrderLine,
+    #[serde(default)]
+    lines: Vec<OrderLine>,
+    #[serde(default)]
+    line: Option<OrderLine>,
 }
 
 #[derive(Deserialize)]
@@ -52,8 +56,8 @@ struct OrderLine {
     shipment_terms: Option<String>,
 }
 
-/// Same bound the Sales client library applied to an order read.
-const ORDER_READ_MAX_BYTES: usize = 32 * 1024;
+/// An order of up to 50 lines.
+const ORDER_READ_MAX_BYTES: usize = 64 * 1024;
 
 fn eligible(
     snapshot: OrderSnapshot,
@@ -64,26 +68,32 @@ fn eligible(
     if snapshot.id != order {
         return Err(UNAVAILABLE);
     }
-    if snapshot.line.id != line {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    let lines = if snapshot.lines.is_empty() {
+        snapshot.line.into_iter().collect()
+    } else {
+        snapshot.lines
+    };
+    let found = lines
+        .into_iter()
+        .find(|saved| saved.id == line)
+        .ok_or(StatusCode::NOT_FOUND)?;
     let confirmation_event_id = match (
         snapshot.status.as_str(),
         snapshot.revision,
         snapshot.confirmation_event_id,
     ) {
-        ("confirmed", 2, Some(event)) if !event.is_nil() => event,
-        ("draft", 1, None) => return Err(StatusCode::CONFLICT),
+        ("confirmed", 2.., Some(event)) if !event.is_nil() => event,
+        ("draft" | "cancelled", _, _) => return Err(StatusCode::CONFLICT),
         _ => return Err(UNAVAILABLE),
     };
-    if snapshot.revision != revision || snapshot.line.shipment_terms.is_some() {
+    if snapshot.revision != revision || found.shipment_terms.is_some() {
         return Err(StatusCode::CONFLICT);
     }
     let item = netting::Item {
-        sku: snapshot.line.sku,
-        revision: Some(snapshot.line.product_revision),
+        sku: found.sku,
+        revision: Some(found.product_revision),
     };
-    let quantity = snapshot.line.quantity;
+    let quantity = found.quantity;
     let requested = crate::values::counted(&quantity, 1000).ok_or(UNAVAILABLE)?;
     if !item.valid() {
         return Err(UNAVAILABLE);
@@ -280,6 +290,33 @@ mod tests {
             .unwrap()
             .remove("confirmation_event_id");
         assert_eq!(read(&draft).err(), Some(StatusCode::CONFLICT));
+
+        // A multi-line order: the admitted line is found by ID at the current revision.
+        let other = Uuid::from_u128(7);
+        let mut order_lines = snapshot.clone();
+        let first = order_lines.as_object_mut().unwrap().remove("line").unwrap();
+        let mut second = first.clone();
+        second["id"] = json!(other);
+        second["quantity"] = json!({"value": "3", "unit": "EA"});
+        order_lines["lines"] = json!([second, first]);
+        order_lines["revision"] = 4.into();
+        let at = |value: &serde_json::Value, wanted: Uuid, revision: u32| {
+            eligible(
+                serde_json::from_value(value.clone()).unwrap(),
+                order,
+                wanted,
+                revision,
+            )
+        };
+        assert_eq!(at(&order_lines, line, 4).unwrap().requested, 10);
+        assert_eq!(at(&order_lines, other, 4).unwrap().requested, 3);
+        assert_eq!(
+            at(&order_lines, Uuid::from_u128(8), 4).err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(at(&order_lines, line, 2).err(), Some(StatusCode::CONFLICT));
+        order_lines["status"] = "cancelled".into();
+        assert_eq!(at(&order_lines, line, 4).err(), Some(StatusCode::CONFLICT));
     }
 
     #[tokio::test]

@@ -4,11 +4,10 @@
 
 use super::SavedOrder;
 use crate::{
-    delivery::ConfirmedOrder,
-    domain::{Unit, from_v1_pieces},
+    delivery::Outgoing,
+    domain::{Status, Unit, from_v1_pieces, v1_pieces},
 };
 use erp4us_identity::Scope;
-use erp4us_messaging::Envelope;
 use erp4us_values::Decimal;
 use uuid::Uuid;
 
@@ -55,7 +54,10 @@ impl VerifiedShipComplete {
         let confirmation = order.confirmation.as_ref()?;
         if confirmation.shipment_terms != Some(ShipmentTerms::ShipComplete)
             || order.shipment_terms != confirmation.shipment_terms
-            || !execution.matches_draft(&order.draft, &order.input)
+            || !order
+                .input
+                .as_ref()
+                .is_some_and(|input| execution.matches_draft(&order.draft, input))
         {
             return None;
         }
@@ -64,7 +66,7 @@ impl VerifiedShipComplete {
                 tenant_id: preview::TENANT,
                 organization_id: execution.organization(),
                 order_id: order.draft.id,
-                line_id: order.draft.confirmation_payload()?.line_id,
+                line_id: order.draft.single_line()?.id,
             },
             confirmation_event_id: confirmation.message_id,
         })
@@ -155,37 +157,50 @@ impl Request {
         {
             return Err(Reject::OrderLineNotFound);
         }
-        let confirmed = order
-            .draft
-            .confirmation_payload()
-            .ok_or(Reject::Unavailable)?;
-        if confirmed.line_id != self.line.line_id {
-            return Err(Reject::OrderLineNotFound);
-        }
+        let current = order.current();
+        let line = current
+            .offer()
+            .lines()
+            .iter()
+            .find(|line| line.id == self.line.line_id)
+            .ok_or(Reject::OrderLineNotFound)?;
         let confirmation = order
             .confirmation
             .as_ref()
             .ok_or(Reject::DispatchIneligible)?;
-        let source: Envelope<ConfirmedOrder> =
-            serde_json::from_str(&confirmation.envelope_json).map_err(|_| Reject::Unavailable)?;
-        source.validate().map_err(|_| Reject::Unavailable)?;
-        if order.schema_version != 1
+        let source = Outgoing::decode(&confirmation.envelope_json)
+            .ok()
+            .and_then(Outgoing::confirmation)
+            .ok_or(Reject::Unavailable)?;
+        if !matches!(order.schema_version, 1 | 2)
             || source.message_id != confirmation.message_id
             || source.timestamp != confirmation.confirmed_at
             || source.source_service != "erp4us.sales"
             || source.tenant_id != Some(self.line.tenant_id)
             || source.organization_id != Some(self.line.organization_id)
-            || source
-                .actor
-                .as_ref()
-                .is_none_or(|actor| actor.id != confirmation.confirmed_by)
-            || confirmation.expected_revision.checked_add(1) != Some(confirmed.revision)
-            || source.payload != confirmed
+            || source.order_id != order.draft.id
+            || source.actor_id.as_deref() != Some(confirmation.confirmed_by.as_str())
+            || confirmation.expected_revision.checked_add(1) != Some(source.revision)
         {
             return Err(Reject::Unavailable);
         }
-        if self.expected_revision != confirmed.revision {
+        if current.status() == Status::Cancelled {
+            return Err(Reject::DispatchIneligible);
+        }
+        // A change after confirmation is a new revision; the confirmed line no longer holds.
+        if current.revision() != source.revision || self.expected_revision != source.revision {
             return Err(Reject::OrderChanged);
+        }
+        let confirmed = source
+            .lines
+            .into_iter()
+            .find(|confirmed| confirmed.line_id == line.id)
+            .ok_or(Reject::Unavailable)?;
+        if confirmed.sku != line.sku()
+            || confirmed.product_revision != line.product_revision()
+            || &confirmed.quantity != line.quantity()
+        {
+            return Err(Reject::Unavailable);
         }
         if !terms.is_some_and(|term| {
             term.line == self.line && term.confirmation_event_id == confirmation.message_id
@@ -194,7 +209,9 @@ impl Request {
         }
         // No earlier intent exists and this preview has no split shipment.
         // The immutable confirmed quantity is therefore all outstanding demand.
-        let outstanding = from_v1_pieces(&confirmed.pieces).ok_or(Reject::Unavailable)?;
+        let outstanding = v1_pieces(&confirmed.quantity)
+            .and_then(|pieces| from_v1_pieces(&pieces))
+            .ok_or(Reject::Unavailable)?;
         if self.pieces != outstanding.value {
             return Err(Reject::ShipCompleteRequired);
         }
@@ -204,7 +221,7 @@ impl Request {
             confirmation_event_id: confirmation.message_id,
             sku: confirmed.sku,
             product_revision: confirmed.product_revision,
-            unit: confirmed.unit,
+            unit: Unit::Each,
         }))
     }
 

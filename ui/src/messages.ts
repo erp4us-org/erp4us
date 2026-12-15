@@ -82,6 +82,7 @@ const en = {
   salesActions: 'Actions',
   salesStatusDraft: 'Draft',
   salesStatusConfirmed: 'Confirmed',
+  salesStatusCancelled: 'Cancelled',
   salesReviewConfirmation: 'Review confirmation',
   salesConfirmationHelp:
     'Confirmation commits the saved commercial terms. Check the reservation separately for available stock.',
@@ -445,6 +446,7 @@ const de: typeof en = {
   salesActions: 'Aktionen',
   salesStatusDraft: 'Entwurf',
   salesStatusConfirmed: 'Bestätigt',
+  salesStatusCancelled: 'Storniert',
   salesReviewConfirmation: 'Bestätigung prüfen',
   salesConfirmationHelp:
     'Die Bestätigung macht die gespeicherten Konditionen verbindlich. Verfügbaren Bestand siehst du separat in der Reservierung.',

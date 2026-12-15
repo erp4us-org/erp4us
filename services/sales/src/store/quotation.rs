@@ -1,8 +1,8 @@
 use super::{SavedOrder, Sequence, Store, duplicate_key, order_filter, scoped};
 use crate::{
     domain::{
-        CommercialSnapshot, Draft, Heading, LegacyOfferInput, OfferInput, QuotationSource,
-        QuoteOffer, render_quotation, stored,
+        Draft, Heading, LegacyOfferInput, Offer, OfferInput, QuotationSource, render_document,
+        stored, valid_delivery_date,
     },
     quotation::{
         Change, Conversion, ConversionView, ConvertQuotation, CustomerDecision, Decision, Issuance,
@@ -33,10 +33,8 @@ pub(crate) struct SavedQuotation {
     revision: u32,
     #[serde(deserialize_with = "stored::<_, OfferInput, LegacyOfferInput>")]
     original_input: OfferInput,
-    #[serde(deserialize_with = "stored::<_, QuoteOffer, CommercialSnapshot>")]
-    original_offer: QuoteOffer,
-    #[serde(deserialize_with = "stored::<_, QuoteOffer, CommercialSnapshot>")]
-    offer: QuoteOffer,
+    original_offer: Offer,
+    offer: Offer,
     #[serde(skip_serializing_if = "Option::is_none")]
     issuance: Option<Issuance>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,6 +52,8 @@ struct SavedConversion {
     expected_revision: u32,
     converted_by: String,
     converted_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_date: Option<String>,
 }
 
 impl SavedQuotation {
@@ -102,14 +102,14 @@ impl SavedQuotation {
     /// snapshot is frozen, so every read renders the same bytes.
     pub(crate) fn document(&self) -> Option<(&str, Vec<u8>)> {
         let issuance = self.issuance.as_ref()?;
-        let heading = Heading {
-            number: &issuance.quotation_number,
-            issued_at: &issuance.issued_at,
-            valid_until: &issuance.valid_until,
-        };
+        let heading = Heading::quotation(
+            &issuance.quotation_number,
+            &issuance.issued_at,
+            &issuance.valid_until,
+        );
         Some((
             &issuance.quotation_number,
-            render_quotation(&heading, &self.offer),
+            render_document(&heading, &self.offer),
         ))
     }
 
@@ -216,7 +216,7 @@ impl Store {
         scope: Scope,
         id: Uuid,
         input: &OfferInput,
-        offer: QuoteOffer,
+        offer: Offer,
     ) -> Result<Option<Quotation>, Error> {
         let now = OffsetDateTime::now_utc();
         let recorded_at = timestamp(now)?;
@@ -276,7 +276,7 @@ impl Store {
         scope: Scope,
         id: Uuid,
         revision: u32,
-        offer: QuoteOffer,
+        offer: Offer,
     ) -> Result<Change<Quotation>, Error> {
         let mut filter = revision_filter(scope, id, revision);
         filter.insert("issuance", doc! { "$exists": false });
@@ -474,6 +474,7 @@ impl Store {
                 || conversion.command_id != input.command_id
                 || conversion.expected_revision != input.expected_revision
                 || conversion.order_id != input.order_id
+                || conversion.delivery_date != input.delivery_date
             {
                 return Ok(Change::Conflict);
             }
@@ -489,6 +490,13 @@ impl Store {
         if saved.revision != input.expected_revision || saved.status(now)? != Status::Accepted {
             return Ok(Change::Conflict);
         }
+        if input
+            .delivery_date
+            .as_deref()
+            .is_some_and(|date| !valid_delivery_date(date, now.date()))
+        {
+            return Ok(Change::Rejected);
+        }
         let issuance = saved
             .issuance
             .ok_or_else(|| Error::custom("Accepted quotation has no issuance"))?;
@@ -498,23 +506,21 @@ impl Store {
             expected_revision: input.expected_revision,
             converted_by: actor,
             converted_at: timestamp(now)?,
+            delivery_date: input.delivery_date.clone(),
         };
-        // Orders stay single-line until #638.
-        let Some(offer) = saved.offer.order_snapshot() else {
-            return Ok(Change::Rejected);
-        };
-        let order_input = offer.order_input(input.order_id);
+        // Every line, price, discount and total comes from the accepted snapshot.
         let order = Draft::from_quotation(
             input.order_id,
-            offer,
+            &saved.offer,
             conversion.converted_at.clone(),
             QuotationSource {
                 id,
                 quotation_number: issuance.quotation_number,
                 accepted_revision: input.expected_revision,
             },
+            input.delivery_date.clone(),
         );
-        let order = SavedOrder::new(scope, order_input, order);
+        let order = SavedOrder::converted(scope, order);
         // Write the quote first so simultaneous conversions contend on the
         // same document. If order insertion fails, Mongo rolls both writes back.
         let result = self.quotations.update_one(revision_filter(scope, id, saved.revision),
@@ -605,7 +611,6 @@ mod tests {
             actor,
         };
         assert!(saved.document().is_none(), "drafts have no document");
-        assert!(saved.offer.order_snapshot().is_some());
         let view = serde_json::to_value(saved.create_retry(scope, &retry).unwrap()).unwrap();
         let line = &view["offer"]["lines"][0];
         assert_eq!(line["quantity"], json!({"value": "3", "unit": "EA"}));

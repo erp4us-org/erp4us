@@ -2,6 +2,7 @@ mod catalog;
 mod delivery;
 mod directory;
 mod domain;
+mod order;
 #[cfg(feature = "preview-execution-proof")]
 mod preview;
 mod quotation;
@@ -15,7 +16,7 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use domain::{CreateDraft, Draft};
+use domain::{CreateDraft, Draft, OrderView};
 use erp4us_identity::{Auth, Denial, Scope};
 use erp4us_owner_http::set_no_store_bearer_headers;
 use erp4us_service_runtime::{
@@ -48,7 +49,7 @@ struct PageQuery {
 
 #[derive(Serialize)]
 struct Page {
-    items: Vec<Draft>,
+    items: Vec<OrderView>,
     next_after: Option<Uuid>,
 }
 
@@ -75,7 +76,7 @@ async fn create(
     State(app): State<Sales>,
     headers: HeaderMap,
     input: Result<Json<CreateDraft>, JsonRejection>,
-) -> Result<(StatusCode, Json<Draft>), StatusCode> {
+) -> Result<(StatusCode, Json<OrderView>), StatusCode> {
     let scope = scope(&app.auth, &headers, CREATE)?;
     let Json(input) = input.map_err(command_rejection)?;
     #[cfg(not(feature = "preview-execution-proof"))]
@@ -143,7 +144,7 @@ async fn confirm(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     input: Result<Json<ConfirmOrder>, JsonRejection>,
-) -> Result<(HeaderMap, Json<Draft>), StatusCode> {
+) -> Result<(HeaderMap, Json<OrderView>), StatusCode> {
     let scope = scope(&app.auth, &headers, CONFIRM)?;
     let Json(input) = input.map_err(command_rejection)?;
     if id.is_nil() || input.command_id.is_nil() || input.expected_revision == 0 {
@@ -181,7 +182,7 @@ fn retry(
     old: SavedOrder,
     scope: Scope,
     input: &CreateDraft,
-) -> Result<(StatusCode, Json<Draft>), StatusCode> {
+) -> Result<(StatusCode, Json<OrderView>), StatusCode> {
     if old.is_retry(scope, input) {
         Ok((StatusCode::OK, Json(old.draft_view())))
     } else {
@@ -193,7 +194,7 @@ async fn detail(
     State(app): State<Sales>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<Draft>, StatusCode> {
+) -> Result<Json<OrderView>, StatusCode> {
     let scope = scope(&app.auth, &headers, READ)?;
     if id.is_nil() {
         return Err(StatusCode::BAD_REQUEST);
@@ -337,6 +338,7 @@ async fn serve() -> io::Result<()> {
             get(check_order_document_attachment),
         )
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
+        .merge(order::router())
         .route("/v1/sales/order-directory", get(directory::list))
         .route(
             "/v1/sales/order-directory/combined",

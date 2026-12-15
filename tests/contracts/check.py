@@ -833,7 +833,70 @@ def check_sales_values(sales):
                          ("unit_price", {**line["unit_price"], "per": {"value": "10", "unit": "EA"}})):
         assert not order.is_valid({**example["order"], "line": {**line, field: value}})
     assert not order.is_valid({**example["order"], "total": "7471.50"})
+    check_sales_order_changes(sales)
     check_sales_quotations(sales)
+
+
+def check_sales_order_changes(sales):
+    """A multi-line order, its change and cancellation, and the order events they publish."""
+    path = ROOT / "openapi/sales-v1.yaml"
+    example = load(ROOT / "examples/sales/order-change-v1.json")
+    order = api_validator(sales, "Order", path=path)
+    change = api_validator(sales, "ChangeOrder", path=path)
+    cancel = api_validator(sales, "CancelOrder", path=path)
+    for state in ("confirmed", "changed", "cancelled"):
+        order.validate(example[state])
+        assert "line" not in example[state]
+    change.validate(example["change"])
+    cancel.validate(example["cancel"])
+    confirmed, changed, cancelled = example["confirmed"], example["changed"], example["cancelled"]
+    assert (confirmed["revision"], changed["revision"], cancelled["revision"]) == (2, 3, 4)
+    assert example["change"]["expected_revision"] == confirmed["revision"]
+    assert example["cancel"]["expected_revision"] == changed["revision"]
+    assert changed["delivery_date"] == example["change"]["delivery_date"]
+    assert cancelled["cancellation"]["reason"] == example["cancel"]["reason"]
+    assert not order.is_valid({**cancelled, "status": "confirmed"})
+    assert not order.is_valid({**confirmed, "status": "draft"})
+    assert not order.is_valid({**confirmed, "lines": []})
+    assert not order.is_valid({**confirmed, "lines": confirmed["lines"] * 26})
+    assert not order.is_valid({**confirmed, "delivery_date": "15.01.2027"})
+    for invalid in ({"delivery_date": "2027-02-30"}, {}, {"lines": []},
+                    {"lines": [{"id": confirmed["lines"][0]["id"]}]},
+                    {"lines": [{"id": confirmed["lines"][0]["id"], "sku": "NM-1000",
+                                "quantity": {"value": "1", "unit": "EA"}}]},
+                    {"status": "confirmed"}):
+        assert not change.is_valid({**{key: example["change"][key] for key in ("command_id", "expected_revision")},
+                                    **invalid}), invalid
+    for reason in ("", " padded", "line\nbreak", "x" * 501):
+        assert not cancel.is_valid({**example["cancel"], "reason": reason}), reason
+
+    def wire_lines(snapshot):
+        return [{"lineId": line["id"], "sku": line["sku"], "productRevision": line["product_revision"],
+                 "quantity": line["quantity"]} for line in snapshot["lines"]]
+
+    events = {}
+    for name, schema, snapshot in (("confirmed-v2", "nats-sales-order-confirmed-v2.json", confirmed),
+                                   ("changed-v1", "nats-sales-order-changed-v1.json", changed),
+                                   ("cancelled-v1", "nats-sales-order-cancelled-v1.json", cancelled)):
+        event = load(ROOT / f"examples/nats/sales-order-{name}.json")
+        wire = validator(schema)
+        wire.validate(event)
+        payload = event["payload"]
+        assert payload["orderId"] == snapshot["id"] and payload["revision"] == snapshot["revision"]
+        # A cancellation carries the lines the order had before.
+        assert payload["lines"] == wire_lines(changed if name == "cancelled-v1" else snapshot)
+        for bad in ({"lines": []}, {"lines": payload["lines"] * 26}, {"revision": 1},
+                    {"lines": [{**payload["lines"][0], "quantity": {"value": "0", "unit": "EA"}}]},
+                    {"lines": [{**payload["lines"][0], "quantity": {"value": "1", "unit": "KG"}}]},
+                    {"lines": [{**payload["lines"][0], "pieces": "1"}]}):
+            assert not wire.is_valid({**event, "payload": {**payload, **bad}}), (name, bad)
+        events[name] = event
+    assert events["confirmed-v2"]["messageId"] == confirmed["confirmation_event_id"]
+    assert events["confirmed-v2"]["payload"]["deliveryDate"] == confirmed["delivery_date"]
+    assert events["cancelled-v1"]["payload"]["reason"] == example["cancel"]["reason"]
+    assert not validator("nats-sales-order-confirmed-v1.json").is_valid(events["confirmed-v2"])
+    assert not validator("nats-sales-order-confirmed-v2.json").is_valid(
+        load(ROOT / "examples/nats/sales-order-confirmed-v1.json"))
 
 
 def check_sales_quotations(sales):
