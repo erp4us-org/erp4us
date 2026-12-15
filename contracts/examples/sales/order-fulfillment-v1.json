@@ -1,0 +1,153 @@
+{
+  "order": {
+    "id": "5f2c8e1a-9d4b-4c6e-a3f7-1b2d4e6f8a10",
+    "status": "confirmed",
+    "revision": 2,
+    "created_at": "2026-12-01T09:00:00Z",
+    "customer": {
+      "id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+      "revision": 1,
+      "code": "CUS-SYNTH",
+      "name": "Synthetic Customer",
+      "profile": {
+        "contact": "Synthetic Buyer",
+        "address": {
+          "street": "Example 1",
+          "postal_code": "10115",
+          "city": "Berlin",
+          "country": "DE"
+        },
+        "delivery_address": {
+          "street": "Example 1",
+          "postal_code": "10115",
+          "city": "Berlin",
+          "country": "DE"
+        },
+        "payment_days": 30,
+        "currency": "EUR",
+        "language": "de"
+      }
+    },
+    "lines": [
+      {
+        "id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+        "sku": "NM-1000",
+        "product_revision": "A",
+        "name": "Synthetic module",
+        "quantity": {
+          "value": "3",
+          "unit": "EA"
+        },
+        "unit_price": {
+          "amount": "2490.5",
+          "currency": "EUR",
+          "per": {
+            "value": "1",
+            "unit": "EA"
+          }
+        },
+        "net": {
+          "amount": "7471.50",
+          "currency": "EUR"
+        }
+      }
+    ],
+    "currency": "EUR",
+    "subtotal": {
+      "amount": "7471.50",
+      "currency": "EUR"
+    },
+    "total": {
+      "amount": "7471.50",
+      "currency": "EUR"
+    },
+    "confirmed_at": "2026-12-01T09:05:00Z",
+    "confirmation_event_id": "3d1c7f0a-5b2e-4c8d-9e6f-1a2b3c4d5e6f",
+    "line": {
+      "id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+      "sku": "NM-1000",
+      "product_revision": "A",
+      "name": "Synthetic module",
+      "quantity": {
+        "value": "3",
+        "unit": "EA"
+      },
+      "unit_price": {
+        "amount": "2490.5",
+        "currency": "EUR",
+        "per": {
+          "value": "1",
+          "unit": "EA"
+        }
+      },
+      "net": {
+        "amount": "7471.50",
+        "currency": "EUR"
+      }
+    },
+    "delivery_date": "2027-01-10",
+    "fulfillment": {
+      "status": "partly_shipped",
+      "lines": [
+        {
+          "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+          "ordered": {
+            "value": "3",
+            "unit": "EA"
+          },
+          "shipped": {
+            "value": "2",
+            "unit": "EA"
+          },
+          "open": {
+            "value": "1",
+            "unit": "EA"
+          }
+        }
+      ],
+      "shipments": [
+        {
+          "shipment_id": "e1f3a5c7-9b2d-4f6a-8c0e-1d3f5a7b9c65",
+          "delivery_note_number": "DN-00000001",
+          "shipped_at": "2027-01-06T14:00:00Z",
+          "lines": [
+            {
+              "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+              "sku": "NM-1000",
+              "product_revision": "A",
+              "quantity": {
+                "value": "1",
+                "unit": "EA"
+              },
+              "shipped_total": {
+                "value": "1",
+                "unit": "EA"
+              }
+            }
+          ]
+        },
+        {
+          "shipment_id": "a4c6e8f0-1b3d-4f5a-9c7e-2d4f6a8b0c43",
+          "delivery_note_number": "DN-00000002",
+          "shipped_at": "2027-01-08T09:15:00Z",
+          "lines": [
+            {
+              "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
+              "sku": "NM-1000",
+              "product_revision": "A",
+              "quantity": {
+                "value": "1",
+                "unit": "EA"
+              },
+              "shipped_total": {
+                "value": "2",
+                "unit": "EA"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "delivery_note_number": "DN-00000002"
+}

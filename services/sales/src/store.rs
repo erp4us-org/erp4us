@@ -2,7 +2,7 @@ use crate::{
     delivery::{self, OrderCancelled, OrderChanged, OrderConfirmed, Outgoing},
     domain::{
         CancelOrder, ChangeOrder, CreateDraft, Draft, LegacyCreateDraft, Line, OrderView, Rejected,
-        ShipmentTerms, Status, stored,
+        Shipment, ShipmentTerms, Status, stored,
     },
 };
 use erp4us_identity::Scope;
@@ -56,6 +56,10 @@ pub(crate) struct SavedOrder {
     /// Outbox for change and cancellation events, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     events: Vec<OutboxEvent>,
+    /// Shipments Inventory reported, in the order they arrived. An order with one cannot
+    /// change any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shipments: Vec<Shipment>,
 }
 
 fn stored_input<'de, D: Deserializer<'de>>(value: D) -> Result<Option<CreateDraft>, D::Error> {
@@ -249,6 +253,7 @@ impl SavedOrder {
             confirmation: None,
             commands: Vec::new(),
             events: Vec::new(),
+            shipments: Vec::new(),
         }
     }
 
@@ -294,7 +299,7 @@ impl SavedOrder {
     }
 
     pub(crate) fn view(self) -> OrderView {
-        self.current().with_shipment_terms(self.terms()).into_view()
+        self.current_view()
     }
 
     pub(crate) fn draft_view(self) -> OrderView {
@@ -367,8 +372,23 @@ impl SavedOrder {
     }
 
     fn current_view(&self) -> OrderView {
-        self.current().with_shipment_terms(self.terms()).into_view()
+        self.current()
+            .with_shipment_terms(self.terms())
+            .into_view()
+            .with_shipments(&self.shipments)
     }
+}
+
+/// What recording a shipment from Inventory did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Shipped {
+    Recorded,
+    /// Recorded before with the same content.
+    Unchanged,
+    /// No such order, or a draft: Inventory ships confirmed orders only.
+    Missing,
+    /// The shipment ID was recorded with another content.
+    Conflict,
 }
 
 /// A change or cancel command for [`Store::mutate`].
@@ -813,7 +833,7 @@ impl Store {
         if before.revision() != command.expected_revision() {
             return Ok(Mutation::Conflict);
         }
-        if self.dispatched(session, scope, id).await? {
+        if !order.shipments.is_empty() || self.dispatched(session, scope, id).await? {
             return Ok(Mutation::Rejected);
         }
         let now = OffsetDateTime::now_utc();
@@ -846,6 +866,51 @@ impl Store {
             .await?
             .ok_or_else(|| Error::custom("Sales order changed during the command"))?;
         Ok(Mutation::Saved(Box::new(saved.view())))
+    }
+
+    /// Records a shipment Inventory reported for an order, once per shipment ID.
+    pub(crate) async fn record_shipment(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        shipment: &Shipment,
+    ) -> Result<Shipped, Error> {
+        let filter = order_filter(scope, id);
+        let Some(order) = self.orders.find_one(filter.clone()).await? else {
+            return Ok(Shipped::Missing);
+        };
+        if let Some(known) = order
+            .shipments
+            .iter()
+            .find(|known| known.shipment_id == shipment.shipment_id)
+        {
+            return Ok(if known == shipment {
+                Shipped::Unchanged
+            } else {
+                Shipped::Conflict
+            });
+        }
+        if order.current().status() == Status::Draft {
+            return Ok(Shipped::Missing);
+        }
+        let mut guarded = filter;
+        guarded.insert(
+            "shipments.shipment_id",
+            doc! {"$ne": shipment.shipment_id.to_string()},
+        );
+        let result = self
+            .orders
+            .update_one(
+                guarded,
+                doc! {"$push": {"shipments": bson::to_document(shipment).map_err(Error::custom)?}},
+            )
+            .await?;
+        if result.matched_count != 1 {
+            return Err(Error::custom(
+                "Sales order changed while recording a shipment",
+            ));
+        }
+        Ok(Shipped::Recorded)
     }
 
     /// Whether a dispatch was requested for any line of the order.

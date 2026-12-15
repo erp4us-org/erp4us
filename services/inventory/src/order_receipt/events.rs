@@ -459,21 +459,29 @@ pub(crate) async fn consume(warehouse: Warehouse) -> io::Result<()> {
     Err(io::Error::other("Inventory purchase order consumer ended"))
 }
 
-/// Publishes the receipt events of the warehouse tenant.
+/// Publishes the receipt and shipment events of the warehouse tenant.
 pub(crate) async fn relay(warehouse: Warehouse) -> io::Result<()> {
     let db = preview::open().await?;
     super::indexes(&db).await.map_err(unavailable)?;
+    crate::shipment::indexes(&db).await.map_err(unavailable)?;
     let broker = connect("inventory_relay", "_INBOX.inventory-relay", true).await?;
     let jetstream = broker.jetstream(PUBLISH_TIMEOUT);
     let idle = Duration::from_millis(300);
     let mut backoff = idle;
     loop {
         let result: Result<bool, &'static str> = async {
+            let shipped = crate::shipment::events::relay_next(
+                &db,
+                &jetstream,
+                warehouse.tenant,
+                PUBLISH_TIMEOUT,
+            )
+            .await?;
             let Some(order) = super::next_event(&db, warehouse.tenant)
                 .await
                 .map_err(|_| "read")?
             else {
-                return Ok(false);
+                return Ok(shipped);
             };
             let pending = order
                 .events
@@ -507,7 +515,10 @@ pub(crate) async fn relay(warehouse: Warehouse) -> io::Result<()> {
                 sleep(idle).await;
             }
             Err(stage) => {
-                tracing::warn!(stage, "Inventory receipt outbox pending; backing off");
+                tracing::warn!(
+                    stage,
+                    "Inventory receipt or shipment outbox pending; backing off"
+                );
                 sleep(backoff).await;
                 backoff = (backoff * 2).min(PUBLISH_TIMEOUT);
             }

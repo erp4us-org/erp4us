@@ -6,10 +6,14 @@ use uuid::Uuid;
 mod change;
 mod document;
 mod offer;
+mod shipment;
 
 pub(crate) use change::{CancelOrder, ChangeOrder, Rejected, price_new_lines};
-pub(crate) use document::{Heading, render as render_document};
+pub(crate) use document::{Heading, render as render_document, render_delivery_note};
 pub(crate) use offer::{LegacyOfferInput, LineInput, MAX_LINES, Offer, OfferInput};
+pub(crate) use shipment::{
+    DeliveryNote, Fulfillment, Shipment, ShippedLine, delivery_note, fulfillment,
+};
 
 /// Sales prices and counts whole pieces only.
 const EACH: &str = "EA";
@@ -380,11 +384,19 @@ pub(crate) struct OrderView {
     /// Deprecated: the only line of a single-line order, for readers of the one-line shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<Line>,
+    /// Shipped and open quantities of a confirmed order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fulfillment: Option<Fulfillment>,
 }
 
 impl OrderView {
     pub(crate) fn id(&self) -> Uuid {
         self.order.id
+    }
+
+    pub(crate) fn with_shipments(mut self, shipments: &[Shipment]) -> Self {
+        self.fulfillment = fulfillment(&self.order, shipments);
+        self
     }
 }
 
@@ -664,7 +676,11 @@ impl Draft {
 
     pub(crate) fn into_view(self) -> OrderView {
         let line = self.single_line().cloned();
-        OrderView { order: self, line }
+        OrderView {
+            order: self,
+            line,
+            fulfillment: None,
+        }
     }
 }
 
@@ -797,6 +813,25 @@ mod tests {
         for field in ["quantity", "unit_price", "net"] {
             assert_eq!(line[field], example["order"]["line"][field], "{field}");
         }
+    }
+
+    #[test]
+    fn matches_the_published_fulfillment_example() {
+        let example: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/examples/sales/order-fulfillment-v1.json"
+        ))
+        .unwrap();
+        let mut stored = example["order"].clone();
+        let fields = stored.as_object_mut().unwrap();
+        fields.remove("line");
+        let fulfillment = fields.remove("fulfillment").unwrap();
+        let shipments: Vec<Shipment> =
+            serde_json::from_value(fulfillment["shipments"].clone()).unwrap();
+        let order: Draft = serde_json::from_value(stored).unwrap();
+        assert_eq!(
+            serde_json::to_value(order.into_view().with_shipments(&shipments)).unwrap(),
+            example["order"]
+        );
     }
 
     #[derive(Deserialize)]

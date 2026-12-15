@@ -22,6 +22,7 @@ services:
       DEV_NATS_PROCUREMENT_PASSWORD: "\"${DEV_NATS_PROCUREMENT_PASSWORD:?Generate a local Procurement consumer password}\""
       DEV_NATS_PROCUREMENT_RELAY_PASSWORD: "\"${DEV_NATS_PROCUREMENT_RELAY_PASSWORD:?Generate a local Procurement relay password}\""
       DEV_NATS_INVENTORY_RELAY_PASSWORD: "\"${DEV_NATS_INVENTORY_RELAY_PASSWORD:?Generate a local Inventory relay password}\""
+      DEV_NATS_SALES_INVENTORY_PASSWORD: "\"${DEV_NATS_SALES_INVENTORY_PASSWORD:?Generate a local Sales shipment consumer password}\""
     volumes:
       - ./infrastructure/compose/article-nats.conf:/etc/nats/article-nats.conf:ro
       - jetstream-data:/data

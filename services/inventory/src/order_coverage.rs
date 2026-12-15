@@ -67,7 +67,8 @@ fn count(row: &Document, field: &str) -> Option<i32> {
 /// One open reservation row as a coverage line. Released rows (removed or cancelled lines)
 /// are not part of the order any more and give `Ok(None)`.
 fn line(row: &Document, balance: Option<&Document>) -> Result<Option<Line>, ()> {
-    if row.contains_key("cancellation") {
+    // A fully shipped line needs nothing more.
+    if row.contains_key("cancellation") || row.get_i32("requested") == Ok(0) {
         return Ok(None);
     }
     let stock = row.get_document("stock").map_err(|_| ())?;

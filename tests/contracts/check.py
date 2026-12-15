@@ -1410,6 +1410,68 @@ def check_goods_receipt(inventory):
     assert {"get"} <= set(paths["/v1/inventory/article-stock"])
 
 
+def check_shipment(inventory, sales):
+    """Shipments of Sales orders across Inventory (stock booked out) and Sales (shipped and open)."""
+    inventory_path, sales_path = ROOT / "openapi/inventory-v1.yaml", ROOT / "openapi/sales-v1.yaml"
+    ship = api_validator(inventory, "ShipSalesOrder", path=inventory_path)
+    shipment = api_validator(inventory, "Shipment", path=inventory_path)
+    shipments = api_validator(inventory, "SalesOrderShipments", path=inventory_path)
+    order = api_validator(sales, "Order", path=sales_path)
+    example = load(ROOT / "examples/inventory/shipment-v1.json")
+    sold = load(ROOT / "examples/sales/order-fulfillment-v1.json")["order"]
+    recorded = load(ROOT / "examples/nats/inventory-shipment-recorded-v1.json")
+    recorded_wire = validator("nats-inventory-shipment-recorded-v1.json")
+    ship.validate(example["ship"])
+    shipment.validate(example["shipment"])
+    shipments.validate(example["order_shipments"])
+    order.validate(sold)
+    recorded_wire.validate(recorded)
+
+    # One shipment across both owners: what Inventory booked out is what Sales shows.
+    sent = recorded["payload"]
+    assert example["shipment"]["shipment_id"] == example["ship"]["command_id"] == sent["shipmentId"]
+    assert example["shipment"]["delivery_note_number"] == sent["deliveryNoteNumber"]
+    assert example["shipment"]["sales_order_id"] == sent["salesOrderId"] == sold["id"]
+    assert example["order_shipments"]["shipments"][-1] == example["shipment"]
+    for line, wire in zip(example["shipment"]["lines"], sent["lines"]):
+        assert (line["line_id"], line["quantity"], line["shipped_total"]) == (
+            wire["lineId"], wire["quantity"], wire["shippedTotal"])
+    fulfillment = sold["fulfillment"]
+    assert [row["delivery_note_number"] for row in fulfillment["shipments"]] == [
+        row["delivery_note_number"] for row in example["order_shipments"]["shipments"]]
+    count = lambda quantity: int(quantity["value"])
+    for line in example["order_shipments"]["lines"]:
+        assert count(line["ordered"]) == count(line["shipped"]) + count(line["ready"]) + count(line["outstanding"])
+    for line, ordered in zip(fulfillment["lines"], sold["lines"]):
+        assert line["ordered"] == ordered["quantity"]
+        assert count(line["open"]) == count(line["ordered"]) - count(line["shipped"])
+        shipped = [count(row["shipped_total"]) for s in fulfillment["shipments"] for row in s["lines"]
+                   if row["line_id"] == line["line_id"]]
+        assert count(line["shipped"]) == max(shipped, default=0)
+    assert fulfillment["status"] == "partly_shipped"
+
+    # Values keep their exact shapes; unknown fields and client scope are rejected.
+    line = example["ship"]["lines"][0]
+    for bad in ({"quantity": {"value": "0", "unit": "EA"}}, {"quantity": {"value": "1.5", "unit": "EA"}},
+                {"quantity": {"value": "1", "unit": "KG"}}, {"quantity": "1"}, {"extra": 1}):
+        assert not ship.is_valid({**example["ship"], "lines": [{**line, **bad}]}), bad
+    for bad in ({"lines": []}, {"tenant_id": str(uuid4())}, {"command_id": "x"}):
+        assert not ship.is_valid({**example["ship"], **bad}), bad
+    assert not shipment.is_valid({**example["shipment"], "delivery_note_number": "SO-00000001"})
+    for bad in ({"status": "delivered"}, {"lines": []}, {"extra": 1}):
+        assert not order.is_valid({**sold, "fulfillment": {**fulfillment, **bad}}), bad
+    wire_line = sent["lines"][0]
+    for bad in ({"quantity": {"value": "0", "unit": "EA"}}, {"shippedTotal": {"value": "1", "unit": "KG"}}):
+        assert not recorded_wire.is_valid({**recorded, "payload": {**sent, "lines": [{**wire_line, **bad}]}})
+    assert not recorded_wire.is_valid({**recorded, "payload": {**sent, "deliveryNoteNumber": "DN-1"}})
+    assert not recorded_wire.is_valid({**recorded, "sourceService": "erp4us.sales"})
+    assert len(json.dumps(recorded).encode()) < 64 * 1024
+    post = inventory["paths"]["/v1/inventory/sales-orders/{order_id}/shipments"]["post"]["responses"]
+    assert {"200", "201", "404", "409", "422"} <= set(post)
+    note = sales["paths"]["/v1/sales/orders/{id}/shipments/{shipment_id}/delivery-note"]["get"]
+    assert "application/pdf" in note["responses"]["200"]["content"]
+
+
 def receipt_line_ids(receipt):
     return [line["line_id"] for line in receipt["lines"]]
 
@@ -1520,6 +1582,7 @@ check_sales_values(sales_api)
 check_receipt_contracts(procurement_api, inventory_api)
 check_order_purchasing(procurement_api, inventory_api)
 check_goods_receipt(inventory_api)
+check_shipment(inventory_api, sales_api)
 supply_path = procurement_api["paths"][
     "/v1/procurement/proposals/by-plan/{plan_id}/purchase-orders/expected-supply"
 ]

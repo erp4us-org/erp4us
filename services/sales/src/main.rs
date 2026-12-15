@@ -6,6 +6,7 @@ mod order;
 #[cfg(feature = "preview-execution-proof")]
 mod preview;
 mod quotation;
+mod shipment;
 mod store;
 
 use axum::{
@@ -254,6 +255,8 @@ async fn main() -> io::Result<()> {
     match env::args().nth(1).as_deref() {
         None => serve().await,
         Some("relay") => delivery::relay(open_orders().await?).await,
+        Some("provision-shipments") => shipment::provision().await,
+        Some("consume-shipments") => shipment::consume(open_orders().await?).await,
         #[cfg(feature = "preview-execution-proof")]
         Some(role @ ("execution-provision" | "dispatch-relay" | "dispatch-result-worker")) => {
             let execution = preview::Execution::configured()?.ok_or_else(|| {
@@ -339,6 +342,7 @@ async fn serve() -> io::Result<()> {
         )
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
         .merge(order::router())
+        .merge(shipment::router())
         .route("/v1/sales/order-directory", get(directory::list))
         .route(
             "/v1/sales/order-directory/combined",
