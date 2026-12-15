@@ -4,7 +4,7 @@ import json
 from uuid import uuid4
 
 from identity_fixture import ACTOR, OTHER_ORGANIZATION, TENANT, token
-from smoke import request, wait_until_ready
+from smoke import is_problem, request, wait_until_ready
 
 
 def call(path, command=None, **options):
@@ -101,6 +101,18 @@ def main():
     assert status == 200 and machine["commercial"]["kind"] == "machine"
     status, _, renamed = call(f"{machine_path}/rename", {"name": "Synthetic pick cell", "expectedRevision": 2})
     assert status == 200 and renamed["commercial"] == machine["commercial"]
+
+    # A service is sold per hour and never bought.
+    service = register_article("Synthetic commissioning")
+    service_path = f"/v1/articles/{service['id']}/set-commercial"
+    hourly = price("95", unit="H")
+    for invalid in ({"sales_price": price("95")},
+                    {"sales_price": hourly,
+                     "preferred_supplier": {"partner_id": supplier, "lead_time_days": 1}}):
+        status, _, problem = call(service_path, {"expected_revision": 1, "kind": "service", **invalid})
+        assert status == 422 and is_problem(problem, 422), (status, problem)
+    status, _, service = call(service_path, {"expected_revision": 1, "kind": "service", "sales_price": hourly})
+    assert status == 200 and service["commercial"]["sales_price"] == hourly, service
 
     # Each company keeps its own facts for its own Articles and suppliers.
     own = register_article("Synthetic guide carriage", **foreign)

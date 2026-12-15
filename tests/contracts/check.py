@@ -2411,7 +2411,7 @@ commercial_article = {
                    "updated_at": "2026-12-14T09:00:00Z", "updated_by": str(uuid4())},
 }
 article_validator.validate(commercial_article)
-assert not article_validator.is_valid({**commercial_article, "commercial": {"kind": "service"}})
+assert not article_validator.is_valid({**commercial_article, "commercial": {"kind": "tool"}})
 
 additive = deepcopy(article_schema)
 additive["properties"]["description"] = {"type": "string"}
