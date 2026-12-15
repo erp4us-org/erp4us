@@ -889,9 +889,12 @@ def check_sales_order_changes(sales):
         assert payload["orderId"] == snapshot["id"] and payload["revision"] == snapshot["revision"]
         # A cancellation carries the lines the order had before.
         assert payload["lines"] == wire_lines(changed if name == "cancelled-v1" else snapshot)
-        for bad in ({"lines": []}, {"lines": payload["lines"] * 26}, {"revision": 1},
+        # An order of service lines only has no goods lines for Inventory.
+        assert wire.is_valid({**event, "payload": {**payload, "lines": []}}), name
+        for bad in ({"lines": payload["lines"] * 26}, {"revision": 1},
                     {"lines": [{**payload["lines"][0], "quantity": {"value": "0", "unit": "EA"}}]},
                     {"lines": [{**payload["lines"][0], "quantity": {"value": "1", "unit": "KG"}}]},
+                    {"lines": [{**payload["lines"][0], "quantity": {"value": "2.5", "unit": "H"}}]},
                     {"lines": [{**payload["lines"][0], "pieces": "1"}]}):
             assert not wire.is_valid({**event, "payload": {**payload, **bad}}), (name, bad)
         # A Master Data article sold without a Manufacturing product revision has none.
@@ -920,6 +923,11 @@ def check_sales_quotations(sales):
     assert create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": [line] * 50}})
     article = {key: line[key] for key in ("sku", "quantity")}
     assert create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": [article]}})
+    # A Master Data service is sold in hours, to the hundredth.
+    for hours, valid in (("2.5", True), ("16", True), ("0.25", True), ("0", False), ("2.555", False),
+                         ("1000.5", False)):
+        service = {**article, "quantity": {"value": hours, "unit": "H"}}
+        assert create.is_valid({**example["create_quotation"], "offer": {**offer, "lines": [service]}}) == valid, hours
     single = {key: line[key] for key in ("sku", "product_revision", "quantity")}
     assert not create.is_valid({**example["create_quotation"],
                                 "offer": {"customer_id": offer["customer_id"], **single}})
@@ -1470,8 +1478,14 @@ def check_shipment(inventory, sales):
     for bad in ({"lines": []}, {"tenant_id": str(uuid4())}, {"command_id": "x"}):
         assert not ship.is_valid({**example["ship"], **bad}), bad
     assert not shipment.is_valid({**example["shipment"], "delivery_note_number": "SO-00000001"})
-    for bad in ({"status": "delivered"}, {"lines": []}, {"extra": 1}):
+    for bad in ({"status": "delivered"}, {"extra": 1},
+                {"services": [{"line_id": str(uuid4()), "status": "shipped",
+                               "ordered": {"value": "2.5", "unit": "H"}}]}):
         assert not order.is_valid({**sold, "fulfillment": {**fulfillment, **bad}}), bad
+    # Service lines are open or done, never shipped; an order of services only ships nothing.
+    services = [{"line_id": str(uuid4()), "status": "done", "ordered": {"value": "2.5", "unit": "H"},
+                 "done_at": "2026-12-15T16:00:00Z", "done_by": str(uuid4())}]
+    assert order.is_valid({**sold, "fulfillment": {**fulfillment, "lines": [], "services": services}})
     wire_line = sent["lines"][0]
     for bad in ({"quantity": {"value": "0", "unit": "EA"}}, {"shippedTotal": {"value": "1", "unit": "KG"}}):
         assert not recorded_wire.is_valid({**recorded, "payload": {**sent, "lines": [{**wire_line, **bad}]}})

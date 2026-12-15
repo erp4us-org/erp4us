@@ -6,9 +6,7 @@
 //! revision and ignore older or repeated ones. Partial-delivery orders still publish the
 //! per-line `order.confirmed.v1`.
 use crate::{
-    domain::{
-        MAX_LINES, Unit, from_v1_pieces, valid_line_quantity, valid_product_revision, valid_sku,
-    },
+    domain::{MAX_LINES, Unit, from_v1_pieces, valid_pieces, valid_product_revision, valid_sku},
     required,
     store::{Store, partial},
 };
@@ -67,8 +65,9 @@ impl Contract for ConfirmedOrder {
     }
 }
 
-/// One order line in an order event: what Inventory reserves. A Master Data article sold
-/// without a Manufacturing product revision has no `productRevision`.
+/// One goods line in an order event: what Inventory reserves. A Master Data article sold
+/// without a Manufacturing product revision has no `productRevision`. Service lines are not
+/// in order events.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OrderLine {
@@ -90,8 +89,9 @@ pub(crate) struct OrderLines {
     pub lines: Vec<OrderLine>,
 }
 
+/// The goods lines of an order: none when it sells only services.
 fn valid_lines(lines: &[OrderLine]) -> bool {
-    (1..=MAX_LINES).contains(&lines.len())
+    lines.len() <= MAX_LINES
         && lines.iter().enumerate().all(|(index, line)| {
             !line.line_id.is_nil()
                 && valid_sku(&line.sku)
@@ -99,7 +99,7 @@ fn valid_lines(lines: &[OrderLine]) -> bool {
                     .product_revision
                     .as_deref()
                     .is_none_or(valid_product_revision)
-                && valid_line_quantity(&line.quantity)
+                && valid_pieces(&line.quantity)
                 && lines[..index]
                     .iter()
                     .all(|other| other.line_id != line.line_id)
