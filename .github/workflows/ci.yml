@@ -110,6 +110,8 @@ jobs:
         env:
           ERP4US_TEST_SCOPED_DEMO: '1'
         run: '"$RUNNER_TEMP/observer-venv/bin/python" tests/integration/workspace_intent.py'
+      - name: Ask the assistant about orders, purchases and stock with and without a model
+        run: '"$RUNNER_TEMP/observer-venv/bin/python" tests/integration/assistant_answers.py'
       - name: Exercise Inventory receipt atomicity and durable recovery on replica sets
         if: env.FULL_RUN == 'true'
         run: python3 tests/integration/inventory_receipt.py

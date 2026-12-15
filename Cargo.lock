@@ -3007,6 +3007,7 @@ dependencies = [
  "erp4us-notifications",
  "erp4us-owner-http",
  "erp4us-service-runtime",
+ "erp4us-values",
  "form_urlencoded",
  "futures-util",
  "hex",

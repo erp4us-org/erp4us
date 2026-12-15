@@ -30,6 +30,8 @@ const READ: &str = "inventory.reservation.read";
 const RECEIVE: &str = "inventory.purchase-receipt.write";
 const MAX_RECEIPTS: i64 = 100;
 const MAX_BALANCES: i64 = 10;
+/// Product revisions of one article listed together.
+const MAX_REVISIONS: i64 = 10;
 /// A receipt names up to 50 lines.
 const BODY_LIMIT: usize = 8 * 1024;
 const DB_TIME: Duration = Duration::from_secs(8);
@@ -43,6 +45,10 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
                 .layer(DefaultBodyLimit::max(BODY_LIMIT)),
         )
         .route("/v1/inventory/article-stock", get(article_stock))
+        .route(
+            "/v1/inventory/article-stock/revisions",
+            get(article_stock_revisions),
+        )
 }
 
 fn id(value: &str) -> Result<Uuid, StatusCode> {
@@ -316,6 +322,12 @@ struct ArticleQuery {
     product_revision: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkuQuery {
+    sku: String,
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 struct WaitingOrder {
     sales_order_id: Uuid,
@@ -362,6 +374,13 @@ struct ArticleStock {
     warehouses: Vec<WarehouseStock>,
 }
 
+/// The stock of one article in every product revision Inventory keeps a pool for.
+#[derive(Debug, PartialEq, Serialize)]
+struct ArticleRevisions {
+    sku: String,
+    revisions: Vec<ArticleStock>,
+}
+
 fn valid_revision(revision: &str) -> bool {
     (1..=32).contains(&revision.len())
         && revision
@@ -401,27 +420,101 @@ async fn stock_of(
     scope: erp4us_identity::Scope,
     query: &ArticleQuery,
 ) -> mongodb::error::Result<Result<Vec<WarehouseStock>, StatusCode>> {
-    let balances: Vec<Document> = db
-        .collection::<Document>("balances")
-        .find(doc! {
-            "_id.tenantId": scope.tenant.to_string(),
-            "_id.organizationId": scope.organization.to_string(),
-            "_id.catalogSku": &query.sku,
-            "_id.productRevision": query.product_revision.clone().map_or(Bson::Null, Bson::String),
-            "_id.unit": count_unit(),
-        })
-        .limit(MAX_BALANCES)
+    let revision = query
+        .product_revision
+        .clone()
+        .map_or(Bson::Null, Bson::String);
+    let balances = balances_of(db, scope, &query.sku, Some(revision)).await?;
+    warehouses_of(db, scope, &balances).await
+}
+
+/// Balances of one article in the scope's count unit; `None` reads every product revision.
+async fn balances_of(
+    db: &Database,
+    scope: erp4us_identity::Scope,
+    sku: &str,
+    revision: Option<Bson>,
+) -> mongodb::error::Result<Vec<Document>> {
+    let mut filter = doc! {
+        "_id.tenantId": scope.tenant.to_string(),
+        "_id.organizationId": scope.organization.to_string(),
+        "_id.catalogSku": sku,
+        "_id.unit": count_unit(),
+    };
+    let limit = match revision {
+        Some(revision) => {
+            filter.insert("_id.productRevision", revision);
+            MAX_BALANCES
+        }
+        None => MAX_REVISIONS * MAX_BALANCES,
+    };
+    db.collection::<Document>("balances")
+        .find(filter)
+        .sort(doc! {"_id.productRevision": 1, "_id.warehouseId": 1})
+        .limit(limit)
         .await?
         .try_collect()
-        .await?;
+        .await
+}
+
+async fn warehouses_of(
+    db: &Database,
+    scope: erp4us_identity::Scope,
+    balances: &[Document],
+) -> mongodb::error::Result<Result<Vec<WarehouseStock>, StatusCode>> {
     let mut warehouses = Vec::with_capacity(balances.len());
-    for balance in &balances {
+    for balance in balances {
         match warehouse_stock(db, scope, balance).await? {
             Ok(stock) => warehouses.push(stock),
             Err(status) => return Ok(Err(status)),
         }
     }
     Ok(Ok(warehouses))
+}
+
+async fn article_stock_revisions(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    query: Result<Query<SkuQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<ArticleRevisions>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ)?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !erp4us_article_code::is_valid(&query.sku) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = &state.db;
+    let balances = bounded(balances_of(db, scope, &query.sku, None)).await?;
+    let mut revisions: Vec<(Option<String>, Vec<Document>)> = Vec::new();
+    for balance in balances {
+        let revision = match balance
+            .get_document("_id")
+            .ok()
+            .and_then(|key| key.get("productRevision"))
+        {
+            Some(Bson::String(revision)) if valid_revision(revision) => Some(revision.clone()),
+            Some(Bson::Null) => None,
+            _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        };
+        match revisions.last_mut() {
+            Some((last, group)) if *last == revision => group.push(balance),
+            _ => revisions.push((revision, vec![balance])),
+        }
+    }
+    if revisions.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let mut views = Vec::with_capacity(revisions.len());
+    for (product_revision, balances) in revisions.into_iter().take(MAX_REVISIONS as usize) {
+        views.push(ArticleStock {
+            sku: query.sku.clone(),
+            product_revision,
+            warehouses: bounded(warehouses_of(db, scope, &balances)).await??,
+        });
+    }
+    Ok(Json(ArticleRevisions {
+        sku: query.sku,
+        revisions: views,
+    }))
 }
 
 async fn warehouse_stock(

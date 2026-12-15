@@ -11,6 +11,10 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+/// Sales and purchase order pages hold at most this many rows per owner read.
+const PAGE_LIMIT: u8 = 50;
+const MAX_LABEL_CHARS: usize = 64;
+
 const MAX_QUERY_CHARS: usize = 120;
 const MAX_THRESHOLD: u32 = 1_000_000;
 const MAX_RESULT_BYTES: usize = 6000;
@@ -34,6 +38,11 @@ pub(super) enum Tool {
     PartnerGet,
     StockBelow,
     MaterialShortages,
+    SalesOrderByNumber,
+    OrderAvailability,
+    OrderPurchaseOrders,
+    LatePurchaseOrders,
+    ArticleStock,
 }
 
 /// User-selected canonical identifiers the model can neither read nor choose.
@@ -51,7 +60,7 @@ pub(in crate::workspace) struct ShortageSelection {
 }
 
 impl Tool {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::ArticleSearch,
         Self::ArticleBySku,
         Self::ArticleGet,
@@ -59,6 +68,11 @@ impl Tool {
         Self::PartnerGet,
         Self::StockBelow,
         Self::MaterialShortages,
+        Self::SalesOrderByNumber,
+        Self::OrderAvailability,
+        Self::OrderPurchaseOrders,
+        Self::LatePurchaseOrders,
+        Self::ArticleStock,
     ];
 
     pub(super) const fn name(self) -> &'static str {
@@ -70,6 +84,11 @@ impl Tool {
             Self::PartnerGet => "partner_get",
             Self::StockBelow => "stock_below",
             Self::MaterialShortages => "material_shortages",
+            Self::SalesOrderByNumber => "sales_order_by_number",
+            Self::OrderAvailability => "order_availability",
+            Self::OrderPurchaseOrders => "order_purchase_orders",
+            Self::LatePurchaseOrders => "late_purchase_orders",
+            Self::ArticleStock => "article_stock",
         }
     }
 
@@ -79,6 +98,26 @@ impl Tool {
             Self::PartnerSearch | Self::PartnerGet => Catalog::Partner,
             Self::StockBelow => Catalog::Stock,
             Self::MaterialShortages => Catalog::Shortage,
+            Self::SalesOrderByNumber => Catalog::SalesOrder,
+            Self::OrderAvailability => Catalog::OrderAvailability,
+            Self::OrderPurchaseOrders | Self::LatePurchaseOrders => Catalog::PurchaseOrders,
+            Self::ArticleStock => Catalog::ArticleStock,
+        }
+    }
+
+    /// The service that owns the facts this tool reads.
+    pub(super) const fn owner(self) -> Owner {
+        match self {
+            Self::ArticleSearch
+            | Self::ArticleBySku
+            | Self::ArticleGet
+            | Self::PartnerSearch
+            | Self::PartnerGet => Owner::MasterData,
+            Self::StockBelow | Self::MaterialShortages | Self::ArticleStock => Owner::Inventory,
+            Self::SalesOrderByNumber => Owner::Sales,
+            Self::OrderAvailability | Self::OrderPurchaseOrders | Self::LatePurchaseOrders => {
+                Owner::Procurement
+            }
         }
     }
 
@@ -105,6 +144,21 @@ impl Tool {
             Self::MaterialShortages => {
                 r#"material_shortages {}: uncovered materials of the selected sales order line at the time its material plan was calculated. Historical evidence; not a build readiness decision."#
             }
+            Self::SalesOrderByNumber => {
+                r#"sales_order_by_number {"order_number": text}: the Sales order with this number (SO-00000042, or just 42), with its status, lines and per line shipped and open quantities."#
+            }
+            Self::OrderAvailability => {
+                r#"order_availability {"order_id": uuid}: per part of a confirmed Sales order returned by an earlier tool result: needed, physical and free stock, reserved for the order, in draft and issued purchase orders, and missing (not yet reserved or bought)."#
+            }
+            Self::OrderPurchaseOrders => {
+                r#"order_purchase_orders {"order_id": uuid}: the purchase orders raised for a Sales order returned by an earlier tool result, with state, supplier, expected and confirmed delivery dates, overdue flag and received quantities."#
+            }
+            Self::LatePurchaseOrders => {
+                r#"late_purchase_orders {}: issued or partly received purchase orders whose confirmed (else expected) delivery date has passed, with supplier and received quantities."#
+            }
+            Self::ArticleStock => {
+                r#"article_stock {"sku": text}: stock of the Article with exactly this SKU per product revision and warehouse: physical, free, reserved, still needed by open order lines, and open on purchase orders."#
+            }
         }
     }
 
@@ -112,13 +166,15 @@ impl Tool {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
     }
 
-    /// Tools that need a user-selected context are offered only with it.
-    pub(super) fn available(self, context: &Context) -> bool {
-        match self {
-            Self::StockBelow => context.warehouse.is_some(),
-            Self::MaterialShortages => context.shortage.is_some(),
-            _ => true,
-        }
+    /// Tools that need a user-selected context are offered only with it, and only
+    /// when the operator configured their owner.
+    pub(super) fn available(self, context: &Context, owners: &Owners) -> bool {
+        owners.serves(self.owner())
+            && match self {
+                Self::StockBelow => context.warehouse.is_some(),
+                Self::MaterialShortages => context.shortage.is_some(),
+                _ => true,
+            }
     }
 }
 
@@ -126,6 +182,29 @@ impl Tool {
 pub(super) struct Invocation {
     pub(super) tool: Tool,
     pub(super) arguments: Value,
+}
+
+impl Invocation {
+    /// A call the gateway builds itself from a recognized question.
+    pub(super) fn exact(tool: Tool, arguments: Value) -> Self {
+        Self { tool, arguments }
+    }
+}
+
+/// A Sales order number as people say it: `SO-00000042`, `42` or `#42`.
+pub(super) fn order_number(text: &str) -> Option<String> {
+    let text = text.trim().trim_start_matches('#');
+    let number = if text.bytes().all(|b| b.is_ascii_digit()) {
+        let value: u64 = text.parse().ok()?;
+        format!("SO-{value:08}")
+    } else {
+        text.to_ascii_uppercase()
+    };
+    let digits = number.strip_prefix("SO-")?;
+    let canonical = digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 8 && digits != "00000000"
+            || (9..=19).contains(&digits.len()) && !digits.starts_with('0'));
+    canonical.then_some(number)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -230,9 +309,23 @@ pub(super) fn validate(
                 .ok_or(InvalidArguments)?;
             json!({"threshold": threshold})
         }
-        Tool::MaterialShortages => {
+        Tool::MaterialShortages | Tool::LatePurchaseOrders => {
             only(arguments, &[])?;
             json!({})
+        }
+        Tool::SalesOrderByNumber => {
+            only(arguments, &["order_number"])?;
+            let number = order_number(&text(arguments, "order_number")?).ok_or(InvalidArguments)?;
+            json!({"order_number": number})
+        }
+        Tool::OrderAvailability | Tool::OrderPurchaseOrders => {
+            only(arguments, &["order_id"])?;
+            json!({"order_id": known_id(arguments, "order_id", seen)?})
+        }
+        Tool::ArticleStock => {
+            only(arguments, &["sku"])?;
+            let sku = intent::sku(&text(arguments, "sku")?).ok_or(InvalidArguments)?;
+            json!({"sku": sku})
         }
     };
     Ok(Invocation { tool, arguments })
@@ -248,12 +341,159 @@ pub(super) enum Outcome {
     NoEvidence,
     /// The owner rejected the selector or argument.
     Rejected,
+    /// The owner refused the caller: reported, never hidden or retried.
+    Forbidden,
 }
 
 pub(super) struct Executed {
     pub(super) evidence: String,
     pub(super) outcome: Outcome,
     pub(super) data: Value,
+}
+
+/// One owner record an answer relies on: which service, which record, and where a person
+/// and a client can open it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(in crate::workspace) struct Citation {
+    service: &'static str,
+    resource: &'static str,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    /// The owner API path the fact was read from.
+    api: String,
+    /// The Workspace page that shows the record, where one exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ui: Option<String>,
+}
+
+fn canonical(value: &Value) -> Option<Uuid> {
+    let text = value.as_str()?;
+    Uuid::try_parse(text)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == text)
+}
+
+fn label(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| {
+            (1..=MAX_LABEL_CHARS).contains(&text.chars().count())
+                && !text.chars().any(char::is_control)
+        })
+        .map(str::to_owned)
+}
+
+fn article(data: &Value) -> Option<Citation> {
+    let id = canonical(&data["article_id"])?;
+    Some(Citation {
+        service: Owner::MasterData.service(),
+        resource: "article",
+        id: id.to_string(),
+        label: label(&data["sku"]),
+        api: format!("/v1/articles/{id}"),
+        ui: Some(format!("/products/{id}")),
+    })
+}
+
+fn partner(data: &Value) -> Option<Citation> {
+    let id = canonical(&data["partner_id"]).or_else(|| canonical(&data["id"]))?;
+    Some(Citation {
+        service: Owner::MasterData.service(),
+        resource: "partner",
+        id: id.to_string(),
+        label: label(&data["code"]),
+        api: format!("/v1/partners/{id}"),
+        ui: Some(format!("/partners/{id}")),
+    })
+}
+
+fn purchase_order(data: &Value) -> Option<Citation> {
+    let id = canonical(&data["purchase_order_id"])?;
+    Some(Citation {
+        service: Owner::Procurement.service(),
+        resource: "purchase_order",
+        id: id.to_string(),
+        label: label(&data["purchase_order_number"]),
+        api: format!("/v1/procurement/order-purchase-orders/{id}"),
+        // Purchase orders raised for a Sales order are shown with that order.
+        ui: canonical(&data["sales_order_id"]).map(|order| format!("/sales/orders/{order}")),
+    })
+}
+
+fn list<'a>(data: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    data[key].as_array().into_iter().flatten()
+}
+
+/// The owner records a successful read relies on. Identifiers come from the owner result
+/// and are accepted only in canonical form, so no link can carry text the owner did not send.
+pub(super) fn sources(invocation: &Invocation, executed: &Executed) -> Vec<Citation> {
+    if !matches!(executed.outcome, Outcome::Found) {
+        return Vec::new();
+    }
+    let data = &executed.data;
+    let evidence = || executed.evidence.clone();
+    match invocation.tool {
+        Tool::ArticleSearch => list(data, "matches").filter_map(article).collect(),
+        Tool::ArticleBySku | Tool::ArticleGet => article(data).into_iter().collect(),
+        Tool::PartnerSearch => list(data, "matches").filter_map(partner).collect(),
+        Tool::PartnerGet => partner(data).into_iter().collect(),
+        Tool::StockBelow | Tool::MaterialShortages => vec![Citation {
+            service: Owner::Inventory.service(),
+            resource: if invocation.tool == Tool::StockBelow {
+                "stock_threshold"
+            } else {
+                "material_shortages"
+            },
+            id: String::new(),
+            label: None,
+            api: evidence(),
+            ui: None,
+        }],
+        Tool::SalesOrderByNumber => list(data, "items")
+            .filter_map(|entry| {
+                let id = canonical(&entry["order"]["id"])?;
+                let partial = entry["kind"].as_str() == Some("partial-delivery");
+                Some(Citation {
+                    service: Owner::Sales.service(),
+                    resource: "sales_order",
+                    id: id.to_string(),
+                    label: label(&entry["order_number"]),
+                    api: if partial {
+                        format!("/v1/sales/partial-orders/{id}")
+                    } else {
+                        format!("/v1/sales/orders/{id}")
+                    },
+                    ui: Some(format!("/sales/orders/{id}")),
+                })
+            })
+            .collect(),
+        Tool::OrderAvailability => canonical(&data["sales_order_id"])
+            .map(|id| Citation {
+                service: Owner::Procurement.service(),
+                resource: "sales_order_availability",
+                id: id.to_string(),
+                label: None,
+                api: evidence(),
+                ui: Some(format!("/sales/orders/{id}")),
+            })
+            .into_iter()
+            .collect(),
+        Tool::OrderPurchaseOrders | Tool::LatePurchaseOrders => {
+            list(data, "items").filter_map(purchase_order).collect()
+        }
+        Tool::ArticleStock => label(&data["sku"])
+            .map(|sku| Citation {
+                service: Owner::Inventory.service(),
+                resource: "article_stock",
+                id: sku.clone(),
+                label: Some(sku),
+                api: evidence(),
+                ui: None,
+            })
+            .into_iter()
+            .collect(),
+    }
 }
 
 /// Every call carries the caller's own bearer and verified scope; the owner decides.
@@ -324,6 +564,57 @@ pub(super) async fn execute(
             format!("/v1/partners/{}", argument("partner_id")),
             Owner::MasterData,
         ),
+        Tool::SalesOrderByNumber => {
+            let query = form_urlencoded::Serializer::new(String::new())
+                .append_pair("order_number", argument("order_number"))
+                .finish();
+            let evidence = format!("/v1/sales/order-directory/combined?{query}");
+            return read(owners, Owner::Sales, evidence, scope, bearer, |data| {
+                list(data, "items").next().is_some()
+            })
+            .await;
+        }
+        Tool::OrderAvailability => {
+            let evidence = format!(
+                "/v1/procurement/sales-orders/{}/availability",
+                argument("order_id")
+            );
+            return read(owners, Owner::Procurement, evidence, scope, bearer, |_| {
+                true
+            })
+            .await;
+        }
+        Tool::OrderPurchaseOrders => {
+            let evidence = format!(
+                "/v1/procurement/order-purchase-orders?sales_order_id={}&limit={PAGE_LIMIT}",
+                argument("order_id")
+            );
+            return read(owners, Owner::Procurement, evidence, scope, bearer, |_| {
+                true
+            })
+            .await;
+        }
+        Tool::LatePurchaseOrders => {
+            let evidence =
+                format!("/v1/procurement/order-purchase-orders?overdue=true&limit={PAGE_LIMIT}");
+            return read(owners, Owner::Procurement, evidence, scope, bearer, |_| {
+                true
+            })
+            .await;
+        }
+        Tool::ArticleStock => {
+            let query = form_urlencoded::Serializer::new(String::new())
+                .append_pair("sku", argument("sku"))
+                .finish();
+            let evidence = format!("/v1/inventory/article-stock/revisions?{query}");
+            let mut executed =
+                read(owners, Owner::Inventory, evidence, scope, bearer, |_| true).await?;
+            // No stock pool: Inventory has nothing to base an answer on.
+            if executed.outcome == Outcome::NoMatch {
+                executed.outcome = Outcome::NoEvidence;
+            }
+            return Ok(executed);
+        }
         Tool::MaterialShortages => {
             let selection = context.shortage.ok_or(StatusCode::BAD_REQUEST)?;
             (
@@ -349,6 +640,32 @@ pub(super) async fn execute(
         Err(StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY) => Ok(rejected(evidence)),
         Err(status) => Err(status),
     }
+}
+
+/// One authorized read for the process tools. A refusal by the owner is an outcome the
+/// answer reports; `found` tells an empty result from a record.
+async fn read(
+    owners: &Owners,
+    owner: Owner,
+    evidence: String,
+    scope: Scope,
+    bearer: &HeaderValue,
+    found: impl Fn(&Value) -> bool,
+) -> Result<Executed, StatusCode> {
+    let (outcome, data) = match owners.get(owner, &evidence, scope, bearer).await {
+        Ok(Some(data)) if found(&data) => (Outcome::Found, data),
+        Ok(_) => (Outcome::NoMatch, Value::Null),
+        Err(StatusCode::FORBIDDEN) => (Outcome::Forbidden, Value::Null),
+        Err(StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY) => {
+            (Outcome::Rejected, Value::Null)
+        }
+        Err(status) => return Err(status),
+    };
+    Ok(Executed {
+        evidence,
+        outcome,
+        data,
+    })
 }
 
 fn searched(result: Result<(String, Value, bool), StatusCode>) -> Result<Executed, StatusCode> {

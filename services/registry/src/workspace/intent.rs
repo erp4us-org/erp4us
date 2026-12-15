@@ -30,6 +30,14 @@ pub(super) enum Catalog {
     Quote,
     SavedQuotes,
     Shortage,
+    /// Sales orders by business number.
+    SalesOrder,
+    /// What a confirmed Sales order still needs, from Procurement and Inventory.
+    OrderAvailability,
+    /// Purchase orders raised for Sales orders.
+    PurchaseOrders,
+    /// Stock of one article per warehouse, with waiting orders and open purchases.
+    ArticleStock,
 }
 
 impl Catalog {
@@ -45,6 +53,13 @@ impl Catalog {
                 "procurement.supplier-quote-draft.read",
                 "master-data.article.read",
             ],
+            Self::SalesOrder => &["sales.order.read"],
+            Self::OrderAvailability => &[
+                "procurement.purchase-order.read",
+                "inventory.reservation.read",
+            ],
+            Self::PurchaseOrders => &["procurement.purchase-order.read"],
+            Self::ArticleStock => &["inventory.reservation.read"],
         }
     }
 
@@ -57,7 +72,13 @@ impl Catalog {
                 r#"Available stock strictly below whole pieces: {"intent":"stock_below","threshold":10}."#,
             ),
             Self::Quote => Some(quote::MODEL_INSTRUCTION),
-            Self::Partner | Self::SavedQuotes | Self::Shortage => None,
+            Self::Partner
+            | Self::SavedQuotes
+            | Self::Shortage
+            | Self::SalesOrder
+            | Self::OrderAvailability
+            | Self::PurchaseOrders
+            | Self::ArticleStock => None,
         }
     }
 }
@@ -170,14 +191,39 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
+/// Words that make a following "order" a record, not a request to buy.
+const ORDER_NOUN_BEFORE: &[&str] = &[
+    "purchase", "sales", "customer", "the", "this", "that", "an", "our", "my", "which", "of",
+    "for", "with", "on",
+];
+
+/// "order" and "purchase" name a record when they are part of a noun phrase: "order 42",
+/// "the order", "purchase orders". German "Bestellung" is a purchase order, not a request.
+fn order_noun(words: &[&str], index: usize) -> bool {
+    let previous = index.checked_sub(1).and_then(|at| words.get(at)).copied();
+    let next = words.get(index + 1).copied();
+    match words[index] {
+        "order" => {
+            previous.is_some_and(|word| ORDER_NOUN_BEFORE.contains(&word))
+                || next.is_some_and(|word| {
+                    word.starts_with(|c: char| c.is_ascii_digit()) || word.starts_with("so-")
+                })
+        }
+        "purchase" => matches!(next, Some("order" | "orders")),
+        word => word.starts_with("bestellung"),
+    }
+}
+
 fn reorder(text: &str) -> bool {
-    words(text).any(|word| {
-        matches!(
-            word,
+    let words: Vec<&str> = words(text).collect();
+    words.iter().enumerate().any(|(index, word)| {
+        (matches!(
+            *word,
             "buy" | "order" | "re-order" | "replenish" | "purchase"
         ) || ["reorder", "bestell", "nachbestell", "kaufen", "beschaff"]
             .iter()
-            .any(|prefix| word.starts_with(prefix))
+            .any(|prefix| word.starts_with(prefix)))
+            && !order_noun(&words, index)
     })
 }
 
@@ -604,6 +650,11 @@ mod tests {
             ("find", Clarification::ArticleFilter),
             ("Find article", Clarification::ArticleFilter),
             ("find motor and buy two", Clarification::Reorder),
+            (
+                "Order the missing parts for order 42",
+                Clarification::Reorder,
+            ),
+            ("Purchase two motors", Clarification::Reorder),
             ("Motoren ändern", Clarification::Unsupported),
             ("find motor; ship one", Clarification::Unsupported),
             ("find motor then ship it", Clarification::Unsupported),
@@ -625,6 +676,30 @@ mod tests {
             parse("Find stock below 10 pieces"),
             Parse::Paraphrase(Catalog::Stock)
         ));
+    }
+
+    #[test]
+    fn orders_named_as_records_are_questions_not_purchases() {
+        for text in [
+            "Where do we stand with order 42?",
+            "Is the purchase order from Synthetic Works late?",
+            "Which supplier is late with our purchase orders?",
+            "Wann kommt die Bestellung für Auftrag 42?",
+        ] {
+            assert_eq!(requested_action(text), None, "{text}");
+        }
+        for text in [
+            "Order two motors",
+            "Please order the missing parts",
+            "Bestelle zwei Motoren",
+            "Purchase the parts",
+        ] {
+            assert_eq!(
+                requested_action(text),
+                Some(Clarification::Reorder),
+                "{text}"
+            );
+        }
     }
 
     #[test]

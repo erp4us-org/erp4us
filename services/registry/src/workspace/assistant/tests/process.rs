@@ -1,0 +1,399 @@
+//! Process questions through the real gateway, identity and owner client: exact
+//! answers without a model, the model path with the same tools, sources and permissions.
+use super::support::{Mock, owner};
+use super::{BEARER, Gateway, ORGANIZATION, Setup, TENANT, done, reason, scripted, tool};
+use serde_json::{Value, json};
+
+const ORDER_ID: &str = "00000000-0000-4000-8000-0000000000c1";
+const LINE_ID: &str = "00000000-0000-4000-8000-0000000000c2";
+const OTHER_LINE_ID: &str = "00000000-0000-4000-8000-0000000000c3";
+const PURCHASE_ORDER_ID: &str = "00000000-0000-4000-8000-0000000000d1";
+const ARTICLE_ID: &str = "00000000-0000-4000-8000-0000000000a1";
+const WAREHOUSE_ID: &str = "00000000-0000-4000-8000-0000000000f1";
+const PROCESS: [&str; 5] = [
+    "sales.order.read",
+    "procurement.purchase-order.read",
+    "inventory.reservation.read",
+    "master-data.article.read",
+    "inventory.stock-threshold.read",
+];
+const DIRECTORY: &str = "/v1/sales/order-directory/combined?order_number=SO-00000042";
+const AVAILABILITY: &str =
+    "/v1/procurement/sales-orders/00000000-0000-4000-8000-0000000000c1/availability";
+const ORDER_PURCHASES: &str = "/v1/procurement/order-purchase-orders?sales_order_id=00000000-0000-4000-8000-0000000000c1&limit=50";
+const LATE: &str = "/v1/procurement/order-purchase-orders?overdue=true&limit=50";
+
+fn each(value: &str) -> Value {
+    json!({"value": value, "unit": "EA"})
+}
+
+fn directory() -> Value {
+    json!({"items": [{"kind": "legacy", "order_number": "SO-00000042", "order": {
+        "id": ORDER_ID, "status": "confirmed", "revision": 3,
+        "tenant_id": TENANT, "organization_id": ORGANIZATION,
+        "lines": [
+            {"id": LINE_ID, "sku": "NM-1000", "product_revision": "A", "quantity": each("3")},
+            {"id": OTHER_LINE_ID, "sku": "NM-2000", "product_revision": "A", "quantity": each("4")}
+        ],
+        "fulfillment": {"status": "partly_shipped", "shipments": [], "lines": [
+            {"line_id": LINE_ID, "ordered": each("3"), "shipped": each("1"), "open": each("2")},
+            {"line_id": OTHER_LINE_ID, "ordered": each("4"), "shipped": each("0"), "open": each("4")}
+        ]}
+    }}], "next_after": null})
+}
+
+fn availability() -> Value {
+    json!({"sales_order_id": ORDER_ID, "order_state": "active", "sales_revision": 3,
+        "blocked": false, "parts": [
+        {"sku": "NM-1000", "product_revision": "A", "line_ids": [LINE_ID], "needed": each("2"),
+         "in_stock": each("1"), "available": each("0"), "reserved": each("1"),
+         "drafted": each("0"), "ordered": each("1"), "missing": each("0")},
+        {"sku": "NM-2000", "product_revision": "A", "line_ids": [OTHER_LINE_ID], "needed": each("4"),
+         "in_stock": null, "available": each("0"), "reserved": each("0"),
+         "drafted": each("0"), "ordered": each("0"), "missing": each("4")}
+    ]})
+}
+
+fn purchase_orders() -> Value {
+    json!({"items": [{
+        "purchase_order_id": PURCHASE_ORDER_ID, "purchase_order_number": "PO-00000007",
+        "sales_order_id": ORDER_ID, "revision": 2, "state": "issued",
+        "supplier": {"id": "00000000-0000-4000-8000-0000000000e1", "code": "SUP-WORKS", "name": "Synthetic Works"},
+        "currency": "EUR", "total": {"amount": "120.00", "currency": "EUR"},
+        "expected_date": "2026-12-01", "overdue": true,
+        "lines": [{"line_id": "00000000-0000-4000-8000-0000000000d2", "sku": "NM-1000",
+                   "product_revision": "A", "name": "Motor 24V", "quantity": each("1"),
+                   "received": each("0")}],
+        "created_at": "2026-11-20T08:00:00Z", "issued_at": "2026-11-20T09:00:00Z",
+        "confirmation": null, "cancellation": null
+    }], "next_cursor": null})
+}
+
+fn stock() -> Value {
+    json!({"sku": "NM-1000", "revisions": [{"sku": "NM-1000", "product_revision": "A", "warehouses": [{
+        "warehouse_id": WAREHOUSE_ID, "in_stock": each("5"), "available": each("2"),
+        "reserved": each("3"), "outstanding": each("1"), "on_order": each("1"),
+        "orders": [{"sales_order_id": ORDER_ID, "line_id": LINE_ID, "delivery_date": null,
+                    "needed": each("4"), "reserved": each("3"), "outstanding": each("1")}],
+        "purchase_orders": []
+    }]}]})
+}
+
+fn article() -> Value {
+    json!({"article_id": ARTICLE_ID, "sku": "NM-1000", "name": "Motor 24V", "revision": 2})
+}
+
+async fn owners() -> Mock {
+    owner(vec![
+        ("/v1/sales/order-directory/combined", 200, directory()),
+        (AVAILABILITY, 200, availability()),
+        ("/v1/procurement/order-purchase-orders", 200, purchase_orders()),
+        ("/v1/inventory/article-stock/revisions", 200, stock()),
+        ("/v1/articles:find-by-sku", 200, article()),
+        (
+            "/v1/articles:search",
+            200,
+            json!({"matches": [
+                {"article_id": ARTICLE_ID, "sku": "NM-1000", "name": "Motor 24V"},
+                {"article_id": "00000000-0000-4000-8000-0000000000a2", "sku": "NM-1001", "name": "Motor 24V brake"}
+            ], "truncated": false}),
+        ),
+    ])
+    .await
+}
+
+fn config(owner: &Mock, model: Option<Value>) -> Value {
+    let mut config = json!({
+        "master_data": owner.addr, "inventory": owner.addr,
+        "procurement": owner.addr, "sales": owner.addr
+    });
+    if let Some(model) = model {
+        config["model"] = model;
+    }
+    config
+}
+
+async fn start(permissions: &[&str], owner: &Mock) -> Gateway {
+    Gateway::start_with_config(permissions, config(owner, None), None).await
+}
+
+fn paths(owner: &Mock) -> Vec<String> {
+    owner.requests().into_iter().map(|seen| seen.path).collect()
+}
+
+fn source(body: &Value, resource: &str) -> Value {
+    body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["resource"] == resource)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {resource} source in {body}"))
+}
+
+#[tokio::test]
+async fn what_is_missing_for_an_order_is_answered_from_owner_facts_without_a_model() {
+    let owner = owners().await;
+    let gateway = start(&PROCESS, &owner).await;
+    for mode in [json!(null), json!("assistant_v1")] {
+        let (status, body) = gateway
+            .send(
+                TENANT,
+                &json!({"text": "What is missing for order 42?", "mode": mode}),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["kind"], "assistant_answer");
+        assert_eq!(body["source"], "deterministic");
+        assert_eq!(body["grounding"], "verified");
+        assert_eq!(
+            body["answer"],
+            "Order SO-00000042 is confirmed and partly shipped. Still waiting for stock: \
+             NM-1000 A: 2 EA needed, 1 EA reserved, 1 EA waiting, 1 EA on order; \
+             NM-2000 A: 4 EA needed, 0 EA reserved, 4 EA waiting, 0 EA on order. \
+             Not yet reserved or ordered: NM-2000 A 4 EA. \
+             Open purchase orders: PO-00000007 (issued, due 2026-12-01, late)."
+        );
+        assert_eq!(body["usage"]["model_calls"], 0);
+        assert!(body.get("missing_permissions").is_none(), "{body}");
+        let tools: Vec<_> = body["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["tool"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                "sales_order_by_number",
+                "order_availability",
+                "order_purchase_orders"
+            ]
+        );
+        // Every answer names its sources with the owner API and the Workspace page.
+        assert_eq!(
+            source(&body, "sales_order"),
+            json!({"service": "sales", "resource": "sales_order", "id": ORDER_ID,
+                   "label": "SO-00000042", "api": format!("/v1/sales/orders/{ORDER_ID}"),
+                   "ui": format!("/sales/orders/{ORDER_ID}")})
+        );
+        assert_eq!(
+            source(&body, "sales_order_availability")["api"],
+            AVAILABILITY
+        );
+        assert_eq!(
+            source(&body, "purchase_order"),
+            json!({"service": "procurement", "resource": "purchase_order",
+                   "id": PURCHASE_ORDER_ID, "label": "PO-00000007",
+                   "api": format!("/v1/procurement/order-purchase-orders/{PURCHASE_ORDER_ID}"),
+                   "ui": format!("/sales/orders/{ORDER_ID}")})
+        );
+        // Scope identifiers never leave the gateway in a result.
+        assert!(!body.to_string().contains(&TENANT.to_string()));
+    }
+    assert_eq!(
+        paths(&owner)[..3],
+        [DIRECTORY, AVAILABILITY, ORDER_PURCHASES]
+    );
+    for read in owner.requests() {
+        assert_eq!(read.headers["authorization"], BEARER);
+        assert_eq!(read.headers["x-erp4us-tenant"], TENANT.to_string());
+        assert_eq!(
+            read.headers["x-erp4us-organization"],
+            ORGANIZATION.to_string()
+        );
+    }
+}
+
+#[tokio::test]
+async fn reads_the_caller_may_not_make_are_left_out_and_named() {
+    let owner = owners().await;
+    let gateway = start(&["sales.order.read"], &owner).await;
+    let (status, body) = gateway.ask("Was fehlt für Auftrag 42?").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["answer"],
+        "Auftrag SO-00000042 ist bestätigt und teilweise geliefert. \
+         Noch zu liefern: NM-1000 A 2 EA, NM-2000 A 4 EA."
+    );
+    assert_eq!(
+        body["missing_permissions"],
+        json!([
+            "procurement.purchase-order.read",
+            "inventory.reservation.read"
+        ])
+    );
+    assert_eq!(paths(&owner), [DIRECTORY]);
+
+    // Without the owner's read permission nothing is asked at all.
+    let owner = owners().await;
+    let gateway = start(&["procurement.purchase-order.read"], &owner).await;
+    assert_eq!(gateway.ask("What is missing for order 42?").await.0, 403);
+    let gateway = start(&["sales.order.read"], &owner).await;
+    assert_eq!(gateway.ask("Which purchase orders are late?").await.0, 403);
+    assert_eq!(owner.count(), 0);
+}
+
+#[tokio::test]
+async fn an_owner_refusal_is_reported_not_hidden() {
+    let refusing = owner(vec![
+        ("/v1/sales/order-directory/combined", 200, directory()),
+        ("/v1/procurement/", 403, json!({})),
+    ])
+    .await;
+    let gateway = start(&PROCESS, &refusing).await;
+    let (status, body) = gateway.ask("What is missing for order 42").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["steps"][1]["outcome"], "forbidden");
+    assert_eq!(body["steps"][2]["outcome"], "forbidden");
+    assert!(
+        body["answer"]
+            .as_str()
+            .unwrap()
+            .contains("Procurement refused access to part of the answer."),
+        "{body}"
+    );
+    // When the first read is refused there is no answer: the caller gets the owner's 403.
+    let (status, _) = gateway.ask("Which purchase orders are late?").await;
+    assert_eq!(status, 403);
+
+    let missing = owner(vec![(
+        "/v1/sales/order-directory/combined",
+        200,
+        json!({"items": [], "next_after": null}),
+    )])
+    .await;
+    let gateway = start(&PROCESS, &missing).await;
+    let (_, body) = gateway.ask("What is missing for order SO-00000043?").await;
+    assert_eq!(
+        body["answer"],
+        "There is no order SO-00000043 that you may see."
+    );
+    assert_eq!(body["sources"], json!([]));
+    assert_eq!(missing.count(), 1);
+}
+
+#[tokio::test]
+async fn late_purchase_orders_and_article_stock_are_exact_lookups() {
+    let owner = owners().await;
+    let gateway = start(&PROCESS, &owner).await;
+    let (status, body) = gateway.ask("Which purchase orders are late?").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["answer"],
+        "1 purchase order is late: PO-00000007 from Synthetic Works, due 2026-12-01, open 1 EA NM-1000 A."
+    );
+    assert_eq!(source(&body, "purchase_order")["label"], "PO-00000007");
+    assert_eq!(paths(&owner), [LATE]);
+
+    let (_, body) = gateway
+        .ask("What do we have in stock of part NM-1000?")
+        .await;
+    assert_eq!(
+        body["answer"],
+        "NM-1000 (Motor 24V) revision A: 5 EA in stock, 2 EA free, 3 EA reserved for 1 open order lines, \
+         1 EA still needed by them, 1 EA on order."
+    );
+    assert_eq!(
+        source(&body, "article")["ui"],
+        format!("/products/{ARTICLE_ID}")
+    );
+    assert_eq!(
+        source(&body, "article_stock")["api"],
+        "/v1/inventory/article-stock/revisions?sku=NM-1000"
+    );
+
+    // A name is resolved through Master Data; the exact name wins over similar ones.
+    let (_, body) = gateway.ask("What do we have in stock of Motor 24V?").await;
+    assert!(
+        body["answer"]
+            .as_str()
+            .unwrap()
+            .starts_with("NM-1000 (Motor 24V) revision A: 5 EA in stock"),
+        "{body}"
+    );
+    let (_, body) = gateway.ask("stock of motor").await;
+    assert_eq!(
+        body["answer"],
+        "Several articles match \"motor\": NM-1000 (Motor 24V), NM-1001 (Motor 24V brake). \
+         Ask again with the SKU."
+    );
+    assert!(
+        paths(&owner)
+            .iter()
+            .all(|path| !path.contains("tenant") && !path.contains("organization"))
+    );
+}
+
+#[tokio::test]
+async fn the_model_phrases_free_questions_with_the_same_tools_and_cites_what_it_used() {
+    let owner = owners().await;
+    let model = scripted(vec![
+        tool("sales_order_by_number", &json!({"order_number": "42"})),
+        tool("order_availability", &json!({"order_id": ORDER_ID})),
+        done(
+            "NM-2000 still waits for 4 EA; nothing is ordered yet.",
+            &[2],
+        ),
+    ])
+    .await;
+    let setup = Setup::new();
+    let gateway = Gateway::start_with_config(
+        &PROCESS,
+        config(&owner, Some(setup.model(model.addr))),
+        None,
+    )
+    .await;
+    let (status, body) = gateway.ask("Where do we stand with order 42?").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["source"], "model");
+    assert_eq!(body["grounding"], "verified");
+    assert_eq!(
+        body["answer"],
+        "NM-2000 still waits for 4 EA; nothing is ordered yet."
+    );
+    // Only the cited step is a source of the answer.
+    assert_eq!(
+        body["sources"],
+        json!([{"service": "procurement", "resource": "sales_order_availability",
+                "id": ORDER_ID, "api": AVAILABILITY, "ui": format!("/sales/orders/{ORDER_ID}")}])
+    );
+    assert_eq!(body["steps"][0]["sources"][0]["label"], "SO-00000042");
+    let request: Value = serde_json::from_str(&model.requests()[0].body).unwrap();
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    for name in [
+        "sales_order_by_number",
+        "order_availability",
+        "late_purchase_orders",
+        "article_stock",
+    ] {
+        assert!(system.contains(name), "{name}");
+    }
+    assert_eq!(paths(&owner), [DIRECTORY, AVAILABILITY]);
+
+    // A model cannot invent the order a later tool reads.
+    let model = scripted(vec![tool(
+        "order_availability",
+        &json!({"order_id": "00000000-0000-4000-8000-0000000000c9"}),
+    )])
+    .await;
+    let gateway = Gateway::start_with_config(
+        &PROCESS,
+        config(&owner, Some(setup.model(model.addr))),
+        None,
+    )
+    .await;
+    let (_, body) = gateway.ask("Where do we stand with order 42?").await;
+    assert_eq!(reason(&body), "model_invalid");
+}
+
+#[tokio::test]
+async fn without_a_configured_sales_owner_the_question_keeps_its_existing_route() {
+    let owner = owners().await;
+    let config = json!({"master_data": owner.addr, "inventory": owner.addr});
+    let gateway = Gateway::start_with_config(&PROCESS, config, None).await;
+    let (status, body) = gateway.ask("What is missing for order 42?").await;
+    assert_eq!(status, 200);
+    assert_eq!(reason(&body), "model_disabled");
+    assert_eq!(owner.count(), 0);
+}

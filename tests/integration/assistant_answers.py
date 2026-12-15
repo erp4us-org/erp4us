@@ -1,0 +1,297 @@
+"""Ask the assistant about the process through the real Registry binary.
+
+Synthetic Sales, Procurement, Inventory and Master Data owners answer with contract-shaped
+facts and check that every read carries the caller's own bearer and verified scope; the
+Procurement fixture refuses one reader like a real owner would. Exact questions must be
+answered without a model, free phrasing through a loopback model fixture, and every answer
+must name its sources."""
+import base64
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+
+import identity_fixture as identity
+from fixture_mongo import fixture_replica_databases
+from observer_registry import call, registry, setup
+
+
+GOAL = "/v1/workspace/goals"
+ORDER_ID = "6d0f3c1e-2b8a-4f57-9c11-3a5e7d9b0c42"
+LINE_ID = "6d0f3c1e-2b8a-4f57-9c11-3a5e7d9b0c43"
+PURCHASE_ORDER_ID = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+SUPPLIER_ID = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4e"
+ARTICLE_ID = "9b2c3d4e-5f60-4b7c-8d9e-0f1a2b3c4d5e"
+WAREHOUSE_ID = "9b2c3d4e-5f60-4b7c-8d9e-0f1a2b3c4d5f"
+PROCESS = ["sales.order.read", "procurement.purchase-order.read", "inventory.reservation.read",
+           "master-data.article.read"]
+FREE_QUESTION = "Where do we stand with order 42?"
+MODEL_ANSWER = "NM-1000 still waits for 2 EA; 1 EA is on purchase order PO-00000007."
+
+
+def each(value):
+    return {"value": str(value), "unit": "EA"}
+
+
+def owner_facts(path, query):
+    if path == "/v1/sales/order-directory/combined":
+        if query != {"order_number": ["SO-00000042"]}:
+            return 200, {"items": [], "next_after": None}
+        return 200, {"items": [{"kind": "legacy", "order_number": "SO-00000042", "order": {
+            "id": ORDER_ID, "status": "confirmed", "revision": 2,
+            "tenant_id": identity.TENANT, "organization_id": identity.ORGANIZATION,
+            "lines": [{"id": LINE_ID, "sku": "NM-1000", "product_revision": "A", "quantity": each(3)}],
+            "fulfillment": {"status": "not_shipped", "shipments": [], "lines": [
+                {"line_id": LINE_ID, "ordered": each(3), "shipped": each(0), "open": each(3)}]},
+        }}], "next_after": None}
+    if path == f"/v1/procurement/sales-orders/{ORDER_ID}/availability":
+        return 200, {"sales_order_id": ORDER_ID, "order_state": "active", "sales_revision": 2,
+                     "blocked": False, "parts": [{
+                         "sku": "NM-1000", "product_revision": "A", "line_ids": [LINE_ID],
+                         "needed": each(3), "in_stock": each(1), "available": each(0),
+                         "reserved": each(1), "drafted": each(0), "ordered": each(1),
+                         "missing": each(1)}]}
+    if path == "/v1/procurement/order-purchase-orders":
+        assert query["limit"] == ["50"], query
+        assert query.get("overdue") == ["true"] or query.get("sales_order_id") == [ORDER_ID], query
+        return 200, {"items": [{
+            "purchase_order_id": PURCHASE_ORDER_ID, "purchase_order_number": "PO-00000007",
+            "sales_order_id": ORDER_ID, "revision": 3, "state": "partly_received",
+            "supplier": {"id": SUPPLIER_ID, "code": "SUP-WORKS", "name": "Synthetic Works"},
+            "currency": "EUR", "total": {"amount": "4800.00", "currency": "EUR"},
+            "expected_date": "2026-11-20", "overdue": True,
+            "lines": [{"line_id": "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4f", "sku": "NM-1000",
+                       "product_revision": "A", "name": "Linear module", "quantity": each(2),
+                       "received": each(1)}],
+            "created_at": "2026-11-01T08:00:00Z", "issued_at": "2026-11-01T09:00:00Z",
+            "confirmation": {"delivery_date": "2026-11-25", "supplier_reference": None, "lines": [],
+                             "confirmed_at": "2026-11-02T09:00:00Z"},
+            "cancellation": None}], "next_cursor": None}
+    if path == "/v1/inventory/article-stock/revisions":
+        assert query == {"sku": ["NM-1000"]}, query
+        return 200, {"sku": "NM-1000", "revisions": [{"sku": "NM-1000", "product_revision": "A",
+                     "warehouses": [{
+                         "warehouse_id": WAREHOUSE_ID, "in_stock": each(1), "available": each(0),
+                         "reserved": each(1), "outstanding": each(2), "on_order": each(1),
+                         "orders": [{"sales_order_id": ORDER_ID, "line_id": LINE_ID, "delivery_date": None,
+                                     "needed": each(3), "reserved": each(1), "outstanding": each(2)}],
+                         "purchase_orders": []}]}]}
+    if path == "/v1/articles:find-by-sku":
+        return 200, {"article_id": ARTICLE_ID, "sku": "NM-1000", "name": "Linear module", "revision": 1}
+    return 404, {}
+
+
+def subject_of(authorization):
+    payload = authorization.removeprefix("Bearer ").split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"]
+
+
+@contextmanager
+def owners():
+    """One loopback port for all four owners; Procurement refuses the synthetic reader."""
+    seen = []
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
+            assert self.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+            subject = subject_of(self.headers["Authorization"])
+            url = urlsplit(self.path)
+            seen.append((subject, url.path))
+            if subject == "synthetic-reader" and url.path.startswith("/v1/procurement/"):
+                status, body = 403, {"type": "about:blank", "title": "Forbidden", "status": 403}
+            else:
+                status, body = owner_facts(url.path, parse_qs(url.query))
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/problem+json" if status >= 400 else "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server.server_port, seen
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@contextmanager
+def model():
+    """An OpenAI-compatible fixture that reads the order, then its availability."""
+    prompts = []
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            system, user = request["messages"]
+            assert "order_availability" in system["content"] and "late_purchase_orders" in system["content"]
+            assert identity.TENANT not in user["content"] and "Bearer" not in user["content"]
+            prompt = json.loads(user["content"])
+            prompts.append(prompt)
+            results = prompt["tool_results"]
+            if not results:
+                output = {"action": "call_tool", "tool": "sales_order_by_number",
+                          "arguments": {"order_number": "42"}}
+            elif len(results) == 1:
+                order_id = results[0]["data"]["items"][0]["order"]["id"]
+                output = {"action": "call_tool", "tool": "order_purchase_orders",
+                          "arguments": {"order_id": order_id}}
+            else:
+                output = {"action": "final", "answer": MODEL_ANSWER, "evidence": [2]}
+            body = json.dumps({"choices": [{"message": {"role": "assistant", "content": json.dumps(output)},
+                                            "finish_reason": "stop"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server.server_port, prompts
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def ask(port, text, *, status=(200,), **options):
+    body = {"text": text, "mode": "assistant_v1", "allow_model": options.pop("allow_model", False)}
+    return call(port, status, GOAL, body=body, **options)[1]
+
+
+def sources(answer):
+    return {(source["service"], source["resource"]): source for source in answer["sources"]}
+
+
+def verify_exact(port, seen):
+    answer = ask(port, "What is missing for order 42?")
+    assert answer["kind"] == "assistant_answer" and answer["source"] == "deterministic", answer
+    assert answer["usage"]["model_calls"] == 0, answer
+    assert answer["answer"] == (
+        "Order SO-00000042 is confirmed and not shipped yet. Still waiting for stock: "
+        "NM-1000 A: 3 EA needed, 1 EA reserved, 2 EA waiting, 1 EA on order. "
+        "Not yet reserved or ordered: NM-1000 A 1 EA. "
+        "Open purchase orders: PO-00000007 (partly received, due 2026-11-25, late)."), answer
+    cited = sources(answer)
+    assert cited[("sales", "sales_order")] == {
+        "service": "sales", "resource": "sales_order", "id": ORDER_ID, "label": "SO-00000042",
+        "api": f"/v1/sales/orders/{ORDER_ID}", "ui": f"/sales/orders/{ORDER_ID}"}, cited
+    assert cited[("procurement", "purchase_order")]["api"] == \
+        f"/v1/procurement/order-purchase-orders/{PURCHASE_ORDER_ID}"
+    assert identity.TENANT not in json.dumps(answer)
+
+    answer = ask(port, "Which purchase orders are late?")
+    assert answer["answer"] == ("1 purchase order is late: PO-00000007 from Synthetic Works, "
+                                "due 2026-11-25, open 1 EA NM-1000 A."), answer
+    assert [source["label"] for source in answer["sources"]] == ["PO-00000007"]
+
+    answer = ask(port, "What do we have in stock of part NM-1000?")
+    assert answer["answer"] == (
+        "NM-1000 (Linear module) revision A: 1 EA in stock, 0 EA free, 1 EA reserved for 1 open "
+        "order lines, 2 EA still needed by them, 1 EA on order."), answer
+    assert sources(answer)[("master-data", "article")]["ui"] == f"/products/{ARTICLE_ID}"
+    assert sources(answer)[("inventory", "article_stock")]["api"] == \
+        "/v1/inventory/article-stock/revisions?sku=NM-1000"
+
+    answer = ask(port, "What is missing for order 43?")
+    assert answer["answer"] == "There is no order SO-00000043 that you may see." and not answer["sources"]
+    assert {subject for subject, _ in seen} == {"synthetic-writer"}
+
+
+def verify_permissions(port, seen):
+    # The owner refuses: the answer says so instead of hiding the gap.
+    answer = ask(port, "What is missing for order 42?", subject="synthetic-reader")
+    assert answer["answer"] == ("Order SO-00000042 is confirmed and not shipped yet. "
+                                "Procurement refused access to part of the answer."), answer
+    assert [step["outcome"] for step in answer["steps"]] == ["found", "forbidden", "forbidden"]
+    ask(port, "Which purchase orders are late?", subject="synthetic-reader", status=(403,))
+    # Without the grant the read is not made at all, and the gap is named.
+    before = len(seen)
+    answer = ask(port, "Was fehlt für Auftrag 42?", subject="synthetic-editor")
+    assert answer["answer"] == ("Auftrag SO-00000042 ist bestätigt und noch nicht geliefert. "
+                                "Noch zu liefern: NM-1000 A 3 EA."), answer
+    assert answer["missing_permissions"] == ["procurement.purchase-order.read",
+                                             "inventory.reservation.read"], answer
+    assert [path for _, path in seen[before:]] == ["/v1/sales/order-directory/combined"]
+    before = len(seen)
+    ask(port, "What do we have in stock of part NM-1000?", subject="synthetic-editor", status=(403,))
+    call(port, (403,), GOAL, body={"text": "Which purchase orders are late?"},
+         tenant=identity.OTHER_TENANT)
+    assert len(seen) == before
+
+
+def verify_model(port, prompts, seen):
+    answer = ask(port, FREE_QUESTION, allow_model=True)
+    assert answer["source"] == "model" and answer["grounding"] == "verified", answer
+    assert answer["answer"] == MODEL_ANSWER
+    assert [step["tool"] for step in answer["steps"]] == ["sales_order_by_number", "order_purchase_orders"]
+    # Only what the model cited is a source of its answer.
+    assert [(source["resource"], source["label"]) for source in answer["sources"]] == [
+        ("purchase_order", "PO-00000007")], answer
+    assert len(prompts) == 3
+    # Exact questions never reach the model, even when it is allowed.
+    answer = ask(port, "Which purchase orders are late?", allow_model=True)
+    assert answer["source"] == "deterministic" and len(prompts) == 3, answer
+
+
+def exercise(mongo_uri, directory):
+    env = setup(directory, mongo_uri)
+    policy_path = Path(env["ERP4US_IDENTITY_POLICY"])
+    policy = json.loads(policy_path.read_text())
+
+    def grant(*permissions):
+        return [{"tenant_id": identity.TENANT, "organization_id": identity.ORGANIZATION,
+                 "permissions": list(permissions)}]
+
+    policy["principals"]["synthetic-writer"]["grants"] = grant(*PROCESS)
+    policy["principals"]["synthetic-reader"]["grants"] = grant(*PROCESS)
+    policy["principals"]["synthetic-editor"]["grants"] = grant("sales.order.read")
+    policy_path.write_text(json.dumps(policy))
+    config_file = directory / "workspace.json"
+    env = env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(config_file)}
+    with owners() as (owner_port, seen), model() as (model_port, prompts):
+        address = f"127.0.0.1:{owner_port}"
+        config = {"master_data": address, "inventory": address, "procurement": address, "sales": address}
+        # No model configured at all: exact lookups still answer.
+        config_file.write_text(json.dumps(config))
+        with registry(env) as (port, _):
+            verify_exact(port, seen)
+            verify_permissions(port, seen)
+            assert ask(port, FREE_QUESTION, allow_model=True)["reason"] == "model_disabled"
+        config["model"] = {
+            "scope": {"tenant": identity.TENANT, "organization": identity.ORGANIZATION},
+            "egress": "loopback_no_upstream", "calls_per_minute": 10,
+            "routes": {"assistant": "fixture"},
+            "profiles": {"fixture": {"capability": "text", "json_mode": True, "cost": "free", "openai": {
+                "endpoint": f"127.0.0.1:{model_port}", "model": "synthetic-assistant",
+                "max_input_tokens": 8192}}},
+            "assistant": {"limits": {"max_request_tokens": 36864}},
+            "budget": {"monthly_limit_micro_eur": 1_000_000, "public_demo": True},
+        }
+        config_file.write_text(json.dumps(config))
+        with registry(env) as (port, _):
+            verify_model(port, prompts, seen)
+
+
+if __name__ == "__main__":
+    with (
+        fixture_replica_databases({"registry": "registry"}) as (uris, _, _),
+        TemporaryDirectory(prefix="assistant-answers-") as directory,
+    ):
+        exercise(uris["registry"], Path(directory))
+    print("Assistant answers: exact lookups without a model, model phrasing, sources and permissions passed")

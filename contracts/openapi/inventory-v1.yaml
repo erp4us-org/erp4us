@@ -1172,6 +1172,39 @@ paths:
         '403': { description: Missing reservation read grant }
         '404': { description: No stock pool of this article in the authorized scope }
         '503': { description: Inventory storage unavailable or stored rows inconsistent }
+  /v1/inventory/article-stock/revisions:
+    get:
+      operationId: getArticleStockRevisions
+      description: >
+        Requires inventory.reservation.read in the verified organization. The stock of one
+        article in every product revision Inventory keeps a stock pool for (at most 10, without
+        a revision first, then by revision), each as getArticleStock reports it. For a question
+        about an article whose revision the caller does not know. A read only.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ReceiptSku' } }
+      responses:
+        '200':
+          description: The article's stock per product revision in the authorized scope.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [sku, revisions]
+                properties:
+                  sku: { $ref: '#/components/schemas/ReceiptSku' }
+                  revisions:
+                    type: array
+                    minItems: 1
+                    maxItems: 10
+                    items: { $ref: '#/components/schemas/ArticleStock' }
+        '400': { description: Invalid scope or query }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing reservation read grant }
+        '404': { description: No stock pool of this article in the authorized scope }
+        '503': { description: Inventory storage unavailable or stored rows inconsistent }
   /v1/inventory/reservations/{order_id}/{line_id}:
     get:
       operationId: getOrderLineReservation
