@@ -256,14 +256,11 @@ async fn the_model_runs_an_owner_tool_and_answers_with_its_typed_result() {
     assert_eq!(body["result"]["total"], 3);
     let request: Value = serde_json::from_str(&model.requests()[0].body).unwrap();
     let system = request["messages"][0]["content"].as_str().unwrap();
-    for name in [
-        "bom_where_used",
-        "article_search",
-        "article_stock",
-        "article_prices",
-    ] {
+    // Owner tools are offered next to the built-in reads; a built-in read keeps its name.
+    for name in ["bom_where_used", "article_prices", "article_search"] {
         assert!(system.contains(name), "{name}");
     }
+    assert!(!system.contains("Synthetic article_search."), "{system}");
     // The model's result is the conversation's last result: the follow-up needs no model.
     let stocked = ask(&gateway, "nur die mit Bestand", Some(SESSION)).await;
     assert_eq!(stocked["source"], "deterministic", "{stocked}");

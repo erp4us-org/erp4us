@@ -624,12 +624,22 @@ impl<P: ModelProvider> Assistant<P> {
             warehouse: request.warehouse,
             shortage: request.shortage,
         };
-        // An owner's typed tool replaces a built-in read of the same name.
+        // A built-in read keeps its name for the model; an owner's typed tool of the same name
+        // still answers the exact questions.
+        let typed: Vec<Offered> = request
+            .typed
+            .iter()
+            .filter(|offered| {
+                !Tool::ALL
+                    .iter()
+                    .any(|tool| tool.name() == offered.spec.name)
+            })
+            .cloned()
+            .collect();
         let offered: Vec<Tool> = Tool::ALL
             .into_iter()
             .filter(|tool| {
-                typed::find(request.typed, tool.name()).is_none()
-                    && tool.for_model()
+                tool.for_model()
                     && request.granted.contains(&tool.catalog())
                     && tool.available(&context, owners)
             })
@@ -638,7 +648,7 @@ impl<P: ModelProvider> Assistant<P> {
             .into_iter()
             .filter(|kind| request.granted.contains(&kind.catalog()) && kind.served(owners))
             .collect();
-        if offered.is_empty() && request.typed.is_empty() && commands.is_empty() {
+        if offered.is_empty() && typed.is_empty() && commands.is_empty() {
             return Err(Stop::Status(StatusCode::FORBIDDEN));
         }
         let _slot = admission
@@ -646,7 +656,7 @@ impl<P: ModelProvider> Assistant<P> {
             .try_acquire()
             .map_err(|_| Stop::Clarify(Clarification::ModelBudget))?;
         let deadline = Instant::now() + Duration::from_millis(admission.limits.deadline_ms);
-        let system = system_prompt(&offered, request.typed, &commands);
+        let system = system_prompt(&offered, &typed, &commands);
         let mut tables: Vec<(u8, Table)> = Vec::new();
         let mut steps: Vec<Step> = Vec::new();
         let mut seen = SeenIds::default();
@@ -665,7 +675,7 @@ impl<P: ModelProvider> Assistant<P> {
                     if steps.len() >= usize::from(admission.limits.max_tool_calls) {
                         return Err(Stop::Clarify(AssistantLimit));
                     }
-                    if let Some(typed) = typed::find(request.typed, &tool) {
+                    if let Some(typed) = typed::find(&typed, &tool) {
                         let table = timeout_at(
                             deadline,
                             typed::run(
