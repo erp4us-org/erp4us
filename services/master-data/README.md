@@ -53,7 +53,7 @@ Grants follow `master-data.<object>.<action>`, e.g. `master-data.article.read`,
 | `MASTER_DATA_IMAGE_MAX_BYTES` | Per-image limit, 1 KiB–25 MiB (default 5 MiB) |
 | `MASTER_DATA_IMAGE_SWEEP_SECONDS` | Orphaned-object sweep interval, 1–3600 (default 30) |
 | `MASTER_DATA_KEYCLOAK_DIRECTORY_CLIENT_ID`, `MASTER_DATA_KEYCLOAK_DIRECTORY_SECRET_FILE` | Optional user directory lookup |
-| `MASTER_DATA_SESSION_DISPLAY_NAMES`, `MASTER_DATA_SESSION_SCOPE_NAMES` | Optional display names for the session endpoint |
+| `MASTER_DATA_SESSION_DISPLAY_NAMES`, `MASTER_DATA_SESSION_SCOPE_NAMES` | Optional display names for the session endpoint; without a scope name, a grant is named after its company profile's legal name |
 | `ERP4US_SEED_TENANT`, `ERP4US_SEED_ORGANIZATION`, `ERP4US_SEED_ACTOR`, `ERP4US_NOVAMOTION_PROFILE` | Seed commands only |
 
 ## Invariants

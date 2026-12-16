@@ -766,7 +766,8 @@ paths:
                           maxLength: 120
                           description: >
                             Operator-configured plain-text tenant label for this exact
-                            tenant_id and organization_id grant. Omitted if not configured.
+                            tenant_id and organization_id grant. Without one, the legal name
+                            of the grant's company profile. Omitted if neither is set.
                             For display only; it confers no permissions.
                         organization_name:
                           type: string
@@ -774,7 +775,8 @@ paths:
                           maxLength: 120
                           description: >
                             Operator-configured plain-text organization label for this exact
-                            tenant_id and organization_id grant. Omitted if not configured.
+                            tenant_id and organization_id grant. Without one, the legal name
+                            of the grant's company profile. Omitted if neither is set.
                             For display only; it confers no permissions.
         '401': { description: Missing or invalid access token }
         '403': { description: No operator grant policy for the principal }

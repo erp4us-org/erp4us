@@ -1,3 +1,4 @@
+use crate::{company_profile, store::Store};
 use axum::{
     Json,
     extract::State,
@@ -83,8 +84,26 @@ impl Session {
         })
     }
 
-    fn response_for(&self, principal: &Principal) -> Response {
-        if self.display_names.is_empty() && self.scope_names.is_empty() {
+    /// The grant scopes the names file leaves without a tenant or organization name.
+    fn unnamed_scopes(&self, principal: &Principal) -> Vec<(Uuid, Uuid)> {
+        let Ok(Value::Object(body)) = serde_json::to_value(principal) else {
+            return Vec::new();
+        };
+        let Some(Value::Array(grants)) = body.get("grants") else {
+            return Vec::new();
+        };
+        grants
+            .iter()
+            .filter_map(grant_scope)
+            .filter(|&(tenant, organization)| {
+                let (tenant_name, organization_name) = self.scope_labels(tenant, organization);
+                tenant_name.is_none() || organization_name.is_none()
+            })
+            .collect()
+    }
+
+    fn response_for(&self, principal: &Principal, legal_names: &LegalNames) -> Response {
+        if self.display_names.is_empty() && self.scope_names.is_empty() && legal_names.is_empty() {
             return Json(principal).into_response();
         }
 
@@ -102,23 +121,7 @@ impl Session {
         }
         let mut enriched = actor_name.is_some();
         if let Some(Value::Array(grants)) = body.get_mut("grants") {
-            for grant in grants.iter_mut().filter_map(Value::as_object_mut) {
-                let pair = grant
-                    .get("tenant_id")
-                    .and_then(json_uuid)
-                    .zip(grant.get("organization_id").and_then(json_uuid));
-                if let Some((tenant_name, organization_name)) =
-                    pair.map(|(tenant, organization)| self.scope_labels(tenant, organization))
-                {
-                    if let Some(name) = tenant_name {
-                        grant.insert("tenant_name".into(), Value::String(name.to_owned()));
-                    }
-                    if let Some(name) = organization_name {
-                        grant.insert("organization_name".into(), Value::String(name.to_owned()));
-                    }
-                    enriched |= tenant_name.is_some() || organization_name.is_some();
-                }
-            }
+            enriched |= name_grants(grants, &self.scope_names, legal_names);
         }
         if enriched {
             Json(body).into_response()
@@ -126,6 +129,46 @@ impl Session {
             Json(principal).into_response()
         }
     }
+}
+
+/// Company legal names by `(tenant, organization)`, from Master Data's company profiles.
+type LegalNames = HashMap<(Uuid, Uuid), String>;
+
+fn grant_scope(grant: &Value) -> Option<(Uuid, Uuid)> {
+    grant
+        .get("tenant_id")
+        .and_then(json_uuid)
+        .zip(grant.get("organization_id").and_then(json_uuid))
+}
+
+/// Adds `tenant_name` and `organization_name` to each grant. A name from the configured
+/// names file wins; otherwise the company profile's legal name names the company.
+fn name_grants(grants: &mut [Value], scope_names: &ScopeNames, legal_names: &LegalNames) -> bool {
+    let mut enriched = false;
+    for grant in grants.iter_mut() {
+        let Some(scope) = grant_scope(grant) else {
+            continue;
+        };
+        let Some(grant) = grant.as_object_mut() else {
+            continue;
+        };
+        let configured = scope_names.get(&scope);
+        let legal_name = legal_names.get(&scope).and_then(|name| display_name(name));
+        let tenant_name = configured
+            .and_then(|entry| entry.tenant_name.as_deref())
+            .or(legal_name);
+        let organization_name = configured
+            .and_then(|entry| entry.organization_name.as_deref())
+            .or(legal_name);
+        if let Some(name) = tenant_name {
+            grant.insert("tenant_name".into(), Value::String(name.to_owned()));
+        }
+        if let Some(name) = organization_name {
+            grant.insert("organization_name".into(), Value::String(name.to_owned()));
+        }
+        enriched |= tenant_name.is_some() || organization_name.is_some();
+    }
+    enriched
 }
 
 fn json_uuid(value: &Value) -> Option<Uuid> {
@@ -201,9 +244,22 @@ fn parse_scope_names(reader: impl Read) -> io::Result<ScopeNames> {
     Ok(names)
 }
 
-pub(crate) async fn read(State(session): State<Session>, headers: HeaderMap) -> Response {
+pub(crate) async fn read(
+    State((session, store)): State<(Session, Store)>,
+    headers: HeaderMap,
+) -> Response {
     no_store(match session.authenticate(&headers) {
-        Ok(principal) => session.response_for(&principal),
+        Ok(principal) => {
+            let unnamed = session.unnamed_scopes(&principal);
+            // Names are display-only: without them the session still answers.
+            let legal_names = company_profile::legal_names(&store, &unnamed)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Company names unavailable for the session");
+                    HashMap::new()
+                });
+            session.response_for(&principal, &legal_names)
+        }
         Err(denial) => session_denial(denial),
     })
 }
@@ -335,6 +391,56 @@ mod tests {
             );
         }
         assert_invalid(&format!("[]{}", " ".repeat(MAX_SCOPE_NAMES_BYTES as usize)));
+    }
+
+    #[test]
+    fn company_legal_name_names_grants_the_names_file_leaves_unnamed() {
+        let tenant = Uuid::parse_str(TENANT).unwrap();
+        let organization = Uuid::parse_str(ORGANIZATION).unwrap();
+        let other = Uuid::from_u128(7);
+        let grant = |organization: &str| json!({"tenant_id": TENANT, "organization_id": organization, "permissions": []});
+        let legal_names = LegalNames::from([
+            (
+                (tenant, organization),
+                " Synthetische Maschinenbau GmbH ".to_owned(),
+            ),
+            ((tenant, other), "Synthetic\nInvalid".to_owned()),
+        ]);
+
+        let mut grants = vec![grant(ORGANIZATION), grant(&other.to_string())];
+        assert!(name_grants(&mut grants, &ScopeNames::new(), &legal_names));
+        assert_eq!(
+            grants[0]["organization_name"],
+            "Synthetische Maschinenbau GmbH"
+        );
+        assert_eq!(grants[0]["tenant_name"], "Synthetische Maschinenbau GmbH");
+        assert!(
+            grants[1].get("organization_name").is_none(),
+            "unsafe names stay out"
+        );
+
+        let configured = parse_scope_names(
+            json!([{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                    "tenant_name": "Synthetic Group"}])
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut grants = vec![grant(ORGANIZATION)];
+        assert!(name_grants(&mut grants, &configured, &legal_names));
+        assert_eq!(grants[0]["tenant_name"], "Synthetic Group");
+        assert_eq!(
+            grants[0]["organization_name"],
+            "Synthetische Maschinenbau GmbH"
+        );
+
+        let mut grants = vec![grant(ORGANIZATION)];
+        assert!(!name_grants(
+            &mut grants,
+            &ScopeNames::new(),
+            &LegalNames::new()
+        ));
+        assert_eq!(grants[0], grant(ORGANIZATION));
     }
 
     fn assert_invalid(input: &str) {
