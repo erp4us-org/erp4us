@@ -1,6 +1,6 @@
 //! Diagnostics client for the authenticated socket of the installation's host agent.
 
-use super::{Host, Preview, Reason, ReleaseList, Snapshot, Target};
+use super::{Host, Preview, Reason, ReleaseList, Snapshot, Target, release_update::Plan};
 use futures_util::{FutureExt, future::BoxFuture};
 use uuid::Uuid;
 
@@ -70,11 +70,42 @@ impl Host for LocalHost {
         }
         .boxed()
     }
+
+    fn release_plan(
+        &self,
+        _deployment: Uuid,
+        _release: String,
+    ) -> BoxFuture<'_, Result<Plan, Reason>> {
+        async move {
+            #[cfg(target_os = "linux")]
+            if let Some(socket) = &self.socket {
+                return socket.release_plan(_deployment, _release).await;
+            }
+            Err(Reason::HostUnavailable)
+        }
+        .boxed()
+    }
+
+    fn update_release(
+        &self,
+        _actor: Uuid,
+        _deployment: Uuid,
+        _release: String,
+    ) -> BoxFuture<'_, Result<Reason, Reason>> {
+        async move {
+            #[cfg(target_os = "linux")]
+            if let Some(socket) = &self.socket {
+                return socket.update_release(_actor, _deployment, _release).await;
+            }
+            Err(Reason::HostUnavailable)
+        }
+        .boxed()
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Preview, Reason, ReleaseList, Snapshot, Target};
+    use super::{Plan, Preview, Reason, ReleaseList, Snapshot, Target};
     use crate::restart::Progress;
     use serde::{Deserialize, Serialize};
     use std::{path::PathBuf, time::Duration};
@@ -92,6 +123,8 @@ mod linux {
     const DEADLINE: Duration = Duration::from_secs(45);
     /// Pulling an image and waiting for health takes longer than a restart.
     const UPDATE_DEADLINE: Duration = Duration::from_secs(900);
+    /// A whole-stack update includes a backup and pulls every changed image.
+    const RELEASE_DEADLINE: Duration = Duration::from_secs(3600);
 
     pub(super) struct Socket {
         path: PathBuf,
@@ -104,9 +137,23 @@ mod linux {
     #[derive(Serialize)]
     #[serde(tag = "operation", rename_all = "snake_case")]
     enum Request {
-        Snapshot { target: Target },
+        Snapshot {
+            target: Target,
+        },
         Releases,
-        Execute { dispatch: Dispatch },
+        Execute {
+            dispatch: Dispatch,
+        },
+        ReleasePlan {
+            deployment_id: Uuid,
+            release: String,
+        },
+        UpdateRelease {
+            actor_id: Uuid,
+            deployment_id: Uuid,
+            release: String,
+            confirm_update: bool,
+        },
     }
 
     #[derive(Serialize)]
@@ -123,6 +170,7 @@ mod linux {
         Snapshot(Snapshot),
         Releases(ReleaseList),
         Progress(Progress),
+        ReleasePlan(Plan),
     }
 
     impl Socket {
@@ -189,6 +237,49 @@ mod linux {
             }
         }
 
+        pub(super) async fn release_plan(
+            &self,
+            deployment_id: Uuid,
+            release: String,
+        ) -> Result<Plan, Reason> {
+            let request = Request::ReleasePlan {
+                deployment_id,
+                release,
+            };
+            match self.exchange(request).await? {
+                Reply::ReleasePlan(plan) => Ok(plan),
+                Reply::Progress(progress) => match progress.reason {
+                    Reason::TargetDenied
+                    | Reason::NoChange
+                    | Reason::InsufficientSpace
+                    | Reason::RecoveryRequired => Err(progress.reason),
+                    _ => Err(Reason::HostUnavailable),
+                },
+                _ => Err(Reason::HostUnavailable),
+            }
+        }
+
+        pub(super) async fn update_release(
+            &self,
+            actor_id: Uuid,
+            deployment_id: Uuid,
+            release: String,
+        ) -> Result<Reason, Reason> {
+            let request = Request::UpdateRelease {
+                actor_id,
+                deployment_id,
+                release,
+                confirm_update: true,
+            };
+            match self.exchange(request).await? {
+                Reply::Progress(progress) if progress.reason == Reason::UpdateVerified => {
+                    Ok(progress.reason)
+                }
+                Reply::Progress(progress) => Err(progress.reason),
+                _ => Err(Reason::RecoveryRequired),
+            }
+        }
+
         async fn exchange(&self, request: Request) -> Result<Reply, Reason> {
             // The agent serves requests serially. Avoid queuing socket work in Diagnostics.
             let _slot = self
@@ -206,6 +297,7 @@ mod linux {
                     {
                         self.update_deadline
                     }
+                    Request::UpdateRelease { .. } => RELEASE_DEADLINE,
                     _ => self.deadline,
                 };
             let mut stream = timeout_at(deadline, UnixStream::connect(&self.path))
@@ -219,8 +311,10 @@ mod linux {
 
             // From the first write onward a lost reply does not rule out dispatch.
             let invalid_reply = match request {
-                Request::Snapshot { .. } | Request::Releases => Reason::HostUnavailable,
-                Request::Execute { .. } => Reason::RecoveryRequired,
+                Request::Snapshot { .. } | Request::Releases | Request::ReleasePlan { .. } => {
+                    Reason::HostUnavailable
+                }
+                Request::Execute { .. } | Request::UpdateRelease { .. } => Reason::RecoveryRequired,
             };
             let bytes = timeout_at(deadline, async {
                 stream.write_all(&bytes).await?;

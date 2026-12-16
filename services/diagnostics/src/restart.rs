@@ -2,6 +2,7 @@
 //! service through the host agent of the installation.
 
 mod host;
+mod release_update;
 
 use super::{platform_denial, unix_ms};
 use axum::{
@@ -52,6 +53,8 @@ enum ServiceId {
     Procurement,
     Inventory,
     Manufacturing,
+    /// The whole installation, in the history of release updates only.
+    Stack,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
@@ -63,6 +66,8 @@ enum Operation {
     Update,
     /// Back to the image the service ran before its last update.
     Rollback,
+    /// The whole stack to a newer release; only through the release-update routes.
+    ReleaseUpdate,
 }
 
 impl Operation {
@@ -274,6 +279,7 @@ impl Confirmation {
         match self.target.operation {
             Operation::Restart => self.confirm_restart && !self.confirm_update,
             Operation::Update | Operation::Rollback => self.confirm_update && !self.confirm_restart,
+            Operation::ReleaseUpdate => false,
         }
     }
 }
@@ -291,6 +297,21 @@ trait Host: Send + Sync {
         &self,
         actor: Uuid,
         preview: Preview,
+    ) -> BoxFuture<'_, Result<Reason, Reason>>;
+
+    /// What an update of the whole stack to `release` would change.
+    fn release_plan(
+        &self,
+        deployment: Uuid,
+        release: String,
+    ) -> BoxFuture<'_, Result<release_update::Plan, Reason>>;
+
+    /// Runs the agent's fixed whole-stack update; the success reason is UpdateVerified.
+    fn update_release(
+        &self,
+        actor: Uuid,
+        deployment: Uuid,
+        release: String,
     ) -> BoxFuture<'_, Result<Reason, Reason>>;
 }
 
@@ -310,6 +331,8 @@ enum Reason {
     OwnerUnavailable,
     /// Nothing to update to or roll back to.
     NoChange,
+    /// The host has too little free disk space for the backup and the new images.
+    InsufficientSpace,
 }
 
 impl Reason {
@@ -326,7 +349,7 @@ impl Reason {
     fn succeeded(self, operation: Operation) -> bool {
         match operation {
             Operation::Restart => self == Self::RestartVerified,
-            Operation::Update | Operation::Rollback => {
+            Operation::Update | Operation::Rollback | Operation::ReleaseUpdate => {
                 matches!(self, Self::UpdateVerified | Self::RolledBack)
             }
         }
@@ -345,6 +368,7 @@ impl IntoResponse for Reason {
             Self::TargetDenied => StatusCode::FORBIDDEN,
             Self::PreviewGone => StatusCode::GONE,
             Self::StateChanged | Self::NoChange => StatusCode::CONFLICT,
+            Self::InsufficientSpace => StatusCode::INSUFFICIENT_STORAGE,
         };
         (
             status,
@@ -388,6 +412,7 @@ struct Boundary {
     host: Arc<dyn Host>,
     versions: super::versions::Targets,
     plans: Mutex<HashMap<Uuid, Plan>>,
+    release_plans: release_update::Plans,
 }
 
 impl Boundary {
@@ -397,6 +422,7 @@ impl Boundary {
             host: Arc::new(host),
             versions: super::versions::Targets::default(),
             plans: Mutex::default(),
+            release_plans: release_update::Plans::default(),
         }
     }
 
@@ -584,7 +610,15 @@ fn router(auth: Auth, boundary: Boundary) -> Router {
             Family::Update,
             Router::new()
                 .route("/v1/admin/service-updates:preview", post(preview))
-                .route("/v1/admin/service-updates:execute", post(execute)),
+                .route("/v1/admin/service-updates:execute", post(execute))
+                .route(
+                    "/v1/admin/release-updates:preview",
+                    post(release_update::preview),
+                )
+                .route(
+                    "/v1/admin/release-updates:execute",
+                    post(release_update::execute),
+                ),
         ))
         .merge(family(
             Family::Releases,
