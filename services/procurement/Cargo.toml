@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 erp4us-article-code.workspace = true
+erp4us-assistant-tools.workspace = true
 axum = "=0.8.9"
 erp4us-identity.workspace = true
 erp4us-letter.workspace = true

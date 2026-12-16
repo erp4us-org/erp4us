@@ -30,6 +30,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod assistant_tools_http;
 mod configured_quote_http;
 mod delivery_date_http;
 pub(crate) mod exact_handoff;
@@ -675,6 +676,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 }),
             )
             .route("/v1/procurement/proposals/by-plan/{plan_id}", get(lookup))
+            .merge(assistant_tools_http::routes())
             .merge(manual_draft_http::routes())
             .merge(manual_preview_http::routes())
             .merge(supplier_quote_http::routes())
