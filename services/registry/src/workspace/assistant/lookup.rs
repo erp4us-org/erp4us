@@ -464,7 +464,7 @@ pub(super) fn step(number: usize, tool: &Offered, table: &Table) -> Step {
         step: u8::try_from(number).unwrap_or(u8::MAX),
         tool: tool.spec.name.clone(),
         arguments: Value::Object(table.query.arguments.clone()),
-        evidence: format!("{} {}", tool.owner.service(), tool.spec.name),
+        evidence: format!("{} {}", tool.source.service(), tool.spec.name),
         outcome: if table.rows.is_empty() {
             Outcome::NoMatch
         } else {

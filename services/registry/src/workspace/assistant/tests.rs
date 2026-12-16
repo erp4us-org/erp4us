@@ -251,7 +251,7 @@ impl Gateway {
             crate::workspace::retrieval::Fixtures::parse(&serde_json::to_vec(&value).unwrap())
                 .unwrap()
         });
-        let router = router(auth(permissions), config, None, retrieval).unwrap();
+        let router = router(auth(permissions), config, None, retrieval, None).unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
