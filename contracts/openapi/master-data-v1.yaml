@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.11.0
+  version: 0.12.0
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -1299,7 +1299,8 @@ paths:
         in whole days and optional supplier article number (1-64 characters, copied onto purchase lines), and its optional minimum stock in whole pieces (EA, never for a service; below
         it Procurement proposes to reorder) if expected_revision matches, and increments the Article
         revision. Omitted prices or supplier are cleared; an omitted minimum_stock is kept and null
-        clears it. Prices are exact, non-negative and per a positive quantity basis; amounts
+        clears it. serial_numbered (never for a service) makes Inventory ask for one serial number per
+        shipped unit; omitted, the stored value is kept. Prices are exact, non-negative and per a positive quantity basis; amounts
         are canonical decimal strings. The preferred supplier must be a partner with the supplier role in
         the same company, otherwise 422. getArticle, findArticleBySku and this response return the facts
         as commercial. An absent or foreign Article produces the same 404. Request bodies are limited to 4096 bytes.
@@ -1315,6 +1316,7 @@ paths:
               purchase_price: { amount: '7.25', currency: EUR, per: { value: '1', unit: EA } }
               preferred_supplier: { partner_id: 7d0c7a3e-63a1-4d61-9a43-5f1f6c2b9e10, lead_time_days: 14, supplier_article_number: LG-20/7 }
               minimum_stock: { value: '20', unit: EA }
+              serial_numbered: false
       responses:
         '200':
           description: The Article with its new revision and commercial facts.

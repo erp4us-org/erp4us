@@ -1,6 +1,9 @@
 //! What a Sales order can ship and its shipments. Reads never write; a shipment is an explicit,
 //! idempotent command.
-use super::{Command, MAX_LINES, MAX_PIECES, OpenLine, Rejected, Shipment, ShippedQuantity};
+use super::{
+    Command, MAX_LINES, MAX_PIECES, MAX_SERIAL_NUMBERS, OpenLine, Rejected, Shipment,
+    ShippedQuantity, articles, serial_number,
+};
 use crate::{
     order_receipt::pieces,
     query::{Inventory, authorize, authorize_named},
@@ -10,17 +13,19 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
 };
+use erp4us_owner_http::problem::Problem;
 use erp4us_values::Quantity;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 use uuid::Uuid;
 
 const READ: &str = "inventory.reservation.read";
 const SHIP: &str = "inventory.shipment.write";
-/// A shipment names up to 50 lines.
-const BODY_LIMIT: usize = 8 * 1024;
+/// A shipment names up to 50 lines and 200 serial numbers.
+const BODY_LIMIT: usize = 32 * 1024;
 const DB_TIME: Duration = Duration::from_secs(8);
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
@@ -42,10 +47,26 @@ fn id(value: &str) -> Result<Uuid, StatusCode> {
 fn status(error: &mongodb::error::Error) -> StatusCode {
     match error.get_custom::<Rejected>() {
         Some(Rejected::NotFound) => StatusCode::NOT_FOUND,
-        Some(Rejected::Conflict) => StatusCode::CONFLICT,
-        Some(Rejected::OverShipment) => StatusCode::UNPROCESSABLE_ENTITY,
+        Some(Rejected::Conflict | Rejected::SerialShipped(_)) => StatusCode::CONFLICT,
+        Some(Rejected::OverShipment | Rejected::SerialNumbers(_)) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         Some(Rejected::Inconsistent) | None => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+/// A refused shipment; serial number refusals say what to correct.
+fn refusal(error: &mongodb::error::Error) -> Response {
+    let detail = match error.get_custom::<Rejected>() {
+        Some(Rejected::SerialNumbers(rule)) => (*rule).to_owned(),
+        Some(Rejected::SerialShipped(serial)) => {
+            format!("Serial number {serial} was already shipped for this article")
+        }
+        _ => return status(error).into_response(),
+    };
+    Problem::new(status(error))
+        .with_detail(&detail)
+        .into_response()
 }
 
 async fn bounded<T>(
@@ -65,6 +86,14 @@ struct ShipmentLineView {
     quantity: Quantity,
     shipped_total: Quantity,
     ordered: Quantity,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    serials: Vec<SerialView>,
+}
+
+/// One shipped unit by its serial number.
+#[derive(Debug, PartialEq, Serialize)]
+struct SerialView {
+    serial_number: String,
 }
 
 /// A recorded shipment: its delivery note number and what left per line.
@@ -100,6 +129,13 @@ impl ShipmentView {
                         quantity: pieces(line.quantity)?,
                         shipped_total: pieces(line.shipped_total)?,
                         ordered: pieces(line.ordered)?,
+                        serials: line
+                            .serials
+                            .iter()
+                            .map(|serial| SerialView {
+                                serial_number: serial.serial_number.clone(),
+                            })
+                            .collect(),
                     })
                 })
                 .collect::<Option<_>>()?,
@@ -112,6 +148,9 @@ impl ShipmentView {
 struct ShipLine {
     line_id: String,
     quantity: Quantity,
+    /// One per unit of a serial-numbered article.
+    #[serde(default)]
+    serial_numbers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -127,15 +166,26 @@ impl Ship {
             return Err(StatusCode::BAD_REQUEST);
         }
         let mut lines: Vec<ShippedQuantity> = Vec::with_capacity(self.lines.len());
+        let mut serials = BTreeSet::new();
         for line in &self.lines {
             let line_id = id(&line.line_id)?;
             if lines.iter().any(|other| other.line_id == line_id) {
                 return Err(StatusCode::BAD_REQUEST);
             }
+            let serial_numbers = line
+                .serial_numbers
+                .iter()
+                .map(|serial| serial_number(serial).filter(|serial| serials.insert(serial.clone())))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(StatusCode::BAD_REQUEST)?;
             lines.push(ShippedQuantity {
                 line_id,
                 quantity: counted(&line.quantity, MAX_PIECES).ok_or(StatusCode::BAD_REQUEST)?,
+                serial_numbers,
             });
+        }
+        if serials.len() > MAX_SERIAL_NUMBERS {
+            return Err(StatusCode::BAD_REQUEST);
         }
         Ok(lines)
     }
@@ -146,27 +196,50 @@ async fn ship(
     headers: HeaderMap,
     Path(order_id): Path<String>,
     payload: Result<Json<Ship>, JsonRejection>,
-) -> Result<(StatusCode, Json<ShipmentView>), StatusCode> {
+) -> Result<Response, StatusCode> {
     let (scope, actor_name) = authorize_named(&state.auth, &headers, SHIP)?;
     if scope.actor.is_nil() {
         return Err(StatusCode::FORBIDDEN);
     }
     let order_id = id(&order_id)?;
     let Json(request) = payload.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let lines = request.lines()?;
+    // Ask Master Data which of the shipped articles are serial-numbered, before the transaction.
+    let rows = bounded(super::order_rows(
+        &state.db,
+        scope.tenant,
+        scope.organization,
+        order_id,
+        None,
+    ))
+    .await?;
+    let skus = rows
+        .iter()
+        .filter_map(OpenLine::of)
+        .filter(|row| lines.iter().any(|line| line.line_id == row.line_id))
+        .map(|row| row.sku)
+        .collect();
+    let serial_numbered = articles::serial_numbered(&headers, scope, skus).await?;
     let command = Command {
         scope,
         order_id,
         shipment_id: id(&request.command_id)?,
-        lines: request.lines()?,
+        lines,
         actor_name,
+        serial_numbered,
     };
-    let (shipment, created) = bounded(super::ship(&state.db, &command)).await?;
+    let (shipment, created) =
+        match tokio::time::timeout(DB_TIME, super::ship(&state.db, &command)).await {
+            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Ok(Err(error)) => return Ok(refusal(&error)),
+            Ok(Ok(recorded)) => recorded,
+        };
     let status = if created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(shipment)))
+    Ok((status, Json(shipment)).into_response())
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -180,6 +253,9 @@ struct LineView {
     ready: Quantity,
     /// Still waiting for stock.
     outstanding: Quantity,
+    /// Master Data marks the article serial-numbered: ship one serial number per unit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    serial_numbered: bool,
 }
 
 /// What an order's lines can ship and what they shipped.
@@ -190,7 +266,7 @@ struct OrderShipments {
     shipments: Vec<ShipmentView>,
 }
 
-fn line_view(line: &OpenLine) -> Option<LineView> {
+fn line_view(line: &OpenLine, serial_numbered: &BTreeSet<String>) -> Option<LineView> {
     Some(LineView {
         line_id: line.line_id,
         sku: line.sku.clone(),
@@ -199,6 +275,7 @@ fn line_view(line: &OpenLine) -> Option<LineView> {
         shipped: pieces(line.shipped)?,
         ready: pieces(line.reserved)?,
         outstanding: pieces(line.outstanding)?,
+        serial_numbered: serial_numbered.contains(&line.sku),
     })
 }
 
@@ -220,10 +297,25 @@ async fn read_order(
         return Err(StatusCode::NOT_FOUND);
     }
     let broken = StatusCode::SERVICE_UNAVAILABLE;
-    let lines = rows
+    let open = rows
         .iter()
         .filter(|row| !row.contains_key("cancellation"))
-        .map(|row| OpenLine::of(row).as_ref().and_then(line_view))
+        .map(OpenLine::of)
+        .collect::<Option<Vec<_>>>()
+        .ok_or(broken)?;
+    // Best effort: without an answer from Master Data no line asks for serial numbers, and a
+    // shipment that needs them is refused with a clear message.
+    let ready = open
+        .iter()
+        .filter(|line| line.reserved > 0)
+        .map(|line| line.sku.clone())
+        .collect();
+    let serial_numbered = articles::serial_numbered(&headers, scope, ready)
+        .await
+        .unwrap_or_default();
+    let lines = open
+        .iter()
+        .map(|line| line_view(line, &serial_numbered))
         .collect::<Option<Vec<_>>>()
         .ok_or(broken)?;
     let shipments = recorded
@@ -255,8 +347,17 @@ mod tests {
             parse(command(serde_json::json!([line("2")]))).unwrap(),
             [ShippedQuantity {
                 line_id: Uuid::from_u128(6),
-                quantity: 2
+                quantity: 2,
+                serial_numbers: Vec::new(),
             }]
+        );
+        let numbered = |serials: serde_json::Value| {
+            command(serde_json::json!([{"line_id": Uuid::from_u128(6),
+                "quantity": {"value": "2", "unit": "EA"}, "serial_numbers": serials}]))
+        };
+        assert_eq!(
+            parse(numbered(serde_json::json!([" M-1 ", "M-2"]))).unwrap()[0].serial_numbers,
+            ["M-1", "M-2"]
         );
         for bad in [
             command(serde_json::json!([])),
@@ -264,6 +365,9 @@ mod tests {
             command(serde_json::json!([line("1.5")])),
             command(serde_json::json!([line("2"), line("1")])),
             serde_json::json!({"command_id": Uuid::from_u128(1), "lines": [line("1")], "tenant_id": "x"}),
+            numbered(serde_json::json!(["M-1", " M-1"])),
+            numbered(serde_json::json!(["M-1", ""])),
+            numbered(serde_json::json!(["M-1", "x".repeat(65)])),
         ] {
             assert_eq!(
                 parse(bad.clone()).err(),

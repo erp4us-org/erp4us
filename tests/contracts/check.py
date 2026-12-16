@@ -1521,6 +1521,8 @@ def check_shipment(inventory, sales):
     for line, wire in zip(example["shipment"]["lines"], sent["lines"]):
         assert (line["line_id"], line["quantity"], line["shipped_total"]) == (
             wire["lineId"], wire["quantity"], wire["shippedTotal"])
+        assert [row["serial_number"] for row in line.get("serials", [])] == [
+            row["serialNumber"] for row in wire.get("serials", [])]
     fulfillment = sold["fulfillment"]
     assert [row["delivery_note_number"] for row in fulfillment["shipments"]] == [
         row["delivery_note_number"] for row in example["order_shipments"]["shipments"]]
@@ -1555,6 +1557,9 @@ def check_shipment(inventory, sales):
     for bad in ({"quantity": {"value": "0", "unit": "EA"}}, {"shippedTotal": {"value": "1", "unit": "KG"}}):
         assert not recorded_wire.is_valid({**recorded, "payload": {**sent, "lines": [{**wire_line, **bad}]}})
     assert not recorded_wire.is_valid({**recorded, "payload": {**sent, "deliveryNoteNumber": "DN-1"}})
+    for bad in ([], ["M-1"], [{"serialNumber": ""}], [{"serialNumber": " M-1"}], [{}]):
+        assert not recorded_wire.is_valid(
+            {**recorded, "payload": {**sent, "lines": [{**wire_line, "serials": bad}]}}), bad
     assert not recorded_wire.is_valid({**recorded, "sourceService": "erp4us.sales"})
     assert len(json.dumps(recorded).encode()) < 64 * 1024
     post = inventory["paths"]["/v1/inventory/sales-orders/{order_id}/shipments"]["post"]["responses"]

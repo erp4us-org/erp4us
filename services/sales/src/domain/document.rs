@@ -5,7 +5,9 @@
 //! right, fold marks on the left edge and the company details in a three-column footer. Text
 //! uses the standard Helvetica fonts in WinAnsi encoding; characters outside it print as `?`.
 use super::{Customer, DeliveryNote, Draft, Letterhead, Line, Offer, Status};
-use erp4us_letter::{BOLD, Document, LEFT, Letter, REGULAR, RIGHT, Recipient, amount, date, fit};
+use erp4us_letter::{
+    BOLD, Document, LEFT, Letter, REGULAR, RIGHT, Recipient, amount, date, fit, width, win_ansi,
+};
 use erp4us_values::{Decimal, Money, UnitPrice};
 use pdf_writer::Name;
 
@@ -263,6 +265,8 @@ pub(crate) fn render(heading: &Heading, offer: &Offer, letterhead: Option<&Lette
 const ORDERED: f32 = 360.0;
 const DELIVERED: f32 = 420.0;
 const DELIVERED_TOTAL: f32 = 480.0;
+/// One printed line of serial numbers under a delivered line.
+const SERIAL_ROW: f32 = 10.0;
 
 fn delivery_head(pages: &mut Document) {
     let y = pages.y;
@@ -280,6 +284,27 @@ fn delivery_head(pages: &mut Document) {
 
 /// Renders the delivery note of one shipment as PDF bytes: what was delivered per line, what
 /// was delivered in total and what is still open. No prices.
+/// `S/N: a, b, c` wrapped to the article column, one PDF text line each.
+fn serial_lines(serials: &[String]) -> Vec<Vec<u8>> {
+    let max = RIGHT - ARTICLE;
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut current = String::from("S/N:");
+    for (index, serial) in serials.iter().enumerate() {
+        let separator = if index + 1 < serials.len() { "," } else { "" };
+        let next = format!("{current} {serial}{separator}");
+        if current != "S/N:" && width(&win_ansi(&next), REGULAR, 7.5) > max {
+            lines.push(win_ansi(&current));
+            current = format!("{serial}{separator}");
+        } else {
+            current = next;
+        }
+    }
+    if !serials.is_empty() {
+        lines.push(fit(&current, REGULAR, 7.5, max));
+    }
+    lines
+}
+
 pub(crate) fn render_delivery_note(
     note: &DeliveryNote,
     letterhead: Option<&Letterhead>,
@@ -288,7 +313,9 @@ pub(crate) fn render_delivery_note(
     let mut pages = Document::new(heading.letter(note.order.offer().customer()), letterhead);
     delivery_head(&mut pages);
     for (index, line) in note.lines.iter().enumerate() {
-        if pages.reserve(ROW) {
+        let serials = serial_lines(&line.serial_numbers);
+        let extra = SERIAL_ROW * serials.len() as f32;
+        if pages.reserve(ROW + extra) {
             delivery_head(&mut pages);
         }
         let y = pages.y;
@@ -301,6 +328,10 @@ pub(crate) fn render_delivery_note(
             None => line.sku.clone(),
         };
         pages.left(REGULAR, 7.5, ARTICLE, y - 10.0, &reference);
+        for (row, bytes) in serials.iter().enumerate() {
+            let below = y - 10.0 - SERIAL_ROW * (row + 1) as f32;
+            pages.text(REGULAR, 7.5, ARTICLE, below, bytes);
+        }
         pages.grey(false);
         let or_dash = |quantity: &Option<erp4us_values::Quantity>| {
             quantity
@@ -317,7 +348,7 @@ pub(crate) fn render_delivery_note(
             &line.delivered_total.to_string(),
         );
         pages.right(REGULAR, 9.0, RIGHT, y, &or_dash(&line.open));
-        pages.y = y - ROW;
+        pages.y = y - ROW - extra;
     }
     pages.reserve(80.0);
     pages.rule(pages.y + ROW - 14.0, 0.5);
@@ -339,7 +370,6 @@ pub(crate) fn render_delivery_note(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erp4us_letter::{width, win_ansi};
 
     use crate::domain::offer::OfferInput;
     use crate::domain::{Customer, Product};
@@ -559,12 +589,39 @@ mod tests {
             assert!(text.contains(expected), "{expected}");
         }
         assert!(!text.contains("EUR"), "no prices on a delivery note");
+        assert!(
+            !text.contains("S/N"),
+            "no serial numbers without serial-numbered lines"
+        );
         assert_eq!(render_delivery_note(&note, None), bytes);
         let last = delivery_note("SO-00000007", &order, &shipments, 1).unwrap();
         assert!(last.complete);
         let text = String::from_utf8_lossy(&render_delivery_note(&last, None)).into_owned();
         assert!(text.contains("(This delivery completes your order.)"));
         assert!(delivery_note("SO-00000007", &order, &shipments, 2).is_none());
+
+        // Serial numbers print under their line, wrapped to the article column.
+        let mut numbered = shipments.clone();
+        numbered[1].lines[0].serials = (1..=2)
+            .map(|n| crate::domain::Serial {
+                serial_number: format!("NM-2027-{n:04}"),
+            })
+            .collect();
+        let note = delivery_note("SO-00000007", &order, &numbered, 1).unwrap();
+        let text = String::from_utf8_lossy(&render_delivery_note(&note, None)).into_owned();
+        assert!(text.contains("(S/N: NM-2027-0001, NM-2027-0002)"), "{text}");
+        let many: Vec<String> = (1..=40).map(|n| format!("NM-2027-{n:04}")).collect();
+        let wrapped = serial_lines(&many);
+        assert!(wrapped.len() > 1);
+        assert!(
+            wrapped
+                .iter()
+                .all(|line| width(line, REGULAR, 7.5) <= RIGHT - ARTICLE)
+        );
+        assert_eq!(
+            wrapped.concat().len(),
+            "S/N: ".len() + many.join(", ").len() - (wrapped.len() - 1)
+        );
     }
 
     #[test]

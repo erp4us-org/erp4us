@@ -175,9 +175,12 @@ def ship(company):
     lines = {line["line_id"]: line for line in company.get(INVENTORY, path, SHIPPER)["lines"]}
     assert lines[company.line]["ready"] == each(ORDERED), (company.name, lines)
     company.shipment = str(uuid4())
-    status, _, shipped = company.call(INVENTORY, path, {
-        "command_id": company.shipment, "lines": [{"line_id": company.line, "quantity": each(ORDERED)}]},
-        role=SHIPPER)
+    line = {"line_id": company.line, "quantity": each(ORDERED)}
+    # The machine builder scenario may have made the article serial-numbered.
+    if lines[company.line].get("serial_numbered"):
+        line["serial_numbers"] = [f"TT-{uuid4().hex[:12].upper()}" for _ in range(int(ORDERED))]
+    status, _, shipped = company.call(INVENTORY, path, {"command_id": company.shipment, "lines": [line]},
+                                      role=SHIPPER)
     assert status == 201 and shipped["delivery_note_number"].startswith("DN-"), (company.name, status, shipped)
 
 

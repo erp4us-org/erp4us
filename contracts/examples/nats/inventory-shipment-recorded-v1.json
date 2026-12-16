@@ -3,7 +3,7 @@
   "messageId": "b5d7f9a1-2c4e-4a6b-8d0f-3e5a7b9c1d54",
   "correlationId": "b5d7f9a1-2c4e-4a6b-8d0f-3e5a7b9c1d54",
   "protocolVersion": "1.0.0",
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "1.1.0",
   "serviceVersion": "0.1.0",
   "timestamp": "2027-01-08T09:15:00Z",
   "sourceService": "erp4us.inventory",
@@ -30,7 +30,12 @@
         "shippedTotal": {
           "value": "2",
           "unit": "EA"
-        }
+        },
+        "serials": [
+          {
+            "serialNumber": "NM-2027-0042"
+          }
+        ]
       }
     ]
   }

@@ -1,5 +1,5 @@
 //! The shipment event Inventory publishes and one step of its relay.
-use super::{MAX_LINES, MAX_PIECES};
+use super::{MAX_LINES, MAX_PIECES, MAX_SERIAL_NUMBERS, Serial, serial_number};
 use crate::values::counted;
 use erp4us_messaging::{
     Actor, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer, Route, Scope, Version,
@@ -40,6 +40,9 @@ pub(crate) struct ShippedLine {
     pub product_revision: Option<String>,
     pub quantity: Quantity,
     pub shipped_total: Quantity,
+    /// One per unit of a serial-numbered article (schema 1.1.0); absent otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serials: Vec<Serial>,
 }
 
 /// `inventory.event.shipment.recorded.v1`.
@@ -61,14 +64,28 @@ impl Contract for ShipmentRecorded {
         resource: "shipment",
         action: "recorded",
     };
-    const SCHEMA_VERSION: &'static str = "1.0.0";
+    const SCHEMA_VERSION: &'static str = "1.1.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
-    const SCHEMA_SUPPORT: &'static str = "=1.0.0";
+    // Events recorded before serial numbers stay publishable.
+    const SCHEMA_SUPPORT: &'static str = ">=1.0.0, <1.2.0";
     const DELIVERY: Delivery = Delivery::JetStream(STREAM);
 
     fn validate(&self) -> Result<(), Error> {
         let lines = &self.lines;
+        let serials = lines
+            .iter()
+            .flat_map(|line| &line.serials)
+            .map(|serial| &serial.serial_number);
+        let distinct = serials
+            .clone()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         let valid = !self.shipment_id.is_nil()
+            && distinct == serials.clone().count()
+            && distinct <= MAX_SERIAL_NUMBERS
+            && serials
+                .clone()
+                .all(|serial| serial_number(serial).as_ref() == Some(serial))
             && !self.sales_order_id.is_nil()
             && valid_number(&self.delivery_note_number)
             && OffsetDateTime::parse(&self.shipped_at, &Rfc3339).is_ok()
@@ -82,6 +99,9 @@ impl Contract for ShipmentRecorded {
                         .all(|other| other.line_id != line.line_id)
                     && valid_item(&line.sku, line.product_revision.as_deref())
                     && quantity.zip(total).is_some_and(|(q, t)| q <= t)
+                    && (line.serials.is_empty()
+                        || quantity.and_then(|q| usize::try_from(q).ok())
+                            == Some(line.serials.len()))
             });
         if valid {
             Ok(())
@@ -184,6 +204,7 @@ mod tests {
                 product_revision: Some("A".into()),
                 quantity: quantity("2"),
                 shipped_total: quantity("3"),
+                serials: Vec::new(),
             }],
         };
         let event = recorded(scope, payload.clone()).unwrap();
@@ -198,9 +219,14 @@ mod tests {
         let mut number = payload.clone();
         number.delivery_note_number = "SO-00000001".into();
         assert!(recorded(scope, number).is_err());
-        let mut twice = payload;
+        let mut twice = payload.clone();
         twice.lines.push(twice.lines[0].clone());
         assert!(recorded(scope, twice).is_err());
+        let mut numbered = payload;
+        numbered.lines[0].serials = Serial::all(&["M-1".into(), "M-2".into()]);
+        assert!(recorded(scope, numbered.clone()).is_ok());
+        numbered.lines[0].serials.pop();
+        assert!(recorded(scope, numbered).is_err());
     }
 
     #[test]

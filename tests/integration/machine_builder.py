@@ -138,9 +138,12 @@ def shippable(order_id):
     return body, {line["line_id"]: line for line in body["lines"]}
 
 
-def ship(order_id, lines, subject=SHIPPER, shipment_id=None):
+def ship(order_id, lines, subject=SHIPPER, shipment_id=None, serials=None):
+    serials = serials or {}
     body = {"command_id": shipment_id or str(uuid4()),
-            "lines": [{"line_id": line, "quantity": each(qty)} for line, qty in lines]}
+            "lines": [{"line_id": line, "quantity": each(qty),
+                       **({"serial_numbers": serials[line]} if line in serials else {})}
+                      for line, qty in lines]}
     return inventory(f"/v1/inventory/sales-orders/{order_id}/shipments", body, subject=subject)
 
 
@@ -201,10 +204,12 @@ def main():
     assert service["kind"] == "service" and service["sales_price"]["per"] == hours(1), service
     assert [article["sales_price"]["per"] for article in (machine, spare, screws)] == [
         each(1), each(1), each(100)] and screws["purchase_price"]["per"] == each(100), screws
+    # Each machine ships with its own serial number.
     for article, supplier, days in ((machine, frames, 21), (spare, drives, 7), (screws, drives, 7)):
         set_commercial(article["sku"], kind=article["kind"], sales_price=article["sales_price"],
                        purchase_price=article["purchase_price"],
-                       preferred_supplier={"partner_id": supplier["id"], "lead_time_days": days})
+                       preferred_supplier={"partner_id": supplier["id"], "lead_time_days": days},
+                       serial_numbered=article is machine)
 
     # 2. Quotation with a machine, spare parts, screws and 2.5 hours of commissioning at their
     # Master Data sales prices; the customer accepts, it becomes an order.
@@ -317,16 +322,23 @@ def main():
     assert (lines[machine_line]["ready"], lines[machine_line]["outstanding"]) == (each(1), each(1)), lines
     assert (lines[spare_line]["ready"], lines[spare_line]["outstanding"]) == (each(8), each(0)), lines
     assert (lines[screw_line]["ready"], lines[screw_line]["outstanding"]) == (each(250), each(0)), lines
+    assert lines[machine_line].get("serial_numbered") and "serial_numbered" not in lines[spare_line], lines
 
     # 6. Partial shipment of what is there, with a delivery note.
     machines, spares = warehouse(MACHINE, order["id"]), warehouse(SPARE, order["id"])
     screw_stock = warehouse(SCREWS, order["id"])
     status, headers, problem = ship(order["id"], [(machine_line, 2)])
     assert status == 422 and is_problem(problem, 422), problem
+    first_serial, second_serial = (f"MB-{uuid4().hex[:10].upper()}" for _ in range(2))
+    status, _, problem = ship(order["id"], [(machine_line, 1)])
+    assert status == 422 and problem["detail"] == "Enter one serial number per unit", problem
+    status, _, problem = ship(order["id"], [(spare_line, 1)], serials={spare_line: ["S-1"]})
+    assert status == 422 and problem["detail"] == "This article has no serial numbers", problem
     first_id = str(uuid4())
     status, _, first = ship(order["id"], [(machine_line, 1), (spare_line, 8), (screw_line, 250)],
-                            shipment_id=first_id)
+                            shipment_id=first_id, serials={machine_line: [f" {first_serial} "]})
     assert status == 201 and first["delivery_note_number"].startswith("DN-"), (status, first)
+    assert first["lines"][0]["serials"] == [{"serial_number": first_serial}], first
     machines, spares = booked_out(MACHINE, machines, 1), booked_out(SPARE, spares, 8)
     booked_out(SCREWS, screw_stock, 250)
     partly = eventually(lambda: sales_order(order["id"], "partly_shipped", 1), "partial shipment in Sales")
@@ -336,12 +348,16 @@ def main():
     assert status == 200 and headers["Content-Type"] == "application/pdf" and pdf.startswith(b"%PDF-"), status
     assert f'({first["delivery_note_number"]})'.encode() in pdf
     assert b"(Partial delivery: the open quantities follow in a later delivery.)" in pdf
+    assert f"(S/N: {first_serial})".encode() in pdf
 
     # The last machine arrives and ships; the order is complete.
     receive(machine_po, {MACHINE: 1})
     machines = warehouse(MACHINE, order["id"])
     second_id = str(uuid4())
-    status, _, second = ship(order["id"], [(machine_line, 1)], shipment_id=second_id)
+    status, _, problem = ship(order["id"], [(machine_line, 1)], serials={machine_line: [first_serial]})
+    assert status == 409 and first_serial in problem["detail"], (status, problem)
+    status, _, second = ship(order["id"], [(machine_line, 1)], shipment_id=second_id,
+                             serials={machine_line: [second_serial]})
     assert status == 201, (status, second)
     booked_out(MACHINE, machines, 1)
 
@@ -363,6 +379,7 @@ def main():
     assert done["revision"] == shipped["revision"], done
     status, _, pdf = delivery_note(order["id"], second_id)
     assert status == 200 and b"(This delivery completes your order.)" in pdf
+    assert f"(S/N: {second_serial})".encode() in pdf
     for draft in (machine_po, spare_po):
         done = eventually(lambda: purchase_order(draft["purchase_order_id"], "received"), "purchase order received")
         assert not done["overdue"], done

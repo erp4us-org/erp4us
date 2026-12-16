@@ -7,7 +7,10 @@
         "quantity": {
           "value": "1",
           "unit": "EA"
-        }
+        },
+        "serial_numbers": [
+          "NM-2027-0042"
+        ]
       }
     ]
   },
@@ -34,7 +37,12 @@
         "ordered": {
           "value": "3",
           "unit": "EA"
-        }
+        },
+        "serials": [
+          {
+            "serial_number": "NM-2027-0042"
+          }
+        ]
       }
     ]
   },
@@ -113,7 +121,12 @@
             "ordered": {
               "value": "3",
               "unit": "EA"
-            }
+            },
+            "serials": [
+              {
+                "serial_number": "NM-2027-0042"
+              }
+            ]
           }
         ]
       }

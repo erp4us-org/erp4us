@@ -2,7 +2,8 @@
 //! purchase price, for bought items the preferred supplier with its lead time, and an
 //! optional minimum stock that Procurement proposes to reorder below. The preferred supplier
 //! may carry the supplier's own article number; it is a plain text, so the same number at two
-//! suppliers never collides.
+//! suppliers never collides. A serial-numbered article ships only with one serial number per
+//! unit; Inventory records the numbers at shipment.
 //!
 //! The facts live inside the Article document, so one revision-checked write changes
 //! them together with the Article revision. Articles without them read as before.
@@ -94,6 +95,9 @@ pub(crate) struct Facts {
     /// Keep at least this much in stock; below it the article is proposed for reordering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) minimum_stock: Option<Quantity>,
+    /// Each unit ships with its own serial number.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) serial_numbered: bool,
 }
 
 /// A minimum stock in whole pieces, from 1 to 1,000,000 EA.
@@ -146,6 +150,9 @@ impl Facts {
             if self.minimum_stock.is_some() {
                 return Err("A service is not stocked: it has no minimum stock");
             }
+            if self.serial_numbered {
+                return Err("A service is not shipped: it has no serial numbers");
+            }
         }
         if self
             .minimum_stock
@@ -187,6 +194,9 @@ struct SetCommercial {
     /// cannot clear it; `null` clears it.
     #[serde(default, deserialize_with = "present")]
     minimum_stock: Option<Option<Quantity>>,
+    /// Absent keeps the stored flag, like `minimum_stock`.
+    #[serde(default)]
+    serial_numbered: Option<bool>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(
@@ -214,22 +224,28 @@ async fn set(
             "Invalid expected revision",
         );
     }
-    let minimum_stock = match command.minimum_stock {
-        Some(minimum_stock) => minimum_stock,
-        None => match store.get(scope, id).await {
-            Ok(Some(article)) => article
-                .commercial
-                .and_then(|commercial| commercial.facts.minimum_stock),
+    let stored = if command.minimum_stock.is_none() || command.serial_numbered.is_none() {
+        match store.get(scope, id).await {
+            Ok(Some(article)) => article.commercial.map(|commercial| commercial.facts),
             Ok(None) => return problem(StatusCode::NOT_FOUND, "Article not found"),
             Err(error) => return unavailable("set_article_commercial", error),
-        },
+        }
+    } else {
+        None
     };
     let facts = Facts {
         kind: command.kind,
         sales_price: command.sales_price,
         purchase_price: command.purchase_price,
         preferred_supplier: command.preferred_supplier,
-        minimum_stock,
+        minimum_stock: command.minimum_stock.unwrap_or_else(|| {
+            stored
+                .as_ref()
+                .and_then(|stored| stored.minimum_stock.clone())
+        }),
+        serial_numbered: command
+            .serial_numbered
+            .unwrap_or_else(|| stored.as_ref().is_some_and(|stored| stored.serial_numbered)),
     };
     if let Err(detail) = facts.validate() {
         return problem(StatusCode::UNPROCESSABLE_ENTITY, detail);
@@ -370,6 +386,30 @@ mod tests {
         assert_eq!(
             service.validate(),
             Err("A service is not stocked: it has no minimum stock")
+        );
+    }
+
+    #[test]
+    fn a_serial_numbered_article_is_goods_and_stored_only_when_set() {
+        let machine = facts(json!({"kind": "machine", "serial_numbered": true}));
+        assert_eq!(machine.validate(), Ok(()));
+        assert_eq!(
+            mongodb::bson::to_document(&machine)
+                .unwrap()
+                .get_bool("serial_numbered"),
+            Ok(true)
+        );
+        let plain = facts(json!({"kind": "machine"}));
+        assert!(!plain.serial_numbered);
+        assert!(
+            !mongodb::bson::to_document(&plain)
+                .unwrap()
+                .contains_key("serial_numbered")
+        );
+        assert!(
+            facts(json!({"kind": "service", "serial_numbered": true}))
+                .validate()
+                .is_err()
         );
     }
 
