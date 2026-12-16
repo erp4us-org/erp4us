@@ -67,6 +67,30 @@ pub(crate) fn valid_kind(kind: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Kinds every organization has without configuring them: the files a machine
+/// builder keeps on an article. Configured categories add to these.
+pub(crate) const BUILT_IN_CATEGORIES: [(&str, &str); 3] = [
+    ("drawing", "Drawing"),
+    ("supplier-quote", "Supplier quote"),
+    ("data-sheet", "Data sheet"),
+];
+
+pub(crate) fn built_in_category(scope: Scope, code: &str) -> Option<CategoryRecord> {
+    let (code, name) = BUILT_IN_CATEGORIES
+        .into_iter()
+        .find(|(built_in, _)| *built_in == code)?;
+    Some(CategoryRecord {
+        id: format!("built-in:{code}"),
+        tenant_id: scope.tenant.to_string(),
+        organization_id: scope.organization.to_string(),
+        code: code.to_owned(),
+        name: name.to_owned(),
+        description: None,
+        created_at: DateTime::from_millis(0),
+        created_by: String::new(),
+    })
+}
+
 pub(crate) fn valid_category_code(code: &str) -> bool {
     let mut bytes = code.bytes();
     code.len() <= 40
@@ -160,6 +184,13 @@ pub(crate) struct CurrentVersion {
     pub(crate) file_name: String,
     pub(crate) media_type: String,
     pub(crate) size_bytes: i64,
+    // Absent on documents released before 1.7.
+    #[serde(default)]
+    pub(crate) released_at: Option<DateTime>,
+    #[serde(default)]
+    pub(crate) released_by: Option<String>,
+    #[serde(default)]
+    pub(crate) released_by_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -206,6 +237,9 @@ pub(crate) struct VersionRecord {
     pub(crate) upload_id: String,
     pub(crate) released_at: DateTime,
     pub(crate) released_by: String,
+    /// The uploader's display name from the sign-in token, when it had one.
+    #[serde(default)]
+    pub(crate) released_by_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -326,6 +360,9 @@ pub(crate) struct CurrentView {
     pub(crate) file_name: String,
     pub(crate) media_type: String,
     pub(crate) size_bytes: i64,
+    pub(crate) released_at: Option<String>,
+    pub(crate) released_by: Option<String>,
+    pub(crate) released_by_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -354,6 +391,9 @@ impl From<&DocumentRecord> for DocumentView {
                 file_name: record.current.file_name.clone(),
                 media_type: record.current.media_type.clone(),
                 size_bytes: record.current.size_bytes,
+                released_at: record.current.released_at.map(rfc3339),
+                released_by: record.current.released_by.clone(),
+                released_by_name: record.current.released_by_name.clone(),
             },
             references: record
                 .links
@@ -380,6 +420,7 @@ pub(crate) struct VersionView {
     pub(crate) sha256: String,
     pub(crate) released_at: String,
     pub(crate) released_by: String,
+    pub(crate) released_by_name: Option<String>,
 }
 
 impl From<&VersionRecord> for VersionView {
@@ -393,6 +434,7 @@ impl From<&VersionRecord> for VersionView {
             sha256: record.sha256.clone(),
             released_at: rfc3339(record.released_at),
             released_by: record.released_by.clone(),
+            released_by_name: record.released_by_name.clone(),
         }
     }
 }
@@ -442,6 +484,24 @@ impl From<&AuditRecord> for AuditView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_categories_exist_in_every_scope() {
+        let scope = Scope {
+            tenant: Uuid::from_u128(1),
+            organization: Uuid::from_u128(2),
+            actor: Uuid::from_u128(3),
+        };
+        let drawing = built_in_category(scope, "drawing").unwrap();
+        assert_eq!(drawing.name, "Drawing");
+        assert_eq!(drawing.organization_id, scope.organization.to_string());
+        assert!(
+            BUILT_IN_CATEGORIES
+                .iter()
+                .all(|(code, _)| valid_category_code(code))
+        );
+        assert!(built_in_category(scope, "invoice").is_none());
+    }
 
     #[test]
     fn validates_user_visible_text() {

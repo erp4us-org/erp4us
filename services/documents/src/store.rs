@@ -4,9 +4,9 @@
 //! Versions have no update path; uploads and documents change only through
 //! conditional updates so concurrent requests cannot both win.
 use crate::model::{
-    ABANDONED, AuditRecord, CLEANED, CategoryRecord, DocumentRecord, GrantRecord, Link,
-    MAX_CATEGORIES, REJECTED, RELEASED, STAGED, STORED, UploadRecord, VersionRecord, WRITING,
-    scoped, search_terms,
+    ABANDONED, AuditRecord, BUILT_IN_CATEGORIES, CLEANED, CategoryRecord, DocumentRecord,
+    GrantRecord, Link, MAX_CATEGORIES, REJECTED, RELEASED, STAGED, STORED, UploadRecord,
+    VersionRecord, WRITING, built_in_category, scoped, search_terms,
 };
 use crate::search::{ChunkRecord, IndexJob};
 use erp4us_identity::Scope;
@@ -446,6 +446,9 @@ impl Store {
                                         "file_name": &version.file_name,
                                         "media_type": &version.media_type,
                                         "size_bytes": version.size_bytes,
+                                        "released_at": version.released_at,
+                                        "released_by": &version.released_by,
+                                        "released_by_name": version.released_by_name.as_deref(),
                                     },
                                     "updated_at": now,
                                     "updated_by": scope.actor.to_string(),
@@ -682,7 +685,10 @@ impl Store {
     ) -> mongodb::error::Result<Option<CategoryRecord>> {
         let mut filter = scoped(scope);
         filter.insert("code", code);
-        self.categories.find_one(filter).await
+        match self.categories.find_one(filter).await? {
+            Some(record) => Ok(Some(record)),
+            None => Ok(built_in_category(scope, code)),
+        }
     }
 
     pub(crate) async fn categories(
@@ -695,10 +701,16 @@ impl Store {
             .sort(doc! { "code": 1 })
             .limit(MAX_CATEGORIES)
             .await?;
-        let mut items = Vec::new();
+        let mut items: Vec<CategoryRecord> = Vec::new();
         while cursor.advance().await? {
             items.push(cursor.deserialize_current()?);
         }
+        for (code, _) in BUILT_IN_CATEGORIES {
+            if !items.iter().any(|item| item.code == code) {
+                items.extend(built_in_category(scope, code));
+            }
+        }
+        items.sort_by(|a, b| a.code.cmp(&b.code));
         Ok(items)
     }
 
