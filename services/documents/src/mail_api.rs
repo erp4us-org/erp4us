@@ -13,6 +13,7 @@ use crate::{
         unavailable,
     },
     mail::{self, Inbox, MailError, Mailbox, Mailboxes, Part},
+    mail_settings::Panel,
     model::{Entity, rfc3339},
     owners::Printable,
     storage::StorageError,
@@ -140,7 +141,10 @@ impl From<&MailRecord> for MailView {
 
 #[derive(Clone)]
 pub(crate) struct Mail {
-    pub(crate) mailboxes: Arc<Mailboxes>,
+    /// The operator's mail file; it wins over Administration for the same company.
+    pub(crate) file: Arc<Mailboxes>,
+    /// Settings from Administration; `None` without a key file.
+    pub(crate) panel: Option<Panel>,
     messages: Collection<MailRecord>,
     status: Collection<Document>,
 }
@@ -161,7 +165,8 @@ fn index(keys: Document, unique: bool, name: &str, partial: Option<Document>) ->
 impl Mail {
     pub(crate) async fn open(
         database: &Database,
-        mailboxes: Mailboxes,
+        file: Mailboxes,
+        panel: Option<Panel>,
     ) -> mongodb::error::Result<Self> {
         let messages: Collection<MailRecord> = database.collection("mail_messages");
         let scope = |extra: Document| {
@@ -204,16 +209,69 @@ impl Mail {
             ])
             .await?;
         Ok(Self {
-            mailboxes: Arc::new(mailboxes),
+            file: Arc::new(file),
+            panel,
             messages,
             status: database.collection("mailbox_status"),
         })
     }
 
-    fn mailbox(&self, scope: Scope) -> Reply<Arc<Mailbox>> {
-        self.mailboxes
-            .get(scope.tenant, scope.organization)
+    /// The company's mailbox: the mail file first, then Administration. Read on every use,
+    /// so saved settings apply without a restart.
+    async fn configured(&self, tenant: Uuid, organization: Uuid) -> Reply<Option<Arc<Mailbox>>> {
+        if let Some(mailbox) = self.file.get(tenant, organization) {
+            return Ok(Some(mailbox));
+        }
+        match &self.panel {
+            None => Ok(None),
+            Some(panel) => Ok(panel.get(tenant, organization).await?.map(Arc::new)),
+        }
+    }
+
+    async fn mailbox(&self, scope: Scope) -> Reply<Arc<Mailbox>> {
+        self.configured(scope.tenant, scope.organization)
+            .await?
             .ok_or_else(|| conflict("No mailbox is configured for this company"))
+    }
+
+    /// Every mailbox to poll now.
+    async fn all(&self) -> Vec<Arc<Mailbox>> {
+        let mut all = self.file.all();
+        let Some(panel) = &self.panel else {
+            return all;
+        };
+        match panel.all().await {
+            Ok(stored) => {
+                for stored in &stored {
+                    match panel.mailbox(stored) {
+                        Some(mailbox)
+                            if self
+                                .file
+                                .get(mailbox.tenant_id, mailbox.organization_id)
+                                .is_none() =>
+                        {
+                            all.push(Arc::new(mailbox));
+                        }
+                        Some(_) => {}
+                        None => tracing::warn!("A stored mailbox password cannot be read"),
+                    }
+                }
+            }
+            Err(_) => tracing::warn!("Mailbox settings could not be read"),
+        }
+        all
+    }
+
+    /// A changed or removed mailbox starts without the old poll result.
+    pub(crate) async fn forget_status(&self, tenant: Uuid, organization: Uuid) {
+        if self
+            .status
+            .delete_one(doc! { "_id": status_id(tenant, organization) })
+            .await
+            .is_err()
+        {
+            tracing::warn!("Mailbox status could not be reset");
+        }
     }
 }
 
@@ -250,7 +308,11 @@ struct MailboxView {
 }
 
 pub(crate) async fn status(State(app): State<App>, Extension(scope): Extension<Scope>) -> Reply {
-    let Some(mailbox) = app.mail.mailboxes.get(scope.tenant, scope.organization) else {
+    let Some(mailbox) = app
+        .mail
+        .configured(scope.tenant, scope.organization)
+        .await?
+    else {
         return Ok(json(
             StatusCode::OK,
             &MailboxView {
@@ -299,9 +361,9 @@ pub(crate) async fn status(State(app): State<App>, Extension(scope): Extension<S
 }
 
 #[derive(Serialize)]
-struct Check {
+pub(crate) struct Check {
     ok: bool,
-    error: Option<&'static str>,
+    pub(crate) error: Option<&'static str>,
 }
 
 impl From<Result<(), MailError>> for Check {
@@ -320,7 +382,7 @@ struct TestView {
 }
 
 pub(crate) async fn test(State(app): State<App>, Extension(scope): Extension<Scope>) -> Reply {
-    let mailbox = app.mail.mailbox(scope)?;
+    let mailbox = app.mail.mailbox(scope).await?;
     let (imap, smtp) = tokio::join!(
         mail::check_imap(&mailbox.imap),
         mail::check_smtp(&mailbox.smtp)
@@ -336,17 +398,17 @@ pub(crate) async fn test(State(app): State<App>, Extension(scope): Extension<Sco
 
 // --- inbound ---------------------------------------------------------------
 
-/// Polls every configured inbox. Several Documents instances may poll at once: the unique
+/// Polls every configured inbox, re-read on each tick. Several Documents instances may poll at once: the unique
 /// Message-ID index stores each message once, and `\Seen` is set only after it is stored.
 pub(crate) async fn poll_forever(app: App, every: Duration) {
-    if app.mail.mailboxes.all().is_empty() {
+    if app.mail.file.all().is_empty() && app.mail.panel.is_none() {
         return;
     }
     let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        for mailbox in app.mail.mailboxes.all() {
+        for mailbox in app.mail.all().await {
             let outcome = poll(&app, &mailbox).await;
             let now = DateTime::now();
             let mut set = doc! { "last_poll_at": now };
@@ -806,7 +868,7 @@ pub(crate) async fn send(
 ) -> Reply {
     let request: SendRequest = parse_json(&headers, &body)?;
     let to = validate(&request)?;
-    let mailbox = app.mail.mailbox(scope)?;
+    let mailbox = app.mail.mailbox(scope).await?;
     let declaration = content::sha256_hex(
         serde_json::to_string(&request)
             .unwrap_or_default()

@@ -127,6 +127,7 @@
     {"id": "documents.mail.read", "area": "documents", "label": "Read company mail"},
     {"id": "documents.mail.send", "area": "documents", "label": "Send mail from the company mailbox"},
     {"id": "documents.mailbox.manage", "area": "documents", "label": "Check the company mailbox connection"},
+    {"id": "documents.mail.configure", "area": "documents", "label": "Set up the company mailbox"},
 
     {"id": "registry.users.manage", "area": "administration", "label": "Manage users and roles"},
     {"id": "master-data.identity-directory.read", "area": "administration", "label": "View the user directory"},

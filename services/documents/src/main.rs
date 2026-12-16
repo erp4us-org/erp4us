@@ -6,6 +6,7 @@ mod http;
 mod mail;
 mod mail_api;
 mod mail_evidence;
+mod mail_settings;
 mod model;
 mod owners;
 mod pdf_evidence;
@@ -72,7 +73,8 @@ async fn serve() -> io::Result<()> {
     let store = store::Store::open(&uri)
         .await
         .map_err(|_| io::Error::other("Cannot initialize the Documents MongoDB database"))?;
-    let mail = mail_api::Mail::open(&store.database, mailboxes)
+    let panel = mail_settings::Panel::from_env(&store.database)?;
+    let mail = mail_api::Mail::open(&store.database, mailboxes, panel)
         .await
         .map_err(|_| io::Error::other("Cannot initialize the Documents mail store"))?;
     let app = http::App {
