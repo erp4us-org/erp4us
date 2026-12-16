@@ -653,6 +653,36 @@ impl Store {
         Ok((items.into_iter().map(SavedOrder::view).collect(), next))
     }
 
+    /// Confirmed orders whose confirmation time starts with a date in `from..=until`
+    /// (`YYYY-MM-DD`), at most `cap` of them.
+    pub(crate) async fn confirmed_between(
+        &self,
+        scope: Scope,
+        from: &str,
+        until: &str,
+        cap: i64,
+    ) -> Result<Vec<Draft>, Error> {
+        let mut filter = scoped(scope);
+        filter.insert("draft.status", "confirmed");
+        // RFC 3339 times compare as text; "~" sorts after every time on the last day.
+        filter.insert(
+            "draft.confirmed_at",
+            doc! {"$gte": from, "$lt": format!("{until}~")},
+        );
+        let mut cursor = self
+            .orders
+            .find(filter)
+            .sort(doc! {"draft.id": 1})
+            .limit(cap)
+            .max_time(std::time::Duration::from_secs(4))
+            .await?;
+        let mut orders = Vec::new();
+        while cursor.advance().await? {
+            orders.push(cursor.deserialize_current()?.draft);
+        }
+        Ok(orders)
+    }
+
     async fn page_orders(
         &self,
         mut filter: Document,
