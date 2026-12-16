@@ -658,15 +658,20 @@ async fn release(
 
 /// Gives every Article that has no version yet its released v1.0 (Articles registered before
 /// versions existed). Idempotent: the unique version number keeps one v1.0 per Article.
+const BACKFILL_BATCH: i64 = 500;
+
 pub(crate) async fn backfill(store: &Store) -> mongodb::error::Result<()> {
-    let records = collection(store.database());
+    // The backfilled v1.0 takes the article id as its own id: a restart after
+    // a partial run finds the same records, and one update per batch sets
+    // the articles' current version without a read per article.
+    let records = collection(store.database()).clone_with_type::<Document>();
     loop {
         let mut cursor = store
             .articles()
             .clone_with_type::<Document>()
             .find(doc! { "current_version.id": Bson::Null })
             .projection(doc! { "_id": 1, "tenant_id": 1, "organization_id": 1, "created_by": 1, "created_at": 1 })
-            .limit(100)
+            .limit(BACKFILL_BATCH)
             .await?;
         let mut rows = Vec::new();
         while cursor.advance().await? {
@@ -675,6 +680,8 @@ pub(crate) async fn backfill(store: &Store) -> mongodb::error::Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut inserts = Vec::with_capacity(rows.len());
         for row in rows {
             let parse = |key| {
                 row.get_str(key)
@@ -697,33 +704,39 @@ pub(crate) async fn backfill(store: &Store) -> mongodb::error::Result<()> {
             let at = row
                 .get_str("created_at")
                 .map_or_else(|_| crate::article_management::now(), str::to_owned);
-            let first = CurrentVersion::first();
+            let first = CurrentVersion {
+                id,
+                ..CurrentVersion::first()
+            };
             let record = Record::first(scope, id, &first, &at);
-            let mut number = scoped(scope, id);
-            number.insert("line", 1);
-            number.insert("order", 0);
-            let insert = mongodb::bson::to_document(&record).map_err(Error::custom)?;
-            records
-                .clone_with_type::<Document>()
-                .update_one(number.clone(), doc! { "$setOnInsert": insert })
-                .upsert(true)
-                .await?;
-            let stored = records
-                .find_one(number)
-                .await?
-                .and_then(|record| record.current())
-                .ok_or_else(|| Error::custom("v1.0 missing after backfill"))?;
-            let mut article = Store::scoped_id(scope, id);
-            article.insert("current_version.id", Bson::Null);
-            store
-                .articles()
-                .clone_with_type::<Document>()
-                .update_one(
-                    article,
-                    doc! { "$set": { "current_version": mongodb::bson::to_bson(&stored).map_err(Error::custom)? } },
-                )
-                .await?;
+            inserts.push(mongodb::bson::to_document(&record).map_err(Error::custom)?);
+            ids.push(id.hyphenated().to_string());
         }
+        if let Err(error) = records.insert_many(inserts).ordered(false).await {
+            let only_existing = matches!(
+                error.kind.as_ref(),
+                ErrorKind::InsertMany(failure)
+                    if failure.write_concern_error.is_none()
+                        && failure
+                            .write_errors
+                            .as_ref()
+                            .is_some_and(|errors| errors.iter().all(|e| e.code == 11000))
+            );
+            if !only_existing {
+                return Err(error);
+            }
+        }
+        let mut current =
+            mongodb::bson::to_document(&CurrentVersion::first()).map_err(Error::custom)?;
+        current.insert("id", "$_id");
+        store
+            .articles()
+            .clone_with_type::<Document>()
+            .update_many(
+                doc! { "_id": { "$in": ids }, "current_version.id": Bson::Null },
+                vec![doc! { "$set": { "current_version": current } }],
+            )
+            .await?;
     }
 }
 
