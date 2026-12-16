@@ -1,7 +1,10 @@
 //! The printable purchase order: an A4 business letter to the supplier, built only from the
 //! issued order and the letterhead and supplier address taken at issue, so every print of the
 //! same order renders the same bytes. The letter layout is shared with Sales (`erp4us-letter`).
-use super::store::{PostalAddress, PurchaseOrder};
+use super::{
+    ArticleVersion, Part,
+    store::{PostalAddress, PurchaseOrder},
+};
 use crate::terms::Supplier;
 use erp4us_letter::{
     BOLD, Document, LEFT, Letter, Letterhead, REGULAR, RIGHT, Recipient, amount, date, fit,
@@ -187,6 +190,20 @@ pub(crate) fn print(order: &Printable, letterhead: Option<&Letterhead>) -> Vec<u
     pages.finish()
 }
 
+/// `NM-PLATE-12 v1.1`, with the product revision where the line has one.
+fn reference(part: &Part, version: Option<&ArticleVersion>) -> String {
+    let mut reference = part.sku.clone();
+    if let Some(version) = version {
+        reference.push(' ');
+        reference.push_str(&version.label);
+    }
+    if let Some(revision) = &part.product_revision {
+        reference.push_str(" rev. ");
+        reference.push_str(revision);
+    }
+    reference
+}
+
 /// Renders an issued order as PDF bytes; `None` for a draft, which has no number yet.
 pub(crate) fn render(order: &PurchaseOrder, letterhead: Option<&Letterhead>) -> Option<Vec<u8>> {
     let printable = Printable {
@@ -212,10 +229,7 @@ pub(crate) fn render(order: &PurchaseOrder, letterhead: Option<&Letterhead>) -> 
                 let line = &line.line;
                 let mut references = Vec::new();
                 if let Some(part) = &line.part {
-                    references.push(match &part.product_revision {
-                        Some(revision) => format!("{} rev. {revision}", part.sku),
-                        None => part.sku.clone(),
-                    });
+                    references.push(reference(part, line.article_version.as_ref()));
                 }
                 if let Some(number) = &line.supplier_article_number {
                     references.push(format!("Your art. no. {number}"));
@@ -232,4 +246,30 @@ pub(crate) fn render(order: &PurchaseOrder, letterhead: Option<&Letterhead>) -> 
             .collect(),
     };
     Some(print(&printable, letterhead))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn a_line_prints_the_ordered_version_next_to_the_sku() {
+        let part = |revision: Option<&str>| Part {
+            sku: "NM-PLATE-12".into(),
+            product_revision: revision.map(Into::into),
+        };
+        let version = ArticleVersion {
+            article_id: Uuid::from_u128(1),
+            version_id: Uuid::from_u128(2),
+            label: "v1.1".into(),
+        };
+        assert_eq!(reference(&part(None), Some(&version)), "NM-PLATE-12 v1.1");
+        assert_eq!(reference(&part(None), None), "NM-PLATE-12");
+        assert_eq!(
+            reference(&part(Some("A")), Some(&version)),
+            "NM-PLATE-12 v1.1 rev. A"
+        );
+        assert_eq!(reference(&part(Some("A")), None), "NM-PLATE-12 rev. A");
+    }
 }

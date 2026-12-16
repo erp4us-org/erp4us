@@ -23,7 +23,8 @@ Contracts: `contracts/openapi/master-data-v1.yaml` and `master-data-identity-dir
   `GET /v1/articles:find-by-sku`, `POST /v1/articles:catalog` (combined filters),
   `POST /v1/articles:register`, `/v1/articles/{id}` with `rename`, `management`,
   `management-history`, `change-lifecycle`, `set-policy`, `set-commercial` (kind, prices,
-  preferred supplier with lead time and supplier article number), `substitutions`, `images`
+  preferred supplier with lead time and supplier article number), `substitutions`, `images`,
+  `versions` (list, draft, `files`, `release`)
 - Classification: `/v1/classification/classes/{id}/revisions/{revision}/articles` (+ `:search`)
 - Company profile (the letterhead of every business document): `GET`/`PUT /v1/company-profile`
   with the expected revision, `GET /v1/company-profile/logo?revision=`; the logo is a Documents
@@ -64,4 +65,7 @@ Grants follow `master-data.<object>.<action>`, e.g. `master-data.article.read`,
   terminal; phase_out, obsolete and blocked need a reason. Only active articles can be preferred. Nothing is deleted.
 - Substitutions are explicit and directional; cycles and self references are rejected. The service
   recommends a replacement but never applies one.
+- Versions: every Article starts at a released v1.0. A draft is released with one question, "Can
+  the new part replace the old one everywhere?": yes gives the next minor (v1.1), no the next major
+  (v2.0). The highest released version is the Article's `current_version`. One draft per Article.
 - Image bytes are only served through the service, after an authorization check.

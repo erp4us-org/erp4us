@@ -1,7 +1,7 @@
 //! Reads from the owners of the facts a purchase proposal needs: Inventory (what an order needs
 //! and has reserved) and Master Data (article prices and preferred suppliers). Every call
 //! forwards the caller's bearer and verified scope; nothing is read from another database.
-use super::{ArticleFacts, Coverage, Part, Pieces, PreferredSupplier};
+use super::{ArticleFacts, ArticleVersion, Coverage, Part, Pieces, PreferredSupplier};
 use crate::{Scope, master_data, material_plan::canonical_id, owner_http, terms::Supplier};
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_owner_http::hyper_transport::Peer;
@@ -222,6 +222,8 @@ fn status(failure: owner_http::Failure) -> StatusCode {
 #[derive(Deserialize)]
 struct Article {
     #[serde(with = "canonical_id")]
+    id: Uuid,
+    #[serde(with = "canonical_id")]
     tenant_id: Uuid,
     #[serde(with = "canonical_id")]
     organization_id: Uuid,
@@ -229,6 +231,23 @@ struct Article {
     name: String,
     #[serde(default)]
     commercial: Option<Commercial>,
+    /// Master Data's highest released version; older owners send none.
+    #[serde(default)]
+    current_version: Option<CurrentVersion>,
+}
+
+#[derive(Deserialize)]
+struct CurrentVersion {
+    #[serde(with = "canonical_id")]
+    id: Uuid,
+    label: String,
+}
+
+/// `v1.1`: a short label Procurement can print.
+fn valid_label(label: &str) -> bool {
+    (2..=16).contains(&label.len())
+        && label.starts_with('v')
+        && label[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
 #[derive(Deserialize)]
@@ -251,8 +270,20 @@ fn decode_article(body: &[u8], scope: Scope, sku: &str) -> Result<ArticleFacts, 
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    if article
+        .current_version
+        .as_ref()
+        .is_some_and(|version| !valid_label(&version.label))
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let commercial = article.commercial;
     Ok(ArticleFacts {
+        version: article.current_version.map(|version| ArticleVersion {
+            article_id: article.id,
+            version_id: version.id,
+            label: version.label,
+        }),
         name: article.name,
         purchase_price: commercial
             .as_ref()
@@ -426,6 +457,23 @@ mod tests {
         );
         assert_eq!(
             decode(&article, "MB-OTHER"),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(decode(&article, "MB-GUIDE").unwrap().version, None);
+        let mut versioned = article.clone();
+        versioned["current_version"] =
+            json!({"id": Uuid::from_u128(6), "line": 1, "order": 1, "label": "v1.1"});
+        assert_eq!(
+            decode(&versioned, "MB-GUIDE").unwrap().version,
+            Some(ArticleVersion {
+                article_id: Uuid::from_u128(3),
+                version_id: Uuid::from_u128(6),
+                label: "v1.1".into(),
+            })
+        );
+        versioned["current_version"]["label"] = json!("rev. <b>");
+        assert_eq!(
+            decode(&versioned, "MB-GUIDE"),
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
     }

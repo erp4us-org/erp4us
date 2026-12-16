@@ -315,6 +315,33 @@ def stock_purchasing(spares):
     assert len(mine) == 1 and mine[0]["sales_order_id"] is None and mine[0]["state"] == "draft", created
     assert call("/v1/procurement/reorder-purchase-orders", reorder)[2] == created
     assert below()[0] == []
+    article_versions(sku, draft, mine[0])
+
+
+def article_versions(sku, issued, drafted):
+    """Lines order the current released version (#753); after a release, the open lines on the
+    older version are listed for the buyer."""
+    master = {"origin": "http://127.0.0.1:8080", "subject": "synthetic-article-steward"}
+    status, _, article = call(f"/v1/articles:find-by-sku?sku={sku}", **master)
+    first = article["current_version"]
+    for order in (issued, drafted):
+        [line] = [line for line in order["lines"] if line.get("sku") == sku]
+        assert line["article_version"] == {"article_id": article["id"], "version_id": first["id"],
+                                           "label": "v1.0"}, line
+    versions = f"/v1/articles/{article['id']}/versions"
+    status, _, draft = call(versions, {"reason": "Synthetic thicker plate"}, **master)
+    assert status == 201, draft
+    status, _, released = call(f"{versions}/{draft['id']}/release",
+                               {"expected_revision": 1, "replaces_previous": True}, **master)
+    assert status == 200 and released["label"] == "v1.1", released
+    lines = "/v1/procurement/order-purchase-orders:other-version-lines"
+    status, _, older = call(f"{lines}?sku={sku}&version_id={released['id']}")
+    assert status == 200 and not older["truncated"], older
+    assert sorted((line["purchase_order_id"], line["article_version"]["label"]) for line in older["items"]) \
+        == sorted((order["purchase_order_id"], "v1.0") for order in (issued, drafted)), older
+    status, _, none = call(f"{lines}?sku={sku}&version_id={first['id']}")
+    assert status == 200 and none["items"] == [], none
+    assert call(f"{lines}?sku={sku}")[0] == 400
 
 
 

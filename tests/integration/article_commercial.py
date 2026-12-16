@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from uuid import uuid4
 
-from identity_fixture import ACTOR, OTHER_ORGANIZATION, TENANT, token
+from identity_fixture import ACTOR, ARTICLE_STEWARD_ACTOR, OTHER_ORGANIZATION, TENANT, token
 from smoke import is_problem, request, wait_until_ready
 
 
@@ -138,6 +138,7 @@ def main():
     assert status == 200 and own["commercial"]["preferred_supplier"]["lead_time_days"] == 0, own
     assert call(f"/v1/articles/{own['id']}")[0] == 404
     assistant_tools(supplier, foreign)
+    versions(foreign)
     print("Master Data Article commercial checks passed")
 
 
@@ -185,6 +186,53 @@ def assistant_tools(supplier, foreign):
         assert status in (400, 422) and is_problem(problem, status), (wrong, status, problem)
     assert call(f"{tools}/article_prices", {"sku": "X"}, bearer=None)[0] == 401
     assert call(f"{tools}/delete_everything", {})[0] == 404
+
+
+def versions(foreign):
+    """Every Article starts at a released v1.0; one question decides minor or major."""
+    steward = token(subject="synthetic-article-steward")
+
+    def write(path, command):
+        return call(path, command, bearer=steward)
+
+    plate = register_article("Synthetic nozzle plate")
+    assert plate["current_version"]["label"] == "v1.0", plate
+    path = f"/v1/articles/{plate['id']}/versions"
+    status, _, listed = call(path)
+    assert status == 200 and [item["label"] for item in listed["items"]] == ["v1.0"], listed
+    first = listed["items"][0]
+    assert first["state"] == "released" and listed["current_version_id"] == first["id"]
+    assert first["id"] == plate["current_version"]["id"]
+    assert call(path, bearer=token(subject="synthetic-reader"))[0] == 200
+    assert call(path, **foreign)[0] == 404
+    assert call(path, {"reason": "Thicker"})[0] == 403
+
+    drawing = {"document_id": str(uuid4()), "document_version": 2}
+    for wrong in ({"reason": " "}, {"reason": "x", "files": [{**drawing, "document_version": 0}]},
+                  {"reason": "x", "state": "released"}):
+        status, _, problem = write(path, wrong)
+        assert status in (400, 422) and is_problem(problem, status), (wrong, status, problem)
+    status, _, draft = write(path, {"reason": "Plate 2 mm thicker", "files": [drawing]})
+    assert status == 201 and draft["state"] == "draft" and draft["label"] is None, draft
+    assert write(path, {"reason": "Second draft"})[0] == 409
+    release = f"{path}/{draft['id']}/release"
+    assert write(release, {"expected_revision": 2, "replaces_previous": True})[0] == 409
+    status, _, minor = write(release, {"expected_revision": 1, "replaces_previous": True})
+    assert status == 200 and minor["label"] == "v1.1" and minor["files"] == [drawing], minor
+    assert minor["released_by"] == ARTICLE_STEWARD_ACTOR and minor["released_at"], minor
+    assert write(release, {"expected_revision": 2, "replaces_previous": True})[0] == 409
+    assert call(f"/v1/articles/{plate['id']}")[2]["current_version"]["label"] == "v1.1"
+
+    status, _, draft = write(path, {"reason": "New hole pattern"})
+    status, _, major = write(f"{path}/{draft['id']}/release", {"expected_revision": 1, "replaces_previous": False})
+    assert status == 200 and (major["line"], major["order"], major["label"]) == (2, 0, "v2.0"), major
+    status, _, listed = call(path)
+    assert [item["label"] for item in listed["items"]] == ["v2.0", "v1.1", "v1.0"], listed
+    assert listed["current_version_id"] == major["id"]
+    files = f"{path}/{first['id']}/files"
+    status, _, first = write(files, {"expected_revision": 1, "files": [drawing]})
+    assert status == 200 and first["files"] == [drawing] and first["revision"] == 2, first
+    assert write(files, {"expected_revision": 1, "files": []})[0] == 409
 
 
 if __name__ == "__main__":

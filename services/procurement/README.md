@@ -40,7 +40,10 @@ Contracts: `contracts/openapi/procurement-v1.yaml` and `procurement-v2.yaml`. Ma
   `/{id}`, `/{id}/issue`, `/{id}/supplier-confirmation`, `/{id}/cancellation` – purchase orders
   raised for Sales orders or for stock; states `draft`, `issued`, `partly_received`, `received`,
   `cancelled`. `POST` drafts a purchase order for stock with stated lines; a text line has no
-  article and is never stocked
+  article and is never stocked. Article lines order the article's current released version
+  (`article_version`, printed as `NM-PLATE-12 v1.1`);
+  `/order-purchase-orders:other-version-lines?sku=&version_id=` lists the open lines still on
+  another version after a release
 - `/v1/procurement/reorder-proposal` and `POST /v1/procurement/reorder-purchase-orders` – articles
   below their minimum stock (Master Data), bought up to it from the preferred supplier
 - `/v2/.../terms` (with requested delivery dates), `/v2/.../supplier-confirmation`,

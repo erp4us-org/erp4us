@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "nats-envelope-v1.json",
+  "required": [
+    "tenantId",
+    "organizationId",
+    "actor"
+  ],
+  "properties": {
+    "messageType": {
+      "pattern": "^v1\\.business\\.[0-9a-f-]{36}\\.master-data\\.event\\.article-version\\.released\\.v1$"
+    },
+    "protocolVersion": {
+      "const": "1.0.0"
+    },
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "sourceService": {
+      "const": "erp4us.master-data"
+    },
+    "payload": {
+      "type": "object",
+      "required": [
+        "articleId",
+        "versionId",
+        "line",
+        "order",
+        "label"
+      ],
+      "properties": {
+        "articleId": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        },
+        "versionId": {
+          "$ref": "nats-envelope-v1.json#/$defs/id"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "order": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "label": {
+          "type": "string",
+          "pattern": "^v[0-9]+\\.[0-9]+$"
+        }
+      }
+    }
+  }
+}

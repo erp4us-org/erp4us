@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.12.0
+  version: 0.13.0
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -1436,6 +1436,108 @@ paths:
         '415': { $ref: '#/components/responses/Problem' }
         '422': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/versions:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+    get:
+      operationId: listArticleVersions
+      description: >
+        Requires master-data.article.read. The Article's versions: the draft first, then released versions from
+        the newest. Every Article starts with a released v1.0; the current version is the highest released one.
+      responses:
+        '200':
+          description: The versions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleVersionList' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: draftArticleVersion
+      description: >
+        Requires master-data.article-lifecycle.write. Drafts the next version with a reason and up to five
+        files (Documents versions, such as the drawing). One draft per Article (409). It gets its number when it
+        is released.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DraftArticleVersion' }
+      responses:
+        '201':
+          description: The draft.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleVersion' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/versions/{versionId}/files:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+      - $ref: '#/components/parameters/VersionId'
+    post:
+      operationId: setArticleVersionFiles
+      description: Requires master-data.article-lifecycle.write. Replaces the files of a version.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SetArticleVersionFiles' }
+      responses:
+        '200':
+          description: The version.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleVersion' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/versions/{versionId}/release:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+      - $ref: '#/components/parameters/VersionId'
+    post:
+      operationId: releaseArticleVersion
+      description: >
+        Requires master-data.article-lifecycle.write. Releases the draft with the one question "Can the new part
+        replace the old one everywhere?" (replaces_previous): yes gives the next minor of the current line (v1.1),
+        no the next major (v2.0). The released version becomes the Article's current_version and
+        master-data.event.article-version.released.v1 is written to the outbox in the same transaction.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReleaseArticleVersion' }
+      responses:
+        '200':
+          description: The released version.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleVersion' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/images:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -2441,6 +2543,11 @@ components:
       name: id
       required: true
       schema: { type: string, format: uuid }
+    VersionId:
+      in: path
+      name: versionId
+      required: true
+      schema: { type: string, format: uuid }
     ImageId:
       in: path
       name: imageId
@@ -2489,6 +2596,66 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
   schemas:
+    ArticleVersionFile:
+      type: object
+      additionalProperties: false
+      required: [document_id, document_version]
+      properties:
+        document_id: { type: string, format: uuid }
+        document_version: { type: integer, minimum: 1 }
+    ArticleVersionFiles:
+      type: array
+      maxItems: 5
+      items: { $ref: '#/components/schemas/ArticleVersionFile' }
+    ArticleVersion:
+      type: object
+      required: [id, article_id, line, order, label, state, reason, files, revision, created_by, created_at,
+                 released_by, released_by_name, released_at]
+      properties:
+        id: { type: string, format: uuid }
+        article_id: { type: string, format: uuid }
+        line: { type: [integer, 'null'], minimum: 1, description: Compatibility line (major); null while draft. }
+        order: { type: [integer, 'null'], minimum: 0, description: Order within the line (minor); null while draft. }
+        label: { type: [string, 'null'], examples: [v1.1] }
+        state: { type: string, enum: [draft, released] }
+        reason: { type: [string, 'null'], maxLength: 500 }
+        files: { $ref: '#/components/schemas/ArticleVersionFiles' }
+        revision: { type: integer, minimum: 1 }
+        created_by: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        released_by: { type: [string, 'null'], format: uuid }
+        released_by_name: { type: [string, 'null'] }
+        released_at: { type: [string, 'null'], format: date-time }
+    ArticleVersionList:
+      type: object
+      required: [article_id, current_version_id, items]
+      properties:
+        article_id: { type: string, format: uuid }
+        current_version_id: { type: [string, 'null'], format: uuid }
+        items: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/ArticleVersion' } }
+    DraftArticleVersion:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500 }
+        files: { $ref: '#/components/schemas/ArticleVersionFiles' }
+    SetArticleVersionFiles:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, files]
+      properties:
+        expected_revision: { type: integer, minimum: 1 }
+        files: { $ref: '#/components/schemas/ArticleVersionFiles' }
+    ReleaseArticleVersion:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, replaces_previous]
+      properties:
+        expected_revision: { type: integer, minimum: 1 }
+        replaces_previous:
+          type: boolean
+          description: Can the new part replace the old one everywhere? true = next minor, false = next major.
     ImportRow:
       type: object
       additionalProperties: false

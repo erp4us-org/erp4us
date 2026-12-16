@@ -235,9 +235,23 @@ pub(super) fn availability(
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ArticleFacts {
     pub name: String,
+    /// The article's current released version, which new purchase order lines order; none
+    /// where Master Data does not name one yet.
+    pub version: Option<ArticleVersion>,
     pub purchase_price: Option<UnitPrice>,
     pub preferred_supplier: Option<PreferredSupplier>,
     pub minimum_stock: Option<Pieces>,
+}
+
+/// The exact article version a purchase order line orders (#753), with the label it prints.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ArticleVersion {
+    #[serde(with = "canonical_id")]
+    pub article_id: Uuid,
+    #[serde(with = "canonical_id")]
+    pub version_id: Uuid,
+    /// `v1.1`.
+    pub label: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -283,6 +297,10 @@ pub(super) struct ProposedLine {
     /// The supplier's article number, kept as it was when the line was proposed (#686).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supplier_article_number: Option<String>,
+    /// The article version ordered: the current released one when the line was proposed. Lines
+    /// from before versions existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub article_version: Option<ArticleVersion>,
 }
 
 #[cfg(test)]
@@ -399,6 +417,7 @@ pub(super) fn group<'a>(
                 net,
                 lead_time_days: preferred.lead_time_days,
                 supplier_article_number: preferred.supplier_article_number.clone(),
+                article_version: article.version.clone(),
             });
     }
     let mut purchase_orders = Vec::with_capacity(groups.len());
@@ -557,7 +576,7 @@ pub(super) fn stated(
 ) -> Result<ProposedOrder, Refused> {
     let mut lines = Vec::with_capacity(wanted.len());
     for line in wanted {
-        let (part, name, quantity, price, (lead, number)) = match line {
+        let (part, name, quantity, price, (lead, number), version) = match line {
             Wanted::Article {
                 part,
                 quantity,
@@ -588,13 +607,21 @@ pub(super) fn stated(
                     *quantity,
                     price,
                     lead,
+                    article.version.clone(),
                 )
             }
             Wanted::Text {
                 text,
                 quantity,
                 unit_price,
-            } => (None, text.clone(), *quantity, unit_price.clone(), (0, None)),
+            } => (
+                None,
+                text.clone(),
+                *quantity,
+                unit_price.clone(),
+                (0, None),
+                None,
+            ),
         };
         let net = quantity
             .quantity()
@@ -609,6 +636,7 @@ pub(super) fn stated(
             net,
             lead_time_days: lead,
             supplier_article_number: number,
+            article_version: version,
         });
     }
     let currency = lines
@@ -684,6 +712,7 @@ pub(super) mod tests {
     fn facts(price: Option<UnitPrice>, supplier: Option<(u128, u16)>) -> Option<ArticleFacts> {
         Some(ArticleFacts {
             name: "Synthetic part".into(),
+            version: None,
             purchase_price: price,
             preferred_supplier: supplier.map(|(n, days)| PreferredSupplier {
                 partner_id: Uuid::from_u128(n),

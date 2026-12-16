@@ -2345,22 +2345,27 @@ validator("partner-v1.json").validate({
 manifest_path = ROOT / "manifests/master-data-v1.json"
 manifest = load(manifest_path)
 validator("service-manifest-v1.json").validate(manifest)
-message = load(ROOT / "examples/nats/article-registered-v1.json")
-route, = manifest["messaging"]
-wire_schema = (manifest_path.parent / route["contract"]).resolve()
-assert wire_schema in schemas
-wire = validator(wire_schema.name)
-body = message["envelope"]
-wire.validate(body)
-assert message["subject"] == body["messageType"] == route["subject"].format(tenantId=body["tenantId"])
-for field, header in (("protocolVersion", "Protocol-Version"), ("schemaVersion", "Schema-Version"),
-                      ("tenantId", "Tenant-Id"), ("organizationId", "Organization-Id"),
-                      ("serviceVersion", "Service-Version"), ("messageId", "Message-Id")):
-    assert message["headers"][f"Erp4us-{header}"] == body[field]
-assert wire.is_valid({**body, "payload": {**body["payload"], "optionalExtra": True}})
-assert not wire.is_valid({**body, "schemaVersion": "2.0.0"})
-assert not wire.is_valid({**body, "protocolVersion": "2.0.0"})
-assert not wire.is_valid({**body, "payload": {"revision": 1}})
+registered_route, released_route = manifest["messaging"]
+released = load(ROOT / "examples/nats/article-version-released-v1.json")
+for route, example in ((released_route, "article-version-released-v1.json"),
+                       (registered_route, "article-registered-v1.json")):
+    message = load(ROOT / "examples/nats" / example)
+    wire_schema = (manifest_path.parent / route["contract"]).resolve()
+    assert wire_schema in schemas
+    wire = validator(wire_schema.name)
+    body = message["envelope"]
+    wire.validate(body)
+    assert message["subject"] == body["messageType"] == route["subject"].format(tenantId=body["tenantId"])
+    for field, header in (("protocolVersion", "Protocol-Version"), ("schemaVersion", "Schema-Version"),
+                          ("tenantId", "Tenant-Id"), ("organizationId", "Organization-Id"),
+                          ("serviceVersion", "Service-Version"), ("messageId", "Message-Id")):
+        assert message["headers"][f"Erp4us-{header}"] == body[field]
+    assert wire.is_valid({**body, "payload": {**body["payload"], "optionalExtra": True}})
+    assert not wire.is_valid({**body, "schemaVersion": "2.0.0"})
+    assert not wire.is_valid({**body, "protocolVersion": "2.0.0"})
+    assert not wire.is_valid({**body, "payload": {"revision": 1}})
+assert not validator("nats-article-version-released-v1.json").is_valid(
+    {**released["envelope"], "payload": {**released["envelope"]["payload"], "label": "rev. A"}})
 
 config_path = ROOT / "schemas/nats-relay-heartbeat-config-v1.json"
 config = load(ROOT / "examples/nats/relay-heartbeat-config-v1.json")
