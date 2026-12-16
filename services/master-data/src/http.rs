@@ -248,7 +248,7 @@ pub(crate) fn router(
         )
         .route(
             "/v1/session",
-            get(session::read).with_state(session.clone()),
+            get(session::read).with_state((session.clone(), store.clone())),
         )
         .route(
             "/v1/session/timing",

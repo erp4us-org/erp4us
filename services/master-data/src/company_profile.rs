@@ -24,6 +24,7 @@ use axum::{
 };
 use erp4us_identity::Auth;
 use erp4us_owner_http::{Method, Request, Scope as OwnerScope, hyper_transport::Peer};
+use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database, IndexModel,
     bson::{self, doc, spec::BinarySubtype},
@@ -32,7 +33,7 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, io, sync::Arc, time::Duration};
+use std::{collections::HashMap, env, io, sync::Arc, time::Duration};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -311,6 +312,54 @@ async fn current(store: &Store, scope: Scope) -> mongodb::error::Result<Option<P
         .find_one(Store::scope_selector(scope))
         .max_time(Duration::from_secs(2))
         .await
+}
+
+/// Most grants one session lookup names; a principal with more sees the rest unnamed.
+const MAX_NAMED_SCOPES: usize = 64;
+
+/// The legal names of the company profiles set up for these scopes, keyed by
+/// `(tenant, organization)`. The session uses them as company labels.
+pub(crate) async fn legal_names(
+    store: &Store,
+    scopes: &[(Uuid, Uuid)],
+) -> mongodb::error::Result<HashMap<(Uuid, Uuid), String>> {
+    #[derive(Deserialize)]
+    struct Named {
+        legal_name: String,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        tenant_id: String,
+        organization_id: String,
+        details: Named,
+    }
+    let mut names = HashMap::new();
+    if scopes.is_empty() {
+        return Ok(names);
+    }
+    let selectors: Vec<_> = scopes
+        .iter()
+        .take(MAX_NAMED_SCOPES)
+        .map(|&(tenant, organization)| {
+            doc! {"tenant_id": tenant.to_string(), "organization_id": organization.to_string()}
+        })
+        .collect();
+    let mut rows = store
+        .database()
+        .collection::<Row>("company_profiles")
+        .find(doc! {"$or": selectors})
+        .projection(doc! {"_id": 0, "tenant_id": 1, "organization_id": 1, "details.legal_name": 1})
+        .max_time(Duration::from_secs(1))
+        .await?;
+    while let Some(row) = rows.try_next().await? {
+        if let (Ok(tenant), Ok(organization)) = (
+            Uuid::parse_str(&row.tenant_id),
+            Uuid::parse_str(&row.organization_id),
+        ) {
+            names.insert((tenant, organization), row.details.legal_name);
+        }
+    }
+    Ok(names)
 }
 
 async fn find(State(store): State<Store>, Extension(scope): Extension<Scope>) -> Response {
