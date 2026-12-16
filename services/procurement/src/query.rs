@@ -124,6 +124,17 @@ fn authorize(
     Ok(scope)
 }
 
+/// The actor's display name as the verified token gives it, for a command that records a step.
+fn actor_name(
+    auth: &Auth,
+    headers: &HeaderMap,
+    permission: &str,
+) -> Result<Option<String>, StatusCode> {
+    auth.authorize_named(headers, permission)
+        .map(|named| named.actor_name)
+        .map_err(Denial::scoped_http_status)
+}
+
 impl From<erp4us_identity::Scope> for Scope {
     fn from(scope: erp4us_identity::Scope) -> Self {
         Self {
@@ -525,6 +536,7 @@ async fn issue_purchase_batch(
     request: Request,
 ) -> Result<(StatusCode, HeaderMap, Json<IssuedBatch>), StatusCode> {
     let identity = purchase_identity(&api.auth, request.headers(), true)?;
+    let name = actor_name(&api.auth, request.headers(), ISSUE_PURCHASE_PERMISSION)?;
     let plan_id = canonical_uuid(&plan).ok_or(StatusCode::BAD_REQUEST)?;
     let bearer = order_purchasing_http::bearer(request.headers())?;
     let Json(JsonObject(intent)) = Json::<JsonObject<IssueIntent>>::from_request(request, &api)
@@ -544,6 +556,7 @@ async fn issue_purchase_batch(
                     approvals: &api.approvals,
                     policy: api.budget_policy.as_deref(),
                     identity,
+                    actor_name: name,
                     plan_id,
                     intent: issue_intent,
                     printing: printing.as_ref(),

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     legacy_stock, preview,
-    query::{Inventory, authorize},
+    query::{Inventory, authorize, authorize_named},
     values::{count_unit, counted},
 };
 use axum::{
@@ -107,6 +107,9 @@ pub(crate) struct ReceiptView {
     purchase_order_id: Uuid,
     purchase_order_number: Option<String>,
     recorded_at: String,
+    recorded_by: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recorded_by_name: Option<String>,
     lines: Vec<ReceiptLineView>,
     allocations: Vec<AllocationView>,
 }
@@ -121,6 +124,8 @@ impl ReceiptView {
                 .recorded_at
                 .try_to_rfc3339_string()
                 .unwrap_or_default(),
+            recorded_by: receipt.actor_id,
+            recorded_by_name: receipt.actor_name.clone(),
             lines: receipt
                 .lines
                 .iter()
@@ -195,7 +200,7 @@ async fn receive(
     Path(purchase_order_id): Path<String>,
     payload: Result<Json<Receive>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ReceiptView>), StatusCode> {
-    let scope = authorize(&state.auth, &headers, RECEIVE)?;
+    let (scope, actor_name) = authorize_named(&state.auth, &headers, RECEIVE)?;
     if scope.actor.is_nil() {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -206,6 +211,7 @@ async fn receive(
         purchase_order_id,
         receipt_id: id(&request.command_id)?,
         lines: request.lines()?,
+        actor_name,
     };
     let (receipt, created) = bounded(super::receive(&state.db, &command)).await?;
     let status = if created {

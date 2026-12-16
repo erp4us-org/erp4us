@@ -226,6 +226,9 @@ struct Receipt {
     purchase_order_id: Uuid,
     #[serde(with = "uuid::serde::hyphenated")]
     actor_id: Uuid,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_name: Option<String>,
     request: Vec<ReceivedQuantity>,
     lines: Vec<ReceiptLine>,
     allocations: Vec<Allocation>,
@@ -784,6 +787,8 @@ pub(crate) struct Command {
     pub purchase_order_id: Uuid,
     pub receipt_id: Uuid,
     pub lines: Vec<ReceivedQuantity>,
+    /// The actor's display name from the token, recorded with the receipt.
+    pub actor_name: Option<String>,
 }
 
 /// Books a receipt once. Returns the receipt and whether this call recorded it.
@@ -932,6 +937,7 @@ async fn receive_once(
         },
         purchase_order_id: command.purchase_order_id,
         actor_id: scope.actor,
+        actor_name: command.actor_name.clone(),
         request: command.lines.clone(),
         lines,
         allocations,
@@ -1048,5 +1054,41 @@ mod tests {
         assert!(order.consistent());
         order.lines[0].received = 6;
         assert!(!order.consistent());
+    }
+
+    #[test]
+    fn a_receipt_shows_who_recorded_it_and_older_receipts_still_read() {
+        let receipt = Receipt {
+            key: ReceiptKey {
+                tenant_id: Uuid::from_u128(1),
+                organization_id: Uuid::from_u128(2),
+                receipt_id: Uuid::from_u128(3),
+            },
+            purchase_order_id: Uuid::from_u128(4),
+            actor_id: Uuid::from_u128(5),
+            actor_name: Some("Sam Example".into()),
+            request: vec![ReceivedQuantity {
+                line_id: Uuid::from_u128(6),
+                quantity: 2,
+            }],
+            lines: Vec::new(),
+            allocations: Vec::new(),
+            message_id: Uuid::from_u128(7),
+            recorded_at: DateTime::from_millis(0),
+            schema_version: SCHEMA_VERSION,
+        };
+        let stored = bson::to_document(&receipt).unwrap();
+        assert_eq!(
+            bson::from_document::<Receipt>(stored.clone()).unwrap(),
+            receipt
+        );
+        let view = serde_json::to_value(http::ReceiptView::of(&receipt, None).unwrap()).unwrap();
+        assert_eq!(view["recorded_by"], Uuid::from_u128(5).to_string());
+        assert_eq!(view["recorded_by_name"], "Sam Example");
+        let mut old = stored;
+        old.remove("actorName").unwrap();
+        let old = bson::from_document::<Receipt>(old).unwrap();
+        let view = serde_json::to_value(http::ReceiptView::of(&old, None).unwrap()).unwrap();
+        assert!(view.get("recorded_by_name").is_none());
     }
 }

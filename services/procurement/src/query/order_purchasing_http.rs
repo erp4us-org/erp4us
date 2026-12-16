@@ -2,7 +2,7 @@
 //! for it. Reads never write; drafts, issue and cancellation are explicit commands.
 use super::{
     Api, ISSUE_PURCHASE_PERMISSION, LOOKUP_TIMEOUT, READ_PARTNERS_PERMISSION, SAVE_TIMEOUT,
-    authorize, before, bounded, purchase_identity,
+    actor_name, authorize, before, bounded, purchase_identity,
 };
 use crate::{
     Scope,
@@ -464,16 +464,16 @@ async fn change(
     request: Request,
     kind: Kind,
 ) -> Result<Json<PurchaseOrder>, StatusCode> {
-    let identity = match kind {
+    let (identity, name) = match kind {
         Kind::Issue | Kind::Cancel => {
             let identity = purchase_identity(&api.auth, request.headers(), true)?;
-            authorize(&api.auth, request.headers(), ISSUE_PURCHASE_PERMISSION)?;
-            identity
+            let name = actor_name(&api.auth, request.headers(), ISSUE_PURCHASE_PERMISSION)?;
+            (identity, name)
         }
         Kind::Confirm => {
             let identity = purchase_identity(&api.auth, request.headers(), false)?;
-            authorize(&api.auth, request.headers(), CONFIRMATION_PERMISSION)?;
-            identity
+            let name = actor_name(&api.auth, request.headers(), CONFIRMATION_PERMISSION)?;
+            (identity, name)
         }
     };
     let order = id(&path)?;
@@ -521,7 +521,7 @@ async fn change(
                 api.terms.guard(),
                 api.terms.purchases(),
                 scope,
-                identity.actor,
+                (identity.actor, name),
                 order,
                 command_id,
                 expected_revision,
