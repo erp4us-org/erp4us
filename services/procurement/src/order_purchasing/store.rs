@@ -284,6 +284,21 @@ impl Record {
                 || (self.issued.is_some() && self.state == receipt_state(&self.lines)))
     }
 
+    /// When one line is due: the supplier's confirmed date for the line, else for the order,
+    /// else the expected date.
+    fn line_due(&self, line_id: Uuid) -> &str {
+        match &self.confirmed {
+            Some(confirmed) => confirmed
+                .lines
+                .iter()
+                .find(|confirmed| confirmed.line_id == line_id)
+                .map_or(&confirmed.delivery_date, |confirmed| {
+                    &confirmed.delivery_date
+                }),
+            None => &self.expected_date,
+        }
+    }
+
     /// When the goods are due: the confirmed delivery date, else the expected date.
     fn due_date(&self) -> &str {
         self.confirmed_date
@@ -408,6 +423,24 @@ pub(crate) struct Created {
     pub replay: bool,
     pub purchase_order_ids: Vec<Uuid>,
     pub unresolved: Vec<UnresolvedPart>,
+}
+
+/// Open orders the assistant's open purchase lines consider.
+pub(crate) const MAX_OPEN_ORDERS: i64 = 500;
+
+/// An article line of an issued purchase order that still waits for goods.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OpenLine {
+    pub purchase_order_id: Uuid,
+    pub purchase_order_number: String,
+    pub supplier: String,
+    pub sku: String,
+    pub name: String,
+    /// Ordered and not yet received, in whole pieces.
+    pub outstanding: i64,
+    /// The confirmed delivery date of the line or order, else the expected date.
+    pub due_date: String,
+    pub confirmed: bool,
 }
 
 /// A list query.
@@ -809,24 +842,63 @@ impl Store {
                 return Err(Failure::Unavailable);
             }
             for line in &record.lines {
-                let date = match &record.confirmed {
-                    Some(confirmed) => confirmed
-                        .lines
-                        .iter()
-                        .find(|confirmed| confirmed.line_id == line.line_id)
-                        .map_or(&confirmed.delivery_date, |confirmed| {
-                            &confirmed.delivery_date
-                        })
-                        .clone(),
-                    None => record.expected_date.clone(),
-                };
                 due.insert(
                     (record.purchase_order_id, line.line_id),
-                    (date, record.confirmed.is_some()),
+                    (
+                        record.line_due(line.line_id).to_owned(),
+                        record.confirmed.is_some(),
+                    ),
                 );
             }
         }
         Ok(due)
+    }
+
+    /// The article lines of open purchase orders that still wait for goods, at most
+    /// [`MAX_OPEN_ORDERS`] orders with the earliest expected dates.
+    pub(crate) async fn open_lines(&self, scope: Scope) -> Result<Vec<OpenLine>, Failure> {
+        let mut filter = scoped(scope);
+        filter.insert("state", doc! {"$in": ["issued", "partly_received"]});
+        let records: Vec<Record> = self
+            .orders
+            .find(filter)
+            .sort(doc! {"expectedDate": 1, "_id": 1})
+            .limit(MAX_OPEN_ORDERS)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_collect()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        let mut open = Vec::new();
+        for record in records {
+            if !record.consistent() {
+                return Err(Failure::Unavailable);
+            }
+            let Some(issued) = &record.issued else {
+                return Err(Failure::Unavailable);
+            };
+            for line in &record.lines {
+                let Some(part) = &line.line.part else {
+                    continue;
+                };
+                let outstanding = line.line.quantity.0 - line.received.0;
+                if outstanding <= 0 {
+                    continue;
+                }
+                open.push(OpenLine {
+                    purchase_order_id: record.purchase_order_id,
+                    purchase_order_number: issued.number.clone(),
+                    supplier: record.supplier.name.clone(),
+                    sku: part.sku.clone(),
+                    name: line.line.name.clone(),
+                    outstanding,
+                    due_date: record.line_due(line.line_id).to_owned(),
+                    confirmed: record.confirmed.is_some(),
+                });
+            }
+        }
+        Ok(open)
     }
 
     /// One page, ordered by purchase order ID, plus one more row if there is a next page.
