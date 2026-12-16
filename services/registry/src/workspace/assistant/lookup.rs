@@ -1,6 +1,8 @@
 //! Exact questions answered with the owners' typed tools, without a model: where an article is
-//! used, what an assembly consists of, what an article costs at which supplier, and two
-//! follow-ups on the conversation's last result: the cheapest, and only those in stock.
+//! used, what an assembly consists of, what an article costs at which supplier, what arrives
+//! tomorrow and when an article comes, the top customers, how many users there are and what
+//! the AI has cost; and two follow-ups on the conversation's last result: the cheapest, and
+//! only those in stock.
 use super::{
     Answer, Grounding, Step, Usage,
     process::Language,
@@ -20,6 +22,12 @@ pub(in crate::workspace) enum Question {
     Prices(String),
     Cheapest,
     InStock,
+    ArrivingTomorrow,
+    /// Words or the SKU of an article on order.
+    Arrival(String),
+    TopCustomers,
+    Users,
+    AiSpend,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,6 +176,119 @@ const SHAPES: &[Shape] = &[
     ("price of ", "", Question::Prices, Language::English),
 ];
 
+/// Questions about ordered articles, by words of the SKU or name rather than an exact SKU.
+const ARRIVAL_SHAPES: &[(&str, &str, Language)] = &[
+    ("wann kommen ", "", Language::German),
+    ("wann kommt ", "", Language::German),
+    ("wann werden ", " geliefert", Language::German),
+    ("wann wird ", " geliefert", Language::German),
+    ("when do ", " come", Language::English),
+    ("when do ", " arrive", Language::English),
+    ("when does ", " come", Language::English),
+    ("when does ", " arrive", Language::English),
+    ("when will ", " arrive", Language::English),
+];
+
+/// Exact questions without an argument.
+const FIXED: &[(&str, Question, Language)] = &[
+    (
+        "was kommt morgen",
+        Question::ArrivingTomorrow,
+        Language::German,
+    ),
+    (
+        "was kommt morgen an",
+        Question::ArrivingTomorrow,
+        Language::German,
+    ),
+    (
+        "was wird morgen geliefert",
+        Question::ArrivingTomorrow,
+        Language::German,
+    ),
+    (
+        "what arrives tomorrow",
+        Question::ArrivingTomorrow,
+        Language::English,
+    ),
+    (
+        "what is arriving tomorrow",
+        Question::ArrivingTomorrow,
+        Language::English,
+    ),
+    (
+        "what comes in tomorrow",
+        Question::ArrivingTomorrow,
+        Language::English,
+    ),
+    (
+        "wer sind unsere besten kunden",
+        Question::TopCustomers,
+        Language::German,
+    ),
+    (
+        "wer sind unsere top-kunden",
+        Question::TopCustomers,
+        Language::German,
+    ),
+    (
+        "unsere besten kunden",
+        Question::TopCustomers,
+        Language::German,
+    ),
+    (
+        "who are our top customers",
+        Question::TopCustomers,
+        Language::English,
+    ),
+    (
+        "who are our best customers",
+        Question::TopCustomers,
+        Language::English,
+    ),
+    (
+        "our top customers",
+        Question::TopCustomers,
+        Language::English,
+    ),
+    (
+        "wie viele benutzer haben wir",
+        Question::Users,
+        Language::German,
+    ),
+    (
+        "wie viele nutzer haben wir",
+        Question::Users,
+        Language::German,
+    ),
+    (
+        "how many users do we have",
+        Question::Users,
+        Language::English,
+    ),
+    (
+        "how many users are there",
+        Question::Users,
+        Language::English,
+    ),
+    (
+        "was hat die ki gekostet",
+        Question::AiSpend,
+        Language::German,
+    ),
+    (
+        "wie viel haben wir für ki ausgegeben",
+        Question::AiSpend,
+        Language::German,
+    ),
+    (
+        "how much have we spent on ai",
+        Question::AiSpend,
+        Language::English,
+    ),
+    ("what has the ai cost", Question::AiSpend, Language::English),
+];
+
 const CHEAPEST_DE: &[&str] = &[
     "welcher ist der billigste",
     "welches ist das billigste",
@@ -231,6 +352,24 @@ pub(in crate::workspace) fn examples(offered: &[Offered]) -> Vec<&'static str> {
     if has("bom_components") {
         examples.extend(["Woraus besteht NM-1000?", "What is NM-1000 made of?"]);
     }
+    if has("open_po_lines") {
+        examples.extend(["Was kommt morgen?", "When do the motors arrive?"]);
+    }
+    if has("top_customers") {
+        examples.extend([
+            "Wer sind unsere besten Kunden?",
+            "Who are our top customers?",
+        ]);
+    }
+    if has("active_users") {
+        examples.extend([
+            "Wie viele Benutzer haben wir?",
+            "How many users do we have?",
+        ]);
+    }
+    if has("ai_spend") {
+        examples.extend(["Was hat die KI gekostet?", "How much have we spent on AI?"]);
+    }
     examples
 }
 
@@ -241,6 +380,22 @@ fn sku(text: &str) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
     .then(|| text.to_ascii_uppercase())
+}
+
+/// The words of an article: letters, digits, `-` and `.`, without a leading article.
+fn words(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = ["the ", "die ", "der ", "das ", "den "]
+        .iter()
+        .find_map(|article| text.strip_prefix(article))
+        .unwrap_or(text)
+        .trim();
+    ((1..=60).contains(&text.chars().count())
+        && text.split(' ').count() <= 4
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')))
+    .then(|| text.to_owned())
 }
 
 pub(in crate::workspace) fn recognize(question: &str) -> Option<Lookup> {
@@ -263,6 +418,18 @@ pub(in crate::workspace) fn recognize(question: &str) -> Option<Lookup> {
     }
     if exact(IN_STOCK_EN) {
         return found(Question::InStock, Language::English);
+    }
+    if let Some((_, question, language)) = FIXED.iter().find(|(fixed, _, _)| *fixed == text) {
+        return found(question.clone(), *language);
+    }
+    if let Some(lookup) = ARRIVAL_SHAPES
+        .iter()
+        .find_map(|(prefix, suffix, language)| {
+            let middle = text.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            found(Question::Arrival(words(middle)?), *language)
+        })
+    {
+        return Some(lookup);
     }
     SHAPES
         .iter()
@@ -422,6 +589,124 @@ pub(in crate::workspace) async fn answer(
             };
             (text, table)
         }
+        Question::ArrivingTomorrow => {
+            let Some(table) = run
+                .call("open_po_lines", json!({"when": "tomorrow", "limit": 50}))
+                .await?
+            else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let text = if table.rows.is_empty() {
+                pick(
+                    english,
+                    "Nothing on order is due tomorrow.".to_owned(),
+                    "Morgen ist nichts Bestelltes fällig.".to_owned(),
+                )
+            } else {
+                pick(
+                    english,
+                    format!("Due tomorrow: {}.", arrivals(&table, false, english)),
+                    format!("Morgen fällig: {}.", arrivals(&table, false, english)),
+                )
+            };
+            (text, table)
+        }
+        Question::Arrival(words) => {
+            let Some(table) = run
+                .call("open_po_lines", json!({"text": words, "limit": 50}))
+                .await?
+            else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let text = if table.rows.is_empty() {
+                pick(
+                    english,
+                    format!("No open purchase order line matches \"{words}\"."),
+                    format!("Keine offene Bestellposition passt zu \"{words}\"."),
+                )
+            } else {
+                pick(
+                    english,
+                    format!("Still to come: {}.", arrivals(&table, true, english)),
+                    format!("Noch offen: {}.", arrivals(&table, true, english)),
+                )
+            };
+            (text, table)
+        }
+        Question::TopCustomers => {
+            let Some(table) = run.call("top_customers", json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let items: Vec<String> = table
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    format!(
+                        "{}. {} {}",
+                        index + 1,
+                        row.get("customer").and_then(Value::as_str).unwrap_or("?"),
+                        money(&row["order_value"])
+                    )
+                })
+                .collect();
+            let text = if items.is_empty() {
+                pick(
+                    english,
+                    "No order was confirmed this year.".to_owned(),
+                    "Dieses Jahr wurde kein Auftrag bestätigt.".to_owned(),
+                )
+            } else {
+                pick(
+                    english,
+                    format!("Order value this year: {}.", items.join(", ")),
+                    format!("Auftragswert dieses Jahr: {}.", items.join(", ")),
+                )
+            };
+            (text, table)
+        }
+        Question::Users => {
+            let Some(table) = run.call("active_users", json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let names: Vec<&str> = table
+                .rows
+                .iter()
+                .filter_map(|row| row.get("name").or(row.get("username"))?.as_str())
+                .collect();
+            let text = pick(
+                english,
+                format!("{} active users: {}.", table.total, names.join(", ")),
+                format!("{} aktive Benutzer: {}.", table.total, names.join(", ")),
+            );
+            (text, table)
+        }
+        Question::AiSpend => {
+            let Some(table) = run.call("ai_spend", json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let Some(row) = table.rows.first() else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let month = row.get("month").and_then(Value::as_str).unwrap_or("?");
+            let spent = money(&row["spent"]);
+            let text = match row.get("limit") {
+                Some(limit) => pick(
+                    english,
+                    format!("In {month} the AI has cost {spent} of {}.", money(limit)),
+                    format!(
+                        "Im {month} hat die KI {spent} von {} gekostet.",
+                        money(limit)
+                    ),
+                ),
+                None => pick(
+                    english,
+                    format!("In {month} the AI has cost {spent}."),
+                    format!("Im {month} hat die KI {spent} gekostet."),
+                ),
+            };
+            (text, table)
+        }
     };
     Ok(Ok(Answer {
         answer: Some(text),
@@ -504,6 +789,42 @@ fn list(table: &Table, english: bool) -> String {
         return pick(english, "nothing".into(), "nichts".into());
     }
     items.join(", ")
+}
+
+/// Open purchase lines as `SKU name: 4 EA from Supplier`, with the due date if asked.
+fn arrivals(table: &Table, dated: bool, english: bool) -> String {
+    const SHOWN: usize = 10;
+    let mut items: Vec<String> = table
+        .rows
+        .iter()
+        .take(SHOWN)
+        .map(|row| {
+            let supplier = row.get("supplier").and_then(Value::as_str).unwrap_or("?");
+            let (from, on, confirmed) = if english {
+                ("from", "on", "confirmed")
+            } else {
+                ("von", "am", "bestätigt")
+            };
+            let mut item = format!(
+                "{}: {} {from} {supplier}",
+                label(row),
+                quantity(&row["open_quantity"])
+            );
+            if dated {
+                let due = row.get("due_date").and_then(Value::as_str).unwrap_or("?");
+                item.push_str(&format!(" {on} {due}"));
+                if row.get("date_basis").and_then(Value::as_str) == Some("confirmed") {
+                    item.push_str(&format!(" ({confirmed})"));
+                }
+            }
+            item
+        })
+        .collect();
+    let more = (table.total as usize).saturating_sub(SHOWN);
+    if more > 0 {
+        items.push(format!("+{more}"));
+    }
+    items.join("; ")
 }
 
 fn money(value: &Value) -> String {
@@ -660,6 +981,44 @@ mod tests {
         assert_eq!(asked("Was kostet der Motor bei welchem Lieferanten?"), None);
         assert_eq!(asked("Where is order 42 used?"), None);
         assert_eq!(asked("Wo stehen wir mit Auftrag 42?"), None);
+    }
+
+    #[test]
+    fn arrivals_customers_users_and_ai_spend_are_recognized() {
+        use Language::{English, German};
+        assert_eq!(
+            asked("What arrives tomorrow?"),
+            Some((Question::ArrivingTomorrow, English))
+        );
+        assert_eq!(
+            asked("Was kommt morgen?"),
+            Some((Question::ArrivingTomorrow, German))
+        );
+        assert_eq!(
+            asked("When do the motors arrive?"),
+            Some((Question::Arrival("motors".into()), English))
+        );
+        assert_eq!(
+            asked("Wann kommen die Motoren?"),
+            Some((Question::Arrival("motoren".into()), German))
+        );
+        assert_eq!(
+            asked("Who are our top customers?"),
+            Some((Question::TopCustomers, English))
+        );
+        assert_eq!(
+            asked("Wie viele Benutzer haben wir?"),
+            Some((Question::Users, German))
+        );
+        assert_eq!(
+            asked("How much have we spent on AI?"),
+            Some((Question::AiSpend, English))
+        );
+        // A sentence is not the words of an article.
+        assert_eq!(
+            asked("When does the order for customer 42 of last week arrive?"),
+            None
+        );
     }
 
     #[test]
