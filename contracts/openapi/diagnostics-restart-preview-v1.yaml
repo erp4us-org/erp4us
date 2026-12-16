@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us service restart, update and rollback
-  version: 0.2.0
+  version: 0.3.0
   description: >
     Internal Diagnostics owner contract for restarting, updating and rolling back one
     service of the configured deployment through the installation's host agent
@@ -13,7 +13,7 @@ info:
     Cache-Control no-store. Without a configured host agent the owner returns
     host_unavailable; it cannot produce previews from observations or report success.
     Diagnostics itself, Keycloak and the one-shot jobs are not offered here; they follow
-    the whole installation (`erpctl update`).
+    the whole installation, which the release-update routes move to the newest release.
 security:
   - AccessToken: []
 paths:
@@ -130,6 +130,52 @@ paths:
         '409': { $ref: '#/components/responses/Progress' }
         '410': { $ref: '#/components/responses/Progress' }
         '503': { $ref: '#/components/responses/Progress' }
+  /v1/admin/release-updates:preview:
+    post:
+      operationId: previewReleaseUpdate
+      description: >
+        What updating the whole installation to release would change. The host agent accepts
+        only the newest release it found itself (available_release). 409 no_change otherwise.
+        Requires platform.service.update.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReleaseTarget' }
+      responses:
+        '200':
+          description: A release update preview valid for 60 seconds; confirmation is still required.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReleasePreview' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Progress' }
+        '503': { $ref: '#/components/responses/Progress' }
+  /v1/admin/release-updates:execute:
+    post:
+      operationId: executeReleaseUpdate
+      description: >
+        Confirm the preview with confirm_update. The host agent backs up, moves its checkout
+        to the release, fetches the matching erpctl, runs erpctl update and checks health
+        (200 updated). On failure it returns checkout and images to where they were
+        (503 rolled_back). 507 insufficient_space when the host lacks free disk space.
+        It can take up to an hour; Diagnostics may restart with the stack meanwhile.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReleaseConfirmation' }
+      responses:
+        '200': { $ref: '#/components/responses/Progress' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Progress' }
+        '410': { $ref: '#/components/responses/Progress' }
+        '503': { $ref: '#/components/responses/Progress' }
+        '507': { $ref: '#/components/responses/Progress' }
 components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -157,7 +203,7 @@ components:
       description: >
         Sanitized outcome. 200 means the restart or update was verified healthy; 409
         means state changed before execution or there is nothing to change; 410 means
-        preview unknown or no longer usable; 503 means execution could not be offered,
+        preview unknown or no longer usable; 507 means too little free disk space; 503 means execution could not be offered,
         a failed update was rolled back, or recovery is required.
         All responses carry Cache-Control no-store.
       content:
@@ -216,6 +262,47 @@ components:
         confirm_restart: { type: boolean }
         confirm_update: { type: boolean }
     ReleaseName: { type: string, pattern: '^\d{4}\.\d{1,2}\.\d{1,2}\.\d{1,4}$' }
+    ReleaseTarget:
+      type: object
+      additionalProperties: false
+      required: [deployment_id, release]
+      properties:
+        deployment_id: { type: string, format: uuid }
+        release: { $ref: '#/components/schemas/ReleaseName' }
+    ReleasePreview:
+      type: object
+      additionalProperties: false
+      required: [preview_id, deployment_id, release, plan, expires_at_unix_ms]
+      properties:
+        preview_id: { type: string, format: uuid }
+        deployment_id: { type: string, format: uuid }
+        release: { $ref: '#/components/schemas/ReleaseName' }
+        expires_at_unix_ms: { type: integer, minimum: 0 }
+        plan:
+          type: object
+          additionalProperties: false
+          required: [from, to, images, configuration_changed, erpctl_changed]
+          properties:
+            from: { $ref: '#/components/schemas/NullableRelease' }
+            to: { $ref: '#/components/schemas/ReleaseName' }
+            images:
+              description: Images whose reference changes.
+              type: array
+              maxItems: 32
+              items: { type: string, maxLength: 63 }
+            configuration_changed:
+              description: compose.yaml or files under infrastructure/ change.
+              type: boolean
+            erpctl_changed: { type: boolean }
+    ReleaseConfirmation:
+      type: object
+      additionalProperties: false
+      required: [preview_id, deployment_id, release]
+      properties:
+        preview_id: { type: string, format: uuid }
+        deployment_id: { type: string, format: uuid }
+        release: { $ref: '#/components/schemas/ReleaseName' }
+        confirm_update: { type: boolean }
     NullableRelease:
       oneOf:
         - { $ref: '#/components/schemas/ReleaseName' }
@@ -283,8 +370,12 @@ components:
             properties:
               at_unix_ms: { type: integer, minimum: 0 }
               actor_id: { type: string, format: uuid }
-              service_id: { $ref: '#/components/schemas/ServiceId' }
-              operation: { enum: [restart, update, rollback] }
+              service_id:
+                description: stack for a whole-stack release update.
+                oneOf:
+                  - { $ref: '#/components/schemas/ServiceId' }
+                  - { const: stack }
+              operation: { enum: [restart, update, rollback, release_update] }
               change: { $ref: '#/components/schemas/Snapshot/properties/change' }
               outcome: { type: string }
         deployment_id:
@@ -335,7 +426,8 @@ components:
             state: { const: not_started }
             reason:
               enum: [invalid_request, confirmation_required, target_denied, preview_gone,
-                     state_changed, host_unavailable, owner_unavailable, no_change]
+                     state_changed, host_unavailable, owner_unavailable, no_change,
+                     insufficient_space]
       properties:
         state: { type: string }
         reason: { type: string }

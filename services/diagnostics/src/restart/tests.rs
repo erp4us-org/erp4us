@@ -53,6 +53,7 @@ impl TestRuntime {
             Operation::Restart => return Ok(None),
             Operation::Update => self.available,
             Operation::Rollback => self.previous,
+            Operation::ReleaseUpdate => return Err(Reason::InvalidRequest),
         };
         match to {
             Some(to) if to != self.installed => Ok(Some(Change {
@@ -181,6 +182,120 @@ impl Host for TestHost {
         }
         .boxed()
     }
+
+    fn release_plan(
+        &self,
+        deployment: Uuid,
+        release: String,
+    ) -> BoxFuture<'_, Result<release_update::Plan, Reason>> {
+        async move {
+            assert_eq!(deployment, TARGET.deployment_id);
+            if release != NEXT_RELEASE {
+                return Err(Reason::NoChange);
+            }
+            Ok(release_update::Plan {
+                from: Some("2026.12.15.2".into()),
+                to: release,
+                images: vec!["sales".into()],
+                configuration_changed: false,
+                erpctl_changed: true,
+            })
+        }
+        .boxed()
+    }
+
+    fn update_release(
+        &self,
+        actor: Uuid,
+        deployment: Uuid,
+        release: String,
+    ) -> BoxFuture<'_, Result<Reason, Reason>> {
+        async move {
+            assert_eq!((actor, deployment), (ACTOR, TARGET.deployment_id));
+            let mut runtime = self.0.lock().unwrap();
+            runtime.history.insert(
+                0,
+                Record {
+                    at_unix_ms: unix_ms().unwrap(),
+                    actor_id: actor,
+                    service_id: ServiceId::Stack,
+                    operation: Operation::ReleaseUpdate,
+                    change: Some(Change {
+                        from: "2026.12.15.2".into(),
+                        to: release,
+                    }),
+                    outcome: Reason::UpdateVerified,
+                },
+            );
+            Ok(Reason::UpdateVerified)
+        }
+        .boxed()
+    }
+}
+
+const NEXT_RELEASE: &str = "2026.12.16.1";
+
+#[tokio::test]
+async fn release_update_needs_a_fresh_preview_of_the_same_actor() {
+    let host = TestHost::new();
+    let boundary = host.boundary();
+    let target = |release: &str| release_update::Target {
+        deployment_id: TARGET.deployment_id,
+        release: release.into(),
+    };
+    assert_eq!(
+        boundary
+            .release_preview(ACTOR, target("2026.12.14.1"))
+            .await
+            .err(),
+        Some(Reason::NoChange)
+    );
+    assert_eq!(
+        boundary
+            .release_preview(ACTOR, target("latest"))
+            .await
+            .err(),
+        Some(Reason::InvalidRequest)
+    );
+    let preview = boundary
+        .release_preview(ACTOR, target(NEXT_RELEASE))
+        .await
+        .unwrap();
+    assert_eq!(preview.plan.images, ["sales"]);
+    let confirm = |confirm_update| release_update::Confirmation {
+        preview_id: preview.preview_id,
+        deployment_id: TARGET.deployment_id,
+        release: NEXT_RELEASE.into(),
+        confirm_update,
+    };
+    assert_eq!(
+        boundary.release_execute(ACTOR, confirm(false)).await,
+        Reason::ConfirmationRequired
+    );
+    assert_eq!(
+        boundary.release_execute(OTHER_ACTOR, confirm(true)).await,
+        Reason::PreviewGone
+    );
+    // The mismatched attempt used the preview up.
+    assert_eq!(
+        boundary.release_execute(ACTOR, confirm(true)).await,
+        Reason::PreviewGone
+    );
+    let preview = boundary
+        .release_preview(ACTOR, target(NEXT_RELEASE))
+        .await
+        .unwrap();
+    let request = release_update::Confirmation {
+        preview_id: preview.preview_id,
+        ..confirm(true)
+    };
+    assert_eq!(
+        boundary.release_execute(ACTOR, request).await,
+        Reason::UpdateVerified
+    );
+    let history = host.0.lock().unwrap().history.clone();
+    assert_eq!(history[0].service_id, ServiceId::Stack);
+    assert_eq!(history[0].operation, Operation::ReleaseUpdate);
 }
 
 fn confirmation(preview: Preview) -> Confirmation {
