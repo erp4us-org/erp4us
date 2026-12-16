@@ -98,6 +98,9 @@ struct Shipment {
     delivery_note_number: String,
     #[serde(with = "uuid::serde::hyphenated")]
     actor_id: Uuid,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_name: Option<String>,
     request: Vec<ShippedQuantity>,
     lines: Vec<ShipmentLine>,
     shipped_at: DateTime,
@@ -140,6 +143,8 @@ pub(crate) struct Command {
     pub order_id: Uuid,
     pub shipment_id: Uuid,
     pub lines: Vec<ShippedQuantity>,
+    /// The actor's display name from the token, recorded with the shipment.
+    pub actor_name: Option<String>,
 }
 
 /// What may ship from a reservation row: its line, what is still to ship, what is reserved and
@@ -479,6 +484,7 @@ async fn ship_once(
         sales_order_id: command.order_id,
         delivery_note_number: number,
         actor_id: scope.actor,
+        actor_name: command.actor_name.clone(),
         request: command.lines.clone(),
         lines,
         shipped_at,
@@ -591,6 +597,7 @@ mod tests {
             sales_order_id: Uuid::from_u128(4),
             delivery_note_number: "DN-00000001".into(),
             actor_id: Uuid::from_u128(5),
+            actor_name: Some("Sam Example".into()),
             request: vec![ShippedQuantity {
                 line_id: Uuid::from_u128(6),
                 quantity: 2,
@@ -618,6 +625,18 @@ mod tests {
             stored.get_str("salesOrderId"),
             Ok(Uuid::from_u128(4).to_string().as_str())
         );
-        assert_eq!(bson::from_document::<Shipment>(stored).unwrap(), shipment);
+        assert_eq!(
+            bson::from_document::<Shipment>(stored.clone()).unwrap(),
+            shipment
+        );
+        let view = serde_json::to_value(http::ShipmentView::of(&shipment).unwrap()).unwrap();
+        assert_eq!(view["shipped_by"], Uuid::from_u128(5).to_string());
+        assert_eq!(view["shipped_by_name"], "Sam Example");
+        // Shipments recorded before names were stored read as before.
+        let mut old = stored;
+        old.remove("actorName").unwrap();
+        let old = bson::from_document::<Shipment>(old).unwrap();
+        let view = serde_json::to_value(http::ShipmentView::of(&old).unwrap()).unwrap();
+        assert!(view.get("shipped_by_name").is_none());
     }
 }

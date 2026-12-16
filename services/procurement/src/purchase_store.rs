@@ -41,6 +41,8 @@ pub(super) struct Issue<'a> {
     pub approvals: &'a approval_store::Store,
     pub policy: Option<&'a budget_policy::Policy>,
     pub identity: erp4us_identity::Scope,
+    /// The issuer's display name from the token, recorded with a new batch.
+    pub actor_name: Option<String>,
     pub plan_id: Uuid,
     pub intent: Intent,
     /// What the orders print with; none where it was not read (no Master Data in tests).
@@ -332,6 +334,7 @@ impl Store {
         if let Some(printing) = issue.printing {
             batch.print_with(printing).map_err(TransactionError::Rule)?;
         }
+        batch.name_issuer(issue.actor_name.clone());
         let count = batch.order_count();
         let sequence = self.sequences.find_one_and_update(
             doc! {"_id": sequence_key(scope), "last": {"$type": "long", "$gte": 0_i64, "$lte": i64::MAX - count}},

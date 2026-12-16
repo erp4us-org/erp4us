@@ -16,6 +16,8 @@
     "sales_order_id": "5f2c8e1a-9d4b-4c6e-a3f7-1b2d4e6f8a10",
     "delivery_note_number": "DN-00000002",
     "shipped_at": "2027-01-08T09:15:00Z",
+    "shipped_by": "8d4f2c1a-6b3e-4f5a-9c7d-2e1f0a3b4c5d",
+    "shipped_by_name": "Sam Example",
     "lines": [
       {
         "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
@@ -67,6 +69,7 @@
         "sales_order_id": "5f2c8e1a-9d4b-4c6e-a3f7-1b2d4e6f8a10",
         "delivery_note_number": "DN-00000001",
         "shipped_at": "2027-01-06T14:00:00Z",
+        "shipped_by": "8d4f2c1a-6b3e-4f5a-9c7d-2e1f0a3b4c5d",
         "lines": [
           {
             "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",
@@ -92,6 +95,8 @@
         "sales_order_id": "5f2c8e1a-9d4b-4c6e-a3f7-1b2d4e6f8a10",
         "delivery_note_number": "DN-00000002",
         "shipped_at": "2027-01-08T09:15:00Z",
+        "shipped_by": "8d4f2c1a-6b3e-4f5a-9c7d-2e1f0a3b4c5d",
+        "shipped_by_name": "Sam Example",
         "lines": [
           {
             "line_id": "7a1c3e5b-2d4f-4a6c-8e0b-9d1f3a5c7e21",

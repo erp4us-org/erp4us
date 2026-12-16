@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.5.0
+  version: 1.6.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -2339,6 +2339,8 @@ components:
         purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
         purchase_order_number: { oneOf: [{ type: string, pattern: '^[A-Z0-9-]{1,32}$' }, { type: 'null' }] }
         recorded_at: { type: string, format: date-time }
+        recorded_by: { $ref: '#/components/schemas/CanonicalId', description: Who recorded the receipt. }
+        recorded_by_name: { $ref: '#/components/schemas/ActorName' }
         lines:
           type: array
           minItems: 1
@@ -2425,6 +2427,8 @@ components:
         sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
         delivery_note_number: { $ref: '#/components/schemas/DeliveryNoteNumber' }
         shipped_at: { type: string, format: date-time }
+        shipped_by: { $ref: '#/components/schemas/CanonicalId', description: Who recorded the shipment. }
+        shipped_by_name: { $ref: '#/components/schemas/ActorName' }
         lines:
           type: array
           minItems: 1
@@ -3420,6 +3424,14 @@ components:
                 reason:
                   enum: [missing_structure, not_waiting, execution_started]
                   description: The pinned structure is absent, the exact waiting reservation is no longer verifiable, or production/consumption is recorded.
+    ActorName:
+      description: >-
+        The actor's display name as their access token gave it when they did the step (name,
+        else preferred_username, else email), recorded with the step and never looked up again.
+        Absent when the token had none and on steps recorded before 1.6.0.
+      type: string
+      minLength: 1
+      maxLength: 120
     CanonicalId:
       type: string
       format: uuid

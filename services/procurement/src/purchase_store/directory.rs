@@ -122,6 +122,9 @@ pub(crate) struct Entry {
     pub plan_id: Uuid,
     batch_id: Uuid,
     pub issued_at: String,
+    issued_by: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issued_by_name: Option<String>,
     state: IssuedState,
     currency: Currency,
     pub purchase_order_number: Option<String>,
@@ -218,6 +221,8 @@ impl Store {
                     plan_id,
                     batch_id: batch.batch_id,
                     issued_at: batch.issued_at.clone(),
+                    issued_by: batch.issued_by,
+                    issued_by_name: batch.issued_by_name.clone(),
                     state: batch.state,
                     currency: batch.currency,
                     purchase_order_number: order.purchase_order_number.take(),

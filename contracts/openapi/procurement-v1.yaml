@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.16.0
+  version: 1.17.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -2205,6 +2205,14 @@ components:
                   - { type: 'null' }
               unit: { type: string, const: EA }
               pieces: { $ref: '#/components/schemas/Pieces' }
+    ActorName:
+      description: >-
+        The actor's display name as their access token gave it when they did the step (name,
+        else preferred_username, else email), recorded with the step and never looked up again.
+        Absent when the token had none and on steps recorded before 1.17.0.
+      type: string
+      minLength: 1
+      maxLength: 120
     CanonicalId:
       allOf:
         - { $ref: '#/components/schemas/Id' }
@@ -2573,6 +2581,8 @@ components:
         plan_id: { $ref: '#/components/schemas/CanonicalId' }
         batch_id: { $ref: '#/components/schemas/CanonicalId' }
         issued_at: { type: string, format: date-time }
+        issued_by: { $ref: '#/components/schemas/CanonicalId', description: Absent on batches issued before 1.17.0. }
+        issued_by_name: { $ref: '#/components/schemas/ActorName' }
         state: { type: string, const: issued }
         currency: { type: string, const: EUR }
         purchase_order_number:
@@ -2589,6 +2599,8 @@ components:
         plan_id: { $ref: '#/components/schemas/CanonicalId' }
         batch_id: { $ref: '#/components/schemas/CanonicalId' }
         issued_at: { type: string, format: date-time }
+        issued_by: { $ref: '#/components/schemas/CanonicalId', description: Absent on batches issued before 1.17.0. }
+        issued_by_name: { $ref: '#/components/schemas/ActorName' }
         state: { type: string, const: issued }
         currency: { type: string, const: EUR }
         purchase_order_number:
@@ -2653,6 +2665,8 @@ components:
         currency: { type: string, const: EUR }
         total: { $ref: '#/components/schemas/Amount' }
         issued_at: { type: string, format: date-time }
+        issued_by: { $ref: '#/components/schemas/CanonicalId' }
+        issued_by_name: { $ref: '#/components/schemas/ActorName' }
         purchase_orders:
           type: array
           minItems: 1
@@ -2985,6 +2999,8 @@ components:
             unevaluatedProperties: false
         created_at: { type: string, format: date-time }
         issued_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
+        issued_by: { $ref: '#/components/schemas/CanonicalId', description: Who issued the order; absent on drafts. }
+        issued_by_name: { $ref: '#/components/schemas/ActorName' }
         confirmation:
           description: The supplier's latest order confirmation.
           oneOf:
@@ -2999,6 +3015,8 @@ components:
                   maxItems: 50
                   items: { $ref: '#/components/schemas/ConfirmedLineDate' }
                 confirmed_at: { type: string, format: date-time }
+                confirmed_by: { $ref: '#/components/schemas/CanonicalId' }
+                confirmed_by_name: { $ref: '#/components/schemas/ActorName' }
             - { type: 'null' }
         cancellation:
           oneOf:
@@ -3008,6 +3026,8 @@ components:
               properties:
                 reason: { type: string, minLength: 1, maxLength: 500 }
                 cancelled_at: { type: string, format: date-time }
+                cancelled_by: { $ref: '#/components/schemas/CanonicalId' }
+                cancelled_by_name: { $ref: '#/components/schemas/ActorName' }
             - { type: 'null' }
     IssueOrderPurchaseOrder:
       type: object

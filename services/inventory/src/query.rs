@@ -69,12 +69,26 @@ pub(super) fn authorize(
     headers: &HeaderMap,
     permission: &str,
 ) -> Result<Scope, StatusCode> {
-    auth.authorize(headers, permission)
-        .map_err(|error| match error {
-            Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
-            Denial::InvalidScope => StatusCode::BAD_REQUEST,
-            Denial::Forbidden => StatusCode::FORBIDDEN,
-        })
+    auth.authorize(headers, permission).map_err(denied)
+}
+
+/// The scope and the actor's display name from the token, for commands that record a step.
+pub(super) fn authorize_named(
+    auth: &Auth,
+    headers: &HeaderMap,
+    permission: &str,
+) -> Result<(Scope, Option<String>), StatusCode> {
+    auth.authorize_named(headers, permission)
+        .map(|named| (named.scope, named.actor_name))
+        .map_err(denied)
+}
+
+fn denied(error: Denial) -> StatusCode {
+    match error {
+        Denial::Unauthenticated => StatusCode::UNAUTHORIZED,
+        Denial::InvalidScope => StatusCode::BAD_REQUEST,
+        Denial::Forbidden => StatusCode::FORBIDDEN,
+    }
 }
 
 #[derive(Serialize)]

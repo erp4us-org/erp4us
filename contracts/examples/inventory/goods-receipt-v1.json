@@ -16,6 +16,8 @@
     "purchase_order_id": "9b4d2e6f-1a3c-4e5b-8d7f-6c0a2b4e8f19",
     "purchase_order_number": "PO-00000042",
     "recorded_at": "2027-01-05T13:20:00Z",
+    "recorded_by": "8d4f2c1a-6b3e-4f5a-9c7d-2e1f0a3b4c5d",
+    "recorded_by_name": "Sam Example",
     "lines": [
       {
         "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
@@ -80,6 +82,8 @@
         "purchase_order_id": "9b4d2e6f-1a3c-4e5b-8d7f-6c0a2b4e8f19",
         "purchase_order_number": "PO-00000042",
         "recorded_at": "2027-01-05T13:20:00Z",
+        "recorded_by": "8d4f2c1a-6b3e-4f5a-9c7d-2e1f0a3b4c5d",
+        "recorded_by_name": "Sam Example",
         "lines": [
           {
             "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",

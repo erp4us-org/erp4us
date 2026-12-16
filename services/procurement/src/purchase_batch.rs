@@ -105,6 +105,9 @@ pub(super) struct Batch {
     currency: Currency,
     total: Eur,
     orders: Vec<Order>,
+    /// The issuer's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issued_by_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -218,6 +221,10 @@ pub(super) struct IssuedBatch {
     pub(super) currency: Currency,
     total: Eur,
     pub(super) issued_at: String,
+    /// Who issued the batch, and their display name when the token had one.
+    pub(super) issued_by: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) issued_by_name: Option<String>,
     pub(super) purchase_orders: Vec<IssuedOrder>,
 }
 
@@ -401,7 +408,13 @@ impl Batch {
             currency: Currency::Eur,
             total: terms.total(),
             orders,
+            issued_by_name: None,
         })
+    }
+
+    /// Records the issuer's display name with a newly formed batch.
+    pub(super) fn name_issuer(&mut self, name: Option<String>) {
+        self.issued_by_name = name;
     }
 
     #[cfg(test)]
@@ -770,6 +783,8 @@ impl TryFrom<Batch> for IssuedBatch {
                 .issued_at
                 .try_to_rfc3339_string()
                 .map_err(|_| IssueFailure::Unavailable)?,
+            issued_by: batch.origin.actor_id,
+            issued_by_name: batch.issued_by_name,
             purchase_orders: batch
                 .orders
                 .into_iter()
@@ -1480,7 +1495,9 @@ pub(super) mod tests {
     fn public_batch_returns_only_contract_fields_and_historical_source_references() {
         let (draft, saved, suppliers) = fixture(false);
         let mut ids = ids();
-        let batch = Batch::form(&draft, &saved, ORIGIN, APPROVED, || ids.next().unwrap()).unwrap();
+        let mut batch =
+            Batch::form(&draft, &saved, ORIGIN, APPROVED, || ids.next().unwrap()).unwrap();
+        batch.name_issuer(Some("Alex Example".into()));
         let expected_lines = [
             ("NM-ENDPLATE", "12", "30.10", "361.20"),
             ("NM-MOTOR", "6", "149.95", "899.70"),
@@ -1505,6 +1522,7 @@ pub(super) mod tests {
                 "line_id": draft.plan.line_id, "state": "issued", "currency": "EUR",
                 "terms_revision": 1, "policy_id": ORIGIN.intent.policy_id, "policy_revision": 1,
                 "total": "1882.40", "issued_at": "2026-03-20T09:46:40Z",
+                "issued_by": ORIGIN.actor_id, "issued_by_name": "Alex Example",
                 "purchase_orders": [{
                     "purchase_order_id": Uuid::from_u128(101), "supplier": suppliers[0],
                     "total": "1882.40", "lines": expected_lines,

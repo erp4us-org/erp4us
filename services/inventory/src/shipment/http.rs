@@ -3,7 +3,7 @@
 use super::{Command, MAX_LINES, MAX_PIECES, OpenLine, Rejected, Shipment, ShippedQuantity};
 use crate::{
     order_receipt::pieces,
-    query::{Inventory, authorize},
+    query::{Inventory, authorize, authorize_named},
     values::counted,
 };
 use axum::{
@@ -74,6 +74,9 @@ pub(crate) struct ShipmentView {
     sales_order_id: Uuid,
     delivery_note_number: String,
     shipped_at: String,
+    shipped_by: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shipped_by_name: Option<String>,
     lines: Vec<ShipmentLineView>,
 }
 
@@ -84,6 +87,8 @@ impl ShipmentView {
             sales_order_id: shipment.sales_order_id,
             delivery_note_number: shipment.delivery_note_number.clone(),
             shipped_at: shipment.shipped_at.try_to_rfc3339_string().ok()?,
+            shipped_by: shipment.actor_id,
+            shipped_by_name: shipment.actor_name.clone(),
             lines: shipment
                 .lines
                 .iter()
@@ -142,7 +147,7 @@ async fn ship(
     Path(order_id): Path<String>,
     payload: Result<Json<Ship>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ShipmentView>), StatusCode> {
-    let scope = authorize(&state.auth, &headers, SHIP)?;
+    let (scope, actor_name) = authorize_named(&state.auth, &headers, SHIP)?;
     if scope.actor.is_nil() {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -153,6 +158,7 @@ async fn ship(
         order_id,
         shipment_id: id(&request.command_id)?,
         lines: request.lines()?,
+        actor_name,
     };
     let (shipment, created) = bounded(super::ship(&state.db, &command)).await?;
     let status = if created {

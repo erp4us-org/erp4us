@@ -96,6 +96,9 @@ struct Issued {
     issued_at: DateTime,
     #[serde(with = "canonical_id")]
     actor_id: Uuid,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_name: Option<String>,
     #[serde(with = "canonical_id")]
     command_id: Uuid,
     /// Orders issued before printing existed have none.
@@ -138,6 +141,9 @@ struct Cancelled {
     cancelled_at: DateTime,
     #[serde(with = "canonical_id")]
     actor_id: Uuid,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_name: Option<String>,
     #[serde(with = "canonical_id")]
     command_id: Uuid,
 }
@@ -154,6 +160,9 @@ struct Confirmed {
     confirmed_at: DateTime,
     #[serde(with = "canonical_id")]
     actor_id: Uuid,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_name: Option<String>,
     #[serde(with = "canonical_id")]
     command_id: Uuid,
 }
@@ -234,6 +243,11 @@ pub(crate) struct PurchaseOrder {
     pub lines: Vec<Line>,
     pub created_at: String,
     pub issued_at: Option<String>,
+    /// Who issued the order, and their display name when the token had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_by: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_by_name: Option<String>,
     pub confirmation: Option<Confirmation>,
     pub cancellation: Option<Cancellation>,
     /// The company profile revision the order prints its letterhead from.
@@ -250,6 +264,9 @@ pub(crate) struct Confirmation {
     pub supplier_reference: Option<String>,
     pub lines: Vec<LineDate>,
     pub confirmed_at: String,
+    pub confirmed_by: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmed_by_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -264,6 +281,9 @@ pub(crate) struct LineDate {
 pub(crate) struct Cancellation {
     pub reason: String,
     pub cancelled_at: String,
+    pub cancelled_by: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled_by_name: Option<String>,
 }
 
 fn rfc3339(value: DateTime) -> Result<String, Failure> {
@@ -338,6 +358,11 @@ impl Record {
             overdue,
             lines: self.lines,
             created_at: rfc3339(self.created_at)?,
+            issued_by: self.issued.as_ref().map(|issued| issued.actor_id),
+            issued_by_name: self
+                .issued
+                .as_ref()
+                .and_then(|issued| issued.actor_name.clone()),
             issued_at: self
                 .issued
                 .map(|issued| rfc3339(issued.issued_at))
@@ -357,6 +382,8 @@ impl Record {
                             })
                             .collect(),
                         confirmed_at: rfc3339(confirmed.confirmed_at)?,
+                        confirmed_by: confirmed.actor_id,
+                        confirmed_by_name: confirmed.actor_name,
                     })
                 })
                 .transpose()?,
@@ -366,6 +393,8 @@ impl Record {
                     Ok(Cancellation {
                         reason: cancelled.reason,
                         cancelled_at: rfc3339(cancelled.cancelled_at)?,
+                        cancelled_by: cancelled.actor_id,
+                        cancelled_by_name: cancelled.actor_name,
                     })
                 })
                 .transpose()?,
@@ -973,7 +1002,7 @@ impl Store {
         guard: &WriteGuard,
         numbers: &purchase_store::Store,
         scope: Scope,
-        actor_id: Uuid,
+        (actor_id, actor_name): (Uuid, Option<String>),
         id: Uuid,
         command_id: Uuid,
         expected_revision: i32,
@@ -991,7 +1020,7 @@ impl Store {
             self,
             numbers,
             scope,
-            actor_id,
+            (actor_id, actor_name),
             id,
             command_id,
             expected_revision,
@@ -1011,11 +1040,21 @@ impl Store {
 
     #[allow(clippy::type_complexity)]
     async fn apply_change(
-        (store, numbers, scope, actor_id, id, command_id, expected_revision, change, today): &(
+        (
+            store,
+            numbers,
+            scope,
+            (actor_id, actor_name),
+            id,
+            command_id,
+            expected_revision,
+            change,
+            today,
+        ): &(
             &Self,
             &purchase_store::Store,
             Scope,
-            Uuid,
+            (Uuid, Option<String>),
             Uuid,
             Uuid,
             i32,
@@ -1112,6 +1151,7 @@ impl Store {
                     number,
                     issued_at: now,
                     actor_id: *actor_id,
+                    actor_name: actor_name.clone(),
                     command_id: *command_id,
                     printed: printed.clone(),
                 };
@@ -1134,8 +1174,14 @@ impl Store {
                 if !record.state.open() {
                     return Err(rule(Failure::Conflict));
                 }
-                let confirmed =
-                    confirm(&record, confirmation, now, *actor_id, *command_id).map_err(rule)?;
+                let confirmed = confirm(
+                    &record,
+                    confirmation,
+                    now,
+                    (*actor_id, actor_name.clone()),
+                    *command_id,
+                )
+                .map_err(rule)?;
                 let latest = confirmation
                     .lines
                     .iter()
@@ -1156,6 +1202,7 @@ impl Store {
                     reason: reason.clone(),
                     cancelled_at: now,
                     actor_id: *actor_id,
+                    actor_name: actor_name.clone(),
                     command_id: *command_id,
                 };
                 let mut update = doc! {"$set": {
@@ -1338,7 +1385,7 @@ fn confirm(
     record: &Record,
     confirmation: &SupplierConfirmation,
     now: DateTime,
-    actor_id: Uuid,
+    (actor_id, actor_name): (Uuid, Option<String>),
     command_id: Uuid,
 ) -> Result<Confirmed, Failure> {
     let mut lines = Vec::with_capacity(confirmation.lines.len());
@@ -1361,6 +1408,7 @@ fn confirm(
         lines,
         confirmed_at: now,
         actor_id,
+        actor_name,
         command_id,
     })
 }
@@ -1425,6 +1473,7 @@ mod tests {
                 number: "PO-00000042".into(),
                 issued_at: DateTime::from_millis(1000),
                 actor_id: actor,
+                actor_name: Some("Alex Example".into()),
                 command_id: Uuid::from_u128(9),
                 printed: Printed::default(),
             }),
@@ -1432,6 +1481,7 @@ mod tests {
                 reason: "Customer withdrew".into(),
                 cancelled_at: DateTime::from_millis(2000),
                 actor_id: actor,
+                actor_name: None,
                 command_id: Uuid::from_u128(10),
             }),
             confirmed: None,
@@ -1568,7 +1618,7 @@ mod tests {
                 &confirmed,
                 &supplier,
                 DateTime::from_millis(3000),
-                Uuid::from_u128(8),
+                (Uuid::from_u128(8), Some("Sam Example".into())),
                 Uuid::from_u128(11),
             )
             .unwrap(),
@@ -1577,9 +1627,12 @@ mod tests {
         // Expected on the 3rd, confirmed for the 12th: not overdue on the 5th.
         let view = confirmed.clone().view(Date::constant(2027, 1, 5)).unwrap();
         assert!(!view.overdue);
+        let confirmation = view.confirmation.unwrap();
+        assert_eq!(confirmation.lines[0].delivery_date, "2027-01-12");
+        assert_eq!(confirmation.confirmed_by, Uuid::from_u128(8));
         assert_eq!(
-            view.confirmation.unwrap().lines[0].delivery_date,
-            "2027-01-12"
+            confirmation.confirmed_by_name.as_deref(),
+            Some("Sam Example")
         );
         assert!(confirmed.view(Date::constant(2027, 1, 13)).unwrap().overdue);
         let foreign = SupplierConfirmation {
@@ -1589,7 +1642,13 @@ mod tests {
         let base = record(State::Issued);
         let at = DateTime::from_millis(0);
         assert_eq!(
-            confirm(&base, &foreign, at, Uuid::from_u128(8), Uuid::from_u128(1)),
+            confirm(
+                &base,
+                &foreign,
+                at,
+                (Uuid::from_u128(8), None),
+                Uuid::from_u128(1)
+            ),
             Err(Failure::Invalid)
         );
         let twice = SupplierConfirmation {
@@ -1597,9 +1656,39 @@ mod tests {
             ..supplier
         };
         assert_eq!(
-            confirm(&base, &twice, at, Uuid::from_u128(8), Uuid::from_u128(1)),
+            confirm(
+                &base,
+                &twice,
+                at,
+                (Uuid::from_u128(8), None),
+                Uuid::from_u128(1)
+            ),
             Err(Failure::Invalid)
         );
+    }
+
+    #[test]
+    fn each_step_shows_who_did_it_and_older_steps_without_a_name_still_read() {
+        let cancelled = record(State::Cancelled);
+        let view =
+            serde_json::to_value(cancelled.clone().view(Date::constant(2027, 1, 1)).unwrap())
+                .unwrap();
+        let actor = Uuid::from_u128(8).to_string();
+        assert_eq!(view["issued_by"], actor);
+        assert_eq!(view["issued_by_name"], "Alex Example");
+        assert_eq!(view["cancellation"]["cancelled_by"], actor);
+        assert!(view["cancellation"].get("cancelled_by_name").is_none());
+        // Stored before names were recorded: no actorName at all.
+        let mut stored = bson::to_document(&cancelled).unwrap();
+        stored
+            .get_document_mut("issued")
+            .unwrap()
+            .remove("actorName")
+            .unwrap();
+        let old: Record = bson::from_document(stored).unwrap();
+        let view = serde_json::to_value(old.view(Date::constant(2027, 1, 1)).unwrap()).unwrap();
+        assert_eq!(view["issued_by"], actor);
+        assert!(view.get("issued_by_name").is_none());
     }
 
     #[test]
