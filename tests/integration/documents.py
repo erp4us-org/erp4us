@@ -290,6 +290,10 @@ def acceptance_flow(call, md, s3):
     _, revised = call.upload(second, command="motor-datasheet-2", name="datasheet-b.pdf",
                              document_id=doc_id, expected_version=1)
     assert revised["version"]["version"] == 2 and revised["document"]["current"]["version"] == 2
+    current = revised["document"]["current"]
+    assert current["released_at"] == revised["version"]["released_at"]
+    assert current["released_by"] == revised["version"]["released_by"]
+    assert "released_by_name" in current and "released_by_name" in revised["version"]
     versions = call.ok(200, "GET", f"/v1/documents/{doc_id}/versions")
     assert [v["version"] for v in versions] == [1, 2]
     assert [v["sha256"] for v in versions] == [digest(first), digest(second)]
@@ -411,7 +415,9 @@ def authorization_checks(call, md, article, doc_id):
         call.fails(404, "POST", f"/v1/documents/{doc_id}/versions/1/download-grants", scope=scope)
         call.fails(404, "POST", f"/v1/documents/{doc_id}/links", {"expected_revision": 1, "reference": reference(foreign)},
                    scope=scope)
-        assert call.ok(200, "GET", "/v1/documents/categories", scope=scope) == []
+        # Only the built-in kinds; configured categories stay in their scope.
+        codes = [item["code"] for item in call.ok(200, "GET", "/v1/documents/categories", scope=scope)]
+        assert codes == ["data-sheet", "drawing", "supplier-quote"], codes
     call.fails(403, "GET", f"/v1/documents/{doc_id}", scope=(OTHER_TENANT, COMPANY_B))
     call.fails(400, "GET", f"/v1/documents/{doc_id}", scope=None)
     call.fails(404, "GET", "/v1/documents/not-a-uuid")
