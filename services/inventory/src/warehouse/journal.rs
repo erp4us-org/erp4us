@@ -273,6 +273,46 @@ pub(super) async fn list(
     Ok(Page { rows, next_after })
 }
 
+/// One change of an article's stock in a warehouse, as the stock age reads it.
+pub(super) struct Flow {
+    pub sku: String,
+    pub at: DateTime,
+    pub delta: i64,
+}
+
+/// A warehouse's stock changes of catalog articles, newest first, at most `max` movements.
+/// `true` when that is the whole journal.
+pub(super) async fn flows(
+    db: &Database,
+    scope: Scope,
+    warehouse: Uuid,
+    max: usize,
+) -> Result<(Vec<Flow>, bool)> {
+    const PAGE: usize = 500;
+    let mut flows = Vec::new();
+    let mut seen = 0;
+    let mut after = None;
+    loop {
+        let page = list(db, scope, warehouse, after, PAGE.min(max - seen)).await?;
+        seen += page.rows.len();
+        for row in page.rows {
+            let Item::Catalog { sku, .. } = row.item else {
+                continue;
+            };
+            let delta = row.warehouse_delta.parse::<i64>().map_err(Error::custom)?;
+            if delta != 0 {
+                let at = DateTime::parse_rfc3339_str(&row.recorded_at).map_err(Error::custom)?;
+                flows.push(Flow { sku, at, delta });
+            }
+        }
+        match page.next_after {
+            None => return Ok((flows, true)),
+            Some(_) if seen >= max => return Ok((flows, false)),
+            Some(next) => after = Some(decode_cursor(&next)?),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Movement {
     kind: String,
