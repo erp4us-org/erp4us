@@ -235,6 +235,8 @@ pub(super) enum Clarification {
     QuoteUnavailable,
     PlannedPurchaseLine,
     AssistantLimit,
+    /// A follow-up needs an earlier result in the same conversation.
+    FollowUp,
 }
 
 pub(super) enum Parse {

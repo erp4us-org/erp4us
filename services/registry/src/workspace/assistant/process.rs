@@ -434,6 +434,7 @@ impl Run<'_> {
             candidates: self.candidates,
             proposal: None,
             prepared: self.prepared,
+            result: None,
             usage: Usage::default(),
         }
     }

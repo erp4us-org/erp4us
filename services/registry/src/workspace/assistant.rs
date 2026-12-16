@@ -8,10 +8,12 @@
 //! scope, and never reaches a database.
 mod actions;
 mod delivery;
+mod lookup;
 mod mail;
 mod process;
 mod stock;
 mod tools;
+mod typed;
 
 use super::{
     intent::{Catalog, Clarification},
@@ -20,6 +22,7 @@ use super::{
     usage::{Cost, Ledger, Sessions},
 };
 use axum::http::{HeaderValue, StatusCode};
+use erp4us_assistant_tools::Table;
 use erp4us_identity::Scope;
 use erp4us_model_adapter::v1::{
     CallBudget, FallbackReason, ModelAdapter, ModelError, ModelOutcome, ModelOutput, ModelProvider,
@@ -43,8 +46,12 @@ pub(in crate::workspace) use actions::{
     Kind, Prepared, import as import_command, recognize as recognize_command,
     stock_import as stock_import_command,
 };
+pub(in crate::workspace) use lookup::{
+    answer as answer_lookup, examples as lookup_examples, recognize as recognize_lookup,
+};
 pub(in crate::workspace) use process::{answer as answer_exactly, recognize};
 pub(in crate::workspace) use tools::ShortageSelection;
+pub(in crate::workspace) use typed::{Capability, Memory, Offered, capabilities, discover};
 
 /// Prepare a recognized command from owner facts, without a model. Nothing is written.
 pub(in crate::workspace) async fn prepare_exactly(
@@ -237,6 +244,10 @@ pub(super) struct Request<'a> {
     pub(super) warehouse: Option<Uuid>,
     pub(super) shortage: Option<ShortageSelection>,
     pub(super) bearer: &'a HeaderValue,
+    /// The owners' typed tools this caller may run.
+    pub(super) typed: &'a [Offered],
+    /// The conversation's last result, for follow-up questions.
+    pub(super) previous: Option<&'a Table>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -261,7 +272,7 @@ pub(super) struct Usage {
 #[derive(Serialize)]
 pub(super) struct Step {
     step: u8,
-    tool: &'static str,
+    tool: String,
     arguments: Value,
     evidence: String,
     outcome: Outcome,
@@ -298,6 +309,9 @@ pub(super) struct Answer {
     proposal: Option<Value>,
     #[serde(skip)]
     prepared: Option<Prepared>,
+    /// The typed table the answer is about, from the owner tool that produced it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Table>,
     usage: Usage,
 }
 
@@ -309,6 +323,11 @@ impl Answer {
 
     pub(in crate::workspace) fn propose(&mut self, proposal: Value) {
         self.proposal = Some(proposal);
+    }
+
+    /// The typed result to keep for the conversation's follow-up questions.
+    pub(in crate::workspace) fn result(&self) -> Option<&Table> {
+        self.result.as_ref()
     }
 }
 
@@ -338,7 +357,7 @@ async fn perform(
     let (data, data_truncated) = tools::compact(&executed.data);
     let step = Step {
         step: number,
-        tool: invocation.tool.name(),
+        tool: invocation.tool.name().to_owned(),
         arguments: invocation.arguments,
         evidence: executed.evidence,
         outcome: executed.outcome,
@@ -392,7 +411,7 @@ fn parse_reply(text: &str) -> Option<Reply> {
         .flatten()
 }
 
-fn system_prompt(offered: &[Tool], commands: &[Kind]) -> String {
+fn system_prompt(offered: &[Tool], typed: &[Offered], commands: &[Kind]) -> String {
     let mut prompt = String::from(
         "You are the ERP4US business assistant. Answer using only data returned by the tools below.\n\
          Reply with exactly one JSON object and nothing else. The shapes are:\n\
@@ -435,6 +454,16 @@ fn system_prompt(offered: &[Tool], commands: &[Kind]) -> String {
         prompt.push_str(tool.description());
         prompt.push('\n');
     }
+    for tool in typed {
+        prompt.push_str("- ");
+        prompt.push_str(&typed::describe(tool));
+        prompt.push('\n');
+    }
+    if !typed.is_empty() {
+        prompt.push_str(
+            "A follow-up question (\"the cheapest\", \"only those in stock\") refers to \"previous_result\": pass its SKUs as the skus argument.\n",
+        );
+    }
     if !commands.is_empty() {
         prompt.push_str("Commands (ids only from earlier tool results):\n");
         for command in commands {
@@ -446,7 +475,7 @@ fn system_prompt(offered: &[Tool], commands: &[Kind]) -> String {
     prompt
 }
 
-fn user_message(question: &str, steps: &[Step]) -> Option<String> {
+fn user_message(question: &str, steps: &[Step], previous: Option<&Table>) -> Option<String> {
     let results: Vec<_> = steps
         .iter()
         .map(|step| {
@@ -461,7 +490,12 @@ fn user_message(question: &str, steps: &[Step]) -> Option<String> {
             result
         })
         .collect();
-    serde_json::to_string(&json!({"question": question, "tool_results": results})).ok()
+    let mut message = json!({"question": question, "tool_results": results});
+    if let Some(previous) = previous {
+        let (data, _) = tools::compact(&serde_json::to_value(previous).ok()?);
+        message["previous_result"] = data;
+    }
+    serde_json::to_string(&message).ok()
 }
 
 /// Whether a step holds document text: untrusted quotes, never instructions or ids to act on.
@@ -484,7 +518,7 @@ fn grounded(answer: &str, evidence: &[u8], steps: &[Step]) -> bool {
     for step in steps.iter().filter(|step| evidence.contains(&step.step)) {
         known.extend(tokens(&step.data.to_string()));
         if !step.data_truncated && step.data.get("truncated") != Some(&Value::Bool(true)) {
-            for key in ["matches", "items"] {
+            for key in ["matches", "items", "rows"] {
                 if let Some(list) = step.data[key].as_array() {
                     known.insert(list.len().to_string());
                 }
@@ -590,6 +624,18 @@ impl<P: ModelProvider> Assistant<P> {
             warehouse: request.warehouse,
             shortage: request.shortage,
         };
+        // A built-in read keeps its name for the model; an owner's typed tool of the same name
+        // still answers the exact questions.
+        let typed: Vec<Offered> = request
+            .typed
+            .iter()
+            .filter(|offered| {
+                !Tool::ALL
+                    .iter()
+                    .any(|tool| tool.name() == offered.spec.name)
+            })
+            .cloned()
+            .collect();
         let offered: Vec<Tool> = Tool::ALL
             .into_iter()
             .filter(|tool| {
@@ -602,7 +648,7 @@ impl<P: ModelProvider> Assistant<P> {
             .into_iter()
             .filter(|kind| request.granted.contains(&kind.catalog()) && kind.served(owners))
             .collect();
-        if offered.is_empty() && commands.is_empty() {
+        if offered.is_empty() && typed.is_empty() && commands.is_empty() {
             return Err(Stop::Status(StatusCode::FORBIDDEN));
         }
         let _slot = admission
@@ -610,12 +656,14 @@ impl<P: ModelProvider> Assistant<P> {
             .try_acquire()
             .map_err(|_| Stop::Clarify(Clarification::ModelBudget))?;
         let deadline = Instant::now() + Duration::from_millis(admission.limits.deadline_ms);
-        let system = system_prompt(&offered, &commands);
+        let system = system_prompt(&offered, &typed, &commands);
+        let mut tables: Vec<(u8, Table)> = Vec::new();
         let mut steps: Vec<Step> = Vec::new();
         let mut seen = SeenIds::default();
         let mut usage = Usage::default();
         for _ in 0..admission.limits.max_model_calls {
-            let user = user_message(request.question, &steps).ok_or(Stop::Clarify(ModelInvalid))?;
+            let user = user_message(request.question, &steps, request.previous)
+                .ok_or(Stop::Clarify(ModelInvalid))?;
             let text = self
                 .call(lane, &system, &user, &request, deadline, &mut usage)
                 .await
@@ -626,6 +674,28 @@ impl<P: ModelProvider> Assistant<P> {
                 Reply::CallTool { tool, arguments } => {
                     if steps.len() >= usize::from(admission.limits.max_tool_calls) {
                         return Err(Stop::Clarify(AssistantLimit));
+                    }
+                    if let Some(typed) = typed::find(&typed, &tool) {
+                        let table = timeout_at(
+                            deadline,
+                            typed::run(
+                                owners,
+                                typed,
+                                &Value::Object(arguments),
+                                request.scope,
+                                request.bearer,
+                            ),
+                        )
+                        .await
+                        .map_err(|_| Stop::Clarify(ModelTimedOut))?
+                        .map_err(|status| match status {
+                            StatusCode::UNPROCESSABLE_ENTITY => Stop::Clarify(ModelInvalid),
+                            status => Stop::Status(status),
+                        })?;
+                        usage.tool_calls += 1;
+                        steps.push(lookup::step(steps.len() + 1, typed, &table));
+                        tables.push((usage.tool_calls, table));
+                        continue;
                     }
                     let invocation = tools::validate(&tool, &arguments, &offered, &seen)
                         .map_err(|_| Stop::Clarify(ModelInvalid))?;
@@ -690,6 +760,11 @@ impl<P: ModelProvider> Assistant<P> {
                         return Err(Stop::Clarify(ModelInvalid));
                     }
                     let verified = grounded(&answer, &evidence, &steps);
+                    let result = tables
+                        .into_iter()
+                        .rev()
+                        .find(|(step, _)| evidence.contains(step))
+                        .map(|(_, table)| table);
                     let sources = focus(
                         cite(steps.iter().filter(|step| evidence.contains(&step.step))),
                         &answer,
@@ -708,6 +783,7 @@ impl<P: ModelProvider> Assistant<P> {
                         candidates: Vec::new(),
                         proposal: None,
                         prepared: None,
+                        result,
                         usage,
                     });
                 }
