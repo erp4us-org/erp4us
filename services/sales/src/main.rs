@@ -20,7 +20,7 @@ use axum::{
     routing::{get, post},
 };
 use domain::{CreateDraft, Draft, OrderView};
-use erp4us_identity::{Auth, Denial, Scope};
+use erp4us_identity::{Auth, Denial, NamedScope, Scope};
 use erp4us_owner_http::set_no_store_bearer_headers;
 use erp4us_service_runtime::{
     config,
@@ -72,6 +72,16 @@ const CONFIRM: &str = "sales.order.confirm";
 
 fn scope(auth: &Auth, headers: &HeaderMap, permission: &str) -> Result<Scope, StatusCode> {
     auth.authorize(headers, permission)
+        .map_err(Denial::scoped_http_status)
+}
+
+/// The scope and the actor's display name from the token, for commands that record a step.
+fn named_scope(
+    auth: &Auth,
+    headers: &HeaderMap,
+    permission: &str,
+) -> Result<NamedScope, StatusCode> {
+    auth.authorize_named(headers, permission)
         .map_err(Denial::scoped_http_status)
 }
 

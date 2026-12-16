@@ -59,6 +59,8 @@ struct SavedConversion {
     order_id: Uuid,
     expected_revision: u32,
     converted_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    converted_by_name: Option<String>,
     converted_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_date: Option<String>,
@@ -102,6 +104,7 @@ impl SavedQuotation {
                 order_id: saved.order_id,
                 converted_at: saved.converted_at,
                 converted_by: saved.converted_by,
+                converted_by_name: saved.converted_by_name,
             }),
         })
     }
@@ -338,6 +341,7 @@ impl Store {
         id: Uuid,
         revision: u32,
         outcome: Decision,
+        actor_name: Option<&str>,
     ) -> Result<Change<Quotation>, Error> {
         let Some(saved) = self.get_quotation(scope, id).await? else {
             return Ok(Change::Missing);
@@ -355,6 +359,7 @@ impl Store {
             outcome,
             decided_at: timestamp(now)?,
             recorded_by: scope.actor.to_string(),
+            recorded_by_name: actor_name.map(str::to_owned),
             revision: next_revision(revision)?,
         };
         let change = self
@@ -383,7 +388,7 @@ impl Store {
         id: Uuid,
         revision: u32,
         valid_until: OffsetDateTime,
-        letterhead: Option<u32>,
+        (letterhead, actor_name): (Option<u32>, Option<&str>),
     ) -> Result<Change<Quotation>, Error> {
         let Some(saved) = self.get_quotation(scope, id).await? else {
             return Ok(Change::Missing);
@@ -410,7 +415,7 @@ impl Store {
                     session,
                     scope,
                     id,
-                    (revision, valid_until, letterhead),
+                    (revision, valid_until, letterhead, actor_name),
                 ))
             })
             .await
@@ -421,7 +426,12 @@ impl Store {
         session: &mut ClientSession,
         scope: Scope,
         id: Uuid,
-        (revision, valid_until, letterhead): (u32, OffsetDateTime, Option<u32>),
+        (revision, valid_until, letterhead, actor_name): (
+            u32,
+            OffsetDateTime,
+            Option<u32>,
+            Option<&str>,
+        ),
     ) -> Result<Change<Quotation>, Error> {
         let Some(saved) = self
             .quotations
@@ -449,6 +459,7 @@ impl Store {
             quotation_number: format!("SQ-{:08}", sequence.last),
             issued_at: timestamp(now)?,
             issued_by: scope.actor.to_string(),
+            issued_by_name: actor_name.map(str::to_owned),
             valid_until: timestamp(valid_until)?,
             issued_revision: next_revision(revision)?,
             letterhead_revision: letterhead,
@@ -466,6 +477,7 @@ impl Store {
         scope: Scope,
         id: Uuid,
         input: &ConvertQuotation,
+        actor_name: Option<&str>,
     ) -> Result<Change<Conversion>, Error> {
         let result = self
             .db
@@ -477,7 +489,7 @@ impl Store {
             .write_concern(WriteConcern::majority())
             .and_run((self, input), |session, context| {
                 let (store, input) = *context;
-                Box::pin(store.convert_in_session(session, scope, id, input))
+                Box::pin(store.convert_in_session(session, scope, id, input, actor_name))
             })
             .await;
         match result {
@@ -492,6 +504,7 @@ impl Store {
         scope: Scope,
         id: Uuid,
         input: &ConvertQuotation,
+        actor_name: Option<&str>,
     ) -> Result<Change<Conversion>, Error> {
         let Some(saved) = self
             .quotations
@@ -538,6 +551,7 @@ impl Store {
             order_id: input.order_id,
             expected_revision: input.expected_revision,
             converted_by: actor,
+            converted_by_name: actor_name.map(str::to_owned),
             converted_at: timestamp(now)?,
             delivery_date: input.delivery_date.clone(),
         };
@@ -683,6 +697,7 @@ mod tests {
             outcome: Decision::Accepted,
             decided_at: "2026-12-02T09:00:00Z".into(),
             recorded_by: actor.to_string(),
+            recorded_by_name: None,
             revision: 3,
         });
         assert!(saved.decision_replay(scope, 2, Decision::Accepted));
@@ -693,5 +708,32 @@ mod tests {
             ..scope
         };
         assert!(!saved.decision_replay(other, 2, Decision::Accepted));
+    }
+
+    #[test]
+    fn step_names_are_kept_with_the_step_and_absent_on_older_steps() {
+        let actor = Uuid::from_u128(3);
+        let mut saved = legacy(actor);
+        saved.issuance = Some(Issuance {
+            quotation_number: "SQ-00000001".into(),
+            issued_at: "2026-12-01T09:30:00Z".into(),
+            issued_by: actor.to_string(),
+            issued_by_name: Some("Alex Example".into()),
+            valid_until: "2026-12-31T23:00:00Z".into(),
+            issued_revision: 2,
+            letterhead_revision: None,
+        });
+        saved.decision = Some(CustomerDecision {
+            outcome: Decision::Accepted,
+            decided_at: "2026-12-02T09:00:00Z".into(),
+            recorded_by: actor.to_string(),
+            recorded_by_name: None,
+            revision: 3,
+        });
+        let stored: SavedQuotation = bson::from_slice(&bson::to_vec(&saved).unwrap()).unwrap();
+        let view = serde_json::to_value(stored.view(OffsetDateTime::now_utc()).unwrap()).unwrap();
+        assert_eq!(view["issued_by_name"], "Alex Example");
+        assert_eq!(view["decision"]["recorded_by"], actor.to_string());
+        assert!(view["decision"].get("recorded_by_name").is_none());
     }
 }

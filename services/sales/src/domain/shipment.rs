@@ -65,6 +65,9 @@ pub(crate) struct ServiceDone {
     pub done_at: String,
     #[serde(with = "uuid::serde::hyphenated")]
     pub done_by: Uuid,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_by_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -88,6 +91,8 @@ pub(crate) struct ServiceFulfillment {
         with = "uuid::serde::hyphenated::option"
     )]
     pub done_by: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_by_name: Option<String>,
 }
 
 /// The shipping state of a confirmed order: its goods lines and shipments, and whether its
@@ -158,6 +163,7 @@ fn services(order: &Draft, done: &[ServiceDone]) -> Vec<ServiceFulfillment> {
                 },
                 done_at: done.map(|done| done.done_at.clone()),
                 done_by: done.map(|done| done.done_by),
+                done_by_name: done.and_then(|done| done.done_by_name.clone()),
             }
         })
         .collect()

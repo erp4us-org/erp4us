@@ -331,7 +331,8 @@
     "cancellation": {
       "reason": "Customer withdrew the order",
       "cancelled_at": "2026-12-16T08:15:00Z",
-      "cancelled_by": "142a290f-4bbc-438e-aefe-e3697a8bcd16"
+      "cancelled_by": "142a290f-4bbc-438e-aefe-e3697a8bcd16",
+      "cancelled_by_name": "Alex Example"
     }
   }
 }

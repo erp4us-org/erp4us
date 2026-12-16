@@ -9,7 +9,7 @@ mod letterhead;
 mod offer;
 mod shipment;
 
-pub(crate) use change::{CancelOrder, ChangeOrder, ReduceOrder, Rejected, price_new_lines};
+pub(crate) use change::{Actor, CancelOrder, ChangeOrder, ReduceOrder, Rejected, price_new_lines};
 pub(crate) use document::{Heading, render as render_document, render_delivery_note};
 pub(crate) use letterhead::Letterhead;
 
@@ -421,6 +421,9 @@ pub(crate) struct Cancellation {
     pub reason: String,
     pub cancelled_at: String,
     pub cancelled_by: String,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_by_name: Option<String>,
 }
 
 /// The order: its state, revision and commercial snapshot. Every change, confirmation and
@@ -900,6 +903,7 @@ mod tests {
             line_id: service.id,
             done_at: "2026-12-15T16:00:00Z".into(),
             done_by: Uuid::from_u128(9),
+            done_by_name: Some("Sam Example".into()),
         }];
         let shipped = [super::shipment::tests::shipment(
             1,
@@ -912,6 +916,10 @@ mod tests {
         assert_eq!(
             view["fulfillment"]["services"][0]["done_by"],
             Uuid::from_u128(9).to_string()
+        );
+        assert_eq!(
+            view["fulfillment"]["services"][0]["done_by_name"],
+            "Sam Example"
         );
     }
 

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 4.3.0
+  version: 4.4.0
   description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities for goods and hours (H, two decimals) for Master Data services, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA) or per hour, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every goods line; service lines are never reserved or shipped and are marked done in Sales instead. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
@@ -1053,6 +1053,7 @@ components:
         quotation_number: { $ref: '#/components/schemas/QuotationNumber' }
         issued_at: { type: string, format: date-time }
         issued_by: { $ref: '#/components/schemas/DirectoryUuid' }
+        issued_by_name: { $ref: '#/components/schemas/ActorName' }
         issued_revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
         letterhead_revision: { type: integer, minimum: 1, description: The company profile revision the issued quotation prints; absent when none was set up }
         valid_until: { type: string, format: date-time, description: Exclusive cutoff for an undecided offer }
@@ -1063,6 +1064,7 @@ components:
             outcome: { enum: [accepted, declined] }
             decided_at: { type: string, format: date-time }
             recorded_by: { $ref: '#/components/schemas/DirectoryUuid' }
+            recorded_by_name: { $ref: '#/components/schemas/ActorName' }
             revision: { $ref: '#/components/schemas/ExpectedQuotationRevision' }
         conversion:
           type: object
@@ -1071,6 +1073,15 @@ components:
             order_id: { $ref: '#/components/schemas/DirectoryUuid' }
             converted_at: { type: string, format: date-time }
             converted_by: { $ref: '#/components/schemas/DirectoryUuid' }
+            converted_by_name: { $ref: '#/components/schemas/ActorName' }
+    ActorName:
+      description: >-
+        The actor's display name as their access token gave it when they did the step (name,
+        else preferred_username, else email), recorded with the step and never looked up again.
+        Absent when the token had none and on steps recorded before 4.4.0.
+      type: string
+      minLength: 1
+      maxLength: 120
     DirectoryUuid:
       type: string
       format: uuid
@@ -1265,6 +1276,7 @@ components:
             reason: { type: string, minLength: 1, maxLength: 500 }
             cancelled_at: { type: string, format: date-time }
             cancelled_by: { type: string, format: uuid }
+            cancelled_by_name: { $ref: '#/components/schemas/ActorName' }
         reductions:
           description: Open rests the customer no longer wanted, cancelled after shipping started, in order.
           type: array
@@ -1275,6 +1287,7 @@ components:
               reason: { type: string, minLength: 1, maxLength: 500 }
               reduced_at: { type: string, format: date-time }
               reduced_by: { type: string, format: uuid }
+              reduced_by_name: { $ref: '#/components/schemas/ActorName' }
               revision: { type: integer, minimum: 2 }
               lines:
                 type: array
@@ -1319,6 +1332,7 @@ components:
               status: { enum: [open, done] }
               done_at: { type: string, format: date-time }
               done_by: { type: string, format: uuid }
+              done_by_name: { $ref: '#/components/schemas/ActorName' }
         lines:
           type: array
           maxItems: 50

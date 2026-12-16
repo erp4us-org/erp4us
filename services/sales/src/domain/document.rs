@@ -490,6 +490,7 @@ mod tests {
                 reason: "Customer withdrew".into(),
                 cancelled_at: "2026-12-15T08:00:00Z".into(),
                 cancelled_by: "actor".into(),
+                cancelled_by_name: None,
             })
             .unwrap();
         let bytes = render(
