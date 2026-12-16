@@ -114,6 +114,7 @@ def identity_policy(issuer=ISSUER, *, execution=False):
         principals[issuer_subject] = {"actor_id": issuer_subject, "grants": [grant(NOVA, [
             "sales.order.read", "inventory.reservation.read", "inventory.material-plan.read",
             "procurement.proposal.read", PURCHASE_READ, PURCHASE_ISSUE,
+            "master-data.partner.read", "master-data.company-profile.read",
         ])]}
     if "purchase-receiver" in USERS:
         receiver = USERS["purchase-receiver"]

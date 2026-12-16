@@ -687,6 +687,7 @@ pub(super) async fn serve() -> io::Result<()> {
     let confirmation_documents = crate::supplier_confirmation_source::DocumentsOwner::from_env()?;
     let order_purchases = crate::order_purchasing::store::Store::open(store.database()).await?;
     let inventory = crate::order_purchasing::owners::Inventory::from_env()?;
+    crate::master_data::configure()?;
     let letterheads = crate::letterhead::Letterheads::open(store.database()).await?;
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));

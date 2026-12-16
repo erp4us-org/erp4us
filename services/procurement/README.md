@@ -66,6 +66,7 @@ checks call Master Data (`master-data:8080`) with the caller's bearer, so the ca
 | `ERP4US_PROCUREMENT_BUDGET_POLICY` | serve | Path to a budget policy (`contracts/schemas/procurement-budget-policy-v1.json`); absent = no approvals possible |
 | `ERP4US_PROCUREMENT_INVENTORY_AUTHORITY` | serve | Inventory `host:port` for order availability; absent = those routes answer `503` |
 | `ERP4US_PROCUREMENT_DOCUMENTS_AUTHORITY` | serve | Optional Documents service authority for confirmation sources |
+| `ERP4US_PROCUREMENT_MASTER_DATA_AUTHORITY` | serve | Master Data `host:port` for suppliers, articles and the letterhead; default `master-data:8080` |
 | `ERP4US_PROCUREMENT_SUPPLIER_QUOTE_REVIEW_KEY_FILE` | serve | Optional 32-byte HMAC key file for supplier-quote review tokens |
 | `ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF`, `..._RECEIPT_TIMING_PROOF`, `..._DELIVERY_EXPLANATION_PROOF`, `..._AUTOMATION_PROOF`, `..._AUTOMATION_RECEIPTS` | serve / workers | `1` enables the matching opt-in routes or workers; default off |
 

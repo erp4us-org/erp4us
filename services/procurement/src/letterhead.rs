@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{io, time::Duration};
 
-const MASTER_DATA: &str = "master-data:8080";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROFILE_BYTES: usize = 64 * 1024;
 const MAX_LOGO_BYTES: usize = 4 * 1024 * 1024;
@@ -140,8 +139,12 @@ impl Letterheads {
         bearer: &HeaderValue,
         scope: Scope,
     ) -> Result<Option<u32>, StatusCode> {
-        let peer = Peer::new(MASTER_DATA, "master-data", TIMEOUT)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let peer = Peer::new(
+            crate::master_data::authority(),
+            crate::master_data::authority(),
+            TIMEOUT,
+        )
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let owner = OwnerScope {
             tenant_id: scope.tenant_id,
             organization_id: scope.organization_id,
