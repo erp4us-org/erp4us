@@ -129,6 +129,7 @@
     {"id": "documents.mailbox.manage", "area": "documents", "label": "Check the company mailbox connection"},
 
     {"id": "registry.users.manage", "area": "administration", "label": "Manage users and roles"},
+    {"id": "documents.mail.configure", "area": "administration", "label": "Set up the company mailbox"},
     {"id": "master-data.identity-directory.read", "area": "administration", "label": "View the user directory"},
     {"id": "registry.workspace-model.admin", "area": "administration", "label": "View the assistant's model settings"},
     {"id": "registry.workspace-model.policy.write", "area": "administration", "label": "Change the assistant's model settings"},

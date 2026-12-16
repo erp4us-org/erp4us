@@ -1,7 +1,8 @@
 //! The company mailbox: one IMAP inbox and one SMTP account per company.
 //!
-//! Settings come from an operator file named by `ERP4US_DOCUMENTS_MAIL_FILE`. Passwords stay
-//! in memory only; they are never logged or returned. Server replies can echo account details,
+//! Settings come from an operator file named by `ERP4US_DOCUMENTS_MAIL_FILE` or, where the
+//! file has none for a company, from Administration (`mail_settings`). Passwords are never
+//! logged or returned. Server replies can echo account details,
 //! so every failure is reduced to a fixed sentence in plain words.
 use async_imap::error::Error as ImapError;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -43,6 +44,16 @@ pub(crate) enum Tls {
 #[serde(transparent)]
 pub(crate) struct Secret(String);
 
+impl Secret {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
@@ -56,12 +67,12 @@ pub(crate) struct Imap {
     pub(crate) port: u16,
     pub(crate) tls: Tls,
     pub(crate) user: String,
-    password: Secret,
+    pub(crate) password: Secret,
     #[serde(default = "inbox")]
     pub(crate) folder: String,
 }
 
-fn inbox() -> String {
+pub(crate) fn inbox() -> String {
     "INBOX".into()
 }
 
@@ -72,7 +83,7 @@ pub(crate) struct Smtp {
     pub(crate) port: u16,
     pub(crate) tls: Tls,
     pub(crate) user: String,
-    password: Secret,
+    pub(crate) password: Secret,
     pub(crate) from: String,
 }
 
@@ -88,19 +99,19 @@ pub(crate) struct Mailbox {
 #[derive(Debug, Default)]
 pub(crate) struct Mailboxes(HashMap<(Uuid, Uuid), Arc<Mailbox>>);
 
-fn valid_host(host: &str) -> bool {
+pub(crate) fn valid_host(host: &str) -> bool {
     (1..=253).contains(&host.len())
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
-fn valid_text(value: &str, max: usize) -> bool {
+pub(crate) fn valid_text(value: &str, max: usize) -> bool {
     (1..=max).contains(&value.len()) && !value.chars().any(char::is_control)
 }
 
 impl Mailbox {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         valid_host(&self.imap.host)
             && valid_host(&self.smtp.host)
             && self.imap.port != 0

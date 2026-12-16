@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Documents
-  version: 1.5.0
+  version: 1.6.0
   description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound URL and grant redeemed at this service. All current references must be readable to return a document or its versions. Upload and link changes additionally require separate attach authorization for the affected references. If an owner cannot answer, the request fails closed.
 security:
   - AccessToken: []
@@ -430,6 +430,48 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Mailbox' }
         default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mailbox/settings:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: getMailboxSettings
+      description: Requires documents.mail.configure. The company's mailbox settings and where they come from. `file` is the operator's mail file on the server, which wins and cannot be changed here; `panel` was saved through this API. `editable` is false for the file and when this installation has no key for stored passwords. Passwords are never returned, only whether one is set.
+      responses:
+        '200':
+          description: The settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MailboxSettings' }
+        default: { $ref: '#/components/responses/Failure' }
+    put:
+      operationId: saveMailboxSettings
+      description: Requires documents.mail.configure. Logs in to the IMAP folder and authenticates at the SMTP server with the new settings, and saves them only if both work; the poller and sender use them from then on without a restart. A password is write-only; leave it out to keep the stored one. Passwords are stored encrypted with a key that is not in the database.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MailboxSettingsInput' }
+      responses:
+        '200':
+          description: The saved settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MailboxSettings' }
+        '409': { description: 'The mailbox is set in the mail file, or this installation has no key for stored passwords' }
+        '422':
+          description: 'A field is invalid or a password is missing; or a login failed, then the problem names the result of each side in `imap` and `smtp` and nothing was saved'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/MailboxSettingsRefused' }
+        default: { $ref: '#/components/responses/Failure' }
+    delete:
+      operationId: removeMailboxSettings
+      description: Requires documents.mail.configure. Switches off the mailbox saved through this API; stored mail stays.
+      responses:
+        '204': { description: The mailbox is switched off }
+        '409': { description: 'The mailbox is set in the mail file, or this installation has no key for stored passwords' }
+        default: { $ref: '#/components/responses/Failure' }
   /v1/documents/mailbox/test:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -557,6 +599,65 @@ components:
         last_poll_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
         last_success_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
         last_error: { oneOf: [{ type: string }, { type: 'null' }] }
+    MailSettingsEndpoint:
+      type: object
+      required: [host, port, tls, user, password_set]
+      additionalProperties: false
+      properties:
+        host: { type: string }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        tls: { type: string, enum: [tls, starttls, none] }
+        user: { type: string }
+        folder: { type: string, description: IMAP only }
+        from: { type: string, description: SMTP only; the sender address }
+        password_set: { type: boolean }
+    MailboxSettings:
+      type: object
+      required: [source, editable, imap, smtp, updated_at]
+      additionalProperties: false
+      properties:
+        source: { type: string, enum: [file, panel, none] }
+        editable: { type: boolean }
+        imap: { oneOf: [{ $ref: '#/components/schemas/MailSettingsEndpoint' }, { type: 'null' }] }
+        smtp: { oneOf: [{ $ref: '#/components/schemas/MailSettingsEndpoint' }, { type: 'null' }] }
+        updated_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
+    MailboxSettingsInput:
+      type: object
+      required: [imap, smtp]
+      additionalProperties: false
+      properties:
+        imap:
+          type: object
+          required: [host, port, tls, user]
+          additionalProperties: false
+          properties:
+            host: { type: string }
+            port: { type: integer, minimum: 1, maximum: 65535 }
+            tls: { type: string, enum: [tls, starttls, none] }
+            user: { type: string }
+            password: { type: string, writeOnly: true, description: Leave out to keep the stored password }
+            folder: { type: string, default: INBOX }
+        smtp:
+          type: object
+          required: [host, port, tls, user, from]
+          additionalProperties: false
+          properties:
+            host: { type: string }
+            port: { type: integer, minimum: 1, maximum: 65535 }
+            tls: { type: string, enum: [tls, starttls, none] }
+            user: { type: string }
+            password: { type: string, writeOnly: true, description: Leave out to keep the stored password }
+            from: { type: string, description: The sender address }
+    MailboxSettingsRefused:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        imap: { $ref: '#/components/schemas/MailCheck' }
+        smtp: { $ref: '#/components/schemas/MailCheck' }
     MailCheck:
       type: object
       required: [ok, error]

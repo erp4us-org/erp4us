@@ -1344,6 +1344,7 @@ dependencies = [
  "lopdf",
  "mail-parser",
  "mongodb",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

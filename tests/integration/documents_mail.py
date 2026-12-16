@@ -2,7 +2,9 @@
 
 GreenMail (digest pinned) plays the company mailbox with one synthetic account. Synthetic
 supplier messages arrive by SMTP; Documents polls the inbox, stores each message once and
-marks it read. Sending goes through the same server with a document attached. Usage, from
+marks it read. Sending goes through the same server with a document attached. A third company
+sets its mailbox in Administration: a save logs in first, and the poller and sender pick it up
+without a restart. Usage, from
 the repository root:
 
     cargo build -p documents -p master-data && python3 tests/integration/documents_mail.py
@@ -35,7 +37,8 @@ SUPPLIER = "Orders@Supplier.example"
 SCOPE_A = (doc.TENANT, doc.COMPANY_A)
 SCOPE_B = (doc.TENANT, doc.COMPANY_B)
 NO_MAILBOX = (doc.OTHER_TENANT, doc.COMPANY_A)
-MAIL_PERMISSIONS = ["documents.mail.read", "documents.mail.send", "documents.mailbox.manage"]
+MAIL_PERMISSIONS = ["documents.mail.read", "documents.mail.send", "documents.mailbox.manage",
+                    "documents.mail.configure"]
 
 
 @contextmanager
@@ -255,6 +258,53 @@ def exercise_outbound(call, md, ports):
     call.fails(403, "POST", "/v1/documents/mail/outbound", {**request, "command_id": uuid4().hex}, who="reader")
 
 
+def exercise_panel(call, ports):
+    path = "/v1/documents/mailbox/settings"
+    from_file = call.ok(200, "GET", path)
+    assert from_file["source"] == "file" and not from_file["editable"], from_file
+    assert from_file["imap"]["password_set"] and PASSWORD not in json.dumps(from_file)
+    call.fails(409, "PUT", path, {})
+    call.fails(409, "DELETE", path)
+    call.fails(403, "GET", path, who="reader")
+
+    assert call.ok(200, "GET", path, scope=NO_MAILBOX) == {
+        "source": "none", "editable": True, "imap": None, "smtp": None, "updated_at": None}
+    settings = {
+        "imap": {"host": "127.0.0.1", "port": ports["imap"], "tls": "none", "user": USER},
+        "smtp": {"host": "127.0.0.1", "port": ports["smtp"], "tls": "none", "user": USER, "from": ADDRESS},
+    }
+    call.fails(422, "PUT", path, settings, scope=NO_MAILBOX)  # no password yet
+    wrong = {side: {**value, "password": "wrong-synthetic-pass"} for side, value in settings.items()}
+    refused = call.fails(422, "PUT", path, wrong, scope=NO_MAILBOX)
+    assert refused["imap"] == {"ok": False, "error": "The server rejected the user name or password"}, refused
+    assert refused["smtp"]["ok"] is False and "wrong-synthetic-pass" not in json.dumps(refused)
+    assert call.ok(200, "GET", path, scope=NO_MAILBOX)["source"] == "none"
+
+    good = {side: {**value, "password": PASSWORD} for side, value in settings.items()}
+    saved = call.ok(200, "PUT", path, good, scope=NO_MAILBOX)
+    assert saved["source"] == "panel" and saved["imap"]["folder"] == "INBOX", saved
+    assert saved["imap"]["password_set"] and saved["smtp"]["password_set"]
+    assert PASSWORD not in json.dumps(saved)
+    # Without a password the stored one is kept and tested again.
+    kept = call.ok(200, "PUT", path, {**settings, "imap": {**settings["imap"], "folder": "INBOX"}},
+                   scope=NO_MAILBOX)
+    assert kept["smtp"]["from"] == ADDRESS
+
+    # Used at once: the poller reads it on its next tick, the sender on the next mail.
+    eventually(lambda: call.ok(200, "GET", "/v1/documents/mailbox", scope=NO_MAILBOX)["last_success_at"],
+               "a poll of the mailbox from Administration")
+    assert call.ok(200, "POST", "/v1/documents/mailbox/test", scope=NO_MAILBOX)["smtp"]["ok"]
+    request = {"command_id": uuid4().hex, "to": ["kunde@example.test"], "subject": "Hallo",
+               "text": "Synthetic.", "attachments": []}
+    assert call.ok(201, "POST", "/v1/documents/mail/outbound", request, scope=NO_MAILBOX)["state"] == "sent"
+
+    call.ok(204, "DELETE", path, scope=NO_MAILBOX)
+    assert call.ok(200, "GET", path, scope=NO_MAILBOX)["source"] == "none"
+    assert call.ok(200, "GET", "/v1/documents/mailbox", scope=NO_MAILBOX)["configured"] is False
+    call.fails(409, "POST", "/v1/documents/mail/outbound", {**request, "command_id": uuid4().hex},
+               scope=NO_MAILBOX)
+
+
 def main():
     assert doc.BINARY.exists(), f"Build {doc.BINARY} first"
     with TemporaryDirectory() as directory, fixture_s3("documents") as s3, greenmail() as ports, \
@@ -266,7 +316,10 @@ def main():
         grant_mail(directory)
         article_pim.BINARY = Path(os.getenv("MASTER_DATA_BINARY", "target/debug/master-data")).resolve()
         with article_pim.master_data(uris["master_data"], directory, log="master-data.log") as md_port:
+            key = Path(directory) / "mail.key"
+            key.write_bytes(os.urandom(32))
             extra = {"ERP4US_DOCUMENTS_MAIL_FILE": str(mail_file(directory, ports)),
+                     "ERP4US_DOCUMENTS_MAIL_KEY_FILE": str(key),
                      "DOCUMENTS_MAIL_POLL_SECONDS": "1"}
             owners = doc.article_owner(md_port) | {"sales-quotation": quotations}
             with doc.documents(uris["documents"], directory, s3, owners,
@@ -275,9 +328,10 @@ def main():
                 exercise_inbound(call, ports)
                 exercise_test_and_errors(call, ports)
                 exercise_outbound(call, Client(md_port), ports)
+                exercise_panel(call, ports)
             log = (Path(directory) / "documents-mail.log").read_text()
             assert PASSWORD not in log and "wrong-synthetic-pass" not in log, "a mail password reached the log"
-    print("Documents mail: inbound once per Message-ID, connection test, idempotent sending passed")
+    print("Documents mail: inbound once per Message-ID, connection test, idempotent sending, settings from Administration passed")
 
 
 if __name__ == "__main__":
