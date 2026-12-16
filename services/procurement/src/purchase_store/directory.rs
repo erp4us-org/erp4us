@@ -121,10 +121,10 @@ impl Position {
 pub(crate) struct Entry {
     pub plan_id: Uuid,
     batch_id: Uuid,
-    issued_at: String,
+    pub issued_at: String,
     state: IssuedState,
     currency: Currency,
-    purchase_order_number: Option<String>,
+    pub purchase_order_number: Option<String>,
     pub order: IssuedOrder,
 }
 

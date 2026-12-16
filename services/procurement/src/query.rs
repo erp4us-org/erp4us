@@ -523,12 +523,14 @@ async fn issue_purchase_batch(
 ) -> Result<(StatusCode, HeaderMap, Json<IssuedBatch>), StatusCode> {
     let identity = purchase_identity(&api.auth, request.headers(), true)?;
     let plan_id = canonical_uuid(&plan).ok_or(StatusCode::BAD_REQUEST)?;
+    let bearer = order_purchasing_http::bearer(request.headers())?;
     let Json(JsonObject(intent)) = Json::<JsonObject<IssueIntent>>::from_request(request, &api)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let issue_intent = intent.validate()?;
     let deadline = Instant::now() + SAVE_TIMEOUT;
-    bounded(&api.operations, deadline, async move {
+    bounded(&api.operations.clone(), deadline, async move {
+        let printing = printing(&api, &bearer, identity.into(), plan_id).await?;
         let saved = api
             .terms
             .purchases()
@@ -541,6 +543,7 @@ async fn issue_purchase_batch(
                     identity,
                     plan_id,
                     intent: issue_intent,
+                    printing: &printing,
                 },
                 deadline,
             )
@@ -566,6 +569,41 @@ async fn issue_purchase_batch(
         Ok((status, headers, Json(body)))
     })
     .await
+}
+
+/// What a batch's purchase orders will print with once issued: the current letterhead and
+/// each supplier's postal address, read with the caller's credentials like an order-linked
+/// purchase order. A batch that is issued already keeps what it was issued with.
+async fn printing(
+    api: &Api,
+    bearer: &HeaderValue,
+    scope: Scope,
+    plan_id: Uuid,
+) -> Result<crate::purchase_batch::Printing, StatusCode> {
+    let mut printing = crate::purchase_batch::Printing::default();
+    let issued = api
+        .terms
+        .purchases()
+        .exists(scope, plan_id, None)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let Some(terms) = api.terms.latest(scope, plan_id).await? else {
+        return Ok(printing);
+    };
+    if issued {
+        return Ok(printing);
+    }
+    for supplier in terms.supplier_ids() {
+        let address = match partners::address(bearer, scope, supplier).await {
+            Ok(address) => address,
+            // The supplier is gone or no longer a supplier.
+            Err(partners::Failure::Invalid) => return Err(StatusCode::CONFLICT),
+            Err(failure) => return Err(failure.into()),
+        };
+        printing.addresses.insert(supplier, address);
+    }
+    printing.letterhead_revision = api.letterheads.current(bearer, scope).await?;
+    Ok(printing)
 }
 
 async fn get_receipt_status(

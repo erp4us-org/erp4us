@@ -104,7 +104,7 @@ struct Issued {
 }
 
 /// What an issued order prints with, taken at issue so every print renders the same bytes.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Printed {
     /// The company profile revision of the letterhead; none if no profile was set up.
@@ -115,7 +115,13 @@ pub(crate) struct Printed {
     pub supplier_address: Option<PostalAddress>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+impl Printed {
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PostalAddress {
     pub contact: String,

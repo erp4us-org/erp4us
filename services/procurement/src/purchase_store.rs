@@ -43,6 +43,7 @@ pub(super) struct Issue<'a> {
     pub identity: erp4us_identity::Scope,
     pub plan_id: Uuid,
     pub intent: Intent,
+    pub printing: &'a crate::purchase_batch::Printing,
 }
 
 pub(super) enum Saved {
@@ -326,6 +327,9 @@ impl Store {
             .ok_or(TransactionError::Rule(IssueFailure::Unavailable))?;
         let mut batch = attempt
             .form(&draft, &approval_decisions)
+            .map_err(TransactionError::Rule)?;
+        batch
+            .print_with(issue.printing)
             .map_err(TransactionError::Rule)?;
         let count = batch.order_count();
         let sequence = self.sequences.find_one_and_update(

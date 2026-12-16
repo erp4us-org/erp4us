@@ -1,6 +1,7 @@
 use super::{Api, LOOKUP_TIMEOUT, before, bounded, purchase_identity};
 use crate::{
     material_plan::{canonical_uuid, sku},
+    order_purchasing::document::{self, PrintLine, Printable},
     purchase_store::directory::{Entry, Position, Search},
     receipt_projection::{Observer, automation_scope},
     supplier_confirmation::Target,
@@ -9,9 +10,11 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Path, Query, State, rejection::QueryRejection},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::get,
 };
+use erp4us_letter::{Letterhead, amount};
+use procurement::values::count_unit;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -23,6 +26,7 @@ pub(super) fn routes(observer: Option<Observer>) -> Router<Api> {
             get(move |state, headers, query| read(state, headers, query, observer)),
         )
         .route("/v1/procurement/purchase-orders/{id}", get(read_order))
+        .route("/v1/procurement/purchase-orders/{id}/pdf", get(pdf))
         .route(
             "/v1/procurement/purchase-orders/{id}/document-attach-check",
             get(check_document_attachment),
@@ -35,6 +39,71 @@ async fn read_order(
     Path(order_id): Path<String>,
 ) -> Result<Json<Entry>, StatusCode> {
     scoped_order(api, headers, order_id, false).await.map(Json)
+}
+
+/// The printed purchase order of a batch, with the letterhead and supplier address taken at
+/// issue. Batches issued before printing existed print without them.
+async fn pdf(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(order_id): Path<String>,
+) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+    let scope = purchase_identity(&api.auth, &headers, false)?.into();
+    let letterheads = api.letterheads.clone();
+    let entry = scoped_order(api, headers, order_id, false).await?;
+    let number = entry
+        .purchase_order_number
+        .clone()
+        .ok_or(StatusCode::CONFLICT)?;
+    let letterhead = letterheads
+        .printed(scope, entry.order.printed.letterhead_revision)
+        .await?;
+    let document =
+        print(&entry, &number, letterhead.as_ref()).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    let disposition = HeaderValue::try_from(format!("inline; filename=\"{number}.pdf\""))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    Ok((headers, document))
+}
+
+/// A batch's purchase order as a letter; batches keep the SKU, not the article name.
+fn print(entry: &Entry, number: &str, letterhead: Option<&Letterhead>) -> Option<Vec<u8>> {
+    let order = &entry.order;
+    let lines = order
+        .lines
+        .iter()
+        .map(|line| {
+            let (sku, revision) = line.row.key();
+            Some(PrintLine {
+                name: sku.to_owned(),
+                references: revision
+                    .map(|revision| vec![format!("{sku} rev. {revision}")])
+                    .unwrap_or_default(),
+                quantity: format!("{} {}", line.row.whole_pieces()?, count_unit()),
+                unit_price: amount(&line.unit_price.money().amount()),
+                basis: None,
+                net: line.line_total.money(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let printable = Printable {
+        number,
+        issued_at: &entry.issued_at,
+        supplier: &order.supplier,
+        supplier_address: order.printed.supplier_address.as_ref(),
+        delivery_date: order.requested_delivery.as_deref(),
+        supplier_reference: None,
+        cancellation: None,
+        currency: "EUR".to_owned(),
+        total: order.total.money(),
+        lines,
+    };
+    Some(document::print(&printable, letterhead))
 }
 
 async fn check_document_attachment(
