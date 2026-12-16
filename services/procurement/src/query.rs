@@ -74,6 +74,9 @@ struct Api {
     supplier_quote_review_key: Option<Arc<crate::supplier_quotes::review::ReviewKey>>,
     order_purchases: crate::order_purchasing::store::Store,
     letterheads: crate::letterhead::Letterheads,
+    /// Read the letterhead and the suppliers' addresses from Master Data when a batch is
+    /// issued; off only where a test runs without Master Data.
+    print_on_issue: bool,
     inventory: crate::order_purchasing::owners::Inventory,
     terms: terms_store::Store,
     approvals: approval_store::Store,
@@ -523,12 +526,14 @@ async fn issue_purchase_batch(
 ) -> Result<(StatusCode, HeaderMap, Json<IssuedBatch>), StatusCode> {
     let identity = purchase_identity(&api.auth, request.headers(), true)?;
     let plan_id = canonical_uuid(&plan).ok_or(StatusCode::BAD_REQUEST)?;
+    let bearer = order_purchasing_http::bearer(request.headers())?;
     let Json(JsonObject(intent)) = Json::<JsonObject<IssueIntent>>::from_request(request, &api)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let issue_intent = intent.validate()?;
     let deadline = Instant::now() + SAVE_TIMEOUT;
-    bounded(&api.operations, deadline, async move {
+    bounded(&api.operations.clone(), deadline, async move {
+        let printing = printing(&api, &bearer, identity.into(), plan_id).await?;
         let saved = api
             .terms
             .purchases()
@@ -541,6 +546,7 @@ async fn issue_purchase_batch(
                     identity,
                     plan_id,
                     intent: issue_intent,
+                    printing: printing.as_ref(),
                 },
                 deadline,
             )
@@ -566,6 +572,43 @@ async fn issue_purchase_batch(
         Ok((status, headers, Json(body)))
     })
     .await
+}
+
+/// What a batch's purchase orders will print with once issued: the current letterhead and
+/// each supplier's postal address, read with the caller's credentials like an order-linked
+/// purchase order. A batch that is issued already keeps what it was issued with.
+async fn printing(
+    api: &Api,
+    bearer: &HeaderValue,
+    scope: Scope,
+    plan_id: Uuid,
+) -> Result<Option<crate::purchase_batch::Printing>, StatusCode> {
+    if !api.print_on_issue
+        || api
+            .terms
+            .purchases()
+            .exists(scope, plan_id, None)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        return Ok(None);
+    }
+    // Without terms the issue itself answers.
+    let Some(terms) = api.terms.latest(scope, plan_id).await? else {
+        return Ok(None);
+    };
+    let mut printing = crate::purchase_batch::Printing::default();
+    for supplier in terms.supplier_ids() {
+        let address = match partners::address(bearer, scope, supplier).await {
+            Ok(address) => address,
+            // The supplier is gone or no longer a supplier.
+            Err(partners::Failure::Invalid) => return Err(StatusCode::CONFLICT),
+            Err(failure) => return Err(failure.into()),
+        };
+        printing.addresses.insert(supplier, address);
+    }
+    printing.letterhead_revision = api.letterheads.current(bearer, scope).await?;
+    Ok(Some(printing))
 }
 
 async fn get_receipt_status(
@@ -644,6 +687,7 @@ pub(super) async fn serve() -> io::Result<()> {
     let confirmation_documents = crate::supplier_confirmation_source::DocumentsOwner::from_env()?;
     let order_purchases = crate::order_purchasing::store::Store::open(store.database()).await?;
     let inventory = crate::order_purchasing::owners::Inventory::from_env()?;
+    crate::master_data::configure()?;
     let letterheads = crate::letterhead::Letterheads::open(store.database()).await?;
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
@@ -734,6 +778,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 supplier_quote_review_key,
                 order_purchases,
                 letterheads,
+                print_on_issue: true,
                 inventory,
                 terms,
                 approvals,

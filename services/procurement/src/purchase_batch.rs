@@ -6,8 +6,13 @@ use crate::{
     budget_policy::Policy,
     drafts::Draft,
     material_plan::{BuyRow, canonical_id, revision, sku},
+    order_purchasing::{
+        document::{PrintLine, Printable},
+        store::{PostalAddress, Printed},
+    },
     terms::{Currency, Eur, MAX_LINES, RequestedDelivery, Saved, StoredLine, Supplier},
 };
+use erp4us_letter::amount;
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -111,6 +116,18 @@ struct Order {
     supplier: Supplier,
     total: Eur,
     lines: Vec<Line>,
+    /// The letterhead and supplier address taken at issue; batches issued before printing
+    /// existed have none.
+    #[serde(default, skip_serializing_if = "Printed::is_empty")]
+    printed: Printed,
+}
+
+/// What a batch's orders print with, read before issue: the current letterhead and each
+/// supplier's postal address (none if the supplier has no profile).
+#[derive(Default)]
+pub(super) struct Printing {
+    pub letterhead_revision: Option<u32>,
+    pub addresses: BTreeMap<Uuid, Option<PostalAddress>>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -216,8 +233,13 @@ pub(super) struct IssuedOrder {
     pub(super) purchase_order_id: Uuid,
     #[serde(skip)]
     pub(super) purchase_order_number: Option<String>,
+    #[serde(skip)]
+    pub(super) printed: Printed,
+    /// The latest delivery date the lines ask for, if they ask for one.
+    #[serde(skip)]
+    pub(super) requested_delivery: Option<String>,
     pub(super) supplier: Supplier,
-    total: Eur,
+    pub(super) total: Eur,
     pub(super) lines: Vec<IssuedLine>,
 }
 
@@ -226,8 +248,52 @@ pub(super) struct IssuedLine {
     pub(super) purchase_line_id: Uuid,
     #[serde(flatten)]
     pub(super) row: BuyRow,
-    unit_price: Eur,
-    line_total: Eur,
+    pub(super) unit_price: Eur,
+    pub(super) line_total: Eur,
+}
+
+impl IssuedOrder {
+    /// The order as a letter. Batches keep the SKU, not the article name; the delivery date
+    /// is the latest one the lines ask for. `None` for a line without whole pieces.
+    pub(super) fn printable<'a>(
+        &'a self,
+        number: &'a str,
+        issued_at: &'a str,
+    ) -> Option<Printable<'a>> {
+        let lines = self
+            .lines
+            .iter()
+            .map(|line| {
+                let (sku, revision) = line.row.key();
+                Some(PrintLine {
+                    name: sku.to_owned(),
+                    references: revision
+                        .map(|revision| vec![format!("{sku} rev. {revision}")])
+                        .unwrap_or_default(),
+                    quantity: format!(
+                        "{} {}",
+                        line.row.whole_pieces()?,
+                        procurement::values::count_unit()
+                    ),
+                    unit_price: amount(&line.unit_price.money().amount()),
+                    basis: None,
+                    net: line.line_total.money(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Printable {
+            number,
+            issued_at,
+            supplier: &self.supplier,
+            supplier_address: self.printed.supplier_address.as_ref(),
+            delivery_date: self.requested_delivery.as_deref(),
+            supplier_reference: None,
+            cancellation: None,
+            currency: "EUR".to_owned(),
+            total: self.total.money(),
+            lines,
+        })
+    }
 }
 
 // The receipt source is deliberately not the commercial batch or private audit.
@@ -322,6 +388,7 @@ impl Batch {
                 supplier: group.supplier.clone(),
                 total: group.total,
                 lines,
+                printed: Printed::default(),
             });
         }
         Ok(Self {
@@ -357,6 +424,22 @@ impl Batch {
     pub(super) fn order_count(&self) -> i64 {
         // A batch is bounded to 32 buy lines and at most one order per line.
         self.orders.len() as i64
+    }
+
+    /// Records what each order prints with. A supplier that was not read before issue (the
+    /// terms changed meanwhile) is a conflict; the caller tries again.
+    pub(super) fn print_with(&mut self, printing: &Printing) -> Result<(), IssueFailure> {
+        for order in &mut self.orders {
+            let address = printing
+                .addresses
+                .get(&order.supplier.id)
+                .ok_or(IssueFailure::Conflict)?;
+            order.printed = Printed {
+                letterhead_revision: printing.letterhead_revision,
+                supplier_address: address.clone(),
+            };
+        }
+        Ok(())
     }
 
     pub(super) fn assign_numbers_through(&mut self, last: i64) {
@@ -693,6 +776,13 @@ impl TryFrom<Batch> for IssuedBatch {
                 .map(|order| IssuedOrder {
                     purchase_order_id: order.order_id,
                     purchase_order_number: order.purchase_order_number,
+                    printed: order.printed,
+                    requested_delivery: order
+                        .lines
+                        .iter()
+                        .filter_map(|line| line.requested_delivery.as_ref())
+                        .map(|requested| requested.date.clone().into_string())
+                        .max(),
                     supplier: order.supplier,
                     total: order.total,
                     lines: order
@@ -831,6 +921,52 @@ pub(super) mod tests {
                 .flat_map(|order| &order.lines)
                 .all(|line| line.requested_delivery.is_none())
         );
+    }
+
+    #[test]
+    fn issued_orders_print_with_the_letterhead_and_supplier_address_taken_at_issue() {
+        let (draft, saved, _) = fixture(true);
+        let mut batch = Batch::form(&draft, &saved, ORIGIN, APPROVED, Uuid::new_v4).unwrap();
+        let address = PostalAddress {
+            contact: "Synthetic Buyer".into(),
+            street: "Example Street 1".into(),
+            postal_code: "12345".into(),
+            city: "Example City".into(),
+            country: "DE".into(),
+        };
+        let mut printing = Printing {
+            letterhead_revision: Some(3),
+            addresses: BTreeMap::new(),
+        };
+        // A supplier read before issue is missing: the terms changed meanwhile.
+        assert_eq!(batch.print_with(&printing), Err(IssueFailure::Conflict));
+        for order in &batch.orders {
+            printing
+                .addresses
+                .insert(order.supplier.id, Some(address.clone()));
+        }
+        batch.print_with(&printing).unwrap();
+        let stored: Batch =
+            mongodb::bson::from_document(mongodb::bson::to_document(&batch).unwrap()).unwrap();
+        assert_eq!(stored, batch);
+        let issued = IssuedBatch::try_from(stored).unwrap();
+        assert!(issued.purchase_orders.iter().all(|order| order.printed
+            == Printed {
+                letterhead_revision: Some(3),
+                supplier_address: Some(address.clone()),
+            }));
+        let order = &issued.purchase_orders[0];
+        let printable = order.printable("PO-00000001", &issued.issued_at).unwrap();
+        let pdf = crate::order_purchasing::document::print(&printable, None);
+        assert!(pdf.starts_with(b"%PDF"));
+        assert_eq!(
+            pdf,
+            crate::order_purchasing::document::print(&printable, None)
+        );
+        // Batches issued before printing keep reading without it.
+        let original = Batch::form(&draft, &saved, ORIGIN, APPROVED, Uuid::new_v4).unwrap();
+        let legacy = mongodb::bson::to_document(&original).unwrap();
+        assert!(!legacy.to_string().contains("printed"));
     }
 
     #[test]

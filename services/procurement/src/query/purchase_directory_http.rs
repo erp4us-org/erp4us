@@ -1,6 +1,7 @@
 use super::{Api, LOOKUP_TIMEOUT, before, bounded, purchase_identity};
 use crate::{
     material_plan::{canonical_uuid, sku},
+    order_purchasing::document,
     purchase_store::directory::{Entry, Position, Search},
     receipt_projection::{Observer, automation_scope},
     supplier_confirmation::Target,
@@ -9,7 +10,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Path, Query, State, rejection::QueryRejection},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::get,
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ pub(super) fn routes(observer: Option<Observer>) -> Router<Api> {
             get(move |state, headers, query| read(state, headers, query, observer)),
         )
         .route("/v1/procurement/purchase-orders/{id}", get(read_order))
+        .route("/v1/procurement/purchase-orders/{id}/pdf", get(pdf))
         .route(
             "/v1/procurement/purchase-orders/{id}/document-attach-check",
             get(check_document_attachment),
@@ -35,6 +37,39 @@ async fn read_order(
     Path(order_id): Path<String>,
 ) -> Result<Json<Entry>, StatusCode> {
     scoped_order(api, headers, order_id, false).await.map(Json)
+}
+
+/// The printed purchase order of a batch, with the letterhead and supplier address taken at
+/// issue. Batches issued before printing existed print without them.
+async fn pdf(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(order_id): Path<String>,
+) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+    let scope = purchase_identity(&api.auth, &headers, false)?.into();
+    let letterheads = api.letterheads.clone();
+    let entry = scoped_order(api, headers, order_id, false).await?;
+    let number = entry
+        .purchase_order_number
+        .clone()
+        .ok_or(StatusCode::CONFLICT)?;
+    let letterhead = letterheads
+        .printed(scope, entry.order.printed.letterhead_revision)
+        .await?;
+    let printable = entry
+        .order
+        .printable(&number, &entry.issued_at)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let document = document::print(&printable, letterhead.as_ref());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    let disposition = HeaderValue::try_from(format!("inline; filename=\"{number}.pdf\""))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    Ok((headers, document))
 }
 
 async fn check_document_attachment(

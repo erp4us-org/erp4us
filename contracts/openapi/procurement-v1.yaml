@@ -70,6 +70,32 @@ paths:
         '403': { description: Missing scoped purchase order read grant or actor. }
         '404': { description: No matching v1 issued order in the verified scope. }
         '503': { description: 'Storage unavailable, capacity exhausted, ambiguous or invalid stored evidence.' }
+  /v1/procurement/purchase-orders/{id}/pdf:
+    parameters: *purchaseOrderByIdParameters
+    get:
+      operationId: getIssuedPurchaseOrderPdf
+      description: >
+        Requires procurement.purchase-order.read. The printed purchase order (A4 PDF) of one
+        issued v1 order of a purchase batch: supplier address, number, date, the delivery date
+        its lines ask for (if any), lines by SKU with quantity, unit price and total, and the
+        company's address for delivery, with the letterhead of the company profile revision it
+        was issued with. Batches issued before printing existed print without letterhead and
+        supplier address. The bytes are the same on every read.
+      responses:
+        '200':
+          description: The purchase order document
+          headers:
+            Content-Disposition: { required: true, schema: { type: string, pattern: '^inline; filename="PO-[0-9]+\.pdf"$' } }
+            Cache-Control: { required: true, schema: { type: string, const: no-store } }
+          content:
+            application/pdf:
+              schema: { type: string, contentMediaType: application/pdf }
+        '400': { description: Invalid scope selectors or order UUID. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Missing scoped purchase order read grant or actor. }
+        '404': { description: No matching v1 issued order in the verified scope. }
+        '409': { description: The order has no purchase order number. }
+        '503': { description: 'Storage unavailable, capacity exhausted, ambiguous or invalid stored evidence.' }
   /v1/procurement/purchase-orders/{id}/document-attach-check:
     parameters: *purchaseOrderByIdParameters
     get:

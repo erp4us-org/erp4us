@@ -26,6 +26,8 @@ MANUAL_PREVIEW_BUYER = "b07a7669-54a2-4caa-a63e-8ee2efb10e90"
 PARTNER_STEWARD = "85a5f228-751d-40c5-b316-f06e537f1868"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
+# Issuing prints the order with the supplier's address and the company letterhead.
+PRINT_READS = ("master-data.partner.read", "master-data.company-profile.read")
 PURCHASE_DRAFT_WRITE = "procurement.purchase-order.draft.write"
 CONFIRMATION_WRITE = "procurement.purchase-order.confirmation.write"
 MANUAL_DRAFT_READ = "procurement.manual-draft.read"
@@ -471,12 +473,12 @@ def initialize():
             "actor_id": ACTOR,
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                         "permissions": ["procurement.proposal.read", "procurement.approval.department",
-                                        PURCHASE_READ, PURCHASE_ISSUE]}],
+                                        PURCHASE_READ, PURCHASE_ISSUE, *PRINT_READS]}],
         },
         "synthetic-purchase-issuer": {
             "actor_id": "12f3837a-0083-4994-9177-1e8c368d5817",
             "grants": [
-                {"tenant_id": tenant, "organization_id": org, "permissions": [PURCHASE_READ, PURCHASE_ISSUE]}
+                {"tenant_id": tenant, "organization_id": org, "permissions": [PURCHASE_READ, PURCHASE_ISSUE, *PRINT_READS]}
                 for tenant, org in ((TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION),
                                     (OTHER_TENANT, EXTERNAL_ORGANIZATION))
             ],
@@ -608,7 +610,7 @@ def initialize():
                     ("unit-role-steward", [UNIT_ROLES_WRITE]),
                     ("department-approver", ["procurement.proposal.read", "procurement.approval.department"]),
                     ("budget-approver", ["procurement.proposal.read", "procurement.approval.budget"]),
-                    ("purchase-issuer", [PURCHASE_READ, PURCHASE_ISSUE]),
+                    ("purchase-issuer", [PURCHASE_READ, PURCHASE_ISSUE, *PRINT_READS]),
                     ("receipt-source-reader", ["procurement.purchase-order.receipt-source.read"]),
                     ("receiver", ["inventory.purchase-receipt.post", "inventory.purchase-receipt.read",
                                   "procurement.purchase-order.receipt-source.read"]),

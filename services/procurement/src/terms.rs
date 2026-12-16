@@ -218,6 +218,13 @@ pub(super) struct Terms<L = Line> {
     total: Eur,
 }
 
+impl Terms {
+    /// The suppliers these terms buy from.
+    pub(super) fn supplier_ids(&self) -> std::collections::BTreeSet<Uuid> {
+        self.lines.iter().map(|line| line.supplier.id).collect()
+    }
+}
+
 impl Terms<StoredLine> {
     pub(super) fn into_response(self) -> Terms {
         self.map_lines(|stored| stored.line)
