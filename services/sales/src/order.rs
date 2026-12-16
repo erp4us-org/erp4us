@@ -7,7 +7,7 @@ use crate::{
         CancelOrder, ChangeOrder, Heading, OrderView, ReduceOrder, Status, price_new_lines,
         render_document,
     },
-    scope, storage,
+    named_scope, scope, storage,
     store::{MarkedDone, Mutation, OrderMutation},
     traceparent,
 };
@@ -17,6 +17,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, post},
 };
+use erp4us_identity::NamedScope;
 use uuid::Uuid;
 
 const CHANGE: &str = "sales.order.change";
@@ -55,7 +56,7 @@ async fn change(
     Path(id): Path<Uuid>,
     input: Result<Json<ChangeOrder>, JsonRejection>,
 ) -> Result<Json<OrderView>, StatusCode> {
-    let scope = scope(&app.auth, &headers, CHANGE)?;
+    let NamedScope { scope, actor_name } = named_scope(&app.auth, &headers, CHANGE)?;
     let Json(input) = input.map_err(command_rejection)?;
     if id.is_nil() || !input.well_formed() {
         return Err(StatusCode::BAD_REQUEST);
@@ -83,7 +84,7 @@ async fn change(
     let trace = traceparent(&headers).map(str::to_owned);
     reply(
         app.orders
-            .mutate(scope, id, command, trace)
+            .mutate((scope, actor_name.as_deref()), id, command, trace)
             .await
             .map_err(storage)?,
     )
@@ -95,7 +96,7 @@ async fn cancel(
     Path(id): Path<Uuid>,
     input: Result<Json<CancelOrder>, JsonRejection>,
 ) -> Result<Json<OrderView>, StatusCode> {
-    let scope = scope(&app.auth, &headers, CANCEL)?;
+    let NamedScope { scope, actor_name } = named_scope(&app.auth, &headers, CANCEL)?;
     let Json(input) = input.map_err(command_rejection)?;
     if id.is_nil() || !input.well_formed() {
         return Err(StatusCode::BAD_REQUEST);
@@ -103,7 +104,12 @@ async fn cancel(
     let trace = traceparent(&headers).map(str::to_owned);
     reply(
         app.orders
-            .mutate(scope, id, OrderMutation::Cancel(&input), trace)
+            .mutate(
+                (scope, actor_name.as_deref()),
+                id,
+                OrderMutation::Cancel(&input),
+                trace,
+            )
             .await
             .map_err(storage)?,
     )
@@ -118,7 +124,7 @@ async fn cancel_remainder(
     Path(id): Path<Uuid>,
     input: Result<Json<ReduceOrder>, JsonRejection>,
 ) -> Result<Json<OrderView>, StatusCode> {
-    let scope = scope(&app.auth, &headers, CANCEL)?;
+    let NamedScope { scope, actor_name } = named_scope(&app.auth, &headers, CANCEL)?;
     let Json(input) = input.map_err(command_rejection)?;
     if id.is_nil() || !input.well_formed() {
         return Err(StatusCode::BAD_REQUEST);
@@ -126,7 +132,12 @@ async fn cancel_remainder(
     let trace = traceparent(&headers).map(str::to_owned);
     reply(
         app.orders
-            .mutate(scope, id, OrderMutation::Reduce(&input), trace)
+            .mutate(
+                (scope, actor_name.as_deref()),
+                id,
+                OrderMutation::Reduce(&input),
+                trace,
+            )
             .await
             .map_err(storage)?,
     )
@@ -139,13 +150,13 @@ async fn service_done(
     headers: HeaderMap,
     Path((id, line_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<OrderView>, StatusCode> {
-    let scope = scope(&app.auth, &headers, SERVICE_DONE)?;
+    let NamedScope { scope, actor_name } = named_scope(&app.auth, &headers, SERVICE_DONE)?;
     if id.is_nil() || line_id.is_nil() {
         return Err(StatusCode::BAD_REQUEST);
     }
     match app
         .orders
-        .mark_service_done(scope, id, line_id)
+        .mark_service_done((scope, actor_name.as_deref()), id, line_id)
         .await
         .map_err(storage)?
     {

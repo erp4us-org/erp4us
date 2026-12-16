@@ -1,7 +1,7 @@
 use crate::{
     delivery::{self, OrderCancelled, OrderChanged, OrderConfirmed, Outgoing},
     domain::{
-        CancelOrder, ChangeOrder, CreateDraft, Draft, LegacyCreateDraft, Line, OrderView,
+        Actor, CancelOrder, ChangeOrder, CreateDraft, Draft, LegacyCreateDraft, Line, OrderView,
         ReduceOrder, Rejected, ServiceDone, Shipment, ShipmentTerms, Status, stored,
     },
 };
@@ -474,22 +474,20 @@ impl OrderMutation<'_> {
         &self,
         order: &Draft,
         (shipments, services_done): (&[Shipment], &[ServiceDone]),
-        scope: Scope,
+        (scope, actor_name): (Scope, Option<&str>),
         at: OffsetDateTime,
     ) -> Result<Draft, Rejected> {
         let timestamp = at
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| Rejected::Invalid)?;
+        let actor = Actor {
+            id: scope.actor.to_string(),
+            name: actor_name.map(str::to_owned),
+        };
         match self {
             Self::Change { input, priced } => order.changed(input, priced, at.date(), timestamp),
-            Self::Cancel(input) => order.cancel(input, scope.actor.to_string(), timestamp),
-            Self::Reduce(input) => order.reduced(
-                input,
-                shipments,
-                services_done,
-                scope.actor.to_string(),
-                timestamp,
-            ),
+            Self::Cancel(input) => order.cancel(input, actor, timestamp),
+            Self::Reduce(input) => order.reduced(input, shipments, services_done, actor, timestamp),
         }
     }
 
@@ -861,7 +859,7 @@ impl Store {
     /// event for a confirmed order in the same write.
     pub(crate) async fn mutate(
         &self,
-        scope: Scope,
+        (scope, actor_name): (Scope, Option<&str>),
         id: Uuid,
         command: OrderMutation<'_>,
         traceparent: Option<String>,
@@ -880,7 +878,7 @@ impl Store {
                     let (store, command, request, traceparent) = *context;
                     Box::pin(store.mutate_in_session(
                         session,
-                        scope,
+                        (scope, actor_name),
                         id,
                         command,
                         request,
@@ -894,7 +892,7 @@ impl Store {
     async fn mutate_in_session(
         &self,
         session: &mut ClientSession,
-        scope: Scope,
+        (scope, actor_name): (Scope, Option<&str>),
         id: Uuid,
         command: &OrderMutation<'_>,
         request: &str,
@@ -927,7 +925,7 @@ impl Store {
         let Ok(after) = command.apply(
             &before,
             (&order.shipments, &order.services_done),
-            scope,
+            (scope, actor_name),
             now,
         ) else {
             return Ok(Mutation::Rejected);
@@ -1009,7 +1007,7 @@ impl Store {
     /// order as it is. Neither the order revision nor Inventory is involved.
     pub(crate) async fn mark_service_done(
         &self,
-        scope: Scope,
+        (scope, actor_name): (Scope, Option<&str>),
         id: Uuid,
         line_id: Uuid,
     ) -> Result<MarkedDone, Error> {
@@ -1040,6 +1038,7 @@ impl Store {
             line_id,
             done_at: after_timestamp(OffsetDateTime::now_utc())?,
             done_by: scope.actor,
+            done_by_name: actor_name.map(str::to_owned),
         };
         let mut guarded = filter.clone();
         guarded.insert("draft.status", doc! {"$ne": "cancelled"});

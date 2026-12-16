@@ -1,7 +1,7 @@
 use crate::{
     PageQuery, Sales, catalog, command_rejection,
     domain::{Offer, OfferInput, OrderView, parse_date},
-    scope, storage,
+    named_scope, scope, storage,
     store::NumberFilter,
 };
 use axum::{
@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, post},
 };
-use erp4us_identity::Scope;
+use erp4us_identity::{NamedScope, Scope};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -112,6 +112,9 @@ pub(crate) struct Issuance {
     pub quotation_number: String,
     pub issued_at: String,
     pub issued_by: String,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_by_name: Option<String>,
     pub valid_until: String,
     pub issued_revision: u32,
     /// The company profile revision the quotation prints its letterhead from.
@@ -124,6 +127,9 @@ pub(crate) struct CustomerDecision {
     pub outcome: Decision,
     pub decided_at: String,
     pub recorded_by: String,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_by_name: Option<String>,
     pub revision: u32,
 }
 
@@ -132,6 +138,8 @@ pub(crate) struct ConversionView {
     pub order_id: Uuid,
     pub converted_at: String,
     pub converted_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub converted_by_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -368,7 +376,7 @@ async fn issue(
     Path(id): Path<Uuid>,
     input: Result<Json<IssueQuotation>, JsonRejection>,
 ) -> Result<Json<Quotation>, StatusCode> {
-    let scope = scope(&app.auth, &headers, ISSUE)?;
+    let NamedScope { scope, actor_name } = named_scope(&app.auth, &headers, ISSUE)?;
     let Json(input) = input.map_err(command_rejection)?;
     check_id(id)?;
     check_revision(input.expected_revision)?;
@@ -381,7 +389,13 @@ async fn issue(
     }
     let letterhead = crate::letterhead::current(&headers, scope, &app.orders).await?;
     app.orders
-        .issue_quotation(scope, id, input.expected_revision, valid_until, letterhead)
+        .issue_quotation(
+            scope,
+            id,
+            input.expected_revision,
+            valid_until,
+            (letterhead, actor_name.as_deref()),
+        )
         .await
         .map_err(storage)?
         .response()
@@ -412,12 +426,18 @@ async fn record_decision(
     input: Result<Json<RecordDecision>, JsonRejection>,
     decision: Decision,
 ) -> Result<Json<Quotation>, StatusCode> {
-    let scope = scope(&app.auth, &headers, DECIDE)?;
+    let NamedScope { scope, actor_name } = named_scope(&app.auth, &headers, DECIDE)?;
     let Json(input) = input.map_err(command_rejection)?;
     check_id(id)?;
     check_revision(input.expected_revision)?;
     app.orders
-        .decide_quotation(scope, id, input.expected_revision, decision)
+        .decide_quotation(
+            scope,
+            id,
+            input.expected_revision,
+            decision,
+            actor_name.as_deref(),
+        )
         .await
         .map_err(storage)?
         .response()
@@ -429,7 +449,7 @@ async fn convert(
     Path(id): Path<Uuid>,
     input: Result<Json<ConvertQuotation>, JsonRejection>,
 ) -> Result<(StatusCode, Json<OrderView>), StatusCode> {
-    let selected = scope(&app.auth, &headers, CONVERT)?;
+    let selected = named_scope(&app.auth, &headers, CONVERT)?;
     scope(&app.auth, &headers, crate::CREATE)?;
     let Json(input) = input.map_err(command_rejection)?;
     check_id(id)?;
@@ -445,7 +465,7 @@ async fn convert(
     }
     match app
         .orders
-        .convert_quotation(selected, id, &input)
+        .convert_quotation(selected.scope, id, &input, selected.actor_name.as_deref())
         .await
         .map_err(storage)?
         .response()?

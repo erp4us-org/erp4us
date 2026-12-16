@@ -74,12 +74,21 @@ pub(crate) struct ReducedLine {
     pub quantity: Quantity,
 }
 
+/// Who recorded a step: the verified actor ID and the display name its token gave, if any.
+pub(crate) struct Actor {
+    pub id: String,
+    pub name: Option<String>,
+}
+
 /// One cancelled open rest, as the order keeps it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct Reduction {
     pub reason: String,
     pub reduced_at: String,
     pub reduced_by: String,
+    /// The actor's display name from the token at the time, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduced_by_name: Option<String>,
     pub revision: u32,
     pub lines: Vec<ReducedQuantity>,
 }
@@ -219,7 +228,7 @@ impl Draft {
         reduce: &ReduceOrder,
         shipments: &[Shipment],
         services_done: &[ServiceDone],
-        actor: String,
+        actor: Actor,
         at: String,
     ) -> Result<Self, Rejected> {
         if self.status != Status::Confirmed {
@@ -289,7 +298,8 @@ impl Draft {
         order.reductions.push(Reduction {
             reason: reduce.reason.clone(),
             reduced_at: at,
-            reduced_by: actor,
+            reduced_by: actor.id,
+            reduced_by_name: actor.name,
             revision: order.revision,
             lines: reduced,
         });
@@ -364,7 +374,7 @@ impl Draft {
     pub(crate) fn cancel(
         &self,
         cancel: &CancelOrder,
-        actor: String,
+        actor: Actor,
         at: String,
     ) -> Result<Self, Rejected> {
         if !matches!(self.status, Status::Draft | Status::Confirmed) {
@@ -374,7 +384,8 @@ impl Draft {
             .cancelled(Cancellation {
                 reason: cancel.reason.clone(),
                 cancelled_at: at,
-                cancelled_by: actor,
+                cancelled_by: actor.id,
+                cancelled_by_name: actor.name,
             })
             .ok_or(Rejected::Invalid)
     }
@@ -385,6 +396,13 @@ mod tests {
     use super::*;
     use crate::domain::{Customer, Offer, OfferInput, Product, QuotationSource};
     use serde_json::json;
+
+    fn actor() -> Actor {
+        Actor {
+            id: "actor".into(),
+            name: None,
+        }
+    }
 
     fn date(text: &str) -> Date {
         parse_date(text).unwrap()
@@ -462,7 +480,7 @@ mod tests {
                 &rest,
                 &shipments,
                 &[],
-                "actor".into(),
+                actor(),
                 "2026-12-16T09:00:00Z".into(),
             )
             .unwrap();
@@ -496,7 +514,7 @@ mod tests {
         // Nothing open any more: nothing to cancel.
         assert_eq!(
             reduced
-                .reduced(&rest, &shipments, &[], "actor".into(), "later".into())
+                .reduced(&rest, &shipments, &[], actor(), "later".into())
                 .err(),
             Some(Rejected::Invalid)
         );
@@ -510,13 +528,13 @@ mod tests {
             )
         };
         let one = order
-            .reduced(&named("1"), &shipments, &[], "actor".into(), "t".into())
+            .reduced(&named("1"), &shipments, &[], actor(), "t".into())
             .unwrap();
         assert_eq!(one.offer.lines().len(), 2);
         for wrong in ["0", "3"] {
             assert_eq!(
                 order
-                    .reduced(&named(wrong), &shipments, &[], "actor".into(), "t".into())
+                    .reduced(&named(wrong), &shipments, &[], actor(), "t".into())
                     .err(),
                 Some(Rejected::Invalid),
                 "{wrong}"
@@ -524,9 +542,7 @@ mod tests {
         }
         // Nothing shipped at all: cancelling every line is a cancellation, not this command.
         assert_eq!(
-            order
-                .reduced(&rest, &[], &[], "actor".into(), "t".into())
-                .err(),
+            order.reduced(&rest, &[], &[], actor(), "t".into()).err(),
             Some(Rejected::Invalid)
         );
         // Drafts are changed instead.
@@ -570,13 +586,14 @@ mod tests {
             line_id: ids[2],
             done_at: "2026-12-15T12:00:00Z".into(),
             done_by: Uuid::from_u128(7),
+            done_by_name: None,
         }];
         let rest = reduce(
             json!({"command_id": Uuid::from_u128(5), "expected_revision": 2,
                                  "reason": "The customer no longer wants the rest"}),
         );
         let reduced = order
-            .reduced(&rest, &shipments, &done, "actor".into(), "t".into())
+            .reduced(&rest, &shipments, &done, actor(), "t".into())
             .unwrap();
         let kept: Vec<(Uuid, String)> = reduced
             .offer
@@ -593,7 +610,7 @@ mod tests {
         );
         assert_eq!(
             order
-                .reduced(&named, &shipments, &done, "actor".into(), "t".into())
+                .reduced(&named, &shipments, &done, actor(), "t".into())
                 .err(),
             Some(Rejected::Invalid)
         );
@@ -601,7 +618,7 @@ mod tests {
 
     fn order_draft_reduced(command: &ReduceOrder) -> Option<Rejected> {
         order()
-            .reduced(command, &[], &[], "actor".into(), "t".into())
+            .reduced(command, &[], &[], actor(), "t".into())
             .err()
     }
 
@@ -738,7 +755,7 @@ mod tests {
         .unwrap();
         assert!(cancel.well_formed());
         let cancelled = order
-            .cancel(&cancel, "actor".into(), "2026-12-15T09:00:00Z".into())
+            .cancel(&cancel, actor(), "2026-12-15T09:00:00Z".into())
             .unwrap();
         let view = serde_json::to_value(cancelled.clone().into_view()).unwrap();
         assert_eq!(view["status"], "cancelled");
@@ -749,9 +766,7 @@ mod tests {
         );
         assert_eq!(view["confirmed_at"], "2026-12-14T10:00:00Z");
         assert_eq!(
-            cancelled
-                .cancel(&cancel, "actor".into(), "later".into())
-                .err(),
+            cancelled.cancel(&cancel, actor(), "later".into()).err(),
             Some(Rejected::State)
         );
         let any = change(json!({
@@ -834,7 +849,10 @@ mod tests {
         let cancelled = changed
             .cancel(
                 &cancel,
-                "142a290f-4bbc-438e-aefe-e3697a8bcd16".into(),
+                Actor {
+                    id: "142a290f-4bbc-438e-aefe-e3697a8bcd16".into(),
+                    name: Some("Alex Example".into()),
+                },
                 "2026-12-16T08:15:00Z".into(),
             )
             .unwrap();
