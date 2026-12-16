@@ -6,6 +6,7 @@ mod article_pack_rules;
 mod article_search;
 mod article_substitution;
 mod article_unit_roles;
+mod article_versions;
 mod assistant_tools;
 mod catalog_seed;
 mod classification;

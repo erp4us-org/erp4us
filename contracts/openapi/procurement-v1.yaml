@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.17.0
+  version: 1.18.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -1333,6 +1333,55 @@ paths:
         '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/order-purchase-orders:other-version-lines:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: query, name: sku, required: true, schema: { type: string, pattern: '^[A-Z0-9-]{1,32}$' } }
+      - in: query
+        name: version_id
+        required: true
+        description: The version the lines should order, usually the one just released.
+        schema: { $ref: '#/components/schemas/CanonicalId' }
+    get:
+      operationId: listOtherVersionPurchaseLines
+      description: >
+        Requires procurement.purchase-order.read. A read. The lines of draft, issued and partly received purchase
+        orders of this article that order another version (or none, from before versions existed) and still wait
+        for goods, so a buyer can tell the supplier after a release. Reads at most 500 open orders (truncated).
+      responses:
+        '200':
+          description: The lines.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, truncated]
+                properties:
+                  truncated: { type: boolean }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [purchase_order_id, purchase_order_number, state, supplier, line_id, name, quantity,
+                                 received, article_version]
+                      properties:
+                        purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+                        purchase_order_number: { type: [string, 'null'] }
+                        state: { type: string, enum: [draft, issued, partly_received] }
+                        supplier: { $ref: '#/components/schemas/OrderPurchaseSupplier' }
+                        line_id: { $ref: '#/components/schemas/CanonicalId' }
+                        name: { type: string, minLength: 1, maxLength: 200 }
+                        quantity: { $ref: '#/components/schemas/CountQuantity' }
+                        received: { $ref: '#/components/schemas/CountQuantity' }
+                        article_version:
+                          oneOf: [{ $ref: '#/components/schemas/OrderedArticleVersion' }, { type: 'null' }]
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/order-purchase-orders/{id}:
     parameters: &orderPurchaseParameters
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -1359,7 +1408,7 @@ paths:
       description: >
         Requires procurement.purchase-order.read. The printed purchase order (A4 PDF) of an
         issued or cancelled order: supplier address, number, date, delivery date, lines with
-        quantity, unit price, total and the supplier's article number, and the company's
+        the ordered article version (NM-PLATE-12 v1.1), quantity, unit price, total and the supplier's article number, and the company's
         address for delivery, with the letterhead of the company profile revision it was issued
         with. The bytes are the same on every read while the order is unchanged. Drafts have no
         document (409).
@@ -2743,6 +2792,19 @@ components:
           type: string
           minLength: 1
           maxLength: 64
+        article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
+    OrderedArticleVersion:
+      description: >
+        The article version the line orders: the article's current released version in Master Data when the
+        line was proposed, kept on the purchase order (snapshot) and printed after the SKU (NM-PLATE-12 v1.1).
+        Absent for text lines and lines from before versions existed.
+      type: object
+      additionalProperties: false
+      required: [article_id, version_id, label]
+      properties:
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        version_id: { $ref: '#/components/schemas/CanonicalId' }
+        label: { type: string, pattern: '^v[0-9][0-9.]{1,14}$' }
     PurchaseLinePart:
       description: An article line names the part; a text line (bought, never stocked) has neither field.
       oneOf:

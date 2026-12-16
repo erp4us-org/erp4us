@@ -59,6 +59,31 @@ pub(crate) struct Article {
     /// Absent until someone sets the Article kind, prices or preferred supplier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) commercial: Option<crate::article_commercial::Commercial>,
+    /// The highest released version; absent only until the startup migration ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) current_version: Option<CurrentVersion>,
+}
+
+/// The highest released version of an Article, kept on the Article for its readers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CurrentVersion {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub(crate) id: Uuid,
+    pub(crate) line: u32,
+    pub(crate) order: u32,
+    pub(crate) label: String,
+}
+
+impl CurrentVersion {
+    /// v1.0, which every Article starts with.
+    pub(crate) fn first() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            line: 1,
+            order: 0,
+            label: crate::article_versions::label(1, 0),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -112,6 +137,7 @@ impl Article {
             name,
             management: None,
             commercial: None,
+            current_version: Some(CurrentVersion::first()),
         })
     }
 }

@@ -47,6 +47,10 @@ impl Store {
         &self.articles
     }
 
+    pub(crate) fn outbox(&self) -> &Collection<Document> {
+        &self.outbox
+    }
+
     pub(crate) async fn open(database: Database) -> mongodb::error::Result<Self> {
         crate::partners::ensure_index(&database).await?;
         crate::company_profile::ensure_index(&database).await?;
@@ -57,6 +61,7 @@ impl Store {
         crate::article_management::ensure_indexes(&database).await?;
         crate::article_substitution::ensure_indexes(&database).await?;
         crate::article_images::ensure_indexes(&database).await?;
+        crate::article_versions::ensure_indexes(&database).await?;
         let articles = database.collection("articles");
         let outbox = database.collection("outbox");
         database
@@ -122,6 +127,18 @@ impl Store {
                 )
                 .await?;
         }
+        articles
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "current_version.id": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("article_current_version_v1".to_owned())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
         crate::article_catalog::ensure_indexes(&articles).await?;
         let store = Self {
             database,
@@ -131,6 +148,7 @@ impl Store {
             documents: None,
         };
         store.backfill_search_keys().await?;
+        crate::article_versions::backfill(&store).await?;
         Ok(store)
     }
 
@@ -258,6 +276,26 @@ impl Store {
         if let Err(error) = self.outbox.insert_one(event).session(&mut session).await {
             let _ = session.abort_transaction().await;
             return Err(InsertError::Database(error));
+        }
+        if let Some(first) = &article.current_version {
+            let scope = Scope {
+                tenant: article.tenant_id,
+                organization: article.organization_id,
+                actor: article.created_by,
+            };
+            let at = article
+                .created_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|error| InsertError::Database(Error::custom(error)))?;
+            let record = crate::article_versions::Record::first(scope, article.id, first, &at);
+            if let Err(error) = crate::article_versions::collection(&self.database)
+                .insert_one(record)
+                .session(&mut session)
+                .await
+            {
+                let _ = session.abort_transaction().await;
+                return Err(InsertError::Database(error));
+            }
         }
         session
             .commit_transaction()

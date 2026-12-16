@@ -478,6 +478,21 @@ pub(crate) struct OpenLine {
     pub confirmed: bool,
 }
 
+/// An open purchase order line that orders another version of an article than the current one.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct OtherVersionLine {
+    pub purchase_order_id: Uuid,
+    pub purchase_order_number: Option<String>,
+    pub state: State,
+    pub supplier: Supplier,
+    pub line_id: Uuid,
+    pub name: String,
+    pub quantity: Pieces,
+    pub received: Pieces,
+    /// None for a line from before versions existed.
+    pub article_version: Option<super::ArticleVersion>,
+}
+
 /// A list query.
 #[derive(Default)]
 pub(crate) struct Selection {
@@ -993,6 +1008,58 @@ impl Store {
             .into_iter()
             .map(|record| record.view(today))
             .collect()
+    }
+
+    /// The open lines (draft, issued or partly received orders) of this SKU that order another
+    /// version than `version_id`, or no version (lines from before versions existed), and
+    /// whether more than `MAX_OPEN_ORDERS` orders had to be left out.
+    pub(crate) async fn other_version_lines(
+        &self,
+        scope: Scope,
+        sku: &str,
+        version_id: Uuid,
+        today: Date,
+    ) -> Result<(Vec<OtherVersionLine>, bool), Failure> {
+        let records: Vec<Record> = self
+            .orders
+            .find(Self::stock_filter(scope, &[sku.to_owned()]))
+            .sort(doc! {"_id": 1})
+            .limit(MAX_OPEN_ORDERS + 1)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_collect()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        let truncated = records.len() > MAX_OPEN_ORDERS as usize;
+        let mut lines = Vec::new();
+        for record in records.into_iter().take(MAX_OPEN_ORDERS as usize) {
+            let order = record.view(today)?;
+            for line in &order.lines {
+                let ordered = &line.line;
+                if ordered.part.as_ref().is_none_or(|part| part.sku != sku)
+                    || ordered
+                        .article_version
+                        .as_ref()
+                        .is_some_and(|version| version.version_id == version_id)
+                    || (order.state != State::Draft && line.received >= ordered.quantity)
+                {
+                    continue;
+                }
+                lines.push(OtherVersionLine {
+                    purchase_order_id: order.purchase_order_id,
+                    purchase_order_number: order.purchase_order_number.clone(),
+                    state: order.state,
+                    supplier: order.supplier.clone(),
+                    line_id: line.line_id,
+                    name: ordered.name.clone(),
+                    quantity: ordered.quantity,
+                    received: line.received,
+                    article_version: ordered.article_version.clone(),
+                });
+            }
+        }
+        Ok((lines, truncated))
     }
 
     /// Issues a draft (assigning its number) or cancels a draft or issued order.

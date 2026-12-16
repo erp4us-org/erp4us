@@ -21,5 +21,16 @@
     "delivery": "at-least-once",
     "idempotency": "Stable message UUID from the transactional outbox; consumers persist effects and inbox identity atomically.",
     "permission": "Master Data relay may publish the exact contract for explicitly assigned tenants only."
+  }, {
+    "direction": "publish",
+    "layer": "business",
+    "subject": "v1.business.{tenantId}.master-data.event.article-version.released.v1",
+    "protocolSupport": "=1.0.0",
+    "schemaSupport": "=1.0.0",
+    "contract": "../schemas/nats-article-version-released-v1.json",
+    "transport": "jetstream",
+    "delivery": "at-least-once",
+    "idempotency": "Stable message UUID from the transactional outbox; consumers persist effects and inbox identity atomically.",
+    "permission": "Master Data relay may publish the exact contract for explicitly assigned tenants only."
   }]
 }

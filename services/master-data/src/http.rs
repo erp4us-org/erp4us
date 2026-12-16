@@ -44,6 +44,7 @@ pub(crate) fn router(
         .merge(article_catalog::routes(&auth))
         .merge(identity_directory::routes(&auth, session.clone(), users))
         .merge(crate::article_substitution::routes(&auth))
+        .merge(crate::article_versions::routes(&auth))
         .merge(crate::article_images::routes(
             &auth,
             store.max_image_bytes(),
@@ -315,6 +316,8 @@ pub(crate) struct ArticleView {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     commercial: Option<crate::article_commercial::Commercial>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_version: Option<crate::domain::CurrentVersion>,
 }
 
 impl From<Article> for ArticleView {
@@ -330,6 +333,7 @@ impl From<Article> for ArticleView {
             sku: article.sku,
             name: article.name,
             commercial: article.commercial,
+            current_version: article.current_version,
         }
     }
 }

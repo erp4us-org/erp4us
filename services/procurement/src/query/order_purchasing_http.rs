@@ -11,8 +11,8 @@ use crate::{
     order_purchasing::{
         Availability, Proposal, UnresolvedPart, availability, document, owners, propose,
         store::{
-            Basis, Change, Failure, LineDate, MAX_PAGE, Printed, PurchaseOrder, Selection,
-            State as OrderState, SupplierConfirmation,
+            Basis, Change, Failure, LineDate, MAX_PAGE, OtherVersionLine, Printed, PurchaseOrder,
+            Selection, State as OrderState, SupplierConfirmation,
         },
     },
     partners,
@@ -64,6 +64,10 @@ pub(super) fn routes() -> Router<Api> {
         .route(
             "/v1/procurement/order-purchase-orders/{id}",
             get(read_order),
+        )
+        .route(
+            "/v1/procurement/order-purchase-orders:other-version-lines",
+            get(other_version_lines),
         )
         .route("/v1/procurement/order-purchase-orders/{id}/pdf", get(pdf))
         .route(
@@ -353,6 +357,47 @@ async fn list(
                 .filter(|_| more)
                 .map(|order| order.purchase_order_id);
             Ok(Json(Page { items, next_cursor }))
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OtherVersionQuery {
+    sku: String,
+    version_id: String,
+}
+
+#[derive(Serialize)]
+struct OtherVersionLines {
+    items: Vec<OtherVersionLine>,
+    /// More open orders of the article exist than one answer reads.
+    truncated: bool,
+}
+
+/// After a version is released: the open purchase order lines of the article that still order
+/// another version, so a buyer can tell the supplier. A read.
+async fn other_version_lines(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<OtherVersionQuery>, QueryRejection>,
+) -> Result<Json<OtherVersionLines>, StatusCode> {
+    let scope: Scope = purchase_identity(&api.auth, &headers, false)?.into();
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !erp4us_article_code::is_valid(&query.sku) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let version_id = id(&query.version_id)?;
+    bounded(
+        &api.operations.clone(),
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move {
+            let (items, truncated) = api
+                .order_purchases
+                .other_version_lines(scope, &query.sku, version_id, today())
+                .await?;
+            Ok(Json(OtherVersionLines { items, truncated }))
         },
     )
     .await
