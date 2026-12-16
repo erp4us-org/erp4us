@@ -15,7 +15,10 @@ RUN cargo build --locked --release -p registry
 
 FROM debian:bookworm-20261104-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 # Apply pending Debian security updates; the pinned base lags behind them.
-RUN apt-get update \
+# CI passes the ISO week, so this layer is rebuilt at least weekly.
+ARG SECURITY_REFRESH=
+RUN echo "Debian security refresh: ${SECURITY_REFRESH:-unset}" \
+    && apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log

@@ -33,11 +33,14 @@ runs:
   using: composite
   steps:
     # GET /v1/version reports these; the commit time keeps rebuilds repeatable.
+    # The ISO week refreshes the cached Debian security-upgrade layer weekly.
     - name: Read the build identity
       id: build
       if: inputs.reuse-input == ''
       shell: bash
-      run: TZ=UTC git show -s --format='date=%cd' --date='format-local:%Y-%m-%dT%H:%M:%SZ' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      run: |
+        TZ=UTC git show -s --format='date=%cd' --date='format-local:%Y-%m-%dT%H:%M:%SZ' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+        echo "security-refresh=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
     - name: Build OCI image with SPDX SBOM and provenance
       if: inputs.reuse-input == ''
       uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
@@ -50,6 +53,7 @@ runs:
         build-args: |
           ERP4US_BUILD_COMMIT=${{ github.sha }}
           ERP4US_BUILD_DATE=${{ steps.build.outputs.date }}
+          SECURITY_REFRESH=${{ steps.build.outputs.security-refresh }}
           ${{ inputs.source-date-epoch && format('SOURCE_DATE_EPOCH={0}', inputs.source-date-epoch) || '' }}
         outputs: type=oci,dest=${{ runner.temp }}/${{ inputs.service }}.tar${{ inputs.source-date-epoch && ',rewrite-timestamp=true' || '' }}
         provenance: mode=min
