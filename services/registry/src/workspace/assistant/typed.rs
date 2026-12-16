@@ -28,10 +28,26 @@ const MAX_ROWS: usize = 100;
 const REMEMBER: Duration = Duration::from_secs(30 * 60);
 const MAX_CONVERSATIONS: usize = 1000;
 
+/// Who answers a tool: an owning service over HTTP, or Registry itself.
+#[derive(Clone)]
+pub(in crate::workspace) enum Source {
+    Owner(Owner),
+    Registry(super::local::Tool),
+}
+
+impl Source {
+    pub(super) fn service(&self) -> &'static str {
+        match self {
+            Self::Owner(owner) => owner.service(),
+            Self::Registry(_) => "registry",
+        }
+    }
+}
+
 /// One tool an owner offers to this caller.
 #[derive(Clone)]
 pub(in crate::workspace) struct Offered {
-    pub(super) owner: Owner,
+    pub(super) source: Source,
     pub(super) spec: Spec,
 }
 
@@ -55,7 +71,10 @@ pub(in crate::workspace) async fn discover(
                 && offered.len() < MAX_TOOLS
                 && !offered.iter().any(|known| known.spec.name == spec.name)
             {
-                offered.push(Offered { owner, spec });
+                offered.push(Offered {
+                    source: Source::Owner(owner),
+                    spec,
+                });
             }
         }
     }
@@ -79,18 +98,22 @@ pub(super) async fn run(
         .spec
         .arguments(arguments)
         .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-    let data = owners
-        .ask(
-            tool.owner,
-            &tool_path(&tool.spec.name),
-            &Value::Object(arguments),
-            scope,
-            bearer,
-        )
-        .await?
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut table: Table =
-        serde_json::from_value(data).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut table = match &tool.source {
+        Source::Owner(owner) => {
+            let data = owners
+                .ask(
+                    *owner,
+                    &tool_path(&tool.spec.name),
+                    &Value::Object(arguments),
+                    scope,
+                    bearer,
+                )
+                .await?
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            serde_json::from_value::<Table>(data).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        }
+        Source::Registry(local) => local.run(&tool.spec, arguments, scope).await?,
+    };
     if table.kind != tool.spec.kind
         || table.columns != tool.spec.columns
         || table.query.tool != tool.spec.name
@@ -98,7 +121,7 @@ pub(super) async fn run(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    table.query.service = Some(tool.owner.service().to_owned());
+    table.query.service = Some(tool.source.service().to_owned());
     Ok(table)
 }
 
@@ -159,7 +182,7 @@ pub(in crate::workspace) fn capabilities(offered: &[Offered]) -> Vec<Capability>
         .iter()
         .map(|tool| Capability {
             tool: tool.spec.name.clone(),
-            service: tool.owner.service(),
+            service: tool.source.service(),
             description: tool.spec.description.clone(),
         })
         .collect()

@@ -50,6 +50,7 @@ struct Workspace {
     proposals: proposal::Proposals,
     /// Each conversation's last typed result, for follow-up questions.
     memory: assistant::Memory,
+    local: assistant::Local,
 }
 
 impl Workspace {
@@ -252,6 +253,8 @@ struct Grants {
     catalog: Vec<Catalog>,
     /// Permissions of the catalog the caller does not hold, to name what is missing.
     denied: Vec<&'static str>,
+    /// Registry's own typed tools the caller may run.
+    local: Vec<assistant::Offered>,
 }
 
 impl Grants {
@@ -315,6 +318,7 @@ impl Grants {
             scope,
             catalog,
             denied,
+            local: Vec::new(),
         })
     }
 }
@@ -328,7 +332,8 @@ async fn evaluate(
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let quote_enabled = workspace.owners.quote_enabled();
-    let grants = Grants::resolve(&workspace.auth, request.headers(), quote_enabled)?;
+    let mut grants = Grants::resolve(&workspace.auth, request.headers(), quote_enabled)?;
+    grants.local = workspace.local.offer(request.headers());
     let mut bearer = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -432,7 +437,7 @@ async fn evaluate(
             return Err(StatusCode::BAD_REQUEST);
         }
         let session = goal.session()?;
-        let typed = assistant::discover(&workspace.owners, grants.scope, &bearer).await;
+        let typed = typed_tools(&workspace, &grants, &bearer).await;
         let previous = workspace.memory.recall(grants.scope.actor, session);
         if lookup.follows_up() && previous.is_none() {
             return Ok(clarify_assistant(Clarification::FollowUp, &typed));
@@ -644,6 +649,17 @@ async fn evaluate(
     }))
 }
 
+/// The owners' typed tools for this caller, then Registry's own.
+async fn typed_tools(
+    workspace: &Workspace,
+    grants: &Grants,
+    bearer: &HeaderValue,
+) -> Vec<assistant::Offered> {
+    let mut typed = assistant::discover(&workspace.owners, grants.scope, bearer).await;
+    typed.extend(grants.local.iter().cloned());
+    typed
+}
+
 async fn assistant_goal(
     workspace: &Workspace,
     grants: &Grants,
@@ -664,7 +680,7 @@ async fn assistant_goal(
             })
         })
         .transpose()?;
-    let typed = assistant::discover(&workspace.owners, grants.scope, bearer).await;
+    let typed = typed_tools(workspace, grants, bearer).await;
     if !goal.allow_model {
         return Ok(clarify_assistant(Clarification::ModelDisabled, &typed));
     }
@@ -759,7 +775,11 @@ fn config_path() -> Option<PathBuf> {
     env::var_os("ERP4US_WORKSPACE_INTENT_CONFIG").map(PathBuf::from)
 }
 
-pub(super) fn load(auth: Auth, database: &mongodb::Database) -> io::Result<Router> {
+pub(super) fn load(
+    auth: Auth,
+    database: &mongodb::Database,
+    access: Option<Arc<crate::access::Access>>,
+) -> io::Result<Router> {
     match config_path() {
         Some(path) => {
             let (config, file) = admin::ConfigFile::load(path)?;
@@ -767,7 +787,7 @@ pub(super) fn load(auth: Auth, database: &mongodb::Database) -> io::Result<Route
                 tracing::warn!("Synthetic Article retrieval disabled: invalid fixture file");
                 None
             });
-            router(auth, config, Some((file, database)), fixture)
+            router(auth, config, Some((file, database)), fixture, access)
         }
         None => Ok(admin::router(auth, None, None)),
     }
@@ -793,6 +813,7 @@ fn router(
     config: Config,
     runtime: Option<(admin::ConfigFile, &mongodb::Database)>,
     article_retrieval_fixture: Option<retrieval::Fixtures>,
+    access: Option<Arc<crate::access::Access>>,
 ) -> io::Result<Router> {
     let owners = Owners::new(
         config.master_data,
@@ -813,6 +834,7 @@ fn router(
         .map(Arc::new);
     let admin = admin::router(auth.clone(), model.clone(), runtime.map(|(file, _)| file));
     let state = Workspace {
+        local: assistant::Local::new(auth.clone(), access, model.clone()),
         auth,
         owners,
         model,

@@ -8,6 +8,7 @@
 //! scope, and never reaches a database.
 mod actions;
 mod delivery;
+mod local;
 mod lookup;
 mod mail;
 mod process;
@@ -46,6 +47,7 @@ pub(in crate::workspace) use actions::{
     Kind, Prepared, import as import_command, recognize as recognize_command,
     stock_import as stock_import_command,
 };
+pub(in crate::workspace) use local::Local;
 pub(in crate::workspace) use lookup::{
     answer as answer_lookup, examples as lookup_examples, recognize as recognize_lookup,
 };

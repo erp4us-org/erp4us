@@ -43,6 +43,14 @@ impl OperatorModel {
 }
 
 impl Configuration {
+    /// The budget ledger and its monthly limit in micro-EUR, when a budget is configured and
+    /// its ledger is open.
+    pub(in crate::workspace) fn spend_ledger(&self) -> Option<(Arc<Ledger>, Option<u64>)> {
+        let budget = self.operator.budget.as_ref()?;
+        let ledger = budget.ledger.as_ref().ok()?;
+        Some((Arc::clone(ledger), budget.limit))
+    }
+
     pub(in crate::workspace) fn operator_status(
         &self,
         snapshot: Option<&Snapshot>,
