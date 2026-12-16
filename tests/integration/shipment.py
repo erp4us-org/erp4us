@@ -161,6 +161,8 @@ def main():
     assert reduced["lines"][0]["quantity"] == each(2), reduced
     assert [(row["line_id"], row["from"], row["to"]) for row in reduced["reductions"][0]["lines"]] == [
         (line_id, each(3), each(2))], reduced
+    removed = reduced["reductions"][0]["lines"][0]
+    assert (removed["sku"], removed["name"]) == (reduced["lines"][0]["sku"], reduced["lines"][0]["name"]), reduced
     status, _, replay = request(remainder, json.dumps(reduce).encode(), origin=SALES)
     assert status == 200 and replay["revision"] == reduced["revision"], (status, replay)
     status, _, denied = request(remainder, json.dumps({**reduce, "command_id": str(uuid4())}).encode(),

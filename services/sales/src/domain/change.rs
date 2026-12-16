@@ -89,6 +89,12 @@ pub(crate) struct Reduction {
 pub(crate) struct ReducedQuantity {
     #[serde(with = "uuid::serde::hyphenated")]
     pub line_id: Uuid,
+    /// The line's SKU and name at the reduction; absent on reductions recorded before they
+    /// were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub from: Quantity,
     pub to: Quantity,
 }
@@ -262,6 +268,8 @@ impl Draft {
                 Some(target) => {
                     reduced.push(ReducedQuantity {
                         line_id: line.id,
+                        sku: Some(line.sku().to_owned()),
+                        name: Some(line.name().to_owned()),
                         from: line.quantity().clone(),
                         to: target.clone(),
                     });
@@ -473,11 +481,18 @@ mod tests {
         assert_eq!(
             view["reductions"][0]["lines"],
             json!([
-                {"line_id": machines, "from": {"value": "2", "unit": "EA"}, "to": {"value": "1", "unit": "EA"}},
-                {"line_id": parts, "from": {"value": "3", "unit": "EA"}, "to": {"value": "0", "unit": "EA"}},
+                {"line_id": machines, "sku": "NM-1000", "name": "Synthetic NM-1000",
+                 "from": {"value": "2", "unit": "EA"}, "to": {"value": "1", "unit": "EA"}},
+                {"line_id": parts, "sku": "NM-2000", "name": "Synthetic NM-2000",
+                 "from": {"value": "3", "unit": "EA"}, "to": {"value": "0", "unit": "EA"}},
             ])
         );
         assert_eq!(reduced.fact().lines.len(), 1);
+        // Reductions kept before the line's SKU and name were recorded still read.
+        let old: ReducedQuantity = serde_json::from_value(json!({"line_id": parts,
+            "from": {"value": "3", "unit": "EA"}, "to": {"value": "0", "unit": "EA"}}))
+        .unwrap();
+        assert_eq!((old.sku, old.name), (None, None));
         // Nothing open any more: nothing to cancel.
         assert_eq!(
             reduced
