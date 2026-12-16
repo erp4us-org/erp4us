@@ -546,7 +546,7 @@ async fn issue_purchase_batch(
                     identity,
                     plan_id,
                     intent: issue_intent,
-                    printing: &printing,
+                    printing: printing.as_ref(),
                 },
                 deadline,
             )
@@ -582,23 +582,22 @@ async fn printing(
     bearer: &HeaderValue,
     scope: Scope,
     plan_id: Uuid,
-) -> Result<crate::purchase_batch::Printing, StatusCode> {
-    let mut printing = crate::purchase_batch::Printing::default();
-    if !api.print_on_issue {
-        return Ok(printing);
+) -> Result<Option<crate::purchase_batch::Printing>, StatusCode> {
+    if !api.print_on_issue
+        || api
+            .terms
+            .purchases()
+            .exists(scope, plan_id, None)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        return Ok(None);
     }
-    let issued = api
-        .terms
-        .purchases()
-        .exists(scope, plan_id, None)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    // Without terms the issue itself answers.
     let Some(terms) = api.terms.latest(scope, plan_id).await? else {
-        return Ok(printing);
+        return Ok(None);
     };
-    if issued {
-        return Ok(printing);
-    }
+    let mut printing = crate::purchase_batch::Printing::default();
     for supplier in terms.supplier_ids() {
         let address = match partners::address(bearer, scope, supplier).await {
             Ok(address) => address,
@@ -609,7 +608,7 @@ async fn printing(
         printing.addresses.insert(supplier, address);
     }
     printing.letterhead_revision = api.letterheads.current(bearer, scope).await?;
-    Ok(printing)
+    Ok(Some(printing))
 }
 
 async fn get_receipt_status(
