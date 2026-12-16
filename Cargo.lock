@@ -1464,7 +1464,7 @@ dependencies = [
 [[package]]
 name = "erp4us-identity"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c713440b916b1b892df10f0466e5d481e67f89c1#c713440b916b1b892df10f0466e5d481e67f89c1"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4c13a3f66c509452b201869044b81f863d115fe6#4c13a3f66c509452b201869044b81f863d115fe6"
 dependencies = [
  "axum",
  "jsonwebtoken",
@@ -1476,7 +1476,7 @@ dependencies = [
 [[package]]
 name = "erp4us-letter"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c713440b916b1b892df10f0466e5d481e67f89c1#c713440b916b1b892df10f0466e5d481e67f89c1"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4c13a3f66c509452b201869044b81f863d115fe6#4c13a3f66c509452b201869044b81f863d115fe6"
 dependencies = [
  "miniz_oxide 0.8.9",
  "pdf-writer",
@@ -1496,7 +1496,7 @@ dependencies = [
 [[package]]
 name = "erp4us-messaging"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c713440b916b1b892df10f0466e5d481e67f89c1#c713440b916b1b892df10f0466e5d481e67f89c1"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4c13a3f66c509452b201869044b81f863d115fe6#4c13a3f66c509452b201869044b81f863d115fe6"
 dependencies = [
  "async-nats",
  "futures-util",
@@ -1524,7 +1524,7 @@ dependencies = [
 [[package]]
 name = "erp4us-notifications"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c713440b916b1b892df10f0466e5d481e67f89c1#c713440b916b1b892df10f0466e5d481e67f89c1"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4c13a3f66c509452b201869044b81f863d115fe6#4c13a3f66c509452b201869044b81f863d115fe6"
 dependencies = [
  "erp4us-identity",
  "erp4us-messaging",
@@ -1538,7 +1538,7 @@ dependencies = [
 [[package]]
 name = "erp4us-owner-http"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c713440b916b1b892df10f0466e5d481e67f89c1#c713440b916b1b892df10f0466e5d481e67f89c1"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4c13a3f66c509452b201869044b81f863d115fe6#4c13a3f66c509452b201869044b81f863d115fe6"
 dependencies = [
  "axum",
  "form_urlencoded",
@@ -1576,7 +1576,7 @@ dependencies = [
 [[package]]
 name = "erp4us-s3"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c713440b916b1b892df10f0466e5d481e67f89c1#c713440b916b1b892df10f0466e5d481e67f89c1"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4c13a3f66c509452b201869044b81f863d115fe6#4c13a3f66c509452b201869044b81f863d115fe6"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-runtime-api",
@@ -1601,7 +1601,7 @@ dependencies = [
 [[package]]
 name = "erp4us-service-runtime"
 version = "0.2.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c713440b916b1b892df10f0466e5d481e67f89c1#c713440b916b1b892df10f0466e5d481e67f89c1"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4c13a3f66c509452b201869044b81f863d115fe6#4c13a3f66c509452b201869044b81f863d115fe6"
 dependencies = [
  "axum",
  "mongodb",
@@ -1624,7 +1624,7 @@ dependencies = [
 [[package]]
 name = "erp4us-values"
 version = "0.1.0"
-source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=c713440b916b1b892df10f0466e5d481e67f89c1#c713440b916b1b892df10f0466e5d481e67f89c1"
+source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4c13a3f66c509452b201869044b81f863d115fe6#4c13a3f66c509452b201869044b81f863d115fe6"
 dependencies = [
  "num-bigint",
  "num-integer",

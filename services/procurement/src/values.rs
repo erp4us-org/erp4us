@@ -119,7 +119,7 @@ pub fn eur(text: &str) -> Option<Money> {
 pub fn eur_line(price: &Money, pieces: u64) -> Result<Money, ValueError> {
     let amount = Decimal::new(price.minor_units(), 2)?;
     let price = UnitPrice::new(amount, price.currency(), count(1)?)?;
-    line_net(&count(pieces)?, &price, Rounding::HalfEven)
+    line_net(&count(pieces)?, &price, Rounding::COMMERCIAL)
 }
 
 /// The value of a positive quantity in `unit`.

@@ -2,15 +2,16 @@
 //! currency. Quotations and orders share it; an order is a copy of the accepted offer.
 //!
 //! Discounts are exact percentages with at most two fractional digits. A line net is
-//! `quantity × unit_price / per × (1 − discount / 100)`, rounded once, half-even, to the
-//! currency's minor digits. The document discount amount is `subtotal × discount / 100`, rounded
-//! once, half-even; `total = subtotal − discount`.
+//! `quantity × unit_price / per × (1 − discount / 100)`, rounded once, half-up (commercial
+//! rounding, [`Rounding::COMMERCIAL`]), to the currency's minor digits. The document discount
+//! amount is `subtotal × discount / 100`, rounded once, half-up; `total = subtotal − discount`.
+//! Saved offers keep their amounts; they are never recalculated on read.
 use super::{
     Customer, EACH, LegacyEur, LegacyLine, Line, Product, each, sales_values, stored,
     valid_line_quantity, valid_product_revision, valid_sku,
 };
 use erp4us_values::{
-    Currency, Decimal, Money, Quantity, Rounding, UnitPrice, ValueError, line_net,
+    Currency, Decimal, Money, Quantity, Rounding, UnitPrice, ValueError, line_net, percent_of,
 };
 use serde::Deserializer;
 use serde::{Deserialize, Serialize};
@@ -155,35 +156,16 @@ pub(super) fn discounted(price: &UnitPrice, percent: &Decimal) -> Result<UnitPri
     )
 }
 
-/// The line net: `quantity × price / per × (1 − percent / 100)`, rounded once, half-even.
+/// The line net: `quantity × price / per × (1 − percent / 100)`, rounded once, half-up.
 pub(super) fn net(
     quantity: &Quantity,
     price: &UnitPrice,
     percent: Option<&Decimal>,
 ) -> Result<Money, ValueError> {
     match percent {
-        Some(percent) => line_net(quantity, &discounted(price, percent)?, Rounding::HalfEven),
-        None => line_net(quantity, price, Rounding::HalfEven),
+        Some(percent) => line_net(quantity, &discounted(price, percent)?, Rounding::COMMERCIAL),
+        None => line_net(quantity, price, Rounding::COMMERCIAL),
     }
-}
-
-/// `minor × percent / 100`, rounded once, half-even.
-fn percent_of(amount: &Money, percent: &Decimal) -> Result<Money, ValueError> {
-    let denominator = 100 * 10i128.pow(u32::from(percent.scale()));
-    let numerator = amount
-        .minor_units()
-        .checked_mul(percent.units())
-        .ok_or(ValueError::Overflow)?;
-    let (quotient, remainder) = (
-        numerator.div_euclid(denominator),
-        numerator.rem_euclid(denominator),
-    );
-    let up = match (2 * remainder).cmp(&denominator) {
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Equal => quotient % 2 != 0,
-    };
-    Money::from_minor(quotient + i128::from(up), amount.currency())
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -299,7 +281,8 @@ impl Offer {
         let subtotal = Money::sum(currency, lines.iter().map(|line| &line.net))?;
         let discount = percent
             .map(|percent| {
-                percent_of(&subtotal, &percent).map(|amount| Discount { percent, amount })
+                percent_of(&subtotal, &percent, Rounding::COMMERCIAL)
+                    .map(|amount| Discount { percent, amount })
             })
             .transpose()?;
         let total = match &discount {
@@ -438,28 +421,36 @@ mod tests {
             .iter()
             .map(|line| line["net"]["amount"].as_str().unwrap().to_owned())
             .collect();
-        // 7 × 0.07 × 0.875 = 0.42875 → 0.43; 0.105 → 0.10 (half-even).
-        assert_eq!(nets, ["7470.00", "0.43", "0.10"]);
+        // 7 × 0.07 × 0.875 = 0.42875 → 0.43; 0.105 → 0.11 (half-up, not 0.10).
+        assert_eq!(nets, ["7470.00", "0.43", "0.11"]);
         assert_eq!(view["lines"][1]["discount_percent"], "12.5");
         assert_eq!(view["lines"][1]["unit_price"]["amount"], "0.07");
         assert_eq!(view["lines"][2]["unit_price"]["amount"], "0.105");
         assert_eq!(
             view["subtotal"],
-            json!({"amount": "7470.53", "currency": "EUR"})
+            json!({"amount": "7470.54", "currency": "EUR"})
         );
-        // 7470.53 × 2.5 % = 186.76325 → 186.76.
+        // 7470.54 × 2.5 % = 186.7635 → 186.76.
         assert_eq!(
             view["discount"],
             json!({"percent": "2.5", "amount": {"amount": "186.76", "currency": "EUR"}})
         );
         assert_eq!(
             view["total"],
-            json!({"amount": "7283.77", "currency": "EUR"})
+            json!({"amount": "7283.78", "currency": "EUR"})
         );
         assert_eq!(view["currency"], "EUR");
 
         let stored: Offer = serde_json::from_value(view.clone()).unwrap();
         assert_eq!(serde_json::to_value(stored).unwrap(), view);
+
+        // An offer saved under half-even reads back with its saved amounts, not recalculated.
+        let mut saved = view;
+        saved["lines"][2]["net"]["amount"] = json!("0.10");
+        saved["subtotal"]["amount"] = json!("7470.53");
+        saved["total"]["amount"] = json!("7283.77");
+        let read: Offer = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), saved);
     }
 
     #[test]
@@ -560,11 +551,11 @@ mod tests {
             .iter()
             .map(|line| line["net"]["amount"].as_str().unwrap().to_owned())
             .collect();
-        // 250 × 23.78 / 100 = 59.45; × 0.9 = 53.505 → 53.50 and 3 × 23.78 / 100 = 0.7134 → 0.71;
-        // 5 × 4.5 / 100 = 0.225 → 0.22 and 15 × 4.5 / 100 = 0.675 → 0.68 (half-even);
+        // 250 × 23.78 / 100 = 59.45; × 0.9 = 53.505 → 53.51 and 3 × 23.78 / 100 = 0.7134 → 0.71;
+        // 5 × 4.5 / 100 = 0.225 → 0.23 and 15 × 4.5 / 100 = 0.675 → 0.68 (half-up);
         // 40 × 2 / 50 = 1.60.
-        assert_eq!(nets, ["59.45", "53.50", "0.71", "0.22", "0.68", "1.60"]);
-        assert_eq!(view["subtotal"]["amount"], "116.16");
+        assert_eq!(nets, ["59.45", "53.51", "0.71", "0.23", "0.68", "1.60"]);
+        assert_eq!(view["subtotal"]["amount"], "116.18");
         // The line keeps the price with its basis; the quantity stays in EA.
         assert_eq!(
             view["lines"][0]["unit_price"],
@@ -580,25 +571,29 @@ mod tests {
     }
 
     #[test]
-    fn percent_rounding_is_half_even_once() {
+    fn percent_rounding_is_half_up_once() {
         let percent = |text: &str| text.parse::<Decimal>().unwrap();
         let eur = |minor| Money::from_minor(minor, Currency::EUR).unwrap();
-        assert_eq!(percent_of(&eur(50), &percent("1")), Ok(eur(0)));
-        assert_eq!(percent_of(&eur(150), &percent("1")), Ok(eur(2)));
-        assert_eq!(percent_of(&eur(250), &percent("1")), Ok(eur(2)));
-        assert_eq!(percent_of(&eur(12345), &percent("100")), Ok(eur(12345)));
-        assert_eq!(percent_of(&eur(12345), &percent("0")), Ok(eur(0)));
+        let rounded =
+            |minor, text: &str| percent_of(&eur(minor), &percent(text), Rounding::COMMERCIAL);
+        assert_eq!(rounded(50, "1"), Ok(eur(1)));
+        assert_eq!(rounded(150, "1"), Ok(eur(2)));
+        assert_eq!(rounded(250, "1"), Ok(eur(3)));
+        assert_eq!(rounded(12345, "100"), Ok(eur(12345)));
+        assert_eq!(rounded(12345, "0"), Ok(eur(0)));
+        // VAT-like 19 % of 0.50 = 0.095 → 0.10.
+        assert_eq!(rounded(50, "19"), Ok(eur(10)));
         let price = super::super::price_per_each("0.05").unwrap();
         let line = |quantity: &str, discount: &str| {
             line_net(
                 &each(quantity).unwrap(),
                 &discounted(&price, &percent(discount)).unwrap(),
-                Rounding::HalfEven,
+                Rounding::COMMERCIAL,
             )
             .unwrap()
         };
-        // 1 × 0.05 × 0.5 = 0.025 → 0.02, 3 × 0.05 × 0.5 = 0.075 → 0.08.
-        assert_eq!(line("1", "50"), eur(2));
+        // 1 × 0.05 × 0.5 = 0.025 → 0.03, 3 × 0.05 × 0.5 = 0.075 → 0.08.
+        assert_eq!(line("1", "50"), eur(3));
         assert_eq!(line("3", "50"), eur(8));
         assert_eq!(line("3", "100"), eur(0));
         assert_eq!(line("1000", "0.01"), eur(5000));

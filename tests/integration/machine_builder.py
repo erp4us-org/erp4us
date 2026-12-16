@@ -9,7 +9,7 @@ are priced per 100 EA. No article has a Manufacturing product revision; Inventor
 without one. Commissioning is a service sold in hours: never reserved, bought or shipped, it is
 marked done on the order."""
 from datetime import date, datetime, timedelta, timezone
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_UP, Decimal
 import json
 import os
 from pathlib import Path
@@ -50,7 +50,7 @@ def eur(amount):
 
 
 def cents(value):
-    return f"{Decimal(value).quantize(Decimal('0.01'), rounding=ROUND_HALF_EVEN)}"
+    return f"{Decimal(value).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}"
 
 
 def command(**fields):

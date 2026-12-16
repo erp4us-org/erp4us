@@ -384,7 +384,7 @@ pub(super) fn group<'a>(
             continue;
         };
         let quantity = missing.quantity().map_err(|_| Inconsistent)?;
-        let Ok(net) = line_net(&quantity, &price, Rounding::HalfEven) else {
+        let Ok(net) = line_net(&quantity, &price, Rounding::COMMERCIAL) else {
             skip(Unresolved::PriceUnitMismatch);
             continue;
         };
@@ -599,7 +599,7 @@ pub(super) fn stated(
         let net = quantity
             .quantity()
             .ok()
-            .and_then(|quantity| line_net(&quantity, &price, Rounding::HalfEven).ok())
+            .and_then(|quantity| line_net(&quantity, &price, Rounding::COMMERCIAL).ok())
             .ok_or(Refused::PriceUnit)?;
         lines.push(ProposedLine {
             part,
@@ -1011,6 +1011,31 @@ pub(super) mod tests {
             stated(supplier(1, "SUP-A"), &[belt, dollars], &known, today),
             Err(Refused::Currencies)
         );
+    }
+
+    #[test]
+    fn purchase_lines_round_half_up_once_and_the_total_sums_them() {
+        let known = HashMap::new();
+        let text = |quantity, amount, per| Wanted::Text {
+            text: "Synthetic shim".into(),
+            quantity: Pieces(quantity),
+            unit_price: price(amount, per),
+        };
+        // 1 × 0.125 = 0.125 → 0.13; 3 × 0.333 = 0.999 → 1.00; 5 × 4.5 / 100 = 0.225 → 0.23.
+        let order = stated(
+            supplier(1, "SUP-A"),
+            &[
+                text(1, "0.125", "1"),
+                text(3, "0.333", "1"),
+                text(5, "4.5", "100"),
+            ],
+            &known,
+            Date::constant(2026, 12, 15),
+        )
+        .unwrap();
+        let nets: Vec<_> = order.lines.iter().map(|line| line.net.amount()).collect();
+        assert_eq!(nets, ["0.13", "1.00", "0.23"]);
+        assert_eq!(order.total, Money::parse("1.36", "EUR").unwrap());
     }
 
     #[test]

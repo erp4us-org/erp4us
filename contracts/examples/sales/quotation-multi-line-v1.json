@@ -69,13 +69,13 @@
           "name": "Synthetic frame kit",
           "quantity": { "value": "1", "unit": "EA" },
           "unit_price": { "amount": "0.105", "currency": "EUR", "per": { "value": "1", "unit": "EA" } },
-          "net": { "amount": "0.10", "currency": "EUR" }
+          "net": { "amount": "0.11", "currency": "EUR" }
         }
       ],
       "currency": "EUR",
-      "subtotal": { "amount": "12922.85", "currency": "EUR" },
+      "subtotal": { "amount": "12922.86", "currency": "EUR" },
       "discount": { "percent": "2.5", "amount": { "amount": "323.07", "currency": "EUR" } },
-      "total": { "amount": "12599.78", "currency": "EUR" }
+      "total": { "amount": "12599.79", "currency": "EUR" }
     },
     "quotation_number": "SQ-00000001",
     "issued_at": "2026-12-01T09:30:00Z",
