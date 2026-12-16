@@ -1,0 +1,266 @@
+//! The assistant's typed read tool over orders: which customers ordered the most in a period.
+//! Registry discovers it at `GET /v1/assistant/tools`; it runs with the caller's own
+//! credentials and permission.
+use crate::{READ, Sales, domain::Draft};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use erp4us_assistant_tools::{
+    CATALOG_PATH, Catalog, Column, ColumnType, Param, ParamType, Spec, Table, money,
+};
+use erp4us_identity::Denial;
+use erp4us_values::Money;
+use serde_json::{Map, Value, json};
+use std::{collections::BTreeMap, time::Duration};
+use time::{Date, Month, OffsetDateTime};
+use uuid::Uuid;
+
+/// Confirmed orders one answer considers at most.
+const MAX_ORDERS: i64 = 5000;
+const PERIODS: [&str; 5] = [
+    "this_month",
+    "last_month",
+    "this_year",
+    "last_year",
+    "last_12_months",
+];
+
+fn top_customers() -> Spec {
+    Spec {
+        name: "top_customers".into(),
+        description: "The customers with the highest order value in a period: the net total \
+                      of their confirmed orders (cancelled orders do not count), by the date \
+                      each order was confirmed. Without a period: this year."
+            .into(),
+        permission: READ.into(),
+        kind: "customer".into(),
+        parameters: vec![
+            Param::new(
+                "period",
+                ParamType::Choice,
+                "The period, counted by calendar",
+            )
+            .choices(&PERIODS),
+            Param::new(
+                "from",
+                ParamType::Text,
+                "Orders confirmed on or after this date, YYYY-MM-DD; replaces the period",
+            )
+            .maximum(10),
+            Param::new(
+                "until",
+                ParamType::Text,
+                "Orders confirmed on or before this date, YYYY-MM-DD (default today)",
+            )
+            .maximum(10),
+            Param::new(
+                "limit",
+                ParamType::Integer,
+                "At most this many customers (default 10)",
+            )
+            .maximum(50),
+        ],
+        columns: vec![
+            Column::new("customer", "Customer", ColumnType::Text),
+            Column::new("customer_code", "Customer code", ColumnType::Text),
+            Column::new("order_value", "Order value", ColumnType::Money),
+            Column::new("orders", "Orders", ColumnType::Number),
+            Column::new("customer_id", "Customer ID", ColumnType::Id),
+        ],
+    }
+}
+
+pub(crate) fn router() -> Router<Sales> {
+    Router::new()
+        .route(CATALOG_PATH, get(catalog))
+        .route("/v1/assistant/tools/{name}", post(run))
+}
+
+/// The tools the caller may run in the requested scope.
+async fn catalog(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+) -> Result<Json<Catalog>, StatusCode> {
+    let tools = match app.auth.authorize(&headers, READ) {
+        Ok(_) => vec![top_customers()],
+        Err(Denial::Forbidden) => Vec::new(),
+        Err(denial) => return Err(denial.scoped_http_status()),
+    };
+    Ok(Json(Catalog { tools }))
+}
+
+async fn run(
+    State(app): State<Sales>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Table>, StatusCode> {
+    let spec = top_customers();
+    if spec.name != name {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let scope = crate::scope(&app.auth, &headers, READ)?;
+    let mut arguments = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|arguments| spec.arguments(&arguments).ok())
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let (from, until) = period(&arguments, OffsetDateTime::now_utc().date())
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let orders = tokio::time::timeout(
+        Duration::from_secs(5),
+        app.orders
+            .confirmed_between(scope, &from.to_string(), &until.to_string(), MAX_ORDERS),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+    let (rows, total) = rank(&orders, limit).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    // The answer says which dates it covers.
+    arguments.insert("from".into(), from.to_string().into());
+    arguments.insert("until".into(), until.to_string().into());
+    Ok(Json(Table::new(&spec, arguments, rows, total)))
+}
+
+fn date(text: &str) -> Option<Date> {
+    crate::domain::parse_date(text)
+}
+
+fn first_of(year: i32, month: Month) -> Option<Date> {
+    Date::from_calendar_date(year, month, 1).ok()
+}
+
+/// The first and last day the arguments ask for; explicit dates win over the period.
+fn period(arguments: &Map<String, Value>, today: Date) -> Option<(Date, Date)> {
+    let text = |key: &str| arguments.get(key).and_then(Value::as_str);
+    let until = match text("until") {
+        Some(until) => date(until)?,
+        None => today,
+    };
+    let from = match (text("from"), text("period")) {
+        (Some(from), _) => date(from)?,
+        (None, Some("this_month")) => first_of(today.year(), today.month())?,
+        (None, Some("last_month")) => {
+            let this = first_of(today.year(), today.month())?;
+            let last = this.previous_day()?;
+            return Some((first_of(last.year(), last.month())?, last.min(until)));
+        }
+        (None, Some("last_year")) => {
+            let start = first_of(today.year() - 1, Month::January)?;
+            let end = first_of(today.year(), Month::January)?.previous_day()?;
+            return Some((start, end.min(until)));
+        }
+        // From the day after the same day a year ago (1 March after a 29 February).
+        (None, Some("last_12_months")) => match today.replace_year(today.year() - 1) {
+            Ok(year_ago) => year_ago.next_day()?,
+            Err(_) => first_of(today.year() - 1, Month::March)?,
+        },
+        (None, _) => first_of(today.year(), Month::January)?,
+    };
+    (from <= until).then_some((from, until))
+}
+
+/// Order value per customer and currency, highest first, at most `limit` rows; and how many
+/// rows there are in all. `None` if a total cannot be added exactly.
+fn rank(orders: &[Draft], limit: usize) -> Option<(Vec<Map<String, Value>>, u64)> {
+    let mut customers: BTreeMap<(Uuid, String), (String, String, Money, u64)> = BTreeMap::new();
+    for order in orders {
+        let offer = order.offer();
+        let customer = offer.customer();
+        let total = offer.total_amount();
+        let key = (customer.id(), total.currency().to_string());
+        match customers.get_mut(&key) {
+            Some((_, _, sum, count)) => {
+                *sum = sum.checked_add(total).ok()?;
+                *count += 1;
+            }
+            None => {
+                customers.insert(
+                    key,
+                    (
+                        customer.name().to_owned(),
+                        customer.code().to_owned(),
+                        *total,
+                        1,
+                    ),
+                );
+            }
+        }
+    }
+    let mut ranked: Vec<_> = customers.into_iter().collect();
+    ranked.sort_by(
+        |((_, l_currency), (l_name, _, l_sum, _)), ((_, r_currency), (r_name, _, r_sum, _))| {
+            l_currency
+                .cmp(r_currency)
+                .then_with(|| r_sum.minor_units().cmp(&l_sum.minor_units()))
+                .then_with(|| l_name.cmp(r_name))
+        },
+    );
+    let total = ranked.len() as u64;
+    let rows = ranked
+        .into_iter()
+        .take(limit)
+        .map(|((id, currency), (name, code, sum, count))| {
+            match json!({
+                "customer": name,
+                "customer_code": code,
+                "order_value": money(&sum.amount(), &currency),
+                "orders": count,
+                "customer_id": id,
+            }) {
+                Value::Object(cells) => cells,
+                _ => Map::new(),
+            }
+        })
+        .collect();
+    Some((rows, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::date;
+
+    fn range(arguments: Value) -> Option<(String, String)> {
+        let arguments = top_customers().arguments(&arguments).ok()?;
+        let (from, until) = period(&arguments, date!(2026 - 12 - 16))?;
+        Some((from.to_string(), until.to_string()))
+    }
+
+    #[test]
+    fn the_catalog_is_valid() {
+        assert!(top_customers().valid());
+    }
+
+    #[test]
+    fn periods_count_by_calendar() {
+        let pair = |from: &str, until: &str| Some((from.to_owned(), until.to_owned()));
+        assert_eq!(range(json!({})), pair("2026-01-01", "2026-12-16"));
+        assert_eq!(
+            range(json!({"period": "this_month"})),
+            pair("2026-12-01", "2026-12-16")
+        );
+        assert_eq!(
+            range(json!({"period": "last_month"})),
+            pair("2026-11-01", "2026-11-30")
+        );
+        assert_eq!(
+            range(json!({"period": "last_year"})),
+            pair("2025-01-01", "2025-12-31")
+        );
+        assert_eq!(
+            range(json!({"period": "last_12_months"})),
+            pair("2025-12-17", "2026-12-16")
+        );
+        assert_eq!(
+            range(json!({"from": "2026-03-01", "until": "2026-03-31"})),
+            pair("2026-03-01", "2026-03-31")
+        );
+        assert_eq!(range(json!({"from": "2026-02-30"})), None);
+        assert_eq!(range(json!({"from": "2026-12-17"})), None);
+    }
+}

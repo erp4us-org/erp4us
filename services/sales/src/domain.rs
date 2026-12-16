@@ -254,6 +254,18 @@ pub(crate) struct Customer {
 }
 
 impl Customer {
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub(crate) fn code(&self) -> &str {
+        &self.code
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn from_partner(
         partner: erp4us_partner_catalog::Partner,
         expected: Uuid,

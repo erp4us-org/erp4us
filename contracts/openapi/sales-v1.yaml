@@ -733,6 +733,52 @@ paths:
         '413': { description: Command body exceeds the 1024 byte limit }
         '415': { description: Unsupported command media type }
         '503': { description: Safe validation or a confirmed write outcome is unavailable; reopen or retry exactly }
+  /v1/assistant/tools:
+    get:
+      operationId: listAssistantToolsSales
+      tags: [Assistant]
+      description: >
+        The assistant's typed read tools of this owner that the caller may run in the requested
+        scope (top_customers). An authenticated caller without any of their permissions gets an empty list.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: The tools.
+          content:
+            application/json:
+              schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Catalog' }
+        '400': { description: Invalid tenant or organization header. }
+        '401': { description: No valid bearer token. }
+  /v1/assistant/tools/{name}:
+    post:
+      operationId: runAssistantToolSales
+      tags: [Assistant]
+      description: >
+        Runs one read tool with the caller's own credentials and the permission its catalog entry
+        names. Arguments are checked against the tool's parameters; nothing is written.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: name, required: true, schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Name' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200':
+          description: The typed result.
+          content:
+            application/json:
+              schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Table' }
+        '400': { description: Invalid scope headers or a body that is not JSON. }
+        '401': { description: No valid bearer token. }
+        '403': { description: The caller lacks the tool's permission. }
+        '404': { description: No such tool. }
+        '422': { description: 'Unknown, missing or invalid arguments.' }
+        '503': { description: Persistence unavailable. }
 components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }

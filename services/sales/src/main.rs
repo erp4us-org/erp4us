@@ -1,3 +1,4 @@
+mod assistant_tools;
 mod catalog;
 mod delivery;
 mod directory;
@@ -345,6 +346,7 @@ async fn serve() -> io::Result<()> {
         )
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
         .merge(order::router())
+        .merge(assistant_tools::router())
         .merge(shipment::router())
         .route("/v1/sales/order-directory", get(directory::list))
         .route(
