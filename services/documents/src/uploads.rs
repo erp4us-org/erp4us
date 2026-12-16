@@ -676,11 +676,15 @@ pub(crate) async fn finalize(
         upload_id: upload.id.clone(),
         released_at: now,
         released_by: scope.actor.to_string(),
+        released_by_name: released_by_name(&app, &headers),
     };
     let current = CurrentVersion {
         file_name: upload.file_name.clone(),
         media_type: upload.media_type.clone(),
         size_bytes: upload.size_bytes,
+        released_at: Some(now),
+        released_by: Some(scope.actor.to_string()),
+        released_by_name: version.released_by_name.clone(),
     };
     let new_record = upload.new_document.as_ref().map(|new| DocumentRecord {
         id: upload.document_id.clone(),
@@ -745,6 +749,14 @@ pub(crate) async fn finalize(
             }
         }
     }
+}
+
+/// The uploader's display name from the token the route already verified.
+fn released_by_name(app: &App, headers: &HeaderMap) -> Option<String> {
+    app.auth
+        .authorize_named(headers, "documents.upload")
+        .ok()
+        .and_then(|named| named.actor_name)
 }
 
 async fn finalize_replay_or_closed(

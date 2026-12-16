@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Documents
-  version: 1.6.0
+  version: 1.7.0
   description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound URL and grant redeemed at this service. All current references must be readable to return a document or its versions. Upload and link changes additionally require separate attach authorization for the affected references. If an owner cannot answer, the request fails closed.
 security:
   - AccessToken: []
@@ -392,10 +392,10 @@ paths:
       - $ref: '#/components/parameters/Organization'
     get:
       operationId: listDocumentCategories
-      description: Requires documents.document.read. Categories are configured per organization.
+      description: Requires documents.document.read. Every organization has the built-in categories drawing, supplier-quote and data-sheet; further categories are configured per organization. A configured category with a built-in code replaces it.
       responses:
         '200':
-          description: The configured categories
+          description: The built-in and configured categories, sorted by code
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/Category' } }
@@ -910,13 +910,28 @@ components:
         revision: { type: integer, minimum: 1, description: 'Metadata and reference revision for optimistic concurrency, not the file version.' }
         current:
           type: object
-          required: [version, file_name, media_type, size_bytes]
+          required: [version, file_name, media_type, size_bytes, released_at, released_by, released_by_name]
           additionalProperties: false
           properties:
             version: { type: integer, minimum: 1 }
             file_name: { type: string }
             media_type: { $ref: '#/components/schemas/MediaType' }
             size_bytes: { type: integer }
+            released_at:
+              description: When the current version was released; null for versions released before 1.7.
+              oneOf:
+                - { type: string, format: date-time }
+                - { type: 'null' }
+            released_by:
+              description: Who released the current version; null for versions released before 1.7.
+              oneOf:
+                - { type: string, format: uuid }
+                - { type: 'null' }
+            released_by_name:
+              description: The uploader's display name from the sign-in token; null when the token had none.
+              oneOf:
+                - { type: string }
+                - { type: 'null' }
         references: { type: array, items: { $ref: '#/components/schemas/LinkedReference' } }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
@@ -955,7 +970,7 @@ components:
         download_grant_path: { type: string, description: Relative Documents URL to request a download grant for this version (documents.version.read). }
     Version:
       type: object
-      required: [document_id, version, file_name, media_type, size_bytes, sha256, released_at, released_by]
+      required: [document_id, version, file_name, media_type, size_bytes, sha256, released_at, released_by, released_by_name]
       additionalProperties: false
       properties:
         document_id: { type: string, format: uuid }
@@ -966,6 +981,11 @@ components:
         sha256: { $ref: '#/components/schemas/Sha256' }
         released_at: { type: string, format: date-time }
         released_by: { type: string, format: uuid }
+        released_by_name:
+          description: The uploader's display name from the sign-in token; null when the token had none.
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
     PatchDocument:
       type: object
       required: [expected_revision]
