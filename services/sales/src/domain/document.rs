@@ -12,6 +12,8 @@ use erp4us_values::{Decimal, Money, UnitPrice};
 use pdf_writer::Name;
 
 const ROW: f32 = 26.0;
+/// Line spacing of an article name that wraps onto further lines.
+const NAME_LEADING: f32 = 11.0;
 
 /// Column right edges (and the article column's left edge).
 const POSITION: f32 = LEFT;
@@ -181,6 +183,56 @@ impl Heading {
     }
 }
 
+/// Text wrapped at spaces into lines no wider than `max` points; a word wider than a whole line
+/// is broken where it reaches the edge. Business documents print every word, nothing is cut.
+fn wrap(text: &str, font: Name, size: f32, max: f32) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let bytes = win_ansi(text);
+    for word in bytes
+        .split(|&byte| byte == b' ')
+        .filter(|word| !word.is_empty())
+    {
+        let mut joined = current.clone();
+        if !joined.is_empty() {
+            joined.push(b' ');
+        }
+        joined.extend_from_slice(word);
+        if width(&joined, font, size) <= max {
+            current = joined;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        for &byte in word {
+            current.push(byte);
+            if current.len() > 1 && width(&current, font, size) > max {
+                current.pop();
+                lines.push(std::mem::replace(&mut current, vec![byte]));
+            }
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Prints an article name over as many lines as it needs and returns how far the row grows.
+fn article_name(pages: &mut Document, y: f32, name: &[Vec<u8>]) -> f32 {
+    for (index, bytes) in name.iter().enumerate() {
+        pages.text(
+            REGULAR,
+            9.0,
+            ARTICLE,
+            y - NAME_LEADING * index as f32,
+            bytes,
+        );
+    }
+    NAME_LEADING * name.len().saturating_sub(1) as f32
+}
+
 fn table_head(pages: &mut Document) {
     let y = pages.y;
     pages.left(BOLD, 9.0, POSITION, y, "Pos.");
@@ -196,19 +248,19 @@ fn table_head(pages: &mut Document) {
 }
 
 fn row(pages: &mut Document, position: usize, line: &Line) {
-    if pages.reserve(ROW) {
+    let name = wrap(line.name(), REGULAR, 9.0, QUANTITY - ARTICLE - 60.0);
+    if pages.reserve(ROW + NAME_LEADING * (name.len() - 1) as f32) {
         table_head(pages);
     }
     let y = pages.y;
     pages.left(REGULAR, 9.0, POSITION, y, &position.to_string());
-    let name = fit(line.name(), REGULAR, 9.0, QUANTITY - ARTICLE - 60.0);
-    pages.text(REGULAR, 9.0, ARTICLE, y, &name);
+    let grown = article_name(pages, y, &name);
     pages.grey(true);
     let reference = match line.product_revision() {
         Some(revision) => format!("{} rev. {revision}", line.sku()),
         None => line.sku().to_owned(),
     };
-    pages.left(REGULAR, 7.5, ARTICLE, y - 10.0, &reference);
+    pages.left(REGULAR, 7.5, ARTICLE, y - 10.0 - grown, &reference);
     if let Some(basis) = basis(line.unit_price()) {
         pages.right(REGULAR, 7.5, UNIT_PRICE, y - 10.0, &basis);
     }
@@ -219,7 +271,7 @@ fn row(pages: &mut Document, position: usize, line: &Line) {
         pages.right(REGULAR, 9.0, DISCOUNT, y, &percent(discount));
     }
     pages.right(REGULAR, 9.0, RIGHT, y, &money(line.net()));
-    pages.y = y - ROW;
+    pages.y = y - ROW - grown;
 }
 
 fn totals(pages: &mut Document, heading: &Heading, offer: &Offer) {
@@ -286,23 +338,15 @@ fn delivery_head(pages: &mut Document) {
 /// was delivered in total and what is still open. No prices.
 /// `S/N: a, b, c` wrapped to the article column, one PDF text line each.
 fn serial_lines(serials: &[String]) -> Vec<Vec<u8>> {
-    let max = RIGHT - ARTICLE;
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut current = String::from("S/N:");
-    for (index, serial) in serials.iter().enumerate() {
-        let separator = if index + 1 < serials.len() { "," } else { "" };
-        let next = format!("{current} {serial}{separator}");
-        if current != "S/N:" && width(&win_ansi(&next), REGULAR, 7.5) > max {
-            lines.push(win_ansi(&current));
-            current = format!("{serial}{separator}");
-        } else {
-            current = next;
-        }
+    if serials.is_empty() {
+        return Vec::new();
     }
-    if !serials.is_empty() {
-        lines.push(fit(&current, REGULAR, 7.5, max));
-    }
-    lines
+    wrap(
+        &format!("S/N: {}", serials.join(", ")),
+        REGULAR,
+        7.5,
+        RIGHT - ARTICLE,
+    )
 }
 
 pub(crate) fn render_delivery_note(
@@ -314,22 +358,22 @@ pub(crate) fn render_delivery_note(
     delivery_head(&mut pages);
     for (index, line) in note.lines.iter().enumerate() {
         let serials = serial_lines(&line.serial_numbers);
-        let extra = SERIAL_ROW * serials.len() as f32;
+        let name = wrap(&line.name, REGULAR, 9.0, ORDERED - ARTICLE - 60.0);
+        let extra = SERIAL_ROW * serials.len() as f32 + NAME_LEADING * (name.len() - 1) as f32;
         if pages.reserve(ROW + extra) {
             delivery_head(&mut pages);
         }
         let y = pages.y;
         pages.left(REGULAR, 9.0, POSITION, y, &(index + 1).to_string());
-        let name = fit(&line.name, REGULAR, 9.0, ORDERED - ARTICLE - 60.0);
-        pages.text(REGULAR, 9.0, ARTICLE, y, &name);
+        let grown = article_name(&mut pages, y, &name);
         pages.grey(true);
         let reference = match &line.product_revision {
             Some(revision) => format!("{} rev. {revision}", line.sku),
             None => line.sku.clone(),
         };
-        pages.left(REGULAR, 7.5, ARTICLE, y - 10.0, &reference);
+        pages.left(REGULAR, 7.5, ARTICLE, y - 10.0 - grown, &reference);
         for (row, bytes) in serials.iter().enumerate() {
-            let below = y - 10.0 - SERIAL_ROW * (row + 1) as f32;
+            let below = y - 10.0 - grown - SERIAL_ROW * (row + 1) as f32;
             pages.text(REGULAR, 7.5, ARTICLE, below, bytes);
         }
         pages.grey(false);
@@ -471,13 +515,38 @@ mod tests {
         assert!(!text.contains("(per "), "no basis for a price per one EA");
     }
 
+    /// Whether the PDF shows these bytes as one text string, literal or hex.
+    fn shows(pdf: &str, bytes: &[u8]) -> bool {
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+        pdf.contains(&format!("({})", String::from_utf8_lossy(bytes)))
+            || pdf.contains(&format!("<{hex}>"))
+    }
+
+    #[test]
+    fn long_article_names_wrap_onto_further_lines_instead_of_being_cut() {
+        let name = "Synthetic linear module with a rather long name (Ø 40 mm)";
+        let max = QUANTITY - ARTICLE - 60.0;
+        let lines = wrap(name, REGULAR, 9.0, max);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| width(line, REGULAR, 9.0) <= max));
+        assert_eq!(lines.join(&b' '), win_ansi(name));
+        let pdf = String::from_utf8_lossy(&render(&heading(), &offer(1), None)).into_owned();
+        assert!(lines.iter().all(|line| shows(&pdf, line)), "{pdf}");
+        assert!(!pdf.contains("..."), "nothing is cut");
+        // A single word wider than the column breaks at the edge without losing a character.
+        let long = "W".repeat(60);
+        let broken = wrap(&long, REGULAR, 9.0, max);
+        assert!(broken.len() > 1 && broken.iter().all(|line| width(line, REGULAR, 9.0) <= max));
+        assert_eq!(broken.concat(), long.as_bytes());
+    }
+
     #[test]
     fn long_quotations_continue_on_further_pages() {
         let bytes = render(&heading(), &offer(50), None);
         let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("/Count 3"), "page count");
-        assert!(text.contains("Page 3 of 3"));
-        assert_eq!(text.matches("(Article)").count(), 3);
+        assert!(text.contains("/Count 4"), "page count");
+        assert!(text.contains("Page 4 of 4"));
+        assert_eq!(text.matches("(Article)").count(), 4);
     }
 
     #[test]
@@ -660,7 +729,7 @@ mod tests {
 
         let long = String::from_utf8_lossy(&render(&heading(), &self::offer(50), Some(&head)))
             .into_owned();
-        assert_eq!(long.matches("(IBAN DE22").count(), 3, "footer on each page");
+        assert_eq!(long.matches("(IBAN DE22").count(), 4, "footer on each page");
         assert_eq!(
             long.matches("/Logo Do").count(),
             1,
