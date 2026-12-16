@@ -14,17 +14,9 @@ COPY . .
 RUN cargo build --locked --release -p registry
 
 FROM debian:bookworm-20261104-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
-# Follow the existing runtime pins until a reviewed base includes these fixes.
+# Apply pending Debian security updates; the pinned base lags behind them.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends --only-upgrade \
-        bsdutils=1:2.38.1-5+deb12u4 libblkid1=2.38.1-5+deb12u4 \
-        libc-bin=2.36-9+deb12u15 libc6=2.36-9+deb12u15 \
-        libmount1=2.38.1-5+deb12u4 libuuid1=2.38.1-5+deb12u4 \
-        util-linux=2.38.1-5+deb12u4 \
-        libpam-modules=1.5.2-6+deb12u3 libpam-modules-bin=1.5.2-6+deb12u3 \
-        libpam-runtime=1.5.2-6+deb12u3 libpam0g=1.5.2-6+deb12u3 \
-        libzstd1=1.5.4+dfsg2-5+deb12u1 \
-        zlib1g=1:1.2.13.dfsg-1+deb12u1 \
+    && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log
 COPY --from=build /src/target/release/registry /usr/local/bin/registry
