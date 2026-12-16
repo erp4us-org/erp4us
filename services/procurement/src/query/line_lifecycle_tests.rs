@@ -31,6 +31,7 @@ async fn mongo_lifecycle_read_binds_exact_issuance_without_attesting_balance() {
             .await
             .unwrap(),
         inventory: crate::order_purchasing::owners::Inventory::none(),
+        print_on_issue: false,
         letterheads: crate::letterhead::Letterheads::open(store.database())
             .await
             .unwrap(),

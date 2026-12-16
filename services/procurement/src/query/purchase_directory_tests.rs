@@ -75,6 +75,7 @@ async fn start(
             .await
             .unwrap(),
         inventory: crate::order_purchasing::owners::Inventory::none(),
+        print_on_issue: false,
         letterheads: crate::letterhead::Letterheads::open(store.database())
             .await
             .unwrap(),

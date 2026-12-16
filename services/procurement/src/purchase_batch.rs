@@ -6,9 +6,13 @@ use crate::{
     budget_policy::Policy,
     drafts::Draft,
     material_plan::{BuyRow, canonical_id, revision, sku},
-    order_purchasing::store::{PostalAddress, Printed},
+    order_purchasing::{
+        document::{PrintLine, Printable},
+        store::{PostalAddress, Printed},
+    },
     terms::{Currency, Eur, MAX_LINES, RequestedDelivery, Saved, StoredLine, Supplier},
 };
+use erp4us_letter::amount;
 use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -246,6 +250,50 @@ pub(super) struct IssuedLine {
     pub(super) row: BuyRow,
     pub(super) unit_price: Eur,
     pub(super) line_total: Eur,
+}
+
+impl IssuedOrder {
+    /// The order as a letter. Batches keep the SKU, not the article name; the delivery date
+    /// is the latest one the lines ask for. `None` for a line without whole pieces.
+    pub(super) fn printable<'a>(
+        &'a self,
+        number: &'a str,
+        issued_at: &'a str,
+    ) -> Option<Printable<'a>> {
+        let lines = self
+            .lines
+            .iter()
+            .map(|line| {
+                let (sku, revision) = line.row.key();
+                Some(PrintLine {
+                    name: sku.to_owned(),
+                    references: revision
+                        .map(|revision| vec![format!("{sku} rev. {revision}")])
+                        .unwrap_or_default(),
+                    quantity: format!(
+                        "{} {}",
+                        line.row.whole_pieces()?,
+                        procurement::values::count_unit()
+                    ),
+                    unit_price: amount(&line.unit_price.money().amount()),
+                    basis: None,
+                    net: line.line_total.money(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Printable {
+            number,
+            issued_at,
+            supplier: &self.supplier,
+            supplier_address: self.printed.supplier_address.as_ref(),
+            delivery_date: self.requested_delivery.as_deref(),
+            supplier_reference: None,
+            cancellation: None,
+            currency: "EUR".to_owned(),
+            total: self.total.money(),
+            lines,
+        })
+    }
 }
 
 // The receipt source is deliberately not the commercial batch or private audit.
@@ -907,6 +955,14 @@ pub(super) mod tests {
                 letterhead_revision: Some(3),
                 supplier_address: Some(address.clone()),
             }));
+        let order = &issued.purchase_orders[0];
+        let printable = order.printable("PO-00000001", &issued.issued_at).unwrap();
+        let pdf = crate::order_purchasing::document::print(&printable, None);
+        assert!(pdf.starts_with(b"%PDF"));
+        assert_eq!(
+            pdf,
+            crate::order_purchasing::document::print(&printable, None)
+        );
         // Batches issued before printing keep reading without it.
         let original = Batch::form(&draft, &saved, ORIGIN, APPROVED, Uuid::new_v4).unwrap();
         let legacy = mongodb::bson::to_document(&original).unwrap();

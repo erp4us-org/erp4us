@@ -74,6 +74,9 @@ struct Api {
     supplier_quote_review_key: Option<Arc<crate::supplier_quotes::review::ReviewKey>>,
     order_purchases: crate::order_purchasing::store::Store,
     letterheads: crate::letterhead::Letterheads,
+    /// Read the letterhead and the suppliers' addresses from Master Data when a batch is
+    /// issued; off only where a test runs without Master Data.
+    print_on_issue: bool,
     inventory: crate::order_purchasing::owners::Inventory,
     terms: terms_store::Store,
     approvals: approval_store::Store,
@@ -581,6 +584,9 @@ async fn printing(
     plan_id: Uuid,
 ) -> Result<crate::purchase_batch::Printing, StatusCode> {
     let mut printing = crate::purchase_batch::Printing::default();
+    if !api.print_on_issue {
+        return Ok(printing);
+    }
     let issued = api
         .terms
         .purchases()
@@ -772,6 +778,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 supplier_quote_review_key,
                 order_purchases,
                 letterheads,
+                print_on_issue: true,
                 inventory,
                 terms,
                 approvals,

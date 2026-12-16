@@ -1,7 +1,7 @@
 use super::{Api, LOOKUP_TIMEOUT, before, bounded, purchase_identity};
 use crate::{
     material_plan::{canonical_uuid, sku},
-    order_purchasing::document::{self, PrintLine, Printable},
+    order_purchasing::document,
     purchase_store::directory::{Entry, Position, Search},
     receipt_projection::{Observer, automation_scope},
     supplier_confirmation::Target,
@@ -13,8 +13,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::get,
 };
-use erp4us_letter::{Letterhead, amount};
-use procurement::values::count_unit;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -58,8 +56,11 @@ async fn pdf(
     let letterhead = letterheads
         .printed(scope, entry.order.printed.letterhead_revision)
         .await?;
-    let document =
-        print(&entry, &number, letterhead.as_ref()).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let printable = entry
+        .order
+        .printable(&number, &entry.issued_at)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let document = document::print(&printable, letterhead.as_ref());
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -69,41 +70,6 @@ async fn pdf(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     headers.insert(header::CONTENT_DISPOSITION, disposition);
     Ok((headers, document))
-}
-
-/// A batch's purchase order as a letter; batches keep the SKU, not the article name.
-fn print(entry: &Entry, number: &str, letterhead: Option<&Letterhead>) -> Option<Vec<u8>> {
-    let order = &entry.order;
-    let lines = order
-        .lines
-        .iter()
-        .map(|line| {
-            let (sku, revision) = line.row.key();
-            Some(PrintLine {
-                name: sku.to_owned(),
-                references: revision
-                    .map(|revision| vec![format!("{sku} rev. {revision}")])
-                    .unwrap_or_default(),
-                quantity: format!("{} {}", line.row.whole_pieces()?, count_unit()),
-                unit_price: amount(&line.unit_price.money().amount()),
-                basis: None,
-                net: line.line_total.money(),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let printable = Printable {
-        number,
-        issued_at: &entry.issued_at,
-        supplier: &order.supplier,
-        supplier_address: order.printed.supplier_address.as_ref(),
-        delivery_date: order.requested_delivery.as_deref(),
-        supplier_reference: None,
-        cancellation: None,
-        currency: "EUR".to_owned(),
-        total: order.total.money(),
-        lines,
-    };
-    Some(document::print(&printable, letterhead))
 }
 
 async fn check_document_attachment(
