@@ -36,7 +36,9 @@ Contracts: `contracts/openapi/inventory-v1.yaml` and `inventory-v2.yaml`. Under 
   oldest reservation. More than is open is `422`.
 - `sales-orders/{order_id}/shipments` – per line ordered, shipped, ready (reserved) and outstanding,
   and the order's shipments; `POST` ships full or partial line quantities from reserved stock only
-  (more is `422`), books the physical stock out and numbers the delivery note (`DN-…`)
+  (more is `422`), books the physical stock out and numbers the delivery note (`DN-…`). Articles
+  Master Data marks `serial_numbered` ship with one serial number per unit, once per article
+  (`409` for a number shipped before); Master Data is read with the caller's token
 - `article-stock?sku=&product_revision=` – per warehouse: stock, waiting order lines in allocation
   order and open purchase orders of one article
 - `stock-corrections` (+ `preview`) – book a count of one article as one correction, or its

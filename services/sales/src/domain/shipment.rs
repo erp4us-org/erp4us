@@ -15,6 +15,8 @@ pub(crate) struct ShippedLine {
     pub product_revision: Option<String>,
     pub quantity: Quantity,
     pub shipped_total: Quantity,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serial_numbers: Vec<String>,
 }
 
 /// A shipment as Inventory recorded it, with its delivery note number.
@@ -35,6 +37,11 @@ impl Shipment {
                 valid_pieces(&line.quantity)
                     && valid_pieces(&line.shipped_total)
                     && line.quantity.value <= line.shipped_total.value
+                    && line.serial_numbers.iter().all(|serial| {
+                        (1..=64).contains(&serial.chars().count())
+                            && serial.trim() == serial
+                            && !serial.chars().any(char::is_control)
+                    })
             })
     }
 }
@@ -206,6 +213,7 @@ pub(crate) struct NoteLine {
     pub delivered: Quantity,
     pub delivered_total: Quantity,
     pub open: Option<Quantity>,
+    pub serial_numbers: Vec<String>,
 }
 
 /// The delivery note of the shipment at `index`, as the order stood after it.
@@ -245,6 +253,7 @@ pub(crate) fn delivery_note<'a>(
                 delivered: shipped.quantity.clone(),
                 delivered_total: shipped.shipped_total.clone(),
                 open: state.map(|state| state.open.clone()),
+                serial_numbers: shipped.serial_numbers.clone(),
             }
         })
         .collect();
@@ -278,6 +287,7 @@ pub(crate) mod tests {
                     product_revision: Some("A".into()),
                     quantity: each(quantity),
                     shipped_total: each(total),
+                    serial_numbers: Vec::new(),
                 })
                 .collect(),
         }

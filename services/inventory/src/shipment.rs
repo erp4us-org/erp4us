@@ -8,9 +8,14 @@
 //! with it; the relay publishes the event so Sales can show shipped and open quantities and
 //! print the delivery note.
 //!
+//! A serial-numbered article (Master Data says so) ships with one serial number per unit; a
+//! number ships once per article. The numbers stay on the shipment and travel with its event,
+//! so the delivery note prints them.
+//!
 //! A reservation row keeps `requested` as what is still to ship, so reserved plus outstanding
 //! stays equal to it; the line ordered `requested + shipped`. A line held by other warehouse
 //! work (admission, material plan, fulfillment) does not ship here.
+mod articles;
 pub(crate) mod events;
 pub(crate) mod http;
 
@@ -26,9 +31,14 @@ use mongodb::{
     options::{IndexOptions, ReturnDocument},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 const SHIPMENTS: &str = "shipments";
+/// One row per shipped serial number; its key makes a number ship once per article.
+const SERIAL_NUMBERS: &str = "shipped_serial_numbers";
+/// Bound on the serial numbers of one shipment.
+pub(crate) const MAX_SERIAL_NUMBERS: usize = 200;
 const SEQUENCES: &str = "delivery_note_sequences";
 const SCHEMA_VERSION: i32 = 1;
 /// Removed lines stay as released rows; far above 50 open lines.
@@ -37,7 +47,7 @@ const MAX_ROWS: i64 = 200;
 pub(crate) const MAX_SHIPMENTS: i64 = 100;
 
 /// Why a shipment is refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Rejected {
     /// No confirmed lines of this order in the caller's scope.
     NotFound,
@@ -48,6 +58,10 @@ pub(crate) enum Rejected {
     OverShipment,
     /// A stored row does not have the shape Inventory writes.
     Inconsistent,
+    /// Serial numbers are missing, do not match the quantity, or name an article without them.
+    SerialNumbers(&'static str),
+    /// This serial number already shipped for the article.
+    SerialShipped(String),
 }
 
 fn reject(rule: Rejected) -> Error {
@@ -66,12 +80,21 @@ struct ShipmentKey {
 }
 
 /// One line of a shipment command.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ShippedQuantity {
     #[serde(with = "uuid::serde::hyphenated")]
     pub line_id: Uuid,
     pub quantity: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serial_numbers: Vec<String>,
+}
+
+/// A serial number as entered: trimmed, 1 to 64 characters, no control characters.
+pub(crate) fn serial_number(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty() && value.chars().count() <= 64 && !value.chars().any(char::is_control))
+        .then(|| value.to_owned())
 }
 
 /// One shipped line: this shipment's quantity, the line's running total and what it ordered.
@@ -85,6 +108,8 @@ struct ShipmentLine {
     quantity: i32,
     shipped_total: i32,
     ordered: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    serial_numbers: Vec<String>,
 }
 
 /// A recorded shipment with its outbox event.
@@ -145,6 +170,8 @@ pub(crate) struct Command {
     pub lines: Vec<ShippedQuantity>,
     /// The actor's display name from the token, recorded with the shipment.
     pub actor_name: Option<String>,
+    /// The SKUs among the shipped lines that Master Data marks serial-numbered.
+    pub serial_numbered: BTreeSet<String>,
 }
 
 /// What may ship from a reservation row: its line, what is still to ship, what is reserved and
@@ -437,7 +464,13 @@ async fn ship_once(
         if shipped.quantity > line.reserved {
             return Err(reject(Rejected::OverShipment));
         }
+        serials_match(
+            command.serial_numbered.contains(&line.sku),
+            shipped.quantity,
+            &shipped.serial_numbers,
+        )?;
         book_out(session, db, scope, row, &line, shipped.quantity).await?;
+        claim_serial_numbers(session, db, command, &line, &shipped.serial_numbers).await?;
         lines.push(ShipmentLine {
             line_id: line.line_id,
             sku: line.sku.clone(),
@@ -445,6 +478,7 @@ async fn ship_once(
             quantity: shipped.quantity,
             shipped_total: line.shipped + shipped.quantity,
             ordered: line.ordered(),
+            serial_numbers: shipped.serial_numbers.clone(),
         });
     }
     let number = next_number(session, db, scope).await?;
@@ -469,6 +503,7 @@ async fn ship_once(
                             .ok_or_else(|| reject(Rejected::Inconsistent))?,
                         shipped_total: pieces(line.shipped_total)
                             .ok_or_else(|| reject(Rejected::Inconsistent))?,
+                        serial_numbers: line.serial_numbers.clone(),
                     })
                 })
                 .collect::<Result<_>>()?,
@@ -499,6 +534,66 @@ async fn ship_once(
         .await
         .map_err(stock_admission::retry_first_write)?;
     Ok((shipment, true))
+}
+
+/// A serial-numbered article ships one number per unit; any other article ships none.
+fn serials_match(serial_numbered: bool, quantity: i32, serials: &[String]) -> Result<()> {
+    let rule = match (serial_numbered, serials.len()) {
+        (false, 0) => return Ok(()),
+        (false, _) => "This article has no serial numbers",
+        (true, given) if usize::try_from(quantity).is_ok_and(|units| units == given) => {
+            return Ok(());
+        }
+        (true, _) => "Enter one serial number per unit",
+    };
+    Err(reject(Rejected::SerialNumbers(rule)))
+}
+
+/// Records each serial number of a line once per article; a number shipped before refuses the
+/// shipment.
+async fn claim_serial_numbers(
+    session: &mut ClientSession,
+    db: &Database,
+    command: &Command,
+    line: &OpenLine,
+    serials: &[String],
+) -> Result<()> {
+    let rows = db.collection::<Document>(SERIAL_NUMBERS);
+    for serial in serials {
+        let claimed = rows
+            .insert_one(doc! {
+                "_id": {
+                    "tenantId": command.scope.tenant.to_string(),
+                    "organizationId": command.scope.organization.to_string(),
+                    "sku": &line.sku,
+                    "serialNumber": serial,
+                },
+                "shipmentId": command.shipment_id.to_string(),
+                "salesOrderId": command.order_id.to_string(),
+                "lineId": line.line_id.to_string(),
+                "shippedAt": DateTime::now(),
+            })
+            .session(&mut *session)
+            .await;
+        match claimed {
+            Ok(_) => {}
+            Err(error) if duplicate(&error) => {
+                return Err(reject(Rejected::SerialShipped(serial.clone())));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn duplicate(error: &Error) -> bool {
+    use mongodb::error::{ErrorKind, WriteFailure};
+    !error.contains_label("TransientTransactionError")
+        && match &*error.kind {
+            ErrorKind::Command(error) => error.code == 11000,
+            ErrorKind::Write(WriteFailure::WriteError(error)) => error.code == 11000,
+            _ => false,
+        }
 }
 
 /// The recorded shipments of one order, oldest first.
@@ -601,6 +696,7 @@ mod tests {
             request: vec![ShippedQuantity {
                 line_id: Uuid::from_u128(6),
                 quantity: 2,
+                serial_numbers: vec!["SN-1".into(), "SN-2".into()],
             }],
             lines: vec![ShipmentLine {
                 line_id: Uuid::from_u128(6),
@@ -609,6 +705,7 @@ mod tests {
                 quantity: 2,
                 shipped_total: 3,
                 ordered: 5,
+                serial_numbers: vec!["SN-1".into(), "SN-2".into()],
             }],
             shipped_at: DateTime::from_millis(0),
             message_id: Uuid::from_u128(7),
@@ -632,11 +729,45 @@ mod tests {
         let view = serde_json::to_value(http::ShipmentView::of(&shipment).unwrap()).unwrap();
         assert_eq!(view["shipped_by"], Uuid::from_u128(5).to_string());
         assert_eq!(view["shipped_by_name"], "Sam Example");
-        // Shipments recorded before names were stored read as before.
+        assert_eq!(
+            view["lines"][0]["serial_numbers"],
+            serde_json::json!(["SN-1", "SN-2"])
+        );
+        // Shipments recorded before names and serial numbers were stored read as before.
         let mut old = stored;
         old.remove("actorName").unwrap();
+        for field in ["request", "lines"] {
+            for line in old.get_array_mut(field).unwrap() {
+                line.as_document_mut()
+                    .unwrap()
+                    .remove("serialNumbers")
+                    .unwrap();
+            }
+        }
         let old = bson::from_document::<Shipment>(old).unwrap();
         let view = serde_json::to_value(http::ShipmentView::of(&old).unwrap()).unwrap();
         assert!(view.get("shipped_by_name").is_none());
+        assert!(view["lines"][0].get("serial_numbers").is_none());
+    }
+
+    #[test]
+    fn serial_numbers_go_one_per_unit_with_serial_numbered_articles_only() {
+        let serials = |n: usize| (1..=n).map(|i| format!("SN-{i}")).collect::<Vec<_>>();
+        assert!(serials_match(true, 2, &serials(2)).is_ok());
+        assert!(serials_match(false, 2, &[]).is_ok());
+        for (numbered, given) in [(true, 1), (true, 3), (true, 0), (false, 2)] {
+            let error = serials_match(numbered, 2, &serials(given)).unwrap_err();
+            assert!(matches!(
+                error.get_custom::<Rejected>(),
+                Some(Rejected::SerialNumbers(_))
+            ));
+        }
+        assert_eq!(
+            serial_number("  M-2026-001 ").as_deref(),
+            Some("M-2026-001")
+        );
+        for bad in ["", "   ", "A\nB", &"x".repeat(65)] {
+            assert_eq!(serial_number(bad), None, "{bad:?}");
+        }
     }
 }

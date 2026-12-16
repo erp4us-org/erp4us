@@ -4,7 +4,8 @@
 //! Inventory books a shipment out of reserved stock and publishes
 //! `inventory.event.shipment.recorded.v1` from its outbox. Sales keeps each shipment on its
 //! order once (by shipment ID), so a repeated delivery changes nothing; the order then shows
-//! shipped and open quantities per line and takes no further change or cancellation.
+//! shipped and open quantities per line and takes no further change or cancellation. Serial
+//! numbers of serial-numbered articles (schema 1.1.0) are kept for the delivery note.
 use crate::{
     READ, Sales,
     domain::{Shipment, ShippedLine, delivery_note, render_delivery_note},
@@ -46,6 +47,9 @@ pub(crate) struct RecordedLine {
     product_revision: Option<String>,
     quantity: Quantity,
     shipped_total: Quantity,
+    /// One per unit of a serial-numbered article (schema 1.1.0).
+    #[serde(default)]
+    serial_numbers: Vec<String>,
 }
 
 /// `inventory.event.shipment.recorded.v1`.
@@ -81,6 +85,7 @@ impl ShipmentRecorded {
                     product_revision: line.product_revision.clone(),
                     quantity: line.quantity.clone(),
                     shipped_total: line.shipped_total.clone(),
+                    serial_numbers: line.serial_numbers.clone(),
                 })
                 .collect(),
         }
@@ -97,7 +102,7 @@ impl Contract for ShipmentRecorded {
     };
     const SCHEMA_VERSION: &'static str = "1.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
-    const SCHEMA_SUPPORT: &'static str = "=1.0.0";
+    const SCHEMA_SUPPORT: &'static str = ">=1.0.0, <1.2.0";
     const DELIVERY: Delivery = Delivery::JetStream(STREAM);
 
     fn validate(&self) -> Result<(), Error> {

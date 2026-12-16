@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.6.0
+  version: 1.7.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -1286,7 +1286,9 @@ paths:
         Requires inventory.reservation.read in the verified organization. Per open line of a
         confirmed Sales order: what it ordered, what shipped, what is reserved and ready to ship
         and what still waits for stock; and every shipment of the order, oldest first. Lines
-        released by an order change or cancellation are left out. A read only.
+        released by an order change or cancellation are left out. serial_numbered marks lines
+        whose article ships with one serial number per unit, as Master Data says (left out when
+        Master Data does not answer). A read only.
       responses:
         '200':
           description: The order's shipments in the authorized scope.
@@ -1311,6 +1313,11 @@ paths:
         conflict (409). Sales learns the shipment from inventory.event.shipment.recorded.v1 and
         prints the delivery note. command_id is the shipment ID: a retry by the same actor with
         the same lines returns the recorded shipment (200); different lines are a conflict.
+        An article Master Data marks serial_numbered ships with serial_numbers, one per unit
+        (trimmed, 1-64 characters, unique within the shipment); other articles ship without
+        (problem+json 422 with the rule). A serial number that already shipped for the same
+        article is a conflict (problem+json 409). Master Data is read with the caller's token,
+        so the caller also needs master-data.article.read.
       requestBody:
         required: true
         content:
@@ -1331,8 +1338,8 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing shipment grant or no actor }
         '404': { description: No confirmed lines of this order in the authorized scope }
-        '409': { description: 'The order is cancelled or waits for a change, a line is held by warehouse work, or command_id was used for other lines' }
-        '422': { description: 'More than is reserved for a line, or a line not on the order' }
+        '409': { description: 'The order is cancelled or waits for a change, a line is held by warehouse work, command_id was used for other lines, or a serial number already shipped for the article' }
+        '422': { description: 'More than is reserved for a line, a line not on the order, or serial numbers that do not match the article' }
         '503': { description: 'Inventory storage unavailable, busy or stored rows inconsistent' }
   /v1/inventory/article-stock:
     get:
@@ -2417,6 +2424,8 @@ components:
             properties:
               line_id: { $ref: '#/components/schemas/CanonicalId' }
               quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
+              serial_numbers: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/SerialNumber' }, description: One per unit of a serial-numbered article. }
+    SerialNumber: { type: string, minLength: 1, maxLength: 64 }
     DeliveryNoteNumber: { type: string, pattern: '^DN-[0-9]{8}$' }
     Shipment:
       type: object
@@ -2444,6 +2453,7 @@ components:
               quantity: { $ref: '#/components/schemas/ReceivedQuantity', description: Shipped now. }
               shipped_total: { $ref: '#/components/schemas/ReceivedQuantity', description: Shipped for the line so far. }
               ordered: { $ref: '#/components/schemas/ReceivedQuantity' }
+              serial_numbers: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/SerialNumber' }, description: Shipped now; only for a serial-numbered article. }
     SalesOrderShipments:
       type: object
       additionalProperties: false
@@ -2465,6 +2475,7 @@ components:
               shipped: { $ref: '#/components/schemas/ReceiptQuantity' }
               ready: { $ref: '#/components/schemas/ReceiptQuantity', description: Reserved for the line; this much can ship now. }
               outstanding: { $ref: '#/components/schemas/ReceiptQuantity', description: Still waiting for stock. }
+              serial_numbered: { type: boolean, enum: [true], description: Ship one serial number per unit. }
         shipments: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/Shipment' } }
     ArticleStock:
       type: object

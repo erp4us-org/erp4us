@@ -1,0 +1,90 @@
+//! Which shipped articles are serial-numbered, as Master Data says, read with the caller's
+//! token and scope. An SKU Master Data does not know (a Manufacturing product) has no serial
+//! numbers.
+use crate::owner_http;
+use axum::http::{HeaderMap, StatusCode, header};
+use erp4us_identity::Scope;
+use erp4us_owner_http::{
+    Method, Request, Scope as OwnerScope,
+    hyper_transport::{JsonResponseError, check_no_store_json_response},
+};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use serde::Deserialize;
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+const MASTER_DATA: (&str, &str) = ("master-data:8080", "master-data");
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const PARALLEL_LOOKUPS: usize = 8;
+
+/// The parts of a Master Data Article Inventory reads.
+#[derive(Deserialize)]
+struct Article {
+    #[serde(with = "uuid::serde::hyphenated")]
+    tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    organization_id: Uuid,
+    sku: String,
+    #[serde(default)]
+    commercial: Option<Commercial>,
+}
+
+#[derive(Deserialize)]
+struct Commercial {
+    #[serde(default)]
+    serial_numbered: bool,
+}
+
+/// The SKUs among `skus` whose units ship with serial numbers.
+pub(super) async fn serial_numbered(
+    headers: &HeaderMap,
+    scope: Scope,
+    skus: BTreeSet<String>,
+) -> Result<BTreeSet<String>, StatusCode> {
+    if skus.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let scope = OwnerScope {
+        tenant_id: scope.tenant,
+        organization_id: scope.organization,
+    };
+    let peer = owner_http::peer(MASTER_DATA.0, MASTER_DATA.1)?;
+    let peer = &peer;
+    let found = stream::iter(skus)
+        .map(|sku| async move {
+            let request = Request {
+                method: Method::Get,
+                path: "/v1/articles:find-by-sku".into(),
+                query: Some(serde_json::json!({ "sku": &sku })),
+                body: None,
+            };
+            let reply = peer
+                .send(bearer, scope, request, MAX_RESPONSE_BYTES, &[200])
+                .await;
+            match check_no_store_json_response::<Article>(reply, MAX_RESPONSE_BYTES, &[200]) {
+                Ok(article) => numbered(article, scope, &sku).map(|yes| yes.then_some(sku)),
+                Err(JsonResponseError::Status(404)) => Ok(None),
+                Err(JsonResponseError::Status(401)) => Err(StatusCode::UNAUTHORIZED),
+                Err(JsonResponseError::Status(403)) => Err(StatusCode::FORBIDDEN),
+                Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            }
+        })
+        .buffer_unordered(PARALLEL_LOOKUPS)
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok(found.into_iter().flatten().collect())
+}
+
+fn numbered(article: Article, scope: OwnerScope, sku: &str) -> Result<bool, StatusCode> {
+    if (article.tenant_id, article.organization_id) != (scope.tenant_id, scope.organization_id)
+        || article.sku != sku
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(article
+        .commercial
+        .is_some_and(|commercial| commercial.serial_numbered))
+}

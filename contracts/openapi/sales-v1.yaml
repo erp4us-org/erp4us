@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 4.4.0
+  version: 4.5.0
   description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities for goods and hours (H, two decimals) for Master Data services, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA) or per hour, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every goods line; service lines are never reserved or shipped and are marked done in Sales instead. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
@@ -1369,6 +1369,7 @@ components:
                     product_revision: { oneOf: [{ type: string }, { type: 'null' }] }
                     quantity: { $ref: '#/components/schemas/LineQuantity', description: Delivered with this shipment. }
                     shipped_total: { $ref: '#/components/schemas/LineQuantity', description: Delivered for the line so far. }
+                    serial_numbers: { type: array, maxItems: 200, items: { type: string, minLength: 1, maxLength: 64 }, description: Serial numbers of a serial-numbered article, printed on the delivery note. }
     DeliveryDate:
       description: Requested delivery date for the whole order (ISO calendar date); set at conversion or by a change, never in the past when set.
       type: string
