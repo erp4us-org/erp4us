@@ -971,10 +971,10 @@ components:
         unit_price: { $ref: '#/components/schemas/QuotationUnitPrice' }
         discount_percent: { $ref: '#/components/schemas/DiscountPercent' }
         net:
-          description: 'quantity × unit_price / per × (1 − discount_percent / 100), computed exactly and rounded once, half-even, to the currency''s minor digits.'
+          description: 'quantity × unit_price / per × (1 − discount_percent / 100), computed exactly and rounded once, half-up (ties away from zero), to the currency''s minor digits. Saved quotations and orders keep their amounts.'
           $ref: '#/components/schemas/Money'
     QuotationOffer:
-      description: 'One customer, one currency and 1 to 50 priced lines. Each line net is rounded once (half-even). subtotal is the exact sum of the line nets. A document discount amount is subtotal × percent / 100, rounded once (half-even); total = subtotal − discount.amount. Quotations stored with a single line read in this shape with subtotal = total.'
+      description: 'One customer, one currency and 1 to 50 priced lines. Each line net is rounded once (half-up, ties away from zero). subtotal is the exact sum of the line nets. A document discount amount is subtotal × percent / 100, rounded once (half-up); total = subtotal − discount.amount. Quotations stored with a single line read in this shape with subtotal = total.'
       type: object
       required: [customer, lines, currency, subtotal, total]
       properties:
@@ -1386,7 +1386,7 @@ components:
         unit_price: { $ref: '#/components/schemas/QuotationUnitPrice' }
         discount_percent: { $ref: '#/components/schemas/DiscountPercent' }
         net:
-          description: 'quantity × unit_price / per × (1 − discount_percent / 100), rounded once (half-even) to the currency''s minor digits.'
+          description: 'quantity × unit_price / per × (1 − discount_percent / 100), rounded once (half-up, ties away from zero) to the currency''s minor digits.'
           $ref: '#/components/schemas/Money'
         shipment_terms:
           const: ship-complete

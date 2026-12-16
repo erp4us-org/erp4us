@@ -2729,7 +2729,11 @@ components:
         name: { type: string, minLength: 1, maxLength: 200 }
         quantity: { $ref: '#/components/schemas/CountQuantity' }
         unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
-        net: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
+        net:
+          description: >
+            quantity × unit_price / per, computed exactly and rounded once, half-up (ties away from zero),
+            to the currency's minor digits. Kept on the purchase order as proposed; never recalculated.
+          $ref: '../schemas/business-values-v1.json#/$defs/Money'
         lead_time_days: { type: integer, minimum: 0, maximum: 365 }
         supplier_article_number:
           description: >
