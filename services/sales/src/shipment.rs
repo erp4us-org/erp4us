@@ -8,7 +8,7 @@
 //! numbers of serial-numbered articles (schema 1.1.0) are kept for the delivery note.
 use crate::{
     READ, Sales,
-    domain::{Shipment, ShippedLine, delivery_note, render_delivery_note},
+    domain::{Serial, Shipment, ShippedLine, delivery_note, render_delivery_note},
     required, scope, storage,
     store::{Shipped, Store},
 };
@@ -49,7 +49,14 @@ pub(crate) struct RecordedLine {
     shipped_total: Quantity,
     /// One per unit of a serial-numbered article (schema 1.1.0).
     #[serde(default)]
-    serial_numbers: Vec<String>,
+    serials: Vec<RecordedSerial>,
+}
+
+/// One shipped unit by its serial number.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RecordedSerial {
+    serial_number: String,
 }
 
 /// `inventory.event.shipment.recorded.v1`.
@@ -85,7 +92,13 @@ impl ShipmentRecorded {
                     product_revision: line.product_revision.clone(),
                     quantity: line.quantity.clone(),
                     shipped_total: line.shipped_total.clone(),
-                    serial_numbers: line.serial_numbers.clone(),
+                    serials: line
+                        .serials
+                        .iter()
+                        .map(|serial| Serial {
+                            serial_number: serial.serial_number.clone(),
+                        })
+                        .collect(),
                 })
                 .collect(),
         }

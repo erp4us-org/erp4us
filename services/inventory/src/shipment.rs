@@ -90,6 +90,24 @@ pub(crate) struct ShippedQuantity {
     pub serial_numbers: Vec<String>,
 }
 
+/// One shipped unit by its serial number; an object so later facts about the unit can join it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Serial {
+    pub serial_number: String,
+}
+
+impl Serial {
+    pub(crate) fn all(numbers: &[String]) -> Vec<Self> {
+        numbers
+            .iter()
+            .map(|number| Self {
+                serial_number: number.clone(),
+            })
+            .collect()
+    }
+}
+
 /// A serial number as entered: trimmed, 1 to 64 characters, no control characters.
 pub(crate) fn serial_number(value: &str) -> Option<String> {
     let value = value.trim();
@@ -109,7 +127,7 @@ struct ShipmentLine {
     shipped_total: i32,
     ordered: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    serial_numbers: Vec<String>,
+    serials: Vec<Serial>,
 }
 
 /// A recorded shipment with its outbox event.
@@ -478,7 +496,7 @@ async fn ship_once(
             quantity: shipped.quantity,
             shipped_total: line.shipped + shipped.quantity,
             ordered: line.ordered(),
-            serial_numbers: shipped.serial_numbers.clone(),
+            serials: Serial::all(&shipped.serial_numbers),
         });
     }
     let number = next_number(session, db, scope).await?;
@@ -503,7 +521,7 @@ async fn ship_once(
                             .ok_or_else(|| reject(Rejected::Inconsistent))?,
                         shipped_total: pieces(line.shipped_total)
                             .ok_or_else(|| reject(Rejected::Inconsistent))?,
-                        serial_numbers: line.serial_numbers.clone(),
+                        serials: line.serials.clone(),
                     })
                 })
                 .collect::<Result<_>>()?,
@@ -705,7 +723,7 @@ mod tests {
                 quantity: 2,
                 shipped_total: 3,
                 ordered: 5,
-                serial_numbers: vec!["SN-1".into(), "SN-2".into()],
+                serials: Serial::all(&["SN-1".into(), "SN-2".into()]),
             }],
             shipped_at: DateTime::from_millis(0),
             message_id: Uuid::from_u128(7),
@@ -730,24 +748,21 @@ mod tests {
         assert_eq!(view["shipped_by"], Uuid::from_u128(5).to_string());
         assert_eq!(view["shipped_by_name"], "Sam Example");
         assert_eq!(
-            view["lines"][0]["serial_numbers"],
-            serde_json::json!(["SN-1", "SN-2"])
+            view["lines"][0]["serials"],
+            serde_json::json!([{"serial_number": "SN-1"}, {"serial_number": "SN-2"}])
         );
         // Shipments recorded before names and serial numbers were stored read as before.
         let mut old = stored;
         old.remove("actorName").unwrap();
-        for field in ["request", "lines"] {
+        for (field, key) in [("request", "serialNumbers"), ("lines", "serials")] {
             for line in old.get_array_mut(field).unwrap() {
-                line.as_document_mut()
-                    .unwrap()
-                    .remove("serialNumbers")
-                    .unwrap();
+                line.as_document_mut().unwrap().remove(key).unwrap();
             }
         }
         let old = bson::from_document::<Shipment>(old).unwrap();
         let view = serde_json::to_value(http::ShipmentView::of(&old).unwrap()).unwrap();
         assert!(view.get("shipped_by_name").is_none());
-        assert!(view["lines"][0].get("serial_numbers").is_none());
+        assert!(view["lines"][0].get("serials").is_none());
     }
 
     #[test]

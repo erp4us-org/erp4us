@@ -1369,7 +1369,15 @@ components:
                     product_revision: { oneOf: [{ type: string }, { type: 'null' }] }
                     quantity: { $ref: '#/components/schemas/LineQuantity', description: Delivered with this shipment. }
                     shipped_total: { $ref: '#/components/schemas/LineQuantity', description: Delivered for the line so far. }
-                    serial_numbers: { type: array, maxItems: 200, items: { type: string, minLength: 1, maxLength: 64 }, description: Serial numbers of a serial-numbered article, printed on the delivery note. }
+                    serials:
+                      type: array
+                      maxItems: 200
+                      description: One per unit of a serial-numbered article, printed on the delivery note.
+                      items:
+                        type: object
+                        required: [serial_number]
+                        properties:
+                          serial_number: { type: string, minLength: 1, maxLength: 64 }
     DeliveryDate:
       description: Requested delivery date for the whole order (ISO calendar date); set at conversion or by a change, never in the past when set.
       type: string

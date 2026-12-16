@@ -1,5 +1,5 @@
 //! The shipment event Inventory publishes and one step of its relay.
-use super::{MAX_LINES, MAX_PIECES, MAX_SERIAL_NUMBERS, serial_number};
+use super::{MAX_LINES, MAX_PIECES, MAX_SERIAL_NUMBERS, Serial, serial_number};
 use crate::values::counted;
 use erp4us_messaging::{
     Actor, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer, Route, Scope, Version,
@@ -42,7 +42,7 @@ pub(crate) struct ShippedLine {
     pub shipped_total: Quantity,
     /// One per unit of a serial-numbered article (schema 1.1.0); absent otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub serial_numbers: Vec<String>,
+    pub serials: Vec<Serial>,
 }
 
 /// `inventory.event.shipment.recorded.v1`.
@@ -72,7 +72,10 @@ impl Contract for ShipmentRecorded {
 
     fn validate(&self) -> Result<(), Error> {
         let lines = &self.lines;
-        let serials = lines.iter().flat_map(|line| &line.serial_numbers);
+        let serials = lines
+            .iter()
+            .flat_map(|line| &line.serials)
+            .map(|serial| &serial.serial_number);
         let distinct = serials
             .clone()
             .collect::<std::collections::BTreeSet<_>>()
@@ -96,9 +99,9 @@ impl Contract for ShipmentRecorded {
                         .all(|other| other.line_id != line.line_id)
                     && valid_item(&line.sku, line.product_revision.as_deref())
                     && quantity.zip(total).is_some_and(|(q, t)| q <= t)
-                    && (line.serial_numbers.is_empty()
+                    && (line.serials.is_empty()
                         || quantity.and_then(|q| usize::try_from(q).ok())
-                            == Some(line.serial_numbers.len()))
+                            == Some(line.serials.len()))
             });
         if valid {
             Ok(())
@@ -201,7 +204,7 @@ mod tests {
                 product_revision: Some("A".into()),
                 quantity: quantity("2"),
                 shipped_total: quantity("3"),
-                serial_numbers: Vec::new(),
+                serials: Vec::new(),
             }],
         };
         let event = recorded(scope, payload.clone()).unwrap();
@@ -220,9 +223,9 @@ mod tests {
         twice.lines.push(twice.lines[0].clone());
         assert!(recorded(scope, twice).is_err());
         let mut numbered = payload;
-        numbered.lines[0].serial_numbers = vec!["M-1".into(), "M-2".into()];
+        numbered.lines[0].serials = Serial::all(&["M-1".into(), "M-2".into()]);
         assert!(recorded(scope, numbered.clone()).is_ok());
-        numbered.lines[0].serial_numbers.pop();
+        numbered.lines[0].serials.pop();
         assert!(recorded(scope, numbered).is_err());
     }
 

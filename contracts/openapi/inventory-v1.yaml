@@ -2426,6 +2426,12 @@ components:
               quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
               serial_numbers: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/SerialNumber' }, description: One per unit of a serial-numbered article. }
     SerialNumber: { type: string, minLength: 1, maxLength: 64 }
+    ShippedSerial:
+      type: object
+      description: One shipped unit. An object so later facts about the unit can be added.
+      required: [serial_number]
+      properties:
+        serial_number: { $ref: '#/components/schemas/SerialNumber' }
     DeliveryNoteNumber: { type: string, pattern: '^DN-[0-9]{8}$' }
     Shipment:
       type: object
@@ -2453,7 +2459,7 @@ components:
               quantity: { $ref: '#/components/schemas/ReceivedQuantity', description: Shipped now. }
               shipped_total: { $ref: '#/components/schemas/ReceivedQuantity', description: Shipped for the line so far. }
               ordered: { $ref: '#/components/schemas/ReceivedQuantity' }
-              serial_numbers: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/SerialNumber' }, description: Shipped now; only for a serial-numbered article. }
+              serials: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/ShippedSerial' }, description: 'Shipped now, one per unit; only for a serial-numbered article.' }
     SalesOrderShipments:
       type: object
       additionalProperties: false

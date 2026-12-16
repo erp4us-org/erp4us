@@ -338,7 +338,7 @@ def main():
     status, _, first = ship(order["id"], [(machine_line, 1), (spare_line, 8), (screw_line, 250)],
                             shipment_id=first_id, serials={machine_line: [f" {first_serial} "]})
     assert status == 201 and first["delivery_note_number"].startswith("DN-"), (status, first)
-    assert first["lines"][0]["serial_numbers"] == [first_serial], first
+    assert first["lines"][0]["serials"] == [{"serial_number": first_serial}], first
     machines, spares = booked_out(MACHINE, machines, 1), booked_out(SPARE, spares, 8)
     booked_out(SCREWS, screw_stock, 250)
     partly = eventually(lambda: sales_order(order["id"], "partly_shipped", 1), "partial shipment in Sales")

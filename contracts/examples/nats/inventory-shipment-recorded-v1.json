@@ -31,8 +31,10 @@
           "value": "2",
           "unit": "EA"
         },
-        "serialNumbers": [
-          "NM-2027-0042"
+        "serials": [
+          {
+            "serialNumber": "NM-2027-0042"
+          }
         ]
       }
     ]

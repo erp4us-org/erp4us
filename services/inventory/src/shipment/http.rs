@@ -87,7 +87,13 @@ struct ShipmentLineView {
     shipped_total: Quantity,
     ordered: Quantity,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    serial_numbers: Vec<String>,
+    serials: Vec<SerialView>,
+}
+
+/// One shipped unit by its serial number.
+#[derive(Debug, PartialEq, Serialize)]
+struct SerialView {
+    serial_number: String,
 }
 
 /// A recorded shipment: its delivery note number and what left per line.
@@ -123,7 +129,13 @@ impl ShipmentView {
                         quantity: pieces(line.quantity)?,
                         shipped_total: pieces(line.shipped_total)?,
                         ordered: pieces(line.ordered)?,
-                        serial_numbers: line.serial_numbers.clone(),
+                        serials: line
+                            .serials
+                            .iter()
+                            .map(|serial| SerialView {
+                                serial_number: serial.serial_number.clone(),
+                            })
+                            .collect(),
                     })
                 })
                 .collect::<Option<_>>()?,

@@ -38,8 +38,10 @@
           "value": "3",
           "unit": "EA"
         },
-        "serial_numbers": [
-          "NM-2027-0042"
+        "serials": [
+          {
+            "serial_number": "NM-2027-0042"
+          }
         ]
       }
     ]
@@ -120,8 +122,10 @@
               "value": "3",
               "unit": "EA"
             },
-            "serial_numbers": [
-              "NM-2027-0042"
+            "serials": [
+              {
+                "serial_number": "NM-2027-0042"
+              }
             ]
           }
         ]

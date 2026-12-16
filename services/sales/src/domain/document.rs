@@ -602,7 +602,11 @@ mod tests {
 
         // Serial numbers print under their line, wrapped to the article column.
         let mut numbered = shipments.clone();
-        numbered[1].lines[0].serial_numbers = (1..=2).map(|n| format!("NM-2027-{n:04}")).collect();
+        numbered[1].lines[0].serials = (1..=2)
+            .map(|n| crate::domain::Serial {
+                serial_number: format!("NM-2027-{n:04}"),
+            })
+            .collect();
         let note = delivery_note("SO-00000007", &order, &numbered, 1).unwrap();
         let text = String::from_utf8_lossy(&render_delivery_note(&note, None)).into_owned();
         assert!(text.contains("(S/N: NM-2027-0001, NM-2027-0002)"), "{text}");
