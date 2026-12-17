@@ -27,6 +27,7 @@ mod retrieval;
 mod shared_budget;
 mod support;
 mod typed;
+mod users;
 
 #[path = "../../../../../tests/integration/receipt_identity.rs"]
 mod identity_fixture;

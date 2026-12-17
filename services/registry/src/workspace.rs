@@ -51,6 +51,7 @@ struct Workspace {
     /// Each conversation's last typed result, for follow-up questions.
     memory: assistant::Memory,
     local: assistant::Local,
+    access: Option<Router>,
 }
 
 impl Workspace {
@@ -290,6 +291,7 @@ impl Grants {
             Catalog::StockPurchase,
             Catalog::QuotationMail,
             Catalog::PurchaseOrderMail,
+            Catalog::ManageUsers,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
@@ -424,6 +426,20 @@ async fn evaluate(
             &bearer,
         )
         .await?;
+        workspace.propose(grants.scope, &mut answer)?;
+        return Ok(Json(ResultBody::AssistantAnswer {
+            source: Source::Deterministic,
+            answer: Box::new(answer),
+        }));
+    }
+    if assistant_mode && let Some(change) = assistant::users::recognize(question) {
+        if !grants.catalog.contains(&Catalog::ManageUsers) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if goal.shortage_context.is_some() || warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut answer = assistant::users::prepare(change, &workspace, &grants, &bearer).await?;
         workspace.propose(grants.scope, &mut answer)?;
         return Ok(Json(ResultBody::AssistantAnswer {
             source: Source::Deterministic,
@@ -834,6 +850,9 @@ fn router(
         .map(Arc::new);
     let admin = admin::router(auth.clone(), model.clone(), runtime.map(|(file, _)| file));
     let state = Workspace {
+        access: access
+            .as_ref()
+            .map(|a| crate::access::routes(Some(a.clone()))),
         local: assistant::Local::new(auth.clone(), access, model.clone()),
         auth,
         owners,
@@ -843,7 +862,11 @@ fn router(
         proposals: proposal::Proposals::default(),
         memory: assistant::Memory::default(),
     };
-    Ok(Router::new()
+    Ok(goal_routes(state).merge(admin))
+}
+
+fn goal_routes(state: Workspace) -> Router {
+    Router::new()
         .route("/v1/workspace/goals", post(evaluate))
         .route(
             "/v1/workspace/proposals/{id}",
@@ -856,5 +879,4 @@ fn router(
         .route("/v1/admin/workspace-model-health", get(health))
         .layer(DefaultBodyLimit::max(2048))
         .with_state(Arc::new(state))
-        .merge(admin))
 }
