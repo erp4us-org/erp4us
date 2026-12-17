@@ -16,7 +16,7 @@ pub(crate) mod events;
 pub(crate) mod http;
 pub(crate) mod stock;
 
-use crate::{legacy_stock, preview, sales_order, stock_admission, values::count_unit};
+use crate::{preview, sales_order, stock_admission, values::count_unit};
 use erp4us_values::{Decimal, Quantity};
 use futures_util::{FutureExt, TryStreamExt};
 use mongodb::{
@@ -813,7 +813,7 @@ async fn book(
     }
     stock_admission::legacy(db, stock, session).await?;
     let balances = db.collection::<Document>("balances");
-    let mut balance = match balances
+    let balance = match balances
         .find_one(doc! {"_id": stock})
         .session(&mut *session)
         .await?
@@ -833,36 +833,14 @@ async fn book(
             balance
         }
     };
-    let version = match (
-        ArticleVersion::read(&balance, "articleVersion")?,
-        &line.article_version,
-    ) {
-        (Some(stored), Some(ordered)) if &stored != ordered => {
-            return Err(reject(Rejected::Conflict));
-        }
-        (Some(stored), None) => {
-            if stored.label != "v1.0" {
-                return Err(reject(Rejected::Conflict));
-            }
-            Some(stored)
-        }
-        (None, Some(ordered)) => {
-            // Only empty stock can take a release from the receipt. Older stock needs
-            // the explicit migration, never a guess based on a later purchase.
-            if balance.get_i32("onHand") != Ok(0) || balance.get_i32("available") != Ok(0) {
-                return Err(reject(Rejected::Conflict));
-            }
-            balance.insert("articleVersion", ordered.document());
-            Some(ordered.clone())
-        }
-        (stored, _) => stored,
-    };
+    let mut pool = stock::Pool::read(&balance)?;
+    let version = pool.receive(line.article_version.as_ref(), quantity)?;
     let served = serve(
         session,
         db,
         (scope.tenant, scope.organization),
         &balance,
-        quantity,
+        pool,
     )
     .await?;
     Ok((
@@ -889,7 +867,7 @@ pub(crate) struct Served {
     pub(crate) delivery_date: Option<String>,
 }
 
-/// Adds `received` pieces to the pool of `balance` and hands its free stock to the waiting
+/// Hands the free stock after a receipt or a release to the waiting
 /// Sales order lines: the earliest delivery date first, then the earliest reservation. The
 /// caller holds the pool's admission guard in `session`.
 pub(crate) async fn serve(
@@ -897,17 +875,11 @@ pub(crate) async fn serve(
     db: &Database,
     (tenant, organization): (Uuid, Uuid),
     balance: &Document,
-    received: i32,
+    mut pool: stock::Pool,
 ) -> Result<Vec<Served>> {
     let stock = balance
         .get_document("_id")
         .map_err(|_| reject(Rejected::Inconsistent))?;
-    let balances = db.collection::<Document>("balances");
-    let available = legacy_stock::available(balance).map_err(|_| reject(Rejected::Inconsistent))?;
-    let mut free = available
-        .checked_add(received)
-        .filter(|free| *free <= i32::MAX / 2)
-        .ok_or_else(|| reject(Rejected::OverReceipt))?;
     let rows: Vec<Document> = preview::reservations(db)
         .find(waiting_filter(stock, true))
         .limit(MAX_WAITING)
@@ -929,26 +901,27 @@ pub(crate) async fn serve(
     )
     .await?;
     let mut waiting = waiting_lines(&rows, &dates)?;
-    let version = ArticleVersion::read(balance, "articleVersion")?;
-    for candidate in &mut waiting {
-        let row = &rows[candidate.row];
-        let offered = ArticleVersion::read(row, "offeredVersion")?;
-        if !ArticleVersion::satisfies(version.as_ref(), offered.as_ref()) {
-            candidate.outstanding = 0;
-        } else if row.get_i32("reserved").is_ok_and(|n| n > 0)
-            && ArticleVersion::read(row, "articleVersion")? != version
-        {
-            return Err(reject(Rejected::Inconsistent));
-        }
-    }
+    priority(&mut waiting);
     let mut served = Vec::new();
-    for (index, take) in share(free, &mut waiting) {
-        let line_waiting = &waiting[index];
+    for line_waiting in waiting {
         let row = &rows[line_waiting.row];
+        let offered = ArticleVersion::read(row, "offeredVersion")?;
+        if pool.compatible(offered.as_ref()).1 == 0 {
+            continue;
+        }
         let reserved = row
             .get_i32("reserved")
             .map_err(|_| reject(Rejected::Inconsistent))?;
         let outstanding = line_waiting.outstanding;
+        let requested = reserved
+            .checked_add(outstanding)
+            .filter(|n| row.get_i32("requested") == Ok(*n))
+            .ok_or_else(|| reject(Rejected::Inconsistent))?;
+        let hold = pool.resize(row, requested)?;
+        let take = hold.reserved - reserved;
+        if take <= 0 || take > outstanding {
+            return Err(reject(Rejected::Inconsistent));
+        }
         let mut filter = doc! {"_id": row.get("_id")};
         for field in ["requested", "reserved", "outstanding"] {
             filter.insert(
@@ -957,15 +930,12 @@ pub(crate) async fn serve(
                     .map_err(|_| reject(Rejected::Inconsistent))?,
             );
         }
-        let mut set = doc! {
-            "reserved": reserved + take, "outstanding": outstanding - take,
+        let set = doc! {
+            "outstanding": outstanding - take,
             "updatedAt": DateTime::now(),
         };
-        if let Some(version) = &version {
-            set.insert("articleVersion", version.document());
-        }
         let result = preview::reservations(db)
-            .update_one(filter, doc! {"$set": set})
+            .update_one(filter, hold.update(set)?)
             .session(&mut *session)
             .await?;
         if result.matched_count != 1 {
@@ -973,7 +943,6 @@ pub(crate) async fn serve(
                 "reservation changed while serving waiting orders",
             ));
         }
-        free -= take;
         served.push(Served {
             sales_order_id: line_waiting.order_id,
             line_id: line_waiting.line_id,
@@ -981,27 +950,7 @@ pub(crate) async fn serve(
             delivery_date: line_waiting.delivery_date.clone(),
         });
     }
-    if free == available && received == 0 {
-        return Ok(served);
-    }
-    let mut set = doc! {"available": free};
-    if let Some(version) = version {
-        set.insert("articleVersion", version.document());
-    }
-    let mut update = doc! {"$set": set};
-    // A pool that tracks physical stock counts the goods on hand as well.
-    if balance.contains_key("onHand") && received != 0 {
-        update.insert("$inc", doc! {"onHand": received});
-    }
-    let result = balances
-        .update_one(doc! {"_id": stock, "available": available}, update)
-        .session(&mut *session)
-        .await?;
-    if result.matched_count != 1 {
-        return Err(Error::custom(
-            "stock balance changed while serving waiting orders",
-        ));
-    }
+    pool.save(session, db, balance).await?;
     Ok(served)
 }
 

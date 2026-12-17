@@ -92,6 +92,68 @@ impl Pool {
     pub(crate) fn compatible(&self, offered: Option<&ArticleVersion>) -> (Option<i32>, i32) {
         self.sum(|layer| ArticleVersion::satisfies(layer.version.as_ref(), offered))
     }
+
+    pub(super) fn receive(
+        &mut self,
+        ordered: Option<&ArticleVersion>,
+        quantity: i32,
+    ) -> Result<Option<ArticleVersion>> {
+        let conflict = || reject(Rejected::Conflict);
+        let (physical, free) = self.totals();
+        if quantity <= 0
+            || free.checked_add(quantity).is_none_or(|n| n > i32::MAX / 2)
+            || physical.is_some_and(|n| n.checked_add(quantity).is_none())
+        {
+            return Err(reject(Rejected::OverReceipt));
+        }
+        let first = self.0.first_mut().ok_or_else(conflict)?;
+        let version = match (&first.version, ordered) {
+            (None, None) => None,
+            (None, Some(version)) => {
+                // Never infer an existing balance from the latest purchase.
+                if physical != Some(0) {
+                    return Err(conflict());
+                }
+                first.version = Some(version.clone());
+                first.version.clone()
+            }
+            (Some(_), None) => Some(
+                self.0
+                    .iter()
+                    .filter_map(|layer| layer.version.as_ref())
+                    .find(|version| version.label == "v1.0")
+                    .ok_or_else(conflict)?
+                    .clone(),
+            ),
+            (Some(existing), Some(version)) => {
+                if existing.article_id != version.article_id
+                    || self
+                        .0
+                        .iter()
+                        .filter_map(|layer| layer.version.as_ref())
+                        .any(|v| (v.version_id == version.version_id) != (v.label == version.label))
+                {
+                    return Err(conflict());
+                }
+                Some(version.clone())
+            }
+        };
+        if let Some(layer) = self.0.iter_mut().find(|layer| layer.version == version) {
+            layer.available += quantity;
+            if let Some(n) = &mut layer.on_hand {
+                *n += quantity;
+            }
+        } else {
+            self.0.push(Layer {
+                version: version.clone(),
+                available: quantity,
+                on_hand: physical.map(|_| quantity),
+            });
+            self.0
+                .sort_by_key(|layer| layer.version.as_ref().and_then(ArticleVersion::numbers));
+        }
+        Ok(version)
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +168,25 @@ mod tests {
                 "versionId": Uuid::from_u128(id).to_string(), "label": label},
             "available": available, "onHand": available + 1,
         }
+    }
+
+    #[test]
+    fn receipts_keep_unidentified_stock_and_conflicting_releases_separate() {
+        let v1 = ArticleVersion::read(&layer(2, "v1.0", 0), "version")
+            .unwrap()
+            .unwrap();
+        let mut unknown = Pool::read(&doc! {"available": 0, "onHand": 1}).unwrap();
+        assert!(unknown.receive(Some(&v1), 2).is_err());
+        let mut pool = Pool::read(&doc! {"available": 0, "onHand": 0}).unwrap();
+        pool.receive(Some(&v1), 2).unwrap();
+        let mut other = v1.clone();
+        other.label = "v2.0".into();
+        assert!(pool.receive(Some(&other), 3).is_err());
+        other.version_id = Uuid::from_u128(3);
+        pool.receive(Some(&other), 3).unwrap();
+        assert_eq!(pool.receive(None, 1).unwrap(), Some(v1));
+        assert_eq!(pool.totals(), (Some(6), 6));
+        assert_eq!(pool.compatible(None), (Some(3), 3));
     }
 
     #[test]
