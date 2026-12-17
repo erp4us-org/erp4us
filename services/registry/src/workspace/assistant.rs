@@ -238,6 +238,7 @@ pub(super) struct Admission {
 
 /// What the caller asked, with identity and scope already verified by the gateway.
 pub(super) struct Request<'a> {
+    pub(super) progress: &'a super::events::Progress,
     pub(super) question: &'a str,
     pub(super) scope: Scope,
     pub(super) session: Uuid,
@@ -679,6 +680,10 @@ impl<P: ModelProvider> Assistant<P> {
                         return Err(Stop::Clarify(AssistantLimit));
                     }
                     if let Some(typed) = typed::find(&typed, &tool) {
+                        let running = request
+                            .progress
+                            .start(usage.tool_calls + 1, Some(&tool))
+                            .await;
                         let table = timeout_at(
                             deadline,
                             typed::run(
@@ -695,6 +700,7 @@ impl<P: ModelProvider> Assistant<P> {
                             StatusCode::UNPROCESSABLE_ENTITY => Stop::Clarify(ModelInvalid),
                             status => Stop::Status(status),
                         })?;
+                        running.done(Some(table.rows.len())).await;
                         usage.tool_calls += 1;
                         steps.push(lookup::step(steps.len() + 1, typed, &table));
                         tables.push((usage.tool_calls, table));
@@ -702,6 +708,10 @@ impl<P: ModelProvider> Assistant<P> {
                     }
                     let invocation = tools::validate(&tool, &arguments, &offered, &seen)
                         .map_err(|_| Stop::Clarify(ModelInvalid))?;
+                    let running = request
+                        .progress
+                        .start(usage.tool_calls + 1, Some(&tool))
+                        .await;
                     let (step, data) = timeout_at(
                         deadline,
                         perform(
@@ -716,6 +726,20 @@ impl<P: ModelProvider> Assistant<P> {
                     .await
                     .map_err(|_| Stop::Clarify(ModelTimedOut))?
                     .map_err(Stop::Status)?;
+                    let count = if quoted(&step) {
+                        data.get("passages")
+                            .and_then(Value::as_array)
+                            .map(|passages| {
+                                passages
+                                    .iter()
+                                    .filter_map(|p| p.get("document_id")?.as_str())
+                                    .collect::<std::collections::HashSet<_>>()
+                                    .len()
+                            })
+                    } else {
+                        data.get("matches").and_then(Value::as_array).map(Vec::len)
+                    };
+                    running.done(count).await;
                     // Ids that only appear in document text never become arguments.
                     if !quoted(&step) {
                         seen.record(&data);
@@ -740,10 +764,12 @@ impl<P: ModelProvider> Assistant<P> {
                         process::Language::guess(request.question),
                     );
                     run.steps = steps;
+                    let running = request.progress.start(usage.tool_calls + 1, None).await;
                     timeout_at(deadline, actions::prepare(command, &mut run))
                         .await
                         .map_err(|_| Stop::Clarify(ModelTimedOut))?
                         .map_err(Stop::Status)?;
+                    running.done(None).await;
                     let mut answer = run.finish();
                     usage.tool_calls = u8::try_from(answer.steps.len()).unwrap_or(u8::MAX);
                     answer.usage = usage;
