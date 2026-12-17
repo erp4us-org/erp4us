@@ -16,6 +16,7 @@
 //! stays equal to it; the line ordered `requested + shipped`. A line held by other warehouse
 //! work (admission, material plan, fulfillment) does not ship here.
 mod articles;
+pub(crate) mod changes;
 pub(crate) mod components;
 pub(crate) mod events;
 pub(crate) mod http;

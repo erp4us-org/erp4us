@@ -114,10 +114,11 @@ pub(crate) const TOOL: &str = "instance_components";
 pub(crate) fn spec() -> Spec {
     Spec {
         name: TOOL.into(),
-        description: "Known installed parts of a delivered unit by instance_id from delivered_instances. No rows means no recorded parts.".into(),
+        description: "Known parts of an instance from delivered_instances. At delivery by default; current=true includes service changes. No rows means no recorded parts.".into(),
         permission: "inventory.instance.read".into(),
         kind: "component".into(),
-        parameters: vec![Param::new("instance_id", ParamType::Id, "Delivered unit").required()],
+        parameters: vec![Param::new("instance_id", ParamType::Id, "Delivered unit").required(),
+            Param::new("current", ParamType::Boolean, "Include subsequent changes")],
         columns: vec![
             Column::new("article_id", "Article", ColumnType::Id),
             Column::new("version_id", "Version", ColumnType::Id),
@@ -143,7 +144,14 @@ pub(crate) async fn read(
         .await?;
     let mut rows = vec![];
     if let Some(instance) = instance {
-        for component in instance.components {
+        let parts = if args.get("current").and_then(Value::as_bool) == Some(true) {
+            super::changes::current(db, scope, id, instance.components)
+                .await?
+                .1
+        } else {
+            instance.components
+        };
+        for component in parts {
             let Value::Object(row) = serde_json::to_value(component).map_err(Error::custom)? else {
                 return Err(Error::custom("Invalid component"));
             };

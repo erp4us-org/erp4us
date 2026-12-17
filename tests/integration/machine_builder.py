@@ -8,6 +8,7 @@ customer buys a seeded machine, spare parts and screws at their Master Data sale
 are priced per 100 EA. No article has a Manufacturing product revision; Inventory keeps their stock
 without one. Commissioning is a service sold in hours: never reserved, bought or shipped, it is
 marked done on the order."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 import json
@@ -184,6 +185,37 @@ def sales_order(order_id, wanted, shipments):
     if fulfillment and fulfillment["status"] == wanted and len(fulfillment["shipments"]) == shipments:
         return order
     return None
+
+
+def service_history(record, component):
+    technician = "synthetic-service-technician"
+    path = f"/v1/inventory/instances/{record['instance_id']}/changes"
+    read = "/v1/assistant/tools/instance_components"
+    before = inventory(path, subject=technician)[2]
+    assert before["revision"] == 0 and before["items"] == []
+    assert before["current_components"] == before["delivered_components"] == [component]
+    remove = command(expected_revision=0, reason="Replace two worn fasteners",
+                     removed=[{**component, "quantity": each(2)}])
+    assert inventory(path, remove, subject=SHIPPER)[0] == 403
+    excessive = {**remove, "removed": [{**component, "quantity": each(5)}]}
+    assert inventory(path, excessive, subject=technician)[0] == 409
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: inventory(path, remove, subject=technician), range(2)))
+    assert sorted(result[0] for result in results) == [200, 201], results
+    first = results[0][2]
+    assert first == results[1][2] and first["revision"] == 1 and first["changed_by"] and first["changed_at"]
+    assert inventory(path, {**remove, "reason": "Other work"}, subject=technician)[0] == 409
+    assert inventory(path, {**remove, "command_id": str(uuid4())}, subject=technician)[0] == 409
+    fit = command(expected_revision=1, reason="Fit one replacement", installed=[{**component, "quantity": each(1)}])
+    status, _, second = inventory(path, fit, subject=technician)
+    assert status == 201 and second["revision"] == 2, second
+    assert inventory(path, remove, subject=technician)[2] == first
+    history = inventory(path, subject=technician)[2]
+    assert history["items"] == [first, second]
+    assert inventory(path + "?after_revision=1", subject=technician)[2]["items"] == [second]
+    assert inventory(read, record, subject=SHIPPER)[2]["rows"] == history["delivered_components"] == [component]
+    now = inventory(read, {**record, "current": True}, subject=SHIPPER)[2]
+    assert now["rows"] == history["current_components"] == [{**component, "quantity": each(3)}]
 
 
 def main():
@@ -453,6 +485,7 @@ def main():
     assert sales(payments, payment)[2] == receipt
     status, _, ledger = sales(payments)
     assert status == 200 and ledger["item"]["status"] == "paid" and ledger["payments"] == [receipt]
+    service_history(record, component)
     print(f"Machine builder scenario passed: {issued['quotation_number']} → {order_number}"
           f" → {len(created['purchase_orders'])} purchase orders → 3 receipts → 2 delivery notes"
           f" → {invoice['invoice_number']} paid")
