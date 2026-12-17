@@ -33,6 +33,8 @@ use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+mod initial;
+
 const VERSIONS: &str = "article_versions";
 const READ: &str = "master-data.article.read";
 /// Drafting and releasing a version is an Article lifecycle decision.
@@ -181,6 +183,10 @@ pub(crate) fn routes(auth: &Auth) -> Router<Store> {
     let permit = |permission| middleware::from_fn_with_state((auth.clone(), permission), authorize);
     let named = auth.clone();
     Router::new()
+        .route(
+            "/v1/articles:initial-versions",
+            get(initial::lookup).layer(permit(READ)),
+        )
         .route(
             "/v1/articles/{id}/versions",
             get(list).layer(permit(READ)).merge(
