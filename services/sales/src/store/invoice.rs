@@ -1,4 +1,5 @@
 use super::{Sequence, Store, after_timestamp, duplicate_key, order_filter, scoped};
+mod outbox;
 use crate::domain::{
     Status,
     invoice::{Billing, Invoice, Issue},
@@ -80,6 +81,12 @@ impl SavedInvoice {
 }
 
 pub(super) async fn indexes(db: &Database) -> Result<(), Error> {
+    db.collection::<SavedInvoice>("invoices")
+        .create_indexes(
+            ["pending", "payments.pending"]
+                .map(|field| IndexModel::builder().keys(doc! {(field):1}).build()),
+        )
+        .await?;
     let indexes = [
         "invoice.id",
         "invoice.invoice_number",
