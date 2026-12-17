@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 mod actions;
 mod documents;
+mod events;
 mod process;
 mod retrieval;
 mod shared_budget;
