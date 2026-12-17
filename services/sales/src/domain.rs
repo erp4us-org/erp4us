@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 mod change;
 mod document;
+pub(crate) mod einvoice;
 pub(crate) mod invoice;
 #[cfg(test)]
 pub(crate) use shipment::tests::shipment as shipment_fixture;

@@ -31,7 +31,45 @@ pub(crate) fn router() -> Router<Sales> {
         .route("/v1/sales/invoices/{id}", get(detail))
         .route("/v1/sales/invoices/by-number/{number}", get(by_number))
         .route("/v1/sales/invoices/{id}/pdf", get(pdf))
+        .route("/v1/sales/invoices/{id}/xml", get(xml))
         .layer(DefaultBodyLimit::max(16 * 1024))
+}
+
+async fn xml(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<(HeaderMap, String), StatusCode> {
+    let caller = scope(&app.auth, &headers, VIEW)?;
+    let invoice = app
+        .orders
+        .invoice(caller, id)
+        .await
+        .map_err(storage)?
+        .ok_or(StatusCode::NOT_FOUND)?
+        .invoice;
+    let seller = app
+        .orders
+        .printed_letterhead(caller, invoice.letterhead_revision)
+        .await
+        .map_err(storage)?
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let xml = crate::domain::einvoice::render(&invoice, &seller)
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let mut response = HeaderMap::new();
+    response.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    response.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::try_from(format!(
+            "attachment; filename=\"{}.xml\"",
+            invoice.invoice_number
+        ))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+    );
+    Ok((response, xml))
 }
 
 async fn pdf(
