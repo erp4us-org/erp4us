@@ -294,6 +294,7 @@ impl Grants {
             Catalog::QuotationMail,
             Catalog::PurchaseOrderMail,
             Catalog::ManageUsers,
+            Catalog::ConfirmationReview,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
@@ -453,6 +454,17 @@ async fn evaluate_goal(
         }
         let mut answer = assistant::users::prepare(change, &workspace, &grants, &bearer).await?;
         workspace.propose(grants.scope, &mut answer)?;
+        return Ok(Json(ResultBody::AssistantAnswer {
+            source: Source::Deterministic,
+            answer: Box::new(answer),
+        }));
+    }
+    if assistant_mode && let Some(review) = assistant::confirmation::recognize(question) {
+        if !grants.catalog.contains(&Catalog::ConfirmationReview) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let answer =
+            assistant::confirmation::review(review, &workspace.owners, &grants, &bearer).await?;
         return Ok(Json(ResultBody::AssistantAnswer {
             source: Source::Deterministic,
             answer: Box::new(answer),

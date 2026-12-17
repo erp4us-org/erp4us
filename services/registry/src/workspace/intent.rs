@@ -72,6 +72,7 @@ pub(super) enum Catalog {
     /// Prepare sending an issued purchase order to the supplier from the company mailbox.
     PurchaseOrderMail,
     ManageUsers,
+    ConfirmationReview,
 }
 
 /// What Procurement needs to propose a delivery date: the grants of the purchase proposal.
@@ -155,6 +156,7 @@ impl Catalog {
                 "master-data.partner.read",
             ],
             Self::ManageUsers => &[crate::access::MANAGE],
+            Self::ConfirmationReview => &["documents.mail.read", "procurement.purchase-order.read"],
             Self::PurchaseOrderMail => &[
                 "documents.mail.send",
                 "procurement.purchase-order.read",
@@ -209,6 +211,7 @@ impl Catalog {
             | Self::StockPurchase
             | Self::QuotationMail
             | Self::ManageUsers
+            | Self::ConfirmationReview
             | Self::PurchaseOrderMail => None,
         }
     }
