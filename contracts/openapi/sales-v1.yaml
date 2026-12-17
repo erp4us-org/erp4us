@@ -1,11 +1,30 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 4.7.0
+  version: 4.8.0
   description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities for goods and hours (H, two decimals) for Master Data services, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA) or per hour, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every goods line; service lines are never reserved or shipped and are marked done in Sales instead. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
 paths:
+  /v1/sales/invoices/{id}/pdf:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    get:
+      operationId: printSalesInvoice
+      description: Requires sales.invoice.read. Prints the issued snapshot and its saved letterhead revision. Documents uses this route for printable sales-invoice mail attachments.
+      responses:
+        '200':
+          description: Invoice PDF
+          content:
+            application/pdf:
+              schema: {type: string, format: binary}
+        '400': {description: Invalid scope or ID}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such invoice}
+        '503': {description: Storage unavailable}
   /v1/sales/invoices:
     parameters:
       - $ref: '#/components/parameters/Tenant'

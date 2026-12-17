@@ -11,7 +11,7 @@ use axum::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,45 @@ pub(crate) fn router() -> Router<Sales> {
             get(payments).post(record),
         )
         .route("/v1/sales/invoices/{id}", get(detail))
+        .route("/v1/sales/invoices/{id}/pdf", get(pdf))
         .layer(DefaultBodyLimit::max(16 * 1024))
+}
+
+async fn pdf(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+    let caller = scope(&app.auth, &headers, VIEW)?;
+    let invoice = app
+        .orders
+        .invoice(caller, id)
+        .await
+        .map_err(storage)?
+        .ok_or(StatusCode::NOT_FOUND)?
+        .invoice;
+    let profile = app
+        .orders
+        .printed_letterhead(caller, invoice.letterhead_revision)
+        .await
+        .map_err(storage)?;
+    let mut response = HeaderMap::new();
+    response.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    response.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::try_from(format!(
+            "inline; filename=\"{}.pdf\"",
+            invoice.invoice_number
+        ))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+    );
+    Ok((
+        response,
+        crate::domain::render_invoice(&invoice, profile.as_ref()),
+    ))
 }
 
 #[derive(Deserialize)]
