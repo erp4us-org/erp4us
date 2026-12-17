@@ -244,10 +244,14 @@ struct CurrentVersion {
 }
 
 /// `v1.1`: a short label Procurement can print.
-fn valid_label(label: &str) -> bool {
-    (2..=16).contains(&label.len())
-        && label.starts_with('v')
-        && label[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+pub(super) fn valid_label(label: &str) -> bool {
+    let Some((line, order)) = label.strip_prefix('v').and_then(|v| v.split_once('.')) else {
+        return false;
+    };
+    let (Ok(line), Ok(order)) = (line.parse::<u32>(), order.parse::<u32>()) else {
+        return false;
+    };
+    label.len() <= 16 && line > 0 && label == format!("v{line}.{order}")
 }
 
 #[derive(Deserialize)]

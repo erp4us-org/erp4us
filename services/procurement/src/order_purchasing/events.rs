@@ -60,6 +60,16 @@ fn unique<T: PartialEq>(ids: impl Iterator<Item = T> + Clone) -> bool {
         .all(|(index, id)| ids.clone().take(index).all(|other| other != id))
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IssuedVersion {
+    #[serde(with = "uuid::serde::hyphenated")]
+    article_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    version_id: Uuid,
+    label: String,
+}
+
 /// One line of an issued purchase order: what Inventory expects to receive.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -68,6 +78,8 @@ pub(crate) struct IssuedLine {
     pub line_id: Uuid,
     pub sku: String,
     pub product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<IssuedVersion>,
     pub quantity: Pieces,
 }
 
@@ -79,6 +91,15 @@ impl IssuedLine {
             line_id: line.line_id,
             sku: part.sku.clone(),
             product_revision: part.product_revision.clone(),
+            article_version: line
+                .line
+                .article_version
+                .as_ref()
+                .map(|version| IssuedVersion {
+                    article_id: version.article_id,
+                    version_id: version.version_id,
+                    label: version.label.clone(),
+                }),
             quantity: line.line.quantity,
         })
     }
@@ -125,7 +146,7 @@ fn valid_number(number: &str) -> bool {
 }
 
 macro_rules! contract {
-    ($name:ty, $domain:literal, $resource:literal, $action:literal, |$payload:ident| $valid:expr) => {
+    ($name:ty, $domain:literal, $resource:literal, $action:literal, $version:literal, |$payload:ident| $valid:expr) => {
         impl Contract for $name {
             const ROUTE: Route<'static> = Route {
                 layer: Layer::Business,
@@ -134,9 +155,9 @@ macro_rules! contract {
                 resource: $resource,
                 action: $action,
             };
-            const SCHEMA_VERSION: &'static str = "1.0.0";
+            const SCHEMA_VERSION: &'static str = $version;
             const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
-            const SCHEMA_SUPPORT: &'static str = "=1.0.0";
+            const SCHEMA_SUPPORT: &'static str = concat!("=", $version);
             const DELIVERY: Delivery = Delivery::JetStream(STREAM);
 
             fn validate(&self) -> Result<(), Error> {
@@ -156,6 +177,7 @@ contract!(
     "procurement",
     "purchase-order",
     "issued",
+    "1.1.0",
     |event| {
         !event.purchase_order_id.is_nil()
             && event.sales_order_id.is_none_or(|id| !id.is_nil())
@@ -169,6 +191,11 @@ contract!(
                 !line.line_id.is_nil()
                     && valid_sku(&line.sku)
                     && valid_revision(line.product_revision.as_deref())
+                    && line.article_version.as_ref().is_none_or(|version| {
+                        !version.article_id.is_nil()
+                            && !version.version_id.is_nil()
+                            && super::owners::valid_label(&version.label)
+                    })
                     && line.quantity.0 > 0
             })
     }
@@ -179,6 +206,7 @@ contract!(
     "procurement",
     "purchase-order",
     "amended",
+    "1.1.0",
     |event| event.0.revision >= 3
         && event.0.validate().is_ok()
         && event
@@ -193,6 +221,7 @@ contract!(
     "procurement",
     "purchase-order",
     "cancelled",
+    "1.0.0",
     |event| {
         !event.purchase_order_id.is_nil()
             && valid_number(&event.purchase_order_number)
@@ -256,8 +285,43 @@ pub(crate) fn cancelled(
     envelope(scope, actor, payload)
 }
 
+// The relay must publish pending events with their original declared schema.
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+struct Legacy<T>(T);
+
+contract!(
+    Legacy<PurchaseOrderIssued>,
+    "procurement",
+    "purchase-order",
+    "issued",
+    "1.0.0",
+    |event| event.0.validate().is_ok()
+        && event
+            .0
+            .lines
+            .iter()
+            .all(|line| line.article_version.is_none())
+);
+contract!(
+    Legacy<PurchaseOrderAmended>,
+    "procurement",
+    "purchase-order",
+    "amended",
+    "1.0.0",
+    |event| event.0.validate().is_ok()
+        && event
+            .0
+            .0
+            .lines
+            .iter()
+            .all(|line| line.article_version.is_none())
+);
+
 /// A stored outbox envelope.
 enum Outgoing {
+    LegacyIssued(Envelope<Legacy<PurchaseOrderIssued>>),
+    LegacyAmended(Envelope<Legacy<PurchaseOrderAmended>>),
     Issued(Envelope<PurchaseOrderIssued>),
     Amended(Envelope<PurchaseOrderAmended>),
     Cancelled(Envelope<PurchaseOrderCancelled>),
@@ -267,6 +331,7 @@ enum Outgoing {
 #[serde(rename_all = "camelCase")]
 struct MessageType {
     message_type: String,
+    schema_version: String,
 }
 
 fn decode<T: Contract>(json: &str) -> Result<Envelope<T>, Error> {
@@ -284,6 +349,12 @@ impl Outgoing {
             subject.action.as_str(),
             subject.schema_major,
         ) {
+            ("purchase-order", "issued", 1) if probe.schema_version == "1.0.0" => {
+                decode(json).map(Self::LegacyIssued)
+            }
+            ("purchase-order", "amended", 1) if probe.schema_version == "1.0.0" => {
+                decode(json).map(Self::LegacyAmended)
+            }
             ("purchase-order", "issued", 1) => decode(json).map(Self::Issued),
             ("purchase-order", "amended", 1) => decode(json).map(Self::Amended),
             ("purchase-order", "cancelled", 1) => decode(json).map(Self::Cancelled),
@@ -294,6 +365,18 @@ impl Outgoing {
     /// Message ID, tenant, organization and purchase order of the event.
     fn identity(&self) -> (Uuid, Option<Uuid>, Option<Uuid>, Uuid) {
         match self {
+            Self::LegacyIssued(event) => (
+                event.message_id,
+                event.tenant_id,
+                event.organization_id,
+                event.payload.0.purchase_order_id,
+            ),
+            Self::LegacyAmended(event) => (
+                event.message_id,
+                event.tenant_id,
+                event.organization_id,
+                event.payload.0.0.purchase_order_id,
+            ),
             Self::Amended(event) => (
                 event.message_id,
                 event.tenant_id,
@@ -317,6 +400,8 @@ impl Outgoing {
 
     async fn publish(&self, jetstream: &JetStream) -> Result<(), Error> {
         match self {
+            Self::LegacyIssued(event) => jetstream.publish(event).await.map(drop),
+            Self::LegacyAmended(event) => jetstream.publish(event).await.map(drop),
             Self::Issued(event) => jetstream.publish(event).await.map(drop),
             Self::Amended(event) => jetstream.publish(event).await.map(drop),
             Self::Cancelled(event) => jetstream.publish(event).await.map(drop),
@@ -435,6 +520,7 @@ contract!(
     "inventory",
     "purchase-receipt",
     "recorded",
+    "1.0.0",
     |event| {
         !event.receipt_id.is_nil()
             && !event.purchase_order_id.is_nil()
@@ -607,6 +693,11 @@ mod tests {
                 line_id: Uuid::from_u128(6),
                 sku: "MB-GUIDE".into(),
                 product_revision: Some("A".into()),
+                article_version: Some(IssuedVersion {
+                    article_id: Uuid::from_u128(7),
+                    version_id: Uuid::from_u128(8),
+                    label: "v1.2".into(),
+                }),
                 quantity: Pieces(5),
             }],
         }
@@ -620,6 +711,11 @@ mod tests {
             "v1.business.00000000-0000-0000-0000-000000000001.procurement.event.purchase-order.issued.v1"
         );
         let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["schemaVersion"], "1.1.0");
+        assert_eq!(
+            json["payload"]["lines"][0]["articleVersion"]["versionId"],
+            Uuid::from_u128(8).to_string()
+        );
         assert_eq!(
             json["payload"]["lines"][0]["quantity"],
             serde_json::json!({"value": "5", "unit": "EA"})
@@ -653,18 +749,29 @@ mod tests {
 
     #[test]
     fn the_published_examples_are_what_both_sides_read() {
+        let versioned = include_str!(
+            "../../../../contracts/examples/nats/procurement-purchase-order-issued-v1.1.json"
+        );
+        assert!(matches!(
+            Outgoing::decode(versioned),
+            Ok(Outgoing::Issued(_))
+        ));
+        assert!(Outgoing::decode(&versioned.replace("1.1.0", "1.0.0")).is_err());
         let issued = include_str!(
             "../../../../contracts/examples/nats/procurement-purchase-order-issued-v1.json"
         );
         let cancelled = include_str!(
             "../../../../contracts/examples/nats/procurement-purchase-order-cancelled-v1.json"
         );
-        assert!(matches!(Outgoing::decode(issued), Ok(Outgoing::Issued(_))));
+        assert!(matches!(
+            Outgoing::decode(issued),
+            Ok(Outgoing::LegacyIssued(_))
+        ));
         assert!(matches!(
             Outgoing::decode(include_str!(
                 "../../../../contracts/examples/nats/procurement-purchase-order-amended-v1.json"
             )),
-            Ok(Outgoing::Amended(_))
+            Ok(Outgoing::LegacyAmended(_))
         ));
         assert!(matches!(
             Outgoing::decode(cancelled),
