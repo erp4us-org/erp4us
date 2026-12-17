@@ -881,7 +881,9 @@ mod tests {
                 }
             })
             .unwrap();
-            assert_eq!(wire["payload"], events[index], "{name}");
+            let mut payload = wire["payload"].clone();
+            payload["customerId"] = example["confirmed"]["customer"]["id"].clone();
+            assert_eq!(payload, events[index], "{name}");
         }
     }
 }

@@ -642,6 +642,7 @@ impl Line {
             line_id: self.id,
             sku: self.sku.clone(),
             product_revision: self.product_revision.clone(),
+            article_version: self.article_version.as_ref().map(Into::into),
             quantity: self.quantity.clone(),
         }
     }
@@ -777,6 +778,7 @@ impl Draft {
     pub(crate) fn fact(&self) -> crate::delivery::OrderLines {
         crate::delivery::OrderLines {
             order_id: self.id,
+            customer_id: Some(self.offer.customer().id),
             revision: self.revision,
             delivery_date: self.delivery_date.clone(),
             // Inventory reserves and ships goods; service lines are only marked done in Sales.
@@ -964,8 +966,13 @@ mod tests {
             json!({"amount": "23.78", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}),
         )
         .unwrap();
-        let screws =
+        let mut screws =
             Product::article("PRT-3028".into(), "Synthetic screw".into(), price, false).unwrap();
+        screws.article_version = Some(ArticleVersion {
+            article_id: Uuid::from_u128(10),
+            version_id: Uuid::from_u128(11),
+            label: "v1.2".into(),
+        });
         let line = Line::priced(screws, each("250").unwrap()).unwrap();
         let customer = serde_json::from_value(bson::from_document(customer()).unwrap()).unwrap();
         let source = QuotationSource {
@@ -990,6 +997,14 @@ mod tests {
         // Order events carry quantities, not prices: 250 EA, not 2.5 price units.
         let fact = order.fact();
         assert_eq!(fact.lines[0].quantity, each("250").unwrap());
+        let wire = serde_json::to_value(fact).unwrap();
+        assert_eq!(wire["customerId"], view["customer"]["id"]);
+        assert_eq!(
+            wire["lines"][0]["articleVersion"],
+            json!({
+                "articleId": Uuid::from_u128(10), "versionId": Uuid::from_u128(11), "label": "v1.2"
+            })
+        );
     }
 
     #[test]

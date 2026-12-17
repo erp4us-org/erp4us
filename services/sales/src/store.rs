@@ -510,11 +510,16 @@ impl OrderMutation<'_> {
                 (event.message_id, serde_json::to_string(&event))
             }
             Self::Cancel(input) => {
+                // Cancellation releases every reservation and uses the original line shape.
+                let mut lines = before.fact().lines;
+                for line in &mut lines {
+                    line.article_version = None;
+                }
                 let payload = OrderCancelled {
                     order_id: after.id,
                     revision: after.revision(),
                     reason: input.reason.clone(),
-                    lines: before.fact().lines,
+                    lines,
                 };
                 let event =
                     delivery::envelope(scope, payload, traceparent).map_err(Error::custom)?;
