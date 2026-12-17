@@ -1,6 +1,7 @@
 //! Read-only Agent Gateway pilot mounted in the existing Registry process.
 mod admin;
 mod assistant;
+mod events;
 mod intent;
 mod knowledge;
 mod model;
@@ -323,9 +324,19 @@ impl Grants {
     }
 }
 
-async fn evaluate(
-    State(workspace): State<Arc<Workspace>>,
+async fn evaluate(State(workspace): State<Arc<Workspace>>, request: Request) -> Response {
+    if events::requested(request.headers()) {
+        return events::stream(workspace, request);
+    }
+    evaluate_goal(workspace, request, events::Progress::default())
+        .await
+        .into_response()
+}
+
+async fn evaluate_goal(
+    workspace: Arc<Workspace>,
     request: Request,
+    progress: events::Progress,
 ) -> Result<Json<ResultBody>, StatusCode> {
     let _slot = workspace
         .requests
@@ -438,7 +449,7 @@ async fn evaluate(
         }
         let session = goal.session()?;
         let typed = typed_tools(&workspace, &grants, &bearer).await;
-        let previous = workspace.memory.recall(grants.scope.actor, session);
+        let previous = workspace.memory.recall(grants.scope, session);
         if lookup.follows_up() && previous.is_none() {
             return Ok(clarify_assistant(Clarification::FollowUp, &typed));
         }
@@ -457,7 +468,7 @@ async fn evaluate(
                 if let Some(result) = answer.result().filter(|_| kept) {
                     workspace
                         .memory
-                        .remember(grants.scope.actor, session, result.clone());
+                        .remember(grants.scope, session, result.clone());
                 }
                 Ok(Json(ResultBody::AssistantAnswer {
                     source: Source::Deterministic,
@@ -533,7 +544,7 @@ async fn evaluate(
                     Parse::Clarify(Clarification::Warehouse)
                 } else {
                     return assistant_goal(
-                        &workspace, &grants, &goal, question, warehouse, &bearer,
+                        &workspace, &grants, &goal, question, warehouse, &bearer, &progress,
                     )
                     .await;
                 }
@@ -667,6 +678,7 @@ async fn assistant_goal(
     question: &str,
     warehouse: Option<Uuid>,
     bearer: &HeaderValue,
+    progress: &events::Progress,
 ) -> Result<Json<ResultBody>, StatusCode> {
     let session = goal.session()?;
     let shortage = goal
@@ -684,7 +696,7 @@ async fn assistant_goal(
     if !goal.allow_model {
         return Ok(clarify_assistant(Clarification::ModelDisabled, &typed));
     }
-    let previous = workspace.memory.recall(grants.scope.actor, session);
+    let previous = workspace.memory.recall(grants.scope, session);
     let managed;
     let selected = match workspace
         .model
@@ -705,6 +717,7 @@ async fn assistant_goal(
         return Ok(clarify(Clarification::ModelDisabled));
     };
     let request = assistant::Request {
+        progress,
         question,
         scope: grants.scope,
         session,
@@ -723,7 +736,7 @@ async fn assistant_goal(
             if let Some(result) = answer.result() {
                 workspace
                     .memory
-                    .remember(grants.scope.actor, session, result.clone());
+                    .remember(grants.scope, session, result.clone());
             }
             Ok(Json(ResultBody::AssistantAnswer {
                 source: Source::Model,
