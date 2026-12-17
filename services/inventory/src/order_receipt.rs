@@ -14,6 +14,7 @@
 //! books against the older plan-based purchase orders and can go with them (#663, #633).
 pub(crate) mod events;
 pub(crate) mod http;
+mod releases;
 pub(crate) mod stock;
 
 use crate::{preview, sales_order, stock_admission, values::count_unit};
@@ -317,6 +318,8 @@ impl ExpectedOrder {
 pub(crate) struct ReceivedQuantity {
     #[serde(with = "uuid::serde::hyphenated")]
     pub line_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version_id: Option<Uuid>,
     pub quantity: i32,
 }
 
@@ -800,6 +803,7 @@ async fn book(
     db: &Database,
     scope: erp4us_identity::Scope,
     line: &ExpectedLine,
+    actual: Option<&ArticleVersion>,
     quantity: i32,
 ) -> Result<(Option<ArticleVersion>, Vec<Allocation>)> {
     let stock = &line.stock;
@@ -834,7 +838,7 @@ async fn book(
         }
     };
     let mut pool = stock::Pool::read(&balance)?;
-    let version = pool.receive(line.article_version.as_ref(), quantity)?;
+    let version = pool.receive(actual, quantity)?;
     let served = serve(
         session,
         db,
@@ -960,6 +964,7 @@ pub(crate) struct Command {
     pub purchase_order_id: Uuid,
     pub receipt_id: Uuid,
     pub lines: Vec<ReceivedQuantity>,
+    verified: HashMap<Uuid, ArticleVersion>,
     /// The actor's display name from the token, recorded with the receipt.
     pub actor_name: Option<String>,
 }
@@ -1041,7 +1046,23 @@ async fn receive_once(
             .checked_add(received.quantity)
             .filter(|total| *total <= line.ordered)
             .ok_or_else(|| reject(Rejected::OverReceipt))?;
-        let (article_version, served) = book(session, db, scope, line, received.quantity).await?;
+        let ordered = line.article_version.as_ref();
+        let actual = match received.version_id {
+            None => ordered,
+            Some(id) => {
+                let expected = ordered.ok_or_else(|| reject(Rejected::Conflict))?;
+                let verified = command
+                    .verified
+                    .get(&id)
+                    .filter(|v| {
+                        v.version_id == id && v.article_id == expected.article_id && v.valid()
+                    })
+                    .ok_or_else(|| reject(Rejected::Conflict))?;
+                Some(verified)
+            }
+        };
+        let (article_version, served) =
+            book(session, db, scope, line, actual, received.quantity).await?;
         allocations.extend(served);
         line.received = total;
         lines.push(ReceiptLine {
@@ -1299,6 +1320,7 @@ mod tests {
             actor_name: Some("Sam Example".into()),
             request: vec![ReceivedQuantity {
                 line_id: Uuid::from_u128(6),
+                version_id: None,
                 quantity: 2,
             }],
             lines: Vec::new(),

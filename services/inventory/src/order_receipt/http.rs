@@ -33,7 +33,7 @@ const MAX_BALANCES: i64 = 10;
 /// Product revisions of one article listed together.
 const MAX_REVISIONS: i64 = 10;
 /// A receipt names up to 50 lines.
-const BODY_LIMIT: usize = 8 * 1024;
+const BODY_LIMIT: usize = 16 * 1024;
 const DB_TIME: Duration = Duration::from_secs(8);
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
@@ -184,6 +184,7 @@ fn allocation(allocation: &Allocation) -> Option<AllocationView> {
 #[serde(deny_unknown_fields)]
 struct ReceiveLine {
     line_id: String,
+    version_id: Option<String>,
     quantity: Quantity,
 }
 
@@ -207,6 +208,7 @@ impl Receive {
             }
             lines.push(ReceivedQuantity {
                 line_id,
+                version_id: line.version_id.as_deref().map(id).transpose()?,
                 quantity: counted(&line.quantity, MAX_PIECES).ok_or(StatusCode::BAD_REQUEST)?,
             });
         }
@@ -226,13 +228,22 @@ async fn receive(
     }
     let purchase_order_id = id(&purchase_order_id)?;
     let Json(request) = payload.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let command = Command {
+    let mut command = Command {
         scope,
         purchase_order_id,
         receipt_id: id(&request.command_id)?,
         lines: request.lines()?,
+        verified: Default::default(),
         actor_name,
     };
+    if command.lines.iter().any(|line| line.version_id.is_some()) {
+        tokio::time::timeout(
+            DB_TIME,
+            super::releases::verify(&state.db, &headers, &mut command),
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    }
     let (receipt, created) = bounded(super::receive(&state.db, &command)).await?;
     let status = if created {
         StatusCode::CREATED
@@ -722,6 +733,7 @@ mod tests {
             parse(command(serde_json::json!([line("2")]))).unwrap(),
             [ReceivedQuantity {
                 line_id: Uuid::from_u128(6),
+                version_id: None,
                 quantity: 2
             }]
         );
