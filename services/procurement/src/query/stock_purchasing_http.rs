@@ -370,6 +370,7 @@ pub(super) async fn create_stated(
                     stated(supplier, &wanted, &facts, today()).map_err(
                         |refused| match refused {
                             Refused::UnknownArticle(_)
+                            | Refused::Discontinued(_)
                             | Refused::NoPurchasePrice(_)
                             | Refused::PriceUnit
                             | Refused::Currencies => StatusCode::CONFLICT,

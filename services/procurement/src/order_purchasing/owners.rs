@@ -238,6 +238,7 @@ struct Article {
 
 #[derive(Deserialize)]
 struct CurrentVersion {
+    state: Option<String>,
     #[serde(with = "canonical_id")]
     id: Uuid,
     label: String,
@@ -283,6 +284,15 @@ fn decode_article(body: &[u8], scope: Scope, sku: &str) -> Result<ArticleFacts, 
     }
     let commercial = article.commercial;
     Ok(ArticleFacts {
+        discontinued: match article
+            .current_version
+            .as_ref()
+            .and_then(|v| v.state.as_deref())
+        {
+            None | Some("released" | "spare_parts_only") => false,
+            Some("discontinued") => true,
+            Some(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        },
         version: article.current_version.map(|version| ArticleVersion {
             article_id: article.id,
             version_id: version.id,
@@ -475,6 +485,10 @@ mod tests {
                 label: "v1.1".into(),
             })
         );
+        versioned["current_version"]["state"] = json!("spare_parts_only");
+        assert!(!decode(&versioned, "MB-GUIDE").unwrap().discontinued);
+        versioned["current_version"]["state"] = json!("discontinued");
+        assert!(decode(&versioned, "MB-GUIDE").unwrap().discontinued);
         versioned["current_version"]["label"] = json!("rev. <b>");
         assert_eq!(
             decode(&versioned, "MB-GUIDE"),

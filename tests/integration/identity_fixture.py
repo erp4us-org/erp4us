@@ -43,6 +43,7 @@ ARTICLE_STEWARD_ACTOR = "6f1d6f0e-5a93-4f15-9d0c-3d3a2c0b8a11"
 ARTICLE_STEWARD_PERMISSIONS = [
     "master-data.article.read", "master-data.article.register", "master-data.article.rename",
     "master-data.article-lifecycle.write", "master-data.article-policy.write",
+    "master-data.article-version.confirm",
     "master-data.article-substitution.read", "master-data.article-substitution.write",
     "master-data.article-image.read", "master-data.article-image.write",
     CLASSIFICATION_READ,
@@ -227,6 +228,11 @@ def initialize():
             "actor_id": "676a2371-a3e0-4067-a989-f59c6a9c047d",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                         "permissions": ["inventory.warehouse-stock.reserve"]}],
+        },
+        "synthetic-version-preparer": {
+            "actor_id": "aa730647-4660-4951-8f0d-e8cd5eb32d1d",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["master-data.article-lifecycle.write"]}],
         },
         "synthetic-article-steward": {
             "actor_id": ARTICLE_STEWARD_ACTOR,

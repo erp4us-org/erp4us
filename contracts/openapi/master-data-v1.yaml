@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.14.0
+  version: 0.15.0
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -1548,7 +1548,7 @@ paths:
     post:
       operationId: releaseArticleVersion
       description: >
-        Requires master-data.article-lifecycle.write. Releases the draft with the one question "Can the new part
+        Requires master-data.article-lifecycle.write and master-data.article-version.confirm. Releases the draft with the one question "Can the new part
         replace the old one everywhere?" (replaces_previous): yes gives the next minor of the current line (v1.1),
         no the next major (v2.0). The released version becomes the Article's current_version and
         master-data.event.article-version.released.v1 is written to the outbox in the same transaction.
@@ -1568,6 +1568,44 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
         '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/versions/{versionId}/change-lifecycle:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+      - $ref: '#/components/parameters/VersionId'
+    post:
+      operationId: changeArticleVersionLifecycle
+      description: >
+        Requires master-data.article-lifecycle.write and the personal master-data.article-version.confirm
+        grant reserved for human users. A released version moves to spare_parts_only, then to discontinued.
+        No automatic changes. The highest numbered version stays current.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, state, reason]
+              properties:
+                expected_revision: { type: integer, minimum: 1 }
+                state: { enum: [spare_parts_only, discontinued] }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+            example: { expected_revision: 1, state: spare_parts_only, reason: Only needed for earlier machines }
+      responses:
+        '200':
+          description: The changed version and its decisions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleVersion' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/images:
     parameters:
@@ -2648,7 +2686,18 @@ components:
         line: { type: [integer, 'null'], minimum: 1, description: Compatibility line (major); null while draft. }
         order: { type: [integer, 'null'], minimum: 0, description: Order within the line (minor); null while draft. }
         label: { type: [string, 'null'], examples: [v1.1] }
-        state: { type: string, enum: [draft, released] }
+        state: { type: string, enum: [draft, released, spare_parts_only, discontinued] }
+        changes:
+          type: array
+          maxItems: 2
+          items:
+            type: object
+            required: [state, reason, changed_by, changed_at]
+            properties:
+              state: { enum: [spare_parts_only, discontinued] }
+              reason: { type: string, minLength: 1, maxLength: 500 }
+              changed_by: { type: string, format: uuid }
+              changed_at: { type: string, format: date-time }
         reason: { type: [string, 'null'], maxLength: 500 }
         files: { $ref: '#/components/schemas/ArticleVersionFiles' }
         revision: { type: integer, minimum: 1 }

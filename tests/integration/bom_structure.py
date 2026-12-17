@@ -278,6 +278,15 @@ def requirement_checks(call, md):
     assert copy["lines"][0]["requirement"] == requirement
     plan = expect(call, 200, "POST", PLAN, {"sku": root["sku"], "revision": "A", "pieces": "3"})
     assert plan["materials"][0]["requirement"] == requirement
+    md.ok(200, "POST", f"{path}/{second}/change-lifecycle",
+          {"expected_revision": 2, "state": "spare_parts_only", "reason": "For existing machines"})
+    assert matches() == []
+    copied = f"{BOMS}/{root['sku']}/B"
+    expect(call, 422, "PUT", f"{copied}/lines/{part['sku']}",
+           {"expected_version": copy["version"], "pieces": 1, "requirement": requirement},
+           error="version_not_usable")
+    expect(call, 422, "POST", f"{copied}/release", {"expected_version": copy["version"]},
+           error="release_blocked")
 
 
 def authoring_checks(call, md):
