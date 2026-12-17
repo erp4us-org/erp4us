@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 mod actions;
+mod confirmation;
 mod documents;
 mod process;
 mod retrieval;

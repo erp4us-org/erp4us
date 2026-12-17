@@ -70,6 +70,7 @@ pub(super) enum Catalog {
     QuotationMail,
     /// Prepare sending an issued purchase order to the supplier from the company mailbox.
     PurchaseOrderMail,
+    ConfirmationReview,
 }
 
 /// What Procurement needs to propose a delivery date: the grants of the purchase proposal.
@@ -148,6 +149,7 @@ impl Catalog {
                 "master-data.article.read",
                 "master-data.partner.read",
             ],
+            Self::ConfirmationReview => &["documents.mail.read", "procurement.purchase-order.read"],
             Self::PurchaseOrderMail => &[
                 "documents.mail.send",
                 "procurement.purchase-order.read",
@@ -200,6 +202,7 @@ impl Catalog {
             | Self::Reorder
             | Self::StockPurchase
             | Self::QuotationMail
+            | Self::ConfirmationReview
             | Self::PurchaseOrderMail => None,
         }
     }
